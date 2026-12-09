@@ -1,8 +1,6 @@
-use super::{
-    alpha::{InlineLine, Surface, CENTER, LEFT, MIDDLE, SINGLE, WRAP},
-    reading_time,
-};
+use super::alpha::{InlineLine, Surface, CENTER, LEFT, MIDDLE, SINGLE, WRAP};
 use crate::{
+    caption_timing::reading_time,
     hud_layout::{HudPanel, Module},
     radio::{Cue, Lyrics},
     Display, LyricsMode,
@@ -10,7 +8,7 @@ use crate::{
 use std::time::{Duration, Instant};
 
 const SLIDE: Duration = Duration::from_millis(185);
-const SCROLL_HOLD: Duration = Duration::from_millis(950);
+const SCROLL_HOLD: Duration = Duration::from_millis(1400);
 const ACTIVE: [u8; 3] = Module::Lyrics.default_inks()[1];
 const DETAIL: [u8; 3] = [216, 222, 218];
 const NEIGHBOR: [u8; 3] = [169, 182, 174];
@@ -38,15 +36,20 @@ impl View {
                     current.song.id == line.song.id && current.index == line.index && current.active
                 });
                 if !same || self.read_until.is_none() {
-                    self.read_until = line.song.cues.get(line.index).map(|cue| {
-                        now + reading_time(cue).min(Duration::from_secs(4))
-                    });
+                    self.read_until = line
+                        .song
+                        .cues
+                        .get(line.index)
+                        .map(|cue| now + reading_time(cue).min(Duration::from_secs(4)));
                 }
                 let tail = now + Duration::from_millis(350);
                 self.read_until = Some(self.read_until.unwrap_or(tail).max(tail));
             } else if self.read_until.is_some_and(|end| now < end)
                 && self.current.as_ref().is_some_and(|current| {
-                    current.active && next.as_ref().is_none_or(|line| line.song.id == current.song.id)
+                    current.active
+                        && next
+                            .as_ref()
+                            .is_none_or(|line| line.song.id == current.song.id)
                 })
             {
                 return self.slide.take().is_some();
@@ -93,6 +96,13 @@ impl View {
             self.layout = None;
             return true;
         }
+        let progress_changed = match (&mut self.current, next) {
+            (Some(current), Some(next)) if current.progress != next.progress => {
+                current.progress = next.progress;
+                animate && mode == LyricsMode::Scroll
+            }
+            _ => false,
+        };
         if !animate && self.slide.take().is_some() {
             return true;
         }
@@ -100,12 +110,18 @@ impl View {
             self.slide = None;
             return true;
         }
-        self.slide.is_some()
+        self.slide.is_some() || progress_changed
     }
 
     pub fn visible(&self, mode: LyricsMode) -> bool {
         self.current.as_ref().is_some_and(|current| {
-            mode == LyricsMode::Scroll || current.active
+            if mode == LyricsMode::Scroll {
+                current.show_neighbors
+                    || !current.song.title.is_empty()
+                    || !current.song.artist.is_empty()
+            } else {
+                current.active
+            }
         })
     }
 
@@ -124,6 +140,7 @@ impl View {
         mode: Display,
         lyrics_mode: LyricsMode,
         now: Instant,
+        animate: bool,
     ) {
         let Some(current) = &self.current else { return };
         if lyrics_mode == LyricsMode::SingleLine {
@@ -138,6 +155,7 @@ impl View {
             style.font_size,
             mode,
             note_size(style, width, height),
+            style.letter_spacing,
         );
         if self
             .layout
@@ -147,12 +165,13 @@ impl View {
             self.layout = Some(Rows::new(surface, key, current));
         }
         if let Some(rows) = &self.layout {
-            rows.draw(surface, self.travel(now), style);
+            let progress = if animate { current.progress } else { None };
+            rows.draw(surface, self.travel(now), style, progress);
         }
     }
 }
 
-type LayoutKey = ([i32; 2], i32, Display, i32);
+type LayoutKey = ([i32; 2], i32, Display, i32, i32);
 
 struct Rows {
     key: LayoutKey,
@@ -163,15 +182,81 @@ struct Rows {
     prev: Option<LyricRow>,
     next: Option<LyricRow>,
     active: bool,
+    show_lines: bool,
+    metadata: SongMetadata,
+}
+
+#[derive(Default)]
+struct SongMetadata {
+    title: Vec<u16>,
+    artist: Vec<u16>,
+    title_size: i32,
+    artist_size: i32,
+    title_height: i32,
+    artist_height: i32,
+}
+
+impl SongMetadata {
+    fn new(surface: &mut Surface, current: &Lyrics, width: i32, font: i32) -> Self {
+        let encode = |text: &str| text.trim().encode_utf16().take(160).collect::<Vec<_>>();
+        let title = encode(&current.song.title);
+        let artist = encode(&current.song.artist);
+        let title_size = (font * 3 / 4).max(9);
+        let artist_size = (font * 3 / 5).max(8);
+        let title_height = surface
+            .measure(&title, width, title_size, true, CENTER | WRAP)
+            .min(title_size * 3);
+        let artist_height = surface.measure(&artist, width, artist_size, false, CENTER | SINGLE);
+        Self {
+            title,
+            artist,
+            title_size,
+            artist_size,
+            title_height,
+            artist_height,
+        }
+    }
+
+    fn height(&self) -> i32 {
+        self.title_height + self.artist_height
+    }
+
+    fn draw(&self, surface: &mut Surface, area: [i32; 4], style: HudPanel) {
+        let [left, top, right, bottom] = area;
+        let middle = (top + self.title_height).min(bottom);
+        let end = (middle + self.artist_height).min(bottom);
+        surface.text(
+            &self.title,
+            [left, top, right, middle],
+            self.title_size,
+            true,
+            CENTER | WRAP,
+            style.paint.body.bgra(ACTIVE, 235),
+        );
+        surface.text(
+            &self.artist,
+            [left, middle, right, end],
+            self.artist_size,
+            false,
+            CENTER | SINGLE,
+            style.paint.body.bgra(DETAIL, 204),
+        );
+    }
 }
 
 impl Rows {
     fn new(surface: &mut Surface, key: LayoutKey, current: &Lyrics) -> Self {
-        let ([width, height], font, mode, icon) = key;
+        let ([width, height], font, mode, icon, _) = key;
         let edge = (font / 3).max(4);
         let wide = (width - edge * 2).max(1);
         let compact = height < 7 * font || wide < 8 * font;
-        let body = (height - 2 * edge).max(1);
+        let metadata = if !compact || !current.show_neighbors {
+            SongMetadata::new(surface, current, wide, font)
+        } else {
+            SongMetadata::default()
+        };
+        let header = metadata.height() + if metadata.height() > 0 { edge } else { 0 };
+        let body = (height - 2 * edge - header).max(1);
         let main_size = if compact {
             font.min((body / 2).max(10))
         } else {
@@ -223,30 +308,50 @@ impl Rows {
             key,
             font_family: surface.font_family().into(),
             edge,
-            center: edge + ((body - current_row.height) / 2).max(0),
+            center: edge + header + ((body - current_row.height) / 2).max(0),
             current: current_row,
             prev,
             next,
             active: current.active,
+            show_lines: current.show_neighbors,
+            metadata,
         }
     }
 
-    fn draw(&self, surface: &mut Surface, phase: f64, style: HudPanel) {
-        let ([width, height], font, _, _) = self.key;
+    fn draw(&self, surface: &mut Surface, phase: f64, style: HudPanel, progress: Option<u8>) {
+        let ([width, height], font, _, _, _) = self.key;
         let gap = (font / 3).max(4);
         let left = self.edge;
         let right = width - self.edge;
         let stride = self.prev.as_ref().map_or(font, |row| row.height) + gap;
-        let area = [left, self.edge, right, height - self.edge];
+        self.metadata
+            .draw(surface, [left, self.edge, right, height - self.edge], style);
+        if !self.show_lines {
+            return;
+        }
+        let header = if self.metadata.height() > 0 {
+            self.metadata.height() + self.edge
+        } else {
+            0
+        };
+        let area = [left, self.edge + header, right, height - self.edge];
         let motion = (phase * f64::from(stride)).round() as i32;
         let last_top = (area[3] - self.current.height).max(self.edge);
         let top = (self.center + motion).min(last_top);
         if let Some(prev) = &self.prev {
-            prev.draw(surface, area, top - stride, style, false);
+            prev.draw(surface, area, top - stride, style, false, None);
         }
-        self.current.draw(surface, area, top, style, self.active);
+        self.current
+            .draw(surface, area, top, style, self.active, progress);
         if let Some(next) = &self.next {
-            next.draw(surface, area, top + self.current.height + gap, style, false);
+            next.draw(
+                surface,
+                area,
+                top + self.current.height + gap,
+                style,
+                false,
+                None,
+            );
         }
     }
 }
@@ -262,31 +367,43 @@ fn note_size(style: HudPanel, width: i32, height: i32) -> i32 {
 fn draw_single_line(surface: &mut Surface, cue: &Cue, style: HudPanel, mode: Display) {
     let font = style.font_size;
     let (primary, original) = lyric_text(cue, mode);
-    let mut text = if original.is_empty() {
-        encode(primary)
-    } else {
-        encode(&format!("{primary}  /  {original}"))
+    let flatten = |text: &str| {
+        text.encode_utf16()
+            .map(|unit| if matches!(unit, 10 | 13) { 32 } else { unit })
+            .collect::<Vec<_>>()
     };
-    for unit in &mut text {
-        if matches!(*unit, 10 | 13) {
-            *unit = 32;
-        }
-    }
+    let primary = flatten(primary);
+    let original = flatten(original);
     let [width, height] = surface.size();
     let edge = (font / 3).max(4);
     let icon = note_size(style, width, height);
     let note_width = surface.music_note_width(icon);
     let gap = if icon > 0 { (font / 12).max(1) } else { 0 };
     let available = (width - edge * 2 - note_width - gap).max(0);
-    let text_width = surface.text_width(&text, font, true).min(available);
-    let left = edge + ((width - edge * 2 - note_width - gap - text_width) / 2).max(0);
+    let text_width = surface.text_width(&primary, font, true).min(available);
+    let original_size = (font * 4 / 5).max(8).min(font);
+    let detail_gap = (font / 3).max(4);
+    let detail_budget = available - text_width - detail_gap;
+    let detail_width = if !original.is_empty() && detail_budget >= original_size * 2 {
+        surface
+            .with_original(|surface| surface.text_width(&original, original_size, false))
+            .min(detail_budget)
+    } else {
+        0
+    };
+    let detail_total = if detail_width > 0 {
+        detail_gap + detail_width
+    } else {
+        0
+    };
+    let left = edge + ((available - text_width - detail_total) / 2).max(0);
     surface.music_note(
         [left, 0, left + note_width, height],
         icon,
         style.paint.prefix.bgra(ACTIVE, 255),
     );
     surface.text(
-        &text,
+        &primary,
         [
             left + note_width + gap,
             0,
@@ -298,6 +415,19 @@ fn draw_single_line(surface: &mut Surface, cue: &Cue, style: HudPanel, mode: Dis
         LEFT | SINGLE | MIDDLE,
         style.paint.body.bgra(ACTIVE, 255),
     );
+    if detail_width > 0 {
+        let start = left + note_width + gap + text_width + detail_gap;
+        surface.with_original(|surface| {
+            surface.text(
+                &original,
+                [start, 0, start + detail_width, height],
+                original_size,
+                false,
+                LEFT | SINGLE | MIDDLE,
+                style.paint.body.bgra(DETAIL, 205),
+            );
+        });
+    }
 }
 
 fn lyric_text(cue: &Cue, mode: Display) -> (&str, &str) {
@@ -308,7 +438,11 @@ fn lyric_text(cue: &Cue, mode: Display) -> (&str, &str) {
     } else {
         translated
     };
-    let original = if mode == Display::Bilingual && source != primary { source } else { "" };
+    let original = if mode == Display::Bilingual && source != primary {
+        source
+    } else {
+        ""
+    };
     (primary, original)
 }
 
@@ -364,7 +498,9 @@ impl LyricRow {
             .min(max_main)
             .min((size * 4).max(note_size));
         let detail_height = surface
-            .measure(&detail, width, detail_size, false, CENTER | WRAP)
+            .with_original(|surface| {
+                surface.measure(&detail, width, detail_size, false, CENTER | WRAP)
+            })
             .min((available - main_height).max(0))
             .min(detail_size * 3);
         Self {
@@ -380,7 +516,15 @@ impl LyricRow {
         }
     }
 
-    fn draw(&self, surface: &mut Surface, area: [i32; 4], top: i32, style: HudPanel, active: bool) {
+    fn draw(
+        &self,
+        surface: &mut Surface,
+        area: [i32; 4],
+        top: i32,
+        style: HudPanel,
+        active: bool,
+        progress: Option<u8>,
+    ) {
         if self.main.is_empty() || top < area[1] || top >= area[3] {
             return;
         }
@@ -393,41 +537,54 @@ impl LyricRow {
         );
         if let Some(note) = &self.note {
             let [prefix, line, rest] = note.bounds([left, top, right, split]);
+            let (first_progress, rest_progress) = progress.map_or((None, None), |percent| {
+                let first = note.first_end.max(1);
+                let later = self.main.len().saturating_sub(note.rest_start);
+                let covered = usize::from(percent) * (first + later);
+                let a = (covered / first).min(100) as u8;
+                let b = (covered.saturating_sub(first * 100) / later.max(1)).min(100) as u8;
+                (Some(a), Some(b))
+            });
             surface.music_note(prefix, self.note_size, style.paint.prefix.bgra(ACTIVE, 255));
-            surface.text(
+            surface.lyric_text(
                 &self.main[..note.first_end],
                 line,
                 self.size,
                 self.strong,
                 LEFT | SINGLE | MIDDLE,
                 color,
+                first_progress,
             );
-            surface.text(
+            surface.lyric_text(
                 &self.main[note.rest_start..],
                 rest,
                 self.size,
                 self.strong,
                 CENTER | WRAP,
                 color,
+                rest_progress,
             );
         } else {
-            surface.text(
+            surface.lyric_text(
                 &self.main,
                 [left, top, right, split],
                 self.size,
                 self.strong,
                 CENTER | WRAP,
                 color,
+                progress,
             );
         }
-        surface.text(
-            &self.detail,
-            [left, split, right, (top + self.height).min(bottom)],
-            self.detail_size,
-            false,
-            CENTER | WRAP,
-            ink.bgra(DETAIL, 205),
-        );
+        surface.with_original(|surface| {
+            surface.text(
+                &self.detail,
+                [left, split, right, (top + self.height).min(bottom)],
+                self.detail_size,
+                false,
+                CENTER | WRAP,
+                ink.bgra(DETAIL, 205),
+            );
+        });
     }
 }
 

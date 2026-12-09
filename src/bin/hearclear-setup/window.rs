@@ -131,6 +131,7 @@ pub fn open() -> Result<()> {
     let directory = exe
         .parent()
         .ok_or("GameSub executable directory unavailable")?;
+    hearclear::initialize_hud_fonts(directory);
     let settings = Settings::read(&directory.join("hearclear.json"))?;
     let module = unsafe { GetModuleHandleW(null()) };
     let class = WNDCLASSW {

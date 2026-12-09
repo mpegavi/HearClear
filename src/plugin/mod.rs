@@ -1,11 +1,14 @@
 mod alpha;
 mod audio;
+mod font_render;
 mod lyrics_view;
 mod overlay;
 pub use overlay::PreviewPainter;
+pub use font_render::initialize_hud_fonts;
 
 use crate::{
-    radio::{Caption, Channel, Cue, Lyrics, PoliceCard, Radio, Stream},
+    caption_timing::StableCaption,
+    radio::{Caption, Channel, Lyrics, PoliceCard, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
     settings::{Display, Settings, MAX_SUBTITLE_OFFSET_MS},
     Result,
@@ -106,6 +109,7 @@ fn module_path(module: HMODULE) -> Result<PathBuf> {
 #[derive(Clone, Default)]
 struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
+    companions: [Option<Caption>; Channel::ALL.len()],
     police: Option<PoliceCard>,
     police_broadcasts: VecDeque<PoliceBroadcast>,
     lyrics: Option<Lyrics>,
@@ -152,6 +156,11 @@ impl LiveControls {
 }
 
 fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
+    use windows_sys::Win32::UI::HiDpi::{
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    initialize_hud_fonts(directory);
     let settings = Settings::read(&directory.join("hearclear.json"))?;
     let root = settings.resource_root(directory);
     let shared = Arc::new(Mutex::new(Hud::default()));
@@ -221,6 +230,7 @@ impl ChannelWorker<'_> {
             hud.status[self.channel as usize] = status;
             if status != ChannelStatus::Ready {
                 hud.captions[self.channel as usize] = None;
+                hud.companions[self.channel as usize] = None;
                 if self.channel == Channel::Police {
                     hud.police = None;
                     hud.police_broadcasts.clear();
@@ -425,15 +435,19 @@ fn match_audio(
             }
         } else {
             SubtitleFrame {
-                caption: stable
-                    .present(stream.caption_with_lead(clock_now, lead_seconds), clock_now, channel),
+                caption: stream.caption_with_lead(clock_now, lead_seconds),
                 lyrics: None,
             }
         };
         let SubtitleFrame {
-            caption: current,
+            caption: recognized,
             lyrics,
         } = timing.display(clock_now, offset, observed);
+        let current = if channel == Channel::Music {
+            None
+        } else {
+            stable.present(recognized.clone(), clock_now, channel)
+        };
         if lyrics.as_ref().is_some_and(|lyrics| lyrics.active) {
             stats.had_caption = true;
         }
@@ -465,7 +479,7 @@ fn match_audio(
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
             if channel == Channel::Police {
                 hud.police_broadcasts.retain(|entry| now < entry.show_until);
-                if let Some(new) = &current {
+                if let Some(new) = &recognized {
                     let show_until = now + POLICE_FEED_LIFE;
                     if let Some(latest) = hud.police_broadcasts.front_mut().filter(|entry| &entry.text == new) {
                         latest.show_until = show_until;
@@ -477,6 +491,7 @@ fn match_audio(
                 }
             }
             hud.captions[slot] = current;
+            hud.companions[slot] = stable.companion(clock_now);
             if channel == Channel::Music {
                 hud.lyrics = lyrics;
             }
@@ -530,55 +545,6 @@ impl SubtitleTiming {
             .find(|(time, _)| *time <= target)
             .map(|(_, frame)| frame.clone())
             .unwrap_or_default()
-    }
-}
-
-#[derive(Default)]
-struct StableCaption {
-    seen: Option<Caption>,
-    shown_until: f64,
-    hidden: bool,
-    last_observed: f64,
-}
-
-fn reading_time(cue: &Cue) -> Duration {
-    let length = |text: &str| {
-        text.chars()
-            .filter(|character| !character.is_whitespace())
-            .map(|character| if character.is_ascii() { 0.42 } else { 1.0 })
-            .sum::<f64>()
-    };
-    let units = length(&cue.source).max(length(&cue.translation));
-    Duration::from_secs_f64((0.9 + units / 6.5).clamp(1.8, 7.0))
-}
-
-impl StableCaption {
-    fn present(&mut self, next: Option<Caption>, now: f64, channel: Channel) -> Option<Caption> {
-        if let Some(next) = next {
-            let same = self.seen.as_ref().is_some_and(|old| {
-                old.audio_id == next.audio_id
-                    && old.cue.start == next.cue.start
-                    && old.cue.source == next.cue.source
-                    && old.cue.translation == next.cue.translation
-            });
-            if !same || (self.hidden && now - self.last_observed > 1.0) {
-                let seconds = reading_time(&next.cue).as_secs_f64();
-                self.shown_until = now + if channel == Channel::Police {
-                    (seconds + 3.0).max(7.0)
-                } else {
-                    seconds
-                };
-                self.hidden = false;
-                self.seen = Some(next);
-            }
-            self.last_observed = now;
-            return if self.hidden { None } else { self.seen.clone() };
-        }
-        if !self.hidden && now < self.shown_until.max(self.last_observed + 0.45) {
-            return self.seen.clone();
-        }
-        self.hidden = true;
-        None
     }
 }
 

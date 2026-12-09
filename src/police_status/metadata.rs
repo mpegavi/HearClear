@@ -1,0 +1,525 @@
+use super::{clean, Fact};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+const GARMENTS: [(&str, &[&str]); 4] = [
+    ("headgear", &["headgear", "a headgear"]),
+    ("top", &["clothing top type"]),
+    ("bottom", &["clothing bottom type"]),
+    ("fullBody", &["clothing full body type"]),
+];
+
+pub(super) fn reviewed_facts(doc: &Value, annotation: &Value) -> Vec<Fact> {
+    let mut slots = Vec::new();
+    verified_slots(&doc["confirmed"]["parameters"], false, &mut slots);
+    let mut items: Vec<_> = annotation["effects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    let legacy_target = legacy_sentence_target(doc, annotation);
+    items.extend(
+        annotation["contextual_effects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|effect| {
+                effect["target"]
+                    .as_str()
+                    .is_some_and(|target| Some(target) == legacy_target)
+            }),
+    );
+    for branch in annotation["conditional_effects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let condition = &branch["when"]["slot_equals"];
+        let actual: BTreeSet<_> = slots
+            .iter()
+            .filter(|row| row["slot_name"] == condition["slot"])
+            .filter_map(|row| row["value_en"].as_str())
+            .map(normalize)
+            .collect();
+        if actual.len() == 1
+            && condition["values"].as_array().is_some_and(|allowed| {
+                allowed
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(normalize)
+                    .any(|v| actual.contains(&v))
+            })
+        {
+            items.extend(branch["effects"].as_array().into_iter().flatten());
+        }
+    }
+    items
+        .into_iter()
+        .flat_map(|item| facts_from_effect(item, doc, &slots))
+        .collect()
+}
+
+fn legacy_sentence_target(doc: &Value, annotation: &Value) -> Option<&'static str> {
+    // Contextual entries in older catalogs also contain sentence fragments.
+    // Recover only complete statements whose reviewed branch matches the native rule.
+    if annotation["schema_version"].as_u64().unwrap_or(1) >= 2
+        || annotation["issues"]
+            .as_array()
+            .is_some_and(|issues| !issues.is_empty())
+        || !matches!(
+            doc["metadata_status"].as_str(),
+            Some("verified_event" | "verified_speech_context" | "verified_grammar_no_event_id")
+        )
+    {
+        return None;
+    }
+    let [reference] = annotation["review_refs"].as_array()?.as_slice() else {
+        return None;
+    };
+    let (archive_and_hash, branch) = reference
+        .as_str()?
+        .strip_prefix("native:")?
+        .rsplit_once(':')?;
+    let (_, hash) = archive_and_hash.rsplit_once(':')?;
+    branch.parse::<u16>().ok()?;
+    let confirmed = &doc["confirmed"];
+    if !confirmed["native_rule_hashes"]
+        .as_array()?
+        .iter()
+        .any(|value| value == hash)
+    {
+        return None;
+    }
+    let rules: BTreeSet<_> = ["events", "grammar_expansions"]
+        .into_iter()
+        .flat_map(|key| confirmed[key].as_array().into_iter().flatten())
+        .filter_map(|row| row["native_rule_name"].as_str())
+        .collect();
+    if rules.len() != 1 {
+        return None;
+    }
+    let rule = *rules.first()?;
+    match rule {
+        "commentary: update - found suspect in a new vehicle" => Some("mobility"),
+        "dispatch: ping from super tracker"
+        | "dispatch: lost tracker ping"
+        | "dispatch: regained tracker ping" => Some("tracker"),
+        "commentary: update found suspect in a new look dye pack" => Some("appearance"),
+        "commentary: suspect armed with grenade launcher"
+        | "commentary: suspect armed with rpg" => Some("threat"),
+        "dispatch: cop disengage" => Some("deployment"),
+        _ if rule.starts_with("dispatch: suspect hair description - ") => Some("appearance"),
+        _ if rule.starts_with("commentary: update found suspect in a new look ") => {
+            Some("clothing")
+        }
+        _ => None,
+    }
+}
+
+fn verified_slots<'a>(rows: &'a Value, inherited: bool, out: &mut Vec<&'a Value>) {
+    for row in rows.as_array().into_iter().flatten() {
+        let verified = row["value_basis"].as_str().map_or(inherited, |basis| {
+            matches!(
+                basis,
+                "verified_original_grammar_expansion" | "exact_resource_text_native_grammar_match"
+            )
+        });
+        if verified {
+            out.push(row);
+        }
+        verified_slots(&row["children"], verified, out);
+    }
+}
+
+fn normalize(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+pub(super) fn bare(value: &str) -> &str {
+    let value = value.trim();
+    for prefix in [
+        "an ", "An ", "a ", "A ", "一顶", "一条", "一个", "一件", "一套", "一辆", "一架", "一艘",
+    ] {
+        if let Some(value) = value.strip_prefix(prefix) {
+            return value.trim();
+        }
+    }
+    value
+}
+
+fn slot_names(value: &Value) -> impl Iterator<Item = &str> {
+    value.as_str().into_iter().chain(
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    )
+}
+
+fn bind(value: &Value, slots: &[&Value]) -> Option<Value> {
+    if let Some(rows) = value.as_array() {
+        return rows
+            .iter()
+            .map(|v| bind(v, slots))
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array);
+    }
+    let Some(object) = value.as_object() else {
+        return Some(value.clone());
+    };
+    if let Some(literal) = object.get("literal") {
+        return Some(literal.clone());
+    }
+    if let Some(names) = object.get("slot") {
+        let transform = value["transform"].as_str().unwrap_or("identity");
+        let english = value["language"] == "en" || transform == "color_key";
+        for name in slot_names(names) {
+            let mut candidates = BTreeSet::new();
+            for row in slots.iter().filter(|row| row["slot_name"] == name) {
+                let text = if english {
+                    row["value_en"].as_str()
+                } else {
+                    row["value_zh"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| row["value_en"].as_str())
+                };
+                if let Some(text) = text.filter(|v| !v.trim().is_empty()) {
+                    let text = match transform {
+                        "strip_article" | "vehicle_name" => bare(text).to_owned(),
+                        "color_key" => normalize(bare(text)),
+                        "identity" | "place_name" => text.trim().to_owned(),
+                        _ => return None,
+                    };
+                    candidates.insert(text);
+                }
+            }
+            match candidates.len() {
+                0 => (),
+                1 => return candidates.pop_first().map(Value::String),
+                _ => return None,
+            }
+        }
+        return object.get("default").cloned();
+    }
+    if let Some(names) = object.get("join_slots") {
+        let mut parts = Vec::new();
+        for name in slot_names(names) {
+            let spec = serde_json::json!({ "slot": name, "language": value["language"] });
+            if let Some(Value::String(part)) = bind(&spec, slots) {
+                parts.push(part);
+            }
+        }
+        return (!parts.is_empty())
+            .then(|| Value::String(parts.join(value["separator"].as_str().unwrap_or(" · "))));
+    }
+    object
+        .iter()
+        .map(|(key, value)| Some((key.clone(), bind(value, slots)?)))
+        .collect::<Option<Map<_, _>>>()
+        .map(Value::Object)
+}
+
+fn subject_from_slots(slots: &[&Value]) -> Option<&'static str> {
+    let mut subjects = BTreeSet::new();
+    for row in slots {
+        let name = row["slot_name"].as_str().unwrap_or_default();
+        for (marker, id) in [
+            ("first suspect", "suspect_a"),
+            ("second suspect", "suspect_b"),
+            ("third suspect", "suspect_c"),
+        ] {
+            if name.starts_with(marker) || row["subject_binding"] == id {
+                subjects.insert(id);
+            }
+        }
+        if row["subject_binding"] == "suspect_single" {
+            subjects.insert("suspect_single");
+        }
+    }
+    if subjects.len() == 1 {
+        subjects.pop_first()
+    } else {
+        None
+    }
+}
+
+fn native_parts(confirmed: &Value, slots: &[&Value]) -> Map<String, Value> {
+    let utterance = normalize(confirmed["utterance_en"].as_str().unwrap_or_default());
+    let words = |text: &str| {
+        normalize(text)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let tokens = words(&utterance);
+    let mut parts = Map::new();
+    for (part, names) in GARMENTS {
+        let garments: BTreeMap<_, _> = slots
+            .iter()
+            .filter_map(|row| {
+                let name = row["slot_name"].as_str()?;
+                let en = row["value_en"].as_str().map(bare)?;
+                names.contains(&name).then(|| {
+                    (
+                        normalize(en),
+                        row["value_zh"].as_str().map(bare).unwrap_or(en),
+                    )
+                })
+            })
+            .collect();
+        if garments.len() != 1 {
+            continue;
+        }
+        let (key, label) = garments.first_key_value().unwrap();
+        let color_slot = if part == "fullBody" {
+            "a clothing full body colors"
+        } else {
+            "a clothing colors"
+        };
+        let colors: BTreeSet<_> = slots
+            .iter()
+            .filter_map(|row| {
+                let en = row["value_en"].as_str().map(bare)?;
+                let direct = words(&format!("{en} {key}"));
+                let colored = words(&format!("{en} colored {key}"));
+                (row["slot_name"] == color_slot
+                    && !direct.is_empty()
+                    && (tokens.windows(direct.len()).any(|window| window == direct)
+                        || tokens
+                            .windows(colored.len())
+                            .any(|window| window == colored)))
+                .then(|| row["value_zh"].as_str().map(bare).unwrap_or(en))
+            })
+            .collect();
+        let mut item = serde_json::json!({"type": label, "typeKey": key});
+        if colors.len() == 1 {
+            item["colorLabel"] = Value::from(*colors.first().unwrap());
+        }
+        let suffix = if part == "fullBody" {
+            "full body"
+        } else {
+            part
+        };
+        let rule = format!("commentary: update found suspect in a new look {suffix}");
+        if confirmed["grammar_expansions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry["native_rule_name"] == rule)
+        {
+            item["replacement"] = Value::Bool(true);
+        }
+        parts.insert(part.into(), item);
+    }
+    parts
+}
+
+pub(super) fn native_clothing(confirmed: &Value) -> Vec<Fact> {
+    let mut slots = Vec::new();
+    verified_slots(&confirmed["parameters"], false, &mut slots);
+    let doc = serde_json::json!({"confirmed": confirmed});
+    let item = serde_json::json!({"target": "clothing", "operation": "extract_native_clothing"});
+    facts_from_effect(&item, &doc, &slots)
+}
+
+fn facts_from_effect(item: &Value, doc: &Value, slots: &[&Value]) -> Vec<Fact> {
+    let Some(target) = item["target"].as_str() else {
+        return Vec::new();
+    };
+    let operation = item["operation"].as_str().unwrap_or("set");
+    if !matches!(
+        target,
+        "visual"
+            | "wantedPhase"
+            | "search"
+            | "location"
+            | "mobility"
+            | "appearance"
+            | "clothing"
+            | "threat"
+            | "suspects"
+            | "deployment"
+            | "majorEvent"
+            | "tracker"
+            | "clear"
+    ) || !matches!(
+        operation,
+        "set" | "replace" | "clear" | "extract_native_clothing"
+    ) {
+        return Vec::new();
+    }
+    let qualifiers = &item["qualifiers"];
+    let scope = qualifiers["time_scope"].as_str().unwrap_or("unspecified");
+    let subject_scope = qualifiers["subject_scope"]
+        .as_str()
+        .or_else(|| item["subject"].as_str())
+        .unwrap_or_default();
+    let other_actor = matches!(
+        subject_scope,
+        "police"
+            | "officer"
+            | "support_unit"
+            | "bystander"
+            | "victim"
+            | "civilian"
+            | "speaker_officer"
+            | "speaker_unit"
+            | "addressed_units"
+            | "responding_police_units"
+            | "all_police_units"
+            | "pursuit_units"
+            | "canine"
+            | "ems"
+            | "fire_department"
+    ) || ["police_", "officer_", "support_"]
+        .iter()
+        .any(|prefix| subject_scope.starts_with(prefix));
+    if subject_scope == "unidentified_driver"
+        || (qualifiers["subject_scope"] == "shooter" && target != "threat")
+        || (other_actor
+            && matches!(
+                target,
+                "visual"
+                    | "mobility"
+                    | "appearance"
+                    | "clothing"
+                    | "tracker"
+                    | "suspects"
+                    | "threat"
+            ))
+        || (other_actor
+            && target == "location"
+            && !item["values"]["role"].as_str().is_some_and(|role| {
+                matches!(super::location_role(role), Some("deployment" | "incident"))
+            }))
+        || (scope == "future" && !matches!(target, "deployment" | "search" | "location"))
+        || ((target == "clear" || operation == "clear")
+            && (scope == "historical" || qualifiers["certainty"] == "possible"))
+    {
+        return Vec::new();
+    }
+    let mut raw = if operation == "extract_native_clothing" && target == "clothing" {
+        serde_json::json!({
+            "parts": native_parts(&doc["confirmed"], slots),
+            "subjectId": subject_from_slots(slots).unwrap_or("unattributed"),
+        })
+    } else if item["values"].is_null() {
+        Value::Object(Map::new())
+    } else {
+        let Some(bound) = bind(&item["values"], slots) else {
+            return Vec::new();
+        };
+        bound
+    };
+    let Some(raw) = raw.as_object_mut() else {
+        return Vec::new();
+    };
+    if raw.get("subjectId").and_then(Value::as_str) == Some("inherit_composed_subject") {
+        raw.insert(
+            "subjectId".into(),
+            Value::from(subject_from_slots(slots).unwrap_or("unattributed")),
+        );
+    }
+    let mut values = flatten(raw);
+    values.insert("timeScope".into(), scope.into());
+    for (source, key) in [
+        ("certainty", "evidenceCertainty"),
+        ("evidence_source", "source"),
+        ("action_phase", "actionPhase"),
+        ("observer_id", "observerId"),
+        ("observer_scope", "observerScope"),
+        ("subject_scope", "subjectScope"),
+    ] {
+        if let Some(text) = clean(&qualifiers[source]) {
+            values.entry(key.into()).or_insert(text);
+        }
+    }
+    let operation = if operation == "extract_native_clothing" {
+        "set"
+    } else {
+        operation
+    };
+    let fact = |values| Fact {
+        target: target.into(),
+        operation: operation.into(),
+        values,
+    };
+    let (group, selector) = match target {
+        "clothing" => ("parts", "part"),
+        "appearance" => ("attributes", "attribute"),
+        _ => return vec![fact(values)],
+    };
+    let Some(parts) = raw.get(group) else {
+        return vec![fact(values)];
+    };
+    let mut facts = Vec::new();
+    if target == "appearance"
+        && values.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "name" | "identityConfirmed" | "description" | "marking" | "known"
+            )
+        })
+    {
+        facts.push(fact(values.clone()));
+    }
+    for part in slot_names(parts).chain(
+        parts
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, _)| key.as_str()),
+    ) {
+        if target == "clothing" && !GARMENTS.iter().any(|(key, _)| *key == part) {
+            continue;
+        }
+        let mut entry = values.clone();
+        if target == "appearance" {
+            for field in [
+                "name",
+                "identityConfirmed",
+                "identityCandidate",
+                "description",
+                "marking",
+                "known",
+            ] {
+                entry.remove(field);
+            }
+        }
+        entry.insert(selector.into(), part.into());
+        if let Some(fields) = parts[part].as_object() {
+            entry.extend(flatten(fields));
+        } else if let Some(label) = clean(&parts[part]) {
+            entry.insert("description".into(), label.clone());
+            if target == "clothing" {
+                entry.insert("type".into(), label);
+            }
+        }
+        facts.push(fact(entry));
+    }
+    facts
+}
+
+fn flatten(values: &Map<String, Value>) -> BTreeMap<String, String> {
+    values
+        .iter()
+        .filter_map(|(key, value)| {
+            let text = clean(value).or_else(|| match value {
+                Value::Bool(_) | Value::Number(_) => Some(value.to_string()),
+                Value::Array(items) => {
+                    let list: Vec<_> = items.iter().filter_map(clean).collect();
+                    (!list.is_empty()).then(|| list.join("|"))
+                }
+                _ => None,
+            })?;
+            Some((key.clone(), text))
+        })
+        .collect()
+}

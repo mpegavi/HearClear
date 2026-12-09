@@ -4,9 +4,11 @@ use hearclear::{
     hud_layout::{HudLayout, HudPanel, Module},
     radio::Channel,
     BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
-    Settings, SubtitleStyles, DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
+    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, LETTER_SPACING_RANGE,
+    MAX_SUBTITLE_OFFSET_MS,
 };
 use std::{
+    collections::BTreeMap,
     ffi::{c_void, OsString},
     mem::{size_of, zeroed},
     os::windows::ffi::OsStringExt,
@@ -16,6 +18,9 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT},
+        Graphics::Gdi::{
+            EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+        },
         System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
         UI::{
             Controls::Dialogs::{
@@ -287,15 +292,76 @@ impl Preferences {
 }
 
 const CHANNEL_NAMES: [&str; 4] = ["电台与播客", "音乐歌词", "路人对白", "警频播报"];
-const FONT_OPTIONS: [&str; 7] = [
-    "默认字体",
-    DEFAULT_FONT_FAMILY,
+const PREFERRED_FONTS: &[&str] = &[
+    "Microsoft YaHei",
+    "Microsoft JhengHei UI",
+    "Microsoft JhengHei",
+    "微软雅黑",
+    "微軟正黑體",
     "SimHei",
     "SimSun",
+    "NSimSun",
     "DengXian",
+    "黑体",
+    "宋体",
+    "等线",
+    "KaiTi",
+    "FangSong",
+    "楷体",
+    "仿宋",
+    "Noto Sans CJK SC",
+    "Noto Serif CJK SC",
+    "Source Han Sans SC",
+    "Source Han Serif SC",
     "Segoe UI",
+    "Tahoma",
     "Arial",
 ];
+
+fn installed_fonts(window: HWND, directory: &Path) -> Vec<String> {
+    unsafe extern "system" fn collect(
+        font: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        target: LPARAM,
+    ) -> i32 {
+        let face = &(*font).lfFaceName;
+        let end = face.iter().position(|&code| code == 0).unwrap_or(face.len());
+        if end != 0 && face[0] != u16::from(b'@') {
+            let name = String::from_utf16_lossy(&face[..end]);
+            let fonts = &mut *(target as *mut BTreeMap<String, String>);
+            fonts.entry(name.to_lowercase()).or_insert(name);
+        }
+        1
+    }
+
+    let mut fonts = BTreeMap::<String, String>::new();
+    unsafe {
+        let dc = GetDC(window);
+        if dc != 0 {
+            let mut filter: LOGFONTW = zeroed();
+            filter.lfCharSet = DEFAULT_CHARSET;
+            EnumFontFamiliesExW(dc, &filter, Some(collect), &mut fonts as *mut _ as LPARAM, 0);
+            ReleaseDC(window, dc);
+        }
+    }
+    let mut choices = vec![AUTO_FONT_FAMILY.into(), DEFAULT_FONT_FAMILY.into()];
+    for (family, file) in [
+        ("Source Han Sans SC", "SourceHanSansSC-Regular.otf"),
+        ("Roboto Condensed", "RobotoCondensed-Regular.ttf"),
+    ] {
+        if directory.join("HearClear-fonts").join(file).is_file() {
+            choices.push(family.into());
+            fonts.remove(&family.to_lowercase());
+        }
+    }
+    fonts.remove(&DEFAULT_FONT_FAMILY.to_lowercase());
+    for name in PREFERRED_FONTS {
+        choices.extend(fonts.remove(&name.to_lowercase()));
+    }
+    choices.extend(fonts.into_values());
+    choices
+}
 
 pub(super) struct StylesPage {
     controls: Vec<HWND>,
@@ -303,6 +369,7 @@ pub(super) struct StylesPage {
     displays: [HWND; 4],
     offsets: [HWND; 4],
     fonts: [HWND; Module::ALL.len()],
+    spacing: [HWND; Module::ALL.len()],
     lyrics_mode: HWND,
     police_display: HWND,
     police_feed: HWND,
@@ -320,11 +387,15 @@ impl StylesPage {
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
         form.label([20, 64, 98, 22], "区域")?;
-        form.label([120, 64, 204, 22], "字体")?;
+        form.label([120, 64, 148, 22], "字体")?;
+        form.label([278, 64, 66, 22], "字间距")?;
         form.label([346, 64, 105, 22], "显示语言")?;
         form.label([457, 64, 84, 22], "同步（ms）")?;
 
         let mut fonts = [0; Module::ALL.len()];
+        let mut spacing = [0; Module::ALL.len()];
+        let installed = installed_fonts(parent, directory);
+        let font_names: Vec<_> = installed.iter().map(String::as_str).collect();
         let mut displays = [0; 4];
         let mut offsets = [0; 4];
         let names = ["电台与播客", "音乐歌词", "路人对白", "警频播报", "警情卡"];
@@ -332,7 +403,9 @@ impl StylesPage {
             let style = styles.blocks.get(block);
             let y = 92 + i as i32 * 37;
             form.label([20, y + 4, 98, 24], names[i])?;
-            fonts[i] = form.font_combo([120, y, 204, 174], style.font_family.as_deref())?;
+            fonts[i] =
+                form.font_combo([120, y, 148, 235], style.font_family.as_deref(), &font_names)?;
+            spacing[i] = form.edit([278, y, 56, 24], &style.letter_spacing.to_string())?;
             if let Some(&channel) = Channel::ALL.get(i) {
                 let style = styles.channel(channel);
                 displays[i] = form.combo(
@@ -350,7 +423,7 @@ impl StylesPage {
         }
         form.label(
             [20, 287, 521, 20],
-            "可选择字体或输入已安装的字体名。字号和颜色在「配色与前缀」调整。",
+            "自动字体按中英文选用，也可选系统字体。字间距 −2 至 12 px。",
         )?;
         form.label(
             [20, 311, 521, 20],
@@ -366,8 +439,12 @@ impl StylesPage {
         form.label([20, 386, 95, 24], "警频模式")?;
         let police_display = form.combo(
             [120, 382, 421, 96],
-            &["只显示语音播报", "语音播报＋警情卡"],
-            usize::from(styles.police_display == PoliceDisplay::RadioAndCard),
+            &["只显示语音播报", "语音播报＋警情卡", "只显示警情卡"],
+            match styles.police_display {
+                PoliceDisplay::RadioOnly => 0,
+                PoliceDisplay::RadioAndCard => 1,
+                PoliceDisplay::CardOnly => 2,
+            },
         )?;
         form.label([20, 424, 95, 24], "警情条数")?;
         let police_feed = form.combo(
@@ -381,6 +458,7 @@ impl StylesPage {
             displays,
             offsets,
             fonts,
+            spacing,
             lyrics_mode,
             police_display,
             police_feed,
@@ -405,24 +483,32 @@ impl StylesPage {
         } else {
             PoliceFeedMode::Latest
         };
+        styles.police_display = match current(self.police_display) {
+            0 => PoliceDisplay::RadioOnly,
+            2 => PoliceDisplay::CardOnly,
+            _ => PoliceDisplay::RadioAndCard,
+        };
         for (i, module) in Module::ALL.into_iter().enumerate() {
             let block = styles.blocks.get_mut(module);
             let name = entered(self.fonts[i]);
             let name = name.trim();
-            block.font_family = if name.is_empty()
-                || name == FONT_OPTIONS[0]
-                || (name == DEFAULT_FONT_FAMILY && block.font_family.is_none())
-            {
+            block.font_family = if name.is_empty() || name == AUTO_FONT_FAMILY || name == "默认字体" {
                 None
             } else {
                 Some(name.into())
             };
+            if let Ok(value) = parse_spacing(&entered(self.spacing[i])) {
+                block.letter_spacing = value;
+            }
         }
         styles
     }
 
     pub fn values(&self) -> Result<SubtitleStyles> {
         let styles = self.preview_values();
+        for control in self.spacing {
+            parse_spacing(&entered(control))?;
+        }
         let mut blocks = [styles.radio, styles.music, styles.npc, styles.police];
         for (i, style) in blocks.iter_mut().enumerate() {
             style.display = match current(self.displays[i]) {
@@ -441,12 +527,7 @@ impl StylesPage {
                 })?;
         }
         let [radio, music, npc, police] = blocks;
-        let police_display = if current(self.police_display) == 0 {
-            PoliceDisplay::RadioOnly
-        } else {
-            PoliceDisplay::RadioAndCard
-        };
-        Ok(SubtitleStyles { radio, music, npc, police, police_display, ..styles })
+        Ok(SubtitleStyles { radio, music, npc, police, ..styles })
     }
 
     pub fn refresh_defaults(&self, display: Display) {
@@ -462,10 +543,13 @@ impl StylesPage {
                 SendMessageW(control, CB_SETCURSEL, selected, 0);
             }
         }
-        for control in self.fonts {
+        for (control, spacing) in self.fonts.into_iter().zip(self.spacing) {
             let family = entered(control);
-            if family.trim().is_empty() || family == FONT_OPTIONS[0] {
-                set_text(control, DEFAULT_FONT_FAMILY);
+            if family.trim().is_empty() || family == "默认字体" {
+                set_text(control, AUTO_FONT_FAMILY);
+            }
+            if entered(spacing).trim().is_empty() {
+                set_text(spacing, "0");
             }
         }
     }
@@ -473,6 +557,18 @@ impl StylesPage {
     pub fn remember_saved_values(&mut self, styles: &SubtitleStyles) {
         self.original.clone_from(styles);
     }
+}
+
+fn parse_spacing(value: &str) -> Result<i32> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(0);
+    }
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|number| LETTER_SPACING_RANGE.contains(number))
+        .ok_or_else(|| "字间距请输入 -2 到 12 之间的整数。".into())
 }
 
 pub(super) struct AppearancePage {
@@ -751,16 +847,22 @@ impl Form {
         Ok(hwnd)
     }
 
-    fn font_combo(&mut self, bounds: [i32; 4], family: Option<&str>) -> Result<HWND> {
+    fn font_combo(
+        &mut self,
+        bounds: [i32; 4],
+        family: Option<&str>,
+        options: &[&str],
+    ) -> Result<HWND> {
         let control = self.add(
             w!("COMBOBOX"),
-            WS_TABSTOP | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
             bounds,
             0,
             "",
         )?;
         unsafe { SendMessageW(control, CB_LIMITTEXT, 31, 0) };
-        Self::populate_combo(control, &FONT_OPTIONS, 1)?;
+        unsafe { SendMessageW(control, CB_SETDROPPEDWIDTH, 260, 0) };
+        Self::populate_combo(control, options, 0)?;
         if let Some(family) = family {
             set_text(control, family);
         }
@@ -1009,6 +1111,15 @@ mod tests {
             }
             let initial = Settings { bottom_margin: 0.125, ..Settings::default() };
             let form = Preferences::create(parent, module, &initial, &directory)?;
+            let styles = StylesPage::create(parent, module, &initial, &directory)?;
+            assert!(styles.spacing.into_iter().all(|input| entered(input) == "0"));
+            set_text(styles.spacing[0], "4");
+            assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 4);
+            assert_eq!(styles.values()?.blocks.lyrics.letter_spacing, 0);
+            set_text(styles.spacing[0], "13");
+            assert!(styles.values().is_err());
+            set_text(styles.spacing[0], "");
+            assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 0);
             let mut appearance = AppearancePage::create(parent, module, &initial, &directory)?;
             assert_eq!(
                 appearance.rows[0].map(entered),

@@ -1,7 +1,8 @@
 //! Reusable premultiplied BGRA surface for the click-through HUD.
 
-use crate::{Result, DEFAULT_FONT_FAMILY};
-use std::{collections::HashMap, ffi::c_void, mem::size_of, ptr::null_mut};
+use super::font_render;
+use crate::{Result, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY};
+use std::{collections::HashMap, ffi::c_void, mem::size_of, ptr::null_mut, rc::Rc};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
     Graphics::Gdi::*,
@@ -191,8 +192,11 @@ pub struct Surface {
     height: i32,
     canvas: Bitmap,
     mask: Bitmap,
-    fonts: HashMap<(i32, bool, FontFace), HFONT>,
+    fonts: HashMap<(i32, bool, bool, String), HFONT>,
     font_family: String,
+    letter_spacing: i32,
+    italic: bool,
+    text_engine: Option<Rc<font_render::Engine>>,
 }
 
 impl Surface {
@@ -209,7 +213,10 @@ impl Surface {
             canvas,
             mask,
             fonts: HashMap::new(),
-            font_family: DEFAULT_FONT_FAMILY.into(),
+            font_family: AUTO_FONT_FAMILY.into(),
+            letter_spacing: 0,
+            italic: false,
+            text_engine: font_render::engine(),
         })
     }
 
@@ -232,44 +239,95 @@ impl Surface {
         }
     }
 
+    pub fn set_letter_spacing(&mut self, spacing: i32) {
+        self.letter_spacing = spacing;
+        unsafe { SetTextCharacterExtra(self.mask.dc, spacing) };
+    }
+
+    pub fn with_original<T>(&mut self, render: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.italic, true);
+        let result = render(self);
+        self.italic = previous;
+        result
+    }
+
     fn clear_fonts(&mut self) {
         for (_, font) in self.fonts.drain().filter(|&(_, font)| font != 0) {
             unsafe { DeleteObject(font) };
         }
     }
 
-    fn font(&mut self, size: i32, bold: bool, face: FontFace) -> HFONT {
+    fn style(&self, size: i32, bold: bool, face: FontFace) -> font_render::Style<'_> {
         let family = match face {
             FontFace::Subtitle => self.font_family.as_str(),
-            FontFace::Symbol => "Segoe UI Symbol",
+            FontFace::Symbol => font_render::SYMBOL_FAMILY,
         };
-        *self.fonts.entry((size, bold, face)).or_insert_with(|| unsafe {
-            let family: Vec<_> = family.encode_utf16().chain(Some(0)).collect();
-            CreateFontW(
-                -size,
-                0,
-                0,
-                0,
-                if bold { FW_SEMIBOLD } else { FW_NORMAL } as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                ANTIALIASED_QUALITY as u32,
-                DEFAULT_PITCH as u32,
-                family.as_ptr(),
-            )
-        })
+        font_render::Style {
+            family,
+            size,
+            bold,
+            italic: self.italic && face == FontFace::Subtitle,
+            spacing: if face == FontFace::Subtitle {
+                self.letter_spacing
+            } else {
+                0
+            },
+        }
+    }
+
+    fn fallback_font(&mut self, text: &[u16], size: i32, bold: bool, face: FontFace) -> HFONT {
+        let style = self.style(size, bold, face);
+        let east_asian = font_render::has_east_asian_text(text);
+        let family = if style.family == AUTO_FONT_FAMILY {
+            if east_asian {
+                DEFAULT_FONT_FAMILY
+            } else {
+                "Segoe UI"
+            }
+        } else {
+            style.family
+        };
+        let italic = style.italic && !east_asian;
+        *self
+            .fonts
+            .entry((size, bold, italic, family.into()))
+            .or_insert_with_key(|(_, _, _, family)| unsafe {
+                let family: Vec<_> = family.encode_utf16().chain(Some(0)).collect();
+                CreateFontW(
+                    -size,
+                    0,
+                    0,
+                    0,
+                    if bold { FW_SEMIBOLD } else { FW_NORMAL } as i32,
+                    u32::from(italic),
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32,
+                    ANTIALIASED_QUALITY as u32,
+                    DEFAULT_PITCH as u32,
+                    family.as_ptr(),
+                )
+            })
     }
 
     pub fn measure(&mut self, text: &[u16], width: i32, size: i32, bold: bool, flags: u32) -> i32 {
         if text.is_empty() || width < 1 {
             return 0;
         }
+        if let Some(height) = self.text_engine.as_ref().and_then(|engine| {
+            engine.measure(
+                text,
+                width,
+                self.style(size, bold, FontFace::Subtitle),
+                flags,
+            )
+        }) {
+            return height;
+        }
         let dc = self.mask.dc;
-        let font = self.font(size, bold, FontFace::Subtitle);
+        let font = self.fallback_font(text, size, bold, FontFace::Subtitle);
         let old = unsafe { SelectObject(dc, font) };
         let mut bounds = rect([0, 0, width, 0]);
         let height = unsafe {
@@ -301,13 +359,53 @@ impl Surface {
     }
 
     pub fn text_width(&mut self, text: &[u16], size: i32, bold: bool) -> i32 {
-        let font = self.font(size, bold, FontFace::Subtitle);
+        self.measure_width(text, size, bold, FontFace::Subtitle)
+    }
+
+    fn measure_width(&mut self, text: &[u16], size: i32, bold: bool, face: FontFace) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        if let Some(width) = self
+            .text_engine
+            .as_ref()
+            .and_then(|engine| engine.width(text, self.style(size, bold, face)))
+        {
+            return width;
+        }
+        let font = self.fallback_font(text, size, bold, face);
         self.width_in_font(text, font)
     }
 
     fn fitted_units(&mut self, text: &[u16], width: i32, size: i32, bold: bool) -> usize {
+        if text.is_empty() || width <= 0 {
+            return 0;
+        }
+        if let Some(units) = self
+            .text_engine
+            .as_ref()
+            .and_then(|engine| engine.fit(text, width, self.style(size, bold, FontFace::Subtitle)))
+        {
+            return units;
+        }
         let dc = self.mask.dc;
-        let font = self.font(size, bold, FontFace::Subtitle);
+        let font = self.fallback_font(text, size, bold, FontFace::Subtitle);
+        if unsafe { GetTextCharacterExtra(dc) } != 0 {
+            let (mut first, mut last) = (0, text.len());
+            while first < last {
+                let middle = first + (last - first).div_ceil(2);
+                let extra_unit = usize::from(
+                    text.get(middle)
+                        .is_some_and(|unit| (0xdc00..=0xdfff).contains(unit)),
+                );
+                if self.width_in_font(&text[..middle + extra_unit], font) <= width {
+                    first = middle;
+                } else {
+                    last = middle - 1;
+                }
+            }
+            return first;
+        }
         let mut extent = SIZE { cx: 0, cy: 0 };
         let mut fit = 0;
         unsafe {
@@ -337,31 +435,70 @@ impl Surface {
         flags: u32,
         color: [u8; 4],
     ) {
-        let font = self.font(size, bold, FontFace::Subtitle);
-        self.draw_text(text, bounds, size, font, flags, color);
+        self.draw_text(
+            text,
+            bounds,
+            size,
+            bold,
+            FontFace::Subtitle,
+            flags,
+            color,
+            None,
+        );
+    }
+
+    pub fn lyric_text(
+        &mut self,
+        text: &[u16],
+        bounds: [i32; 4],
+        size: i32,
+        bold: bool,
+        flags: u32,
+        color: [u8; 4],
+        progress: Option<u8>,
+    ) {
+        self.draw_text(
+            text,
+            bounds,
+            size,
+            bold,
+            FontFace::Subtitle,
+            flags,
+            color,
+            progress,
+        );
     }
 
     pub fn music_note_width(&mut self, size: i32) -> i32 {
         if size < 1 {
             return 0;
         }
-        let font = self.font(size, false, FontFace::Symbol);
-        self.width_in_font(&['♫' as u16], font).max(1)
+        let extra = self.letter_spacing;
+        self.set_letter_spacing(0);
+        let width = self
+            .measure_width(&['♫' as u16], size, false, FontFace::Symbol)
+            .max(1);
+        self.set_letter_spacing(extra);
+        width
     }
 
     pub fn music_note(&mut self, bounds: [i32; 4], size: i32, color: [u8; 4]) {
         if size < 1 || color[3] == 0 {
             return;
         }
-        let font = self.font(size, false, FontFace::Symbol);
+        let extra = self.letter_spacing;
+        self.set_letter_spacing(0);
         self.draw_text(
             &['♫' as u16],
             bounds,
             size,
-            font,
+            false,
+            FontFace::Symbol,
             CENTER | SINGLE | DT_VCENTER,
             color,
+            None,
         );
+        self.set_letter_spacing(extra);
     }
 
     fn draw_text(
@@ -369,14 +506,17 @@ impl Surface {
         text: &[u16],
         bounds: [i32; 4],
         size: i32,
-        font: HFONT,
+        bold: bool,
+        face: FontFace,
         flags: u32,
         [b, g, r, opacity]: [u8; 4],
+        progress: Option<u8>,
     ) {
         if opacity == 0 || text.is_empty() || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return;
         }
-        let radius = (size / 16).clamp(1, 3);
+        let outline = (size as f32 * 0.052).clamp(0.8, 2.6);
+        let radius = outline.ceil() as i32;
         let left = (bounds[0] - radius).max(0);
         let top = (bounds[1] - radius).max(0);
         let right = (bounds[2] + radius).min(self.width);
@@ -385,22 +525,26 @@ impl Surface {
             return;
         }
         let dc = self.mask.dc;
-        let old = unsafe { SelectObject(dc, font) };
-        let clear = rect([left, top, right, bottom]);
-        let mut target = rect(bounds);
-        unsafe {
-            FillRect(dc, &clear, GetStockObject(BLACK_BRUSH));
-            DrawTextW(
-                dc,
-                text.as_ptr(),
-                text.len() as i32,
-                &mut target,
-                flags | TEXT_FLAGS,
-            );
-            if old != 0 {
-                SelectObject(dc, old);
-            }
-        }
+        let dirty = [left, top, right, bottom];
+        let line_height = self
+            .text_engine
+            .as_ref()
+            .and_then(|engine| {
+                engine.mask(dc, dirty, bounds, text, self.style(size, bold, face), flags)
+            })
+            .unwrap_or_else(|| {
+                let font = self.fallback_font(text, size, bold, face);
+                self.gdi_mask(dc, dirty, bounds, text, font, flags)
+            });
+        let line_height = if flags & SINGLE != 0 {
+            bounds[3] - bounds[1]
+        } else {
+            line_height
+        };
+        let lines = ((bounds[3] - bounds[1] + line_height - 1) / line_height).max(1);
+        let close = ((outline + 0.5 - 1.414).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let edge = ((outline + 0.5 - radius as f32).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let near = ((outline - 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
         let source = self.mask.pixels();
         let pixels = self.canvas.pixels_mut();
         let canvas_width = self.width as usize;
@@ -411,23 +555,44 @@ impl Surface {
             source[y as usize * canvas_width + x as usize][0]
         };
         for y in top..bottom {
+            let cut = progress.map_or(right, |progress| {
+                let line = ((y - bounds[1]) / line_height).clamp(0, lines - 1);
+                let amount = (i32::from(progress) * lines - line * 100).clamp(0, 100);
+                bounds[0] + (bounds[2] - bounds[0]) * amount / 100
+            });
             for x in left..right {
                 let fill = sample(x, y);
-                let ring = fill
-                    .max(sample(x - radius, y))
-                    .max(sample(x + radius, y))
-                    .max(sample(x, y - radius))
-                    .max(sample(x, y + radius))
-                    .max(sample(x - 1, y - 1))
-                    .max(sample(x + 1, y - 1))
-                    .max(sample(x - 1, y + 1))
-                    .max(sample(x + 1, y + 1));
+                let mut ring = fill
+                    .max(premultiply(sample(x - 1, y), near))
+                    .max(premultiply(sample(x + 1, y), near))
+                    .max(premultiply(sample(x, y - 1), near))
+                    .max(premultiply(sample(x, y + 1), near))
+                    .max(premultiply(sample(x - radius, y), edge))
+                    .max(premultiply(sample(x + radius, y), edge))
+                    .max(premultiply(sample(x, y - radius), edge))
+                    .max(premultiply(sample(x, y + radius), edge))
+                    .max(premultiply(sample(x - 1, y - 1), close))
+                    .max(premultiply(sample(x + 1, y - 1), close))
+                    .max(premultiply(sample(x - 1, y + 1), close))
+                    .max(premultiply(sample(x + 1, y + 1), close));
+                if radius > 2 {
+                    ring = ring
+                        .max(sample(x - 2, y))
+                        .max(sample(x + 2, y))
+                        .max(sample(x, y - 2))
+                        .max(sample(x, y + 2));
+                }
                 if ring == 0 {
                     continue;
                 }
                 let shade = (u16::from(ring - fill) * 9 / 255) as u8;
                 let ink = [b, g, r].map(|c| premultiply(c, fill) + shade);
                 let off = y as usize * canvas_width + x as usize;
+                let opacity = if x < cut {
+                    opacity
+                } else {
+                    premultiply(opacity, 174)
+                };
                 blend(
                     &mut pixels[off],
                     [
@@ -439,6 +604,35 @@ impl Surface {
                 );
             }
         }
+    }
+
+    fn gdi_mask(
+        &self,
+        dc: HDC,
+        dirty: [i32; 4],
+        bounds: [i32; 4],
+        text: &[u16],
+        font: HFONT,
+        flags: u32,
+    ) -> i32 {
+        let mut target = rect(bounds);
+        let mut metrics: TEXTMETRICW = unsafe { std::mem::zeroed() };
+        unsafe {
+            let previous = SelectObject(dc, font);
+            FillRect(dc, &rect(dirty), GetStockObject(BLACK_BRUSH));
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                text.len() as i32,
+                &mut target,
+                flags | TEXT_FLAGS,
+            );
+            GetTextMetricsW(dc, &mut metrics);
+            if previous != 0 {
+                SelectObject(dc, previous);
+            }
+        }
+        metrics.tmHeight.max(1)
     }
 
     pub fn icon(
@@ -547,6 +741,40 @@ impl Surface {
                 ULW_ALPHA,
             ) != 0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_text_produces_a_grayscale_mask_and_respects_character_spacing() -> Result<()> {
+        font_render::initialize_hud_fonts(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+        let mut surface = Surface::new(280, 56)?;
+        let words: Vec<_> = "路人 ABC：前方有车".encode_utf16().collect();
+        let engine = surface
+            .text_engine
+            .clone()
+            .ok_or("DirectWrite did not initialize")?;
+        let normal = engine
+            .width(&words, surface.style(22, false, FontFace::Subtitle))
+            .ok_or("Could not measure a mixed line")?;
+        surface.set_letter_spacing(3);
+        let style = surface.style(22, false, FontFace::Subtitle);
+        assert!(engine.width(&words, style).unwrap() > normal);
+        assert!(engine.fit(&words, normal / 2, style).unwrap() < words.len());
+        let rect = [0, 0, 280, 56];
+        assert!(engine
+            .mask(surface.mask.dc, rect, rect, &words, style, LEFT | SINGLE)
+            .is_some());
+        let pixels = surface.mask.pixels();
+        assert!(pixels.iter().any(|pixel| pixel[0] > 200));
+        assert!(pixels.iter().any(|pixel| (1..=199).contains(&pixel[0])));
+        assert!(pixels
+            .iter()
+            .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]));
+        Ok(())
     }
 }
 

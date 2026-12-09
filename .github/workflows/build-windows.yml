@@ -60,7 +60,7 @@ jobs:
           Copy-Item -Path "$release/hearclear.dll" -Destination (Join-Path $package 'HearClear.dll')
           Copy-Item -Path "$release/hearclear-setup.exe" -Destination (Join-Path $package 'HearClear-Setup.exe')
           Copy-Item -Path 'hearclear.example.json', 'hud-layout.example.json', 'README.md', 'LICENSE', 'THIRD_PARTY.md' -Destination $package
-          Copy-Item -Path 'licenses' -Destination $package -Recurse
+          Copy-Item -Path 'licenses', 'HearClear-fonts' -Destination $package -Recurse
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v7
@@ -98,6 +98,8 @@ jobs:
           test -s "$notes"
           test -f package/HearClear.dll
           test -f package/HearClear-Setup.exe
+          test -f package/HearClear-fonts/SourceHanSansSC-Regular.otf
+          test -f package/HearClear-fonts/RobotoCondensed-Italic.ttf
           (cd package && zip -q -r "../$asset" .)
           gh release create "$RELEASE_TAG" "$asset" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest \

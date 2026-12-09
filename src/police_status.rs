@@ -1,5 +1,7 @@
 //! Project verified GameSub radio metadata onto the in-game status card.
 
+mod metadata;
+
 use crate::{sqlite::Db, Result};
 use serde_json::Value;
 use std::{
@@ -9,19 +11,30 @@ use std::{
 
 const CARD_LIFE: f64 = 35.0;
 const FOLLOWUP_LIFE: f64 = 12.0;
+const ACTIVITY_LIFE: f64 = 10.0;
+const FACT_HISTORY: f64 = 90.0;
+const REPORT_LIMIT: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     pub heading: String,
+    pub heading_age: Option<u32>,
     pub fields: Vec<CardField>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CardFieldKind {
     Event,
+    Phase,
+    Visual,
+    Search,
     Location,
     Mobility,
+    Suspects,
     Appearance,
+    Clothing,
+    Threat,
+    Tracker,
     Support,
 }
 
@@ -29,6 +42,7 @@ pub enum CardFieldKind {
 pub struct CardField {
     pub kind: CardFieldKind,
     pub value: String,
+    pub age: Option<u32>,
 }
 
 pub struct Catalog {
@@ -181,48 +195,45 @@ impl Report {
             if !rules.is_empty() && rules.iter().all(|r| *r == "dispatch: all units stand down") {
                 return Some(Self::standdown("各单位撤回"));
             }
-            // Older metadata rows carry verified native associations without UI effects.
-            if annotation.is_null() || !reviewed {
+            // Legacy archives can store complete native events with no direct UI effect.
+            // Only explicit, unambiguous native rules are projected in that case.
+            if annotation.is_null()
+                || !reviewed
+                || (annotation["ui_relevance"] == "update"
+                    && annotation["effects"].as_array().is_none_or(Vec::is_empty)
+                    && annotation["conditional_effects"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty))
+            {
                 report.native_facts(&rules, confirmed);
             }
         }
         if reviewed && annotation["ui_relevance"] == "update" {
-            for item in annotation["effects"].as_array().into_iter().flatten() {
-                let operation = item["operation"].as_str().unwrap_or("set");
-                let Some(target) = item["target"].as_str() else {
-                    continue;
-                };
-                if !matches!(
-                    target,
-                    "visual"
-                        | "wantedPhase"
-                        | "search"
-                        | "location"
-                        | "mobility"
-                        | "appearance"
-                        | "deployment"
-                        | "majorEvent"
-                        | "clear"
-                ) || !matches!(operation, "set" | "replace" | "clear")
-                    || matches!(
-                        item["qualifiers"]["time_scope"].as_str(),
-                        Some("historical" | "future")
-                    )
-                {
-                    continue;
-                }
-                // Location reports can be tentative; the card labels them as reports.
-                let values = item["values"]
-                    .as_object()
+            report
+                .facts
+                .extend(metadata::reviewed_facts(doc, annotation));
+            if native {
+                let rules: Vec<_> = doc["confirmed"]["grammar_expansions"]
+                    .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|(key, value)| clean(value).map(|v| (key.clone(), v)))
+                    .filter_map(|rule| rule["native_rule_name"].as_str())
                     .collect();
-                report.facts.push(Fact {
-                    target: target.into(),
-                    operation: operation.into(),
-                    values,
-                });
+                if let Some(level) = rules
+                    .first()
+                    .and_then(|rule| wanted_level(rule))
+                    .filter(|level| rules.iter().all(|rule| wanted_level(rule) == Some(*level)))
+                {
+                    for fact in report
+                        .facts
+                        .iter_mut()
+                        .filter(|fact| fact.target == "wantedPhase")
+                    {
+                        fact.values
+                            .entry("level".into())
+                            .or_insert_with(|| level.to_string());
+                    }
+                }
             }
         }
         Some(report)
@@ -236,6 +247,16 @@ impl Report {
         let context = confirmed["speech_context_name"]
             .as_str()
             .unwrap_or_default();
+        let mut add = |target: &str, operation: &str, values: &[(&str, &str)]| {
+            self.facts.push(Fact {
+                target: target.into(),
+                operation: operation.into(),
+                values: values
+                    .iter()
+                    .map(|&(key, value)| (key.into(), value.into()))
+                    .collect(),
+            });
+        };
         let state = if rule.starts_with("dispatch: transition from wanted to heat ") {
             "heat"
         } else if rule.starts_with("dispatch: transition from heat to wanted ")
@@ -256,20 +277,102 @@ impl Report {
             ""
         };
         if !state.is_empty() {
-            self.facts.push(Fact {
-                target: "wantedPhase".into(),
-                operation: "set".into(),
-                values: BTreeMap::from([("state".into(), state.into())]),
-            });
+            let level = wanted_level(rule)
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            add("wantedPhase", "set", &[("state", state), ("level", &level)]);
         }
-        if rule == "dispatch: officer down" {
-            self.facts.push(Fact {
-                target: "majorEvent".into(),
-                operation: "set".into(),
-                values: BTreeMap::from([("kind".into(), "officer_down".into())]),
-            });
+        match rule {
+            "dispatch: officer down" => add("majorEvent", "set", &[("kind", "officer_down")]),
+            "dispatch: lost tracker ping" => add("tracker", "set", &[("state", "lost")]),
+            "dispatch: regained tracker ping" => add("tracker", "set", &[("state", "restored")]),
+            "dispatch: ping from super tracker" => add("tracker", "set", &[("state", "active")]),
+            "dispatch: suspect may be armed" => {
+                add(
+                    "threat",
+                    "set",
+                    &[("certainty", "suspected"), ("armed", "true")],
+                );
+            }
+            "dispatch: suspect confirmed armed"
+            | "dispatch: suspect armed and dangerous"
+            | "dispatch: suspects armed and dangerous" => {
+                add(
+                    "threat",
+                    "set",
+                    &[("certainty", "confirmed"), ("armed", "true")],
+                );
+            }
+            "dispatch: suspect confirmed heavily armed" => {
+                add(
+                    "threat",
+                    "set",
+                    &[("certainty", "confirmed"), ("label", "重武装嫌疑人")],
+                );
+            }
+            "dispatch: suspects have split up" => add("suspects", "set", &[("state", "split")]),
+            "dispatch: suspect known - jason duval"
+            | "dispatch: suspect known with priors - jason duval" => {
+                add(
+                    "appearance",
+                    "set",
+                    &[
+                        ("subjectId", "jason_duval"),
+                        ("name", "杰森"),
+                        ("identityConfirmed", "true"),
+                    ],
+                );
+            }
+            "dispatch: suspect known - lucia caminos"
+            | "dispatch: suspect known with priors - lucia caminos" => {
+                add(
+                    "appearance",
+                    "set",
+                    &[
+                        ("subjectId", "lucia_caminos"),
+                        ("name", "露西娅"),
+                        ("identityConfirmed", "true"),
+                    ],
+                );
+            }
+            "dispatch: air unit not available" => {
+                add(
+                    "deployment",
+                    "set",
+                    &[("unit", "空中单位"), ("stage", "unavailable")],
+                );
+            }
+            "dispatch: air unit return to base" => {
+                add(
+                    "deployment",
+                    "set",
+                    &[
+                        ("unit", "空中单位"),
+                        ("stage", "ordered"),
+                        ("action", "return_to_base"),
+                    ],
+                );
+            }
+            "dispatch: suspect on foot" | "commentary: suspect on foot" => {
+                add("mobility", "replace", &[("mode", "foot")]);
+            }
+            _ => {}
+        }
+        if rule.starts_with("commentary: update found suspect in a new look ")
+            || rule.starts_with("dispatch: singular suspect description")
+        {
+            self.facts.extend(metadata::native_clothing(confirmed));
         }
     }
+}
+
+fn wanted_level(rule: &str) -> Option<u8> {
+    let suffix = rule
+        .strip_prefix("dispatch: transition from wanted to heat ")
+        .or_else(|| rule.strip_prefix("dispatch: transition from heat to wanted "))?;
+    let (level, unit) = suffix.split_once(' ')?;
+    let level: u8 = level.parse().ok()?;
+    (matches!(unit, "star" | "stars") && (1..=6).contains(&level)).then_some(level)
 }
 
 fn clean(value: &Value) -> Option<String> {
@@ -287,39 +390,155 @@ fn clean(value: &Value) -> Option<String> {
 #[derive(Default)]
 pub struct Status {
     recent: VecDeque<(String, f64)>,
-    fields: BTreeMap<(String, String), KnownField>,
-    terminal: Option<&'static str>,
-    updated: Option<f64>,
-    last_event: f64,
-    pursuit_boundary: Option<f64>,
+    reports: Vec<(f64, Report)>,
+    facts: Intelligence,
+    last_activity: Option<f64>,
 }
 
 #[derive(Default)]
+struct Intelligence {
+    fields: BTreeMap<FieldKey, KnownField>,
+    terminal: Option<(&'static str, f64)>,
+    updated: Option<f64>,
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct FieldKey {
+    target: String,
+    subject: String,
+    detail: String,
+}
+
 struct KnownField {
     values: BTreeMap<String, String>,
     observed_at: f64,
 }
 
+fn subject_id(id: &str) -> &str {
+    match id {
+        "unassigned" | "unknown" | "unattributed" => "",
+        "suspect" => "suspect_single",
+        "first" => "suspect_a",
+        "second" => "suspect_b",
+        "third" => "suspect_c",
+        _ => id,
+    }
+}
+
+fn location_role(role: &str) -> Option<&'static str> {
+    match role {
+        "suspect_destination" | "destination" | "intended_destination" => Some("destination"),
+        "unit_destination"
+        | "police_destination"
+        | "deployment_destination"
+        | "support_destination"
+        | "search_area"
+        | "police_search_area"
+        | "roadblock_site"
+        | "business_lockdown_area"
+        | "unit_area"
+        | "police_operating_area"
+        | "unit_search_area"
+        | "unit_response_area"
+        | "perimeter_area"
+        | "road_closure"
+        | "roadblock_location"
+        | "verification_area"
+        | "unit_position"
+        | "unit_location"
+        | "police_position" => Some("deployment"),
+        "incident"
+        | "incident_site"
+        | "last_reported_incident_site"
+        | "possible_incident_site"
+        | "alarm_site" => Some("incident"),
+        ""
+        | "reported"
+        | "observed"
+        | "last_seen"
+        | "last_sighting"
+        | "last_reported"
+        | "possible_sighting"
+        | "possible_vicinity"
+        | "recorded_sighting"
+        | "last_reported_vicinity"
+        | "nearby"
+        | "last_seen_generic_site"
+        | "possible_presence"
+        | "outside"
+        | "beyond"
+        | "suspect_at_large_area"
+        | "camera_sighting"
+        | "entered_area"
+        | "reported_inside"
+        | "caller_reported"
+        | "relative_position"
+        | "possible_location"
+        | "suspect_travel_direction"
+        | "lane"
+        | "route" => Some("known"),
+        _ => None,
+    }
+}
+
+impl Fact {
+    fn value(&self, name: &str) -> &str {
+        self.values
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    fn key(&self) -> Option<FieldKey> {
+        let subject = match self.target.as_str() {
+            "deployment" => self.value("unit"),
+            _ => subject_id(self.value("subjectId")),
+        };
+        let detail = match self.target.as_str() {
+            "location" => location_role(self.value("role"))?,
+            "clothing" => self.value("part"),
+            "appearance" => self.value("attribute"),
+            "visual" => self.value("observerId"),
+            "tracker" => self.value("trackerId"),
+            "deployment" => match self.value("instanceScope") {
+                "single_unspecified" | "multiple_subset" => self.value("instanceScope"),
+                _ => "",
+            },
+            _ => "",
+        };
+        Some(FieldKey {
+            target: self.target.clone(),
+            subject: subject.into(),
+            detail: detail.into(),
+        })
+    }
+
+    fn is_terminal(&self) -> bool {
+        let whole_clear = self.target == "clear"
+            && (self.value("all") == "true"
+                || self
+                    .value("scope")
+                    .split('|')
+                    .any(|scope| matches!(scope, "all" | "pursuit" | "all_police_hud")));
+        whole_clear
+            || (self.target == "wantedPhase"
+                && matches!(self.value("state"), "standdown" | "inactive")
+                && self.value("timeScope") != "future"
+                && self.value("evidenceCertainty") != "possible")
+    }
+}
+
 impl Status {
     pub fn observe(
         &mut self,
-        catalog: &Catalog,
+        catalog: Option<&Catalog>,
         id: &str,
         onset: f64,
         now: f64,
         aliases: impl FnOnce() -> Result<Vec<String>>,
     ) -> Result<()> {
-        while self
-            .recent
-            .front()
-            .is_some_and(|(_, time)| now - time > CARD_LIFE * 2.0)
-        {
-            self.recent.pop_front();
-        }
-        if self
-            .pursuit_boundary
-            .is_some_and(|boundary| onset <= boundary)
-            || onset + 0.15 < self.last_event
+        self.recent.retain(|(_, time)| now - time < FACT_HISTORY);
+        if now - onset >= FACT_HISTORY
             || self
                 .recent
                 .iter()
@@ -328,9 +547,13 @@ impl Status {
             return Ok(());
         }
         self.recent.push_back((id.to_string(), onset));
-        if self.recent.len() > 128 {
+        if self.recent.len() > REPORT_LIMIT {
             self.recent.pop_front();
         }
+        self.last_activity = Some(now);
+        let Some(catalog) = catalog else {
+            return Ok(());
+        };
         let Some(report) = catalog.resolve(&aliases()?)? else {
             return Ok(());
         };
@@ -342,133 +565,405 @@ impl Status {
         if report.facts.is_empty() && report.terminal.is_none() {
             return;
         }
-        if self.updated.is_some_and(|time| now - time > CARD_LIFE) {
-            self.clear();
+        self.reports.retain(|(time, _)| now - time < FACT_HISTORY);
+        let index = self.reports.partition_point(|(time, _)| *time <= onset);
+        self.reports.insert(index, (onset, report));
+        if self.reports.len() > REPORT_LIMIT {
+            self.reports.remove(0);
         }
+        // Recognition may finish out of order when several units are speaking.
+        // Replay bounded recent reports so each field follows the audio timeline.
+        self.facts = Intelligence::default();
+        for (time, report) in &self.reports {
+            self.facts.apply(report, *time);
+        }
+    }
+
+    pub fn card(&self, now: f64) -> Option<Card> {
+        self.facts.card(now).or_else(|| {
+            let time = self.last_activity?;
+            (now - time < ACTIVITY_LIFE).then(|| Card {
+                heading: "收到警频通报".into(),
+                heading_age: None,
+                fields: Vec::new(),
+            })
+        })
+    }
+}
+
+impl Intelligence {
+    fn apply(&mut self, report: &Report, onset: f64) {
         let terminal = report.terminal.or_else(|| {
             report
                 .facts
                 .iter()
-                .any(|fact| {
-                    fact.target == "clear"
-                        || (matches!(fact.target.as_str(), "wantedPhase" | "search")
-                            && matches!(
-                                fact.values.get("state").map(String::as_str),
-                                Some("standdown" | "inactive")
-                            ))
-                })
+                .any(Fact::is_terminal)
                 .then_some("各单位撤回")
         });
-        self.last_event = onset.max(self.last_event);
         if let Some(label) = terminal {
-            self.clear();
-            self.terminal = Some(label);
-            self.pursuit_boundary = Some(onset);
-        } else {
-            self.terminal = None;
-            for fact in report.facts {
-                let subject = fact
-                    .values
-                    .get("subjectId")
-                    .or_else(|| fact.values.get("unit"))
-                    .cloned()
-                    .unwrap_or_default();
-                let key = (fact.target, subject);
-                match fact.operation.as_str() {
-                    "clear" => {
-                        if key.1.is_empty() {
-                            self.fields.retain(|(target, _), _| *target != key.0);
-                        } else {
-                            self.fields.remove(&key);
-                        }
+            self.fields.clear();
+            self.terminal = Some((label, onset));
+            self.updated = Some(onset);
+            return;
+        }
+        for fact in &report.facts {
+            if self.apply_fact(fact, onset) {
+                self.terminal = None;
+                self.updated = Some(onset);
+            }
+        }
+    }
+
+    fn apply_fact(&mut self, fact: &Fact, onset: f64) -> bool {
+        if fact.target == "clear" || fact.operation == "clear" {
+            return self.clear_fact(fact);
+        }
+        let Some(mut key) = fact.key() else {
+            return false;
+        };
+        let state = fact.value("state");
+        let time = fact.value("timeScope");
+        let possible = fact.value("evidenceCertainty") == "possible";
+        if time == "future"
+            && ((fact.target == "location" && key.detail != "destination")
+                || (fact.target == "deployment"
+                    && !matches!(
+                        fact.value("stage"),
+                        "requested" | "ordered" | "authorized" | "expected"
+                    ))
+                || (fact.target == "search" && !matches!(state, "requested" | "ordered")))
+            || (time == "historical"
+                && matches!(
+                    fact.target.as_str(),
+                    "wantedPhase" | "visual" | "search" | "deployment" | "tracker" | "suspects"
+                ))
+            || (possible && fact.target == "wantedPhase")
+        {
+            return false;
+        }
+        if key.target == "deployment" {
+            let stage = fact.value("stage");
+            if key.subject.is_empty() || (stage == "reported" && key.detail.is_empty()) {
+                return false;
+            }
+            if matches!(stage, "requested" | "ordered" | "authorized" | "expected")
+                && key.detail.is_empty()
+            {
+                key.detail = "plan".into();
+            }
+        }
+        let previous = self.fields.get(&key);
+        if previous.is_some_and(|old| {
+            let value = |key: &str| old.values.get(key).map(String::as_str);
+            time == "historical"
+                || (possible
+                    && (value("evidenceCertainty") == Some("asserted")
+                        || value("certainty") == Some("confirmed")
+                        || value("identityConfirmed") == Some("true")))
+                || (key.target == "threat"
+                    && value("certainty") == Some("confirmed")
+                    && fact.value("certainty") == "suspected")
+                || (key.target == "visual"
+                    && matches!(state, "reported" | "suspected")
+                    && matches!(value("state"), Some("visual" | "regained" | "lost")))
+                || (key.target == "suspects"
+                    && state == "multiple"
+                    && matches!(value("state"), Some("identified" | "split")))
+        }) {
+            return false;
+        }
+
+        let changed_vehicle = key.target == "mobility"
+            && (fact.operation == "replace"
+                || matches!(fact.value("mode"), "foot" | "on_foot")
+                || previous.is_some_and(|old| {
+                    old.observed_at < onset && {
+                        ["modelKey", "model", "mode"].into_iter().any(|name| {
+                            let new = fact.value(name);
+                            !new.is_empty()
+                                && new != "vehicle"
+                                && old
+                                    .values
+                                    .get(name)
+                                    .is_some_and(|old| old != new && old != "vehicle")
+                        })
                     }
-                    _ => {
-                        let field = self.fields.entry(key).or_default();
-                        if fact.operation == "replace" {
-                            field.values.clear();
-                        }
-                        field.values.extend(fact.values);
-                        field.observed_at = onset;
+                }));
+        let changed_place = key.target == "location"
+            && previous.is_some_and(|old| {
+                ["place", "placeLabelEn"].into_iter().any(|name| {
+                    let new = fact.value(name);
+                    !new.is_empty() && old.values.get(name).is_some_and(|old| old != new)
+                })
+            });
+        let replaced_garment = key.target == "clothing"
+            && (fact.value("replacement") == "true"
+                || previous.is_some_and(|old| {
+                    let new = garment_type(&fact.values);
+                    !new.is_empty() && garment_type(&old.values) != new
+                }));
+        let mut values = if fact.operation == "replace"
+            || changed_vehicle
+            || changed_place
+            || replaced_garment
+        {
+            BTreeMap::new()
+        } else {
+            previous.map_or_else(BTreeMap::new, |old| old.values.clone())
+        };
+        values.extend(fact.values.clone());
+        if key.target == "location"
+            && fact.value("place").is_empty()
+            && fact.value("placeLabelEn").is_empty()
+        {
+            if let Some(source) = previous.and_then(|old| old.values.get("source")) {
+                values.insert("source".into(), source.clone());
+            }
+        }
+        if key.target == "visual" && possible && matches!(state, "visual" | "regained") {
+            values.insert("state".into(), "suspected".into());
+        }
+        if key.target == "appearance" && possible && fact.value("identityConfirmed") == "true" {
+            values.remove("identityConfirmed");
+            values.insert("identityCandidate".into(), "true".into());
+        }
+        if field_text(&key, &values).is_none() {
+            return false;
+        }
+        if (key.target == "wantedPhase" && state == "heat")
+            || (key.target == "visual" && state == "lost" && fact.value("observerScope") == "all")
+        {
+            self.fields.retain(|field, previous| {
+                field.target != "visual" || previous.observed_at >= onset
+            });
+        }
+        if changed_vehicle && time != "historical" {
+            self.fields.retain(|field, value| {
+                field.target != "tracker"
+                    || field.subject != key.subject
+                    || value.observed_at == onset
+                    || matches!(
+                        value.values.get("trackedObject").map(String::as_str),
+                        Some("person" | "suspect")
+                    )
+            });
+        }
+        if replaced_garment && key.detail == "fullBody" {
+            self.fields.retain(|field, _| {
+                field.target != "clothing"
+                    || field.subject != key.subject
+                    || !matches!(field.detail.as_str(), "top" | "bottom")
+            });
+        }
+        if key.target == "clothing" && key.subject.is_empty() {
+            self.fields.retain(|field, value| {
+                field.target != "clothing"
+                    || !field.subject.is_empty()
+                    || value.observed_at == onset
+            });
+        }
+        if key.target == "deployment" && key.detail.is_empty() {
+            self.fields.retain(|field, _| {
+                field.target != "deployment"
+                    || field.subject != key.subject
+                    || field.detail != "plan"
+            });
+        }
+        self.fields.insert(
+            key,
+            KnownField {
+                values,
+                observed_at: onset,
+            },
+        );
+        true
+    }
+
+    fn clear_fact(&mut self, fact: &Fact) -> bool {
+        let Some(key) = fact.key() else { return false };
+        let scopes = fact.value("scope");
+        if fact.value("reference").starts_with("speaker_") {
+            return false;
+        }
+        let mut changed = false;
+        self.fields.retain(|field, stored| {
+            let scope = |target| {
+                if scopes.is_empty() {
+                    key.target == target
+                } else {
+                    scopes.split('|').any(|scope| scope == target)
+                }
+            };
+            let candidate_visual = field.target == "visual"
+                && (scope("suspected_visual") || scope("visual.candidate_match"))
+                && matches!(
+                    stored.values.get("state").map(String::as_str),
+                    Some("reported" | "suspected")
+                );
+            let detail = fact.target == "location" && fact.value("role").is_empty()
+                || key.detail.is_empty()
+                || field.detail == key.detail;
+            let item = fact.value("removedItemKey");
+            let item = if item.is_empty() {
+                fact.value("removedItem")
+            } else {
+                item
+            };
+            let scoped = scope(field.target.as_str()) && detail;
+            let remove = (scoped || candidate_visual)
+                && (key.subject.is_empty() && fact.value("subjectId").is_empty()
+                    || field.subject == key.subject)
+                && (item.is_empty()
+                    || ["type", "typeKey"].into_iter().any(|name| {
+                        stored.values.get(name).is_some_and(|value| {
+                            metadata::bare(value).to_lowercase()
+                                == metadata::bare(item).to_lowercase()
+                        })
+                    }));
+            changed |= remove;
+            !remove
+        });
+        for (scope, name) in [
+            ("appearance.name", "name"),
+            ("appearance.identityConfirmed", "identityConfirmed"),
+        ] {
+            if scopes.split('|').any(|part| part == scope) {
+                for (field, stored) in &mut self.fields {
+                    if field.target == "appearance" && field.subject == key.subject {
+                        changed |= stored.values.remove(name).is_some();
                     }
                 }
             }
         }
-        self.updated = Some(now);
+        changed
     }
 
-    fn clear(&mut self) {
-        self.fields.clear();
-        self.terminal = None;
-    }
-
-    pub fn card(&self, now: f64) -> Option<Card> {
-        let age = now - self.updated?;
-        if let Some(label) = self.terminal {
-            return (age < FOLLOWUP_LIFE).then(|| Card {
-                heading: label.into(),
-                fields: Vec::new(),
-            });
+    fn card(&self, now: f64) -> Option<Card> {
+        let age = self.updated.map_or(f64::INFINITY, |time| now - time);
+        if let Some((label, time)) = self.terminal {
+            if age < FOLLOWUP_LIFE {
+                return Some(Card {
+                    heading: label.into(),
+                    heading_age: Some(age_seconds(now, time)),
+                    fields: Vec::new(),
+                });
+            }
         }
         if age >= CARD_LIFE {
             return None;
         }
-        let phase = self
+        let entries: Vec<_> = self
             .fields
             .iter()
-            .filter(|((target, _), _)| {
-                matches!(target.as_str(), "visual" | "wantedPhase" | "search")
+            .filter(|(_, value)| now - value.observed_at < FACT_HISTORY)
+            .filter_map(|(key, field)| {
+                field_text(key, &field.values).map(|text| (key, field, text))
             })
-            .filter_map(|((target, _), field)| {
-                field_text(target, &field.values)
-                    .map(|text| (field.observed_at, target == "visual", text))
+            .collect();
+        let phase = entries
+            .iter()
+            .filter(|(key, _, _)| {
+                matches!(key.target.as_str(), "wantedPhase" | "visual" | "search")
             })
-            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-            .map(|(_, _, text)| text);
-        let mut fields = Vec::new();
-        for (target, kind) in [
-            ("majorEvent", CardFieldKind::Event),
-            ("mobility", CardFieldKind::Mobility),
-            ("location", CardFieldKind::Location),
-            ("appearance", CardFieldKind::Appearance),
-            ("deployment", CardFieldKind::Support),
-        ] {
-            let mut entries: Vec<_> = self
-                .fields
-                .iter()
-                .filter(|((key, _), _)| key == target)
-                .filter_map(|(_, field)| {
-                    field_text(target, &field.values).map(|value| (field.observed_at, value))
-                })
-                .collect();
-            entries.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let limit = if matches!(kind, CardFieldKind::Appearance | CardFieldKind::Support) {
-                3
-            } else {
-                1
-            };
-            let mut count = 0;
-            for (_, value) in entries {
-                let field = CardField { kind, value };
-                if !fields.contains(&field) {
-                    fields.push(field);
-                    count += 1;
-                    if count == limit {
-                        break;
+            .max_by(|(a, a_field, _), (b, b_field, _)| {
+                let rank = |key: &FieldKey, field: &KnownField| match key.target.as_str() {
+                    "visual"
+                        if matches!(
+                            field.values.get("state").map(String::as_str),
+                            Some("visual" | "regained")
+                        ) =>
+                    {
+                        2
                     }
-                }
-            }
-        }
+                    "wantedPhase" => 1,
+                    _ => 0,
+                };
+                rank(a, a_field)
+                    .cmp(&rank(b, b_field))
+                    .then_with(|| a_field.observed_at.total_cmp(&b_field.observed_at))
+            });
+        let mut fields: Vec<_> = entries
+            .iter()
+            .filter(|(key, _, _)| phase.is_none_or(|(title, _, _)| title != key))
+            .filter_map(|(key, field, value)| {
+                let kind = match key.target.as_str() {
+                    "majorEvent" => CardFieldKind::Event,
+                    "visual" => CardFieldKind::Visual,
+                    "wantedPhase" => CardFieldKind::Phase,
+                    "search" => CardFieldKind::Search,
+                    "mobility" => CardFieldKind::Mobility,
+                    "location" => CardFieldKind::Location,
+                    "suspects" => CardFieldKind::Suspects,
+                    "appearance" => CardFieldKind::Appearance,
+                    "clothing" => CardFieldKind::Clothing,
+                    "threat" => CardFieldKind::Threat,
+                    "tracker" => CardFieldKind::Tracker,
+                    "deployment" => CardFieldKind::Support,
+                    _ => return None,
+                };
+                let person = match key.subject.as_str() {
+                    "suspect_a" => "嫌疑人 A",
+                    "suspect_b" => "嫌疑人 B",
+                    "suspect_c" => "嫌疑人 C",
+                    subject
+                        if !subject.is_empty()
+                            && key.target != "appearance"
+                            && key.target != "deployment" =>
+                    {
+                        self.fields
+                            .get(&FieldKey {
+                                target: "appearance".into(),
+                                subject: subject.into(),
+                                detail: String::new(),
+                            })
+                            .and_then(|person| {
+                                (person.values.get("identityConfirmed").map(String::as_str)
+                                    == Some("true"))
+                                .then(|| person.values.get("name").map(String::as_str))
+                                .flatten()
+                            })
+                            .unwrap_or_default()
+                    }
+                    _ => "",
+                };
+                let value = if person.is_empty() {
+                    value.clone()
+                } else {
+                    format!("{person} · {value}")
+                };
+                Some(CardField {
+                    kind,
+                    value,
+                    age: Some(age_seconds(now, field.observed_at)),
+                })
+            })
+            .collect();
+        fields.sort_by_key(|field| (field.kind as u8, field.age));
         if phase.is_none() && fields.is_empty() {
             return None;
         }
         Some(Card {
-            heading: phase.unwrap_or_else(|| "警情动态".into()),
+            heading: phase.map_or_else(|| "警情动态".into(), |(_, _, text)| text.clone()),
+            heading_age: phase.map(|(_, field, _)| age_seconds(now, field.observed_at)),
             fields,
         })
     }
 }
 
-fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String> {
+fn age_seconds(now: f64, time: f64) -> u32 {
+    let seconds = (now - time).max(0.0) as u32;
+    seconds / 5 * 5
+}
+
+fn garment_type(values: &BTreeMap<String, String>) -> &str {
+    values
+        .get("typeKey")
+        .or_else(|| values.get("type"))
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
+fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<String> {
     let value = |key: &str| values.get(key).map(String::as_str);
     let join = |keys: &[&str]| {
         let mut fields = Vec::new();
@@ -481,10 +976,36 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
         }
         (!fields.is_empty()).then(|| fields.join(" · "))
     };
-    let label = match target {
-        "location" => return join(&["place", "direction"]).or_else(|| join(&["placeLabelEn"])),
+    let label = match key.target.as_str() {
+        "location" => {
+            let location = join(&["place", "direction"]).or_else(|| join(&["placeLabelEn"]))?;
+            let role = match key.detail.as_str() {
+                "destination" => "预计目的地",
+                "deployment" => "警力部署点",
+                "incident" => "事发地",
+                _ if value("timeScope") == Some("historical") => "早前位置",
+                _ if value("evidenceCertainty") == Some("possible") => "疑似位置",
+                _ => "",
+            };
+            let source = match value("source").or_else(|| value("sourceType")) {
+                Some("officer" | "police" | "unit") => "警员",
+                Some("witness" | "caller") => "目击者",
+                Some("cctv" | "camera") => "监控",
+                Some("tracker" | "gps") => "追踪器",
+                Some("dispatch" | "dispatcher") => "调度中心",
+                Some("unknown" | "unspecified" | "") | None => "",
+                Some(label) => label,
+            };
+            return Some(
+                [role, &location, source]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            );
+        }
         "mobility" => {
-            return join(&["colorLabel", "model", "vehicleClass"]).or_else(|| {
+            return join(&["colorLabel", "model", "vehicleClass", "description"]).or_else(|| {
                 Some(
                     match value("mode")? {
                         "foot" | "on_foot" => "徒步",
@@ -494,6 +1015,8 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
                         "boat" => "船只",
                         "aircraft" | "airborne" => "空中",
                         "swimming" => "游泳",
+                        "parachute" | "parachuting" => "跳伞",
+                        "train" => "列车",
                         _ => return None,
                     }
                     .into(),
@@ -501,43 +1024,194 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
             })
         }
         "appearance" => {
-            return if value("attribute").is_some() {
-                join(&["name", "description", "marking"])
-            } else {
-                join(&["name", "demographics", "gender", "build", "marking"])
+            let mut appearance = join(&[
+                "name",
+                "description",
+                "demographics",
+                "gender",
+                "build",
+                "marking",
+            ]);
+            if value("dyeMarked") == Some("true") && value("marking").is_none() {
+                appearance = Some(
+                    appearance
+                        .map_or_else(|| "染料标记".into(), |text| format!("{text} · 染料标记")),
+                );
             }
+            let identity = if value("identityConfirmed") == Some("true") {
+                "身份已确认"
+            } else if value("identityCandidate") == Some("true") {
+                "疑似身份"
+            } else if value("known") == Some("true") {
+                "已知外貌"
+            } else {
+                ""
+            };
+            return match (appearance, identity) {
+                (Some(text), "") => Some(text),
+                (Some(text), identity) => Some(format!("{identity} · {text}")),
+                (None, "") => None,
+                (None, identity) => Some(identity.into()),
+            };
+        }
+        "clothing" => {
+            let part = match key.detail.as_str() {
+                "headgear" => "头饰",
+                "top" => "上装",
+                "bottom" => "下装",
+                "fullBody" => "连身装",
+                _ => "",
+            };
+            let text = join(&["colorLabel", "type"]).or_else(|| join(&["description", "label"]))?;
+            return Some(if part.is_empty() {
+                text
+            } else {
+                format!("{part} · {text}")
+            });
+        }
+        "threat" => {
+            let level = match (value("certainty"), value("evidenceCertainty")) {
+                (_, Some("possible")) | (Some("suspected"), _) => "疑似",
+                (Some("confirmed"), _) => "已确认",
+                _ => "",
+            };
+            let detail = join(&["label", "weapon", "weaponLabel", "description"]).or_else(
+                || match value("armed") {
+                    Some("true") => Some("持械".into()),
+                    Some("false") => Some("未发现武器".into()),
+                    _ if !level.is_empty() => Some("威胁通报".into()),
+                    _ => None,
+                },
+            )?;
+            let detail = if value("subjectScope") == Some("shooter") {
+                format!("射手身份未明 · {detail}")
+            } else {
+                detail
+            };
+            return Some(if level.is_empty() || detail.starts_with(level) {
+                detail
+            } else {
+                format!("{level} · {detail}")
+            });
+        }
+        "tracker" => {
+            let state = match value("state") {
+                Some("lost") => "信号丢失",
+                Some("restored") => "信号恢复",
+                Some("active") => "信号正常",
+                _ if value("active") == Some("true") => "追踪器活跃",
+                _ if value("active") == Some("false") => "信号不可用",
+                _ => "",
+            };
+            let object = match value("trackedObject") {
+                Some("person" | "suspect") => "人物",
+                Some("vehicle" | "car") => "载具",
+                _ => "",
+            };
+            let location = if value("hasNewLocation") == Some("true") {
+                "有新定位"
+            } else {
+                ""
+            };
+            let note = value("label").unwrap_or_default();
+            let fields = [object, state, location, note];
+            let text = fields
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            return (!text.is_empty()).then_some(text);
+        }
+        "suspects" => {
+            let status = match value("state") {
+                Some("identified") if value("evidenceCertainty") == Some("possible") => {
+                    "疑似确认身份"
+                }
+                Some("identified") => "身份已确认",
+                Some("multiple") => "多名嫌疑人",
+                Some("split") => "嫌疑人已分散",
+                _ => "",
+            };
+            let note = join(&["label", "name", "names", "group", "groups"])
+                .map(|text| text.replace('|', "、"))
+                .unwrap_or_default();
+            let count = value("count")
+                .and_then(|count| count.parse::<u8>().ok())
+                .filter(|count| *count > 0)
+                .map(|count| format!("{count} 人"))
+                .unwrap_or_default();
+            let text = [status, &count, &note]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            return (!text.is_empty()).then_some(text);
         }
         "deployment" => {
-            if matches!(
-                value("stage"),
-                Some("withdrawn" | "unavailable" | "returning")
-            ) {
-                return None;
-            }
             let unit = value("unitLabel").or_else(|| value("unit"))?;
             let stage = match value("stage")? {
-                "requested" | "ordered" | "authorized" | "assigned" | "en_route" | "responding" => {
-                    "在途"
-                }
-                "arrived" | "on_scene" | "deployed" | "set" => "已到位",
+                "requested" => "请求支援",
+                "ordered" => "已下令",
+                "authorized" => "已批准",
+                "expected" => "预计到场",
+                "dispatched" | "assigned" => "已派遣",
+                "en_route" | "responding" => "在途",
+                "arriving" => "即将到场",
+                "arrived" | "on_scene" => "已到场",
+                "deploying" => "部署中",
+                "deployed" | "set" => "已部署",
+                "withdrawing" => "撤离中",
+                "withdrawn" => "已撤离",
+                "returning" => "返航中",
+                "refueling" => "补给中",
+                "unavailable" => "暂不可用",
+                "reported" if !key.detail.is_empty() => "通报",
                 _ => return None,
             };
-            return Some(format!("{unit} · {stage}"));
+            let detail = value("label").filter(|text| *text != unit && *text != stage);
+            let stage = if key.detail == "plan" {
+                match value("action") {
+                    Some("return_to_base") => "奉命返航",
+                    Some("stand_down") => "奉命撤回",
+                    _ => detail.unwrap_or(stage),
+                }
+            } else {
+                stage
+            };
+            return Some(
+                [
+                    Some(unit),
+                    Some(stage),
+                    detail.filter(|text| *text != stage),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · "),
+            );
         }
         "majorEvent" => match value("kind")? {
             "officer_down" => "警员倒地",
             "officer_injured" => "警员受伤",
             "officer_killed" => "警员阵亡",
+            "radio_report" | "unit_report" => value("label").unwrap_or("警情通报"),
             _ => return None,
         },
-        "wantedPhase" => match value("state")? {
-            "reported" => "收到报警",
-            "responding" => "正在响应",
-            "pursuit" => "正在追捕",
-            "visual_lost" => "失去目视",
-            "heat" => "区域警戒",
-            _ => return None,
-        },
+        "wantedPhase" => {
+            let phase = match value("state")? {
+                "reported" => "收到报警",
+                "responding" => "正在响应",
+                "pursuit" => "正在追捕",
+                "visual_lost" => "失去目视",
+                "heat" => "区域警戒",
+                _ => return None,
+            };
+            let level = value("level")
+                .or_else(|| value("stars"))
+                .and_then(|level| level.parse::<u8>().ok())
+                .filter(|level| (1..=6).contains(level));
+            return Some(level.map_or_else(|| phase.into(), |n| format!("{phase} · {n} 星")));
+        }
         "visual" => match value("state")? {
             "visual" => "目视发现",
             "regained" => "恢复目视",
@@ -547,8 +1221,10 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
             _ => return None,
         },
         "search" => match value("state")? {
-            "active" | "ordered" => "正在搜寻",
+            "active" => "正在搜寻",
+            "ordered" => "已下令搜寻",
             "requested" => "请求搜寻",
+            "standdown" => "搜寻已停止",
             _ => return None,
         },
         _ => return None,
@@ -560,6 +1236,217 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn reviewed(effects: Value) -> Report {
+        Report::from_document(&json!({
+            "category": "dispatch_central",
+            "ui_annotation": {
+                "review_status": "accepted",
+                "review_policy": "single_agent",
+                "reviewers": ["reviewer"],
+                "ui_relevance": "update",
+                "effects": effects
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn displays_distinct_suspects_clothing_threat_location_tracker_and_support() {
+        let mut status = Status::default();
+        status.apply(reviewed(json!([
+            {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+            {"target":"visual","values":{"state":"lost"}},
+            {"target":"search","values":{"state":"active"}},
+            {"target":"suspects","values":{"state":"split","count":2,"groups":["北路","南路"]}},
+            {"target":"appearance","values":{"subjectId":"first","identityConfirmed":true,"name":"甲","attributes":{"hair":{"description":"短发"}}}},
+            {"target":"clothing","values":{"subjectId":"first","parts":{"headgear":{"type":"帽子","colorLabel":"灰色"},"top":"夹克"}}},
+            {"target":"clothing","values":{"subjectId":"second","parts":{"bottom":"长裤"}}},
+            {"target":"threat","values":{"subjectId":"second","certainty":"confirmed","armed":true}},
+            {"target":"location","values":{"place":"北桥","role":"last_seen"},"qualifiers":{"evidence_source":"witness","certainty":"possible"}},
+            {"target":"location","values":{"place":"西门","role":"police_search_area"},"qualifiers":{"evidence_source":"officer"}},
+            {"target":"tracker","values":{"state":"lost","active":false,"trackedObject":"vehicle"}},
+            {"target":"deployment","values":{"unit":"空中一号","stage":"returning"}},
+            {"target":"deployment","values":{"unit":"地面二组","stage":"withdrawn"}}
+        ])), 10.0, 10.3);
+        let card = status.card(16.0).unwrap();
+        assert_eq!(card.heading, "正在追捕 · 3 星");
+        assert_eq!(card.heading_age, Some(5));
+        for (kind, text) in [
+            (CardFieldKind::Visual, "失去目视"),
+            (CardFieldKind::Search, "正在搜寻"),
+            (CardFieldKind::Suspects, "嫌疑人已分散 · 2 人 · 北路、南路"),
+            (CardFieldKind::Appearance, "嫌疑人 A · 身份已确认 · 甲"),
+            (CardFieldKind::Appearance, "嫌疑人 A · 短发"),
+            (CardFieldKind::Clothing, "嫌疑人 A · 头饰 · 灰色 · 帽子"),
+            (CardFieldKind::Clothing, "嫌疑人 B · 下装 · 长裤"),
+            (CardFieldKind::Threat, "嫌疑人 B · 已确认 · 持械"),
+            (CardFieldKind::Location, "疑似位置 · 北桥 · 目击者"),
+            (CardFieldKind::Location, "警力部署点 · 西门 · 警员"),
+            (CardFieldKind::Tracker, "载具 · 信号丢失"),
+            (CardFieldKind::Support, "空中一号 · 返航中"),
+            (CardFieldKind::Support, "地面二组 · 已撤离"),
+        ] {
+            assert!(
+                card.fields
+                    .iter()
+                    .any(|field| field.kind == kind && field.value == text),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn replays_late_facts_without_reviving_discarded_clothing_or_vehicle_tracking() {
+        let mut status = Status::default();
+        status.apply(reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"轿车"}},
+            {"target":"tracker","values":{"trackerId":"car","state":"active","trackedObject":"vehicle"}},
+            {"target":"tracker","values":{"trackerId":"person","state":"restored","trackedObject":"person"}},
+            {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket"},"bottom":"长裤"}}},
+            {"target":"deployment","values":{"unit":"空中一号","stage":"on_scene"}}
+        ])), 10.0, 10.0);
+        status.apply(reviewed(json!([
+            {"target":"mobility","operation":"replace","values":{"mode":"foot"}},
+            {"target":"clothing","operation":"clear","values":{"subjectId":"first","parts":["top"],"removedItemKey":"jacket"}},
+            {"target":"deployment","values":{"unit":"空中一号","stage":"ordered","action":"return_to_base"},"qualifiers":{"time_scope":"future"}}
+        ])), 20.0, 20.0);
+        status.apply(reviewed(json!([
+            {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket","colorLabel":"红色"}}}},
+            {"target":"location","values":{"place":"北桥","role":"observed"},"qualifiers":{"evidence_source":"officer"}}
+        ])), 14.0, 22.0);
+        let card = status.card(23.0).unwrap();
+        let has = |text: &str, age| {
+            card.fields
+                .iter()
+                .any(|field| field.value.contains(text) && field.age == Some(age))
+        };
+        assert!(has("徒步", 0));
+        assert!(has("人物 · 信号恢复", 10));
+        assert!(has("长裤", 10));
+        assert!(has("北桥 · 警员", 5));
+        assert!(has("空中一号 · 已到场", 10));
+        assert!(has("空中一号 · 奉命返航", 0));
+        assert!(!card
+            .fields
+            .iter()
+            .any(|field| field.value.contains("夹克") || field.value.contains("载具")));
+    }
+
+    #[test]
+    fn verified_slots_resolve_nested_clothing_and_conditional_effects() {
+        let report = Report::from_document(&json!({
+            "category":"dispatch_central",
+            "confirmed":{
+                "utterance_en":"A first suspect has a blue coat.",
+                "parameters":[
+                    {"slot_name":"first suspect clothing", "value_basis":"verified_original_grammar_expansion",
+                        "children":[{"slot_name":"clothing top type","value_en":"coat","value_zh":"大衣"}]},
+                    {"slot_name":"a clothing colors","value_basis":"verified_original_grammar_expansion","value_en":"a blue","value_zh":"蓝色"},
+                    {"slot_name":"area","value_basis":"exact_resource_text_native_grammar_match","value_en":"Northside","value_zh":"北区"},
+                    {"slot_name":"area","value_basis":"unverified_guess","value_en":"Southside","value_zh":"南区"}
+                ]
+            },
+            "ui_annotation":{
+                "review_status":"accepted","review_policy":"single_agent","reviewers":["reviewer"],"ui_relevance":"update",
+                "effects":[{"target":"clothing","operation":"extract_native_clothing"}],
+                "conditional_effects":[{"when":{"slot_equals":{"slot":"area","values":["northside"]}},
+                    "effects":[{"target":"location","values":{"place":{"slot":"area"}}}]}]
+            }
+        })).unwrap();
+        let mut status = Status::default();
+        status.apply(report, 2.0, 2.0);
+        let card = status.card(2.0).unwrap();
+        assert!(card
+            .fields
+            .iter()
+            .any(|field| field.value == "嫌疑人 A · 上装 · 蓝色 · 大衣"));
+        assert!(card.fields.iter().any(|field| field.value == "北区"));
+    }
+
+    #[test]
+    fn older_catalog_requires_matching_reviewed_branch_for_contextual_fact() {
+        let mut doc = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "native_rule_hashes":["abc123"],
+                "grammar_expansions":[{"native_rule_name":"commentary: suspect armed with rpg"}]
+            },
+            "ui_annotation":{
+                "schema_version":1,"review_status":"accepted","review_policy":"single_agent",
+                "reviewers":["reviewer"],"review_refs":["native:archive:abc123:0"],
+                "ui_relevance":"update","effects":[],
+                "contextual_effects":[
+                    {"target":"threat","values":{"label":"重武器","certainty":"confirmed"}},
+                    {"target":"location","values":{"place":"无关联片段"}}
+                ]
+            }
+        });
+        let report = Report::from_document(&doc).unwrap();
+        assert_eq!(report.facts.len(), 1);
+        assert_eq!(report.facts[0].target, "threat");
+        doc["ui_annotation"]["review_refs"] = json!(["native:archive:wrong:0"]);
+        assert!(Report::from_document(&doc).unwrap().facts.is_empty());
+    }
+
+    #[test]
+    fn individual_retractions_and_contacts_do_not_clear_the_whole_pursuit() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","observerId":"air_1"}},
+                {"target":"visual","values":{"state":"visual","observerId":"ground_1"}},
+                {"target":"threat","values":{"certainty":"confirmed","armed":true}},
+                {"target":"tracker","values":{"state":"active"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"lost","observerId":"ground_1"}},
+                {"target":"clear","operation":"clear","values":{"scope":["threat"]}}
+            ])),
+            15.0,
+            16.0,
+        );
+        let card = status.card(16.0).unwrap();
+        assert_eq!(card.heading, "目视发现");
+        assert!(card
+            .fields
+            .iter()
+            .any(|field| field.kind == CardFieldKind::Tracker));
+        assert!(!card
+            .fields
+            .iter()
+            .any(|field| field.kind == CardFieldKind::Threat));
+        status.apply(Report::standdown("追捕已结束"), 20.0, 20.0);
+        status.apply(
+            reviewed(json!([
+                {"target":"tracker","values":{"state":"restored"}}
+            ])),
+            19.0,
+            22.0,
+        );
+        let card = status.card(22.0).unwrap();
+        assert_eq!(card.heading, "追捕已结束");
+        assert!(card.fields.is_empty());
+    }
+
+    #[test]
+    fn confirmed_audio_sustains_activity_without_overwriting_known_status() -> Result<()> {
+        let mut status = Status::default();
+        status.observe(None, "unknown-report", 1.0, 1.2, || unreachable!())?;
+        assert_eq!(status.card(1.2).unwrap().heading, "收到警频通报");
+        assert!(status.card(12.0).is_none());
+
+        status.apply(Report::standdown("各单位撤回"), 13.0, 13.1);
+        status.observe(None, "another-report", 22.0, 22.2, || unreachable!())?;
+        assert_eq!(status.card(23.0).unwrap().heading, "各单位撤回");
+        assert_eq!(status.card(26.0).unwrap().heading, "收到警频通报");
+        Ok(())
+    }
 
     #[test]
     fn status_card_uses_structured_facts_without_repeating_dispatch_text() {
@@ -596,7 +1483,8 @@ mod tests {
             card.fields,
             [CardField {
                 kind: CardFieldKind::Location,
-                value: "旧码头".into()
+                value: "旧码头".into(),
+                age: Some(0),
             }]
         );
     }

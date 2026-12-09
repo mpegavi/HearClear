@@ -8,6 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
     sync::Arc,
@@ -119,6 +120,8 @@ pub struct Cue {
 pub struct Caption {
     pub audio_id: String,
     pub cue: Cue,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub podcast: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +138,7 @@ pub struct Lyrics {
     pub index: usize,
     pub active: bool,
     pub show_neighbors: bool,
+    pub progress: Option<u8>,
 }
 
 impl PartialEq for Lyrics {
@@ -143,6 +147,7 @@ impl PartialEq for Lyrics {
             && self.index == other.index
             && self.active == other.active
             && self.show_neighbors == other.show_neighbors
+            && self.progress == other.progress
     }
 }
 
@@ -150,6 +155,7 @@ struct Playable {
     track: i64,
     cues: Arc<[Cue]>,
     song: Option<Arc<Song>>,
+    podcast: bool,
 }
 
 pub fn resource_present(root: &Path, channel: Channel) -> Result<bool> {
@@ -163,6 +169,7 @@ struct Match {
     observed_at: f64,
     waveform: bool,
     alternate: bool,
+    continuation: bool,
 }
 
 impl Match {
@@ -179,6 +186,7 @@ pub struct Radio {
     cached: Option<Playable>,
     channel: Channel,
     last_music_position: Option<f64>,
+    last_caption_position: Option<f64>,
     shown: Option<Caption>,
     continuing: bool,
     attempted_windows: u64,
@@ -241,23 +249,20 @@ impl Police {
     }
 
     fn observe(&mut self, library: &Library, matched: Match) {
-        if !matched.waveform {
-            return;
-        }
-        if let Some(catalog) = &self.catalog {
-            let audio_id = &library.tracks[&matched.track].id;
-            let onset = matched.observed_at - matched.position;
-            if let Err(error) =
-                self.status
-                    .observe(catalog, audio_id, onset, matched.observed_at, || {
-                        library.aliases(audio_id)
-                    })
-            {
-                if !self.catalog_error_reported {
-                    self.notices
-                        .push(format!("Police status lookup failed: {error}"));
-                    self.catalog_error_reported = true;
-                }
+        let audio_id = &library.tracks[&matched.track].id;
+        let onset = matched.observed_at - matched.position;
+        let result = self.status.observe(
+            self.catalog.as_ref(),
+            audio_id,
+            onset,
+            matched.observed_at,
+            || library.aliases(audio_id),
+        );
+        if let Err(error) = result {
+            if !self.catalog_error_reported {
+                self.notices
+                    .push(format!("Police status lookup failed: {error}"));
+                self.catalog_error_reported = true;
             }
         }
     }
@@ -279,6 +284,7 @@ impl Radio {
             cached: None,
             channel,
             last_music_position: None,
+            last_caption_position: None,
             shown: None,
             continuing: false,
             attempted_windows: 0,
@@ -302,11 +308,17 @@ impl Radio {
         }
         let config = &self.library.config;
         let frames = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
+        let (warmup, retry) = if self.channel == Channel::Music {
+            (config.warmup, config.interval)
+        } else {
+            (config.warmup.min(0.85), config.interval.min(0.30))
+        };
         Ok(Stream {
-            warmup: frames(config.warmup),
+            warmup: frames(warmup),
             interval: frames(config.interval),
+            retry: frames(retry),
             limit: frames(config.window),
-            until_query: frames(config.warmup),
+            until_query: frames(warmup),
             radio: self,
             rate,
             samples: VecDeque::new(),
@@ -360,7 +372,7 @@ impl Radio {
                 self.pending = None;
                 self.locked = Some(Match { waveform: old.waveform || matched.waveform, ..matched });
                 self.continuing = true;
-                if let Some(police) = &mut self.police {
+                if let Some(police) = self.police.as_mut().filter(|_| !matched.continuation) {
                     police.observe(&self.library, matched);
                 }
                 return Ok(());
@@ -415,10 +427,13 @@ impl Radio {
                         track: matched.track,
                         cues,
                         song,
+                        podcast: self.channel == Channel::Radio
+                            && self.library.is_podcast(matched.track).unwrap_or(false),
                     });
                 }
                 self.locked = Some(matched);
                 self.last_music_position = None;
+                self.last_caption_position = None;
                 self.continuing = true;
                 self.pending = None;
                 self.shown = None;
@@ -433,9 +448,8 @@ impl Radio {
         }) {
             self.pending = None;
         }
-        self.continuing = self.channel != Channel::Music && self.locked.is_some_and(|locked| {
-            (locked.waveform || self.pending.is_none()) && time - locked.observed_at <= coast
-        });
+        self.continuing = self.channel != Channel::Music
+            && self.locked.is_some_and(|locked| time - locked.observed_at <= coast);
         Ok(())
     }
 
@@ -444,27 +458,35 @@ impl Radio {
     }
 
     fn probe(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
-        let raw = self.probe_pass(samples, samples, time, false)?;
+        let waveform = OnceCell::new();
+        let raw = self.probe_pass(samples, samples, &waveform, time, false)?;
         let can_verify = self.library.config.rate as usize == police_waveform::RATE
             && self.police.as_ref().is_some_and(|police| police.bank.is_some());
         if can_verify && raw.is_none_or(|matched| !matched.waveform) {
             let speech = police_waveform::bandpass(samples);
-            if let Some(verified) = self.probe_pass(&speech, samples, time, true)? {
+            if let Some(verified) = self.probe_pass(&speech, samples, &waveform, time, true)? {
                 return Ok(Some(verified));
             }
         }
-        if raw.is_some() || !matches!(self.channel, Channel::Radio | Channel::Npc) {
+        if raw.is_some_and(|matched| !matched.continuation)
+            || !matches!(self.channel, Channel::Radio | Channel::Npc) {
             return Ok(raw);
         }
         let alternate = speech_band(samples, self.library.config.rate);
-        let mut result = self.probe_pass(&alternate, samples, time, false)?;
-        if let Some(matched) = &mut result {
-            matched.alternate = true;
-        }
-        Ok(result)
+        let speech = self.probe_pass(&alternate, samples, &waveform, time, false)?;
+        Ok(speech.filter(|matched| !matched.continuation)
+            .map(|matched| Match { alternate: true, ..matched })
+            .or(raw).or(speech))
     }
 
-    fn probe_pass(&mut self, samples: &[f32], waveform_samples: &[f32], time: f64, voice_only: bool) -> Result<Option<Match>> {
+    fn probe_pass(
+        &mut self,
+        samples: &[f32],
+        waveform_samples: &[f32],
+        waveform: &OnceCell<Vec<f32>>,
+        time: f64,
+        voice_only: bool,
+    ) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
         let frame = HOP as f64 / f64::from(config.rate);
@@ -501,7 +523,13 @@ impl Radio {
             .as_ref()
             .is_some_and(|police| police.bank.is_some());
         let limit = if can_verify { 8 } else { 2 };
-        let tail = if can_verify { self.police_tail() } else { 0.12 };
+        let music = self.channel == Channel::Music;
+        let landmark_tail = if music { 0.12 } else { 0.28 };
+        let tail = if can_verify {
+            self.police_tail().max(landmark_tail)
+        } else {
+            landmark_tail
+        };
         let verify_votes = config.min_votes.saturating_sub(2).max(config.min_votes.min(6));
         for ((track, shift), votes) in ranked {
             if votes < config.min_votes / 2
@@ -545,11 +573,7 @@ impl Radio {
                 hashes.len(),
                 track,
                 shift,
-                if can_verify {
-                    position
-                } else {
-                    position.min(info.duration)
-                },
+                position,
             ));
             candidates.sort_unstable_by_key(|&(votes, track, shift, _)| {
                 (std::cmp::Reverse(votes), track, shift)
@@ -565,7 +589,7 @@ impl Radio {
                 .as_mut()
                 .expect("Police waveform requires police resources");
             let bank = police.bank.as_mut().expect("Waveform bank is present");
-            let query = police_waveform::filter(waveform_samples);
+            let query = waveform.get_or_init(|| police_waveform::filter(waveform_samples));
             let mut verified = Vec::new();
             for &(count, candidate, _, position) in &candidates {
                 if count < verify_votes {
@@ -575,7 +599,7 @@ impl Radio {
                 match bank.reference(candidate, info.duration) {
                     Ok(Some(reference)) => {
                         if let Some(verification) =
-                            police_waveform::verify(&query, &reference, position)
+                            police_waveform::verify(query, &reference, position)
                         {
                             verified.push((count, candidate, verification));
                         }
@@ -606,10 +630,11 @@ impl Radio {
                     observed_at: time,
                     waveform: true,
                     alternate: false,
+                    continuation: false,
                 }));
             }
         }
-        if voice_only || position > self.library.tracks[&track].duration + 0.12 {
+        if voice_only || position > self.library.tracks[&track].duration + landmark_tail {
             return Ok(None);
         }
         let runner_up = if self.police.is_some() {
@@ -630,7 +655,7 @@ impl Radio {
             // Ambiguous mixed audio can extend a recent timeline if a candidate
             // still agrees with it. An unrelated clip must win on its own evidence.
             let fresh = |old: &Match| time - old.observed_at <= config.coast.min(config.interval * 2.1);
-            let prior = self.locked.filter(fresh).or_else(|| self.pending.map(|(matched, _)| matched).filter(fresh));
+            let prior = self.locked.filter(fresh);
             return Ok(prior.and_then(|prior| {
                 let expected = prior.position_at(time);
                 candidates.iter().find(|&&(count, candidate, _, position)| {
@@ -638,28 +663,38 @@ impl Radio {
                         && count >= config.min_votes
                         && count as f64 * config.margin >= votes as f64
                         && (position - expected).abs() <= config.track_error
-                        && position <= self.library.tracks[&candidate].duration + 0.12
+                        && position <= self.library.tracks[&candidate].duration + landmark_tail
                 }).map(|&(_, track, _, position)| Match {
                     track,
-                    position: position.min(self.library.tracks[&track].duration),
+                    position,
                     observed_at: time,
                     waveform: false,
                     alternate: false,
+                    continuation: true,
                 })
             }));
         }
         Ok(Some(Match {
             track,
-            position: position.min(self.library.tracks[&track].duration),
+            position: if music {
+                position.min(self.library.tracks[&track].duration)
+            } else {
+                position
+            },
             observed_at: time,
             waveform: false,
             alternate: false,
+            continuation: false,
         }))
     }
 
     fn caption(&mut self, time: f64, lead: f64) -> Option<Caption> {
         let locked = self.locked?;
-        let position = locked.position_at(time) + lead;
+        let position = locked
+            .position_at(time)
+            .max(self.last_caption_position.unwrap_or(0.0));
+        self.last_caption_position = Some(position);
+        let target = position + lead;
         if time - locked.observed_at > self.library.config.coast {
             self.locked = None;
             self.shown = None;
@@ -667,28 +702,20 @@ impl Radio {
         }
         if self.continuing {
             let data = self.cached.as_ref()?;
-            let late = match self.channel {
-                Channel::Police if locked.waveform => self.police_tail(),
-                Channel::Npc => self.library.config.interval.min(0.28),
-                _ => 0.0,
+            let late = if self.channel == Channel::Police {
+                0.95
+            } else {
+                0.70
             };
-            self.shown = data
-                .cues
-                .iter()
-                .rev()
-                .find(|cue| {
-                    cue.start <= position
-                        && position < cue.end + late
-                        && (!cue.source.is_empty() || !cue.translation.is_empty())
-                })
-                .map(|cue| Caption {
-                    audio_id: self.library.tracks[&locked.track].id.clone(),
-                    cue: cue.clone(),
-                });
+            self.shown = speech_cue(&data.cues, position, target, late).map(|cue| Caption {
+                audio_id: self.library.tracks[&locked.track].id.clone(),
+                cue: cue.clone(),
+                podcast: data.podcast,
+            });
         } else if self
             .shown
             .as_ref()
-            .is_some_and(|caption| position >= caption.cue.end)
+            .is_some_and(|caption| target >= caption.cue.end)
         {
             self.shown = None;
         }
@@ -711,17 +738,21 @@ impl Radio {
         let position = position + lead;
         let next = song.cues.partition_point(|cue| cue.start <= position);
         let previous = next.saturating_sub(1);
-        let cue = song.cues.get(previous)?;
+        let cue = song.cues.get(previous);
         let upcoming = song.cues.get(next);
-        let active = next > 0 && position < cue.end;
+        let progress = cue.filter(|cue| next > 0 && position < cue.end).map(|cue| {
+            (((position - cue.start) / (cue.end - cue.start)) * 100.0).clamp(0.0, 100.0) as u8
+        });
+        let active = progress.is_some();
         let show_neighbors = active
             || upcoming.is_some_and(|cue| cue.start - position <= 4.0)
-            || (next > 0 && position - cue.end <= 1.25);
+            || cue.is_some_and(|cue| next > 0 && position - cue.end <= 1.25);
         Some(Lyrics {
             song: Arc::clone(song),
             index: previous,
             active,
             show_neighbors,
+            progress,
         })
     }
 
@@ -733,8 +764,45 @@ impl Radio {
         self.pending = None;
         self.locked = None;
         self.last_music_position = None;
+        self.last_caption_position = None;
         self.shown = None;
         self.continuing = false;
+    }
+}
+
+fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cue> {
+    let next = cues.partition_point(|cue| cue.start <= target);
+    let mut eligible = cues[..next]
+        .iter()
+        .rev()
+        .filter(|cue| !cue.source.is_empty() || !cue.translation.is_empty());
+    let latest = eligible.next()?;
+    if latest.end > target {
+        return Some(latest);
+    }
+    eligible.find(|cue| cue.end > target).or_else(|| {
+        (latest.start <= position && target - latest.end <= late).then_some(latest)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_backfills_a_recent_line_and_switches_to_the_current_one() {
+        let cue = |start, end, text: &str| Cue {
+            start,
+            end,
+            source: text.into(),
+            translation: String::new(),
+            speaker: String::new(),
+        };
+        let cues = [cue(0.0, 0.4, "short"), cue(0.9, 1.4, "next")];
+        assert_eq!(speech_cue(&cues, 0.8, 0.8, 0.7), Some(&cues[0]));
+        assert_eq!(speech_cue(&cues, 0.9, 0.9, 0.7), Some(&cues[1]));
+        assert_eq!(speech_cue(&cues, 0.8, 1.0, 0.7), Some(&cues[1]));
+        assert_eq!(speech_cue(&cues, 2.2, 2.2, 0.7), None);
     }
 }
 
@@ -744,6 +812,7 @@ pub struct Stream {
     samples: VecDeque<f32>,
     warmup: usize,
     interval: usize,
+    retry: usize,
     limit: usize,
     until_query: usize,
 }
@@ -767,9 +836,13 @@ impl Stream {
             self.until_query -= take;
             if self.until_query == 0 {
                 let time = end - packet.len() as f64 / f64::from(self.rate);
-                self.until_query = self.interval;
                 self.radio
                     .analyze(self.samples.make_contiguous(), self.rate, time)?;
+                self.until_query = if self.radio.locked.is_none() || self.radio.pending.is_some() {
+                    self.retry
+                } else {
+                    self.interval
+                };
             }
         }
         Ok(())

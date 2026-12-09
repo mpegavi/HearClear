@@ -110,6 +110,18 @@ pub enum PoliceDisplay {
     RadioOnly,
     #[default]
     RadioAndCard,
+    CardOnly,
+}
+
+#[cfg(any(windows, test))]
+impl PoliceDisplay {
+    pub(crate) fn shows_radio(self) -> bool {
+        self != Self::CardOnly
+    }
+
+    pub(crate) fn shows_card(self) -> bool {
+        self != Self::RadioOnly
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -128,6 +140,8 @@ pub enum LyricsMode {
 }
 
 pub const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
+pub const AUTO_FONT_FAMILY: &str = "自动（中英分开）";
+pub const LETTER_SPACING_RANGE: std::ops::RangeInclusive<i32> = -2..=12;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct HudPosition {
@@ -190,6 +204,8 @@ pub struct BlockStyle {
     pub font_family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_size: Option<i32>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub letter_spacing: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<HudPosition>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,9 +214,13 @@ pub struct BlockStyle {
     pub paint: BlockPaint,
 }
 
+fn is_zero(value: &i32) -> bool {
+    *value == 0
+}
+
 impl BlockStyle {
     pub fn font_family(&self) -> &str {
-        self.font_family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY)
+        self.font_family.as_deref().unwrap_or(AUTO_FONT_FAMILY)
     }
 }
 
@@ -419,6 +439,9 @@ impl Settings {
             if style.text_size.is_some_and(|size| !(16..=72).contains(&size)) {
                 return Err("各区域字号请输入 16 到 72 之间的整数。".into());
             }
+            if !LETTER_SPACING_RANGE.contains(&style.letter_spacing) {
+                return Err("字间距请输入 -2 到 12 之间的整数。".into());
+            }
             if style
                 .paint
                 .prefix_size
@@ -501,12 +524,13 @@ mod tests {
                 r#"{"resource_dir":"字幕库","display":"source","bottom_margin":0.22}"#,
             )?;
             let before = Settings::read(&file)?;
+            assert_eq!(before.subtitle_styles.blocks.dialogue.letter_spacing, 0);
             assert!(before.use_custom_layout && before.show_subtitles);
             assert_eq!(before.settings_hotkey, Some(OPEN_SETTINGS));
             assert_eq!(before.toggle_hotkey, Some(TOGGLE_SUBTITLES));
             assert_eq!(before.resource_root(&root), root.join("字幕库"));
 
-            let after = Settings {
+            let mut after = Settings {
                 show_subtitles: false,
                 settings_hotkey: None,
                 toggle_hotkey: Some("Alt+F23".parse()?),
@@ -514,6 +538,10 @@ mod tests {
                 display: Display::Bilingual,
                 ..before
             };
+            after.subtitle_styles.blocks.dialogue.letter_spacing = 4;
+            after.subtitle_styles.police_display = PoliceDisplay::CardOnly;
+            assert!(after.subtitle_styles.police_display.shows_card());
+            assert!(!after.subtitle_styles.police_display.shows_radio());
             after.save(&file)?;
             assert_eq!(Settings::read(&file)?, after);
 

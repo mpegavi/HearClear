@@ -52,6 +52,7 @@ pub struct HudPanel {
     pub bounds: [i32; 4],
     pub font_size: i32,
     pub prefix_size: i32,
+    pub letter_spacing: i32,
     pub paint: BlockPaint,
     pub top_inset: Option<i32>,
     pub align_right: bool,
@@ -59,6 +60,36 @@ pub struct HudPanel {
 }
 
 impl HudPanel {
+    #[cfg(any(windows, test))]
+    pub(crate) fn avoid_vertical(
+        mut self,
+        viewport: [i32; 4],
+        obstacles: &[[i32; 4]],
+    ) -> Option<Self> {
+        let [x, old_y, width, height] = self.bounds;
+        let [_, top, _, viewport_height] = viewport;
+        let bottom = top + viewport_height;
+        let gap = (viewport_height / 100).max(4);
+        let blockers: Vec<_> = obstacles.iter().filter(|&&[left, _, span, _]| {
+            x < left + span && left < x + width
+        }).map(|&[_, y, _, h]| (y - gap, y + h + gap)).collect();
+        let candidates = std::iter::once(old_y).chain(blockers.iter().flat_map(|&(a, b)| [a - height, b]));
+        let y = candidates.filter(|&y| {
+            y >= top && y + height <= bottom
+                && blockers.iter().all(|&(a, b)| y >= b || y + height <= a)
+        }).min_by_key(|&y| (y.abs_diff(old_y), y))?;
+        self.bounds[1] = y;
+        let available = if self.top_inset.is_some() {
+            blockers.iter().filter_map(|&(a, _)| (a >= y + height).then_some(a))
+                .min().unwrap_or(bottom) - y
+        } else {
+            y + height - blockers.iter().filter_map(|&(_, b)| (b <= y).then_some(b))
+                .max().unwrap_or(top)
+        };
+        self.max_height = self.max_height.min(available).max(height);
+        Some(self)
+    }
+
     pub fn place(
         module: Module,
         [width, height]: [i32; 2],
@@ -215,6 +246,7 @@ impl HudPanel {
             bounds: [x, y, panel_width, panel_height],
             font_size,
             prefix_size,
+            letter_spacing: (f64::from(block.letter_spacing) * height_scale).round() as i32,
             paint: block.paint,
             top_inset,
             align_right: x + panel_width / 2 > width / 2,
@@ -230,6 +262,37 @@ impl HudPanel {
             self.bounds[1] -= height - previous;
         }
         self.bounds[3] = height;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn content_height_limit(&self) -> i32 {
+        self.max_height
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_preview_height(&mut self, height: i32) {
+        self.bounds[3] = height;
+        self.max_height = height;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_band_avoidance_preserves_the_viewport_origin() {
+        let settings = Settings::default();
+        let mut panel = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, None);
+        panel.bounds[0] += 200;
+        panel.bounds[1] += 100;
+        let [x, _, width, height] = panel.bounds;
+        let native_top = 100 + 1080 * 76 / 100;
+        let repositioned = panel.avoid_vertical(
+            [200, 100, 1920, 1080],
+            &[[392, native_top, 1536, 108]],
+        ).unwrap();
+        assert_eq!(repositioned.bounds, [x, native_top - 10 - height, width, height]);
     }
 }
 

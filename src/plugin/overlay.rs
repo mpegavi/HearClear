@@ -8,7 +8,7 @@ use crate::{
     police_status::{CardField, CardFieldKind},
     radio::{Caption, Channel, PoliceCard},
     runtime_status::{HudStatus, Report},
-    Channels, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
+    Channels, LyricsMode, PoliceFeedMode, Result,
 };
 use std::{
     ffi::c_void,
@@ -52,14 +52,91 @@ fn place(
     panel
 }
 
+fn compose_panels(
+    bounds: [i32; 4],
+    settings: &Settings,
+    layout: Option<&HudLayout>,
+    active: [bool; Module::ALL.len()],
+    alert: Option<HudPanel>,
+) -> [Option<HudPanel>; Module::ALL.len()] {
+    let [x, y, width, height] = bounds;
+    let mut obstacles = Vec::with_capacity(7);
+    // Reserve the game's usual subtitle band. HearClear has no live geometry for it.
+    obstacles.push([x + width / 10, y + height * 76 / 100, width * 8 / 10, height * 10 / 100]);
+    obstacles.extend(alert.map(|panel| panel.bounds));
+    let mut result = Module::ALL.map(|module| {
+        let block = settings.subtitle_styles.blocks.get(module);
+        let imported = layout.is_some() && (module != Module::Lyrics
+            || settings.subtitle_styles.lyrics_position == crate::LyricsPosition::FollowLayout);
+        (imported || block.position.is_some()).then(|| place(module, bounds, settings, layout))
+    });
+    let mut pinned = [false; Module::ALL.len()];
+    for (i, panel) in result.iter_mut().enumerate() {
+        if active[i] {
+            if let Some(panel) = panel {
+                pinned[i] = true;
+                obstacles.push(panel.bounds);
+            }
+        } else {
+            *panel = None;
+        }
+    }
+    // Preserve the broadcast anchor, then place the detail card and dialogue.
+    // Lyrics yield to readable speech if the same portion of the screen is needed.
+    for index in [3, 4, 0, 2, 1] {
+        if !active[index] || pinned[index] {
+            continue;
+        }
+        let module = Module::ALL[index];
+        let base = place(module, bounds, settings, layout);
+        let available = base.avoid_vertical(bounds, &obstacles).or_else(|| {
+            let minimum = if module == Module::PoliceStatus { 6 } else { 3 };
+            let [_, _, _, height] = base.bounds;
+            let mut compact = base;
+            compact.bounds[3] = (base.font_size * minimum).min(height);
+            if base.top_inset.is_none() {
+                compact.bounds[1] += height - compact.bounds[3];
+            }
+            compact.avoid_vertical(bounds, &obstacles)
+        });
+        result[index] = available.or_else(|| (module != Module::Lyrics).then_some(base));
+        if let Some(panel) = result[index] {
+            obstacles.push(panel.bounds);
+        }
+    }
+    result
+}
+
+fn alert_panel(bounds: [i32; 4], settings: &Settings) -> HudPanel {
+    let [x, y, width, height] = bounds;
+    let mut panel = place(Module::PoliceStatus, bounds, settings, None);
+    let banner_width = (width / 3).max(1);
+    let banner_height = (panel.font_size * 4).clamp(1, height.max(1));
+    panel.bounds = [x + (width - banner_width) / 2, y + height / 22, banner_width, banner_height];
+    panel.top_inset = Some(0);
+    panel
+}
+
 struct CaptionWindow {
     hwnd: HWND,
     surface: Option<Surface>,
     caption: Option<Caption>,
+    companion: Option<Caption>,
     police_broadcasts: Vec<Caption>,
     card: Option<PoliceCard>,
+    card_since: Option<Instant>,
+    card_page: usize,
     panel: Option<HudPanel>,
     visible: bool,
+}
+
+type PanelLayout = [Option<HudPanel>; Module::ALL.len()];
+
+#[derive(PartialEq, Eq)]
+struct LayoutInputs {
+    viewport: [i32; 4],
+    visible: [bool; Module::ALL.len()],
+    alert: Option<HudPanel>,
 }
 
 impl CaptionWindow {
@@ -91,8 +168,11 @@ impl CaptionWindow {
             hwnd,
             surface: None,
             caption: None,
+            companion: None,
             police_broadcasts: Vec::new(),
             card: None,
+            card_since: None,
+            card_page: 0,
             panel: None,
             visible: false,
         })
@@ -139,6 +219,7 @@ impl CaptionWindow {
         }
         let Some(surface) = &mut self.surface else { return };
         surface.set_font_family(font_family);
+        surface.set_letter_spacing(panel.letter_spacing);
         let mut fitted = panel;
         fitted.fit_content(measure(surface, panel));
         let [x, y, width, height] = fitted.bounds;
@@ -154,6 +235,7 @@ impl CaptionWindow {
         }
         if let Some(surface) = &mut self.surface {
             surface.set_font_family(font_family);
+            surface.set_letter_spacing(fitted.letter_spacing);
             surface.clear();
             draw(surface, fitted);
             if surface.present(self.hwnd, x, y) {
@@ -169,38 +251,47 @@ impl CaptionWindow {
     fn caption(
         &mut self,
         caption: Option<Caption>,
+        companion: Option<Caption>,
         panel: Option<HudPanel>,
         font_family: &str,
         display: Display,
         modified: bool,
         kind: Module,
     ) {
-        let changed = self.caption != caption || !self.police_broadcasts.is_empty();
+        let changed = self.caption != caption || self.companion != companion || !self.police_broadcasts.is_empty();
         self.police_broadcasts.clear();
-        let panel = panel.filter(|_| caption.is_some());
+        let panel = panel.filter(|_| caption.is_some() || companion.is_some());
         self.render_content(
             panel,
             font_family,
             changed || modified,
             |surface, style| {
-                caption.as_ref().map_or(0, |caption| {
-                    let edge = caption_edge(style.font_size);
-                    let height = if kind == Module::PoliceRadio {
+                if kind == Module::PoliceRadio {
+                    return caption.as_ref().map_or(0, |caption| {
+                        let edge = caption_edge(style.font_size);
                         BroadcastRow::measure(surface, caption, display, style).height()
-                    } else {
-                        DialogueRows::measure(surface, caption, display, kind, style).height()
-                    };
-                    height + edge + style.top_inset.unwrap_or(edge).max(3)
-                })
+                            + edge + style.top_inset.unwrap_or(edge).max(3)
+                    });
+                }
+                let lines = [companion.as_ref(), caption.as_ref()];
+                let rows: i32 = lines.into_iter().flatten()
+                    .map(|caption| DialogueRows::measure(surface, caption, display, kind, style).height())
+                    .sum();
+                let edge = caption_edge(style.font_size);
+                rows + edge + style.top_inset.unwrap_or(edge).max(3)
+                    + if companion.is_some() && caption.is_some() { edge } else { 0 }
             },
             |surface, style| {
-                if let Some(caption) = &caption {
+                if let (Some(caption), Some(companion)) = (&caption, &companion) {
+                    draw_dialogue_pair(surface, style, caption, companion, display, kind);
+                } else if let Some(caption) = caption.as_ref().or(companion.as_ref()) {
                     draw_caption(surface, style, caption, display, kind);
                 }
             },
         );
         if changed {
             self.caption = caption;
+            self.companion = companion;
         }
     }
 
@@ -232,15 +323,23 @@ impl CaptionWindow {
         }
     }
 
-    fn card(&mut self, card: Option<PoliceCard>, panel: Option<HudPanel>, font_family: &str) {
-        let changed = card != self.card;
+    fn card(
+        &mut self,
+        card: Option<PoliceCard>,
+        panel: Option<HudPanel>,
+        font_family: &str,
+        now: Instant,
+    ) {
+        let page = if card.is_some() && panel.is_some() {
+            let since = *self.card_since.get_or_insert(now);
+            (now.saturating_duration_since(since).as_secs() / 7) as usize
+        } else {
+            self.card_since = None;
+            0
+        };
+        let changed = card != self.card || page != self.card_page;
         self.render_content(
-            panel.filter(|panel| {
-                card.as_ref().is_some_and(|card| {
-                    panel.paint.prefix.opacity != 0
-                        || (panel.paint.body.opacity != 0 && !card.fields.is_empty())
-                })
-            }),
+            panel.filter(|_| card.is_some()),
             font_family,
             changed,
             |surface, style| {
@@ -249,12 +348,13 @@ impl CaptionWindow {
             },
             |surface, style| {
                 if let Some(card) = &card {
-                    draw_card(surface, style, card);
+                    draw_card(surface, style, card, page);
                 }
             },
         );
         if changed {
             self.card = card;
+            self.card_page = page;
         }
     }
 }
@@ -268,6 +368,7 @@ impl Drop for CaptionWindow {
 pub struct Window {
     windows: Vec<CaptionWindow>,
     police_card: CaptionWindow,
+    police_alert: CaptionWindow,
     lyrics_window: CaptionWindow,
     lyrics: lyrics_view::View,
 }
@@ -287,10 +388,12 @@ impl Window {
             .map(|_| CaptionWindow::create(module))
             .collect::<Result<_>>()?;
         let police_card = CaptionWindow::create(module)?;
+        let police_alert = CaptionWindow::create(module)?;
         let lyrics_window = CaptionWindow::create(module)?;
         Ok(Self {
             windows,
             police_card,
+            police_alert,
             lyrics_window,
             lyrics: lyrics_view::View::default(),
         })
@@ -317,6 +420,8 @@ impl Window {
         let mut last_layout_error = None;
         let mut last_displays = Channel::ALL.map(|channel| settings.channel_display(channel));
         let mut last_lyrics_mode = None;
+        let mut last_lyric_animation = false;
+        let mut last_layout: Option<(LayoutInputs, PanelLayout)> = None;
         let mut next_refresh = Instant::now();
         let mut allow_motion = true;
         let mut toggle_key = KeyPress::default();
@@ -337,6 +442,7 @@ impl Window {
             let refresh = now >= next_refresh;
             if refresh {
                 next_refresh = now + Duration::from_millis(500);
+                last_layout = None;
                 allow_motion = motion_enabled();
                 let stamp = file_stamp(&settings_file);
                 if stamp != settings_stamp {
@@ -426,31 +532,59 @@ impl Window {
             let active_bounds = foreground.filter(|_| enabled);
             if let Some(lyrics) = hud.lyrics.as_ref().filter(|_| visible_channels.music) {
                 for channel in [Channel::Radio, Channel::Npc] {
-                    let slot = &mut hud.captions[channel as usize];
-                    if slot
-                        .as_ref()
-                        .is_some_and(|caption| lyric_duplicate(lyrics, caption))
-                    {
-                        *slot = None;
+                    let index = channel as usize;
+                    for line in [&mut hud.captions[index], &mut hud.companions[index]] {
+                        if line.as_ref().is_some_and(|caption| lyric_duplicate(lyrics, caption)) {
+                            *line = None;
+                        }
                     }
                 }
             }
+            let lyrics_mode = settings.subtitle_styles.lyrics_mode(layout.as_ref());
+            let animate = lyrics_mode == LyricsMode::Scroll && allow_motion && !settings.steady_lyrics;
+            let tick = self.lyrics.update(now, hud.lyrics, lyrics_mode, animate);
+            let police_mode = settings.subtitle_styles.police_display;
+            let recent = settings.subtitle_styles.police_feed == PoliceFeedMode::Recent;
+            let has_caption = |channel: Channel| {
+                hud.captions[channel as usize].is_some() || hud.companions[channel as usize].is_some()
+            };
+            let active = [
+                visible_channels.radio && has_caption(Channel::Radio),
+                visible_channels.music && self.lyrics.visible(lyrics_mode),
+                visible_channels.npc && has_caption(Channel::Npc),
+                visible_channels.police && police_mode.shows_radio() && if recent {
+                    hud.police_broadcasts.iter().any(|entry| now < entry.show_until)
+                } else { has_caption(Channel::Police) },
+                visible_channels.police && police_mode.shows_card() && hud.police.is_some(),
+            ];
+            let alert_field = hud.police.as_ref().and_then(|card| {
+                card.fields.iter().find(|field| field.kind == CardFieldKind::Event && field.age.is_some_and(|age| age < 10))
+            }).cloned();
+            let notice_panel = active_bounds.filter(|_| active[4] && alert_field.is_some())
+                .map(|bounds| alert_panel(bounds, &settings));
+            let [radio_panel, lyrics_panel, npc_panel, broadcast_panel, card_panel] = active_bounds
+                .map(|viewport| {
+                    let inputs = LayoutInputs { viewport, visible: active, alert: notice_panel };
+                    if last_layout.as_ref().is_none_or(|(previous, _)| *previous != inputs) {
+                        let panels = compose_panels(viewport, &settings, layout.as_ref(), active, notice_panel);
+                        last_layout = Some((inputs, panels));
+                    }
+                    last_layout.as_ref().map_or_else(PanelLayout::default, |(_, panels)| *panels)
+                })
+                .unwrap_or_default();
             let displays = Channel::ALL.map(|channel| settings.channel_display(channel));
-            for ((channel, module), window) in [
-                (Channel::Radio, Module::Dialogue),
-                (Channel::Npc, Module::Npc),
-                (Channel::Police, Module::PoliceRadio),
+            for ((channel, module, panel), window) in [
+                (Channel::Radio, Module::Dialogue, radio_panel),
+                (Channel::Npc, Module::Npc, npc_panel),
+                (Channel::Police, Module::PoliceRadio, broadcast_panel),
             ]
             .into_iter()
             .zip(&mut self.windows)
             {
-                let panel = active_bounds
-                    .filter(|_| visible_channels.enabled(channel))
-                    .map(|bounds| place(module, bounds, &settings, layout.as_ref()));
                 let index = channel as usize;
                 let family = settings.subtitle_styles.blocks.get(module).font_family();
                 let modified = last_displays[index] != displays[index];
-                if channel == Channel::Police && settings.subtitle_styles.police_feed == PoliceFeedMode::Recent {
+                if channel == Channel::Police && recent {
                     let broadcasts = hud.police_broadcasts.iter()
                         .filter(|entry| panel.is_some() && now < entry.show_until)
                         .map(|entry| entry.text.clone())
@@ -459,6 +593,7 @@ impl Window {
                 } else {
                     window.caption(
                         hud.captions[index].take(),
+                        hud.companions[index].take(),
                         panel,
                         family,
                         displays[index],
@@ -467,37 +602,35 @@ impl Window {
                     );
                 }
             }
-            let card_panel = active_bounds
-                .filter(|_| {
-                    visible_channels.police
-                        && settings.subtitle_styles.police_display == PoliceDisplay::RadioAndCard
-                })
-                .map(|bounds| place(Module::PoliceStatus, bounds, &settings, layout.as_ref()));
+            let police_font = settings.subtitle_styles.blocks.police_status.font_family();
+            self.police_alert.card(
+                alert_field.as_ref().map(|field| PoliceCard { heading: field.value.clone(), heading_age: None, fields: Vec::new() }),
+                notice_panel,
+                police_font,
+                now,
+            );
+            if self.police_alert.visible {
+                if let (Some(card), Some(field)) = (hud.police.as_mut(), alert_field.as_ref()) {
+                    card.fields.retain(|entry| entry != field);
+                }
+                if hud.police.as_ref().is_some_and(|card| card.fields.is_empty() && card.heading == "警情动态") {
+                    hud.police = None;
+                }
+            }
             self.police_card.card(
                 hud.police,
                 card_panel,
-                settings.subtitle_styles.blocks.police_status.font_family(),
+                police_font,
+                now,
             );
-            let lyrics_panel = active_bounds
-                .filter(|_| visible_channels.music)
-                .map(|bounds| place(Module::Lyrics, bounds, &settings, layout.as_ref()));
-            let lyrics_mode = settings.subtitle_styles.lyrics_mode(layout.as_ref());
-            let animate = lyrics_mode == LyricsMode::Scroll
-                && lyrics_panel.is_some_and(|panel| {
-                    panel.bounds[3] >= 7 * panel.font_size
-                        && panel.bounds[2] >= 10 * panel.font_size
-                })
-                && allow_motion
-                && !settings.steady_lyrics;
-            let tick = self.lyrics.update(now, hud.lyrics, lyrics_mode, animate);
             let view = &mut self.lyrics;
             let index = Channel::Music as usize;
             self.lyrics_window.render(
                 lyrics_panel.filter(|_| view.visible(lyrics_mode)),
                 settings.subtitle_styles.blocks.lyrics.font_family(),
                 tick || last_displays[index] != displays[index]
-                    || last_lyrics_mode != Some(lyrics_mode),
-                |surface, style| view.draw(surface, style, displays[index], lyrics_mode, now),
+                    || last_lyrics_mode != Some(lyrics_mode) || last_lyric_animation != animate,
+                |surface, style| view.draw(surface, style, displays[index], lyrics_mode, now, animate),
             );
             if refresh {
                 if let Some(report) = &mut report {
@@ -509,7 +642,7 @@ impl Window {
                             radio: self.windows[0].visible,
                             music: self.lyrics_window.visible,
                             npc: self.windows[1].visible,
-                            police: self.windows[2].visible || self.police_card.visible,
+                            police: self.windows[2].visible || self.police_card.visible || self.police_alert.visible,
                         },
                     };
                     let viewport = foreground.map(|[_, _, w, h]| [w, h]).or(report.viewport);
@@ -526,6 +659,7 @@ impl Window {
             }
             last_displays = displays;
             last_lyrics_mode = Some(lyrics_mode);
+            last_lyric_animation = animate;
             thread::sleep(Duration::from_millis(16));
         }
     }
@@ -680,12 +814,38 @@ fn draw_caption(
     }
 }
 
+fn draw_dialogue_pair(
+    surface: &mut Surface,
+    style: HudPanel,
+    primary: &Caption,
+    companion: &Caption,
+    display: Display,
+    kind: Module,
+) {
+    let primary = DialogueRows::measure(surface, primary, display, kind, style);
+    let companion = DialogueRows::measure(surface, companion, display, kind, style);
+    let edge = caption_edge(style.font_size);
+    let height = surface.size()[1];
+    let available_top = style.top_inset.unwrap_or(0).max(3);
+    let top = style.top_inset.unwrap_or((height - primary.height() - companion.height() - 2 * edge).max(edge)).max(3);
+    if top + companion.height() + edge + primary.height() <= height {
+        companion.draw(surface, top, top + companion.height(), style);
+        let top = top + companion.height() + edge;
+        primary.draw(surface, top, top + primary.height(), style);
+    } else {
+        let top = style.top_inset.unwrap_or((height - primary.height() - edge).max(available_top)).max(3);
+        primary.draw(surface, top, (top + primary.height()).min(height), style);
+    }
+}
+
 struct DialogueRows {
     primary: Vec<u16>,
     original: Vec<u16>,
     label: Vec<u16>,
     accent: [u8; 3],
     prefix_size: i32,
+    font_size: i32,
+    original_size: i32,
     first: Option<InlineLine>,
     body_height: i32,
     original_height: i32,
@@ -702,44 +862,62 @@ impl DialogueRows {
         let (primary, original) = caption_text(caption, display);
         let label = if kind == Module::Npc {
             "路人："
+        } else if caption.podcast {
+            "播客："
         } else {
             "电台："
         };
         let accent = kind.default_inks()[0];
         let label = encode(label);
-        let font = style.font_size;
-        let width = (surface.size()[0] - 2 * caption_edge(font)).max(1);
-        let prefix_size = style.prefix_size.min((width / 5).max(1));
-        let first = (style.paint.prefix.opacity != 0 && !primary.is_empty()).then(|| {
-            let prefix_width = surface.text_width(&label, prefix_size, false);
-            let prefix_height = surface.measure(&label, width, prefix_size, false, SINGLE);
-            InlineLine::measure(
-                surface,
-                &primary,
-                width,
-                font,
-                false,
-                [prefix_width, prefix_height],
-                0,
-            )
-        });
-        let body_height = first.as_ref().map_or_else(
-            || surface.measure(&primary, width, font, false, CENTER | WRAP),
-            InlineLine::height,
-        );
-        let original_height = surface.measure(
-            &original,
-            width,
-            (font * 4 / 5).max(1),
-            false,
-            CENTER | WRAP,
-        );
+        let preferred = style.font_size;
+        let edge = caption_edge(preferred);
+        let width = (surface.size()[0] - 2 * edge).max(1);
+        let available = (style.content_height_limit() - edge - style.top_inset.unwrap_or(edge).max(3)).max(1);
+        let measure_primary = |surface: &mut Surface, size: i32| {
+            let prefix_size = (style.prefix_size * size / preferred).clamp(1, (width / 5).max(1));
+            let first = (style.paint.prefix.opacity != 0 && !primary.is_empty()).then(|| {
+                let prefix_width = surface.text_width(&label, prefix_size, false);
+                let prefix_height = surface.measure(&label, width, prefix_size, false, SINGLE);
+                InlineLine::measure(surface, &primary, width, size, false, [prefix_width, prefix_height], 0)
+            });
+            let height = first.as_ref().map_or_else(
+                || surface.measure(&primary, width, size, false, CENTER | WRAP),
+                InlineLine::height,
+            );
+            (first, height, prefix_size)
+        };
+        let min = (preferred * 2 / 3).max(12).min(preferred);
+        let mut font_size = preferred;
+        let (mut first, mut body_height, mut prefix_size) = measure_primary(surface, font_size);
+        for smaller in [(preferred * 5 / 6).max(min), min] {
+            if body_height <= available || smaller >= font_size {
+                break;
+            }
+            font_size = smaller;
+            (first, body_height, prefix_size) = measure_primary(surface, font_size);
+        }
+        let original_size = (font_size * 4 / 5).max(9).min(font_size);
+        let original_height = if !original.is_empty() {
+            surface.with_original(|surface| {
+                let remaining = (available - body_height).max(0);
+                let line = surface.measure(&original, width, original_size, false, SINGLE);
+                if remaining >= line {
+                    surface.measure(&original, width, original_size, false, CENTER | WRAP).min(remaining)
+                } else {
+                    0
+                }
+            })
+        } else {
+            0
+        };
         Self {
             primary,
             original,
             label,
             accent,
             prefix_size,
+            font_size,
+            original_size,
             first,
             body_height,
             original_height,
@@ -751,8 +929,8 @@ impl DialogueRows {
     }
 
     fn draw(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel) {
-        let font = style.font_size;
-        let edge = caption_edge(font);
+        let font = self.font_size;
+        let edge = caption_edge(style.font_size);
         let right = surface.size()[0] - edge;
         let body_end = (top + self.body_height).min(bottom);
         let body = style.paint.body;
@@ -792,14 +970,12 @@ impl DialogueRows {
                 body.bgra(WHITE, 255),
             );
         }
-        surface.text(
-            &self.original,
-            [edge, body_end, right, bottom],
-            (font * 4 / 5).max(1),
-            false,
-            CENTER | WRAP,
-            body.bgra(ORIGINAL, 220),
-        );
+        if self.original_height > 0 {
+            surface.with_original(|surface| {
+                surface.text(&self.original, [edge, body_end, right, bottom.min(body_end + self.original_height)],
+                    self.original_size, false, CENTER | WRAP, body.bgra(ORIGINAL, 220));
+            });
+        }
     }
 }
 
@@ -879,15 +1055,16 @@ impl BroadcastRow {
             (reserved.min(width / 2), height + padding)
         };
         let badge_space = badge_width + if badge_width > 0 { padding } else { 0 };
-        let desired_width = surface
-            .text_width(&primary, font, true)
-            .max(surface.text_width(&original, (font * 3 / 4).max(1), false));
+        let original_size = (font * 3 / 4).max(1);
+        let original_width = surface.with_original(|surface| surface.text_width(&original, original_size, false));
+        let desired_width = surface.text_width(&primary, font, true).max(original_width);
         let width = (desired_width + badge_space + 2 * padding).min(width);
         let body_width = (width - 2 * padding - badge_space).max(1);
         let flags = (if style.align_right { RIGHT } else { LEFT }) | WRAP;
         let main_height = surface.measure(&primary, body_width, font, true, flags);
-        let original_height =
-            surface.measure(&original, body_width, (font * 3 / 4).max(1), false, flags);
+        let original_height = surface.with_original(|surface| {
+            surface.measure(&original, body_width, original_size, false, flags)
+        });
         Self {
             primary,
             original,
@@ -990,14 +1167,10 @@ impl BroadcastRow {
                 if latest { 255 } else { 215 },
             ),
         );
-        surface.text(
-            &self.original,
-            [left, split, right, content_bottom],
-            (style.font_size * 3 / 4).max(1),
-            false,
-            self.flags,
-            body.bgra(ORIGINAL, 205),
-        );
+        surface.with_original(|surface| {
+            surface.text(&self.original, [left, split, right, content_bottom],
+                (style.font_size * 3 / 4).max(1), false, self.flags, body.bgra(ORIGINAL, 205));
+        });
     }
 }
 
@@ -1027,21 +1200,48 @@ fn police_label(speaker: &str) -> (&str, Glyph, [u8; 3]) {
 fn card_field_style(kind: CardFieldKind) -> (&'static str, Glyph, [u8; 3]) {
     match kind {
         CardFieldKind::Event => ("警讯", Glyph::Shield, [130, 153, 248]),
+        CardFieldKind::Phase => ("阶段", Glyph::Shield, AMBER),
+        CardFieldKind::Visual => ("目视", Glyph::Person, [130, 208, 225]),
+        CardFieldKind::Search => ("搜寻", Glyph::Pin, [170, 207, 252]),
         CardFieldKind::Mobility => ("移动", Glyph::Car, [162, 228, 156]),
         CardFieldKind::Location => ("位置", Glyph::Pin, [237, 204, 154]),
+        CardFieldKind::Suspects => ("嫌疑人", Glyph::Person, [209, 189, 242]),
         CardFieldKind::Appearance => ("外观", Glyph::Person, [228, 198, 183]),
+        CardFieldKind::Clothing => ("衣着", Glyph::Person, [228, 198, 183]),
+        CardFieldKind::Threat => ("威胁", Glyph::Shield, [130, 153, 248]),
+        CardFieldKind::Tracker => ("追踪", Glyph::Radio, [164, 220, 239]),
         CardFieldKind::Support => ("支援", Glyph::Air, AMBER),
     }
 }
 
+fn aged_text(text: &str, age: Option<u32>) -> String {
+    match age {
+        None => text.into(),
+        Some(0) => format!("{text} 〔刚刚〕"),
+        Some(seconds) => format!("{text} 〔{seconds} 秒前〕"),
+    }
+}
+
+struct CardRow {
+    text: Vec<u16>,
+    age: Vec<u16>,
+    text_height: i32,
+    height: i32,
+}
+
 struct CardLayout {
-    values: Vec<(Vec<u16>, i32)>,
+    values: Vec<CardRow>,
     padding: i32,
     gap: i32,
     icon_size: i32,
     label_size: i32,
     label_width: i32,
     header_height: i32,
+    header_size: i32,
+    show_shield: bool,
+    heading: Vec<u16>,
+    age_size: i32,
+    age_width: i32,
 }
 
 impl CardLayout {
@@ -1052,31 +1252,48 @@ impl CardLayout {
         let gap = (font / 4).max(2);
         let icon_size = (font * 4 / 5).max(1).min((width / 10).max(1));
         let label_size = (font * 3 / 4).max(1).min((width / 8).max(1));
-        let label_width =
-            icon_size + gap * 2 + surface.text_width(&encode("位置"), label_size, true);
+        let label_width = icon_size + gap * 2 + card.fields.iter()
+            .map(|field| surface.text_width(&encode(card_field_style(field.kind).0), label_size, true))
+            .max().unwrap_or(0);
         let value_width = (width - 2 * padding - label_width).max(1);
-        let header_height = if style.paint.prefix.opacity == 0 {
+        let age_size = (font * 2 / 3).max(9).min(font);
+        let age_width = if value_width >= font * 7 && card.fields.iter().any(|field| field.age.is_some()) {
+            surface.text_width(&encode("90 秒前"), age_size, false) + gap
+        } else {
+            0
+        };
+        let show_shield = style.paint.prefix.opacity != 0;
+        let header_size = if show_shield { style.prefix_size } else { font }
+            .min((width / 5).max(1));
+        let heading_inset = if show_shield { header_size + gap } else { 0 };
+        let heading = encode(&aged_text(&card.heading, card.heading_age));
+        let header_height = if !show_shield && !card.fields.is_empty() {
             0
         } else {
-            let size = style.prefix_size.min((width / 5).max(1));
             let height = surface.measure(
-                &encode(&card.heading),
-                (width - 2 * padding - size - gap).max(1),
-                size,
+                &heading,
+                (width - 2 * padding - heading_inset).max(1),
+                header_size,
                 true,
                 LEFT | WRAP,
             );
-            height.max(size) + 2 * gap
+            height.max(header_size) + 2 * gap
         };
         let values = card
             .fields
             .iter()
             .map(|field| {
-                let value = encode(&field.value);
-                let height = surface
-                    .measure(&value, value_width, font, true, LEFT | WRAP)
-                    .max(icon_size);
-                (value, height)
+                let text = encode(&field.value);
+                let age = match field.age {
+                    None => Vec::new(),
+                    Some(0) => encode("刚刚"),
+                    Some(seconds) => encode(&format!("{seconds} 秒前")),
+                };
+                let text_width = if age.is_empty() { value_width } else { (value_width - age_width).max(1) };
+                let text_height = surface.measure(&text, text_width, font, true, LEFT | WRAP).max(icon_size);
+                let age_height = surface.measure(&age, text_width, age_size, false, LEFT | SINGLE);
+                let height = if age_width == 0 { text_height + age_height } else { text_height.max(age_height) };
+                CardRow { text, age, text_height, height }
             })
             .collect();
         Self {
@@ -1087,6 +1304,11 @@ impl CardLayout {
             label_size,
             label_width,
             header_height,
+            header_size,
+            show_shield,
+            heading,
+            age_size,
+            age_width,
         }
     }
 
@@ -1096,8 +1318,25 @@ impl CardLayout {
             + self
                 .values
                 .iter()
-                .map(|(_, height)| height + self.gap)
+                .map(|row| row.height + self.gap)
                 .sum::<i32>()
+    }
+
+    fn pages(&self, height: i32) -> Vec<std::ops::Range<usize>> {
+        let heading_gap = if self.header_height > 0 { self.gap } else { 0 };
+        let capacity = (height - 2 * self.padding - self.header_height - heading_gap).max(1);
+        let (mut start, mut used) = (0, 0);
+        let mut pages = Vec::new();
+        for (index, row) in self.values.iter().enumerate() {
+            if index != start && used + row.height > capacity {
+                pages.push(start..index);
+                start = index;
+                used = 0;
+            }
+            used += row.height + self.gap;
+        }
+        pages.push(start..self.values.len());
+        pages
     }
 }
 
@@ -1105,12 +1344,15 @@ fn card_height(surface: &mut Surface, style: HudPanel, card: &PoliceCard) -> i32
     CardLayout::measure(surface, style, card).height()
 }
 
-fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard) {
+fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard, page: usize) {
     let [width, height] = surface.size();
     let layout = CardLayout::measure(surface, style, card);
     let padding = layout.padding;
     let gap = layout.gap;
     let bottom = layout.height().min(height);
+    let pages = layout.pages(bottom);
+    let page = page % pages.len();
+    let visible = pages[page].clone();
     let prefix = style.paint.prefix.bgra(AMBER, 255);
     let body = style.paint.body.bgra(WHITE, 255);
     let background_alpha =
@@ -1122,19 +1364,21 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard) {
     let right = width - padding;
     let mut top = padding;
     if layout.header_height > 0 {
-        let size = style
-            .prefix_size
-            .min((width / 5).max(1))
-            .min((bottom - top).max(0));
+        let size = layout.header_size.min((bottom - top).max(0));
         let end = (top + layout.header_height).min(bottom);
-        surface.icon(Glyph::Shield, [padding, top], size, prefix);
+        let (left, ink) = if layout.show_shield {
+            surface.icon(Glyph::Shield, [padding, top], size, prefix);
+            (padding + size + gap, prefix)
+        } else {
+            (padding, body)
+        };
         surface.text(
-            &encode(&card.heading),
-            [padding + size + gap, top, right, end],
+            &layout.heading,
+            [left, top, right, end],
             size,
             true,
             LEFT | WRAP,
-            prefix,
+            ink,
         );
         if !card.fields.is_empty() {
             surface.fill(
@@ -1144,8 +1388,11 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard) {
             top = end + gap;
         }
     }
-    for (field, (value, line_height)) in card.fields.iter().zip(layout.values) {
-        let end = (top + line_height).min(bottom - padding);
+    for (field, row) in card.fields[visible.clone()]
+        .iter()
+        .zip(&layout.values[visible])
+    {
+        let end = (top + row.height).min(bottom - padding);
         if end <= top {
             break;
         }
@@ -1177,15 +1424,36 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard) {
             LEFT | SINGLE,
             label_ink,
         );
+        let text_left = padding + layout.label_width;
+        let age_column = if row.age.is_empty() { 0 } else { layout.age_width };
+        let text_right = right - age_column;
+        let text_bottom = end.min(top + row.text_height);
         surface.text(
-            &value,
-            [padding + layout.label_width, top, right, end],
+            &row.text,
+            [text_left, top, text_right, text_bottom],
             style.font_size,
             true,
             LEFT | WRAP,
             body,
         );
+        let age_bounds = if age_column == 0 {
+            [text_left, text_bottom, right, end]
+        } else {
+            [text_right + gap, top, right, end]
+        };
+        surface.text(&row.age, age_bounds, layout.age_size, false,
+            if age_column == 0 { LEFT | SINGLE } else { RIGHT | SINGLE }, label_ink);
         top = end + gap;
+    }
+    if pages.len() > 1 {
+        surface.text(
+            &encode(&format!("{}/{}", page + 1, pages.len())),
+            [padding, bottom - padding, right, bottom],
+            (style.font_size / 2).max(9),
+            false,
+            RIGHT | SINGLE,
+            body,
+        );
     }
 }
 
@@ -1231,8 +1499,11 @@ impl PreviewPainter {
             let scale = |size| (f64::from(size) * ratio).round() as i32;
             panel.font_size = scale(panel.font_size).max(1);
             panel.prefix_size = scale(panel.prefix_size).max(1);
+            panel.letter_spacing = scale(panel.letter_spacing);
             panel.top_inset = panel.top_inset.map(scale);
+            panel.set_preview_height(height);
             surface.set_font_family(settings.subtitle_styles.blocks.get(module).font_family());
+            surface.set_letter_spacing(panel.letter_spacing);
             draw_sample(&mut surface, panel, module, settings, layout);
             *cache = Some(PreviewFrame {
                 surface,
@@ -1248,6 +1519,7 @@ impl PreviewPainter {
 fn sample_caption(text: &str, original: &str, speaker: &str) -> Caption {
     Caption {
         audio_id: String::new(),
+        podcast: false,
         cue: crate::radio::Cue {
             start: 0.0,
             end: 4.0,
@@ -1306,22 +1578,36 @@ fn draw_sample(
         Module::PoliceStatus => {
             let card = PoliceCard {
                 heading: "失去目视".into(),
+                heading_age: Some(0),
                 fields: vec![
                     CardField {
                         kind: CardFieldKind::Mobility,
                         value: "蓝色轿车".into(),
+                        age: Some(5),
                     },
                     CardField {
                         kind: CardFieldKind::Location,
-                        value: "旧码头".into(),
+                        value: "旧码头 · 目击者".into(),
+                        age: Some(10),
+                    },
+                    CardField {
+                        kind: CardFieldKind::Clothing,
+                        value: "嫌疑人 A · 上装 · 灰色夹克".into(),
+                        age: Some(10),
+                    },
+                    CardField {
+                        kind: CardFieldKind::Tracker,
+                        value: "载具 · 信号丢失".into(),
+                        age: Some(15),
                     },
                     CardField {
                         kind: CardFieldKind::Support,
                         value: "空中一号 · 在途".into(),
+                        age: Some(15),
                     },
                 ],
             };
-            draw_card(surface, panel, &card);
+            draw_card(surface, panel, &card, 0);
         }
         Module::Lyrics => {
             let cues = [
@@ -1331,8 +1617,8 @@ fn draw_sample(
             ];
             let song = std::sync::Arc::new(crate::radio::Song {
                 id: String::new(),
-                title: String::new(),
-                artist: String::new(),
+                title: "沿海夜路".into(),
+                artist: "示例歌手".into(),
                 cues: cues.to_vec().into(),
             });
             let mode = settings.subtitle_styles.lyrics_mode(layout);
@@ -1345,6 +1631,7 @@ fn draw_sample(
                     index: 1,
                     active: true,
                     show_neighbors: true,
+                    progress: Some(55),
                 }),
                 mode,
                 false,
@@ -1355,6 +1642,7 @@ fn draw_sample(
                 settings.channel_display(Channel::Music),
                 mode,
                 now,
+                true,
             );
         }
     }

@@ -5,6 +5,8 @@ mod police_status;
 mod police_waveform;
 mod settings;
 mod sqlite;
+#[cfg(any(windows, test))]
+mod caption_timing;
 
 pub mod database_version;
 pub mod hotkey;
@@ -18,13 +20,14 @@ pub mod wav;
 pub use settings::{
     configured_resource_directory, BlockPaint, BlockStyle, BlockStyles, ChannelStyle, Channels,
     Display, HudPosition, HudSize, InkStyle, LyricsMode, LyricsPosition, PoliceDisplay,
-    PoliceFeedMode, Settings, SubtitleStyles, DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
+    PoliceFeedMode, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, LETTER_SPACING_RANGE,
+    MAX_SUBTITLE_OFFSET_MS,
 };
 
 #[cfg(windows)]
 mod plugin;
 
 #[cfg(windows)]
-pub use plugin::PreviewPainter;
+pub use plugin::{initialize_hud_fonts, PreviewPainter};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

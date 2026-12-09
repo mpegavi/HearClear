@@ -401,6 +401,12 @@ impl Library {
         Ok((title, artist))
     }
 
+    pub fn is_podcast(&self, track: i64) -> Result<bool> {
+        let mut row = self.database.prepare("SELECT info FROM tracks WHERE n=?1")?;
+        row.integer_arg(1, track)?;
+        Ok(row.step()? && podcast_metadata(&row.text(0)))
+    }
+
     pub fn aliases(&self, audio_id: &str) -> Result<Vec<String>> {
         let mut ids = vec![audio_id.to_string()];
         if self.police_aliases {
@@ -426,6 +432,27 @@ impl Library {
             field("audio_revision")?,
             field("fingerprint")?,
         ))
+    }
+}
+
+fn podcast_metadata(info: &str) -> bool {
+    let info: serde_json::Value = serde_json::from_str(info).unwrap_or_default();
+    info["source_kind"] == "podcast"
+        || info["categories"].as_array().into_iter().flatten().any(|name| name == "podcast")
+        || info["refs"].as_array().into_iter().flatten().any(|row| row["category"] == "podcast")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::podcast_metadata;
+
+    #[test]
+    fn podcasts_use_explicit_track_metadata() {
+        assert!(podcast_metadata(r#"{"categories":["speech","podcast"]}"#));
+        assert!(podcast_metadata(r#"{"refs":[{"category":"podcast"}]}"#));
+        assert!(podcast_metadata(r#"{"source_kind":"podcast"}"#));
+        assert!(!podcast_metadata(r#"{"title":"Podcast Hour","categories":["talk"]}"#));
+        assert!(!podcast_metadata(""));
     }
 }
 
