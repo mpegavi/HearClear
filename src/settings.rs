@@ -135,6 +135,54 @@ pub struct HudPosition {
     pub y: f64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HudSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InkStyle {
+    pub color: Option<[u8; 3]>,
+    pub opacity: u8,
+}
+
+impl Default for InkStyle {
+    fn default() -> Self {
+        Self {
+            color: None,
+            opacity: 100,
+        }
+    }
+}
+
+impl InkStyle {
+    pub fn bgra(self, fallback: [u8; 3], opacity: u8) -> [u8; 4] {
+        let [b, g, r] = self.color.map_or(fallback, |[r, g, b]| [b, g, r]);
+        [
+            b,
+            g,
+            r,
+            ((u16::from(self.opacity) * u16::from(opacity) + 50) / 100) as u8,
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BlockPaint {
+    pub prefix: InkStyle,
+    pub body: InkStyle,
+    pub prefix_size: Option<i32>,
+}
+
+impl BlockPaint {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BlockStyle {
@@ -144,6 +192,10 @@ pub struct BlockStyle {
     pub text_size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<HudPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<HudSize>,
+    #[serde(skip_serializing_if = "BlockPaint::is_default")]
+    pub paint: BlockPaint,
 }
 
 impl BlockStyle {
@@ -367,6 +419,16 @@ impl Settings {
             if style.text_size.is_some_and(|size| !(16..=72).contains(&size)) {
                 return Err("各区域字号请输入 16 到 72 之间的整数。".into());
             }
+            if style
+                .paint
+                .prefix_size
+                .is_some_and(|size| !(10..=120).contains(&size))
+            {
+                return Err("前缀字号请输入 10 到 120 之间的整数。".into());
+            }
+            if style.paint.prefix.opacity > 100 || style.paint.body.opacity > 100 {
+                return Err("不透明度请输入 0 到 100 之间的整数。".into());
+            }
             if style.font_family.as_ref().is_some_and(|name| {
                 name.trim().is_empty() || name.encode_utf16().count() > 31 || name.contains('\0')
             }) {
@@ -376,6 +438,11 @@ impl Settings {
                 !(0.0..=1.0).contains(&position.x) || !(0.0..=1.0).contains(&position.y)
             }) {
                 return Err("字幕位置超出预览画面。".into());
+            }
+            if style.size.is_some_and(|size| {
+                !(0.0 < size.width && size.width <= 1.0 && 0.0 < size.height && size.height <= 1.0)
+            }) {
+                return Err("字幕区域宽高超出预览画面。".into());
             }
         }
         if Channel::ALL.into_iter().any(|channel| {

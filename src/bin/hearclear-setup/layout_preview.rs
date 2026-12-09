@@ -1,7 +1,7 @@
 use super::window::{control, set_text};
 use hearclear::{
     hud_layout::{HudLayout, HudPanel, Module},
-    HudPosition, Result, Settings, SubtitleStyles,
+    HudPosition, HudSize, PreviewPainter, Result, Settings, SubtitleStyles,
 };
 use std::{cell::RefCell, mem::zeroed};
 use windows_sys::{
@@ -25,6 +25,7 @@ const HEIGHT: i32 = 288;
 const DESIGN: [i32; 2] = [1920, 1080];
 const HANDLE_WIDTH: i32 = 94;
 const HANDLE_HEIGHT: i32 = 20;
+const GRIP: i32 = 8;
 
 pub(super) struct LayoutPreview {
     pub hwnd: HWND,
@@ -40,13 +41,35 @@ struct State {
     live_viewport: bool,
     canvas: [i32; 2],
     readout: HWND,
+    painter: PreviewPainter,
+}
+
+#[derive(Clone, Copy)]
+enum Gesture {
+    Move,
+    Width,
+    Height,
+    Both,
+}
+
+impl Gesture {
+    fn cursor(self) -> *const u16 {
+        match self {
+            Self::Move => IDC_SIZEALL,
+            Self::Width => IDC_SIZEWE,
+            Self::Height => IDC_SIZENS,
+            Self::Both => IDC_SIZENWSE,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Drag {
     start_cursor: [i32; 2],
-    start_position: [i32; 2],
+    bounds: [i32; 4],
     saved_position: Option<HudPosition>,
+    saved_size: Option<HudSize>,
+    gesture: Gesture,
     moved: bool,
 }
 
@@ -85,6 +108,7 @@ impl LayoutPreview {
             live_viewport: false,
             canvas: [WIDTH, HEIGHT],
             readout,
+            painter: PreviewPainter::default(),
         }));
         unsafe {
             SetWindowLongPtrW(
@@ -103,13 +127,14 @@ impl LayoutPreview {
         layout: Option<HudLayout>,
         viewport: Option<[i32; 2]>,
     ) {
-        self.apply_positions(&mut settings.subtitle_styles);
+        self.apply_layout(&mut settings.subtitle_styles);
         let mut state = self.state.borrow_mut();
         state.settings = settings;
         state.layout = layout;
         let viewport = viewport.filter(|&[w, h]| w > 0 && h > 0);
         state.viewport = viewport.unwrap_or(DESIGN);
         state.live_viewport = viewport.is_some();
+        state.painter.clear();
         state.update_readout();
         redraw(self.hwnd);
     }
@@ -119,23 +144,22 @@ impl LayoutPreview {
         unsafe { MoveWindow(self.hwnd, 20, 106, width, height, 1) };
     }
 
-    pub fn apply_positions(&self, styles: &mut SubtitleStyles) {
+    pub fn apply_layout(&self, styles: &mut SubtitleStyles) {
         let state = self.state.borrow();
         for module in Module::ALL {
-            styles.blocks.get_mut(module).position =
-                state.settings.subtitle_styles.blocks.get(module).position;
+            let draft = state.settings.subtitle_styles.blocks.get(module);
+            let block = styles.blocks.get_mut(module);
+            block.position = draft.position;
+            block.size = draft.size;
         }
     }
 
     pub fn reset(&self) {
         let mut state = self.state.borrow_mut();
         for module in Module::ALL {
-            state
-                .settings
-                .subtitle_styles
-                .blocks
-                .get_mut(module)
-                .position = None;
+            let block = state.settings.subtitle_styles.blocks.get_mut(module);
+            block.position = None;
+            block.size = None;
         }
         state.update_readout();
         redraw(self.hwnd);
@@ -189,12 +213,8 @@ impl State {
     }
 
     fn handle(&self, module: Module) -> [i32; 4] {
-        let [left, top, _, bottom] = self.bounds(module);
-        let top = if self.panel(module).top_inset.is_some() {
-            top
-        } else {
-            bottom - HANDLE_HEIGHT
-        };
+        let [left, top, _, _] = self.bounds(module);
+        let top = top - HANDLE_HEIGHT;
         let [width, height] = self.canvas;
         let label_width = HANDLE_WIDTH.min(width);
         let label_height = HANDLE_HEIGHT.min(height);
@@ -209,6 +229,32 @@ impl State {
             .into_iter()
             .filter(move |module| Some(*module) != selected)
             .chain(selected)
+    }
+
+    fn target(&self, [x, y]: [i32; 2]) -> Option<(Module, Gesture)> {
+        if let Some(module) = self.selected {
+            let [left, top, right, bottom] = self.bounds(module);
+            let under_right =
+                (x - right).abs() <= GRIP && (top - GRIP..=bottom + GRIP).contains(&y);
+            let under_bottom =
+                (y - bottom).abs() <= GRIP && (left - GRIP..=right + GRIP).contains(&x);
+            if let Some(gesture) = match (under_right, under_bottom) {
+                (true, true) => Some(Gesture::Both),
+                (true, false) => Some(Gesture::Width),
+                (false, true) => Some(Gesture::Height),
+                _ => None,
+            } {
+                return Some((module, gesture));
+            }
+        }
+        let hit = |[left, top, right, bottom]: [i32; 4]| {
+            (left..right).contains(&x) && (top..bottom).contains(&y)
+        };
+        self.order()
+            .rev()
+            .find(|&module| hit(self.handle(module)))
+            .or_else(|| self.order().rev().find(|&module| hit(self.bounds(module))))
+            .map(|module| (module, Gesture::Move))
     }
 
     fn move_to(&mut self, module: Module, [x, y]: [f64; 2]) {
@@ -235,13 +281,13 @@ impl State {
             || format!("{source} {w} × {h} · 选中区域查看坐标"),
             |module| {
                 let panel = self.panel(module);
-                let [x, top, _, height] = panel.bounds;
+                let [x, top, width, height] = panel.bounds;
                 let y = if panel.top_inset.is_some() {
                     top
                 } else {
                     top + height
                 };
-                format!("{source} {w} × {h}    X {x} px    Y {y} px")
+                format!("{source} {w} × {h}    X {x} / Y {y}    区域 {width} × {height} px")
             },
         );
         set_text(self.readout, &label);
@@ -255,21 +301,39 @@ impl State {
             if !drag.moved {
                 return false;
             }
-            self.settings
-                .subtitle_styles
-                .blocks
-                .get_mut(module)
-                .position = drag.saved_position;
+            let block = self.settings.subtitle_styles.blocks.get_mut(module);
+            block.position = drag.saved_position;
+            block.size = drag.saved_size;
             self.update_readout();
             return true;
         }
         let [_, _, w, h] = self.frame();
         let [view_w, view_h] = self.viewport;
-        let x = f64::from(drag.start_position[0])
-            + f64::from(current[0] - drag.start_cursor[0]) * f64::from(view_w) / f64::from(w);
-        let y = f64::from(drag.start_position[1])
-            + f64::from(current[1] - drag.start_cursor[1]) * f64::from(view_h) / f64::from(h);
-        self.move_to(module, [x, y]);
+        let [x, y, width, height] = drag.bounds;
+        let dx = f64::from(current[0] - drag.start_cursor[0]) * f64::from(view_w) / f64::from(w);
+        let dy = f64::from(current[1] - drag.start_cursor[1]) * f64::from(view_h) / f64::from(h);
+        if matches!(drag.gesture, Gesture::Move) {
+            self.move_to(module, [f64::from(x) + dx, f64::from(y) + dy]);
+        } else {
+            let resize_width = matches!(drag.gesture, Gesture::Width | Gesture::Both);
+            let resize_height = matches!(drag.gesture, Gesture::Height | Gesture::Both);
+            let max_width = f64::from((view_w - x).max(1));
+            let max_height = f64::from((view_h - y).max(1));
+            let width = (f64::from(width) + if resize_width { dx } else { 0.0 })
+                .clamp(48.0f64.min(max_width), max_width);
+            let height = (f64::from(height) + if resize_height { dy } else { 0.0 })
+                .clamp(24.0f64.min(max_height), max_height);
+            let block = self.settings.subtitle_styles.blocks.get_mut(module);
+            block.position = Some(HudPosition {
+                x: f64::from(x) / f64::from(view_w),
+                y: f64::from(y) / f64::from(view_h),
+            });
+            block.size = Some(HudSize {
+                width: width / f64::from(view_w),
+                height: height / f64::from(view_h),
+            });
+            self.update_readout();
+        }
         self.drag = Some(Drag {
             moved: true,
             ..drag
@@ -277,7 +341,7 @@ impl State {
         true
     }
 
-    fn paint(&self, dc: HDC) {
+    fn paint(&mut self, dc: HDC) {
         let [width, height] = self.canvas;
         let canvas = rect([0, 0, width, height]);
         let background = unsafe { CreateSolidBrush(0x0027211b) };
@@ -290,6 +354,18 @@ impl State {
             let game = rect([x, y, x + w, y + h]);
             FillRect(dc, &game, panel);
             FrameRect(dc, &game, border);
+            for module in self.order() {
+                let [x, y, right, bottom] = self.bounds(module);
+                let panel = self.panel(module);
+                self.painter.draw(
+                    dc,
+                    module,
+                    [x, y, right - x, bottom - y],
+                    panel,
+                    &self.settings,
+                    self.layout.as_ref(),
+                );
+            }
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, 0x00f6f4ed);
             let font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
@@ -304,6 +380,16 @@ impl State {
                         border
                     },
                 );
+            }
+            if let Some(module) = self.selected {
+                let [left, top, right, bottom] = self.bounds(module);
+                for [x, y] in [
+                    [right, (top + bottom) / 2],
+                    [(left + right) / 2, bottom],
+                    [right, bottom],
+                ] {
+                    FillRect(dc, &rect([x - 3, y - 3, x + 4, y + 4]), selected);
+                }
             }
             for module in self.order() {
                 let [left, top, right, bottom] = self.handle(module);
@@ -376,38 +462,47 @@ unsafe extern "system" fn window_proc(
         WM_PAINT => {
             let mut painting = unsafe { zeroed() };
             let dc = unsafe { BeginPaint(hwnd, &mut painting) };
-            if let Ok(state) = state.try_borrow() {
-                state.paint(dc);
+            if let Ok(mut state) = state.try_borrow_mut() {
+                let [w, h] = state.canvas;
+                let buffer = unsafe { CreateCompatibleDC(dc) };
+                let bitmap = unsafe { CreateCompatibleBitmap(dc, w, h) };
+                if buffer != 0 && bitmap != 0 {
+                    unsafe {
+                        let old = SelectObject(buffer, bitmap);
+                        state.paint(buffer);
+                        BitBlt(dc, 0, 0, w, h, buffer, 0, 0, SRCCOPY);
+                        SelectObject(buffer, old);
+                    }
+                } else {
+                    state.paint(dc);
+                }
+                unsafe {
+                    if bitmap != 0 {
+                        DeleteObject(bitmap);
+                    }
+                    if buffer != 0 {
+                        DeleteDC(buffer);
+                    }
+                }
             }
             unsafe { EndPaint(hwnd, &painting) };
             return 0;
         }
         WM_LBUTTONDOWN => {
-            let [x, y] = point(lparam);
-            let selected = {
-                let state = state.borrow();
-                let hit = |[left, top, right, bottom]: [i32; 4]| {
-                    (left..right).contains(&x) && (top..bottom).contains(&y)
-                };
-                state
-                    .order()
-                    .rev()
-                    .find(|&module| hit(state.handle(module)))
-                    .or_else(|| {
-                        state
-                            .order()
-                            .rev()
-                            .find(|&module| hit(state.bounds(module)))
-                    })
-            };
-            if let Some(module) = selected {
+            let cursor = point(lparam);
+            let target = state.borrow().target(cursor);
+            if let Some((module, gesture)) = target {
                 let mut state = state.borrow_mut();
-                let [left, top, _, _] = state.panel(module).bounds;
+                let bounds = state.panel(module).bounds;
+                let block = state.settings.subtitle_styles.blocks.get(module);
+                let (saved_position, saved_size) = (block.position, block.size);
                 state.selected = Some(module);
                 state.drag = Some(Drag {
-                    start_cursor: [x, y],
-                    start_position: [left, top],
-                    saved_position: state.settings.subtitle_styles.blocks.get(module).position,
+                    start_cursor: cursor,
+                    bounds,
+                    saved_position,
+                    saved_size,
+                    gesture,
                     moved: false,
                 });
                 state.update_readout();
@@ -421,7 +516,16 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_MOUSEMOVE => {
-            if state.borrow_mut().move_drag(point(lparam)) {
+            let mut state = state.borrow_mut();
+            let cursor = point(lparam);
+            let gesture = state
+                .drag
+                .map(|drag| drag.gesture)
+                .or_else(|| state.target(cursor).map(|(_, gesture)| gesture));
+            unsafe {
+                SetCursor(LoadCursorW(0, gesture.map_or(IDC_ARROW, Gesture::cursor)));
+            }
+            if state.move_drag(cursor) {
                 redraw(hwnd);
             }
             return 0;

@@ -2,6 +2,7 @@ mod alpha;
 mod audio;
 mod lyrics_view;
 mod overlay;
+pub use overlay::PreviewPainter;
 
 use crate::{
     radio::{Caption, Channel, Cue, Lyrics, PoliceCard, Radio, Stream},

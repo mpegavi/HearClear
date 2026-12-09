@@ -14,6 +14,84 @@ pub const SINGLE: u32 = DT_SINGLELINE;
 pub const WRAP: u32 = DT_WORDBREAK;
 const TEXT_FLAGS: u32 = DT_NOPREFIX | DT_END_ELLIPSIS;
 
+#[derive(Clone, Copy)]
+pub enum Glyph {
+    Radio,
+    Person,
+    Headset,
+    Air,
+    Pin,
+    Car,
+    Shield,
+}
+
+impl Glyph {
+    fn strokes(self) -> &'static [[f32; 5]] {
+        match self {
+            Self::Radio => &[
+                [4., 5., 12., 5., 0.8],
+                [4., 5., 4., 13., 0.8],
+                [4., 13., 12., 13., 0.8],
+                [12., 13., 12., 5., 0.8],
+                [5., 5., 5., 2., 0.8],
+                [7., 8., 10., 8., 0.7],
+                [7., 10., 10., 10., 0.7],
+            ],
+            Self::Person => &[
+                [7., 3., 9., 3., 1.2],
+                [9., 3., 10., 5., 1.2],
+                [10., 5., 9., 7., 1.2],
+                [9., 7., 7., 7., 1.2],
+                [7., 7., 6., 5., 1.2],
+                [6., 5., 7., 3., 1.2],
+                [3., 13., 4., 10., 0.9],
+                [4., 10., 12., 10., 0.9],
+                [12., 10., 13., 13., 0.9],
+            ],
+            Self::Headset => &[
+                [3., 11., 3., 6., 1.],
+                [3., 6., 5., 3., 0.8],
+                [5., 3., 11., 3., 0.8],
+                [11., 3., 13., 6., 0.8],
+                [13., 6., 13., 11., 1.],
+                [13., 11., 10., 13., 0.8],
+                [10., 13., 8., 13., 0.8],
+            ],
+            Self::Air => &[
+                [2., 5., 14., 5., 0.9],
+                [8., 3., 8., 12., 0.9],
+                [4., 13., 8., 11., 0.9],
+                [8., 11., 12., 13., 0.9],
+            ],
+            Self::Pin => &[
+                [5., 4., 11., 4., 0.8],
+                [5., 4., 4., 8., 0.8],
+                [11., 4., 12., 8., 0.8],
+                [4., 8., 8., 13., 0.8],
+                [12., 8., 8., 13., 0.8],
+                [8., 6., 8.1, 6., 1.],
+            ],
+            Self::Car => &[
+                [3., 9., 5., 5., 0.8],
+                [5., 5., 11., 5., 0.8],
+                [11., 5., 13., 9., 0.8],
+                [3., 9., 13., 9., 0.8],
+                [3., 9., 3., 12., 1.],
+                [13., 9., 13., 12., 1.],
+                [3., 11., 13., 11., 0.8],
+            ],
+            Self::Shield => &[
+                [8., 2., 13., 4., 0.8],
+                [13., 4., 12., 10., 0.8],
+                [12., 10., 8., 14., 0.8],
+                [8., 14., 4., 10., 0.8],
+                [4., 10., 3., 4., 0.8],
+                [3., 4., 8., 2., 0.8],
+            ],
+        }
+    }
+}
+
 struct Bitmap {
     dc: HDC,
     handle: HBITMAP,
@@ -100,12 +178,18 @@ impl Drop for Bitmap {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum FontFace {
+    Subtitle,
+    Symbol,
+}
+
 pub struct Surface {
     width: i32,
     height: i32,
     canvas: Bitmap,
     mask: Bitmap,
-    fonts: HashMap<(i32, bool), HFONT>,
+    fonts: HashMap<(i32, bool, FontFace), HFONT>,
     font_family: String,
 }
 
@@ -152,9 +236,12 @@ impl Surface {
         }
     }
 
-    fn font(&mut self, size: i32, bold: bool) -> HFONT {
-        let family = &self.font_family;
-        *self.fonts.entry((size, bold)).or_insert_with(|| unsafe {
+    fn font(&mut self, size: i32, bold: bool, face: FontFace) -> HFONT {
+        let family = match face {
+            FontFace::Subtitle => self.font_family.as_str(),
+            FontFace::Symbol => "Segoe UI Symbol",
+        };
+        *self.fonts.entry((size, bold, face)).or_insert_with(|| unsafe {
             let family: Vec<_> = family.encode_utf16().chain(Some(0)).collect();
             CreateFontW(
                 -size,
@@ -180,7 +267,7 @@ impl Surface {
             return 0;
         }
         let dc = self.mask.dc;
-        let font = self.font(size, bold);
+        let font = self.font(size, bold, FontFace::Subtitle);
         let old = unsafe { SelectObject(dc, font) };
         let mut bounds = rect([0, 0, width, 0]);
         let height = unsafe {
@@ -198,6 +285,20 @@ impl Surface {
         height
     }
 
+    pub fn text_width(&mut self, text: &[u16], size: i32, bold: bool) -> i32 {
+        let mut extent = SIZE { cx: 0, cy: 0 };
+        let dc = self.mask.dc;
+        let font = self.font(size, bold, FontFace::Subtitle);
+        unsafe {
+            let previous = SelectObject(dc, font);
+            GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut extent);
+            if previous != 0 {
+                SelectObject(dc, previous);
+            }
+        }
+        extent.cx
+    }
+
     pub fn text(
         &mut self,
         text: &[u16],
@@ -205,9 +306,37 @@ impl Surface {
         size: i32,
         bold: bool,
         flags: u32,
-        color: [u8; 3],
+        color: [u8; 4],
     ) {
-        if text.is_empty() || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+        let font = self.font(size, bold, FontFace::Subtitle);
+        self.draw_text(text, bounds, size, font, flags, color);
+    }
+
+    pub fn music_note(&mut self, [left, top]: [i32; 2], size: i32, color: [u8; 4]) {
+        if size < 1 || color[3] == 0 {
+            return;
+        }
+        let font = self.font(size, false, FontFace::Symbol);
+        self.draw_text(
+            &['♫' as u16],
+            [left, top, left + size, top + size],
+            size,
+            font,
+            CENTER | SINGLE | DT_VCENTER,
+            color,
+        );
+    }
+
+    fn draw_text(
+        &mut self,
+        text: &[u16],
+        bounds: [i32; 4],
+        size: i32,
+        font: HFONT,
+        flags: u32,
+        [b, g, r, opacity]: [u8; 4],
+    ) {
+        if opacity == 0 || text.is_empty() || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return;
         }
         let radius = (size / 16).clamp(1, 3);
@@ -219,7 +348,6 @@ impl Surface {
             return;
         }
         let dc = self.mask.dc;
-        let font = self.font(size, bold);
         let old = unsafe { SelectObject(dc, font) };
         let clear = rect([left, top, right, bottom]);
         let mut target = rect(bounds);
@@ -238,7 +366,6 @@ impl Surface {
         }
         let source = self.mask.pixels();
         let pixels = self.canvas.pixels_mut();
-        let [b, g, r] = color;
         let canvas_width = self.width as usize;
         let sample = |x: i32, y: i32| -> u8 {
             if x < left || y < top || x >= right || y >= bottom {
@@ -264,9 +391,83 @@ impl Surface {
                 let shade = (u16::from(ring - fill) * 9 / 255) as u8;
                 let ink = [b, g, r].map(|c| premultiply(c, fill) + shade);
                 let off = y as usize * canvas_width + x as usize;
-                blend(&mut pixels[off], [ink[0], ink[1], ink[2], ring]);
+                blend(
+                    &mut pixels[off],
+                    [
+                        premultiply(ink[0], opacity),
+                        premultiply(ink[1], opacity),
+                        premultiply(ink[2], opacity),
+                        premultiply(ring, opacity),
+                    ],
+                );
             }
         }
+    }
+
+    pub fn icon(
+        &mut self,
+        glyph: Glyph,
+        [left, top]: [i32; 2],
+        size: i32,
+        [b, g, r, opacity]: [u8; 4],
+    ) {
+        if opacity == 0 || size < 1 {
+            return;
+        }
+        let scale = size as f32 / 16.0;
+        let width = self.width as usize;
+        let right = (left + size).min(self.width);
+        let bottom = (top + size).min(self.height);
+        let pixels = self.canvas.pixels_mut();
+        for y in top.max(0)..bottom {
+            for x in left.max(0)..right {
+                let [px, py] = [(x - left) as f32 + 0.5, (y - top) as f32 + 0.5];
+                let coverage = glyph
+                    .strokes()
+                    .iter()
+                    .map(|&[ax, ay, bx, by, radius]| {
+                        let [ax, ay, dx, dy] =
+                            [ax * scale, ay * scale, (bx - ax) * scale, (by - ay) * scale];
+                        let t =
+                            (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+                        let distance = (px - ax - t * dx).hypot(py - ay - t * dy);
+                        (radius * scale + 0.5 - distance).clamp(0., 1.)
+                    })
+                    .fold(0.0f32, f32::max);
+                let a = (f32::from(opacity) * coverage).round() as u8;
+                if a != 0 {
+                    let dst = &mut pixels[y as usize * width + x as usize];
+                    blend(
+                        dst,
+                        [premultiply(b, a), premultiply(g, a), premultiply(r, a), a],
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn blit(&self, target: HDC, x: i32, y: i32) {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            AlphaBlend(
+                target,
+                x,
+                y,
+                self.width,
+                self.height,
+                self.canvas.dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                blend,
+            )
+        };
     }
 
     pub fn fill(&mut self, [left, top, right, bottom]: [i32; 4], [b, g, r, a]: [u8; 4]) {

@@ -3,8 +3,8 @@ use hearclear::{
     hotkey::{Hotkey, Modifiers},
     hud_layout::{HudLayout, Module},
     radio::Channel,
-    Channels, Display, LyricsMode, PoliceDisplay, PoliceFeedMode, Result, Settings, SubtitleStyles,
-    DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
+    BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
+    Settings, SubtitleStyles, DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
 };
 use std::{
     ffi::{c_void, OsString},
@@ -19,8 +19,8 @@ use windows_sys::{
         System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
         UI::{
             Controls::Dialogs::{
-                CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-                OFN_PATHMUSTEXIST, OPENFILENAMEW,
+                ChooseColorW, CommDlgExtendedError, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT,
+                CHOOSECOLORW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
             Input::KeyboardAndMouse::{
                 EnableWindow, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN,
@@ -37,6 +37,8 @@ pub(super) const USE_LAYOUT: usize = 202;
 pub(super) const BROWSE_LAYOUT: usize = 203;
 pub(super) const BROWSE_RESOURCES: usize = 204;
 const CHECKED: usize = 1;
+pub(super) const FIRST_COLOR_PICKER: usize = 300;
+pub(super) const LAST_COLOR_PICKER: usize = FIRST_COLOR_PICKER + 2 * Module::ALL.len() - 1;
 
 pub(super) struct Preferences {
     controls: Vec<HWND>,
@@ -253,6 +255,11 @@ impl Preferences {
     ) -> (Settings, Option<HudLayout>) {
         let mut settings = self.layout_settings();
         settings.subtitle_styles = styles;
+        settings.display = match current(self.display) {
+            1 => Display::Source,
+            2 => Display::Bilingual,
+            _ => Display::Translation,
+        };
         if let Ok(size) = entered(self.text_size).trim().parse::<i32>() {
             if (16..=72).contains(&size) {
                 settings.text_size = size;
@@ -295,7 +302,6 @@ pub(super) struct StylesPage {
     displays: [HWND; 4],
     offsets: [HWND; 4],
     fonts: [HWND; Module::ALL.len()],
-    sizes: [HWND; Module::ALL.len()],
     lyrics_mode: HWND,
     police_display: HWND,
     police_feed: HWND,
@@ -313,13 +319,11 @@ impl StylesPage {
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
         form.label([20, 64, 98, 22], "区域")?;
-        form.label([120, 64, 147, 22], "字体")?;
-        form.label([277, 64, 63, 22], "字号")?;
+        form.label([120, 64, 204, 22], "字体")?;
         form.label([346, 64, 105, 22], "显示语言")?;
         form.label([457, 64, 84, 22], "同步（ms）")?;
 
         let mut fonts = [0; Module::ALL.len()];
-        let mut sizes = [0; Module::ALL.len()];
         let mut displays = [0; 4];
         let mut offsets = [0; 4];
         let names = ["电台与播客", "音乐歌词", "路人对白", "警频播报", "警情卡"];
@@ -327,17 +331,7 @@ impl StylesPage {
             let style = styles.blocks.get(block);
             let y = 92 + i as i32 * 37;
             form.label([20, y + 4, 98, 24], names[i])?;
-            fonts[i] = form.font_combo([120, y, 147, 174], style.font_family.as_deref())?;
-            let size = if block == Module::Lyrics {
-                style.text_size.or(styles.lyrics_size)
-            } else {
-                style.text_size
-            };
-            sizes[i] = form.edit(
-                [277, y, 58, 24],
-                &size.map_or_else(String::new, |size| size.to_string()),
-            )?;
-
+            fonts[i] = form.font_combo([120, y, 204, 174], style.font_family.as_deref())?;
             if let Some(&channel) = Channel::ALL.get(i) {
                 let style = styles.channel(channel);
                 displays[i] = form.combo(
@@ -348,8 +342,14 @@ impl StylesPage {
                 offsets[i] = form.edit([457, y, 84, 24], &style.offset_ms.to_string())?;
             }
         }
-        form.label([20, 287, 521, 20], "字号 16–72，留空沿用默认字号。可选择字体，也可输入已安装的字体名。")?;
-        form.label([20, 311, 521, 20], "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。")?;
+        form.label(
+            [20, 287, 521, 20],
+            "可选择字体或输入已安装的字体名。字号和颜色在「配色与前缀」调整。",
+        )?;
+        form.label(
+            [20, 311, 521, 20],
+            "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。",
+        )?;
 
         form.label([20, 348, 95, 24], "歌词样式")?;
         let lyrics_mode = form.combo(
@@ -375,7 +375,6 @@ impl StylesPage {
             displays,
             offsets,
             fonts,
-            sizes,
             lyrics_mode,
             police_display,
             police_feed,
@@ -390,7 +389,6 @@ impl StylesPage {
 
     pub fn preview_values(&self) -> SubtitleStyles {
         let mut styles = self.original.clone();
-        styles.lyrics_size = None;
         styles.lyrics_mode = Some(if current(self.lyrics_mode) == 1 {
             LyricsMode::SingleLine
         } else {
@@ -403,11 +401,6 @@ impl StylesPage {
         };
         for (i, module) in Module::ALL.into_iter().enumerate() {
             let block = styles.blocks.get_mut(module);
-            block.text_size = entered(self.sizes[i])
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .filter(|size| (16..=72).contains(size));
             let name = entered(self.fonts[i]);
             let name = name.trim();
             block.font_family = (!name.is_empty() && name != FONT_OPTIONS[0]).then(|| name.into());
@@ -417,11 +410,6 @@ impl StylesPage {
 
     pub fn values(&self) -> Result<SubtitleStyles> {
         let styles = self.preview_values();
-        for (i, module) in Module::ALL.into_iter().enumerate() {
-            if !entered(self.sizes[i]).trim().is_empty() && styles.blocks.get(module).text_size.is_none() {
-                return Err("各区域字号请输入 16 到 72 之间的整数。".into());
-            }
-        }
         let mut blocks = [styles.radio, styles.music, styles.npc, styles.police];
         for (i, style) in blocks.iter_mut().enumerate() {
             style.display = match current(self.displays[i]) {
@@ -447,6 +435,179 @@ impl StylesPage {
         };
         Ok(SubtitleStyles { radio, music, npc, police, police_display, ..styles })
     }
+}
+
+pub(super) struct AppearancePage {
+    controls: Vec<HWND>,
+    rows: [[HWND; 6]; Module::ALL.len()],
+}
+
+impl AppearancePage {
+    pub fn create(parent: HWND, module: HINSTANCE, settings: &Settings) -> Result<Self> {
+        let mut form = Form {
+            parent,
+            module,
+            controls: Vec::new(),
+        };
+        form.label([20, 88, 75, 22], "区域")?;
+        form.label([103, 60, 203, 22], "前缀／图标")?;
+        form.label([326, 60, 216, 22], "正文")?;
+        let columns = [
+            [103, 68],
+            [202, 53],
+            [264, 51],
+            [326, 68],
+            [425, 53],
+            [487, 54],
+        ];
+        for (column, title) in
+            columns
+                .iter()
+                .zip(["颜色", "不透明度", "大小", "颜色", "不透明度", "字号"])
+        {
+            form.label([column[0], 88, column[1] + 10, 22], title)?;
+        }
+        let styles = &settings.subtitle_styles;
+        let mut rows = [[0; 6]; Module::ALL.len()];
+        for (i, area) in Module::ALL.into_iter().enumerate() {
+            let y = 116 + i as i32 * 40;
+            form.label(
+                [20, y + 4, 78, 22],
+                ["电台", "音乐", "路人对白", "警频播报", "警情卡"][i],
+            )?;
+            let block = styles.blocks.get(area);
+            let size = if area == Module::Lyrics {
+                block.text_size.or(styles.lyrics_size)
+            } else {
+                block.text_size
+            };
+            let values = [
+                format_color(block.paint.prefix.color),
+                block.paint.prefix.opacity.to_string(),
+                block
+                    .paint
+                    .prefix_size
+                    .map(|size| size.to_string())
+                    .unwrap_or_default(),
+                format_color(block.paint.body.color),
+                block.paint.body.opacity.to_string(),
+                size.map(|size| size.to_string()).unwrap_or_default(),
+            ];
+            for (j, ([x, width], value)) in columns.into_iter().zip(&values).enumerate() {
+                rows[i][j] = form.edit([x, y, width, 24], value)?;
+            }
+            form.button([174, y, 23, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
+            form.button([397, y, 23, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
+        }
+        form.label(
+            [20, 329, 521, 35],
+            "颜色可用「…」选取，也可输入 #RRGGBB。留空沿用各区域默认颜色。",
+        )?;
+        form.label(
+            [20, 369, 521, 35],
+            "不透明度 0–100%。前缀 10–120 px，正文 16–72 px。大小留空沿用默认。",
+        )?;
+        form.label(
+            [20, 409, 521, 28],
+            "音乐的前缀只显示音符。切到「位置预览」查看效果。",
+        )?;
+        Ok(Self {
+            controls: form.controls,
+            rows,
+        })
+    }
+
+    pub fn show(&self, show: bool) {
+        for &control in &self.controls {
+            unsafe { ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE }) };
+        }
+    }
+
+    pub fn choose_color(&self, owner: HWND, id: usize) {
+        let index = id - FIRST_COLOR_PICKER;
+        let control = self.rows[index / 2][(index % 2) * 3];
+        let [r, g, b] = parse_color(&entered(control))
+            .ok()
+            .flatten()
+            .unwrap_or([235, 238, 244]);
+        let mut custom = [0u32; 16];
+        let mut request = CHOOSECOLORW {
+            lStructSize: size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: owner,
+            rgbResult: u32::from_le_bytes([r, g, b, 0]),
+            lpCustColors: custom.as_mut_ptr(),
+            Flags: CC_RGBINIT | CC_FULLOPEN,
+            ..unsafe { zeroed() }
+        };
+        if unsafe { ChooseColorW(&mut request) } != 0 {
+            let [r, g, b, _] = request.rgbResult.to_le_bytes();
+            set_text(control, &format_color(Some([r, g, b])));
+        }
+    }
+
+    pub fn apply(&self, styles: &mut SubtitleStyles) -> Result<()> {
+        let mut blocks = styles.blocks.clone();
+        for (area, row) in Module::ALL.into_iter().zip(self.rows) {
+            let [prefix_color, prefix_opacity, prefix_size, body_color, body_opacity, body_size] =
+                row.map(entered);
+            let opacity = |value: &str| -> Result<u8> {
+                value
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|value| *value <= 100)
+                    .ok_or_else(|| "不透明度请输入 0 到 100 之间的整数。".into())
+            };
+            let style = blocks.get_mut(area);
+            style.paint = BlockPaint {
+                prefix: InkStyle {
+                    color: parse_color(&prefix_color)?,
+                    opacity: opacity(&prefix_opacity)?,
+                },
+                body: InkStyle {
+                    color: parse_color(&body_color)?,
+                    opacity: opacity(&body_opacity)?,
+                },
+                prefix_size: parse_size(&prefix_size, 10, 120)?,
+            };
+            style.text_size = parse_size(&body_size, 16, 72)?;
+        }
+        styles.blocks = blocks;
+        styles.lyrics_size = None;
+        Ok(())
+    }
+}
+
+fn format_color(color: Option<[u8; 3]>) -> String {
+    color
+        .map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
+        .unwrap_or_default()
+}
+
+fn parse_color(value: &str) -> Result<Option<[u8; 3]>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("颜色请输入六位十六进制色值，例如 #EAD09A。".into());
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16)?.to_be_bytes();
+    Ok(Some([r, g, b]))
+}
+
+fn parse_size(value: &str, min: i32, max: i32) -> Result<Option<i32>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|size| (min..=max).contains(size))
+        .map(Some)
+        .ok_or_else(|| format!("字号请输入 {min} 到 {max} 之间的整数。").into())
 }
 
 struct Form {

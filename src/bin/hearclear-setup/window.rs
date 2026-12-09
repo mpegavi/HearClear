@@ -1,6 +1,6 @@
 use super::{
     layout_preview::LayoutPreview,
-    preferences::{self, Preferences, StylesPage},
+    preferences::{self, AppearancePage, Preferences, StylesPage},
     release_catalog::{Catalog, LIST_FRESHNESS},
     resources::{self, Pack},
 };
@@ -44,6 +44,7 @@ const REFRESH_RELEASES: usize = 105;
 const STYLES_TAB: usize = 106;
 const POSITION_TAB: usize = 107;
 const RESET_POSITIONS: usize = 108;
+const APPEARANCE_TAB: usize = 109;
 const CHECKED: usize = 1;
 const COMPACT_WINDOW: [i32; 2] = [580, 580];
 const POSITION_WINDOW: [i32; 2] = [880, 725];
@@ -64,6 +65,7 @@ struct Job {
 enum Page {
     Preferences,
     Styles,
+    Appearance,
     Position,
     Channels,
     Downloads,
@@ -75,8 +77,11 @@ struct SetupWindow {
     preferences: Preferences,
     styles: StylesPage,
     styles_tab: HWND,
+    appearance: AppearancePage,
+    appearance_tab: HWND,
     preview: LayoutPreview,
     position_tab: HWND,
+    position_window: [i32; 2],
     position_hint: HWND,
     position_readout: HWND,
     reset_positions: HWND,
@@ -225,20 +230,22 @@ impl SetupWindow {
                 content,
             )
         };
-        let subtitles_tab = tab([20, 17, 100, 29], SUBTITLES_TAB, "字幕设置")?;
-        let styles_tab = tab([125, 17, 100, 29], STYLES_TAB, "样式与同步")?;
-        let position_tab = tab([230, 17, 100, 29], POSITION_TAB, "位置预览")?;
-        let channels_tab = tab([335, 17, 100, 29], CHANNELS_TAB, "频道状态")?;
-        let downloads_tab = tab([440, 17, 101, 29], DOWNLOADS_TAB, "资源下载")?;
+        let subtitles_tab = tab([20, 17, 82, 29], SUBTITLES_TAB, "字幕设置")?;
+        let styles_tab = tab([107, 17, 82, 29], STYLES_TAB, "样式与同步")?;
+        let appearance_tab = tab([194, 17, 82, 29], APPEARANCE_TAB, "配色与前缀")?;
+        let position_tab = tab([281, 17, 82, 29], POSITION_TAB, "位置预览")?;
+        let channels_tab = tab([368, 17, 82, 29], CHANNELS_TAB, "频道状态")?;
+        let downloads_tab = tab([455, 17, 86, 29], DOWNLOADS_TAB, "资源下载")?;
         let styles = StylesPage::create(hwnd, module, settings, &directory)?;
+        let appearance = AppearancePage::create(hwnd, module, settings)?;
         let form = Preferences::create(hwnd, module, settings, &directory)?;
         let position_hint = text(
             [20, 64, 512, 37],
-            "拖动标签调整位置。空格选区，方向键移动 1 px，Shift＋方向键移动 10 px。",
+            "拖动字幕移动。拖右边或下边改变宽高，右下角可一起调。空格选区，方向键微调。",
         )?;
         let position_readout = text([169, 413, 363, 23], "")?;
         let preview = LayoutPreview::create(hwnd, module, settings, position_readout)?;
-        let reset_positions = button([20, 408, 133, 28], RESET_POSITIONS, "重置拖动位置")?;
+        let reset_positions = button([20, 408, 133, 28], RESET_POSITIONS, "重置位置与大小")?;
         let preferences_status = text(
             [20, 461, 521, 30],
             "显示设置即时生效。更换目录或数据库语言后重启游戏。",
@@ -318,8 +325,11 @@ impl SetupWindow {
             preferences: form,
             styles,
             styles_tab,
+            appearance,
+            appearance_tab,
             preview,
             position_tab,
+            position_window: POSITION_WINDOW,
             position_hint,
             position_readout,
             reset_positions,
@@ -390,14 +400,23 @@ impl SetupWindow {
         self.preferences.show(page == Page::Preferences);
         preferences::set_checked(self.styles_tab, page == Page::Styles);
         self.styles.show(page == Page::Styles);
+        preferences::set_checked(self.appearance_tab, page == Page::Appearance);
+        self.appearance.show(page == Page::Appearance);
         preferences::set_checked(self.position_tab, page == Page::Position);
         let show =
             |hwnd, visible| unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
         if page == Page::Position {
-            let (settings, layout) = self.preferences.preview_settings(
-                &self.directory,
-                self.styles.preview_values(),
-            );
+            let mut styles = self
+                .styles
+                .values()
+                .unwrap_or_else(|_| self.styles.preview_values());
+            if let Err(error) = self.appearance.apply(&mut styles) {
+                set_text(
+                    self.preferences_status,
+                    &format!("请检查「配色与前缀」。{error}"),
+                );
+            }
+            let (settings, layout) = self.preferences.preview_settings(&self.directory, styles);
             let viewport = Report::running(&self.directory).and_then(|report| report.viewport);
             self.preview.refresh(settings, layout, viewport);
         }
@@ -435,10 +454,19 @@ impl SetupWindow {
         }
     }
 
-    fn resize_position_page(&self, expanded: bool) {
-        let [mut width, mut height] = if expanded { POSITION_WINDOW } else { COMPACT_WINDOW };
+    fn resize_position_page(&mut self, expanded: bool) {
+        let [mut width, mut height] = if expanded {
+            self.position_window
+        } else {
+            COMPACT_WINDOW
+        };
         let mut current: RECT = unsafe { zeroed() };
-        if unsafe { GetWindowRect(self.hwnd, &mut current) } == 0 { return; }
+        if unsafe { GetWindowRect(self.hwnd, &mut current) } == 0 {
+            return;
+        }
+        if !expanded {
+            self.position_window = [current.right - current.left, current.bottom - current.top];
+        }
         let (mut x, mut y) = (current.left, current.top);
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..unsafe { zeroed() } };
         let nearest = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -449,9 +477,30 @@ impl SetupWindow {
             x = x.clamp(work.left, work.right - width);
             y = y.clamp(work.top, work.bottom - height);
         }
-        unsafe { SetWindowPos(self.hwnd, 0, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) };
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32;
+            let style = if expanded {
+                style | WS_THICKFRAME
+            } else {
+                style & !WS_THICKFRAME
+            };
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
+            SetWindowPos(
+                self.hwnd,
+                0,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        self.layout_position_page(expanded);
+    }
 
-        let move_control = |hwnd: HWND, [x, y, w, h]: [i32; 4]| unsafe { MoveWindow(hwnd, x, y, w, h, 1) };
+    fn layout_position_page(&self, expanded: bool) {
+        let move_control =
+            |hwnd: HWND, [x, y, w, h]: [i32; 4]| unsafe { MoveWindow(hwnd, x, y, w, h, 1) };
         if !expanded {
             move_control(self.apply, [301, 492, 125, 30]);
             move_control(self.close, [436, 492, 105, 30]);
@@ -643,7 +692,8 @@ impl SetupWindow {
             police,
         };
         let styles = self.styles.values().and_then(|mut styles| {
-            self.preview.apply_positions(&mut styles);
+            self.appearance.apply(&mut styles)?;
+            self.preview.apply_layout(&mut styles);
             let mut channel_hotkeys = [None; Channel::ALL.len()];
             for (i, control) in self.channel_hotkeys.into_iter().enumerate() {
                 channel_hotkeys[i] = preferences::read_hotkey(control, CHANNEL_NAMES[i])?;
@@ -776,6 +826,7 @@ impl SetupWindow {
         for button in [
             self.subtitles_tab,
             self.styles_tab,
+            self.appearance_tab,
             self.position_tab,
             self.channels_tab,
             self.downloads_tab,
@@ -840,7 +891,10 @@ unsafe extern "system" fn window_proc(
         unsafe { PostQuitMessage(0) };
         return 0;
     }
-    if matches!(message, WM_COMMAND | WM_TIMER | WM_CLOSE) {
+    if matches!(
+        message,
+        WM_COMMAND | WM_TIMER | WM_CLOSE | WM_SIZE | WM_GETMINMAXINFO
+    ) {
         let state = unsafe {
             (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SetupWindow>).as_ref()
         };
@@ -852,6 +906,13 @@ unsafe extern "system" fn window_proc(
                     match (control_id, notification) {
                         (SUBTITLES_TAB, BN_CLICKED) => state.show_page(Page::Preferences),
                         (STYLES_TAB, BN_CLICKED) => state.show_page(Page::Styles),
+                        (APPEARANCE_TAB, BN_CLICKED) => state.show_page(Page::Appearance),
+                        (
+                            id @ preferences::FIRST_COLOR_PICKER..=preferences::LAST_COLOR_PICKER,
+                            BN_CLICKED,
+                        ) => {
+                            state.appearance.choose_color(hwnd, id);
+                        }
                         (POSITION_TAB, BN_CLICKED) => state.show_page(Page::Position),
                         (RESET_POSITIONS, BN_CLICKED) => state.preview.reset(),
                         (CHANNELS_TAB, BN_CLICKED) => state.show_page(Page::Channels),
@@ -897,6 +958,15 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 WM_CLOSE => state.close(hwnd),
+                WM_SIZE if state.page == Page::Position && wparam != SIZE_MINIMIZED as usize => {
+                    state.layout_position_page(true);
+                }
+                WM_GETMINMAXINFO if state.page == Page::Position => {
+                    if let Some(info) = unsafe { (lparam as *mut MINMAXINFO).as_mut() } {
+                        info.ptMinTrackSize.x = COMPACT_WINDOW[0];
+                        info.ptMinTrackSize.y = 520;
+                    }
+                }
                 _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
             }
             return 0;

@@ -1,6 +1,6 @@
 //! The JSON layout exported by Veyra-LocalizationPlus's offline HUD editor.
 
-use crate::{LyricsMode, LyricsPosition, PoliceFeedMode, Result, Settings};
+use crate::{BlockPaint, LyricsMode, LyricsPosition, PoliceFeedMode, Result, Settings};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -36,6 +36,8 @@ impl Module {
 pub struct HudPanel {
     pub bounds: [i32; 4],
     pub font_size: i32,
+    pub prefix_size: i32,
+    pub paint: BlockPaint,
     pub top_inset: Option<i32>,
     max_height: i32,
 }
@@ -79,6 +81,18 @@ impl HudPanel {
         };
         let min_font = if is_lyrics || imported.is_some() { 10 } else { 13 };
         let font_size = (font_size.round() as i32).clamp(min_font, 144);
+        let prefix_size = block
+            .paint
+            .prefix_size
+            .map_or_else(
+                || match module {
+                    Module::Lyrics => font_size * 5 / 3,
+                    Module::PoliceStatus => font_size,
+                    _ => font_size * 4 / 5,
+                },
+                |size| (f64::from(size) * height_scale).round() as i32,
+            )
+            .clamp(8, 220);
         let [mut x, mut y, mut panel_width, mut panel_height] = if let Some(target) = imported {
             [target.x, target.y, target.width, target.height].map(|value| value.round() as i32)
         } else {
@@ -130,7 +144,7 @@ impl HudPanel {
                 }
                 LyricsMode::SingleLine => {
                     panel_width = panel_width.max(width / 2);
-                    panel_height = font_size * 2;
+                    panel_height = (font_size * 2).max(prefix_size * 6 / 5);
                 }
             }
         } else if module == Module::PoliceRadio && recent_police {
@@ -141,11 +155,21 @@ impl HudPanel {
         } else if block.text_size.is_some() {
             panel_height = panel_height.max(font_size * 5);
         }
+        if let Some(size) = block.size {
+            panel_width = (size.width * f64::from(width)).round() as i32;
+            panel_height = (size.height * f64::from(height)).round() as i32;
+        }
         panel_width = panel_width.clamp(1, width.max(1));
         panel_height = panel_height.clamp(1, height.max(1));
         if let Some(position) = block.position {
-            let min_width = panel_width.min(font_size * 9);
-            let min_height = panel_height.min(font_size * 3);
+            let (min_width, min_height) = if block.size.is_some() {
+                (panel_width, panel_height)
+            } else {
+                (
+                    panel_width.min(font_size * 9),
+                    panel_height.min(font_size * 3),
+                )
+            };
             x = ((position.x * f64::from(width)).round() as i32)
                 .clamp(0, (width - min_width).max(0));
             y = ((position.y * f64::from(height)).round() as i32)
@@ -156,11 +180,17 @@ impl HudPanel {
             x = x.clamp(0, (width - panel_width).max(0));
             y = y.clamp(0, (height - panel_height).max(0));
         }
-        let top_inset = imported.map(|target| (4.0 * target.scale).round() as i32)
-            .or_else(|| (is_lyrics || module == Module::PoliceStatus
-                || module == Module::PoliceRadio && recent_police)
-                .then_some((4.0 * viewport_scale).round() as i32));
-        let max_height = if top_inset.is_some() {
+        let top_inset = imported
+            .map(|target| (4.0 * target.scale).round() as i32)
+            .or_else(|| {
+                (is_lyrics
+                    || module == Module::PoliceStatus
+                    || module == Module::PoliceRadio && recent_police)
+                    .then_some((4.0 * viewport_scale).round() as i32)
+            });
+        let max_height = if block.size.is_some() {
+            panel_height
+        } else if top_inset.is_some() {
             height - y
         } else {
             y + panel_height
@@ -168,6 +198,8 @@ impl HudPanel {
         Self {
             bounds: [x, y, panel_width, panel_height],
             font_size,
+            prefix_size,
+            paint: block.paint,
             top_inset,
             max_height: max_height.max(panel_height),
         }

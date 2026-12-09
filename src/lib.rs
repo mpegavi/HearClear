@@ -16,12 +16,15 @@ pub mod runtime_status;
 pub mod wav;
 
 pub use settings::{
-    configured_resource_directory, BlockStyle, BlockStyles, ChannelStyle, Channels, Display,
-    HudPosition, LyricsMode, LyricsPosition, PoliceDisplay, PoliceFeedMode, Settings, SubtitleStyles,
-    DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
+    configured_resource_directory, BlockPaint, BlockStyle, BlockStyles, ChannelStyle, Channels,
+    Display, HudPosition, HudSize, InkStyle, LyricsMode, LyricsPosition, PoliceDisplay,
+    PoliceFeedMode, Settings, SubtitleStyles, DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
 };
 
 #[cfg(windows)]
 mod plugin;
+
+#[cfg(windows)]
+pub use plugin::PreviewPainter;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
