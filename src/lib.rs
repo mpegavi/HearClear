@@ -6,6 +6,7 @@ mod police_waveform;
 mod settings;
 mod sqlite;
 
+pub mod database_version;
 pub mod hotkey;
 pub mod hud_layout;
 pub mod radio;

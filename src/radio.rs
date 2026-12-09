@@ -274,6 +274,16 @@ impl Radio {
         })
     }
 
+    pub fn validate_installed(root: &Path, language: &str, channel: Channel) -> Result<()> {
+        let radio = Self::open_channel(root, language, channel)?;
+        if let Some(police) = &radio.police {
+            if police.bank.is_none() || police.catalog.is_none() {
+                return Err(police.notices.join("; ").into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn stream(self, rate: u32) -> Result<Stream> {
         if !(6000..=192000).contains(&rate) {
             return Err("Unsupported input sample rate".into());

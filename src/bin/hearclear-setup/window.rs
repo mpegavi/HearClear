@@ -1,8 +1,10 @@
 use super::{
     preferences::{self, Preferences},
+    release_catalog::{Catalog, LIST_FRESHNESS},
     resources::{self, Pack},
 };
 use hearclear::{
+    database_version::installed_version,
     radio::Channel,
     runtime_status::{ChannelStatus, Report},
     Channels, Result, Settings,
@@ -36,6 +38,7 @@ const CLOSE: usize = 101;
 const SUBTITLES_TAB: usize = 102;
 const DOWNLOADS_TAB: usize = 103;
 const CHANNELS_TAB: usize = 104;
+const REFRESH_RELEASES: usize = 105;
 const CHECKED: usize = 1;
 
 enum Update {
@@ -71,7 +74,12 @@ struct SetupWindow {
     steady_lyrics: HWND,
     next_status: Instant,
     language: String,
-    download_controls: [HWND; 8],
+    download_controls: [HWND; 9],
+    download_hint: HWND,
+    refresh_releases: HWND,
+    catalog: Option<Catalog>,
+    catalog_lookup: Option<mpsc::Receiver<Catalog>>,
+    catalog_checked: Option<Instant>,
     resource_label: HWND,
     resource_dir: PathBuf,
     download_dir: PathBuf,
@@ -244,7 +252,7 @@ impl SetupWindow {
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 [20, 112 + 31 * index as i32, 521, 26],
                 110 + index,
-                pack.option_label(),
+                pack.label(),
             )?;
         }
         preferences::set_checked(packs[0], true);
@@ -255,7 +263,8 @@ impl SetupWindow {
         )?;
         let status = text([20, 348, 521, 100], "")?;
         let apply = button([301, 492, 125, 30], preferences::SAVE, "保存设置")?;
-        let download = button([301, 492, 125, 30], DOWNLOAD, "下载所选")?;
+        let download = button([301, 492, 125, 30], DOWNLOAD, "下载／更新所选")?;
+        let refresh_releases = button([20, 492, 125, 30], REFRESH_RELEASES, "检查更新")?;
         let close = button([436, 492, 105, 30], CLOSE, "关闭")?;
         let mut state = Self {
             directory: directory.clone(),
@@ -273,6 +282,11 @@ impl SetupWindow {
             steady_lyrics,
             next_status: Instant::now(),
             language: settings.language.clone(),
+            download_hint,
+            refresh_releases,
+            catalog: None,
+            catalog_lookup: None,
+            catalog_checked: None,
             download_controls: [
                 download_hint,
                 packs[0],
@@ -282,6 +296,7 @@ impl SetupWindow {
                 resource_label,
                 status,
                 download,
+                refresh_releases,
             ],
             resource_label,
             resource_dir,
@@ -323,6 +338,116 @@ impl SetupWindow {
         }
         if page == Page::Channels {
             self.refresh_channels();
+        } else if page == Page::Downloads {
+            if self
+                .catalog_checked
+                .is_none_or(|time| time.elapsed() >= LIST_FRESHNESS)
+            {
+                self.check_catalog();
+            } else {
+                self.refresh_download_options();
+            }
+        }
+    }
+
+    fn check_catalog(&mut self) {
+        if self.catalog_lookup.is_some() || self.job.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        match thread::Builder::new()
+            .name("HearClear database releases".into())
+            .spawn(move || {
+                let _ = sender.send(Catalog::check());
+            }) {
+            Ok(_) => {
+                self.catalog_lookup = Some(receiver);
+                set_text(self.download_hint, "正在检查 LocalizationPlus 数据库更新…");
+                set_text(self.status, "");
+                self.refresh_download_options();
+            }
+            Err(error) => set_text(self.status, &format!("无法检查更新：{error}")),
+        }
+    }
+
+    fn poll_catalog(&mut self) {
+        let Some(receiver) = &self.catalog_lookup else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(catalog) => Some(catalog),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.catalog_lookup = None;
+        self.catalog_checked = Some(Instant::now());
+        match result {
+            Some(catalog) => {
+                let label = if catalog.offline {
+                    "备用下载版本"
+                } else {
+                    "上游数据库最新版本"
+                };
+                set_text(
+                    self.download_hint,
+                    &format!(
+                        "{label}  {}\n安装完成后重启游戏。警频解包建议预留 12 GB。",
+                        catalog.newest
+                    ),
+                );
+                set_text(self.status, catalog.status.as_deref().unwrap_or(""));
+                self.catalog = Some(catalog);
+            }
+            None => set_text(self.status, "版本查询意外退出，请重新检查。"),
+        }
+        self.refresh_download_options();
+    }
+
+    fn refresh_download_options(&self) {
+        let idle = self.catalog_lookup.is_none() && self.job.is_none();
+        let mut any = false;
+        for (pack, button) in Pack::ALL.into_iter().zip(self.packs) {
+            let current = installed_version(&self.resource_dir, pack.channel())
+                .ok()
+                .flatten();
+            let download = self.catalog.as_ref().and_then(|catalog| catalog.get(pack));
+            let mut label = pack.label().to_string();
+            match (current, download) {
+                (Some(current), Some(download)) if current >= download.version => {
+                    label.push_str(&format!(" · 已安装 {current}"))
+                }
+                (Some(current), Some(download)) => label.push_str(&format!(
+                    " · 已安装 {current} · 可更新到 {}",
+                    download.version
+                )),
+                (None, Some(download)) => {
+                    label.push_str(&format!(" · 可安装 {}", download.version))
+                }
+                (Some(current), None) => label.push_str(&format!(" · 已安装 {current}")),
+                (None, None) => {
+                    if self.catalog.is_some() {
+                        label.push_str(" · 暂无可校验的下载");
+                    }
+                }
+            }
+            if let Some(size) = download
+                .filter(|asset| current.is_none_or(|v| v < asset.version))
+                .and_then(|asset| asset.size)
+            {
+                use std::fmt::Write;
+                if size >= 1_000_000_000 {
+                    let _ = write!(label, " · {:.2} GB", size as f64 / 1_000_000_000.0);
+                } else {
+                    let _ = write!(label, " · {:.1} MB", size as f64 / 1_000_000.0);
+                }
+            }
+            set_text(button, &label);
+            any |= download.is_some();
+            unsafe { EnableWindow(button, i32::from(idle && download.is_some())) };
+        }
+        unsafe {
+            EnableWindow(self.download, i32::from(idle && any));
+            EnableWindow(self.refresh_releases, i32::from(idle));
         }
     }
 
@@ -373,12 +498,16 @@ impl SetupWindow {
     }
 
     fn start(&mut self) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.catalog_lookup.is_some() {
             return;
         }
+        let Some(catalog) = self.catalog.clone() else {
+            self.check_catalog();
+            return;
+        };
         let selected: Vec<_> = Pack::ALL.into_iter().zip(self.packs)
             .filter(|&(_, button)| unsafe { SendMessageW(button, BM_GETCHECK, 0, 0) } == CHECKED as isize)
-            .map(|(pack, _)| pack)
+            .filter_map(|(pack, _)| catalog.get(pack).cloned().map(|item| (pack, item)))
             .collect();
         if selected.is_empty() {
             set_text(self.status, "请至少选择一个资源库。");
@@ -399,8 +528,9 @@ impl SetupWindow {
                 let result = (|| {
                     let mut installed = Vec::new();
                     let mut failed = Vec::new();
-                    for pack in selected {
-                        match resources::fetch(pack, &cache, &root, &worker_cancel, &status) {
+                    for (pack, asset) in selected {
+                        match resources::fetch(pack, &asset, &cache, &root, &worker_cancel, &status)
+                        {
                             Ok(message) => installed.push(message),
                             Err(error) if worker_cancel.load(Ordering::Relaxed) => {
                                 return Err(error)
@@ -453,14 +583,10 @@ impl SetupWindow {
     }
 
     fn set_busy(&self, busy: bool) {
-        for button in self.packs.into_iter().chain([
-            self.download,
-            self.subtitles_tab,
-            self.channels_tab,
-            self.downloads_tab,
-        ]) {
+        for button in [self.subtitles_tab, self.channels_tab, self.downloads_tab] {
             unsafe { EnableWindow(button, i32::from(!busy)) };
         }
+        self.refresh_download_options();
         set_text(self.close, if busy { "取消" } else { "关闭" });
     }
 
@@ -553,6 +679,7 @@ unsafe extern "system" fn window_proc(
                             }
                         }
                         (DOWNLOAD, BN_CLICKED) => state.start(),
+                        (REFRESH_RELEASES, BN_CLICKED) => state.check_catalog(),
                         (CLOSE, BN_CLICKED) => state.close(hwnd),
                         (_, EN_CHANGE) if state.preferences.layout_input_changed(lparam) => {
                             state.preferences.refresh_layout(&state.directory);
@@ -562,6 +689,7 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_TIMER => {
                     state.poll(hwnd);
+                    state.poll_catalog();
                     if state.page == Page::Channels && Instant::now() >= state.next_status {
                         state.refresh_channels();
                     }

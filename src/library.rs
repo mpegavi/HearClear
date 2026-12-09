@@ -83,6 +83,9 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn resource_root(root: &Path, channel: Channel) -> Result<PathBuf> {
+    if let Some((_, path)) = crate::database_version::managed_database(root, channel)? {
+        return Ok(path);
+    }
     let installed = root.join(channel.install_dir());
     if channel != Channel::Radio && installed.join("resources.json").try_exists()? {
         return Ok(installed);

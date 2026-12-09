@@ -1,6 +1,10 @@
 #[cfg(windows)]
-use hearclear::{radio::Channel, resource_prepare};
-use hearclear::{radio::Radio, Result};
+use super::release_catalog::{self, Download};
+use hearclear::{
+    database_version::{installed_version, managed_path, DatabaseVersion, BUNDLED_VERSION},
+    radio::{Channel, Radio},
+    resource_prepare, Result,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -11,7 +15,6 @@ use std::{
 };
 use zip::ZipArchive;
 
-const RADIO_DIR: &str = "radio-2026.12.7";
 const RADIO_FILES: [&str; 8] = [
     "engine.json",
     "postings.counts.npy",
@@ -36,7 +39,7 @@ const NPC_FILES: [&str; 8] = [
 ];
 
 #[cfg(windows)]
-const POLICE_FILES: [&str; 17] = [
+const POLICE_PACKED: [&str; 10] = [
     ".distribution/police/unified.postings.index.json",
     ".distribution/police/unified.subtitles.zh-Hans.sqlite.zst",
     ".distribution/police/unified.track-postings.delta.zlib",
@@ -46,14 +49,36 @@ const POLICE_FILES: [&str; 17] = [
     ".distribution/police/police-metadata.sqlite.zst",
     ".distribution/resources.json",
     ".distribution/recipe.json",
+    "prepare-needed.txt",
+];
+
+#[cfg(windows)]
+const POLICE_CORE: [&str; 4] = [
     "police/unified.dct.entries.npy",
     "police/unified.dct.packets.bin",
     "police/unified.dct.templates.json",
+    "police/unified.engine.json",
+];
+
+#[cfg(windows)]
+const POLICE_EXPANDED: [&str; 7] = [
+    "police/unified.tracks.sqlite",
+    "police/unified.subtitles.zh-Hans.sqlite",
+    "police/police-metadata.sqlite",
+    "police/unified.postings.index.json",
+    "police/unified.postings.counts.npy",
+    "police/unified.postings.offsets.npy",
+    "police/unified.postings.packed.npy",
+];
+
+#[cfg(windows)]
+const POLICE_OPTIONAL: [&str; 6] = [
     "police/unified.spectral.entries.npy",
     "police/unified.spectral.packets.bin",
     "police/unified.spectral.templates.json",
-    "police/unified.engine.json",
-    "prepare-needed.txt",
+    "police/unified.track-postings.index.json",
+    "police/unified.track-postings.offsets.npy",
+    "police/unified.track-postings.packed.npy",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,38 +106,30 @@ impl Pack {
         }
     }
 
-    #[cfg(windows)]
-    pub fn option_label(self) -> &'static str {
-        match self {
-            Self::Radio => "电台 / 播客 · 34.6 MB · 下载并安装",
-            Self::Music => "音乐歌词 · 48.3 MB · 下载并安装",
-            Self::Npc => "NPC 对白 · 79.3 MB · 下载并安装",
-            Self::Police => "警频字幕 · 1.87 GB · 下载并安装",
-        }
-    }
-
-    #[cfg(windows)]
-    fn channel(self) -> Channel {
+    pub fn channel(self) -> Channel {
         match self {
             Self::Radio => Channel::Radio,
+            #[cfg(windows)]
             Self::Music => Channel::Music,
+            #[cfg(windows)]
             Self::Npc => Channel::Npc,
+            #[cfg(windows)]
             Self::Police => Channel::Police,
         }
     }
 
     #[cfg(windows)]
-    fn filename(self) -> String {
+    pub fn filename(self, version: &str) -> String {
         let channel = match self {
             Self::Radio => "Radio",
             Self::Music => "Music",
             Self::Npc => "NPC",
             Self::Police => "Police",
         };
-        format!("LocalizationPlus-Database-{channel}-2026.12.7.zip")
+        format!("LocalizationPlus-Database-{channel}-{version}.zip")
     }
 
-    fn digest(self) -> &'static str {
+    pub fn bundled_digest(self) -> &'static str {
         match self {
             Self::Radio => "752cbc5989043e1823670ee5f25161eb730424a6d623ffcccd90371cb5705186",
             #[cfg(windows)]
@@ -141,43 +158,40 @@ impl RadioInstall {
 
 pub fn install_local_archive(archive: &Path, root: &Path) -> Result<RadioInstall> {
     let cancel = AtomicBool::new(false);
-    if !verify(archive, Pack::Radio, &cancel)? {
-        return Err("The archive does not match the upstream radio release SHA-256".into());
+    if sha256(archive, &cancel)? != Pack::Radio.bundled_digest() {
+        return Err("The archive does not match the bundled radio release SHA-256".into());
     }
-    install_radio(archive, root, &cancel)
+    install_database(
+        Pack::Radio,
+        archive,
+        root,
+        BUNDLED_VERSION,
+        &cancel,
+        &|_| {},
+    )
 }
 
 #[cfg(windows)]
 pub fn fetch(
     pack: Pack,
+    download: &Download,
     cache: &Path,
     root: &Path,
     cancel: &AtomicBool,
     status: &impl Fn(String),
 ) -> Result<String> {
-    use std::{
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
-        thread,
-        time::Duration,
-    };
-
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use std::{process::Stdio, thread, time::Duration};
 
     check_cancel(cancel)?;
-    if pack != Pack::Radio
-        && root
-            .join(pack.channel().install_dir())
-            .join("resources.json")
-            .is_file()
+    if let Some(version) =
+        installed_version(root, pack.channel())?.filter(|version| *version >= download.version)
     {
-        return Ok(format!("{}已安装。", pack.label()));
+        return Ok(format!("{}已安装 {}。", pack.label(), version));
     }
-    let filename = pack.filename();
-    let destination = cache.join(&filename);
-    let valid_cache = if destination.exists() {
+    let destination = cache.join(&download.filename);
+    let valid_cache = if destination.try_exists()? {
         status(format!("正在检查已下载的{}…", pack.label()));
-        verify(&destination, pack, cancel)?
+        matches_download(&destination, download, cancel)?
     } else {
         false
     };
@@ -185,34 +199,24 @@ pub fn fetch(
     if !valid_cache {
         let stage = Stage::new(cache)?;
         let partial = stage.0.join("download.zip");
-        let url = format!("https://github.com/liusihang/Veyra-LocalizationPlus/releases/download/localizationplus-db-2026.12.7/{filename}");
-        let mut child = Command::new(system_curl()?)
-            .args([
-                "--disable",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--max-redirs",
-                "8",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--connect-timeout",
-                "20",
-                "--retry",
-                "2",
-                "--max-time",
-                "3600",
-                "--output",
-            ])
+        let mut command = release_catalog::curl()?;
+        command.args([
+            "--connect-timeout",
+            "20",
+            "--retry",
+            "2",
+            "--max-time",
+            "3600",
+        ]);
+        if let Some(size) = download.size {
+            command.arg("--max-filesize").arg(size.to_string());
+        }
+        let mut child = command
+            .arg("--output")
             .arg(&partial)
-            .arg(url)
-            .stdin(Stdio::null())
+            .arg(&download.url)
             .stdout(Stdio::null())
             .stderr(File::create(stage.0.join("curl.log"))?)
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
         let exit = loop {
             if cancel.load(Ordering::Relaxed) {
@@ -223,73 +227,100 @@ pub fn fetch(
             if let Some(exit) = child.try_wait()? {
                 break exit;
             }
-            let mebibytes = fs::metadata(&partial).map_or(0, |info| info.len() / 1_048_576);
-            status(format!("正在下载{}… {mebibytes} MiB", pack.label()));
-            thread::sleep(Duration::from_millis(500));
+            let bytes = fs::metadata(&partial).map_or(0, |info| info.len());
+            let size = download
+                .size
+                .map_or_else(String::new, |size| format!(" / {} MiB", size / 1_048_576));
+            status(format!(
+                "正在下载{} {}… {} MiB{size}",
+                pack.label(),
+                download.version,
+                bytes / 1_048_576
+            ));
+            thread::sleep(Duration::from_millis(400));
         };
         if !exit.success() {
             let detail = fs::read_to_string(stage.0.join("curl.log")).unwrap_or_default();
             return Err(format!("{}下载失败（{exit}）\n{}", pack.label(), detail.trim()).into());
         }
         status(format!("正在校验{}…", pack.label()));
-        if !verify(&partial, pack, cancel)? {
-            return Err(format!("{}的 SHA-256 与发布记录不符。", pack.label()).into());
+        if !matches_download(&partial, download, cancel)? {
+            return Err(format!("{}的文件大小或 SHA-256 与发布记录不符。", pack.label()).into());
         }
+        check_cancel(cancel)?;
         fs::rename(partial, &destination)?;
     }
-    if pack == Pack::Radio {
-        status("正在安装电台库…".into());
-        return Ok(install_radio(&destination, root, cancel)?.summary().into());
-    }
-    status(format!("正在解包并安装{}…", pack.label()));
-    install_extra(pack, &destination, root, cancel, status)?;
-    Ok(format!("{}已安装，重启游戏后生效。", pack.label()))
+    status(format!(
+        "正在解包并安装{} {}…",
+        pack.label(),
+        download.version
+    ));
+    let outcome = install_database(pack, &destination, root, download.version, cancel, status)
+        .map_err(|error| format!("{} 安装失败，保留原有字幕库。\n{error}", download.version))?;
+    Ok(match outcome {
+        RadioInstall::Installed => format!(
+            "{} {} 已安装，重启游戏后生效。",
+            pack.label(),
+            download.version
+        ),
+        RadioInstall::Existing => format!("{}已有同版或更新版本。", pack.label()),
+    })
 }
 
 #[cfg(windows)]
-fn install_extra(
+fn matches_download(path: &Path, item: &Download, cancel: &AtomicBool) -> Result<bool> {
+    if let Some(expected) = item.size {
+        if fs::metadata(path)?.len() != expected {
+            return Ok(false);
+        }
+    }
+    Ok(sha256(path, cancel)? == item.digest)
+}
+
+fn extract(
+    zip: &mut ZipArchive<File>,
+    ready: &Path,
+    name: &str,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    check_cancel(cancel)?;
+    let target = ready.join(name);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let input = zip.by_name(&format!("GameSub/{name}"))?;
+    let mut output = File::create(target)?;
+    resource_prepare::copy_cancelled(input, &mut output, cancel)?;
+    Ok(())
+}
+
+fn install_database(
     pack: Pack,
     archive: &Path,
     root: &Path,
+    version: DatabaseVersion,
     cancel: &AtomicBool,
     status: &impl Fn(String),
-) -> Result<()> {
-    let stage = Stage::new(root)?;
+) -> Result<RadioInstall> {
+    check_cancel(cancel)?;
+    let channel = pack.channel();
+    if installed_version(root, channel)?.is_some_and(|current| current >= version) {
+        return Ok(RadioInstall::Existing);
+    }
+    let parent = managed_path(root, channel);
+    let stage = Stage::new(&parent)?;
     let ready = stage.0.join("ready");
     fs::create_dir(&ready)?;
     let mut zip = ZipArchive::new(File::open(archive)?)?;
-    let mut extract = |name: &str| -> Result<()> {
-        check_cancel(cancel)?;
-        let target = ready.join(name);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let input = zip.by_name(&format!("GameSub/{name}"))?;
-        let mut output = File::create(target)?;
-        resource_prepare::copy_cancelled(input, &mut output, cancel)?;
-        Ok(())
-    };
-    let entry = match pack {
-        Pack::Music => {
-            for name in RADIO_FILES {
-                extract(&format!("music/{name}"))?;
-            }
-            serde_json::json!({
-                "id": "music",
-                "backend": "compact",
-                "database": "music/tracks.sqlite",
-                "index": "music/postings.index.json",
-                "config": "music/engine.json",
-                "subtitles": {
-                    "zh-Hans": "music/subtitles.zh-Hans.sqlite",
-                    "zh-Hant": "music/subtitles.zh-Hant.sqlite",
-                    "default": "music/subtitles.zh-Hans.sqlite"
-                }
-            })
-        }
+
+    let mut entry = match pack {
+        Pack::Radio => install_compact(&mut zip, &ready, "radio", cancel)?,
+        #[cfg(windows)]
+        Pack::Music => install_compact(&mut zip, &ready, "music", cancel)?,
+        #[cfg(windows)]
         Pack::Npc => {
             for name in NPC_FILES {
-                extract(name)?;
+                extract(&mut zip, &ready, name, cancel)?;
             }
             serde_json::json!({
                 "id": "npc",
@@ -301,47 +332,112 @@ fn install_extra(
                 "subtitles": {"default": "npc/subtitles.zh-Hans.sqlite"}
             })
         }
-        Pack::Police => {
-            for name in POLICE_FILES {
-                extract(name)?;
-            }
-            resource_prepare::restore_police(&ready, cancel, status)?;
-            let source: serde_json::Value =
-                serde_json::from_reader(File::open(ready.join(".distribution/resources.json"))?)?;
-            let entry = source["resources"]
-                .as_array()
-                .and_then(|resources| {
-                    resources
-                        .iter()
-                        .find(|entry| entry["id"] == pack.channel().id())
-                })
-                .cloned()
-                .ok_or("Police archive has no unified resource entry")?;
-            fs::remove_dir_all(ready.join(".distribution"))?;
-            fs::remove_file(ready.join("prepare-needed.txt"))?;
-            entry
-        }
-        Pack::Radio => unreachable!("Radio installation uses its existing layout"),
+        #[cfg(windows)]
+        Pack::Police => install_police(&mut zip, &ready, cancel, status)?,
     };
+    drop(zip);
+    entry["distribution_version"] = version.to_string().into();
     let manifest = serde_json::json!({"version": 1, "resources": [entry]});
     let mut file = File::create(ready.join("resources.json"))?;
     serde_json::to_writer_pretty(&mut file, &manifest)?;
     writeln!(file)?;
     file.sync_all()?;
     drop(file);
-    check_cancel(cancel)?;
 
-    let installed = root.join(pack.channel().install_dir());
-    if let Err(error) = move_new(&ready, &installed) {
-        if !installed.join("resources.json").is_file() {
-            return Err(error.into());
-        }
+    status("正在确认新资源可以在 HearClear 中加载…".into());
+    Radio::validate_installed(&ready, "zh-Hans", channel)?;
+    #[cfg(windows)]
+    let bilingual = matches!(pack, Pack::Radio | Pack::Music);
+    #[cfg(not(windows))]
+    let bilingual = true;
+    if bilingual {
+        check_cancel(cancel)?;
+        Radio::validate_installed(&ready, "zh-Hant", channel)?;
     }
-    Ok(())
+    check_cancel(cancel)?;
+    let installed = parent.join(version.to_string());
+    if let Err(error) = move_new(&ready, &installed) {
+        if installed.join("resources.json").is_file() {
+            return Ok(RadioInstall::Existing);
+        }
+        return Err(error.into());
+    }
+    Ok(RadioInstall::Installed)
+}
+
+fn install_compact(
+    zip: &mut ZipArchive<File>,
+    ready: &Path,
+    name: &str,
+    cancel: &AtomicBool,
+) -> Result<serde_json::Value> {
+    for file in RADIO_FILES {
+        extract(zip, ready, &format!("{name}/{file}"), cancel)?;
+    }
+    Ok(serde_json::json!({
+        "id": name,
+        "backend": "compact",
+        "database": format!("{name}/tracks.sqlite"),
+        "index": format!("{name}/postings.index.json"),
+        "config": format!("{name}/engine.json"),
+        "subtitles": {
+            "zh-Hans": format!("{name}/subtitles.zh-Hans.sqlite"),
+            "zh-Hant": format!("{name}/subtitles.zh-Hant.sqlite"),
+            "default": format!("{name}/subtitles.zh-Hans.sqlite")
+        }
+    }))
 }
 
 #[cfg(windows)]
-fn system_curl() -> Result<PathBuf> {
+fn install_police(
+    zip: &mut ZipArchive<File>,
+    ready: &Path,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+) -> Result<serde_json::Value> {
+    let packed = zip
+        .file_names()
+        .any(|name| name == "GameSub/prepare-needed.txt");
+    for name in POLICE_CORE.into_iter().chain(
+        if packed {
+            &POLICE_PACKED[..]
+        } else {
+            &POLICE_EXPANDED[..]
+        }
+        .iter()
+        .copied(),
+    ) {
+        extract(zip, ready, name, cancel)?;
+    }
+    for name in POLICE_OPTIONAL {
+        if zip
+            .file_names()
+            .any(|path| path == format!("GameSub/{name}"))
+        {
+            extract(zip, ready, name, cancel)?;
+        }
+    }
+    if packed {
+        resource_prepare::restore_police(ready, cancel, status)?;
+        fs::remove_dir_all(ready.join(".distribution"))?;
+        fs::remove_file(ready.join("prepare-needed.txt"))?;
+    }
+    // The DLL receives fixed local paths. Paths embedded in an upstream manifest
+    // are never used to select files on the player's computer.
+    Ok(serde_json::json!({
+        "id": "police_unified",
+        "backend": "police_unified",
+        "database": "police/unified.tracks.sqlite",
+        "index": "police/unified.postings.index.json",
+        "templates": "police/unified.dct.templates.json",
+        "police_metadata": "police/police-metadata.sqlite",
+        "config": "police/unified.engine.json",
+        "subtitles": {"default": "police/unified.subtitles.zh-Hans.sqlite"}
+    }))
+}
+
+#[cfg(windows)]
+pub fn system_curl() -> Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = [0; 32768];
@@ -350,10 +446,6 @@ fn system_curl() -> Result<PathBuf> {
         return Err(io::Error::last_os_error().into());
     }
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length])).join("curl.exe"))
-}
-
-fn verify(path: &Path, pack: Pack, cancel: &AtomicBool) -> Result<bool> {
-    Ok(sha256(path, cancel)? == pack.digest())
 }
 
 fn sha256(path: &Path, cancel: &AtomicBool) -> Result<String> {
@@ -369,85 +461,6 @@ fn sha256(path: &Path, cancel: &AtomicBool) -> Result<String> {
         hash.update(&buffer[..size]);
     }
     Ok(format!("{:x}", hash.finalize()))
-}
-
-fn install_radio(archive: &Path, root: &Path, cancel: &AtomicBool) -> Result<RadioInstall> {
-    check_cancel(cancel)?;
-    let active_resource = [
-        "resources.json",
-        "Radio_library_CHS.sqlite",
-        "Radio_library_CHT.sqlite",
-        "library.sqlite",
-    ];
-    for name in active_resource {
-        if root.join(name).try_exists()? {
-            return Ok(RadioInstall::Existing);
-        }
-    }
-    let stage = Stage::new(root)?;
-    let folder = stage.0.join(RADIO_DIR);
-    fs::create_dir(&folder)?;
-    let mut zip = ZipArchive::new(File::open(archive)?)?;
-    for filename in RADIO_FILES {
-        check_cancel(cancel)?;
-        // ZIP filenames are never used as output paths. Only these pinned radio files are installed.
-        let mut input = zip.by_name(&format!("GameSub/radio/{filename}"))?;
-        let mut output = File::create(folder.join(filename))?;
-        io::copy(&mut input, &mut output)?;
-    }
-
-    let manifest = serde_json::json!({
-        "version": 1,
-        "resources": [{
-            "id": "radio",
-            "revision": "2026.12.7",
-            "backend": "compact",
-            "database": format!("{RADIO_DIR}/tracks.sqlite"),
-            "index": format!("{RADIO_DIR}/postings.index.json"),
-            "config": format!("{RADIO_DIR}/engine.json"),
-            "subtitles": {
-                "zh-Hans": format!("{RADIO_DIR}/subtitles.zh-Hans.sqlite"),
-                "zh-Hant": format!("{RADIO_DIR}/subtitles.zh-Hant.sqlite"),
-                "default": format!("{RADIO_DIR}/subtitles.zh-Hans.sqlite"),
-            }
-        }]
-    });
-    let mut file = File::create(stage.0.join("resources.json"))?;
-    serde_json::to_writer_pretty(&mut file, &manifest)?;
-    writeln!(file)?;
-    file.sync_all()?;
-    drop(file);
-
-    // Both databases and the index are opened with the same reader as the DLL.
-    Radio::open(&stage.0, "zh-Hans")?;
-    Radio::open(&stage.0, "zh-Hant")?;
-    check_cancel(cancel)?;
-
-    let installed = root.join(RADIO_DIR);
-    if let Err(error) = move_new(&folder, &installed) {
-        if !installed.is_dir() {
-            return Err(error.into());
-        }
-        // A previous attempt may have published the resource files before the manifest.
-        for filename in RADIO_FILES {
-            if sha256(&folder.join(filename), cancel)? != sha256(&installed.join(filename), cancel)?
-            {
-                return Err(format!(
-                    "Existing radio file differs from the release: {}",
-                    installed.join(filename).display()
-                )
-                .into());
-            }
-        }
-    }
-    let manifest = root.join("resources.json");
-    if let Err(error) = move_new(&stage.0.join("resources.json"), &manifest) {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            return Ok(RadioInstall::Existing);
-        }
-        return Err(error.into());
-    }
-    Ok(RadioInstall::Installed)
 }
 
 #[cfg(windows)]
