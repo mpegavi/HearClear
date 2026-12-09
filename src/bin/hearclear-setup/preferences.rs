@@ -4,8 +4,8 @@ use hearclear::{
     hud_layout::{HudLayout, HudPanel, Module},
     radio::Channel,
     BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
-    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, LETTER_SPACING_RANGE,
-    MAX_SUBTITLE_OFFSET_MS,
+    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_RECENT_LINES,
+    LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
 };
 use std::{
     collections::BTreeMap,
@@ -373,6 +373,7 @@ pub(super) struct StylesPage {
     lyrics_mode: HWND,
     police_display: HWND,
     police_feed: HWND,
+    police_recent_lines: HWND,
 }
 
 impl StylesPage {
@@ -446,11 +447,16 @@ impl StylesPage {
                 PoliceDisplay::CardOnly => 2,
             },
         )?;
-        form.label([20, 424, 95, 24], "警情条数")?;
+        form.label([20, 424, 95, 24], "警频条数")?;
         let police_feed = form.combo(
-            [120, 420, 421, 98],
-            &["单条（最新通报）", "多条（最近三条通报）"],
+            [120, 420, 246, 98],
+            &["单条（最新通报）", "多条（从底部滑入）"],
             usize::from(styles.police_feed == PoliceFeedMode::Recent),
+        )?;
+        form.label([381, 424, 97, 22], "最多条数")?;
+        let police_recent_lines = form.edit(
+            [480, 420, 61, 24],
+            &styles.recent_police_lines().to_string(),
         )?;
         Ok(Self {
             controls: form.controls,
@@ -462,6 +468,7 @@ impl StylesPage {
             lyrics_mode,
             police_display,
             police_feed,
+            police_recent_lines,
         })
     }
 
@@ -483,6 +490,9 @@ impl StylesPage {
         } else {
             PoliceFeedMode::Latest
         };
+        if let Ok(lines) = self.recent_lines() {
+            styles.police_recent_lines = lines;
+        }
         styles.police_display = match current(self.police_display) {
             0 => PoliceDisplay::RadioOnly,
             2 => PoliceDisplay::CardOnly,
@@ -506,6 +516,7 @@ impl StylesPage {
 
     pub fn values(&self) -> Result<SubtitleStyles> {
         let styles = self.preview_values();
+        self.recent_lines()?;
         for control in self.spacing {
             parse_spacing(&entered(control))?;
         }
@@ -530,7 +541,22 @@ impl StylesPage {
         Ok(SubtitleStyles { radio, music, npc, police, ..styles })
     }
 
+    fn recent_lines(&self) -> Result<Option<u8>> {
+        let text = entered(self.police_recent_lines);
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let lines = text.parse().ok()
+            .filter(|lines| (2..=MAX_POLICE_RECENT_LINES).contains(lines))
+            .ok_or("警频多条模式请输入 2 到 12 条。")?;
+        Ok((lines != DEFAULT_POLICE_RECENT_LINES).then_some(lines))
+    }
+
     pub fn refresh_defaults(&self, display: Display) {
+        if entered(self.police_recent_lines).trim().is_empty() {
+            set_text(self.police_recent_lines, &DEFAULT_POLICE_RECENT_LINES.to_string());
+        }
         let label: Vec<_> = global_display_label(display)
             .encode_utf16()
             .chain(Some(0))
@@ -574,6 +600,7 @@ fn parse_spacing(value: &str) -> Result<i32> {
 pub(super) struct AppearancePage {
     controls: Vec<HWND>,
     rows: [[HWND; 6]; Module::ALL.len()],
+    secondary: [HWND; 2],
     inherited: [InheritedAppearance; Module::ALL.len()],
 }
 
@@ -583,6 +610,7 @@ struct InheritedAppearance {
     body_color: Option<[u8; 3]>,
     prefix_size: Option<i32>,
     body_size: Option<i32>,
+    secondary_size: Option<i32>,
 }
 
 impl AppearancePage {
@@ -598,7 +626,7 @@ impl AppearancePage {
             controls: Vec::new(),
         };
         form.label([20, 88, 75, 22], "区域")?;
-        form.label([103, 60, 203, 22], "前缀／图标")?;
+        form.label([103, 60, 203, 22], "前缀／标题")?;
         form.label([326, 60, 216, 22], "正文")?;
         let columns = [
             [103, 68],
@@ -628,21 +656,21 @@ impl AppearancePage {
             form.button([174, y, 23, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
             form.button([397, y, 23, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
         }
+        form.label([20, 329, 113, 22], "警频原文字号")?;
+        form.label([247, 329, 130, 22], "警情卡计时字号")?;
+        let secondary = [form.edit([142, 325, 66, 24], "")?, form.edit([397, 325, 68, 24], "")?];
         form.label(
-            [20, 329, 521, 35],
-            "显示当前生效的色值和字号。点「…」选色，也可输入 #RRGGBB。",
+            [20, 365, 521, 32],
+            "点「…」选色，也可输入 #RRGGBB。不透明度 0–100%。",
         )?;
         form.label(
-            [20, 369, 521, 35],
-            "不透明度 0–100%。前缀 10–120 px，正文 16–72 px。清空颜色或字号可恢复默认。",
-        )?;
-        form.label(
-            [20, 409, 521, 28],
-            "警频默认显示调度中心的色值，其他角色沿用各自的颜色。",
+            [20, 400, 521, 34],
+            "前缀 10–120 px，正文 16–72 px，副文 10–72 px。清空颜色或字号可恢复默认。",
         )?;
         let mut page = Self {
             controls: form.controls,
             rows,
+            secondary,
             inherited: [InheritedAppearance::default(); Module::ALL.len()],
         };
         let layout = settings
@@ -669,6 +697,7 @@ impl AppearancePage {
                     .is_none()
                     .then_some(panel.prefix_size),
                 body_size: block.text_size.is_none().then_some(panel.font_size),
+                secondary_size: block.secondary_text_size.is_none().then_some(panel.secondary_size),
             };
             let values = [
                 format_color(prefix_color),
@@ -680,6 +709,9 @@ impl AppearancePage {
             ];
             for (control, value) in self.rows[i].into_iter().zip(values) {
                 set_text(control, &value);
+            }
+            if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus].iter().position(|&module| module == area) {
+                set_text(self.secondary[index], &panel.secondary_size.to_string());
             }
         }
     }
@@ -748,6 +780,11 @@ impl AppearancePage {
                 prefix_size: parse_size(&prefix_size, 10, 120, inherited.prefix_size)?,
             };
             style.text_size = parse_size(&body_size, 16, 72, inherited.body_size)?;
+            if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus].iter().position(|&module| module == area) {
+                style.secondary_text_size = parse_size(
+                    &entered(self.secondary[index]), 10, 72, inherited.secondary_size,
+                )?;
+            }
             if area == Module::Lyrics && (style.text_size.is_some() || body_size.trim().is_empty())
             {
                 legacy_lyrics = None;
@@ -1112,6 +1149,12 @@ mod tests {
             let initial = Settings { bottom_margin: 0.125, ..Settings::default() };
             let form = Preferences::create(parent, module, &initial, &directory)?;
             let styles = StylesPage::create(parent, module, &initial, &directory)?;
+            assert_eq!(entered(styles.police_recent_lines), "6");
+            set_text(styles.police_recent_lines, "9");
+            assert_eq!(styles.values()?.recent_police_lines(), 9);
+            set_text(styles.police_recent_lines, "13");
+            assert!(styles.values().is_err());
+            set_text(styles.police_recent_lines, "6");
             assert!(styles.spacing.into_iter().all(|input| entered(input) == "0"));
             set_text(styles.spacing[0], "4");
             assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 4);
@@ -1133,6 +1176,12 @@ mod tests {
             let mut draft = initial.subtitle_styles.clone();
             appearance.apply(&mut draft)?;
             assert_eq!(draft.blocks, initial.subtitle_styles.blocks);
+            assert!(appearance.secondary.into_iter().all(|input| !entered(input).is_empty()));
+            set_text(appearance.secondary[0], "25");
+            set_text(appearance.secondary[1], "18");
+            appearance.apply(&mut draft)?;
+            assert_eq!(draft.blocks.police_radio.secondary_text_size, Some(25));
+            assert_eq!(draft.blocks.police_status.secondary_text_size, Some(18));
             set_text(appearance.rows[0][0], "#998877");
             appearance.apply(&mut draft)?;
             assert_eq!(

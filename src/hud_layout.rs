@@ -52,10 +52,10 @@ pub struct HudPanel {
     pub bounds: [i32; 4],
     pub font_size: i32,
     pub prefix_size: i32,
+    pub secondary_size: i32,
     pub letter_spacing: i32,
     pub paint: BlockPaint,
     pub top_inset: Option<i32>,
-    pub align_right: bool,
     max_height: i32,
 }
 
@@ -140,6 +140,14 @@ impl HudPanel {
                 |size| (f64::from(size) * height_scale).round() as i32,
             )
             .clamp(8, 220);
+        let secondary_size = block.secondary_text_size
+            .map(|size| (f64::from(size) * height_scale).round() as i32)
+            .unwrap_or_else(|| match module {
+                Module::PoliceStatus => font_size * 2 / 3,
+                Module::PoliceRadio => font_size * 3 / 4,
+                _ => font_size * 4 / 5,
+            })
+            .clamp(7, 144);
         let [mut x, mut y, mut panel_width, mut panel_height] = if let Some(target) = imported {
             [target.x, target.y, target.width, target.height].map(|value| value.round() as i32)
         } else {
@@ -161,7 +169,7 @@ impl HudPanel {
                     } else {
                         height / 8 + base_height + 8
                     };
-                    [width * 3 / 100, top, width * 19 / 100, (height - top).min(font_size * 22)]
+                    [width * 3 / 100, top, width * 23 / 100, (height - top).min(font_size * 22)]
                 }
                 Module::Lyrics if styles.lyrics_position.compact() => {
                     let edge = height / 20;
@@ -196,7 +204,8 @@ impl HudPanel {
             }
         } else if module == Module::PoliceRadio && recent_police {
             panel_width = panel_width.max(font_size * 12);
-            panel_height = panel_height.max((font_size * 13).min(height / 2));
+            let rows = i32::from(styles.recent_police_lines()).max(2);
+            panel_height = panel_height.max((font_size * (3 * rows / 2 + 2)).min(height * 38 / 100));
         } else if module == Module::PoliceStatus {
             panel_width = panel_width.max(font_size * 8);
         } else if block.text_size.is_some() {
@@ -246,10 +255,10 @@ impl HudPanel {
             bounds: [x, y, panel_width, panel_height],
             font_size,
             prefix_size,
+            secondary_size,
             letter_spacing: (f64::from(block.letter_spacing) * height_scale).round() as i32,
             paint: block.paint,
             top_inset,
-            align_right: x + panel_width / 2 > width / 2,
             max_height: max_height.max(panel_height),
         }
     }

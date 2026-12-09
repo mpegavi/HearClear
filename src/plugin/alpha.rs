@@ -17,84 +17,6 @@ pub const WRAP: u32 = DT_WORDBREAK;
 pub const MIDDLE: u32 = DT_VCENTER;
 const TEXT_FLAGS: u32 = DT_NOPREFIX | DT_END_ELLIPSIS;
 
-#[derive(Clone, Copy)]
-pub enum Glyph {
-    Radio,
-    Person,
-    Headset,
-    Air,
-    Pin,
-    Car,
-    Shield,
-}
-
-impl Glyph {
-    fn strokes(self) -> &'static [[f32; 5]] {
-        match self {
-            Self::Radio => &[
-                [4., 5., 12., 5., 0.8],
-                [4., 5., 4., 13., 0.8],
-                [4., 13., 12., 13., 0.8],
-                [12., 13., 12., 5., 0.8],
-                [5., 5., 5., 2., 0.8],
-                [7., 8., 10., 8., 0.7],
-                [7., 10., 10., 10., 0.7],
-            ],
-            Self::Person => &[
-                [7., 3., 9., 3., 1.2],
-                [9., 3., 10., 5., 1.2],
-                [10., 5., 9., 7., 1.2],
-                [9., 7., 7., 7., 1.2],
-                [7., 7., 6., 5., 1.2],
-                [6., 5., 7., 3., 1.2],
-                [3., 13., 4., 10., 0.9],
-                [4., 10., 12., 10., 0.9],
-                [12., 10., 13., 13., 0.9],
-            ],
-            Self::Headset => &[
-                [3., 11., 3., 6., 1.],
-                [3., 6., 5., 3., 0.8],
-                [5., 3., 11., 3., 0.8],
-                [11., 3., 13., 6., 0.8],
-                [13., 6., 13., 11., 1.],
-                [13., 11., 10., 13., 0.8],
-                [10., 13., 8., 13., 0.8],
-            ],
-            Self::Air => &[
-                [2., 5., 14., 5., 0.9],
-                [8., 3., 8., 12., 0.9],
-                [4., 13., 8., 11., 0.9],
-                [8., 11., 12., 13., 0.9],
-            ],
-            Self::Pin => &[
-                [5., 4., 11., 4., 0.8],
-                [5., 4., 4., 8., 0.8],
-                [11., 4., 12., 8., 0.8],
-                [4., 8., 8., 13., 0.8],
-                [12., 8., 8., 13., 0.8],
-                [8., 6., 8.1, 6., 1.],
-            ],
-            Self::Car => &[
-                [3., 9., 5., 5., 0.8],
-                [5., 5., 11., 5., 0.8],
-                [11., 5., 13., 9., 0.8],
-                [3., 9., 13., 9., 0.8],
-                [3., 9., 3., 12., 1.],
-                [13., 9., 13., 12., 1.],
-                [3., 11., 13., 11., 0.8],
-            ],
-            Self::Shield => &[
-                [8., 2., 13., 4., 0.8],
-                [13., 4., 12., 10., 0.8],
-                [12., 10., 8., 14., 0.8],
-                [8., 14., 4., 10., 0.8],
-                [4., 10., 3., 4., 0.8],
-                [3., 4., 8., 2., 0.8],
-            ],
-        }
-    }
-}
-
 struct Bitmap {
     dc: HDC,
     handle: HBITMAP,
@@ -197,6 +119,7 @@ pub struct Surface {
     letter_spacing: i32,
     italic: bool,
     text_engine: Option<Rc<font_render::Engine>>,
+    text_clip: Option<[i32; 2]>,
 }
 
 impl Surface {
@@ -217,6 +140,7 @@ impl Surface {
             letter_spacing: 0,
             italic: false,
             text_engine: font_render::engine(),
+            text_clip: None,
         })
     }
 
@@ -249,6 +173,12 @@ impl Surface {
         let result = render(self);
         self.italic = previous;
         result
+    }
+
+    pub fn with_vertical_text_clip(&mut self, clip: [i32; 2], render: impl FnOnce(&mut Self)) {
+        let previous = self.text_clip.replace(clip);
+        render(self);
+        self.text_clip = previous;
     }
 
     fn clear_fonts(&mut self) {
@@ -518,9 +448,10 @@ impl Surface {
         let outline = (size as f32 * 0.052).clamp(0.8, 2.6);
         let radius = outline.ceil() as i32;
         let left = (bounds[0] - radius).max(0);
-        let top = (bounds[1] - radius).max(0);
+        let [clip_top, clip_bottom] = self.text_clip.unwrap_or([0, self.height]);
+        let top = (bounds[1] - radius).max(0).max(clip_top);
         let right = (bounds[2] + radius).min(self.width);
-        let bottom = (bounds[3] + radius).min(self.height);
+        let bottom = (bounds[3] + radius).min(self.height).min(clip_bottom);
         if left >= right || top >= bottom {
             return;
         }
@@ -633,48 +564,6 @@ impl Surface {
             }
         }
         metrics.tmHeight.max(1)
-    }
-
-    pub fn icon(
-        &mut self,
-        glyph: Glyph,
-        [left, top]: [i32; 2],
-        size: i32,
-        [b, g, r, opacity]: [u8; 4],
-    ) {
-        if opacity == 0 || size < 1 {
-            return;
-        }
-        let scale = size as f32 / 16.0;
-        let width = self.width as usize;
-        let right = (left + size).min(self.width);
-        let bottom = (top + size).min(self.height);
-        let pixels = self.canvas.pixels_mut();
-        for y in top.max(0)..bottom {
-            for x in left.max(0)..right {
-                let [px, py] = [(x - left) as f32 + 0.5, (y - top) as f32 + 0.5];
-                let coverage = glyph
-                    .strokes()
-                    .iter()
-                    .map(|&[ax, ay, bx, by, radius]| {
-                        let [ax, ay, dx, dy] =
-                            [ax * scale, ay * scale, (bx - ax) * scale, (by - ay) * scale];
-                        let t =
-                            (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
-                        let distance = (px - ax - t * dx).hypot(py - ay - t * dy);
-                        (radius * scale + 0.5 - distance).clamp(0., 1.)
-                    })
-                    .fold(0.0f32, f32::max);
-                let a = (f32::from(opacity) * coverage).round() as u8;
-                if a != 0 {
-                    let dst = &mut pixels[y as usize * width + x as usize];
-                    blend(
-                        dst,
-                        [premultiply(b, a), premultiply(g, a), premultiply(r, a), a],
-                    );
-                }
-            }
-        }
     }
 
     pub fn blit(&self, target: HDC, x: i32, y: i32) {
@@ -854,8 +743,24 @@ impl InlineLine {
     }
 
     pub fn bounds(&self, [left, top, right, bottom]: [i32; 4]) -> [[i32; 4]; 3] {
+        self.aligned_bounds([left, top, right, bottom], true)
+    }
+
+    pub fn left_bounds(&self, bounds: [i32; 4]) -> [[i32; 4]; 3] {
+        self.aligned_bounds(bounds, false)
+    }
+
+    fn aligned_bounds(
+        &self,
+        [left, top, right, bottom]: [i32; 4],
+        centered: bool,
+    ) -> [[i32; 4]; 3] {
         let width = self.lead_width + self.gap + self.text_width;
-        let start = left + ((right - left - width) / 2).max(0);
+        let start = if centered {
+            left + ((right - left - width) / 2).max(0)
+        } else {
+            left
+        };
         let split = (top + self.first_height).min(bottom);
         [
             [start, top, (start + self.lead_width).min(right), split],

@@ -20,8 +20,8 @@ pub mod wav;
 pub use settings::{
     configured_resource_directory, BlockPaint, BlockStyle, BlockStyles, ChannelStyle, Channels,
     Display, HudPosition, HudSize, InkStyle, LyricsMode, LyricsPosition, PoliceDisplay,
-    PoliceFeedMode, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, LETTER_SPACING_RANGE,
-    MAX_SUBTITLE_OFFSET_MS,
+    PoliceFeedMode, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
+    DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
 };
 
 #[cfg(windows)]

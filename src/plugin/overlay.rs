@@ -1,5 +1,5 @@
 use super::{
-    alpha::{Glyph, InlineLine, Surface, CENTER, LEFT, MIDDLE, RIGHT, SINGLE, WRAP},
+    alpha::{InlineLine, Surface, LEFT, MIDDLE, SINGLE, WRAP},
     lyrics_view, record, Display, Hud, LiveControls, Settings,
 };
 use crate::{
@@ -39,6 +39,7 @@ const CLASS: *const u16 = w!("HearClearCaptionOverlay");
 const WHITE: [u8; 3] = Module::Dialogue.default_inks()[1];
 const ORIGINAL: [u8; 3] = [208, 212, 215];
 const AMBER: [u8; 3] = Module::PoliceRadio.default_inks()[0];
+const POLICE_SCROLL_DURATION: Duration = Duration::from_millis(260);
 
 fn place(
     module: Module,
@@ -123,11 +124,18 @@ struct CaptionWindow {
     caption: Option<Caption>,
     companion: Option<Caption>,
     police_broadcasts: Vec<Caption>,
+    broadcast_slide: Option<BroadcastSlide>,
     card: Option<PoliceCard>,
     card_since: Option<Instant>,
     card_page: usize,
     panel: Option<HudPanel>,
     visible: bool,
+}
+
+struct BroadcastSlide {
+    started: Instant,
+    entered: usize,
+    leaving: Option<Caption>,
 }
 
 type PanelLayout = [Option<HudPanel>; Module::ALL.len()];
@@ -170,6 +178,7 @@ impl CaptionWindow {
             caption: None,
             companion: None,
             police_broadcasts: Vec::new(),
+            broadcast_slide: None,
             card: None,
             card_since: None,
             card_page: 0,
@@ -260,6 +269,7 @@ impl CaptionWindow {
     ) {
         let changed = self.caption != caption || self.companion != companion || !self.police_broadcasts.is_empty();
         self.police_broadcasts.clear();
+        self.broadcast_slide = None;
         let panel = panel.filter(|_| caption.is_some() || companion.is_some());
         self.render_content(
             panel,
@@ -302,21 +312,45 @@ impl CaptionWindow {
         font_family: &str,
         display: Display,
         modified: bool,
+        animate: bool,
+        now: Instant,
     ) {
         let changed = self.caption.take().is_some() || self.police_broadcasts != broadcasts;
-        self.render_content(
+        let was_animating = self.broadcast_slide.is_some();
+        if !animate || broadcasts.is_empty() || panel.is_none() {
+            self.broadcast_slide = None;
+        } else if !self.police_broadcasts.is_empty()
+            && broadcasts.first() != self.police_broadcasts.first()
+        {
+            let entered = self.police_broadcasts.first()
+                .and_then(|old| broadcasts.iter().position(|caption| caption == old))
+                .unwrap_or(1).clamp(1, 3);
+            let leaving = self.police_broadcasts.last()
+                .filter(|old| !broadcasts.contains(old)).cloned();
+            self.broadcast_slide = Some(BroadcastSlide { started: now, entered, leaving });
+        }
+        let mut easing = (0, 0.0);
+        let mut outgoing = None;
+        if let Some(slide) = &self.broadcast_slide {
+            let elapsed = now.saturating_duration_since(slide.started);
+            if elapsed >= POLICE_SCROLL_DURATION {
+                self.broadcast_slide = None;
+            } else {
+                let time = elapsed.as_secs_f64() / POLICE_SCROLL_DURATION.as_secs_f64();
+                easing = (slide.entered, (1.0 - time).powi(3));
+                outgoing = slide.leaving.clone();
+            }
+        }
+        let extended = outgoing.map(|caption| {
+            let mut captions = broadcasts.clone();
+            captions.push(caption);
+            captions
+        });
+        self.render(
             panel.filter(|_| !broadcasts.is_empty()),
             font_family,
-            changed || modified,
-            |surface, style| {
-                let gap = (style.font_size / 3).max(4);
-                let rows: i32 = broadcasts
-                    .iter()
-                    .map(|caption| BroadcastRow::measure(surface, caption, display, style).height())
-                    .sum();
-                rows + gap * broadcasts.len() as i32 + style.top_inset.unwrap_or(gap).max(3)
-            },
-            |surface, style| draw_broadcasts(surface, style, &broadcasts, display),
+            changed || modified || was_animating || self.broadcast_slide.is_some(),
+            |surface, style| draw_broadcasts(surface, style, extended.as_deref().unwrap_or(&broadcasts), display, easing),
         );
         if changed {
             self.police_broadcasts = broadcasts;
@@ -587,9 +621,10 @@ impl Window {
                 if channel == Channel::Police && recent {
                     let broadcasts = hud.police_broadcasts.iter()
                         .filter(|entry| panel.is_some() && now < entry.show_until)
+                        .take(usize::from(settings.subtitle_styles.recent_police_lines()))
                         .map(|entry| entry.text.clone())
                         .collect();
-                    window.broadcasts(broadcasts, panel, family, displays[index], modified);
+                    window.broadcasts(broadcasts, panel, family, displays[index], modified, allow_motion, now);
                 } else {
                     window.caption(
                         hud.captions[index].take(),
@@ -881,7 +916,7 @@ impl DialogueRows {
                 InlineLine::measure(surface, &primary, width, size, false, [prefix_width, prefix_height], 0)
             });
             let height = first.as_ref().map_or_else(
-                || surface.measure(&primary, width, size, false, CENTER | WRAP),
+                || surface.measure(&primary, width, size, false, LEFT | WRAP),
                 InlineLine::height,
             );
             (first, height, prefix_size)
@@ -902,7 +937,7 @@ impl DialogueRows {
                 let remaining = (available - body_height).max(0);
                 let line = surface.measure(&original, width, original_size, false, SINGLE);
                 if remaining >= line {
-                    surface.measure(&original, width, original_size, false, CENTER | WRAP).min(remaining)
+                    surface.measure(&original, width, original_size, false, LEFT | WRAP).min(remaining)
                 } else {
                     0
                 }
@@ -935,7 +970,7 @@ impl DialogueRows {
         let body_end = (top + self.body_height).min(bottom);
         let body = style.paint.body;
         if let Some(first) = &self.first {
-            let [prefix, line, rest] = first.bounds([edge, top, right, body_end]);
+            let [prefix, line, rest] = first.left_bounds([edge, top, right, body_end]);
             surface.text(
                 &self.label,
                 prefix,
@@ -957,7 +992,7 @@ impl DialogueRows {
                 rest,
                 font,
                 false,
-                CENTER | WRAP,
+                LEFT | WRAP,
                 body.bgra(WHITE, 255),
             );
         } else {
@@ -966,14 +1001,14 @@ impl DialogueRows {
                 [edge, top, right, body_end],
                 font,
                 false,
-                CENTER | WRAP,
+                LEFT | WRAP,
                 body.bgra(WHITE, 255),
             );
         }
         if self.original_height > 0 {
             surface.with_original(|surface| {
                 surface.text(&self.original, [edge, body_end, right, bottom.min(body_end + self.original_height)],
-                    self.original_size, false, CENTER | WRAP, body.bgra(ORIGINAL, 220));
+                    self.original_size, false, LEFT | WRAP, body.bgra(ORIGINAL, 220));
             });
         }
     }
@@ -984,241 +1019,146 @@ fn draw_broadcasts(
     style: HudPanel,
     broadcasts: &[Caption],
     display: Display,
+    slide: (usize, f64),
 ) {
     let height = surface.size()[1];
-    let gap = caption_edge(style.font_size);
-    let mut top = style.top_inset.unwrap_or(gap).max(3);
-    let mut available = height - top - gap * broadcasts.len() as i32;
-    let rows: Vec<_> = broadcasts
-        .iter()
-        .map(|caption| BroadcastRow::measure(surface, caption, display, style))
-        .collect();
-    let fits = rows.iter().map(BroadcastRow::height).sum::<i32>() <= available;
-    for (index, row) in rows.iter().enumerate() {
-        if available <= 0 {
-            break;
+    let gap = (style.font_size / 3).max(4);
+    let top_edge = style.top_inset.unwrap_or(gap).max(3);
+    let bottom_edge = height - gap;
+    let available = (bottom_edge - top_edge).max(1);
+    let rows: Vec<_> = broadcasts.iter().map(|caption| {
+        BroadcastRow::measure(surface, caption, display, style)
+    }).collect();
+    let span: i32 = rows.iter().take(slide.0).map(|row| row.height().min(available) + gap).sum();
+    let mut bottom = bottom_edge + (f64::from(span) * slide.1).round() as i32;
+    surface.with_vertical_text_clip([top_edge, bottom_edge], |surface| {
+        for (index, row) in rows.iter().enumerate() {
+            if bottom <= top_edge {
+                break;
+            }
+            let top = bottom - row.height().min(available);
+            if top < bottom_edge {
+                row.draw(surface, top, bottom, style, index == 0);
+            }
+            bottom = top - gap;
         }
-        let remaining = (rows.len() - index) as i32;
-        let budget = if fits {
-            row.height()
-        } else if index == 0 {
-            available * 2 / (remaining + 1)
-        } else {
-            available / remaining
-        };
-        let used = row.height().min(budget);
-        row.draw(surface, top, top + used, style, index == 0);
-        top += used + gap;
-        available -= used;
-    }
+    });
 }
 
 struct BroadcastRow {
     primary: Vec<u16>,
     original: Vec<u16>,
-    badge: Vec<u16>,
-    glyph: Glyph,
+    label: Vec<u16>,
     accent: [u8; 3],
-    padding: i32,
-    flags: u32,
     prefix_size: i32,
+    first: Option<InlineLine>,
     main_height: i32,
     original_height: i32,
-    badge_height: i32,
-    badge_width: i32,
-    width: i32,
 }
 
 impl BroadcastRow {
-    fn measure(
-        surface: &mut Surface,
-        caption: &Caption,
-        display: Display,
-        style: HudPanel,
-    ) -> Self {
+    fn measure(surface: &mut Surface, caption: &Caption, display: Display, style: HudPanel) -> Self {
         let (primary, original) = caption_text(caption, display);
-        let (label, glyph, accent) = police_label(&caption.cue.speaker);
-        let badge = encode(label);
-        let font = style.font_size;
-        let padding = caption_edge(font);
-        let width = surface.size()[0];
-        let prefix_size = style.prefix_size.min((width / 13).max(1));
-        let (badge_width, badge_height) = if style.paint.prefix.opacity == 0 {
-            (0, 0)
-        } else {
-            let reserved = surface.text_width(&encode("调度中心"), prefix_size, true)
-                + prefix_size
-                + 2 * padding;
-            let height = surface
-                .measure(&badge, width, prefix_size, true, SINGLE)
-                .max(prefix_size);
-            (reserved.min(width / 2), height + padding)
-        };
-        let badge_space = badge_width + if badge_width > 0 { padding } else { 0 };
-        let original_size = (font * 3 / 4).max(1);
-        let original_width = surface.with_original(|surface| surface.text_width(&original, original_size, false));
-        let desired_width = surface.text_width(&primary, font, true).max(original_width);
-        let width = (desired_width + badge_space + 2 * padding).min(width);
-        let body_width = (width - 2 * padding - badge_space).max(1);
-        let flags = (if style.align_right { RIGHT } else { LEFT }) | WRAP;
-        let main_height = surface.measure(&primary, body_width, font, true, flags);
-        let original_height = surface.with_original(|surface| {
-            surface.measure(&original, body_width, original_size, false, flags)
+        let (speaker, accent) = police_label(&caption.cue.speaker);
+        let label = encode(&format!("{speaker}："));
+        let edge = caption_edge(style.font_size);
+        let width = (surface.size()[0] - 2 * edge).max(1);
+        let prefix_size = style.prefix_size.min((width / 5).max(1));
+        let first = (style.paint.prefix.opacity != 0 && !primary.is_empty()).then(|| {
+            let lead_width = surface.text_width(&label, prefix_size, true).min(width / 2);
+            let lead_height = surface.measure(&label, width, prefix_size, true, SINGLE);
+            InlineLine::measure(surface, &primary, width, style.font_size, false,
+                [lead_width, lead_height], 0)
         });
-        Self {
-            primary,
-            original,
-            badge,
-            glyph,
-            accent,
-            padding,
-            flags,
-            prefix_size,
-            main_height,
-            original_height,
-            badge_height,
-            badge_width,
-            width,
-        }
+        let main_height = first.as_ref().map_or_else(
+            || surface.measure(&primary, width, style.font_size, false, LEFT | WRAP),
+            InlineLine::height,
+        );
+        let original_height = surface.with_original(|surface| {
+            surface.measure(&original, width, style.secondary_size, false, LEFT | WRAP)
+        });
+        Self { primary, original, label, accent, prefix_size, first, main_height, original_height }
     }
 
     fn height(&self) -> i32 {
-        (self.main_height + self.original_height).max(self.badge_height) + 2 * self.padding
+        self.main_height + self.original_height
     }
 
     fn draw(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel, latest: bool) {
-        let [width, _] = surface.size();
-        let frame_start = if style.align_right {
-            width - self.width
-        } else {
-            0
-        };
-        let frame_end = frame_start + self.width;
-        let pad = self.padding;
+        let edge = caption_edge(style.font_size);
         let [prefix, body] = [style.paint.prefix, style.paint.body];
-        surface.fill(
-            [frame_start, top, frame_end, bottom],
-            [25, 20, 17, body.bgra(WHITE, 124)[3]],
-        );
-        let frame = [110, 102, 92, body.bgra(WHITE, 115)[3]];
-        surface.fill([frame_start, top, frame_end, top + 1], frame);
-        surface.fill([frame_start, bottom - 1, frame_end, bottom], frame);
-        let mut left = frame_start + pad;
-        let mut right = frame_end - pad;
-        if self.badge_width > 0 {
-            let ink = prefix.bgra(self.accent, 255);
-            let rail = if style.align_right {
-                [frame_end - 2, top, frame_end, bottom]
-            } else {
-                [frame_start, top, frame_start + 2, bottom]
-            };
-            surface.fill(rail, prefix.bgra(self.accent, 170));
-            let start = if style.align_right {
-                right - self.badge_width
-            } else {
-                left
-            };
-            let end = start + self.badge_width;
-            let head_height = self.badge_height.min((bottom - top).max(0));
-            let head_y = top + (bottom - top - head_height) / 2;
-            surface.fill(
-                [start, head_y, end, head_y + head_height],
-                prefix.bgra(self.accent, 38),
-            );
-            let size = self.prefix_size.min(head_height);
-            surface.icon(
-                self.glyph,
-                [start + pad / 2, head_y + (head_height - size) / 2],
-                size,
-                ink,
-            );
-            surface.text(
-                &self.badge,
-                [
-                    start + size + pad,
-                    head_y,
-                    end - pad / 2,
-                    head_y + head_height,
-                ],
-                self.prefix_size,
-                true,
-                LEFT | SINGLE | MIDDLE,
-                ink,
-            );
-            if style.align_right {
-                right = start - pad;
-            } else {
-                left = end + pad;
-            }
+        let right = surface.size()[0] - edge;
+        let split = (top + self.main_height).min(bottom);
+        let opacity = if latest { 255 } else { 190 };
+        let ink = body.bgra(WHITE, opacity);
+        if let Some(first) = &self.first {
+            let [label, line, rest] = first.left_bounds([edge, top, right, split]);
+            surface.text(&self.label, label, self.prefix_size, true, LEFT | SINGLE | MIDDLE,
+                prefix.bgra(self.accent, opacity));
+            surface.text(&self.primary[..first.first_end], line, style.font_size, false,
+                LEFT | SINGLE | MIDDLE, ink);
+            surface.text(&self.primary[first.rest_start..], rest, style.font_size, false,
+                LEFT | WRAP, ink);
+        } else {
+            surface.text(&self.primary, [edge, top, right, split], style.font_size, false,
+                LEFT | WRAP, ink);
         }
-        let content_bottom = bottom - pad;
-        let line_top = top
-            + pad
-            + ((bottom - top - 2 * pad - self.main_height - self.original_height) / 2).max(0);
-        let split = (line_top + self.main_height).min(content_bottom);
-        surface.text(
-            &self.primary,
-            [left, line_top, right, split],
-            style.font_size,
-            true,
-            self.flags,
-            body.bgra(
-                if latest { WHITE } else { ORIGINAL },
-                if latest { 255 } else { 215 },
-            ),
-        );
         surface.with_original(|surface| {
-            surface.text(&self.original, [left, split, right, content_bottom],
-                (style.font_size * 3 / 4).max(1), false, self.flags, body.bgra(ORIGINAL, 205));
+            surface.text(&self.original, [edge, split, right, bottom], style.secondary_size,
+                false, LEFT | WRAP, body.bgra(ORIGINAL, opacity.min(215)));
         });
     }
 }
 
-fn police_label(speaker: &str) -> (&str, Glyph, [u8; 3]) {
+fn police_label(speaker: &str) -> (&str, [u8; 3]) {
     let speaker = speaker.trim();
     let role = speaker.to_ascii_lowercase();
     if role.contains("heli") || role.contains("air") || speaker.contains("空中") {
-        ("空中支援", Glyph::Air, [222, 209, 140])
-    } else if role.contains("dispatch") || speaker.contains("调度") || speaker.contains("調度")
+        ("空中支援", [222, 209, 140])
+    } else if role.contains("dispatch") || speaker.contains("调度") || speaker.contains("調度") {
+        ("调度中心", AMBER)
+    } else if role.contains("unit") || role.contains("officer") || role == "police_radio"
+        || speaker.contains("警员") || speaker.contains("警員") || speaker.contains("警官")
     {
-        ("调度中心", Glyph::Headset, AMBER)
-    } else if role.contains("unit")
-        || role.contains("officer")
-        || role == "police_radio"
-        || speaker.contains("警员")
-        || speaker.contains("警員")
-        || speaker.contains("警官")
-    {
-        ("地面警员", Glyph::Radio, [241, 188, 142])
+        ("地面警员", [241, 188, 142])
     } else if speaker.is_empty() {
-        ("警用频道", Glyph::Radio, AMBER)
+        ("警用频道", AMBER)
     } else {
-        (speaker, Glyph::Radio, AMBER)
+        (speaker, AMBER)
     }
 }
 
-fn card_field_style(kind: CardFieldKind) -> (&'static str, Glyph, [u8; 3]) {
+fn card_field_label(kind: CardFieldKind) -> &'static str {
     match kind {
-        CardFieldKind::Event => ("警讯", Glyph::Shield, [130, 153, 248]),
-        CardFieldKind::Phase => ("阶段", Glyph::Shield, AMBER),
-        CardFieldKind::Visual => ("目视", Glyph::Person, [130, 208, 225]),
-        CardFieldKind::Search => ("搜寻", Glyph::Pin, [170, 207, 252]),
-        CardFieldKind::Mobility => ("移动", Glyph::Car, [162, 228, 156]),
-        CardFieldKind::Location => ("位置", Glyph::Pin, [237, 204, 154]),
-        CardFieldKind::Suspects => ("嫌疑人", Glyph::Person, [209, 189, 242]),
-        CardFieldKind::Appearance => ("外观", Glyph::Person, [228, 198, 183]),
-        CardFieldKind::Clothing => ("衣着", Glyph::Person, [228, 198, 183]),
-        CardFieldKind::Threat => ("威胁", Glyph::Shield, [130, 153, 248]),
-        CardFieldKind::Tracker => ("追踪", Glyph::Radio, [164, 220, 239]),
-        CardFieldKind::Support => ("支援", Glyph::Air, AMBER),
+        CardFieldKind::Event => "警讯",
+        CardFieldKind::Phase => "阶段",
+        CardFieldKind::Visual => "目视",
+        CardFieldKind::Search => "搜寻",
+        CardFieldKind::Mobility => "移动",
+        CardFieldKind::Location => "位置",
+        CardFieldKind::Suspects => "嫌疑人",
+        CardFieldKind::Appearance => "外观",
+        CardFieldKind::Clothing => "衣着",
+        CardFieldKind::Threat => "威胁",
+        CardFieldKind::Tracker => "追踪",
+        CardFieldKind::Support => "支援",
     }
 }
 
 fn aged_text(text: &str, age: Option<u32>) -> String {
-    match age {
-        None => text.into(),
-        Some(0) => format!("{text} 〔刚刚〕"),
-        Some(seconds) => format!("{text} 〔{seconds} 秒前〕"),
+    if let Some(age) = age {
+        format!("{text}  ·  {}", age_label(age))
+    } else {
+        text.into()
+    }
+}
+
+fn age_label(seconds: u32) -> String {
+    match seconds {
+        0 => "刚刚".into(),
+        1..=59 => format!("{seconds} 秒前"),
+        60..=5999 => format!("{} 分钟前", seconds / 60),
+        _ => "99 分钟以上".into(),
     }
 }
 
@@ -1233,12 +1173,11 @@ struct CardLayout {
     values: Vec<CardRow>,
     padding: i32,
     gap: i32,
-    icon_size: i32,
     label_size: i32,
     label_width: i32,
     header_height: i32,
     header_size: i32,
-    show_shield: bool,
+    show_heading: bool,
     heading: Vec<u16>,
     age_size: i32,
     age_width: i32,
@@ -1249,30 +1188,29 @@ impl CardLayout {
         let width = surface.size()[0];
         let font = style.font_size;
         let padding = (font * 2 / 3).max(6);
-        let gap = (font / 4).max(2);
-        let icon_size = (font * 4 / 5).max(1).min((width / 10).max(1));
-        let label_size = (font * 3 / 4).max(1).min((width / 8).max(1));
-        let label_width = icon_size + gap * 2 + card.fields.iter()
-            .map(|field| surface.text_width(&encode(card_field_style(field.kind).0), label_size, true))
+        let gap = (font / 4).max(3);
+        let label_size = (font * 3 / 4).max(1).min((width / 9).max(1));
+        let label_width = gap * 2 + card.fields.iter()
+            .map(|field| surface.text_width(&encode(card_field_label(field.kind)), label_size, false))
             .max().unwrap_or(0);
         let value_width = (width - 2 * padding - label_width).max(1);
-        let age_size = (font * 2 / 3).max(9).min(font);
+        let age_size = style.secondary_size;
         let age_width = if value_width >= font * 7 && card.fields.iter().any(|field| field.age.is_some()) {
-            surface.text_width(&encode("90 秒前"), age_size, false) + gap
+            let size = surface.text_width(&encode("99 分钟前"), age_size, false) + gap;
+            if value_width - size >= font * 4 { size } else { 0 }
         } else {
             0
         };
-        let show_shield = style.paint.prefix.opacity != 0;
-        let header_size = if show_shield { style.prefix_size } else { font }
+        let show_heading = style.paint.prefix.opacity != 0 || card.fields.is_empty();
+        let header_size = if style.paint.prefix.opacity > 0 { style.prefix_size } else { font }
             .min((width / 5).max(1));
-        let heading_inset = if show_shield { header_size + gap } else { 0 };
         let heading = encode(&aged_text(&card.heading, card.heading_age));
-        let header_height = if !show_shield && !card.fields.is_empty() {
+        let header_height = if !show_heading {
             0
         } else {
             let height = surface.measure(
                 &heading,
-                (width - 2 * padding - heading_inset).max(1),
+                (width - 2 * padding).max(1),
                 header_size,
                 true,
                 LEFT | WRAP,
@@ -1284,13 +1222,9 @@ impl CardLayout {
             .iter()
             .map(|field| {
                 let text = encode(&field.value);
-                let age = match field.age {
-                    None => Vec::new(),
-                    Some(0) => encode("刚刚"),
-                    Some(seconds) => encode(&format!("{seconds} 秒前")),
-                };
+                let age = field.age.map_or_else(Vec::new, |seconds| encode(&age_label(seconds)));
                 let text_width = if age.is_empty() { value_width } else { (value_width - age_width).max(1) };
-                let text_height = surface.measure(&text, text_width, font, true, LEFT | WRAP).max(icon_size);
+                let text_height = surface.measure(&text, text_width, font, false, LEFT | WRAP);
                 let age_height = surface.measure(&age, text_width, age_size, false, LEFT | SINGLE);
                 let height = if age_width == 0 { text_height + age_height } else { text_height.max(age_height) };
                 CardRow { text, age, text_height, height }
@@ -1300,12 +1234,11 @@ impl CardLayout {
             values,
             padding,
             gap,
-            icon_size,
             label_size,
             label_width,
             header_height,
             header_size,
-            show_shield,
+            show_heading,
             heading,
             age_size,
             age_width,
@@ -1356,25 +1289,17 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard, page: us
     let prefix = style.paint.prefix.bgra(AMBER, 255);
     let body = style.paint.body.bgra(WHITE, 255);
     let background_alpha =
-        style.paint.prefix.bgra(AMBER, 200)[3].max(style.paint.body.bgra(WHITE, 200)[3]);
-    surface.fill([0, 0, width, bottom], [36, 29, 21, background_alpha]);
-    let frame = [94, 85, 69, background_alpha];
-    surface.fill([0, 0, width, 1], frame);
-    surface.fill([0, bottom - 1, width, bottom], frame);
+        style.paint.prefix.bgra(AMBER, 148)[3].max(style.paint.body.bgra(WHITE, 148)[3]);
+    surface.fill([0, 0, width, bottom], [31, 25, 21, background_alpha]);
     let right = width - padding;
     let mut top = padding;
-    if layout.header_height > 0 {
+    if layout.show_heading && layout.header_height > 0 {
         let size = layout.header_size.min((bottom - top).max(0));
         let end = (top + layout.header_height).min(bottom);
-        let (left, ink) = if layout.show_shield {
-            surface.icon(Glyph::Shield, [padding, top], size, prefix);
-            (padding + size + gap, prefix)
-        } else {
-            (padding, body)
-        };
+        let ink = if style.paint.prefix.opacity > 0 { prefix } else { body };
         surface.text(
             &layout.heading,
-            [left, top, right, end],
+            [padding, top, right, end],
             size,
             true,
             LEFT | WRAP,
@@ -1388,6 +1313,7 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard, page: us
             top = end + gap;
         }
     }
+    let mut previous_label = None;
     for (field, row) in card.fields[visible.clone()]
         .iter()
         .zip(&layout.values[visible])
@@ -1396,34 +1322,15 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard, page: us
         if end <= top {
             break;
         }
-        let (label, glyph, accent) = card_field_style(field.kind);
-        let icon_ink = style.paint.body.bgra(accent, 240);
         let label_ink = style.paint.body.bgra(ORIGINAL, 220);
-        if field.kind == CardFieldKind::Support {
-            surface.fill(
-                [padding, top, right, end],
-                style.paint.body.bgra(accent, 34),
+        if previous_label != Some(field.kind) {
+            surface.text(
+                &encode(card_field_label(field.kind)),
+                [padding, top, padding + layout.label_width - gap, end],
+                layout.label_size, false, LEFT | SINGLE, label_ink,
             );
+            previous_label = Some(field.kind);
         }
-        surface.icon(
-            glyph,
-            [padding, top],
-            layout.icon_size.min(end - top),
-            icon_ink,
-        );
-        surface.text(
-            &encode(label),
-            [
-                padding + layout.icon_size + gap,
-                top,
-                padding + layout.label_width - gap,
-                end,
-            ],
-            layout.label_size,
-            true,
-            LEFT | SINGLE,
-            label_ink,
-        );
         let text_left = padding + layout.label_width;
         let age_column = if row.age.is_empty() { 0 } else { layout.age_width };
         let text_right = right - age_column;
@@ -1432,7 +1339,7 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard, page: us
             &row.text,
             [text_left, top, text_right, text_bottom],
             style.font_size,
-            true,
+            false,
             LEFT | WRAP,
             body,
         );
@@ -1441,8 +1348,7 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard, page: us
         } else {
             [text_right + gap, top, right, end]
         };
-        surface.text(&row.age, age_bounds, layout.age_size, false,
-            if age_column == 0 { LEFT | SINGLE } else { RIGHT | SINGLE }, label_ink);
+        surface.text(&row.age, age_bounds, layout.age_size, false, LEFT | SINGLE, label_ink);
         top = end + gap;
     }
     if pages.len() > 1 {
@@ -1451,7 +1357,7 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard, page: us
             [padding, bottom - padding, right, bottom],
             (style.font_size / 2).max(9),
             false,
-            RIGHT | SINGLE,
+            LEFT | SINGLE,
             body,
         );
     }
@@ -1465,7 +1371,6 @@ pub struct PreviewPainter {
 
 struct PreviewFrame {
     surface: Surface,
-    align_right: bool,
 }
 
 impl PreviewPainter {
@@ -1490,7 +1395,7 @@ impl PreviewPainter {
         };
         let cache = &mut self.panels[index];
         if cache.as_ref().is_none_or(|frame| {
-            frame.surface.size() != [width, height] || frame.align_right != panel.align_right
+            frame.surface.size() != [width, height]
         }) {
             let Ok(mut surface) = Surface::new(width, height) else {
                 return;
@@ -1499,16 +1404,14 @@ impl PreviewPainter {
             let scale = |size| (f64::from(size) * ratio).round() as i32;
             panel.font_size = scale(panel.font_size).max(1);
             panel.prefix_size = scale(panel.prefix_size).max(1);
+            panel.secondary_size = scale(panel.secondary_size).max(1);
             panel.letter_spacing = scale(panel.letter_spacing);
             panel.top_inset = panel.top_inset.map(scale);
             panel.set_preview_height(height);
             surface.set_font_family(settings.subtitle_styles.blocks.get(module).font_family());
             surface.set_letter_spacing(panel.letter_spacing);
             draw_sample(&mut surface, panel, module, settings, layout);
-            *cache = Some(PreviewFrame {
-                surface,
-                align_right: panel.align_right,
-            });
+            *cache = Some(PreviewFrame { surface });
         }
         if let Some(frame) = cache {
             frame.surface.blit(target, x, y);
@@ -1570,7 +1473,8 @@ fn draw_sample(
             if settings.subtitle_styles.police_feed == PoliceFeedMode::Recent {
                 let second =
                     sample_caption("地面单位正在接近。", "Ground unit approaching.", "officer");
-                draw_broadcasts(surface, panel, &[first, second], display);
+                let third = sample_caption("空中单位已抵达搜索区。", "Air unit over the search area.", "heli");
+                draw_broadcasts(surface, panel, &[first, second, third], display, (0, 0.0));
             } else {
                 draw_caption(surface, panel, &first, display, module);
             }

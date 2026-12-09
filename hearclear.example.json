@@ -14,7 +14,8 @@
     "police": { "offset_ms": 0 },
     "lyrics_position": "follow-layout",
     "police_display": "radio-and-card",
-    "police_feed": "latest"
+    "police_feed": "recent",
+    "police_recent_lines": 6
   },
   "settings_hotkey": "Ctrl+Shift+U",
   "toggle_hotkey": "Ctrl+Shift+Y",

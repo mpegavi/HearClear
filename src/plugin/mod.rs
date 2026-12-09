@@ -116,7 +116,7 @@ struct Hud {
     status: [ChannelStatus; 4],
 }
 
-const POLICE_FEED_LIMIT: usize = 3;
+const POLICE_FEED_LIMIT: usize = crate::MAX_POLICE_RECENT_LINES as usize;
 const POLICE_FEED_LIFE: Duration = Duration::from_secs(25);
 
 #[derive(Clone)]

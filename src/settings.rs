@@ -127,10 +127,12 @@ impl PoliceDisplay {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PoliceFeedMode {
-    #[default]
     Latest,
+    #[default]
     Recent,
 }
+pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
+pub const MAX_POLICE_RECENT_LINES: u8 = 12;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -204,6 +206,8 @@ pub struct BlockStyle {
     pub font_family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_text_size: Option<i32>,
     #[serde(skip_serializing_if = "is_zero")]
     pub letter_spacing: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,9 +275,15 @@ pub struct SubtitleStyles {
     pub blocks: BlockStyles,
     pub police_display: PoliceDisplay,
     pub police_feed: PoliceFeedMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub police_recent_lines: Option<u8>,
 }
 
 impl SubtitleStyles {
+    pub fn recent_police_lines(&self) -> u8 {
+        self.police_recent_lines.unwrap_or(DEFAULT_POLICE_RECENT_LINES)
+    }
+
     pub fn channel(&self, channel: Channel) -> ChannelStyle {
         match channel {
             Channel::Radio => self.radio,
@@ -442,6 +452,9 @@ impl Settings {
             if !LETTER_SPACING_RANGE.contains(&style.letter_spacing) {
                 return Err("字间距请输入 -2 到 12 之间的整数。".into());
             }
+            if style.secondary_text_size.is_some_and(|size| !(10..=72).contains(&size)) {
+                return Err("副文字号请输入 10 到 72 之间的整数。".into());
+            }
             if style
                 .paint
                 .prefix_size
@@ -467,6 +480,9 @@ impl Settings {
             }) {
                 return Err("字幕区域宽高超出预览画面。".into());
             }
+        }
+        if !(2..=MAX_POLICE_RECENT_LINES).contains(&self.subtitle_styles.recent_police_lines()) {
+            return Err("警频多条模式请输入 2 到 12 条。".into());
         }
         if Channel::ALL.into_iter().any(|channel| {
             let offset = self.subtitle_styles.channel(channel).offset_ms;
@@ -540,6 +556,9 @@ mod tests {
             };
             after.subtitle_styles.blocks.dialogue.letter_spacing = 4;
             after.subtitle_styles.police_display = PoliceDisplay::CardOnly;
+            after.subtitle_styles.police_recent_lines = Some(9);
+            after.subtitle_styles.blocks.police_radio.secondary_text_size = Some(20);
+            after.subtitle_styles.blocks.police_status.secondary_text_size = Some(17);
             assert!(after.subtitle_styles.police_display.shows_card());
             assert!(!after.subtitle_styles.police_display.shows_radio());
             after.save(&file)?;

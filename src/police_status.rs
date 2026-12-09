@@ -391,15 +391,18 @@ fn clean(value: &Value) -> Option<String> {
 pub struct Status {
     recent: VecDeque<(String, f64)>,
     reports: Vec<(f64, Report)>,
+    checkpoint: Intelligence,
+    checkpoint_at: Option<f64>,
     facts: Intelligence,
     last_activity: Option<f64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Intelligence {
     fields: BTreeMap<FieldKey, KnownField>,
     terminal: Option<(&'static str, f64)>,
     updated: Option<f64>,
+    pursuit_active: bool,
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -409,6 +412,7 @@ struct FieldKey {
     detail: String,
 }
 
+#[derive(Clone)]
 struct KnownField {
     values: BTreeMap<String, String>,
     observed_at: f64,
@@ -526,6 +530,14 @@ impl Fact {
                 && self.value("timeScope") != "future"
                 && self.value("evidenceCertainty") != "possible")
     }
+
+    fn starts_pursuit(&self) -> bool {
+        self.target == "wantedPhase"
+            && self.operation != "clear"
+            && matches!(self.value("state"), "pursuit" | "heat" | "visual_lost")
+            && !matches!(self.value("timeScope"), "future" | "historical")
+            && self.value("evidenceCertainty") != "possible"
+    }
 }
 
 impl Status {
@@ -565,15 +577,22 @@ impl Status {
         if report.facts.is_empty() && report.terminal.is_none() {
             return;
         }
-        self.reports.retain(|(time, _)| now - time < FACT_HISTORY);
+        if self.checkpoint_at.is_some_and(|time| onset <= time) {
+            return;
+        }
         let index = self.reports.partition_point(|(time, _)| *time <= onset);
         self.reports.insert(index, (onset, report));
-        if self.reports.len() > REPORT_LIMIT {
-            self.reports.remove(0);
+        let settled = self
+            .reports
+            .partition_point(|(time, _)| now - time >= FACT_HISTORY)
+            .max(self.reports.len().saturating_sub(REPORT_LIMIT));
+        for (time, report) in self.reports.drain(..settled) {
+            self.checkpoint.apply(&report, time);
+            self.checkpoint_at = Some(time);
         }
         // Recognition may finish out of order when several units are speaking.
         // Replay bounded recent reports so each field follows the audio timeline.
-        self.facts = Intelligence::default();
+        self.facts.clone_from(&self.checkpoint);
         for (time, report) in &self.reports {
             self.facts.apply(report, *time);
         }
@@ -604,7 +623,14 @@ impl Intelligence {
             self.fields.clear();
             self.terminal = Some((label, onset));
             self.updated = Some(onset);
+            self.pursuit_active = false;
             return;
+        }
+        if !self.pursuit_active && report.facts.iter().any(Fact::starts_pursuit) {
+            if self.updated.is_some_and(|time| onset - time >= CARD_LIFE) {
+                self.fields.clear();
+            }
+            self.pursuit_active = true;
         }
         for fact in &report.facts {
             if self.apply_fact(fact, onset) {
@@ -849,13 +875,13 @@ impl Intelligence {
                 });
             }
         }
-        if age >= CARD_LIFE {
+        if !self.pursuit_active && age >= CARD_LIFE {
             return None;
         }
         let entries: Vec<_> = self
             .fields
             .iter()
-            .filter(|(_, value)| now - value.observed_at < FACT_HISTORY)
+            .filter(|(_, value)| self.pursuit_active || now - value.observed_at < FACT_HISTORY)
             .filter_map(|(key, field)| {
                 field_text(key, &field.values).map(|text| (key, field, text))
             })
@@ -952,7 +978,8 @@ impl Intelligence {
 
 fn age_seconds(now: f64, time: f64) -> u32 {
     let seconds = (now - time).max(0.0) as u32;
-    seconds / 5 * 5
+    let step = if seconds >= 60 { 60 } else { 5 };
+    seconds / step * step
 }
 
 fn garment_type(values: &BTreeMap<String, String>) -> &str {
@@ -1249,6 +1276,59 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn card_holds_through_a_quiet_chase_and_clears_after_the_end_report() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"location","values":{"place":"北桥"}}
+            ])),
+            100.0,
+            101.0,
+        );
+        assert_eq!(status.card(190.0).unwrap().heading, "正在追捕 · 3 星");
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"空中一号","stage":"returning"}}
+            ])),
+            220.0,
+            221.0,
+        );
+        let card = status.card(300.0).unwrap();
+        assert!(card.fields.iter().any(|field| field.value == "北桥"));
+        assert!(card
+            .fields
+            .iter()
+            .any(|field| field.value == "空中一号 · 返航中"));
+
+        status.apply(Report::standdown("追捕已结束"), 310.0, 311.0);
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}}
+            ])),
+            307.0,
+            313.0,
+        );
+        assert_eq!(status.card(313.0).unwrap().heading, "追捕已结束");
+        assert!(status.card(324.0).is_none());
+    }
+
+    #[test]
+    fn information_without_a_confirmed_pursuit_still_expires() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"reported"}},
+                {"target":"location","values":{"place":"北桥"}}
+            ])),
+            10.0,
+            10.5,
+        );
+        assert!(status.card(15.0).is_some());
+        assert!(status.card(46.0).is_none());
     }
 
     #[test]
