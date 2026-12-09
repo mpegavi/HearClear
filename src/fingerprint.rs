@@ -6,6 +6,18 @@ pub const HOP: usize = 256;
 const FFT: usize = 512;
 const BINS: usize = FFT / 2;
 
+pub fn speech_band(samples: &[f32], rate: u32) -> Vec<f32> {
+    let smoothing = |hz: f32| 1.0 - (-std::f32::consts::TAU * hz / rate as f32).exp();
+    let remove_bass = smoothing(280.0);
+    let remove_treble = smoothing(3500.0f32.min(rate as f32 * 0.45));
+    let (mut bass, mut voice) = (0.0, 0.0);
+    samples.iter().map(|&sample| {
+        bass += remove_bass * (sample - bass);
+        voice += remove_treble * (sample - bass - voice);
+        voice
+    }).collect()
+}
+
 pub struct Analyzer {
     window: [f64; FFT],
     gaussian: [f64; BINS],

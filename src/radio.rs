@@ -1,6 +1,6 @@
 pub use crate::police_status::Card as PoliceCard;
 use crate::{
-    fingerprint::{resample, Analyzer, HOP},
+    fingerprint::{resample, speech_band, Analyzer, HOP},
     library::Library,
     police_status::{Catalog, Status},
     police_waveform::{self, Bank},
@@ -162,6 +162,7 @@ struct Match {
     position: f64,
     observed_at: f64,
     waveform: bool,
+    alternate: bool,
 }
 
 impl Match {
@@ -314,13 +315,19 @@ impl Radio {
 
     fn analyze(&mut self, input: &[f32], rate: u32, time: f64) -> Result<()> {
         let config = &self.library.config;
-        let tail = &input[input.len().saturating_sub(rate as usize / 8)..];
-        let energy = tail
-            .iter()
-            .map(|&sample| f64::from(sample).powi(2))
-            .sum::<f64>()
-            / tail.len() as f64;
-        if energy < 10f64.powf(config.silence_db / 10.0) {
+        let block = rate as usize / 8;
+        let tail_samples = if self.channel == Channel::Police {
+            ((self.police_tail() + 0.25) * f64::from(rate)).ceil() as usize
+        } else {
+            block
+        };
+        let tail = &input[input.len().saturating_sub(tail_samples)..];
+        let silence = 10f64.powf(config.silence_db / 10.0);
+        let quiet = tail.rchunks(block).all(|window| {
+            window.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>()
+                < silence * window.len() as f64
+        });
+        if quiet {
             if self.channel == Channel::Music {
                 self.pending = None;
                 if self.locked.is_some_and(|locked| time - locked.observed_at > self.music_coast()) {
@@ -351,7 +358,7 @@ impl Radio {
                         predicted + (matched.position - predicted).clamp(-0.10, 0.10) * 0.35;
                 }
                 self.pending = None;
-                self.locked = Some(matched);
+                self.locked = Some(Match { waveform: old.waveform || matched.waveform, ..matched });
                 self.continuing = true;
                 if let Some(police) = &mut self.police {
                     police.observe(&self.library, matched);
@@ -360,9 +367,11 @@ impl Radio {
             }
             let count = self
                 .pending
-                .filter(|(old, _)| compatible(*old, matched))
+                .filter(|(old, _)| compatible(*old, matched)
+                    && (self.channel == Channel::Music || time - old.observed_at <= config.interval * 2.1))
                 .map_or(1, |(_, count)| count + 1);
-            if matched.waveform || count >= config.confirm {
+            let confirmations = if matched.alternate { config.confirm.max(2) } else { config.confirm };
+            if matched.waveform || count >= confirmations {
                 if self
                     .cached
                     .as_ref()
@@ -419,14 +428,43 @@ impl Radio {
                 return Ok(());
             }
             self.pending = Some((matched, count));
-        } else {
+        } else if self.channel == Channel::Music || self.pending.is_some_and(|(old, _)| {
+            time - old.observed_at > config.interval * 2.1
+        }) {
             self.pending = None;
         }
-        self.continuing = false;
+        self.continuing = self.channel != Channel::Music && self.locked.is_some_and(|locked| {
+            (locked.waveform || self.pending.is_none()) && time - locked.observed_at <= coast
+        });
         Ok(())
     }
 
+    fn police_tail(&self) -> f64 {
+        self.library.config.interval.clamp(0.25, 0.55)
+    }
+
     fn probe(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+        let raw = self.probe_pass(samples, samples, time, false)?;
+        let can_verify = self.library.config.rate as usize == police_waveform::RATE
+            && self.police.as_ref().is_some_and(|police| police.bank.is_some());
+        if can_verify && raw.is_none_or(|matched| !matched.waveform) {
+            let speech = police_waveform::bandpass(samples);
+            if let Some(verified) = self.probe_pass(&speech, samples, time, true)? {
+                return Ok(Some(verified));
+            }
+        }
+        if raw.is_some() || !matches!(self.channel, Channel::Radio | Channel::Npc) {
+            return Ok(raw);
+        }
+        let alternate = speech_band(samples, self.library.config.rate);
+        let mut result = self.probe_pass(&alternate, samples, time, false)?;
+        if let Some(matched) = &mut result {
+            matched.alternate = true;
+        }
+        Ok(result)
+    }
+
+    fn probe_pass(&mut self, samples: &[f32], waveform_samples: &[f32], time: f64, voice_only: bool) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
         let frame = HOP as f64 / f64::from(config.rate);
@@ -458,11 +496,13 @@ impl Radio {
             (std::cmp::Reverse(votes), track, offset)
         });
         let mut candidates: Vec<(usize, i64, i64, f64)> = Vec::new();
-        let can_verify = self
+        let can_verify = config.rate as usize == police_waveform::RATE && self
             .police
             .as_ref()
             .is_some_and(|police| police.bank.is_some());
-        let limit = if can_verify { 6 } else { 2 };
+        let limit = if can_verify { 8 } else { 2 };
+        let tail = if can_verify { self.police_tail() } else { 0.12 };
+        let verify_votes = config.min_votes.saturating_sub(2).max(config.min_votes.min(6));
         for ((track, shift), votes) in ranked {
             if votes < config.min_votes / 2
                 || (candidates.len() == limit && votes <= candidates[limit - 1].0)
@@ -479,7 +519,7 @@ impl Radio {
                 continue;
             };
             let position = shift as f64 * frame + duration;
-            if !(0.0..=info.duration + 0.12).contains(&position) {
+            if !(0.0..=info.duration + tail).contains(&position) {
                 continue;
             }
             let mut hashes = HashSet::new();
@@ -492,7 +532,8 @@ impl Radio {
                     last = last.max(offset);
                     hashes.insert(hash);
                     let endpoint = offset + (hash & 63) as i32;
-                    if f64::from(endpoint) * frame >= duration - config.fresh {
+                    let fresh_window = if can_verify { config.fresh.max(tail + 0.20) } else { config.fresh };
+                    if f64::from(endpoint) * frame >= duration - fresh_window {
                         fresh.insert(endpoint);
                     }
                 }
@@ -518,25 +559,25 @@ impl Radio {
         let Some(&(votes, track, _, position)) = candidates.first() else {
             return Ok(None);
         };
-        if can_verify && votes >= config.min_votes {
+        if can_verify && votes >= verify_votes {
             let police = self
                 .police
                 .as_mut()
                 .expect("Police waveform requires police resources");
             let bank = police.bank.as_mut().expect("Waveform bank is present");
-            let query = police_waveform::filter(samples);
-            let mut verified: Vec<(usize, i64, f64)> = Vec::new();
+            let query = police_waveform::filter(waveform_samples);
+            let mut verified = Vec::new();
             for &(count, candidate, _, position) in &candidates {
-                if count < config.min_votes {
+                if count < verify_votes {
                     break;
                 }
                 let info = &self.library.tracks[&candidate];
                 match bank.reference(candidate, info.duration) {
                     Ok(Some(reference)) => {
-                        if let Some(position) =
+                        if let Some(verification) =
                             police_waveform::verify(&query, &reference, position)
                         {
-                            verified.push((count, candidate, position));
+                            verified.push((count, candidate, verification));
                         }
                     }
                     Err(error) if !police.waveform_error_reported => {
@@ -548,22 +589,28 @@ impl Radio {
                     _ => {}
                 }
             }
-            if let Some(&(count, track, position)) = verified.first() {
-                let rival = verified.iter().skip(1).find(|&&(_, other, _)| {
-                    self.library.tracks[&track].id != self.library.tracks[&other].id
+            verified.sort_by(|a, b| b.2.score.total_cmp(&a.2.score).then_with(|| b.0.cmp(&a.0)));
+            if let Some((count, track, best)) = verified.first() {
+                let rival = verified.iter().skip(1).find(|(_, other, _)| {
+                    self.library.tracks[track].id != self.library.tracks[other].id
                 });
-                if rival.is_some_and(|&(other_votes, _, _)| {
-                    (count as f64) < config.margin * other_votes as f64
+                if rival.is_some_and(|(other_votes, _, other)| {
+                    (*count as f64) < config.margin * *other_votes as f64
+                        && best.score - other.score < 0.08f32.max(other.score * 0.16)
                 }) {
                     return Ok(None);
                 }
                 return Ok(Some(Match {
-                    track,
-                    position,
+                    track: *track,
+                    position: best.position.max(0.0),
                     observed_at: time,
                     waveform: true,
+                    alternate: false,
                 }));
             }
+        }
+        if voice_only || position > self.library.tracks[&track].duration + 0.12 {
+            return Ok(None);
         }
         let runner_up = if self.police.is_some() {
             candidates
@@ -577,13 +624,36 @@ impl Radio {
             candidates.get(1).map_or(0, |candidate| candidate.0)
         };
         if votes < config.min_votes || (votes as f64) < config.margin * runner_up as f64 {
-            return Ok(None);
+            if !matches!(self.channel, Channel::Radio | Channel::Npc | Channel::Police) {
+                return Ok(None);
+            }
+            // Ambiguous mixed audio can extend a recent timeline if a candidate
+            // still agrees with it. An unrelated clip must win on its own evidence.
+            let fresh = |old: &Match| time - old.observed_at <= config.coast.min(config.interval * 2.1);
+            let prior = self.locked.filter(fresh).or_else(|| self.pending.map(|(matched, _)| matched).filter(fresh));
+            return Ok(prior.and_then(|prior| {
+                let expected = prior.position_at(time);
+                candidates.iter().find(|&&(count, candidate, _, position)| {
+                    candidate == prior.track
+                        && count >= config.min_votes
+                        && count as f64 * config.margin >= votes as f64
+                        && (position - expected).abs() <= config.track_error
+                        && position <= self.library.tracks[&candidate].duration + 0.12
+                }).map(|&(_, track, _, position)| Match {
+                    track,
+                    position: position.min(self.library.tracks[&track].duration),
+                    observed_at: time,
+                    waveform: false,
+                    alternate: false,
+                })
+            }));
         }
         Ok(Some(Match {
             track,
             position: position.min(self.library.tracks[&track].duration),
             observed_at: time,
             waveform: false,
+            alternate: false,
         }))
     }
 
@@ -597,13 +667,18 @@ impl Radio {
         }
         if self.continuing {
             let data = self.cached.as_ref()?;
+            let late = match self.channel {
+                Channel::Police if locked.waveform => self.police_tail(),
+                Channel::Npc => self.library.config.interval.min(0.28),
+                _ => 0.0,
+            };
             self.shown = data
                 .cues
                 .iter()
                 .rev()
                 .find(|cue| {
                     cue.start <= position
-                        && position < cue.end
+                        && position < cue.end + late
                         && (!cue.source.is_empty() || !cue.translation.is_empty())
                 })
                 .map(|cue| Caption {

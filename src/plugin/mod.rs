@@ -112,7 +112,7 @@ struct Hud {
 }
 
 const POLICE_FEED_LIMIT: usize = 3;
-const POLICE_FEED_LIFE: Duration = Duration::from_secs(15);
+const POLICE_FEED_LIFE: Duration = Duration::from_secs(25);
 
 #[derive(Clone)]
 struct PoliceBroadcast {
@@ -425,7 +425,7 @@ fn match_audio(
         } else {
             SubtitleFrame {
                 caption: stable
-                    .present(stream.caption_with_lead(clock_now, lead_seconds), clock_now),
+                    .present(stream.caption_with_lead(clock_now, lead_seconds), clock_now, channel),
                 lyrics: None,
             }
         };
@@ -552,7 +552,7 @@ fn reading_time(cue: &Cue) -> Duration {
 }
 
 impl StableCaption {
-    fn present(&mut self, next: Option<Caption>, now: f64) -> Option<Caption> {
+    fn present(&mut self, next: Option<Caption>, now: f64, channel: Channel) -> Option<Caption> {
         if let Some(next) = next {
             let same = self.seen.as_ref().is_some_and(|old| {
                 old.audio_id == next.audio_id
@@ -561,7 +561,12 @@ impl StableCaption {
                     && old.cue.translation == next.cue.translation
             });
             if !same || (self.hidden && now - self.last_observed > 1.0) {
-                self.shown_until = now + reading_time(&next.cue).as_secs_f64();
+                let seconds = reading_time(&next.cue).as_secs_f64();
+                self.shown_until = now + if channel == Channel::Police {
+                    (seconds + 3.0).max(7.0)
+                } else {
+                    seconds
+                };
                 self.hidden = false;
                 self.seen = Some(next);
             }

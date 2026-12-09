@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-const RATE: usize = 11025;
+pub const RATE: usize = 11025;
 const HEADER: usize = 20;
 const RADIUS: usize = RATE * 75 / 1000;
 
@@ -256,6 +256,14 @@ fn basis(width: usize) -> Vec<f32> {
 }
 
 pub fn filter(samples: &[f32]) -> Vec<f32> {
+    voice_band(samples, 0.9)
+}
+
+pub fn bandpass(samples: &[f32]) -> Vec<f32> {
+    voice_band(samples, 0.0)
+}
+
+fn voice_band(samples: &[f32], emphasis: f64) -> Vec<f32> {
     // Fourth-order Butterworth bandpass at 300–3500 Hz (11,025 Hz), then
     // x[n] - 0.9*x[n-1]. The bank already applies this to its references.
     const SOS: [[f64; 5]; 4] = [
@@ -282,14 +290,19 @@ pub fn filter(samples: &[f32]) -> Vec<f32> {
                 *d2 = b2 * x - a2 * y;
                 x = y;
             }
-            let result = (x - 0.9 * previous) as f32;
+            let result = (x - emphasis * previous) as f32;
             previous = x;
             result
         })
         .collect()
 }
 
-pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<f64> {
+pub struct Verification {
+    pub position: f64,
+    pub score: f32,
+}
+
+pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verification> {
     let nominal_start = query.len() as isize - (position * RATE as f64).round() as isize;
     let r = RADIUS as isize;
     let first = (r - nominal_start).max(0) as usize;
@@ -318,7 +331,7 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<f64> {
     let (lag, score) = ((best - 2).max(-r)..=(best + 2).min(r))
         .map(|lag| (lag, compare(lag, 2)))
         .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    if score < if short { 0.55 } else { 0.23 } {
+    if score < if short { 0.25 } else { 0.17 } {
         return None;
     }
     let begin = (start as isize + lag) as usize;
@@ -332,7 +345,21 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<f64> {
     if score < floor * if short { 4.0 } else { 3.0 } {
         return None;
     }
-    Some(position - lag as f64 / RATE as f64)
+    if score < if short { 0.55 } else { 0.23 } {
+        // Loud competing sounds can dominate the full-window score. Require
+        // the same alignment in several separate stretches of the transmission.
+        let span = RATE * 125 / 1000;
+        let required = if short { 3 } else { 4 };
+        let threshold = (floor * 4.0).max(if short { 0.36 } else { 0.25 });
+        let matching = aligned.chunks_exact(span).zip(segment.chunks_exact(span))
+            .filter(|(a, b)| normalized(a, b, 2, 0) >= threshold)
+            .take(required)
+            .count();
+        if matching < required {
+            return None;
+        }
+    }
+    Some(Verification { position: position - lag as f64 / RATE as f64, score })
 }
 
 fn normalized(a: &[f32], b: &[f32], stride: usize, shift: usize) -> f32 {

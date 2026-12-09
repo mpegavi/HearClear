@@ -37,6 +37,7 @@ pub struct HudPanel {
     pub bounds: [i32; 4],
     pub font_size: i32,
     pub top_inset: Option<i32>,
+    max_height: i32,
 }
 
 impl HudPanel {
@@ -86,7 +87,7 @@ impl HudPanel {
             let base_height = (base_font.clamp(16, 96) * 5).min(height / 2);
             let margin = (f64::from(height) * settings.bottom_margin).round() as i32;
             let dialogue_top = height - margin - caption_height;
-            let caption_width = if block.position.is_some() { width * 3 / 5 } else { width * 84 / 100 };
+            let caption_width = width * 84 / 100;
             let center = (width - caption_width) / 2;
             match module {
                 Module::Dialogue => [center, dialogue_top, caption_width, caption_height],
@@ -143,20 +144,43 @@ impl HudPanel {
         panel_width = panel_width.clamp(1, width.max(1));
         panel_height = panel_height.clamp(1, height.max(1));
         if let Some(position) = block.position {
-            x = (position.x * f64::from(width)).round() as i32;
-            y = (position.y * f64::from(height)).round() as i32;
+            let min_width = panel_width.min(font_size * 9);
+            let min_height = panel_height.min(font_size * 3);
+            x = ((position.x * f64::from(width)).round() as i32)
+                .clamp(0, (width - min_width).max(0));
+            y = ((position.y * f64::from(height)).round() as i32)
+                .clamp(0, (height - min_height).max(0));
+            panel_width = panel_width.min((width - x).max(1));
+            panel_height = panel_height.min((height - y).max(1));
+        } else {
+            x = x.clamp(0, (width - panel_width).max(0));
+            y = y.clamp(0, (height - panel_height).max(0));
         }
+        let top_inset = imported.map(|target| (4.0 * target.scale).round() as i32)
+            .or_else(|| (is_lyrics || module == Module::PoliceStatus
+                || module == Module::PoliceRadio && recent_police)
+                .then_some((4.0 * viewport_scale).round() as i32));
+        let max_height = if top_inset.is_some() {
+            height - y
+        } else {
+            y + panel_height
+        };
         Self {
-            bounds: [
-                x.clamp(0, (width - panel_width).max(0)),
-                y.clamp(0, (height - panel_height).max(0)),
-                panel_width,
-                panel_height,
-            ],
+            bounds: [x, y, panel_width, panel_height],
             font_size,
-            top_inset: imported.map(|target| (4.0 * target.scale).round() as i32)
-                .or_else(|| is_lyrics.then_some((4.0 * viewport_scale).round() as i32)),
+            top_inset,
+            max_height: max_height.max(panel_height),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn fit_content(&mut self, required_height: i32) {
+        let previous = self.bounds[3];
+        let height = required_height.clamp(previous, self.max_height);
+        if self.top_inset.is_none() {
+            self.bounds[1] -= height - previous;
+        }
+        self.bounds[3] = height;
     }
 }
 

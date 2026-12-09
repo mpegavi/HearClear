@@ -2,7 +2,7 @@
 
 use crate::{
     radio::{resource_present, Channel},
-    Result,
+    Channels, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,8 +44,34 @@ impl ChannelStatus {
             Self::Missing => "未安装",
             Self::Installed => "已安装 · 待加载",
             Self::Ready => "已加载",
-            Self::Failed => "加载失败 · 详见 hearclear.log",
-            Self::Disabled => "已关闭",
+            Self::Failed => "加载失败",
+            Self::Disabled => "识别已停用",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HudStatus {
+    pub master_on: bool,
+    pub switches: Channels,
+    pub visible: Channels,
+    pub foreground: bool,
+}
+
+impl HudStatus {
+    pub fn label(self, channel: Channel, resources: ChannelStatus) -> &'static str {
+        if !self.switches.enabled(channel) {
+            "已关闭"
+        } else if !self.master_on {
+            "开启 · 总开关已关"
+        } else if self.visible.enabled(channel) {
+            "开启 · 显示中"
+        } else if resources != ChannelStatus::Ready {
+            "开启 · 资源未就绪"
+        } else if !self.foreground {
+            "开启 · 游戏在后台"
+        } else {
+            "开启 · 等待字幕"
         }
     }
 }
@@ -57,6 +83,10 @@ pub struct Report {
     root: PathBuf,
     language: String,
     pub channels: [ChannelStatus; 4],
+    #[serde(default)]
+    pub hud: Option<HudStatus>,
+    #[serde(default)]
+    pub viewport: Option<[i32; 2]>,
 }
 
 impl Report {
@@ -67,6 +97,8 @@ impl Report {
             root,
             language,
             channels: [ChannelStatus::Loading; 4],
+            hud: None,
+            viewport: None,
         })
     }
 
@@ -83,12 +115,13 @@ impl Report {
         result
     }
 
-    pub fn current(directory: &Path, root: &Path, language: &str) -> Option<Self> {
+    pub fn matches_resources(&self, root: &Path, language: &str) -> bool {
+        self.root == root && self.language == language
+    }
+
+    pub fn running(directory: &Path) -> Option<Self> {
         let read: Self = crate::library::read_json(&directory.join(STATUS_FILE)).ok()?;
-        (read.root == root
-            && read.language == language
-            && process_start(read.pid) == Some(read.process_start))
-        .then_some(read)
+        (process_start(read.pid) == Some(read.process_start)).then_some(read)
     }
 }
 

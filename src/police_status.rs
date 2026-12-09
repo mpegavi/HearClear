@@ -8,7 +8,7 @@ use std::{
 };
 
 const CARD_LIFE: f64 = 35.0;
-const FOLLOWUP_LIFE: f64 = 9.0;
+const FOLLOWUP_LIFE: f64 = 12.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {

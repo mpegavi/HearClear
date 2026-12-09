@@ -12,7 +12,7 @@ use hearclear::{
 };
 use std::{
     cell::RefCell,
-    mem::zeroed,
+    mem::{size_of, zeroed},
     path::PathBuf,
     ptr::null,
     sync::{
@@ -25,8 +25,9 @@ use std::{
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{GetMonitorInfoW, GetStockObject, MonitorFromWindow, COLOR_WINDOW,
+            DEFAULT_GUI_FONT, MONITORINFO, MONITOR_DEFAULTTONEAREST},
         System::LibraryLoader::GetModuleHandleW,
         UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
     },
@@ -44,6 +45,8 @@ const STYLES_TAB: usize = 106;
 const POSITION_TAB: usize = 107;
 const RESET_POSITIONS: usize = 108;
 const CHECKED: usize = 1;
+const COMPACT_WINDOW: [i32; 2] = [580, 580];
+const POSITION_WINDOW: [i32; 2] = [880, 725];
 const CHANNEL_NAMES: [&str; Channel::ALL.len()] = ["电台与播客", "音乐歌词", "路人对白", "警频字幕与警情卡"];
 
 enum Update {
@@ -67,6 +70,7 @@ enum Page {
 }
 
 struct SetupWindow {
+    hwnd: HWND,
     directory: PathBuf,
     preferences: Preferences,
     styles: StylesPage,
@@ -74,6 +78,7 @@ struct SetupWindow {
     preview: LayoutPreview,
     position_tab: HWND,
     position_hint: HWND,
+    position_readout: HWND,
     reset_positions: HWND,
     preferences_status: HWND,
     apply: HWND,
@@ -84,8 +89,10 @@ struct SetupWindow {
     channel_checks: [HWND; 4],
     channel_hotkeys: [HWND; Channel::ALL.len()],
     channel_status: [HWND; 4],
+    channel_live: [HWND; 4],
     channel_labels: [Option<ChannelStatus>; 4],
-    channel_labels_and_hint: [HWND; 4],
+    channel_live_labels: [&'static str; 4],
+    channel_labels_and_hint: [HWND; 5],
     steady_lyrics: HWND,
     next_status: Instant,
     language: String,
@@ -140,8 +147,8 @@ pub fn open() -> Result<()> {
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            580,
-            580,
+            COMPACT_WINDOW[0],
+            COMPACT_WINDOW[1],
             0,
             0,
             module,
@@ -227,9 +234,10 @@ impl SetupWindow {
         let form = Preferences::create(hwnd, module, settings, &directory)?;
         let position_hint = text(
             [20, 64, 512, 37],
-            "拖动字幕块放置位置。也可用空格选中区域，方向键微调。",
+            "拖动标签调整位置。空格选区，方向键移动 1 px，Shift＋方向键移动 10 px。",
         )?;
-        let preview = LayoutPreview::create(hwnd, module, settings)?;
+        let position_readout = text([169, 413, 363, 23], "")?;
+        let preview = LayoutPreview::create(hwnd, module, settings, position_readout)?;
         let reset_positions = button([20, 408, 133, 28], RESET_POSITIONS, "重置拖动位置")?;
         let preferences_status = text(
             [20, 461, 521, 30],
@@ -238,11 +246,12 @@ impl SetupWindow {
 
         let channel_hint = text(
             [20, 62, 521, 38],
-            "勾选要默认显示的频道。点击快捷键框后按组合键，按退格键可清空。",
+            "勾选设置默认开关。「游戏内状态」会跟随游戏内的快捷键刷新。",
         )?;
-        let default_display_heading = text([20, 100, 151, 22], "默认显示")?;
-        let channel_hotkey_heading = text([192, 100, 153, 22], "游戏内显示开关")?;
-        let channel_status_heading = text([367, 100, 174, 22], "资源状态")?;
+        let default_display_heading = text([20, 100, 137, 22], "默认开启")?;
+        let channel_hotkey_heading = text([163, 100, 128, 22], "切换快捷键")?;
+        let channel_status_heading = text([303, 100, 103, 22], "资源状态")?;
+        let channel_live_heading = text([411, 100, 130, 22], "游戏内状态")?;
         let checkbox = |bounds, title: &str, value| -> Result<HWND> {
             let handle = control(
                 hwnd,
@@ -259,14 +268,16 @@ impl SetupWindow {
         let mut channel_checks = [0; 4];
         let mut channel_hotkeys = [0; Channel::ALL.len()];
         let mut channel_status = [0; 4];
+        let mut channel_live = [0; 4];
         let shortcuts = settings.channel_hotkeys();
         for (i, channel) in Channel::ALL.into_iter().enumerate() {
             let y = 127 + 44 * i as i32;
             channel_checks[i] =
-                checkbox([20, y, 165, 28], CHANNEL_NAMES[i], settings.channels.enabled(channel))?;
+                checkbox([20, y, 138, 28], CHANNEL_NAMES[i], settings.channels.enabled(channel))?;
             channel_hotkeys[i] =
-                preferences::hotkey_input(hwnd, module, [192, y, 153, 25], shortcuts[i])?;
-            channel_status[i] = text([367, y + 4, 174, 22], "")?;
+                preferences::hotkey_input(hwnd, module, [163, y, 128, 25], shortcuts[i])?;
+            channel_status[i] = text([303, y + 4, 103, 22], "")?;
+            channel_live[i] = text([411, y + 4, 130, 22], "")?;
         }
         let steady_lyrics = checkbox(
             [20, 314, 521, 28],
@@ -302,6 +313,7 @@ impl SetupWindow {
         let refresh_releases = button([20, 492, 125, 30], REFRESH_RELEASES, "检查更新")?;
         let close = button([436, 492, 105, 30], CLOSE, "关闭")?;
         let mut state = Self {
+            hwnd,
             directory: directory.clone(),
             preferences: form,
             styles,
@@ -309,6 +321,7 @@ impl SetupWindow {
             preview,
             position_tab,
             position_hint,
+            position_readout,
             reset_positions,
             preferences_status,
             apply,
@@ -319,12 +332,15 @@ impl SetupWindow {
             channel_checks,
             channel_hotkeys,
             channel_status,
+            channel_live,
             channel_labels: [None; 4],
+            channel_live_labels: [""; 4],
             channel_labels_and_hint: [
                 channel_hint,
                 default_display_heading,
                 channel_hotkey_heading,
                 channel_status_heading,
+                channel_live_heading,
             ],
             steady_lyrics,
             next_status: Instant::now(),
@@ -364,6 +380,9 @@ impl SetupWindow {
         if self.job.is_some() {
             return;
         }
+        if (self.page == Page::Position) != (page == Page::Position) {
+            self.resize_position_page(page == Page::Position);
+        }
         self.page = page;
         preferences::set_checked(self.subtitles_tab, page == Page::Preferences);
         preferences::set_checked(self.channels_tab, page == Page::Channels);
@@ -379,9 +398,10 @@ impl SetupWindow {
                 &self.directory,
                 self.styles.preview_values(),
             );
-            self.preview.refresh(settings, layout);
+            let viewport = Report::running(&self.directory).and_then(|report| report.viewport);
+            self.preview.refresh(settings, layout, viewport);
         }
-        for hwnd in [self.position_hint, self.preview.hwnd, self.reset_positions] {
+        for hwnd in [self.position_hint, self.preview.hwnd, self.reset_positions, self.position_readout] {
             show(hwnd, page == Page::Position);
         }
         for hwnd in self.download_controls {
@@ -392,6 +412,7 @@ impl SetupWindow {
             .into_iter()
             .chain(self.channel_hotkeys)
             .chain(self.channel_status)
+            .chain(self.channel_live)
             .chain(self.channel_labels_and_hint)
             .chain([self.steady_lyrics])
         {
@@ -411,6 +432,44 @@ impl SetupWindow {
             } else {
                 self.refresh_download_options();
             }
+        }
+    }
+
+    fn resize_position_page(&self, expanded: bool) {
+        let [mut width, mut height] = if expanded { POSITION_WINDOW } else { COMPACT_WINDOW };
+        let mut current: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(self.hwnd, &mut current) } == 0 { return; }
+        let (mut x, mut y) = (current.left, current.top);
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..unsafe { zeroed() } };
+        let nearest = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        if nearest != 0 && unsafe { GetMonitorInfoW(nearest, &mut monitor) } != 0 {
+            let work = monitor.rcWork;
+            width = width.min(work.right - work.left);
+            height = height.min(work.bottom - work.top);
+            x = x.clamp(work.left, work.right - width);
+            y = y.clamp(work.top, work.bottom - height);
+        }
+        unsafe { SetWindowPos(self.hwnd, 0, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) };
+
+        let move_control = |hwnd: HWND, [x, y, w, h]: [i32; 4]| unsafe { MoveWindow(hwnd, x, y, w, h, 1) };
+        if !expanded {
+            move_control(self.apply, [301, 492, 125, 30]);
+            move_control(self.close, [436, 492, 105, 30]);
+            move_control(self.preferences_status, [20, 461, 521, 30]);
+            return;
+        }
+        let mut client: RECT = unsafe { zeroed() };
+        if unsafe { GetClientRect(self.hwnd, &mut client) } != 0 {
+            let right = (client.right - 20).max(250);
+            let canvas = [(right - 20).max(1), (client.bottom - 235).max(80)];
+            self.preview.resize(canvas);
+            let canvas_end = 106 + canvas[1];
+            move_control(self.reset_positions, [20, canvas_end + 10, 133, 28]);
+            move_control(self.position_readout, [169, canvas_end + 14, (right - 169).max(1), 23]);
+            move_control(self.position_hint, [20, 64, canvas[0], 37]);
+            move_control(self.preferences_status, [20, client.bottom - 77, canvas[0], 29]);
+            move_control(self.apply, [right - 240, client.bottom - 46, 125, 30]);
+            move_control(self.close, [right - 105, client.bottom - 46, 105, 30]);
         }
     }
 
@@ -554,15 +613,23 @@ impl SetupWindow {
 
     fn refresh_channels(&mut self) {
         self.next_status = Instant::now() + Duration::from_millis(650);
-        let live = Report::current(&self.directory, &self.resource_dir, &self.language);
+        let live = Report::running(&self.directory);
+        let resources = live.as_ref().filter(|report| report.matches_resources(&self.resource_dir, &self.language));
         for (index, channel) in Channel::ALL.into_iter().enumerate() {
-            let status = live.as_ref().map_or_else(
+            let status = resources.map_or_else(
                 || ChannelStatus::inspect(&self.resource_dir, channel),
                 |report| report.channels[index],
             );
             if self.channel_labels[index] != Some(status) {
                 set_text(self.channel_status[index], status.label());
                 self.channel_labels[index] = Some(status);
+            }
+            let display = live.as_ref().map_or("游戏未运行", |report| {
+                report.hud.map_or("状态未上报", |hud| hud.label(channel, report.channels[index]))
+            });
+            if self.channel_live_labels[index] != display {
+                set_text(self.channel_live[index], display);
+                self.channel_live_labels[index] = display;
             }
         }
     }
