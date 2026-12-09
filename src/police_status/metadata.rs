@@ -397,7 +397,10 @@ fn facts_from_effect(item: &Value, doc: &Value, slots: &[&Value]) -> Vec<Fact> {
         || (other_actor
             && target == "location"
             && !item["values"]["role"].as_str().is_some_and(|role| {
-                matches!(super::location_role(role), Some("deployment" | "incident"))
+                matches!(
+                    super::location_role(role),
+                    Some("deployment" | "search_area" | "roadblock" | "road_closure" | "incident")
+                )
             }))
         || (scope == "future" && !matches!(target, "deployment" | "search" | "location"))
         || ((target == "clear" || operation == "clear")

@@ -1,6 +1,8 @@
 mod compact;
 mod fingerprint;
 mod library;
+#[cfg(any(windows, test))]
+mod police_feed;
 mod police_status;
 mod police_waveform;
 mod settings;

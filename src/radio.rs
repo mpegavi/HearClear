@@ -197,6 +197,8 @@ struct Police {
     bank: Option<Bank>,
     catalog: Option<Catalog>,
     status: Status,
+    #[cfg(windows)]
+    feed_onset: f64,
     notices: Vec<String>,
     waveform_error_reported: bool,
     catalog_error_reported: bool,
@@ -242,6 +244,8 @@ impl Police {
             bank,
             catalog,
             status: Status::default(),
+            #[cfg(windows)]
+            feed_onset: 0.0,
             notices,
             waveform_error_reported: false,
             catalog_error_reported: false,
@@ -438,6 +442,10 @@ impl Radio {
                 self.pending = None;
                 self.shown = None;
                 if let Some(police) = &mut self.police {
+                    #[cfg(windows)]
+                    {
+                        police.feed_onset = matched.observed_at - matched.position;
+                    }
                     police.observe(&self.library, matched);
                 }
                 return Ok(());
@@ -854,6 +862,17 @@ impl Stream {
 
     pub fn caption_with_lead(&mut self, now: f64, lead: f64) -> Option<Caption> {
         self.radio.caption(now, lead)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn police_broadcast(
+        &mut self,
+        now: f64,
+        lead: f64,
+    ) -> Option<crate::police_feed::Broadcast> {
+        let caption = self.caption_with_lead(now, lead)?;
+        let started_at = self.radio.police.as_ref()?.feed_onset + caption.cue.start;
+        Some(crate::police_feed::Broadcast::new(caption, started_at))
     }
 
     pub fn lyrics(&mut self, now: f64) -> Option<Lyrics> {

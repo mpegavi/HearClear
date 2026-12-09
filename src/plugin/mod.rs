@@ -8,6 +8,7 @@ pub use font_render::initialize_hud_fonts;
 
 use crate::{
     caption_timing::StableCaption,
+    police_feed::{self, Broadcast, FeedEntry},
     radio::{Caption, Channel, Lyrics, PoliceCard, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
     settings::{Display, Settings, MAX_SUBTITLE_OFFSET_MS},
@@ -111,18 +112,9 @@ struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
     companions: [Option<Caption>; Channel::ALL.len()],
     police: Option<PoliceCard>,
-    police_broadcasts: VecDeque<PoliceBroadcast>,
+    police_broadcasts: VecDeque<FeedEntry>,
     lyrics: Option<Lyrics>,
     status: [ChannelStatus; 4],
-}
-
-const POLICE_FEED_LIMIT: usize = crate::MAX_POLICE_RECENT_LINES as usize;
-const POLICE_FEED_LIFE: Duration = Duration::from_secs(25);
-
-#[derive(Clone)]
-struct PoliceBroadcast {
-    text: Caption,
-    show_until: Instant,
 }
 
 struct LiveControls {
@@ -439,19 +431,26 @@ fn match_audio(
         let lead_seconds = f64::from(lead) / 1000.0;
         let observed = if channel == Channel::Music {
             SubtitleFrame {
-                caption: None,
                 lyrics: stream.lyrics_with_lead(clock_now, lead_seconds),
+                ..SubtitleFrame::default()
+            }
+        } else if channel == Channel::Police {
+            SubtitleFrame {
+                broadcast: stream.police_broadcast(clock_now, lead_seconds),
+                ..SubtitleFrame::default()
             }
         } else {
             SubtitleFrame {
                 caption: stream.caption_with_lead(clock_now, lead_seconds),
-                lyrics: None,
+                ..SubtitleFrame::default()
             }
         };
         let SubtitleFrame {
             caption: recognized,
+            broadcast,
             lyrics,
         } = timing.display(clock_now, offset, observed);
+        let recognized = recognized.or_else(|| broadcast.as_ref().map(|entry| entry.caption.clone()));
         let current = if channel == Channel::Music {
             None
         } else {
@@ -487,17 +486,7 @@ fn match_audio(
         {
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
             if channel == Channel::Police {
-                hud.police_broadcasts.retain(|entry| now < entry.show_until);
-                if let Some(new) = &recognized {
-                    let show_until = now + POLICE_FEED_LIFE;
-                    if let Some(latest) = hud.police_broadcasts.front_mut().filter(|entry| &entry.text == new) {
-                        latest.show_until = show_until;
-                    } else {
-                        hud.police_broadcasts.retain(|entry| &entry.text != new);
-                        hud.police_broadcasts.push_front(PoliceBroadcast { text: new.clone(), show_until });
-                        hud.police_broadcasts.truncate(POLICE_FEED_LIMIT);
-                    }
-                }
+                police_feed::observe(&mut hud.police_broadcasts, broadcast, now);
             }
             hud.captions[slot] = current;
             hud.companions[slot] = stable.companion(clock_now);
@@ -519,6 +508,7 @@ fn match_audio(
 #[derive(Clone, Default, PartialEq)]
 struct SubtitleFrame {
     caption: Option<Caption>,
+    broadcast: Option<Broadcast>,
     lyrics: Option<Lyrics>,
 }
 
