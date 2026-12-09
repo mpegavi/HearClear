@@ -53,6 +53,7 @@ impl LayoutPreview {
             CLASS,
             WS_TABSTOP,
             [20, 106, WIDTH, HEIGHT],
+            0,
             "字幕位置预览",
         )?;
         let state = Box::new(RefCell::new(State {
