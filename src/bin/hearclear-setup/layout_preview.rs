@@ -102,7 +102,7 @@ impl LayoutPreview {
         let state = Box::new(RefCell::new(State {
             settings: settings.clone(),
             layout: None,
-            selected: None,
+            selected: Some(Module::Dialogue),
             drag: None,
             viewport: DESIGN,
             live_viewport: false,

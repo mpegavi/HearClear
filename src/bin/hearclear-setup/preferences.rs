@@ -1,7 +1,7 @@
 use super::window::{control, set_text};
 use hearclear::{
     hotkey::{Hotkey, Modifiers},
-    hud_layout::{HudLayout, Module},
+    hud_layout::{HudLayout, HudPanel, Module},
     radio::Channel,
     BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
     Settings, SubtitleStyles, DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
@@ -102,6 +102,7 @@ impl Preferences {
             .map(|path| path.to_string_lossy())
             .unwrap_or_default();
         let layout_file = form.edit([20, 238, 420, 25], &layout_text)?;
+        set_cue(layout_file, "自动查找 hud-layout.json");
         form.button([451, 237, 90, 26], BROWSE_LAYOUT, "选择文件…")?;
         let layout_hint = form.label([20, 268, 527, 32], "")?;
 
@@ -159,11 +160,7 @@ impl Preferences {
         settings.channel_hotkeys = Some(channel_hotkeys);
         settings.steady_lyrics = steady_lyrics;
         settings.subtitle_styles = subtitle_styles;
-        settings.display = match current(self.display) {
-            1 => Display::Source,
-            2 => Display::Bilingual,
-            _ => Display::Translation,
-        };
+        settings.display = self.display_mode();
         settings.language = if current(self.language) == 1 {
             "zh-Hant"
         } else {
@@ -255,11 +252,7 @@ impl Preferences {
     ) -> (Settings, Option<HudLayout>) {
         let mut settings = self.layout_settings();
         settings.subtitle_styles = styles;
-        settings.display = match current(self.display) {
-            1 => Display::Source,
-            2 => Display::Bilingual,
-            _ => Display::Translation,
-        };
+        settings.display = self.display_mode();
         if let Ok(size) = entered(self.text_size).trim().parse::<i32>() {
             if (16..=72).contains(&size) {
                 settings.text_size = size;
@@ -281,6 +274,14 @@ impl Preferences {
                 .then(|| PathBuf::from(layout_path.trim())),
             use_custom_layout: checked(self.use_layout),
             ..Settings::default()
+        }
+    }
+
+    pub fn display_mode(&self) -> Display {
+        match current(self.display) {
+            1 => Display::Source,
+            2 => Display::Bilingual,
+            _ => Display::Translation,
         }
     }
 }
@@ -336,7 +337,12 @@ impl StylesPage {
                 let style = styles.channel(channel);
                 displays[i] = form.combo(
                     [346, y, 105, 130],
-                    &["跟随全局", "中文优先", "仅显示原文", "双语"],
+                    &[
+                        global_display_label(settings.display),
+                        "中文优先",
+                        "仅显示原文",
+                        "双语",
+                    ],
                     style.display.map_or(0, |v| display_index(v) + 1),
                 )?;
                 offsets[i] = form.edit([457, y, 84, 24], &style.offset_ms.to_string())?;
@@ -403,7 +409,14 @@ impl StylesPage {
             let block = styles.blocks.get_mut(module);
             let name = entered(self.fonts[i]);
             let name = name.trim();
-            block.font_family = (!name.is_empty() && name != FONT_OPTIONS[0]).then(|| name.into());
+            block.font_family = if name.is_empty()
+                || name == FONT_OPTIONS[0]
+                || (name == DEFAULT_FONT_FAMILY && block.font_family.is_none())
+            {
+                None
+            } else {
+                Some(name.into())
+            };
         }
         styles
     }
@@ -435,15 +448,54 @@ impl StylesPage {
         };
         Ok(SubtitleStyles { radio, music, npc, police, police_display, ..styles })
     }
+
+    pub fn refresh_defaults(&self, display: Display) {
+        let label: Vec<_> = global_display_label(display)
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        for control in self.displays {
+            let selected = current(control).max(0) as usize;
+            unsafe {
+                SendMessageW(control, CB_DELETESTRING, 0, 0);
+                SendMessageW(control, CB_INSERTSTRING, 0, label.as_ptr() as isize);
+                SendMessageW(control, CB_SETCURSEL, selected, 0);
+            }
+        }
+        for control in self.fonts {
+            let family = entered(control);
+            if family.trim().is_empty() || family == FONT_OPTIONS[0] {
+                set_text(control, DEFAULT_FONT_FAMILY);
+            }
+        }
+    }
+
+    pub fn remember_saved_values(&mut self, styles: &SubtitleStyles) {
+        self.original.clone_from(styles);
+    }
 }
 
 pub(super) struct AppearancePage {
     controls: Vec<HWND>,
     rows: [[HWND; 6]; Module::ALL.len()],
+    inherited: [InheritedAppearance; Module::ALL.len()],
+}
+
+#[derive(Clone, Copy, Default)]
+struct InheritedAppearance {
+    prefix_color: Option<[u8; 3]>,
+    body_color: Option<[u8; 3]>,
+    prefix_size: Option<i32>,
+    body_size: Option<i32>,
 }
 
 impl AppearancePage {
-    pub fn create(parent: HWND, module: HINSTANCE, settings: &Settings) -> Result<Self> {
+    pub fn create(
+        parent: HWND,
+        module: HINSTANCE,
+        settings: &Settings,
+        directory: &Path,
+    ) -> Result<Self> {
         let mut form = Form {
             parent,
             module,
@@ -467,54 +519,73 @@ impl AppearancePage {
         {
             form.label([column[0], 88, column[1] + 10, 22], title)?;
         }
-        let styles = &settings.subtitle_styles;
         let mut rows = [[0; 6]; Module::ALL.len()];
-        for (i, area) in Module::ALL.into_iter().enumerate() {
+        for (i, row) in rows.iter_mut().enumerate() {
             let y = 116 + i as i32 * 40;
             form.label(
                 [20, y + 4, 78, 22],
                 ["电台", "音乐", "路人对白", "警频播报", "警情卡"][i],
             )?;
-            let block = styles.blocks.get(area);
-            let size = if area == Module::Lyrics {
-                block.text_size.or(styles.lyrics_size)
-            } else {
-                block.text_size
-            };
-            let values = [
-                format_color(block.paint.prefix.color),
-                block.paint.prefix.opacity.to_string(),
-                block
-                    .paint
-                    .prefix_size
-                    .map(|size| size.to_string())
-                    .unwrap_or_default(),
-                format_color(block.paint.body.color),
-                block.paint.body.opacity.to_string(),
-                size.map(|size| size.to_string()).unwrap_or_default(),
-            ];
-            for (j, ([x, width], value)) in columns.into_iter().zip(&values).enumerate() {
-                rows[i][j] = form.edit([x, y, width, 24], value)?;
+            for (field, [x, width]) in row.iter_mut().zip(columns) {
+                *field = form.edit([x, y, width, 24], "")?;
             }
             form.button([174, y, 23, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
             form.button([397, y, 23, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
         }
         form.label(
             [20, 329, 521, 35],
-            "颜色可用「…」选取，也可输入 #RRGGBB。留空沿用各区域默认颜色。",
+            "显示当前生效的色值和字号。点「…」选色，也可输入 #RRGGBB。",
         )?;
         form.label(
             [20, 369, 521, 35],
-            "不透明度 0–100%。前缀 10–120 px，正文 16–72 px。大小留空沿用默认。",
+            "不透明度 0–100%。前缀 10–120 px，正文 16–72 px。清空颜色或字号可恢复默认。",
         )?;
         form.label(
             [20, 409, 521, 28],
-            "音乐的前缀只显示音符。切到「位置预览」查看效果。",
+            "警频默认显示调度中心的色值，其他角色沿用各自的颜色。",
         )?;
-        Ok(Self {
+        let mut page = Self {
             controls: form.controls,
             rows,
-        })
+            inherited: [InheritedAppearance::default(); Module::ALL.len()],
+        };
+        let layout = settings
+            .use_custom_layout
+            .then(|| settings.load_hud_layout(directory).ok().flatten())
+            .flatten();
+        page.fill(settings, layout.as_ref());
+        Ok(page)
+    }
+
+    pub fn fill(&mut self, settings: &Settings, layout: Option<&HudLayout>) {
+        for (i, area) in Module::ALL.into_iter().enumerate() {
+            let block = settings.subtitle_styles.blocks.get(area);
+            let panel = HudPanel::place(area, [1920, 1080], settings, layout);
+            let [[pb, pg, pr], [bb, bg, br]] = area.default_inks();
+            let prefix_color = block.paint.prefix.color.unwrap_or([pr, pg, pb]);
+            let body_color = block.paint.body.color.unwrap_or([br, bg, bb]);
+            self.inherited[i] = InheritedAppearance {
+                prefix_color: block.paint.prefix.color.is_none().then_some(prefix_color),
+                body_color: block.paint.body.color.is_none().then_some(body_color),
+                prefix_size: block
+                    .paint
+                    .prefix_size
+                    .is_none()
+                    .then_some(panel.prefix_size),
+                body_size: block.text_size.is_none().then_some(panel.font_size),
+            };
+            let values = [
+                format_color(prefix_color),
+                block.paint.prefix.opacity.to_string(),
+                panel.prefix_size.to_string(),
+                format_color(body_color),
+                block.paint.body.opacity.to_string(),
+                panel.font_size.to_string(),
+            ];
+            for (control, value) in self.rows[i].into_iter().zip(values) {
+                set_text(control, &value);
+            }
+        }
     }
 
     pub fn show(&self, show: bool) {
@@ -523,13 +594,15 @@ impl AppearancePage {
         }
     }
 
-    pub fn choose_color(&self, owner: HWND, id: usize) {
+    pub fn choose_color(&mut self, owner: HWND, id: usize) {
         let index = id - FIRST_COLOR_PICKER;
         let control = self.rows[index / 2][(index % 2) * 3];
+        let [prefix, body] = Module::ALL[index / 2].default_inks();
+        let [default_b, default_g, default_r] = if index % 2 == 0 { prefix } else { body };
         let [r, g, b] = parse_color(&entered(control))
             .ok()
             .flatten()
-            .unwrap_or([235, 238, 244]);
+            .unwrap_or([default_r, default_g, default_b]);
         let mut custom = [0u32; 16];
         let mut request = CHOOSECOLORW {
             lStructSize: size_of::<CHOOSECOLORW>() as u32,
@@ -541,13 +614,19 @@ impl AppearancePage {
         };
         if unsafe { ChooseColorW(&mut request) } != 0 {
             let [r, g, b, _] = request.rgbResult.to_le_bytes();
-            set_text(control, &format_color(Some([r, g, b])));
+            if index % 2 == 0 {
+                self.inherited[index / 2].prefix_color = None;
+            } else {
+                self.inherited[index / 2].body_color = None;
+            }
+            set_text(control, &format_color([r, g, b]));
         }
     }
 
     pub fn apply(&self, styles: &mut SubtitleStyles) -> Result<()> {
         let mut blocks = styles.blocks.clone();
-        for (area, row) in Module::ALL.into_iter().zip(self.rows) {
+        let mut legacy_lyrics = styles.lyrics_size;
+        for ((area, row), inherited) in Module::ALL.into_iter().zip(self.rows).zip(self.inherited) {
             let [prefix_color, prefix_opacity, prefix_size, body_color, body_opacity, body_size] =
                 row.map(entered);
             let opacity = |value: &str| -> Result<u8> {
@@ -561,27 +640,31 @@ impl AppearancePage {
             let style = blocks.get_mut(area);
             style.paint = BlockPaint {
                 prefix: InkStyle {
-                    color: parse_color(&prefix_color)?,
+                    color: parse_color(&prefix_color)?
+                        .filter(|color| Some(*color) != inherited.prefix_color),
                     opacity: opacity(&prefix_opacity)?,
                 },
                 body: InkStyle {
-                    color: parse_color(&body_color)?,
+                    color: parse_color(&body_color)?
+                        .filter(|color| Some(*color) != inherited.body_color),
                     opacity: opacity(&body_opacity)?,
                 },
-                prefix_size: parse_size(&prefix_size, 10, 120)?,
+                prefix_size: parse_size(&prefix_size, 10, 120, inherited.prefix_size)?,
             };
-            style.text_size = parse_size(&body_size, 16, 72)?;
+            style.text_size = parse_size(&body_size, 16, 72, inherited.body_size)?;
+            if area == Module::Lyrics && (style.text_size.is_some() || body_size.trim().is_empty())
+            {
+                legacy_lyrics = None;
+            }
         }
         styles.blocks = blocks;
-        styles.lyrics_size = None;
+        styles.lyrics_size = legacy_lyrics;
         Ok(())
     }
 }
 
-fn format_color(color: Option<[u8; 3]>) -> String {
-    color
-        .map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
-        .unwrap_or_default()
+fn format_color([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 fn parse_color(value: &str) -> Result<Option<[u8; 3]>> {
@@ -597,14 +680,16 @@ fn parse_color(value: &str) -> Result<Option<[u8; 3]>> {
     Ok(Some([r, g, b]))
 }
 
-fn parse_size(value: &str, min: i32, max: i32) -> Result<Option<i32>> {
+fn parse_size(value: &str, min: i32, max: i32, inherited: Option<i32>) -> Result<Option<i32>> {
     let value = value.trim();
     if value.is_empty() {
         return Ok(None);
     }
-    value
-        .parse::<i32>()
-        .ok()
+    let parsed = value.parse::<i32>().ok();
+    if inherited.is_some() && parsed == inherited {
+        return Ok(None);
+    }
+    parsed
         .filter(|size| (min..=max).contains(size))
         .map(Some)
         .ok_or_else(|| format!("字号请输入 {min} 到 {max} 之间的整数。").into())
@@ -675,7 +760,7 @@ impl Form {
             "",
         )?;
         unsafe { SendMessageW(control, CB_LIMITTEXT, 31, 0) };
-        Self::populate_combo(control, &FONT_OPTIONS, 0)?;
+        Self::populate_combo(control, &FONT_OPTIONS, 1)?;
         if let Some(family) = family {
             set_text(control, family);
         }
@@ -714,6 +799,14 @@ fn display_index(display: Display) -> usize {
     }
 }
 
+fn global_display_label(display: Display) -> &'static str {
+    match display {
+        Display::Translation => "全局·中文优先",
+        Display::Source => "全局·原文",
+        Display::Bilingual => "全局·双语",
+    }
+}
+
 fn current(control: HWND) -> LRESULT {
     unsafe { SendMessageW(control, CB_GETCURSEL, 0, 0) }
 }
@@ -733,7 +826,7 @@ pub(super) fn hotkey_input(
     shortcut: Option<Hotkey>,
 ) -> Result<HWND> {
     let text = shortcut.map(|key| key.to_string()).unwrap_or_default();
-    control(
+    let hwnd = control(
         parent,
         module,
         w!("EDIT"),
@@ -741,7 +834,15 @@ pub(super) fn hotkey_input(
         bounds,
         0,
         &text,
-    )
+    )?;
+    set_cue(hwnd, "已停用");
+    Ok(hwnd)
+}
+
+fn set_cue(hwnd: HWND, hint: &str) {
+    use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
+    let hint: Vec<_> = hint.encode_utf16().chain(Some(0)).collect();
+    unsafe { SendMessageW(hwnd, EM_SETCUEBANNER, 0, hint.as_ptr() as isize) };
 }
 
 pub(super) fn capture_hotkey(message: &MSG) -> bool {
@@ -908,6 +1009,34 @@ mod tests {
             }
             let initial = Settings { bottom_margin: 0.125, ..Settings::default() };
             let form = Preferences::create(parent, module, &initial, &directory)?;
+            let mut appearance = AppearancePage::create(parent, module, &initial, &directory)?;
+            assert_eq!(
+                appearance.rows[0].map(entered),
+                ["#F38DBD", "100", "24", "#FBFBFB", "100", "30"]
+            );
+            assert!(appearance
+                .rows
+                .into_iter()
+                .flatten()
+                .all(|input| !entered(input).is_empty()));
+            let mut draft = initial.subtitle_styles.clone();
+            appearance.apply(&mut draft)?;
+            assert_eq!(draft.blocks, initial.subtitle_styles.blocks);
+            set_text(appearance.rows[0][0], "#998877");
+            appearance.apply(&mut draft)?;
+            assert_eq!(
+                draft.blocks.dialogue.paint.prefix.color,
+                Some([153, 136, 119])
+            );
+            let changed = Settings {
+                text_size: 36,
+                subtitle_styles: draft,
+                ..initial.clone()
+            };
+            appearance.fill(&changed, None);
+            assert_eq!(entered(appearance.rows[0][0]), "#998877");
+            assert_eq!(entered(appearance.rows[0][2]), "28");
+            assert_eq!(entered(appearance.rows[0][5]), "36");
             set_checked(form.show_subtitles, false);
             set_checked(form.use_layout, false);
             unsafe {

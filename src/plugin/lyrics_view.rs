@@ -1,17 +1,17 @@
 use super::{
-    alpha::{Surface, CENTER, SINGLE, WRAP},
+    alpha::{InlineLine, Surface, CENTER, LEFT, MIDDLE, SINGLE, WRAP},
     reading_time,
 };
 use crate::{
-    hud_layout::HudPanel,
+    hud_layout::{HudPanel, Module},
     radio::{Cue, Lyrics},
-    Display, InkStyle, LyricsMode,
+    Display, LyricsMode,
 };
 use std::time::{Duration, Instant};
 
 const SLIDE: Duration = Duration::from_millis(185);
 const SCROLL_HOLD: Duration = Duration::from_millis(950);
-const ACTIVE: [u8; 3] = [217, 247, 236];
+const ACTIVE: [u8; 3] = Module::Lyrics.default_inks()[1];
 const DETAIL: [u8; 3] = [216, 222, 218];
 const NEIGHBOR: [u8; 3] = [169, 182, 174];
 
@@ -169,7 +169,7 @@ impl Rows {
     fn new(surface: &mut Surface, key: LayoutKey, current: &Lyrics) -> Self {
         let ([width, height], font, mode, icon) = key;
         let edge = (font / 3).max(4);
-        let wide = (width - edge * 2 - note_lane(icon, edge)).max(1);
+        let wide = (width - edge * 2).max(1);
         let compact = height < 7 * font || wide < 8 * font;
         let body = (height - 2 * edge).max(1);
         let main_size = if compact {
@@ -177,8 +177,21 @@ impl Rows {
         } else {
             font
         };
-        let current_row = current.song.cues.get(current.index)
-            .map(|cue| LyricRow::new(surface, cue, mode, wide, main_size, current.active, body))
+        let current_row = current
+            .song
+            .cues
+            .get(current.index)
+            .map(|cue| {
+                LyricRow::new(
+                    surface,
+                    cue,
+                    mode,
+                    [wide, body],
+                    main_size,
+                    current.active,
+                    icon,
+                )
+            })
             .unwrap_or_default();
         let neighbor = |surface: &mut Surface, index: usize| {
             current.song.cues.get(index).map(|cue| {
@@ -186,10 +199,10 @@ impl Rows {
                     surface,
                     cue,
                     mode,
-                    wide,
+                    [wide, body / 4],
                     (font * 4 / 5).max(10),
                     false,
-                    body / 4,
+                    0,
                 )
             })
         };
@@ -219,34 +232,22 @@ impl Rows {
     }
 
     fn draw(&self, surface: &mut Surface, phase: f64, style: HudPanel) {
-        let ([width, height], font, _, icon) = self.key;
+        let ([width, height], font, _, _) = self.key;
         let gap = (font / 3).max(4);
-        let left = self.edge + note_lane(icon, self.edge);
-        let right = width - left;
+        let left = self.edge;
+        let right = width - self.edge;
         let stride = self.prev.as_ref().map_or(font, |row| row.height) + gap;
         let area = [left, self.edge, right, height - self.edge];
         let motion = (phase * f64::from(stride)).round() as i32;
         let last_top = (area[3] - self.current.height).max(self.edge);
         let top = (self.center + motion).min(last_top);
         if let Some(prev) = &self.prev {
-            prev.draw(surface, area, top - stride, style.paint.body, false);
+            prev.draw(surface, area, top - stride, style, false);
         }
-        self.current
-            .draw(surface, area, top, style.paint.body, self.active);
+        self.current.draw(surface, area, top, style, self.active);
         if let Some(next) = &self.next {
-            next.draw(
-                surface,
-                area,
-                top + self.current.height + gap,
-                style.paint.body,
-                false,
-            );
+            next.draw(surface, area, top + self.current.height + gap, style, false);
         }
-        surface.music_note(
-            [self.edge, ((height - icon) / 2).max(0)],
-            icon,
-            style.paint.prefix.bgra(ACTIVE, 255),
-        );
     }
 }
 
@@ -258,36 +259,43 @@ fn note_size(style: HudPanel, width: i32, height: i32) -> i32 {
     }
 }
 
-fn note_lane(icon: i32, edge: i32) -> i32 {
-    if icon > 0 {
-        icon + edge
-    } else {
-        0
-    }
-}
-
 fn draw_single_line(surface: &mut Surface, cue: &Cue, style: HudPanel, mode: Display) {
     let font = style.font_size;
     let (primary, original) = lyric_text(cue, mode);
-    let text = if original.is_empty() {
+    let mut text = if original.is_empty() {
         encode(primary)
     } else {
         encode(&format!("{primary}  /  {original}"))
     };
+    for unit in &mut text {
+        if matches!(*unit, 10 | 13) {
+            *unit = 32;
+        }
+    }
     let [width, height] = surface.size();
     let edge = (font / 3).max(4);
     let icon = note_size(style, width, height);
+    let note_width = surface.music_note_width(icon);
+    let gap = if icon > 0 { (font / 12).max(1) } else { 0 };
+    let available = (width - edge * 2 - note_width - gap).max(0);
+    let text_width = surface.text_width(&text, font, true).min(available);
+    let left = edge + ((width - edge * 2 - note_width - gap - text_width) / 2).max(0);
     surface.music_note(
-        [edge, (height - icon) / 2],
+        [left, 0, left + note_width, height],
         icon,
         style.paint.prefix.bgra(ACTIVE, 255),
     );
     surface.text(
         &text,
-        [edge + note_lane(icon, edge), 0, width - edge, height],
+        [
+            left + note_width + gap,
+            0,
+            (left + note_width + gap + text_width).min(width - edge),
+            height,
+        ],
         font,
         true,
-        CENTER | SINGLE | windows_sys::Win32::Graphics::Gdi::DT_VCENTER,
+        LEFT | SINGLE | MIDDLE,
         style.paint.body.bgra(ACTIVE, 255),
     );
 }
@@ -313,6 +321,8 @@ struct LyricRow {
     main_height: i32,
     height: i32,
     strong: bool,
+    note: Option<InlineLine>,
+    note_size: i32,
 }
 
 impl LyricRow {
@@ -320,21 +330,39 @@ impl LyricRow {
         surface: &mut Surface,
         cue: &Cue,
         mode: Display,
-        width: i32,
+        [width, available]: [i32; 2],
         size: i32,
         strong: bool,
-        available: i32,
+        note_size: i32,
     ) -> Self {
         let (primary, original) = lyric_text(cue, mode);
         let main = encode(primary);
         let detail = if strong { encode(original) } else { Vec::new() };
         let detail_size = (size * 7 / 10).max(9);
-        let max_main =
-            (available.max(size) - if detail.is_empty() { 0 } else { detail_size }).max(size);
-        let main_height = surface
-            .measure(&main, width, size, strong, CENTER | WRAP)
+        let note = if note_size > 0 && !main.is_empty() {
+            let width_note = surface.music_note_width(note_size);
+            Some(InlineLine::measure(
+                surface,
+                &main,
+                width,
+                size,
+                strong,
+                [width_note, note_size],
+                (size / 12).max(1),
+            ))
+        } else {
+            None
+        };
+        let max_main = (available.max(size) - if detail.is_empty() { 0 } else { detail_size })
+            .max(size.min(available.max(1)));
+        let main_height = note
+            .as_ref()
+            .map_or_else(
+                || surface.measure(&main, width, size, strong, CENTER | WRAP),
+                InlineLine::height,
+            )
             .min(max_main)
-            .min(size * 4);
+            .min((size * 4).max(note_size));
         let detail_height = surface
             .measure(&detail, width, detail_size, false, CENTER | WRAP)
             .min((available - main_height).max(0))
@@ -347,27 +375,51 @@ impl LyricRow {
             main_height,
             height: main_height + detail_height,
             strong,
+            note,
+            note_size,
         }
     }
 
-    fn draw(&self, surface: &mut Surface, area: [i32; 4], top: i32, ink: InkStyle, active: bool) {
-        // Keep the title stationary. Rows that fully leave the viewport disappear immediately.
+    fn draw(&self, surface: &mut Surface, area: [i32; 4], top: i32, style: HudPanel, active: bool) {
         if self.main.is_empty() || top < area[1] || top >= area[3] {
             return;
         }
         let [left, _, right, bottom] = area;
         let split = (top + self.main_height).min(bottom);
-        surface.text(
-            &self.main,
-            [left, top, right, split],
-            self.size,
-            self.strong,
-            CENTER | WRAP,
-            ink.bgra(
-                if active { ACTIVE } else { NEIGHBOR },
-                if active { 255 } else { 170 },
-            ),
+        let ink = style.paint.body;
+        let color = ink.bgra(
+            if active { ACTIVE } else { NEIGHBOR },
+            if active { 255 } else { 170 },
         );
+        if let Some(note) = &self.note {
+            let [prefix, line, rest] = note.bounds([left, top, right, split]);
+            surface.music_note(prefix, self.note_size, style.paint.prefix.bgra(ACTIVE, 255));
+            surface.text(
+                &self.main[..note.first_end],
+                line,
+                self.size,
+                self.strong,
+                LEFT | SINGLE | MIDDLE,
+                color,
+            );
+            surface.text(
+                &self.main[note.rest_start..],
+                rest,
+                self.size,
+                self.strong,
+                CENTER | WRAP,
+                color,
+            );
+        } else {
+            surface.text(
+                &self.main,
+                [left, top, right, split],
+                self.size,
+                self.strong,
+                CENTER | WRAP,
+                color,
+            );
+        }
         surface.text(
             &self.detail,
             [left, split, right, (top + self.height).min(bottom)],

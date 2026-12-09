@@ -10,8 +10,10 @@ use windows_sys::Win32::{
 
 pub const CENTER: u32 = DT_CENTER;
 pub const LEFT: u32 = DT_LEFT;
+pub const RIGHT: u32 = DT_RIGHT;
 pub const SINGLE: u32 = DT_SINGLELINE;
 pub const WRAP: u32 = DT_WORDBREAK;
+pub const MIDDLE: u32 = DT_VCENTER;
 const TEXT_FLAGS: u32 = DT_NOPREFIX | DT_END_ELLIPSIS;
 
 #[derive(Clone, Copy)]
@@ -285,10 +287,9 @@ impl Surface {
         height
     }
 
-    pub fn text_width(&mut self, text: &[u16], size: i32, bold: bool) -> i32 {
+    fn width_in_font(&mut self, text: &[u16], font: HFONT) -> i32 {
         let mut extent = SIZE { cx: 0, cy: 0 };
         let dc = self.mask.dc;
-        let font = self.font(size, bold, FontFace::Subtitle);
         unsafe {
             let previous = SelectObject(dc, font);
             GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut extent);
@@ -297,6 +298,34 @@ impl Surface {
             }
         }
         extent.cx
+    }
+
+    pub fn text_width(&mut self, text: &[u16], size: i32, bold: bool) -> i32 {
+        let font = self.font(size, bold, FontFace::Subtitle);
+        self.width_in_font(text, font)
+    }
+
+    fn fitted_units(&mut self, text: &[u16], width: i32, size: i32, bold: bool) -> usize {
+        let dc = self.mask.dc;
+        let font = self.font(size, bold, FontFace::Subtitle);
+        let mut extent = SIZE { cx: 0, cy: 0 };
+        let mut fit = 0;
+        unsafe {
+            let previous = SelectObject(dc, font);
+            GetTextExtentExPointW(
+                dc,
+                text.as_ptr(),
+                text.len() as i32,
+                width.max(0),
+                &mut fit,
+                null_mut(),
+                &mut extent,
+            );
+            if previous != 0 {
+                SelectObject(dc, previous);
+            }
+        }
+        (fit.max(0) as usize).min(text.len())
     }
 
     pub fn text(
@@ -312,14 +341,22 @@ impl Surface {
         self.draw_text(text, bounds, size, font, flags, color);
     }
 
-    pub fn music_note(&mut self, [left, top]: [i32; 2], size: i32, color: [u8; 4]) {
+    pub fn music_note_width(&mut self, size: i32) -> i32 {
+        if size < 1 {
+            return 0;
+        }
+        let font = self.font(size, false, FontFace::Symbol);
+        self.width_in_font(&['♫' as u16], font).max(1)
+    }
+
+    pub fn music_note(&mut self, bounds: [i32; 4], size: i32, color: [u8; 4]) {
         if size < 1 || color[3] == 0 {
             return;
         }
         let font = self.font(size, false, FontFace::Symbol);
         self.draw_text(
             &['♫' as u16],
-            [left, top, left + size, top + size],
+            bounds,
             size,
             font,
             CENTER | SINGLE | DT_VCENTER,
@@ -510,6 +547,98 @@ impl Surface {
                 ULW_ALPHA,
             ) != 0
         }
+    }
+}
+
+/// A centered line with a separately styled leading label or music glyph.
+pub struct InlineLine {
+    pub first_end: usize,
+    pub rest_start: usize,
+    lead_width: i32,
+    text_width: i32,
+    gap: i32,
+    first_height: i32,
+    height: i32,
+}
+
+impl InlineLine {
+    pub fn measure(
+        surface: &mut Surface,
+        text: &[u16],
+        width: i32,
+        font: i32,
+        bold: bool,
+        [lead_width, lead_height]: [i32; 2],
+        gap: i32,
+    ) -> Self {
+        let newline = text
+            .iter()
+            .position(|&unit| unit == 10 || unit == 13)
+            .unwrap_or(text.len());
+        let fit = surface.fitted_units(&text[..newline], width - lead_width - gap, font, bold);
+        let mut end = fit;
+        if end > 0
+            && text
+                .get(end)
+                .is_some_and(|&unit| (0xdc00..=0xdfff).contains(&unit))
+        {
+            end -= 1;
+        }
+        let ascii_word =
+            |unit: u16| u8::try_from(unit).is_ok_and(|unit| unit.is_ascii_alphanumeric());
+        if end > 0 && end < newline && ascii_word(text[end - 1]) && ascii_word(text[end]) {
+            if let Some(space) = text[..end].iter().rposition(|&unit| unit == 32) {
+                if space > 0 {
+                    end = space;
+                }
+            }
+        }
+        let mut rest_start = end;
+        while text
+            .get(rest_start)
+            .is_some_and(|&unit| matches!(unit, 9 | 10 | 13 | 32))
+        {
+            rest_start += 1;
+        }
+        while end > 0 && matches!(text[end - 1], 9 | 32) {
+            end -= 1;
+        }
+        let first = &text[..end];
+        let text_width = surface.text_width(first, font, bold);
+        let first_height = surface
+            .measure(first, width, font, bold, SINGLE)
+            .max(lead_height);
+        let height =
+            first_height + surface.measure(&text[rest_start..], width, font, bold, CENTER | WRAP);
+        Self {
+            first_end: end,
+            rest_start,
+            lead_width,
+            text_width,
+            gap,
+            first_height,
+            height,
+        }
+    }
+
+    pub fn height(&self) -> i32 {
+        self.height
+    }
+
+    pub fn bounds(&self, [left, top, right, bottom]: [i32; 4]) -> [[i32; 4]; 3] {
+        let width = self.lead_width + self.gap + self.text_width;
+        let start = left + ((right - left - width) / 2).max(0);
+        let split = (top + self.first_height).min(bottom);
+        [
+            [start, top, (start + self.lead_width).min(right), split],
+            [
+                (start + self.lead_width + self.gap).min(right),
+                top,
+                (start + width).min(right),
+                split,
+            ],
+            [left, split, right, bottom],
+        ]
     }
 }
 

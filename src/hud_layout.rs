@@ -30,6 +30,21 @@ impl Module {
         Self::PoliceRadio,
         Self::PoliceStatus,
     ];
+
+    /// Default HUD colors in the renderer's BGR order, [prefix, body].
+    pub const fn default_inks(self) -> [[u8; 3]; 2] {
+        let prefix = match self {
+            Self::Dialogue => [189, 141, 243],
+            Self::Lyrics => [217, 247, 236],
+            Self::Npc => [165, 230, 247],
+            Self::PoliceRadio | Self::PoliceStatus => [123, 214, 245],
+        };
+        let body = match self {
+            Self::Lyrics => [217, 247, 236],
+            _ => [251, 251, 251],
+        };
+        [prefix, body]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +54,7 @@ pub struct HudPanel {
     pub prefix_size: i32,
     pub paint: BlockPaint,
     pub top_inset: Option<i32>,
+    pub align_right: bool,
     max_height: i32,
 }
 
@@ -201,6 +217,7 @@ impl HudPanel {
             prefix_size,
             paint: block.paint,
             top_inset,
+            align_right: x + panel_width / 2 > width / 2,
             max_height: max_height.max(panel_height),
         }
     }

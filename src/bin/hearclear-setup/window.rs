@@ -237,7 +237,7 @@ impl SetupWindow {
         let channels_tab = tab([368, 17, 82, 29], CHANNELS_TAB, "频道状态")?;
         let downloads_tab = tab([455, 17, 86, 29], DOWNLOADS_TAB, "资源下载")?;
         let styles = StylesPage::create(hwnd, module, settings, &directory)?;
-        let appearance = AppearancePage::create(hwnd, module, settings)?;
+        let appearance = AppearancePage::create(hwnd, module, settings, &directory)?;
         let form = Preferences::create(hwnd, module, settings, &directory)?;
         let position_hint = text(
             [20, 64, 512, 37],
@@ -400,8 +400,19 @@ impl SetupWindow {
         self.preferences.show(page == Page::Preferences);
         preferences::set_checked(self.styles_tab, page == Page::Styles);
         self.styles.show(page == Page::Styles);
+        if page == Page::Styles {
+            self.styles
+                .refresh_defaults(self.preferences.display_mode());
+        }
         preferences::set_checked(self.appearance_tab, page == Page::Appearance);
         self.appearance.show(page == Page::Appearance);
+        if page == Page::Appearance {
+            let mut styles = self.styles.preview_values();
+            if self.appearance.apply(&mut styles).is_ok() {
+                let (settings, layout) = self.preferences.preview_settings(&self.directory, styles);
+                self.appearance.fill(&settings, layout.as_ref());
+            }
+        }
         preferences::set_checked(self.position_tab, page == Page::Position);
         let show =
             |hwnd, visible| unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
@@ -708,8 +719,14 @@ impl SetupWindow {
         });
         match styles {
             Ok(settings) => {
+                self.styles.remember_saved_values(&settings.subtitle_styles);
                 self.resource_dir = settings.resource_root(&self.directory);
-                self.language = settings.language;
+                self.language.clone_from(&settings.language);
+                let layout = settings
+                    .use_custom_layout
+                    .then(|| settings.load_hud_layout(&self.directory).ok().flatten())
+                    .flatten();
+                self.appearance.fill(&settings, layout.as_ref());
                 if self.page == Page::Channels {
                     self.refresh_channels();
                 }

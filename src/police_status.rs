@@ -12,8 +12,23 @@ const FOLLOWUP_LIFE: f64 = 12.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
-    pub title: &'static str,
-    pub lines: Vec<String>,
+    pub heading: String,
+    pub fields: Vec<CardField>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CardFieldKind {
+    Event,
+    Location,
+    Mobility,
+    Appearance,
+    Support,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CardField {
+    pub kind: CardFieldKind,
+    pub value: String,
 }
 
 pub struct Catalog {
@@ -99,9 +114,6 @@ impl Catalog {
             };
             // Shared audio can represent multiple rules; use only common facts.
             result.facts.retain(|fact| next.facts.contains(fact));
-            if result.meaning != next.meaning {
-                result.meaning = None;
-            }
             if result.terminal != next.terminal {
                 result.terminal = None;
             }
@@ -120,7 +132,6 @@ struct Fact {
 #[derive(Default)]
 struct Report {
     facts: Vec<Fact>,
-    meaning: Option<String>,
     terminal: Option<&'static str>,
 }
 
@@ -214,9 +225,6 @@ impl Report {
                 });
             }
         }
-        let meaning = clean(&doc["semantic_annotation"]["meaning_zh"])
-            .or_else(|| clean(&doc["source_interpretation"]["meaning_zh"]));
-        report.meaning = meaning;
         Some(report)
     }
 
@@ -279,12 +287,17 @@ fn clean(value: &Value) -> Option<String> {
 #[derive(Default)]
 pub struct Status {
     recent: VecDeque<(String, f64)>,
-    fields: BTreeMap<(String, String), BTreeMap<String, String>>,
-    meaning: Option<String>,
+    fields: BTreeMap<(String, String), KnownField>,
     terminal: Option<&'static str>,
     updated: Option<f64>,
     last_event: f64,
     pursuit_boundary: Option<f64>,
+}
+
+#[derive(Default)]
+struct KnownField {
+    values: BTreeMap<String, String>,
+    observed_at: f64,
 }
 
 impl Status {
@@ -321,8 +334,13 @@ impl Status {
         let Some(report) = catalog.resolve(&aliases()?)? else {
             return Ok(());
         };
-        if report.facts.is_empty() && report.meaning.is_none() && report.terminal.is_none() {
-            return Ok(());
+        self.apply(report, onset, now);
+        Ok(())
+    }
+
+    fn apply(&mut self, report: Report, onset: f64, now: f64) {
+        if report.facts.is_empty() && report.terminal.is_none() {
+            return;
         }
         if self.updated.is_some_and(|time| now - time > CARD_LIFE) {
             self.clear();
@@ -364,71 +382,88 @@ impl Status {
                             self.fields.remove(&key);
                         }
                     }
-                    "replace" => {
-                        self.fields.insert(key, fact.values);
-                    }
                     _ => {
-                        self.fields.entry(key).or_default().extend(fact.values);
+                        let field = self.fields.entry(key).or_default();
+                        if fact.operation == "replace" {
+                            field.values.clear();
+                        }
+                        field.values.extend(fact.values);
+                        field.observed_at = onset;
                     }
                 }
             }
-            self.meaning = report.meaning;
         }
         self.updated = Some(now);
-        Ok(())
     }
 
     fn clear(&mut self) {
         self.fields.clear();
         self.terminal = None;
-        self.meaning = None;
     }
 
     pub fn card(&self, now: f64) -> Option<Card> {
         let age = now - self.updated?;
         if let Some(label) = self.terminal {
             return (age < FOLLOWUP_LIFE).then(|| Card {
-                title: "警情",
-                lines: vec![label.into()],
+                heading: label.into(),
+                fields: Vec::new(),
             });
         }
         if age >= CARD_LIFE {
             return None;
         }
-        let mut lines = Vec::new();
-        for (target, label) in [
-            ("majorEvent", ""),
-            ("wantedPhase", ""),
-            ("visual", ""),
-            ("search", ""),
-            ("location", "通报地点"),
-            ("mobility", "移动方式"),
-            ("appearance", "嫌疑人特征"),
-            ("deployment", "增援"),
+        let phase = self
+            .fields
+            .iter()
+            .filter(|((target, _), _)| {
+                matches!(target.as_str(), "visual" | "wantedPhase" | "search")
+            })
+            .filter_map(|((target, _), field)| {
+                field_text(target, &field.values)
+                    .map(|text| (field.observed_at, target == "visual", text))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, _, text)| text);
+        let mut fields = Vec::new();
+        for (target, kind) in [
+            ("majorEvent", CardFieldKind::Event),
+            ("mobility", CardFieldKind::Mobility),
+            ("location", CardFieldKind::Location),
+            ("appearance", CardFieldKind::Appearance),
+            ("deployment", CardFieldKind::Support),
         ] {
-            for ((key, _), value) in &self.fields {
-                if key == target {
-                    if let Some(text) = field_text(target, value) {
-                        let line = if label.is_empty() {
-                            text
-                        } else {
-                            format!("{label} · {text}")
-                        };
-                        if !lines.contains(&line) {
-                            lines.push(line);
-                        }
+            let mut entries: Vec<_> = self
+                .fields
+                .iter()
+                .filter(|((key, _), _)| key == target)
+                .filter_map(|(_, field)| {
+                    field_text(target, &field.values).map(|value| (field.observed_at, value))
+                })
+                .collect();
+            entries.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let limit = if matches!(kind, CardFieldKind::Appearance | CardFieldKind::Support) {
+                3
+            } else {
+                1
+            };
+            let mut count = 0;
+            for (_, value) in entries {
+                let field = CardField { kind, value };
+                if !fields.contains(&field) {
+                    fields.push(field);
+                    count += 1;
+                    if count == limit {
+                        break;
                     }
                 }
             }
         }
-        if let Some(meaning) = &self.meaning {
-            lines.retain(|line| line != meaning);
-            lines.insert(0, meaning.clone());
+        if phase.is_none() && fields.is_empty() {
+            return None;
         }
-        lines.truncate(7);
-        (!lines.is_empty()).then_some(Card {
-            title: "警情",
-            lines,
+        Some(Card {
+            heading: phase.unwrap_or_else(|| "警情动态".into()),
+            fields,
         })
     }
 }
@@ -449,7 +484,7 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
     let label = match target {
         "location" => return join(&["place", "direction"]).or_else(|| join(&["placeLabelEn"])),
         "mobility" => {
-            return join(&["description", "model", "vehicleClass", "colorLabel"]).or_else(|| {
+            return join(&["colorLabel", "model", "vehicleClass"]).or_else(|| {
                 Some(
                     match value("mode")? {
                         "foot" | "on_foot" => "徒步",
@@ -465,7 +500,13 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
                 )
             })
         }
-        "appearance" => return join(&["name", "description", "demographics", "gender", "build"]),
+        "appearance" => {
+            return if value("attribute").is_some() {
+                join(&["name", "description", "marking"])
+            } else {
+                join(&["name", "demographics", "gender", "build", "marking"])
+            }
+        }
         "deployment" => {
             if matches!(
                 value("stage"),
@@ -473,13 +514,21 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
             ) {
                 return None;
             }
-            return join(&["unitLabel", "label", "description"]);
+            let unit = value("unitLabel").or_else(|| value("unit"))?;
+            let stage = match value("stage")? {
+                "requested" | "ordered" | "authorized" | "assigned" | "en_route" | "responding" => {
+                    "在途"
+                }
+                "arrived" | "on_scene" | "deployed" | "set" => "已到位",
+                _ => return None,
+            };
+            return Some(format!("{unit} · {stage}"));
         }
         "majorEvent" => match value("kind")? {
             "officer_down" => "警员倒地",
             "officer_injured" => "警员受伤",
             "officer_killed" => "警员阵亡",
-            _ => return join(&["label", "description"]),
+            _ => return None,
         },
         "wantedPhase" => match value("state")? {
             "reported" => "收到报警",
@@ -505,4 +554,50 @@ fn field_text(target: &str, values: &BTreeMap<String, String>) -> Option<String>
         _ => return None,
     };
     Some(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn status_card_uses_structured_facts_without_repeating_dispatch_text() {
+        let mut status = Status::default();
+        let spoken = "各单位注意，目标可能在旧码头。";
+        let report = Report::from_document(&json!({
+            "category": "dispatch_central",
+            "metadata_status": "verified_speech_context",
+            "semantic_annotation": { "meaning_zh": spoken }
+        }))
+        .unwrap();
+        status.apply(report, 1.0, 1.1);
+        assert!(status.card(1.1).is_none());
+
+        let report = Report::from_document(&json!({
+            "category": "dispatch_central",
+            "ui_annotation": {
+                "review_status": "accepted",
+                "review_policy": "single_agent",
+                "reviewers": ["reviewer"],
+                "ui_relevance": "update",
+                "effects": [
+                    { "target": "visual", "values": { "state": "lost" } },
+                    { "target": "location", "values": { "place": "旧码头" } }
+                ]
+            },
+            "source_interpretation": { "meaning_zh": spoken }
+        }))
+        .unwrap();
+        status.apply(report, 2.0, 2.1);
+        let card = status.card(2.1).unwrap();
+        assert_eq!(card.heading, "失去目视");
+        assert_eq!(
+            card.fields,
+            [CardField {
+                kind: CardFieldKind::Location,
+                value: "旧码头".into()
+            }]
+        );
+    }
 }
