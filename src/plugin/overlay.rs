@@ -1145,14 +1145,6 @@ fn card_field_label(kind: CardFieldKind) -> &'static str {
     }
 }
 
-fn aged_text(text: &str, age: Option<u32>) -> String {
-    if let Some(age) = age {
-        format!("{text}  ·  {}", age_label(age))
-    } else {
-        text.into()
-    }
-}
-
 fn age_label(seconds: u32) -> String {
     match seconds {
         0 => "刚刚".into(),
@@ -1162,113 +1154,242 @@ fn age_label(seconds: u32) -> String {
     }
 }
 
-struct CardRow {
+struct CardText {
     text: Vec<u16>,
     age: Vec<u16>,
     text_height: i32,
     height: i32,
+    age_column: i32,
+}
+
+impl CardText {
+    fn measure(
+        surface: &mut Surface,
+        text: &str,
+        age: Option<u32>,
+        width: i32,
+        sizes: [i32; 2],
+        bold: bool,
+        age_column: i32,
+    ) -> Self {
+        let [font, age_size] = sizes;
+        let text = encode(text);
+        let age = age.map_or_else(Vec::new, |value| encode(&age_label(value)));
+        let age_column = if age.is_empty() { 0 } else { age_column };
+        let text_height =
+            surface.measure(&text, (width - age_column).max(1), font, bold, LEFT | WRAP);
+        let age_height = surface.measure(&age, width, age_size, false, LEFT | SINGLE);
+        let height = if age_column == 0 {
+            text_height + age_height
+        } else {
+            text_height.max(age_height)
+        };
+        Self {
+            text,
+            age,
+            text_height,
+            height,
+            age_column,
+        }
+    }
+
+    fn draw(
+        &self,
+        surface: &mut Surface,
+        [left, top, right, bottom]: [i32; 4],
+        [font, age_size]: [i32; 2],
+        bold: bool,
+        [text_ink, age_ink]: [[u8; 4]; 2],
+        gap: i32,
+    ) {
+        let text_right = right - self.age_column;
+        let text_bottom = bottom.min(top + self.text_height);
+        surface.text(
+            &self.text,
+            [left, top, text_right, text_bottom],
+            font,
+            bold,
+            LEFT | WRAP,
+            text_ink,
+        );
+        let age_bounds = if self.age_column == 0 {
+            [left, text_bottom, right, bottom]
+        } else {
+            [text_right + gap, top, right, bottom]
+        };
+        surface.text(
+            &self.age,
+            age_bounds,
+            age_size,
+            false,
+            LEFT | SINGLE,
+            age_ink,
+        );
+    }
+}
+
+struct CardRow {
+    kind: CardFieldKind,
+    value: CardText,
+    height: i32,
+    leading: i32,
 }
 
 struct CardLayout {
-    values: Vec<CardRow>,
+    heading: CardText,
+    rows: Vec<CardRow>,
     padding: i32,
     gap: i32,
+    title_size: i32,
     label_size: i32,
     label_width: i32,
-    header_height: i32,
-    header_size: i32,
-    show_heading: bool,
-    heading: Vec<u16>,
-    age_size: i32,
-    age_width: i32,
+    footer_height: i32,
 }
 
 impl CardLayout {
     fn measure(surface: &mut Surface, style: HudPanel, card: &PoliceCard) -> Self {
         let width = surface.size()[0];
         let font = style.font_size;
-        let padding = (font * 2 / 3).max(6);
+        let padding = (font / 2).max(6).min((width / 8).max(1));
         let gap = (font / 4).max(3);
-        let label_size = (font * 3 / 4).max(1).min((width / 9).max(1));
-        let label_width = gap * 2 + card.fields.iter()
-            .map(|field| surface.text_width(&encode(card_field_label(field.kind)), label_size, false))
-            .max().unwrap_or(0);
-        let value_width = (width - 2 * padding - label_width).max(1);
+        let content_width = (width - 2 * padding).max(1);
+        let label_size = style.prefix_size.min((content_width / 9).max(1));
+        let label_width = if style.paint.prefix.opacity == 0 || card.fields.is_empty() {
+            0
+        } else {
+            card.fields
+                .iter()
+                .map(|field| {
+                    surface.text_width(&encode(card_field_label(field.kind)), label_size, true)
+                })
+                .max()
+                .unwrap_or(0)
+                .min(content_width / 3)
+                + gap
+        };
+        let value_width = (content_width - label_width).max(1);
         let age_size = style.secondary_size;
-        let age_width = if value_width >= font * 7 && card.fields.iter().any(|field| field.age.is_some()) {
-            let size = surface.text_width(&encode("99 分钟前"), age_size, false) + gap;
-            if value_width - size >= font * 4 { size } else { 0 }
-        } else {
-            0
+        let typical_age = surface.text_width(&encode("99 分钟以上"), age_size, false) + gap;
+        let age_column = |available: i32, minimum: i32| {
+            if available - typical_age >= minimum {
+                typical_age
+            } else {
+                0
+            }
         };
-        let show_heading = style.paint.prefix.opacity != 0 || card.fields.is_empty();
-        let header_size = if style.paint.prefix.opacity > 0 { style.prefix_size } else { font }
-            .min((width / 5).max(1));
-        let heading = encode(&aged_text(&card.heading, card.heading_age));
-        let header_height = if !show_heading {
-            0
+        let title_size = (font + font / 7).min((content_width / 5).max(1));
+        let title = if style.paint.body.opacity == 0 {
+            ""
         } else {
-            let height = surface.measure(
-                &heading,
-                (width - 2 * padding).max(1),
-                header_size,
-                true,
-                LEFT | WRAP,
-            );
-            height.max(header_size) + 2 * gap
+            &card.heading
         };
-        let values = card
+        let heading = CardText::measure(
+            surface,
+            title,
+            card.heading_age.filter(|_| !title.is_empty()),
+            content_width,
+            [title_size, age_size],
+            true,
+            age_column(content_width, title_size * 6),
+        );
+        let mut previous = None;
+        let rows = card
             .fields
             .iter()
             .map(|field| {
-                let text = encode(&field.value);
-                let age = field.age.map_or_else(Vec::new, |seconds| encode(&age_label(seconds)));
-                let text_width = if age.is_empty() { value_width } else { (value_width - age_width).max(1) };
-                let text_height = surface.measure(&text, text_width, font, false, LEFT | WRAP);
-                let age_height = surface.measure(&age, text_width, age_size, false, LEFT | SINGLE);
-                let height = if age_width == 0 { text_height + age_height } else { text_height.max(age_height) };
-                CardRow { text, age, text_height, height }
+                let leading = if previous == Some(field.kind) {
+                    (gap / 2).max(2)
+                } else {
+                    gap
+                };
+                let label_height = if label_width > 0 {
+                    surface.measure(
+                        &encode(card_field_label(field.kind)),
+                        label_width,
+                        label_size,
+                        true,
+                        LEFT | SINGLE,
+                    )
+                } else {
+                    0
+                };
+                previous = Some(field.kind);
+                let value = CardText::measure(
+                    surface,
+                    &field.value,
+                    field.age,
+                    value_width,
+                    [font, age_size],
+                    false,
+                    age_column(value_width, font * 6),
+                );
+                let height = value.height.max(label_height);
+                CardRow {
+                    kind: field.kind,
+                    value,
+                    height,
+                    leading,
+                }
             })
             .collect();
+        let footer_height = surface.measure(
+            &encode("1/1"),
+            content_width,
+            age_size,
+            false,
+            LEFT | SINGLE,
+        );
         Self {
-            values,
+            heading,
+            rows,
             padding,
             gap,
+            title_size,
             label_size,
             label_width,
-            header_height,
-            header_size,
-            show_heading,
-            heading,
-            age_size,
-            age_width,
+            footer_height,
         }
     }
 
+    fn rows_top(&self) -> i32 {
+        let separation = if self.heading.height > 0 && !self.rows.is_empty() {
+            2 * self.gap
+        } else {
+            0
+        };
+        self.padding + self.heading.height + separation
+    }
+
     fn height(&self) -> i32 {
-        2 * self.padding
-            + self.header_height
+        self.rows_top()
+            + self.padding
             + self
-                .values
+                .rows
                 .iter()
-                .map(|row| row.height + self.gap)
+                .enumerate()
+                .map(|(index, row)| row.height + if index == 0 { 0 } else { row.leading })
                 .sum::<i32>()
     }
 
     fn pages(&self, height: i32) -> Vec<std::ops::Range<usize>> {
-        let heading_gap = if self.header_height > 0 { self.gap } else { 0 };
-        let capacity = (height - 2 * self.padding - self.header_height - heading_gap).max(1);
+        if self.height() <= height || self.rows.is_empty() {
+            return vec![0..self.rows.len()];
+        }
+        let capacity =
+            (height - self.rows_top() - self.footer_height - self.padding - self.gap).max(1);
         let (mut start, mut used) = (0, 0);
         let mut pages = Vec::new();
-        for (index, row) in self.values.iter().enumerate() {
-            if index != start && used + row.height > capacity {
+        for (index, row) in self.rows.iter().enumerate() {
+            let leading = if index == start { 0 } else { row.leading };
+            if index != start && used + leading + row.height > capacity {
                 pages.push(start..index);
                 start = index;
-                used = 0;
+                used = row.height;
+            } else {
+                used += leading + row.height;
             }
-            used += row.height + self.gap;
         }
-        pages.push(start..self.values.len());
+        pages.push(start..self.rows.len());
         pages
     }
 }
@@ -1281,84 +1402,82 @@ fn draw_card(surface: &mut Surface, style: HudPanel, card: &PoliceCard, page: us
     let [width, height] = surface.size();
     let layout = CardLayout::measure(surface, style, card);
     let padding = layout.padding;
-    let gap = layout.gap;
+    let right = width - padding;
     let bottom = layout.height().min(height);
     let pages = layout.pages(bottom);
     let page = page % pages.len();
-    let visible = pages[page].clone();
-    let prefix = style.paint.prefix.bgra(AMBER, 255);
     let body = style.paint.body.bgra(WHITE, 255);
+    let meta = style.paint.body.bgra(ORIGINAL, 191);
+    let title = style.paint.body.bgra(AMBER, 255);
+    let prefix = style
+        .paint
+        .prefix
+        .bgra(Module::PoliceStatus.default_inks()[0], 232);
     let background_alpha =
         style.paint.prefix.bgra(AMBER, 148)[3].max(style.paint.body.bgra(WHITE, 148)[3]);
     surface.fill([0, 0, width, bottom], [31, 25, 21, background_alpha]);
-    let right = width - padding;
-    let mut top = padding;
-    if layout.show_heading && layout.header_height > 0 {
-        let size = layout.header_size.min((bottom - top).max(0));
-        let end = (top + layout.header_height).min(bottom);
-        let ink = if style.paint.prefix.opacity > 0 { prefix } else { body };
-        surface.text(
-            &layout.heading,
-            [padding, top, right, end],
-            size,
-            true,
-            LEFT | WRAP,
-            ink,
+
+    let title_end = (padding + layout.heading.height).min(bottom);
+    layout.heading.draw(
+        surface,
+        [padding, padding, right, title_end],
+        [layout.title_size, style.secondary_size],
+        true,
+        [title, meta],
+        layout.gap,
+    );
+    if layout.heading.height > 0 && !layout.rows.is_empty() {
+        let y = (title_end + layout.gap).min(bottom - 1);
+        surface.fill(
+            [padding, y, right, y + 1],
+            [112, 104, 94, background_alpha / 2],
         );
-        if !card.fields.is_empty() {
-            surface.fill(
-                [padding, end - 1, right, end],
-                [112, 104, 94, prefix[3] / 2],
-            );
-            top = end + gap;
-        }
     }
-    let mut previous_label = None;
-    for (field, row) in card.fields[visible.clone()]
-        .iter()
-        .zip(&layout.values[visible])
-    {
-        let end = (top + row.height).min(bottom - padding);
+    let footer = if pages.len() > 1 {
+        layout.footer_height + layout.gap
+    } else {
+        0
+    };
+    let limit = bottom - padding - footer;
+    let mut top = layout.rows_top();
+    let mut previous = None;
+    for row in &layout.rows[pages[page].clone()] {
+        if previous.is_some() {
+            top += row.leading;
+        }
+        let end = (top + row.height).min(limit);
         if end <= top {
             break;
         }
-        let label_ink = style.paint.body.bgra(ORIGINAL, 220);
-        if previous_label != Some(field.kind) {
+        if layout.label_width > 0 && previous != Some(row.kind) {
             surface.text(
-                &encode(card_field_label(field.kind)),
-                [padding, top, padding + layout.label_width - gap, end],
-                layout.label_size, false, LEFT | SINGLE, label_ink,
+                &encode(card_field_label(row.kind)),
+                [padding, top, padding + layout.label_width - layout.gap, end],
+                layout.label_size,
+                true,
+                LEFT | SINGLE,
+                prefix,
             );
-            previous_label = Some(field.kind);
         }
-        let text_left = padding + layout.label_width;
-        let age_column = if row.age.is_empty() { 0 } else { layout.age_width };
-        let text_right = right - age_column;
-        let text_bottom = end.min(top + row.text_height);
-        surface.text(
-            &row.text,
-            [text_left, top, text_right, text_bottom],
-            style.font_size,
+        row.value.draw(
+            surface,
+            [padding + layout.label_width, top, right, end],
+            [style.font_size, style.secondary_size],
             false,
-            LEFT | WRAP,
-            body,
+            [body, meta],
+            layout.gap,
         );
-        let age_bounds = if age_column == 0 {
-            [text_left, text_bottom, right, end]
-        } else {
-            [text_right + gap, top, right, end]
-        };
-        surface.text(&row.age, age_bounds, layout.age_size, false, LEFT | SINGLE, label_ink);
-        top = end + gap;
+        previous = Some(row.kind);
+        top = end;
     }
-    if pages.len() > 1 {
+    if footer > 0 {
         surface.text(
             &encode(&format!("{}/{}", page + 1, pages.len())),
-            [padding, bottom - padding, right, bottom],
-            (style.font_size / 2).max(9),
+            [padding, limit + layout.gap, right, bottom - padding],
+            style.secondary_size,
             false,
             LEFT | SINGLE,
-            body,
+            meta,
         );
     }
 }
@@ -1481,7 +1600,7 @@ fn draw_sample(
         }
         Module::PoliceStatus => {
             let card = PoliceCard {
-                heading: "失去目视".into(),
+                heading: "失去目视 · 正在搜寻".into(),
                 heading_age: Some(0),
                 fields: vec![
                     CardField {

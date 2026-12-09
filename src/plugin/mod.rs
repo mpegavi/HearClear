@@ -128,6 +128,7 @@ struct PoliceBroadcast {
 struct LiveControls {
     enabled: AtomicU8,
     offsets: [AtomicI32; 4],
+    police_idle_seconds: AtomicU8,
 }
 
 impl LiveControls {
@@ -136,6 +137,7 @@ impl LiveControls {
             enabled: AtomicU8::new(settings.channels.mask()),
             offsets: Channel::ALL
                 .map(|channel| AtomicI32::new(settings.subtitle_styles.channel(channel).offset_ms)),
+            police_idle_seconds: AtomicU8::new(settings.subtitle_styles.police_idle_seconds()),
         }
     }
 
@@ -148,6 +150,10 @@ impl LiveControls {
         }
         self.enabled
             .store(settings.channels.mask(), Ordering::Relaxed);
+        self.police_idle_seconds.store(
+            settings.subtitle_styles.police_idle_seconds(),
+            Ordering::Relaxed,
+        );
     }
 
     fn enable_channel(&self, channel: Channel) {
@@ -387,6 +393,9 @@ fn match_audio(
     let mut stable = StableCaption::default();
     let mut timing = SubtitleTiming::default();
     while is_enabled(&controls.enabled, channel) {
+        if channel == Channel::Police {
+            stream.set_police_idle_seconds(controls.police_idle_seconds.load(Ordering::Relaxed));
+        }
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(packet) => {
                 if clock.now() - packet.end > 0.25 {

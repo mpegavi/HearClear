@@ -133,6 +133,8 @@ pub enum PoliceFeedMode {
 }
 pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
 pub const MAX_POLICE_RECENT_LINES: u8 = 12;
+pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 25;
+pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -277,11 +279,17 @@ pub struct SubtitleStyles {
     pub police_feed: PoliceFeedMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_recent_lines: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub police_idle_seconds: Option<u8>,
 }
 
 impl SubtitleStyles {
     pub fn recent_police_lines(&self) -> u8 {
         self.police_recent_lines.unwrap_or(DEFAULT_POLICE_RECENT_LINES)
+    }
+
+    pub fn police_idle_seconds(&self) -> u8 {
+        self.police_idle_seconds.unwrap_or(DEFAULT_POLICE_IDLE_SECONDS)
     }
 
     pub fn channel(&self, channel: Channel) -> ChannelStyle {
@@ -484,6 +492,9 @@ impl Settings {
         if !(2..=MAX_POLICE_RECENT_LINES).contains(&self.subtitle_styles.recent_police_lines()) {
             return Err("警频多条模式请输入 2 到 12 条。".into());
         }
+        if !POLICE_IDLE_SECONDS_RANGE.contains(&self.subtitle_styles.police_idle_seconds()) {
+            return Err("警情卡无更新收起时间请输入 10 到 90 秒。".into());
+        }
         if Channel::ALL.into_iter().any(|channel| {
             let offset = self.subtitle_styles.channel(channel).offset_ms;
             !(-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(&offset)
@@ -557,6 +568,7 @@ mod tests {
             after.subtitle_styles.blocks.dialogue.letter_spacing = 4;
             after.subtitle_styles.police_display = PoliceDisplay::CardOnly;
             after.subtitle_styles.police_recent_lines = Some(9);
+            after.subtitle_styles.police_idle_seconds = Some(32);
             after.subtitle_styles.blocks.police_radio.secondary_text_size = Some(20);
             after.subtitle_styles.blocks.police_status.secondary_text_size = Some(17);
             assert!(after.subtitle_styles.police_display.shows_card());

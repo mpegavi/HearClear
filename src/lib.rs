@@ -21,7 +21,8 @@ pub use settings::{
     configured_resource_directory, BlockPaint, BlockStyle, BlockStyles, ChannelStyle, Channels,
     Display, HudPosition, HudSize, InkStyle, LyricsMode, LyricsPosition, PoliceDisplay,
     PoliceFeedMode, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
-    DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
+    DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE,
+    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, POLICE_IDLE_SECONDS_RANGE,
 };
 
 #[cfg(windows)]

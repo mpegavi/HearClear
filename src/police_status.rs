@@ -2,16 +2,17 @@
 
 mod metadata;
 
-use crate::{sqlite::Db, Result};
+use crate::{sqlite::Db, Result, DEFAULT_POLICE_IDLE_SECONDS};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
 };
 
-const CARD_LIFE: f64 = 35.0;
-const FOLLOWUP_LIFE: f64 = 12.0;
-const ACTIVITY_LIFE: f64 = 10.0;
+const CARD_LIFE: f64 = 18.0;
+const FOLLOWUP_LIFE: f64 = 5.0;
+const ACTIVITY_LIFE: f64 = 7.0;
+const VISUAL_STALE_AFTER: f64 = 30.0;
 const FACT_HISTORY: f64 = 90.0;
 const REPORT_LIMIT: usize = 128;
 
@@ -394,7 +395,8 @@ pub struct Status {
     checkpoint: Intelligence,
     checkpoint_at: Option<f64>,
     facts: Intelligence,
-    last_activity: Option<f64>,
+    last_activity: Option<(f64, f64)>,
+    idle_seconds: Option<u8>,
 }
 
 #[derive(Clone, Default)]
@@ -402,6 +404,7 @@ struct Intelligence {
     fields: BTreeMap<FieldKey, KnownField>,
     terminal: Option<(&'static str, f64)>,
     updated: Option<f64>,
+    last_contact: Option<f64>,
     pursuit_active: bool,
 }
 
@@ -416,6 +419,26 @@ struct FieldKey {
 struct KnownField {
     values: BTreeMap<String, String>,
     observed_at: f64,
+}
+
+impl KnownField {
+    fn value(&self, name: &str) -> &str {
+        self.values
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    fn definite_current_report(&self) -> bool {
+        self.value("evidenceCertainty") != "possible"
+            && !matches!(self.value("timeScope"), "future" | "historical")
+    }
+}
+
+struct SearchHeading<'a> {
+    text: String,
+    observed_at: f64,
+    included: [Option<&'a FieldKey>; 3],
 }
 
 fn subject_id(id: &str) -> &str {
@@ -541,6 +564,15 @@ impl Fact {
 }
 
 impl Status {
+    fn idle_timeout(&self) -> f64 {
+        f64::from(self.idle_seconds.unwrap_or(DEFAULT_POLICE_IDLE_SECONDS))
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn set_idle_seconds(&mut self, seconds: u8) {
+        self.idle_seconds = Some(seconds);
+    }
+
     pub fn observe(
         &mut self,
         catalog: Option<&Catalog>,
@@ -562,7 +594,9 @@ impl Status {
         if self.recent.len() > REPORT_LIMIT {
             self.recent.pop_front();
         }
-        self.last_activity = Some(now);
+        if self.last_activity.is_none_or(|(last, _)| onset >= last) {
+            self.last_activity = Some((onset, now));
+        }
         let Some(catalog) = catalog else {
             return Ok(());
         };
@@ -580,6 +614,7 @@ impl Status {
         if self.checkpoint_at.is_some_and(|time| onset <= time) {
             return;
         }
+        let idle_timeout = self.idle_timeout();
         let index = self.reports.partition_point(|(time, _)| *time <= onset);
         self.reports.insert(index, (onset, report));
         let settled = self
@@ -587,21 +622,22 @@ impl Status {
             .partition_point(|(time, _)| now - time >= FACT_HISTORY)
             .max(self.reports.len().saturating_sub(REPORT_LIMIT));
         for (time, report) in self.reports.drain(..settled) {
-            self.checkpoint.apply(&report, time);
+            self.checkpoint.apply(&report, time, idle_timeout);
             self.checkpoint_at = Some(time);
         }
         // Recognition may finish out of order when several units are speaking.
         // Replay bounded recent reports so each field follows the audio timeline.
         self.facts.clone_from(&self.checkpoint);
         for (time, report) in &self.reports {
-            self.facts.apply(report, *time);
+            self.facts.apply(report, *time, idle_timeout);
         }
     }
 
     pub fn card(&self, now: f64) -> Option<Card> {
-        self.facts.card(now).or_else(|| {
-            let time = self.last_activity?;
-            (now - time < ACTIVITY_LIFE).then(|| Card {
+        self.facts.card(now, self.idle_timeout()).or_else(|| {
+            let (onset, time) = self.last_activity?;
+            let after_end = self.facts.terminal.is_none_or(|(_, end)| onset > end);
+            (after_end && now - time < ACTIVITY_LIFE).then(|| Card {
                 heading: "收到警频通报".into(),
                 heading_age: None,
                 fields: Vec::new(),
@@ -611,7 +647,13 @@ impl Status {
 }
 
 impl Intelligence {
-    fn apply(&mut self, report: &Report, onset: f64) {
+    fn apply(&mut self, report: &Report, onset: f64, idle_timeout: f64) {
+        if self
+            .updated
+            .is_some_and(|time| onset - time >= self.life(idle_timeout))
+        {
+            *self = Self::default();
+        }
         let terminal = report.terminal.or_else(|| {
             report
                 .facts
@@ -623,13 +665,11 @@ impl Intelligence {
             self.fields.clear();
             self.terminal = Some((label, onset));
             self.updated = Some(onset);
+            self.last_contact = None;
             self.pursuit_active = false;
             return;
         }
-        if !self.pursuit_active && report.facts.iter().any(Fact::starts_pursuit) {
-            if self.updated.is_some_and(|time| onset - time >= CARD_LIFE) {
-                self.fields.clear();
-            }
+        if report.facts.iter().any(Fact::starts_pursuit) {
             self.pursuit_active = true;
         }
         for fact in &report.facts {
@@ -637,6 +677,14 @@ impl Intelligence {
                 self.terminal = None;
                 self.updated = Some(onset);
             }
+        }
+    }
+
+    fn life(&self, idle_timeout: f64) -> f64 {
+        if self.pursuit_active {
+            idle_timeout
+        } else {
+            CARD_LIFE
         }
     }
 
@@ -795,6 +843,11 @@ impl Intelligence {
                     || field.detail != "plan"
             });
         }
+        if (key.target == "visual" && !possible && matches!(state, "visual" | "regained"))
+            || (key.target == "wantedPhase" && key.subject.is_empty() && state == "pursuit")
+        {
+            self.last_contact = Some(onset);
+        }
         self.fields.insert(
             key,
             KnownField {
@@ -864,7 +917,62 @@ impl Intelligence {
         changed
     }
 
-    fn card(&self, now: f64) -> Option<Card> {
+    fn search_heading(&self, now: f64, life: f64) -> Option<SearchHeading<'_>> {
+        let general = |target: &str| {
+            self.fields.iter().find(|(key, field)| {
+                key.target == target
+                    && key.subject.is_empty()
+                    && key.detail.is_empty()
+                    && field.definite_current_report()
+            })
+        };
+        let (search_key, search) = general("search")?;
+        if search.value("state") != "active" || now - search.observed_at >= life {
+            return None;
+        }
+        let phase = general("wantedPhase");
+        if phase.is_some_and(|(_, field)| field.value("state") == "heat") {
+            return None;
+        }
+        let phase_loss = phase.filter(|(_, field)| field.value("state") == "visual_lost");
+        let visual_loss = general("visual").filter(|(_, field)| field.value("state") == "lost");
+        let (_, loss) = phase_loss
+            .into_iter()
+            .chain(visual_loss)
+            .max_by(|(_, a), (_, b)| a.observed_at.total_cmp(&b.observed_at))?;
+        if now - loss.observed_at >= FACT_HISTORY
+            || self
+                .last_contact
+                .is_some_and(|time| time > search.observed_at || time > loss.observed_at)
+            || self.fields.iter().any(|(key, field)| {
+                key.target == "visual"
+                    && field.observed_at >= loss.observed_at
+                    && matches!(field.value("state"), "visual" | "regained")
+                    && field.definite_current_report()
+            })
+        {
+            return None;
+        }
+
+        let loss_text = visual_age_label("失去目视", now, loss.observed_at);
+        // A wanted-phase loss can carry a reported star count even when a separate visual report exists.
+        let stars = phase_loss.and_then(|(_, field)| wanted_stars(&field.values));
+        let text = stars.map_or_else(
+            || format!("{loss_text} · 正在搜寻"),
+            |stars| format!("{loss_text} · 正在搜寻 · {stars} 星"),
+        );
+        Some(SearchHeading {
+            text,
+            observed_at: search.observed_at.max(loss.observed_at),
+            included: [
+                Some(search_key),
+                visual_loss.map(|(key, _)| key),
+                phase_loss.map(|(key, _)| key),
+            ],
+        })
+    }
+
+    fn card(&self, now: f64, idle_timeout: f64) -> Option<Card> {
         let age = self.updated.map_or(f64::INFINITY, |time| now - time);
         if let Some((label, time)) = self.terminal {
             if age < FOLLOWUP_LIFE {
@@ -875,15 +983,25 @@ impl Intelligence {
                 });
             }
         }
-        if !self.pursuit_active && age >= CARD_LIFE {
+        let life = self.life(idle_timeout);
+        if age >= life {
             return None;
         }
+        let search_heading = self.search_heading(now, life);
         let entries: Vec<_> = self
             .fields
             .iter()
             .filter(|(_, value)| self.pursuit_active || now - value.observed_at < FACT_HISTORY)
             .filter_map(|(key, field)| {
-                field_text(key, &field.values).map(|text| (key, field, text))
+                let text = field_text(key, &field.values)?;
+                let text = if key.target == "visual"
+                    || (key.target == "wantedPhase" && field.value("state") == "visual_lost")
+                {
+                    visual_age_label(&text, now, field.observed_at)
+                } else {
+                    text
+                };
+                Some((key, field, text))
             })
             .collect();
         let phase = entries
@@ -910,7 +1028,10 @@ impl Intelligence {
             });
         let mut fields: Vec<_> = entries
             .iter()
-            .filter(|(key, _, _)| phase.is_none_or(|(title, _, _)| title != key))
+            .filter(|(key, _, _)| match &search_heading {
+                Some(heading) => !heading.included.contains(&Some(*key)),
+                None => phase.is_none_or(|(title, _, _)| title != key),
+            })
             .filter_map(|(key, field, value)| {
                 let kind = match key.target.as_str() {
                     "majorEvent" => CardFieldKind::Event,
@@ -965,6 +1086,13 @@ impl Intelligence {
             })
             .collect();
         fields.sort_by_key(|field| (field.kind as u8, field.age));
+        if let Some(heading) = search_heading {
+            return Some(Card {
+                heading: heading.text,
+                heading_age: Some(age_seconds(now, heading.observed_at)),
+                fields,
+            });
+        }
         if phase.is_none() && fields.is_empty() {
             return None;
         }
@@ -974,6 +1102,23 @@ impl Intelligence {
             fields,
         })
     }
+}
+
+fn visual_age_label(text: &str, now: f64, observed_at: f64) -> String {
+    if now - observed_at >= VISUAL_STALE_AFTER {
+        format!("末次{text}")
+    } else {
+        text.into()
+    }
+}
+
+fn wanted_stars(values: &BTreeMap<String, String>) -> Option<u8> {
+    values
+        .get("level")
+        .or_else(|| values.get("stars"))?
+        .parse::<u8>()
+        .ok()
+        .filter(|level| (1..=6).contains(level))
 }
 
 fn age_seconds(now: f64, time: f64) -> u32 {
@@ -1233,10 +1378,7 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 "heat" => "区域警戒",
                 _ => return None,
             };
-            let level = value("level")
-                .or_else(|| value("stars"))
-                .and_then(|level| level.parse::<u8>().ok())
-                .filter(|level| (1..=6).contains(level));
+            let level = wanted_stars(values);
             return Some(level.map_or_else(|| phase.into(), |n| format!("{phase} · {n} 星")));
         }
         "visual" => match value("state")? {
@@ -1279,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn card_holds_through_a_quiet_chase_and_clears_after_the_end_report() {
+    fn new_pursuit_reports_extend_the_card_until_inactivity_or_standdown() {
         let mut status = Status::default();
         status.apply(
             reviewed(json!([
@@ -1289,31 +1431,45 @@ mod tests {
             100.0,
             101.0,
         );
-        assert_eq!(status.card(190.0).unwrap().heading, "正在追捕 · 3 星");
+        assert_eq!(status.card(119.0).unwrap().heading, "正在追捕 · 3 星");
         status.apply(
             reviewed(json!([
                 {"target":"deployment","values":{"unit":"空中一号","stage":"returning"}}
             ])),
-            220.0,
-            221.0,
+            120.0,
+            121.0,
         );
-        let card = status.card(300.0).unwrap();
+        let card = status.card(144.0).unwrap();
         assert!(card.fields.iter().any(|field| field.value == "北桥"));
         assert!(card
             .fields
             .iter()
             .any(|field| field.value == "空中一号 · 返航中"));
 
-        status.apply(Report::standdown("追捕已结束"), 310.0, 311.0);
+        assert!(status.card(145.0).is_none());
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"location","values":{"place":"南门"}}
+            ])),
+            150.0,
+            151.0,
+        );
+        let card = status.card(152.0).unwrap();
+        assert_eq!(card.heading, "正在追捕 · 2 星");
+        assert!(card.fields.iter().any(|field| field.value == "南门"));
+        assert!(!card.fields.iter().any(|field| field.value == "北桥"));
+
+        status.apply(Report::standdown("追捕已结束"), 156.0, 157.0);
         status.apply(
             reviewed(json!([
                 {"target":"wantedPhase","values":{"state":"pursuit","level":3}}
             ])),
-            307.0,
-            313.0,
+            154.0,
+            159.0,
         );
-        assert_eq!(status.card(313.0).unwrap().heading, "追捕已结束");
-        assert!(status.card(324.0).is_none());
+        assert_eq!(status.card(160.0).unwrap().heading, "追捕已结束");
+        assert!(status.card(161.0).is_none());
     }
 
     #[test]
@@ -1328,7 +1484,7 @@ mod tests {
             10.5,
         );
         assert!(status.card(15.0).is_some());
-        assert!(status.card(46.0).is_none());
+        assert!(status.card(28.0).is_none());
     }
 
     #[test]
@@ -1350,11 +1506,14 @@ mod tests {
             {"target":"deployment","values":{"unit":"地面二组","stage":"withdrawn"}}
         ])), 10.0, 10.3);
         let card = status.card(16.0).unwrap();
-        assert_eq!(card.heading, "正在追捕 · 3 星");
+        assert_eq!(card.heading, "失去目视 · 正在搜寻");
         assert_eq!(card.heading_age, Some(5));
+        assert!(!card
+            .fields
+            .iter()
+            .any(|field| { matches!(field.kind, CardFieldKind::Visual | CardFieldKind::Search) }));
         for (kind, text) in [
-            (CardFieldKind::Visual, "失去目视"),
-            (CardFieldKind::Search, "正在搜寻"),
+            (CardFieldKind::Phase, "正在追捕 · 3 星"),
             (CardFieldKind::Suspects, "嫌疑人已分散 · 2 人 · 北路、南路"),
             (CardFieldKind::Appearance, "嫌疑人 A · 身份已确认 · 甲"),
             (CardFieldKind::Appearance, "嫌疑人 A · 短发"),
@@ -1374,6 +1533,96 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn search_heading_tracks_radio_order_and_preserves_reported_stars() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"visual_lost","level":3}},
+                {"target":"visual","values":{"state":"lost"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([{"target":"search","values":{"state":"active"}}])),
+            16.0,
+            16.1,
+        );
+        let card = status.card(17.0).unwrap();
+        assert_eq!(card.heading, "失去目视 · 正在搜寻 · 3 星");
+        assert_eq!(card.heading_age, Some(0));
+        assert!(card.fields.is_empty());
+
+        status.apply(
+            reviewed(
+                json!([{"target":"visual","values":{"state":"regained","observerId":"air_1"}}]),
+            ),
+            21.0,
+            21.1,
+        );
+        status.apply(
+            reviewed(json!([{"target":"visual","values":{"state":"lost"}}])),
+            19.0,
+            22.0,
+        );
+        assert_eq!(status.card(22.0).unwrap().heading, "恢复目视");
+
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"lost"},"qualifiers":{"observer_scope":"all"}}
+            ])),
+            23.0,
+            23.0,
+        );
+        assert_eq!(status.card(23.5).unwrap().heading, "失去目视 · 3 星");
+        status.apply(
+            reviewed(json!([{"target":"search","values":{"state":"active"}}])),
+            24.0,
+            24.0,
+        );
+        assert_eq!(
+            status.card(24.5).unwrap().heading,
+            "失去目视 · 正在搜寻 · 3 星"
+        );
+        status.apply(
+            reviewed(json!([{"target":"search","values":{"state":"standdown"}}])),
+            25.0,
+            25.0,
+        );
+        assert_eq!(status.card(26.0).unwrap().heading, "失去目视 · 3 星");
+    }
+
+    #[test]
+    fn old_loss_is_marked_and_tentative_search_stays_separate() {
+        let mut status = Status::default();
+        status.set_idle_seconds(60);
+        status.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"visual_lost"}}])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"search","values":{"state":"active"},"qualifiers":{"certainty":"possible"}}
+            ])),
+            40.0,
+            40.0,
+        );
+        assert_eq!(status.card(41.0).unwrap().heading, "末次失去目视");
+        status.apply(
+            reviewed(json!([
+                {"target":"search","values":{"state":"active"},"qualifiers":{"certainty":"asserted"}}
+            ])),
+            42.0,
+            42.0,
+        );
+        assert_eq!(
+            status.card(43.0).unwrap().heading,
+            "末次失去目视 · 正在搜寻"
+        );
     }
 
     #[test]
@@ -1515,16 +1764,35 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_audio_sustains_activity_without_overwriting_known_status() -> Result<()> {
+    fn generic_audio_does_not_extend_pursuit_or_reopen_a_completed_card() -> Result<()> {
         let mut status = Status::default();
         status.observe(None, "unknown-report", 1.0, 1.2, || unreachable!())?;
         assert_eq!(status.card(1.2).unwrap().heading, "收到警频通报");
         assert!(status.card(12.0).is_none());
 
-        status.apply(Report::standdown("各单位撤回"), 13.0, 13.1);
-        status.observe(None, "another-report", 22.0, 22.2, || unreachable!())?;
-        assert_eq!(status.card(23.0).unwrap().heading, "各单位撤回");
-        assert_eq!(status.card(26.0).unwrap().heading, "收到警频通报");
+        status.set_idle_seconds(12);
+        status.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"pursuit","level":2}}])),
+            12.0,
+            12.1,
+        );
+        status.observe(
+            None,
+            "unknown-during-pursuit",
+            15.0,
+            15.1,
+            || unreachable!(),
+        )?;
+        assert_eq!(status.card(23.9).unwrap().heading, "正在追捕 · 2 星");
+        assert!(status.card(24.0).is_none());
+
+        status.observe(None, "standdown", 28.0, 28.1, || unreachable!())?;
+        status.apply(Report::standdown("各单位撤回"), 28.0, 28.1);
+        assert_eq!(status.card(32.0).unwrap().heading, "各单位撤回");
+        assert!(status.card(33.2).is_none());
+        status.observe(None, "another-report", 34.0, 34.2, || unreachable!())?;
+        status.observe(None, "delayed-old-report", 27.0, 35.0, || unreachable!())?;
+        assert_eq!(status.card(36.0).unwrap().heading, "收到警频通报");
         Ok(())
     }
 

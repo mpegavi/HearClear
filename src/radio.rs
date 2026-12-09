@@ -868,6 +868,13 @@ impl Stream {
         self.radio.police.as_ref()?.status.card(now)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn set_police_idle_seconds(&mut self, seconds: u8) {
+        if let Some(police) = &mut self.radio.police {
+            police.status.set_idle_seconds(seconds);
+        }
+    }
+
     pub fn take_notices(&mut self) -> Vec<String> {
         self.radio
             .police

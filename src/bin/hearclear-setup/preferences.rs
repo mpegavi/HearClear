@@ -4,8 +4,8 @@ use hearclear::{
     hud_layout::{HudLayout, HudPanel, Module},
     radio::Channel,
     BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
-    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_RECENT_LINES,
-    LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
+    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES,
+    LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, POLICE_IDLE_SECONDS_RANGE,
 };
 use std::{
     collections::BTreeMap,
@@ -72,31 +72,40 @@ impl Preferences {
             module,
             controls: Vec::new(),
         };
+        form.group([20, 56, 521, 120], "字幕显示")?;
+        form.group([20, 187, 521, 164], "资源与布局")?;
+        form.group([20, 362, 521, 93], "全局快捷键")?;
         let show_subtitles = form.checkbox(
-            [20, 61, 540, 25],
+            [35, 76, 475, 23],
             0,
             "默认显示字幕",
             settings.show_subtitles,
         )?;
 
-        form.label([20, 98, 122, 22], "显示方式")?;
+        form.label([35, 107, 113, 22], "显示方式")?;
         let display = form.combo(
-            [151, 94, 390, 110],
+            [164, 103, 362, 110],
             &["中文优先", "仅显示原文", "中英双语"],
             display_index(settings.display),
         )?;
-        form.label([20, 132, 122, 22], "数据库语言")?;
+        form.label([35, 138, 113, 22], "默认字号")?;
+        let text_size = form.edit([164, 134, 80, 24], &settings.text_size.to_string())?;
+        form.label([255, 138, 255, 22], "16–72 px（以 1080p 为基准）")?;
+
+        form.label([35, 215, 113, 22], "数据库语言")?;
         let language = form.combo(
-            [151, 128, 390, 100],
+            [164, 211, 362, 100],
             &["简体中文", "繁體中文"],
             usize::from(settings.language == "zh-Hant"),
         )?;
-
-        form.label([20, 166, 122, 22], "默认字号")?;
-        let text_size = form.edit([151, 162, 83, 24], &settings.text_size.to_string())?;
-        form.label([244, 166, 300, 22], "16–72 px（以 1080p 为基准）")?;
+        form.label([35, 246, 113, 22], "GameSub 目录")?;
+        let resource_dir = form.edit(
+            [164, 242, 271, 24],
+            &settings.resource_dir.to_string_lossy(),
+        )?;
+        form.button([445, 241, 81, 26], BROWSE_RESOURCES, "浏览…")?;
         let use_layout = form.checkbox(
-            [20, 209, 510, 24],
+            [35, 268, 490, 22],
             USE_LAYOUT,
             "使用导入的 HUD 布局",
             settings.use_custom_layout,
@@ -106,26 +115,16 @@ impl Preferences {
             .as_deref()
             .map(|path| path.to_string_lossy())
             .unwrap_or_default();
-        let layout_file = form.edit([20, 238, 420, 25], &layout_text)?;
+        let layout_file = form.edit([35, 291, 400, 24], &layout_text)?;
         set_cue(layout_file, "自动查找 hud-layout.json");
-        form.button([451, 237, 90, 26], BROWSE_LAYOUT, "选择文件…")?;
-        let layout_hint = form.label([20, 268, 527, 32], "")?;
+        form.button([445, 290, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
+        let layout_hint = form.label([35, 320, 487, 28], "")?;
 
-        form.label([20, 304, 122, 22], "GameSub 目录")?;
-        let resource_dir = form.edit(
-            [151, 300, 289, 25],
-            &settings.resource_dir.to_string_lossy(),
-        )?;
-        form.button([451, 299, 90, 26], BROWSE_RESOURCES, "浏览…")?;
-
-        form.label([20, 342, 122, 22], "打开设置快捷键")?;
-        let settings_hotkey = form.hotkey([151, 338, 390, 25], settings.settings_hotkey)?;
-        form.label([20, 376, 122, 22], "切换字幕快捷键")?;
-        let toggle_hotkey = form.hotkey([151, 372, 390, 25], settings.toggle_hotkey)?;
-        form.label(
-            [20, 404, 521, 25],
-            "点击输入框后按下组合键。按退格键或 Delete 可清空。",
-        )?;
+        form.label([35, 390, 122, 22], "打开设置")?;
+        let settings_hotkey = form.hotkey([164, 386, 134, 24], settings.settings_hotkey)?;
+        form.label([319, 390, 75, 22], "切换字幕")?;
+        let toggle_hotkey = form.hotkey([400, 386, 126, 24], settings.toggle_hotkey)?;
+        form.label([35, 422, 490, 22], "点击输入框后按组合键。退格或 Delete 清空。")?;
 
         let page = Self {
             controls: form.controls,
@@ -371,9 +370,6 @@ pub(super) struct StylesPage {
     fonts: [HWND; Module::ALL.len()],
     spacing: [HWND; Module::ALL.len()],
     lyrics_mode: HWND,
-    police_display: HWND,
-    police_feed: HWND,
-    police_recent_lines: HWND,
 }
 
 impl StylesPage {
@@ -387,11 +383,13 @@ impl StylesPage {
         let layout = settings.use_custom_layout
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
-        form.label([20, 64, 98, 22], "区域")?;
-        form.label([120, 64, 148, 22], "字体")?;
-        form.label([278, 64, 66, 22], "字间距")?;
-        form.label([346, 64, 105, 22], "显示语言")?;
-        form.label([457, 64, 84, 22], "同步（ms）")?;
+        form.group([14, 54, 534, 281], "分频道字体与语言")?;
+        form.group([14, 351, 534, 82], "歌词")?;
+        form.label([20, 78, 98, 22], "区域")?;
+        form.label([120, 78, 148, 22], "字体")?;
+        form.label([278, 78, 66, 22], "字间距")?;
+        form.label([346, 78, 105, 22], "显示语言")?;
+        form.label([457, 78, 84, 22], "同步（ms）")?;
 
         let mut fonts = [0; Module::ALL.len()];
         let mut spacing = [0; Module::ALL.len()];
@@ -402,7 +400,7 @@ impl StylesPage {
         let names = ["电台与播客", "音乐歌词", "路人对白", "警频播报", "警情卡"];
         for (i, block) in Module::ALL.into_iter().enumerate() {
             let style = styles.blocks.get(block);
-            let y = 92 + i as i32 * 37;
+            let y = 106 + i as i32 * 33;
             form.label([20, y + 4, 98, 24], names[i])?;
             fonts[i] =
                 form.font_combo([120, y, 148, 235], style.font_family.as_deref(), &font_names)?;
@@ -431,32 +429,11 @@ impl StylesPage {
             "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。",
         )?;
 
-        form.label([20, 348, 95, 24], "歌词样式")?;
+        form.label([28, 386, 92, 24], "歌词样式")?;
         let lyrics_mode = form.combo(
-            [120, 344, 421, 96],
+            [120, 382, 414, 96],
             &["QQ 式滚动歌词", "单行歌词"],
             usize::from(styles.lyrics_mode(layout.as_ref()) == LyricsMode::SingleLine),
-        )?;
-        form.label([20, 386, 95, 24], "警频模式")?;
-        let police_display = form.combo(
-            [120, 382, 421, 96],
-            &["只显示语音播报", "语音播报＋警情卡", "只显示警情卡"],
-            match styles.police_display {
-                PoliceDisplay::RadioOnly => 0,
-                PoliceDisplay::RadioAndCard => 1,
-                PoliceDisplay::CardOnly => 2,
-            },
-        )?;
-        form.label([20, 424, 95, 24], "警频条数")?;
-        let police_feed = form.combo(
-            [120, 420, 246, 98],
-            &["单条（最新通报）", "多条（从底部滑入）"],
-            usize::from(styles.police_feed == PoliceFeedMode::Recent),
-        )?;
-        form.label([381, 424, 97, 22], "最多条数")?;
-        let police_recent_lines = form.edit(
-            [480, 420, 61, 24],
-            &styles.recent_police_lines().to_string(),
         )?;
         Ok(Self {
             controls: form.controls,
@@ -466,9 +443,6 @@ impl StylesPage {
             fonts,
             spacing,
             lyrics_mode,
-            police_display,
-            police_feed,
-            police_recent_lines,
         })
     }
 
@@ -485,19 +459,6 @@ impl StylesPage {
         } else {
             LyricsMode::Scroll
         });
-        styles.police_feed = if current(self.police_feed) == 1 {
-            PoliceFeedMode::Recent
-        } else {
-            PoliceFeedMode::Latest
-        };
-        if let Ok(lines) = self.recent_lines() {
-            styles.police_recent_lines = lines;
-        }
-        styles.police_display = match current(self.police_display) {
-            0 => PoliceDisplay::RadioOnly,
-            2 => PoliceDisplay::CardOnly,
-            _ => PoliceDisplay::RadioAndCard,
-        };
         for (i, module) in Module::ALL.into_iter().enumerate() {
             let block = styles.blocks.get_mut(module);
             let name = entered(self.fonts[i]);
@@ -516,7 +477,6 @@ impl StylesPage {
 
     pub fn values(&self) -> Result<SubtitleStyles> {
         let styles = self.preview_values();
-        self.recent_lines()?;
         for control in self.spacing {
             parse_spacing(&entered(control))?;
         }
@@ -541,22 +501,7 @@ impl StylesPage {
         Ok(SubtitleStyles { radio, music, npc, police, ..styles })
     }
 
-    fn recent_lines(&self) -> Result<Option<u8>> {
-        let text = entered(self.police_recent_lines);
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        let lines = text.parse().ok()
-            .filter(|lines| (2..=MAX_POLICE_RECENT_LINES).contains(lines))
-            .ok_or("警频多条模式请输入 2 到 12 条。")?;
-        Ok((lines != DEFAULT_POLICE_RECENT_LINES).then_some(lines))
-    }
-
     pub fn refresh_defaults(&self, display: Display) {
-        if entered(self.police_recent_lines).trim().is_empty() {
-            set_text(self.police_recent_lines, &DEFAULT_POLICE_RECENT_LINES.to_string());
-        }
         let label: Vec<_> = global_display_label(display)
             .encode_utf16()
             .chain(Some(0))
@@ -582,6 +527,125 @@ impl StylesPage {
 
     pub fn remember_saved_values(&mut self, styles: &SubtitleStyles) {
         self.original.clone_from(styles);
+    }
+}
+
+pub(super) struct PolicePage {
+    controls: Vec<HWND>,
+    display: HWND,
+    feed: HWND,
+    recent_lines: HWND,
+    idle_seconds: HWND,
+}
+
+impl PolicePage {
+    pub fn create(parent: HWND, module: HINSTANCE, styles: &SubtitleStyles) -> Result<Self> {
+        let mut form = Form {
+            parent,
+            module,
+            controls: Vec::new(),
+        };
+        form.group([20, 58, 521, 80], "显示内容")?;
+        form.label([35, 94, 122, 22], "警频模式")?;
+        let display = form.combo(
+            [164, 90, 362, 106],
+            &["只显示语音播报", "语音播报＋警情卡", "只显示警情卡"],
+            match styles.police_display {
+                PoliceDisplay::RadioOnly => 0,
+                PoliceDisplay::RadioAndCard => 1,
+                PoliceDisplay::CardOnly => 2,
+            },
+        )?;
+
+        form.group([20, 153, 521, 136], "警频对话")?;
+        form.label([35, 189, 122, 22], "显示条数")?;
+        let feed = form.combo(
+            [164, 185, 362, 100],
+            &["单条（最新通报）", "多条（从底部滑入）"],
+            usize::from(styles.police_feed == PoliceFeedMode::Recent),
+        )?;
+        form.label([35, 227, 122, 22], "多条最多保留")?;
+        let recent_lines = form.edit(
+            [164, 223, 66, 24],
+            &styles.recent_police_lines().to_string(),
+        )?;
+        form.label([245, 227, 250, 22], "条（2–12）")?;
+        form.label(
+            [35, 256, 481, 22],
+            "画面上实际显示的条数也取决于预览区域的高度。",
+        )?;
+
+        form.group([20, 304, 521, 126], "警情卡收起时间")?;
+        form.label([35, 340, 122, 22], "无更新后收起")?;
+        let idle_seconds = form.edit(
+            [164, 336, 66, 24],
+            &styles.police_idle_seconds().to_string(),
+        )?;
+        form.label([245, 340, 250, 22], "秒（10–90）")?;
+        form.label(
+            [35, 374, 486, 44],
+            "追捕有新情报时重新计时。明确的结束通报会提前收起卡片。",
+        )?;
+        Ok(Self {
+            controls: form.controls,
+            display,
+            feed,
+            recent_lines,
+            idle_seconds,
+        })
+    }
+
+    pub fn show(&self, visible: bool) {
+        for &control in &self.controls {
+            unsafe { ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE }) };
+        }
+    }
+
+    pub fn apply(&self, styles: &mut SubtitleStyles) -> Result<()> {
+        let number =
+            |control, range: std::ops::RangeInclusive<u8>, default, error: &'static str| {
+                let text = entered(control);
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                let value = text
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|value| range.contains(value))
+                    .ok_or(error)?;
+                Ok::<_, &str>((value != default).then_some(value))
+            };
+        let recent_lines = number(
+            self.recent_lines,
+            2..=MAX_POLICE_RECENT_LINES,
+            DEFAULT_POLICE_RECENT_LINES,
+            "警频多条模式请输入 2 到 12 条。",
+        )?;
+        let idle_seconds = number(
+            self.idle_seconds,
+            POLICE_IDLE_SECONDS_RANGE,
+            DEFAULT_POLICE_IDLE_SECONDS,
+            "警情卡无更新收起时间请输入 10 到 90 秒。",
+        )?;
+        styles.police_recent_lines = recent_lines;
+        styles.police_idle_seconds = idle_seconds;
+        styles.police_feed = if current(self.feed) == 1 {
+            PoliceFeedMode::Recent
+        } else {
+            PoliceFeedMode::Latest
+        };
+        styles.police_display = match current(self.display) {
+            0 => PoliceDisplay::RadioOnly,
+            2 => PoliceDisplay::CardOnly,
+            _ => PoliceDisplay::RadioAndCard,
+        };
+        Ok(())
+    }
+
+    pub fn fill_defaults(&self, styles: &SubtitleStyles) {
+        set_text(self.recent_lines, &styles.recent_police_lines().to_string());
+        set_text(self.idle_seconds, &styles.police_idle_seconds().to_string());
     }
 }
 
@@ -625,9 +689,11 @@ impl AppearancePage {
             module,
             controls: Vec::new(),
         };
-        form.label([20, 88, 75, 22], "区域")?;
-        form.label([103, 60, 203, 22], "前缀／标题")?;
-        form.label([326, 60, 216, 22], "正文")?;
+        form.group([14, 51, 534, 251], "区域外观")?;
+        form.group([14, 312, 534, 64], "警频与警情卡的小字")?;
+        form.label([20, 93, 75, 22], "区域")?;
+        form.label([103, 71, 203, 22], "前缀／字段标签")?;
+        form.label([326, 71, 216, 22], "正文")?;
         let columns = [
             [103, 68],
             [202, 53],
@@ -641,11 +707,11 @@ impl AppearancePage {
                 .iter()
                 .zip(["颜色", "不透明度", "大小", "颜色", "不透明度", "字号"])
         {
-            form.label([column[0], 88, column[1] + 10, 22], title)?;
+            form.label([column[0], 93, column[1] + 10, 22], title)?;
         }
         let mut rows = [[0; 6]; Module::ALL.len()];
         for (i, row) in rows.iter_mut().enumerate() {
-            let y = 116 + i as i32 * 40;
+            let y = 117 + i as i32 * 38;
             form.label(
                 [20, y + 4, 78, 22],
                 ["电台", "音乐", "路人对白", "警频播报", "警情卡"][i],
@@ -656,16 +722,16 @@ impl AppearancePage {
             form.button([174, y, 23, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
             form.button([397, y, 23, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
         }
-        form.label([20, 329, 113, 22], "警频原文字号")?;
-        form.label([247, 329, 130, 22], "警情卡计时字号")?;
-        let secondary = [form.edit([142, 325, 66, 24], "")?, form.edit([397, 325, 68, 24], "")?];
+        form.label([28, 344, 113, 22], "警频原文字号")?;
+        form.label([247, 344, 130, 22], "警情卡计时字号")?;
+        let secondary = [form.edit([142, 340, 66, 24], "")?, form.edit([397, 340, 68, 24], "")?];
         form.label(
-            [20, 365, 521, 32],
-            "点「…」选色，也可输入 #RRGGBB。不透明度 0–100%。",
+            [20, 390, 521, 23],
+            "警情卡标题自动排版。点「…」选色，也可输入 #RRGGBB。",
         )?;
         form.label(
-            [20, 400, 521, 34],
-            "前缀 10–120 px，正文 16–72 px，副文 10–72 px。清空颜色或字号可恢复默认。",
+            [20, 422, 521, 26],
+            "清空颜色或字号可恢复默认。不透明度 0–100%。",
         )?;
         let mut page = Self {
             controls: form.controls,
@@ -850,6 +916,10 @@ impl Form {
 
     fn label(&mut self, bounds: [i32; 4], text: &str) -> Result<HWND> {
         self.add(w!("STATIC"), 0, bounds, 0, text)
+    }
+
+    fn group(&mut self, bounds: [i32; 4], text: &str) -> Result<HWND> {
+        self.add(w!("BUTTON"), BS_GROUPBOX as u32, bounds, 0, text)
     }
 
     fn button(&mut self, bounds: [i32; 4], id: usize, text: &str) -> Result<HWND> {
@@ -1149,12 +1219,20 @@ mod tests {
             let initial = Settings { bottom_margin: 0.125, ..Settings::default() };
             let form = Preferences::create(parent, module, &initial, &directory)?;
             let styles = StylesPage::create(parent, module, &initial, &directory)?;
-            assert_eq!(entered(styles.police_recent_lines), "6");
-            set_text(styles.police_recent_lines, "9");
-            assert_eq!(styles.values()?.recent_police_lines(), 9);
-            set_text(styles.police_recent_lines, "13");
-            assert!(styles.values().is_err());
-            set_text(styles.police_recent_lines, "6");
+            let police = PolicePage::create(parent, module, &initial.subtitle_styles)?;
+            let mut police_styles = styles.values()?;
+            assert_eq!(entered(police.recent_lines), "6");
+            assert_eq!(entered(police.idle_seconds), "25");
+            set_text(police.recent_lines, "9");
+            set_text(police.idle_seconds, "35");
+            police.apply(&mut police_styles)?;
+            assert_eq!(police_styles.recent_police_lines(), 9);
+            assert_eq!(police_styles.police_idle_seconds(), 35);
+            set_text(police.recent_lines, "13");
+            assert!(police.apply(&mut police_styles).is_err());
+            set_text(police.recent_lines, "6");
+            set_text(police.idle_seconds, "91");
+            assert!(police.apply(&mut police_styles).is_err());
             assert!(styles.spacing.into_iter().all(|input| entered(input) == "0"));
             set_text(styles.spacing[0], "4");
             assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 4);

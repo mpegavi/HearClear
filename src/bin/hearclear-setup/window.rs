@@ -1,6 +1,6 @@
 use super::{
     layout_preview::LayoutPreview,
-    preferences::{self, AppearancePage, Preferences, StylesPage},
+    preferences::{self, AppearancePage, PolicePage, Preferences, StylesPage},
     release_catalog::{Catalog, LIST_FRESHNESS},
     resources::{self, Pack},
 };
@@ -45,6 +45,7 @@ const STYLES_TAB: usize = 106;
 const POSITION_TAB: usize = 107;
 const RESET_POSITIONS: usize = 108;
 const APPEARANCE_TAB: usize = 109;
+const POLICE_TAB: usize = 110;
 const CHECKED: usize = 1;
 const COMPACT_WINDOW: [i32; 2] = [580, 580];
 const POSITION_WINDOW: [i32; 2] = [880, 725];
@@ -66,6 +67,7 @@ enum Page {
     Preferences,
     Styles,
     Appearance,
+    Police,
     Position,
     Channels,
     Downloads,
@@ -79,6 +81,8 @@ struct SetupWindow {
     styles_tab: HWND,
     appearance: AppearancePage,
     appearance_tab: HWND,
+    police: PolicePage,
+    police_tab: HWND,
     preview: LayoutPreview,
     position_tab: HWND,
     position_window: [i32; 2],
@@ -231,14 +235,16 @@ impl SetupWindow {
                 content,
             )
         };
-        let subtitles_tab = tab([20, 17, 82, 29], SUBTITLES_TAB, "字幕设置")?;
-        let styles_tab = tab([107, 17, 82, 29], STYLES_TAB, "样式与同步")?;
-        let appearance_tab = tab([194, 17, 82, 29], APPEARANCE_TAB, "配色与前缀")?;
-        let position_tab = tab([281, 17, 82, 29], POSITION_TAB, "位置预览")?;
-        let channels_tab = tab([368, 17, 82, 29], CHANNELS_TAB, "频道状态")?;
-        let downloads_tab = tab([455, 17, 86, 29], DOWNLOADS_TAB, "资源下载")?;
+        let subtitles_tab = tab([20, 17, 62, 29], SUBTITLES_TAB, "通用")?;
+        let channels_tab = tab([86, 17, 72, 29], CHANNELS_TAB, "频道状态")?;
+        let styles_tab = tab([162, 17, 74, 29], STYLES_TAB, "字体与同步")?;
+        let appearance_tab = tab([240, 17, 74, 29], APPEARANCE_TAB, "配色与字号")?;
+        let police_tab = tab([318, 17, 78, 29], POLICE_TAB, "警频与警情")?;
+        let position_tab = tab([400, 17, 69, 29], POSITION_TAB, "位置预览")?;
+        let downloads_tab = tab([473, 17, 69, 29], DOWNLOADS_TAB, "资源下载")?;
         let styles = StylesPage::create(hwnd, module, settings, &directory)?;
         let appearance = AppearancePage::create(hwnd, module, settings, &directory)?;
+        let police = PolicePage::create(hwnd, module, &settings.subtitle_styles)?;
         let form = Preferences::create(hwnd, module, settings, &directory)?;
         let position_hint = text(
             [20, 64, 512, 37],
@@ -328,6 +334,8 @@ impl SetupWindow {
             styles_tab,
             appearance,
             appearance_tab,
+            police,
+            police_tab,
             preview,
             position_tab,
             position_window: POSITION_WINDOW,
@@ -409,11 +417,14 @@ impl SetupWindow {
         self.appearance.show(page == Page::Appearance);
         if page == Page::Appearance {
             let mut styles = self.styles.preview_values();
+            let _ = self.police.apply(&mut styles);
             if self.appearance.apply(&mut styles).is_ok() {
                 let (settings, layout) = self.preferences.preview_settings(&self.directory, styles);
                 self.appearance.fill(&settings, layout.as_ref());
             }
         }
+        preferences::set_checked(self.police_tab, page == Page::Police);
+        self.police.show(page == Page::Police);
         preferences::set_checked(self.position_tab, page == Page::Position);
         let show =
             |hwnd, visible| unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
@@ -422,10 +433,11 @@ impl SetupWindow {
                 .styles
                 .values()
                 .unwrap_or_else(|_| self.styles.preview_values());
+            let _ = self.police.apply(&mut styles);
             if let Err(error) = self.appearance.apply(&mut styles) {
                 set_text(
                     self.preferences_status,
-                    &format!("请检查「配色与前缀」。{error}"),
+                    &format!("请检查「配色与字号」。{error}"),
                 );
             }
             let (settings, layout) = self.preferences.preview_settings(&self.directory, styles);
@@ -704,6 +716,7 @@ impl SetupWindow {
             police,
         };
         let styles = self.styles.values().and_then(|mut styles| {
+            self.police.apply(&mut styles)?;
             self.appearance.apply(&mut styles)?;
             self.preview.apply_layout(&mut styles);
             let mut channel_hotkeys = [None; Channel::ALL.len()];
@@ -721,6 +734,7 @@ impl SetupWindow {
         match styles {
             Ok(settings) => {
                 self.styles.remember_saved_values(&settings.subtitle_styles);
+                self.police.fill_defaults(&settings.subtitle_styles);
                 self.resource_dir = settings.resource_root(&self.directory);
                 self.language.clone_from(&settings.language);
                 let layout = settings
@@ -845,6 +859,7 @@ impl SetupWindow {
             self.subtitles_tab,
             self.styles_tab,
             self.appearance_tab,
+            self.police_tab,
             self.position_tab,
             self.channels_tab,
             self.downloads_tab,
@@ -925,6 +940,7 @@ unsafe extern "system" fn window_proc(
                         (SUBTITLES_TAB, BN_CLICKED) => state.show_page(Page::Preferences),
                         (STYLES_TAB, BN_CLICKED) => state.show_page(Page::Styles),
                         (APPEARANCE_TAB, BN_CLICKED) => state.show_page(Page::Appearance),
+                        (POLICE_TAB, BN_CLICKED) => state.show_page(Page::Police),
                         (
                             id @ preferences::FIRST_COLOR_PICKER..=preferences::LAST_COLOR_PICKER,
                             BN_CLICKED,

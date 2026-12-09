@@ -134,7 +134,7 @@ impl HudPanel {
             .map_or_else(
                 || match module {
                     Module::Lyrics => font_size * 5 / 3,
-                    Module::PoliceStatus => font_size,
+                    Module::PoliceStatus => font_size * 3 / 4,
                     _ => font_size * 4 / 5,
                 },
                 |size| (f64::from(size) * height_scale).round() as i32,
