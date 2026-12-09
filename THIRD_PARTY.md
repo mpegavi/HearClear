@@ -1,0 +1,9 @@
+# 第三方源码与格式
+
+频谱地标检测器参考 Veyra-LocalizationPlus 的 GameSub 实现，包括其中的 audfprint 峰值筛选、峰值配对和哈希编码。GameSub 的相关参考实现采用 GPL-3.0，audfprint 的 MIT 版权和许可证见 [audfprint-MIT.txt](licenses/audfprint-MIT.txt)。
+
+DelusionFix / LARP 源码用于核对原生 Mod 的 DLL 加载方式，GHST Trainer 用于核对 Windows 透明覆盖窗口的用法。HearClear 使用 Windows API 绘制覆盖层和采集游戏音频。
+
+HUD 布局的文件格式、基准尺寸与坐标换算参考 Veyra-LocalizationPlus 的布局编辑器、`VideoOverlayLayer.qml` 和 `GameSubCaption.qml`。Mod 可直接读取原版编辑器导出的布局。
+
+警频 DCT 模板的解码、元数据读取和识别流程参考 Veyra-LocalizationPlus。字幕与指纹库由安装器从上游发布页下载，版权归原权利人。

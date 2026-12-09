@@ -1,0 +1,351 @@
+//! Read and correlate the upstream police DCT waveform bank.
+
+use crate::{library::read_json, Result};
+use flate2::read::ZlibDecoder;
+use serde::Deserialize;
+use std::{
+    collections::VecDeque,
+    f32::consts::PI,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    sync::Arc,
+};
+
+const RATE: usize = 11025;
+const HEADER: usize = 20;
+const RADIUS: usize = RATE * 75 / 1000;
+
+#[derive(Deserialize)]
+struct Manifest {
+    format: String,
+    filter: String,
+    rate: usize,
+    resource_id: String,
+    audio_revision: String,
+    fingerprint: String,
+    max_track: usize,
+    packet_bytes: u64,
+}
+
+pub struct Bank {
+    entries: Vec<u8>,
+    packets: File,
+    packet_bytes: u64,
+    full_basis: Vec<f32>,
+    sparse_basis: Vec<f32>,
+    cache: VecDeque<(i64, Arc<[f32]>)>,
+}
+
+impl Bank {
+    pub fn open(path: &Path, resource_id: &str, revision: &str, fingerprint: &str) -> Result<Self> {
+        let manifest: Manifest = read_json(path)?;
+        if manifest.format != "police-dct-templates-v1"
+            || manifest.filter != "butter4-300-3500-causal-emphasis09-v1"
+            || manifest.rate != RATE
+            || manifest.resource_id != resource_id
+            || manifest.audio_revision != revision
+            || crate::library::signature_values(&manifest.fingerprint)?
+                != crate::library::signature_values(fingerprint)?
+            || manifest.max_track > 4_000_000
+        {
+            return Err("Waveform bank differs from the police database".into());
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .and_then(|s| s.strip_suffix(".templates.json"))
+            .ok_or("Expected a *.templates.json waveform bank")?;
+        let mut index = File::open(path.with_file_name(format!("{name}.entries.npy")))?;
+        let entries = read_entries(&mut index, manifest.max_track + 1)?;
+        let packets = File::open(path.with_file_name(format!("{name}.packets.bin")))?;
+        if packets.metadata()?.len() != manifest.packet_bytes {
+            return Err("Incomplete waveform packets".into());
+        }
+        Ok(Self {
+            entries,
+            packets,
+            packet_bytes: manifest.packet_bytes,
+            full_basis: basis(176),
+            sparse_basis: basis(352),
+            cache: VecDeque::new(),
+        })
+    }
+
+    pub fn reference(&mut self, track: i64, duration: f64) -> Result<Option<Arc<[f32]>>> {
+        if let Some(position) = self.cache.iter().position(|(id, _)| *id == track) {
+            if let Some(item) = self.cache.remove(position) {
+                let pcm = Arc::clone(&item.1);
+                self.cache.push_back(item);
+                return Ok(Some(pcm));
+            }
+        }
+        let at = usize::try_from(track)?
+            .checked_mul(12)
+            .ok_or("Waveform entry overflow")?;
+        let Some(entry) = self.entries.get(at..at + 12) else {
+            return Ok(None);
+        };
+        let offset = u64::from_le_bytes(entry[..8].try_into()?);
+        let length = u32::from_le_bytes(entry[8..].try_into()?) as usize;
+        if length == 0 {
+            return Ok(None);
+        }
+        if !(HEADER..=256 * 1024).contains(&length)
+            || offset
+                .checked_add(length as u64)
+                .is_none_or(|end| end > self.packet_bytes)
+        {
+            return Err("Invalid waveform packet extent".into());
+        }
+        let mut packet = vec![0; length];
+        self.packets.seek(SeekFrom::Start(offset))?;
+        self.packets.read_exact(&mut packet)?;
+        let maximum = ((duration + 1.0).min(60.0) * RATE as f64).ceil() as usize;
+        let pcm = Arc::<[f32]>::from(self.decode(&packet, maximum)?);
+        self.cache.push_back((track, Arc::clone(&pcm)));
+        if self.cache.len() > 24 {
+            self.cache.pop_front();
+        }
+        Ok(Some(pcm))
+    }
+
+    fn decode(&self, packet: &[u8], max_samples: usize) -> Result<Vec<f32>> {
+        let u16_at = |at| u16::from_le_bytes([packet[at], packet[at + 1]]) as usize;
+        let u32_at = |at| {
+            u32::from_le_bytes([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]])
+                as usize
+        };
+        let width = u16_at(6);
+        let samples = u32_at(8);
+        let blocks = u32_at(12);
+        let keep = u16_at(16);
+        let expected = if samples < 2 * RATE {
+            (176, 176)
+        } else {
+            (352, 2)
+        };
+        if &packet[..6] != b"WVT1\x00\x04"
+            || u16_at(18) != 4
+            || samples == 0
+            || samples > max_samples
+            || (width, keep) != expected
+            || blocks != samples.div_ceil(width)
+        {
+            return Err("Unsupported waveform packet header".into());
+        }
+        let position_bytes = if keep == width {
+            0
+        } else {
+            (blocks * keep * 9).div_ceil(8)
+        };
+        let size = 4 * blocks + position_bytes + (blocks * keep).div_ceil(2);
+        let mut inflater = ZlibDecoder::new(&packet[HEADER..]);
+        let mut payload = Vec::with_capacity(size);
+        (&mut inflater)
+            .take(size as u64 + 1)
+            .read_to_end(&mut payload)?;
+        if payload.len() != size || inflater.total_in() != (packet.len() - HEADER) as u64 {
+            return Err("Invalid waveform packet payload".into());
+        }
+        let positions = &payload[4 * blocks..4 * blocks + position_bytes];
+        let values = &payload[4 * blocks + position_bytes..];
+        let basis = if width == 176 {
+            &self.full_basis
+        } else {
+            &self.sparse_basis
+        };
+        let mut pcm = vec![0.0; blocks * width];
+        for (block, output) in pcm.chunks_exact_mut(width).enumerate() {
+            let start = 2 * (blocks + block);
+            let scale = half(u16::from_le_bytes(payload[start..start + 2].try_into()?));
+            if !scale.is_finite() || scale < 0.0 {
+                return Err("Invalid waveform coefficient scale".into());
+            }
+            let mut previous = None;
+            for i in 0..keep {
+                let row = block * keep + i;
+                let index = if keep == width {
+                    i
+                } else {
+                    packed(positions, row, 9)
+                };
+                let value = packed(values, row, 4);
+                if index >= width || value > 14 || previous.is_some_and(|old| old >= index) {
+                    return Err("Invalid waveform coefficient".into());
+                }
+                previous = Some(index);
+                let strength = (value as f32 - 7.0) * scale;
+                for (sample, coefficient) in output.iter_mut().zip(&basis[index * width..][..width])
+                {
+                    *sample += strength * coefficient;
+                }
+            }
+        }
+        pcm.truncate(samples);
+        Ok(pcm)
+    }
+}
+
+fn read_entries(file: &mut File, tracks: usize) -> Result<Vec<u8>> {
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)?;
+    if &magic[..6] != b"\x93NUMPY" {
+        return Err("Invalid waveform entry index".into());
+    }
+    let len = match magic[6] {
+        1 => {
+            let mut size = [0; 2];
+            file.read_exact(&mut size)?;
+            u16::from_le_bytes(size) as usize
+        }
+        2 | 3 => {
+            let mut size = [0; 4];
+            file.read_exact(&mut size)?;
+            u32::from_le_bytes(size) as usize
+        }
+        _ => return Err("Unknown waveform index version".into()),
+    };
+    if len > 16_384 {
+        return Err("Oversized waveform index header".into());
+    }
+    let mut header = vec![0; len];
+    file.read_exact(&mut header)?;
+    let header = std::str::from_utf8(&header)?;
+    if !header.contains("[('offset', '<u8'), ('bytes', '<u4')]")
+        || !header.contains("'fortran_order': False")
+        || !header.contains(&format!("'shape': ({tracks},)"))
+        || file.metadata()?.len() != file.stream_position()? + (tracks * 12) as u64
+    {
+        return Err("Incompatible waveform entry layout".into());
+    }
+    let mut entries = vec![0; tracks * 12];
+    file.read_exact(&mut entries)?;
+    Ok(entries)
+}
+
+fn packed(bytes: &[u8], index: usize, bits: usize) -> usize {
+    let start = index * bits;
+    let at = start / 8;
+    let pair = usize::from(bytes[at]) | (usize::from(*bytes.get(at + 1).unwrap_or(&0)) << 8);
+    (pair >> (start % 8)) & ((1 << bits) - 1)
+}
+
+fn half(raw: u16) -> f32 {
+    let mantissa = f32::from(raw & 0x03ff);
+    let value = match (raw >> 10) & 31 {
+        0 => mantissa * 2f32.powi(-24),
+        31 => f32::NAN,
+        exp => (1.0 + mantissa / 1024.0) * 2f32.powi(i32::from(exp) - 15),
+    };
+    if raw & 0x8000 == 0 {
+        value
+    } else {
+        -value
+    }
+}
+
+fn basis(width: usize) -> Vec<f32> {
+    let count = width as f32;
+    (0..width)
+        .flat_map(|k| {
+            let scale = (if k == 0 { 1.0 } else { 2.0 } / count).sqrt();
+            (0..width).map(move |i| scale * (PI * (i as f32 + 0.5) * k as f32 / count).cos())
+        })
+        .collect()
+}
+
+pub fn filter(samples: &[f32]) -> Vec<f32> {
+    // Fourth-order Butterworth bandpass at 300–3500 Hz (11,025 Hz), then
+    // x[n] - 0.9*x[n-1]. The bank already applies this to its references.
+    const SOS: [[f64; 5]; 4] = [
+        [
+            0.150497297140391,
+            0.300994594280782,
+            0.150497297140391,
+            0.350344857770329,
+            0.078445579863542,
+        ],
+        [1.0, 2.0, 1.0, 0.607062040493311, 0.517717026338521],
+        [1.0, -2.0, 1.0, -1.679530365584260, 0.709937165646312],
+        [1.0, -2.0, 1.0, -1.858918522518850, 0.887182671206708],
+    ];
+    let mut state = [[0.0; 2]; 4];
+    let mut previous = 0.0;
+    samples
+        .iter()
+        .map(|&sample| {
+            let mut x = f64::from(sample);
+            for ([b0, b1, b2, a1, a2], [d1, d2]) in SOS.into_iter().zip(&mut state) {
+                let y = b0 * x + *d1;
+                *d1 = b1 * x - a1 * y + *d2;
+                *d2 = b2 * x - a2 * y;
+                x = y;
+            }
+            let result = (x - 0.9 * previous) as f32;
+            previous = x;
+            result
+        })
+        .collect()
+}
+
+pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<f64> {
+    let nominal_start = query.len() as isize - (position * RATE as f64).round() as isize;
+    let r = RADIUS as isize;
+    let first = (r - nominal_start).max(0) as usize;
+    let last = (query.len() as isize - r - nominal_start).max(0) as usize;
+    let last = last.min(reference.len());
+    let span = last.checked_sub(first)?;
+    let short = reference.len() < 2 * RATE;
+    let minimum = if short {
+        0.30f64.max(0.68 * reference.len() as f64 / RATE as f64)
+    } else {
+        1.0
+    };
+    if span < (minimum * RATE as f64).round() as usize {
+        return None;
+    }
+    let start = (nominal_start + first as isize) as usize;
+    let segment = &reference[first..last];
+    let compare = |lag: isize, stride| {
+        let begin = (start as isize + lag) as usize;
+        normalized(&query[begin..begin + span], segment, stride, 0)
+    };
+    let (best, _) = (-r..=r)
+        .step_by(2)
+        .map(|lag| (lag, compare(lag, 6)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (lag, score) = ((best - 2).max(-r)..=(best + 2).min(r))
+        .map(|lag| (lag, compare(lag, 2)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if score < if short { 0.55 } else { 0.23 } {
+        return None;
+    }
+    let begin = (start as isize + lag) as usize;
+    let aligned = &query[begin..begin + span];
+    let mut decoys = [0.23, 0.41, 0.67, 0.89].map(|seconds| {
+        let shift = ((RATE as f64 * seconds).round() as usize) % span;
+        normalized(aligned, segment, 2, shift)
+    });
+    decoys.sort_by(f32::total_cmp);
+    let floor = ((decoys[1] + decoys[2]) * 0.5).max(0.015);
+    if score < floor * if short { 4.0 } else { 3.0 } {
+        return None;
+    }
+    Some(position - lag as f64 / RATE as f64)
+}
+
+fn normalized(a: &[f32], b: &[f32], stride: usize, shift: usize) -> f32 {
+    let mut dot = 0.0;
+    let mut power_a = 0.0;
+    let mut power_b = 0.0;
+    let wrap = b.len() - shift;
+    for i in (0..a.len()).step_by(stride) {
+        let x = a[i];
+        let y = b[if i < wrap { i + shift } else { i - wrap }];
+        dot += x * y;
+        power_a += x * x;
+        power_b += y * y;
+    }
+    dot.abs() / (power_a * power_b).max(1e-20).sqrt()
+}

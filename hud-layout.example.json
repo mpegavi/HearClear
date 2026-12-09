@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "modules": {
+    "dialogue": { "x": 0.28, "y": 0.60, "scale": 1, "width": 1 },
+    "npc": { "x": 0.25, "y": 0.755, "scale": 1, "width": 1 },
+    "lyrics": { "x": 0.77, "y": 0.23, "scale": 1 },
+    "policeStatus": { "x": 0.025, "y": 0.415, "scale": 1 },
+    "policeRadio": { "x": 0.38, "y": 0.10, "scale": 1 }
+  }
+}

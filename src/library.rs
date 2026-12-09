@@ -1,0 +1,455 @@
+use crate::{
+    compact::Compact,
+    radio::{Channel, Cue, EngineConfig},
+    sqlite::Db,
+    Result,
+};
+use serde::{de::DeserializeOwned, Deserialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub id: String,
+    pub duration: f64,
+}
+
+enum Postings {
+    Sqlite,
+    Compact(Compact),
+}
+
+pub struct Library {
+    database: Db,
+    subtitles: Option<Db>,
+    postings: Postings,
+    pub tracks: HashMap<i64, Track>,
+    pub config: EngineConfig,
+    pub waveform_path: Option<PathBuf>,
+    pub police_metadata_path: Option<PathBuf>,
+    police_aliases: bool,
+    preferred_subtitle: bool,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    version: u32,
+    resources: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct Resource {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    #[serde(default = "landmark")]
+    backend: String,
+    database: PathBuf,
+    subtitles: Option<SubtitlePaths>,
+    config: Option<ConfigSource>,
+    index: Option<PathBuf>,
+    templates: Option<PathBuf>,
+    police_metadata: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SubtitlePaths {
+    Single(PathBuf),
+    Languages(BTreeMap<String, PathBuf>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ConfigSource {
+    Path(PathBuf),
+    Inline(EngineConfig),
+}
+
+fn enabled() -> bool {
+    true
+}
+fn landmark() -> String {
+    "landmark".into()
+}
+
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let content =
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    serde_json::from_str(content.trim_start_matches('\u{feff}'))
+        .map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+fn resource_root(root: &Path, channel: Channel) -> Result<PathBuf> {
+    let installed = root.join(channel.install_dir());
+    if channel != Channel::Radio && installed.join("resources.json").try_exists()? {
+        return Ok(installed);
+    }
+    Ok(root.to_path_buf())
+}
+
+/// Check declarations and presence without opening large indexes.
+pub fn resource_present(root: &Path, channel: Channel) -> Result<bool> {
+    let root = resource_root(root, channel)?;
+    let path = root.join("resources.json");
+    if path.try_exists()? {
+        let manifest: Manifest = read_json(&path)?;
+        if manifest.version != 1 {
+            return Err("Unsupported resource manifest".into());
+        }
+        let mut entries = manifest
+            .resources
+            .into_iter()
+            .filter(|row| row["id"].as_str() == Some(channel.id()));
+        if let Some(row) = entries.next() {
+            let entry: Resource = serde_json::from_value(row)?;
+            if entries.next().is_some() || !root.join(entry.database).is_file() {
+                return Err("Missing database or duplicate resource entry".into());
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(channel == Channel::Radio
+        && [
+            "Radio_library_CHS.sqlite",
+            "Radio_library_CHT.sqlite",
+            "library.sqlite",
+        ]
+        .iter()
+        .any(|name| root.join(name).is_file()))
+}
+
+impl Library {
+    pub fn open(root: &Path, language: &str, channel: Channel) -> Result<Self> {
+        let root = resource_root(root, channel)?;
+        let id = channel.id();
+        let mut waveform_path = None;
+        let mut police_metadata_path = None;
+        let manifest_path = root.join("resources.json");
+        let (database_path, subtitles_path, index, config) = if manifest_path.try_exists()? {
+            let manifest: Manifest = read_json(&manifest_path)?;
+            if manifest.version != 1 {
+                return Err("Expected GameSub resource manifest version 1".into());
+            }
+            let mut resources = manifest.resources.into_iter().filter(|resource| {
+                resource.get("id").and_then(serde_json::Value::as_str) == Some(id)
+            });
+            let entry: Resource = serde_json::from_value(
+                resources
+                    .next()
+                    .ok_or_else(|| format!("No {id} resource in {}", manifest_path.display()))?,
+            )?;
+            if resources.next().is_some() || !entry.enabled {
+                return Err(format!("Expected one enabled {id} resource").into());
+            }
+            if channel == Channel::Police {
+                waveform_path = entry.templates.map(|path| root.join(path));
+                police_metadata_path = entry.police_metadata.map(|path| root.join(path));
+            }
+            let index = match entry.backend.as_str() {
+                "landmark" => None,
+                backend
+                    if backend == "compact"
+                        || (backend == "police_unified" && channel == Channel::Police) =>
+                {
+                    Some(root.join(entry.index.ok_or("Compact index path missing")?))
+                }
+                _ => return Err(format!("Unsupported {id} backend {}", entry.backend).into()),
+            };
+            let subtitles = match entry.subtitles {
+                None => None,
+                Some(SubtitlePaths::Single(path)) => Some(root.join(path)),
+                Some(SubtitlePaths::Languages(paths)) => Some(
+                    root.join(
+                        paths
+                            .get(language)
+                            .or_else(|| paths.get("default"))
+                            .ok_or("Subtitle language missing")?,
+                    ),
+                ),
+            };
+            let config = match entry.config {
+                Some(ConfigSource::Path(path)) => read_json(&root.join(path))?,
+                Some(ConfigSource::Inline(config)) => config,
+                None => EngineConfig::default(),
+            };
+            (root.join(entry.database), subtitles, index, config)
+        } else if channel == Channel::Radio {
+            let names = if language == "zh-Hant" {
+                [
+                    "Radio_library_CHT.sqlite",
+                    "library.sqlite",
+                    "Radio_library_CHS.sqlite",
+                ]
+            } else {
+                [
+                    "Radio_library_CHS.sqlite",
+                    "library.sqlite",
+                    "Radio_library_CHT.sqlite",
+                ]
+            };
+            let mut database = None;
+            for name in names {
+                let path = root.join(name);
+                if path.try_exists()? {
+                    database = Some(path);
+                    break;
+                }
+            }
+            let config_path = root.join("engine.json");
+            let config = if config_path.try_exists()? {
+                read_json(&config_path)?
+            } else {
+                EngineConfig::default()
+            };
+            (
+                database
+                    .ok_or_else(|| format!("No GameSub radio database in {}", root.display()))?,
+                None,
+                None,
+                config,
+            )
+        } else {
+            return Err(format!("No {id} resource in {}", root.display()).into());
+        };
+        config.validate()?;
+        let database = Db::open(&database_path)?;
+        database.prepare("PRAGMA cache_size=-8192")?.step()?;
+        let signature =
+            metadata(&database, "fingerprint")?.ok_or("Missing fingerprint signature")?;
+        let expected = [1.0, f64::from(config.rate), config.density, 512.0, 256.0];
+        if signature_values(&signature)? != expected {
+            return Err(
+                format!("{id} fingerprint signature differs from engine configuration").into(),
+            );
+        }
+
+        let postings = if let Some(path) = index {
+            Postings::Compact(Compact::open(
+                &path,
+                &database_path,
+                &database,
+                &signature,
+                config.max_postings,
+            )?)
+        } else {
+            database.prepare("SELECT n,t FROM fp WHERE h=?1 LIMIT ?2")?;
+            Postings::Sqlite
+        };
+        let subtitles = if let Some(path) = subtitles_path {
+            let subtitles = Db::open(&path)?;
+            for key in ["resource_id", "audio_revision"] {
+                let expected = metadata(&database, key)?;
+                if expected.is_none() || expected != metadata(&subtitles, key)? {
+                    return Err(format!(
+                        "{} differs from the {id} database ({key})",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+            subtitles.prepare(
+                "SELECT a,b,src,zh,speaker FROM subtitle_cue WHERE audio_id=?1 ORDER BY a",
+            )?;
+            Some(subtitles)
+        } else {
+            database.prepare("SELECT a,b,src,zh,speaker FROM cue WHERE n=?1 ORDER BY a")?;
+            None
+        };
+
+        let mut tracks = HashMap::new();
+        let police_aliases = channel == Channel::Police
+            && metadata(&database, "reference_identity")?.as_deref()
+                == Some("police-unified-source-variants-v1");
+        let track_query = if police_aliases {
+            "SELECT t.n,r.canonical_source_id,t.duration FROM tracks t JOIN reference_sources r ON t.n=r.n"
+        } else {
+            "SELECT n,id,duration FROM tracks"
+        };
+        {
+            let mut rows = database.prepare(track_query)?;
+            while rows.step()? {
+                let audio_id = rows.text(1);
+                let duration = rows.real(2);
+                if audio_id.is_empty() || !duration.is_finite() || duration <= 0.0 {
+                    if channel == Channel::Radio {
+                        return Err("Invalid track in radio database".into());
+                    }
+                    continue;
+                }
+                tracks.insert(
+                    rows.integer(0),
+                    Track {
+                        id: audio_id,
+                        duration,
+                    },
+                );
+            }
+        }
+        if tracks.is_empty() {
+            return Err(format!("Empty GameSub {id} database").into());
+        }
+        let preferred_subtitle = match &subtitles {
+            Some(db) if police_aliases => db.table_exists("subtitle_sources")?,
+            _ => false,
+        };
+        Ok(Self {
+            database,
+            subtitles,
+            postings,
+            tracks,
+            config,
+            waveform_path,
+            police_metadata_path,
+            police_aliases,
+            preferred_subtitle,
+        })
+    }
+
+    pub fn postings(&mut self, hash: u32, output: &mut Vec<(i64, i64)>) -> Result<()> {
+        output.clear();
+        match &mut self.postings {
+            Postings::Compact(index) => index.lookup(hash, self.config.max_postings, output),
+            Postings::Sqlite => {
+                let mut rows = self
+                    .database
+                    .prepare("SELECT n,t FROM fp WHERE h=?1 LIMIT ?2")?;
+                rows.integer_arg(1, i64::from(hash))?;
+                rows.integer_arg(2, self.config.max_postings as i64 + 1)?;
+                while rows.step()? {
+                    let frame = rows.integer(1);
+                    if !((0..=i64::from(u32::MAX)).contains(&frame)) {
+                        return Err("Invalid radio posting frame".into());
+                    }
+                    output.push((rows.integer(0), frame));
+                }
+                if output.len() > self.config.max_postings {
+                    output.clear();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn cues(&self, track: i64) -> Result<Vec<Cue>> {
+        let Some(subtitles) = &self.subtitles else {
+            let mut rows = self
+                .database
+                .prepare("SELECT a,b,src,zh,speaker FROM cue WHERE n=?1 ORDER BY a")?;
+            rows.integer_arg(1, track)?;
+            return read_cues(rows);
+        };
+        let read = |audio_id: &str| {
+            let mut rows = subtitles.prepare(
+                "SELECT a,b,src,zh,speaker FROM subtitle_cue WHERE audio_id=?1 ORDER BY a",
+            )?;
+            rows.text_arg(1, audio_id)?;
+            read_cues(rows)
+        };
+        let audio_id = &self.tracks[&track].id;
+        if self.preferred_subtitle {
+            let mut rows = subtitles.prepare(
+                "SELECT source_asset_id FROM subtitle_sources WHERE canonical_source_id=?1",
+            )?;
+            rows.text_arg(1, audio_id)?;
+            if rows.step()? {
+                let preferred = rows.text(0);
+                if self.aliases(audio_id)?.contains(&preferred) {
+                    return read(&preferred);
+                }
+            }
+        }
+        let canonical = read(audio_id)?;
+        if !self.police_aliases || !canonical.is_empty() {
+            return Ok(canonical);
+        }
+        let mut selected = Vec::new();
+        for alias in self.aliases(audio_id)?.iter().skip(1) {
+            let cues = read(alias)?;
+            if !cues.is_empty() {
+                if !selected.is_empty() && selected != cues {
+                    return Ok(Vec::new());
+                }
+                selected = cues;
+            }
+        }
+        Ok(selected)
+    }
+
+    pub fn track_title(&self, track: i64) -> Result<(String, String)> {
+        let mut row = self
+            .database
+            .prepare("SELECT title,info FROM tracks WHERE n=?1")?;
+        row.integer_arg(1, track)?;
+        if !row.step()? {
+            return Ok((String::new(), String::new()));
+        }
+        let info = serde_json::from_str::<serde_json::Value>(&row.text(1)).unwrap_or_default();
+        let title = info["display_title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| info["title"].as_str())
+            .map(String::from)
+            .unwrap_or_else(|| row.text(0));
+        let artist = info["artist"].as_str().unwrap_or_default().to_string();
+        Ok((title, artist))
+    }
+
+    pub fn aliases(&self, audio_id: &str) -> Result<Vec<String>> {
+        let mut ids = vec![audio_id.to_string()];
+        if self.police_aliases {
+            let mut rows = self.database.prepare("SELECT source_asset_id FROM source_aliases WHERE canonical_source_id=?1 ORDER BY source_asset_id")?;
+            rows.text_arg(1, audio_id)?;
+            while rows.step()? {
+                let id = rows.text(0);
+                if id != audio_id {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn waveform_binding(&self) -> Result<(String, String, String)> {
+        let field = |key| -> Result<String> {
+            metadata(&self.database, key)?
+                .ok_or_else(|| format!("Missing waveform binding {key}").into())
+        };
+        Ok((
+            field("resource_id")?,
+            field("audio_revision")?,
+            field("fingerprint")?,
+        ))
+    }
+}
+
+fn read_cues(mut rows: crate::sqlite::Statement<'_>) -> Result<Vec<Cue>> {
+    let mut cues = Vec::new();
+    while rows.step()? {
+        let start = rows.real(0);
+        let end = rows.real(1);
+        if start >= 0.0 && end.is_finite() && end > start {
+            cues.push(Cue {
+                start,
+                end,
+                source: rows.text(2),
+                translation: rows.text(3),
+                speaker: rows.text(4),
+            });
+        }
+    }
+    Ok(cues)
+}
+
+pub fn metadata(db: &Db, key: &str) -> Result<Option<String>> {
+    let mut row = db.prepare("SELECT value FROM meta WHERE key=?1")?;
+    row.text_arg(1, key)?;
+    Ok(row.step()?.then(|| row.text(0)))
+}
+
+pub fn signature_values(signature: &str) -> Result<[f64; 5]> {
+    Ok(serde_json::from_str(signature)?)
+}

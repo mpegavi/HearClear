@@ -1,0 +1,368 @@
+//! Rebuild the flat police archive resources using the upstream distribution recipe.
+
+use crate::{
+    compact::{Npy, HASHES},
+    library::read_json,
+    Result,
+};
+use flate2::read::ZlibDecoder;
+use memmap2::{Mmap, MmapMut};
+use ruzstd::decoding::StreamingDecoder;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, BufWriter, Read, Write},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const TRACK_BLOCK: usize = 256;
+const PREFIX: &str = "police/unified.";
+const HASH_BITS: u32 = 20;
+const SQLITES: [&str; 3] = [
+    "police/unified.tracks.sqlite",
+    "police/unified.subtitles.zh-Hans.sqlite",
+    "police/police-metadata.sqlite",
+];
+const POSTINGS: [&str; 7] = [
+    "track-postings.index.json",
+    "track-postings.offsets.npy",
+    "track-postings.packed.npy",
+    "postings.index.json",
+    "postings.counts.npy",
+    "postings.offsets.npy",
+    "postings.packed.npy",
+];
+
+#[derive(Deserialize)]
+struct FileSpec {
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct Recipe {
+    version: u32,
+    block_tracks: usize,
+    postings: BTreeMap<String, PostingSpec>,
+    sqlite: BTreeMap<String, SqliteSpec>,
+    manifest: FileSpec,
+}
+
+#[derive(Deserialize)]
+struct PostingSpec {
+    blob: FileSpec,
+    files: BTreeMap<String, FileSpec>,
+}
+
+#[derive(Deserialize)]
+struct SqliteSpec {
+    blob: FileSpec,
+    file: FileSpec,
+}
+
+#[derive(Deserialize)]
+struct CandidateMeta {
+    cap: u32,
+    frame_bits: u32,
+    source_rows: usize,
+    stored_rows: usize,
+    full_postings: bool,
+}
+
+/// Restore in the installer's private staging directory. Publish the finished
+/// directory only after this returns successfully.
+pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String)) -> Result<()> {
+    let payload = root.join(".distribution");
+    let recipe_file = payload.join("recipe.json");
+    let raw = fs::read(&recipe_file)?;
+    let expected_token = format!("{:x}\n", Sha256::digest(&raw));
+    if fs::read(root.join("prepare-needed.txt"))? != expected_token.as_bytes() {
+        return Err("Police preparation recipe checksum differs".into());
+    }
+    let recipe: Recipe = serde_json::from_slice(&raw)?;
+    let postings = recipe
+        .postings
+        .get(PREFIX)
+        .ok_or("Police index recipe is missing")?;
+    if recipe.version != 1
+        || recipe.block_tracks != TRACK_BLOCK
+        || recipe.postings.len() != 1
+        || recipe.sqlite.len() != SQLITES.len()
+        || postings.files.len() != POSTINGS.len()
+        || POSTINGS
+            .iter()
+            .any(|name| !postings.files.contains_key(*name))
+    {
+        return Err("Unsupported police distribution recipe".into());
+    }
+
+    for name in SQLITES {
+        status(format!(
+            "正在还原警频数据库 · {}",
+            name.rsplit('/').next().unwrap_or(name)
+        ));
+        let spec = recipe
+            .sqlite
+            .get(name)
+            .ok_or("Required police database not listed")?;
+        let compressed = payload.join(format!("{name}.zst"));
+        verify_file(&compressed, &spec.blob, cancel)?;
+        let input = BufReader::new(File::open(compressed)?);
+        let decoder = StreamingDecoder::new(input).map_err(|error| error.to_string())?;
+        let mut output = BufWriter::new(File::create(root.join(name))?);
+        let written = copy_cancelled(decoder.take(spec.file.bytes + 1), &mut output, cancel)?;
+        output.flush()?;
+        if written != spec.file.bytes {
+            return Err(format!("Wrong size for police database {name}").into());
+        }
+        verify_file(&root.join(name), &spec.file, cancel)?;
+    }
+
+    status("正在重建警频音频指纹索引…".into());
+    for name in [POSTINGS[0], POSTINGS[1], POSTINGS[3]] {
+        let path = payload.join(format!("{PREFIX}{name}"));
+        verify_file(&path, &postings.files[name], cancel)?;
+        fs::copy(path, root.join(format!("{PREFIX}{name}")))?;
+    }
+    let blob = payload.join(format!("{PREFIX}track-postings.delta.zlib"));
+    verify_file(&blob, &postings.blob, cancel)?;
+    rebuild_indexes(root, &blob, cancel)?;
+    for name in [POSTINGS[2], POSTINGS[4], POSTINGS[5], POSTINGS[6]] {
+        verify_file(
+            &root.join(format!("{PREFIX}{name}")),
+            &postings.files[name],
+            cancel,
+        )?;
+    }
+    let manifest = payload.join("resources.json");
+    verify_file(&manifest, &recipe.manifest, cancel)?;
+    Ok(())
+}
+
+fn rebuild_indexes(root: &Path, blob: &Path, cancel: &AtomicBool) -> Result<()> {
+    let meta: CandidateMeta = read_json(&root.join(format!("{PREFIX}{}", POSTINGS[3])))?;
+    let offsets = Npy::open(&root.join(format!("{PREFIX}{}", POSTINGS[1])), &[4])?;
+    let len = usize::try_from(offsets.len)?;
+    let offsets = offsets.read_all(len)?;
+    if !(1..=12).contains(&meta.frame_bits)
+        || meta.cap == 0
+        || offsets.len() < 2
+        || offsets[0] != 0
+        || offsets.last().copied() != Some(meta.source_rows as u64)
+        || offsets.windows(2).any(|pair| pair[0] > pair[1])
+        || offsets.len() - 2 > (u32::MAX >> meta.frame_bits) as usize
+    {
+        return Err("Invalid police track offsets".into());
+    }
+    let track_path = root.join(format!("{PREFIX}{}", POSTINGS[2]));
+    let mut track = BufWriter::new(File::create(&track_path)?);
+    let track_header = write_header(&mut track, 4, meta.source_rows)?;
+    let mut counts = vec![0u32; HASHES];
+    {
+        let mut source = BufReader::new(File::open(blob)?);
+        let mut compressed = Vec::new();
+        let mut decoded = Vec::new();
+        let mut block = Vec::new();
+        for tracks in (0..offsets.len() - 1).step_by(TRACK_BLOCK) {
+            check_cancel(cancel)?;
+            let end = (tracks + TRACK_BLOCK).min(offsets.len() - 1);
+            let start = offsets[tracks] as usize;
+            let rows = offsets[end] as usize - start;
+            let expected = rows.checked_mul(4).ok_or("Police block is too large")?;
+            let mut size = [0; 4];
+            source.read_exact(&mut size)?;
+            let size = u32::from_le_bytes(size) as usize;
+            if size == 0 || size > expected + expected / 100 + 1024 {
+                return Err("Invalid police compressed block size".into());
+            }
+            compressed.resize(size, 0);
+            source.read_exact(&mut compressed)?;
+            decoded.clear();
+            let mut decoder = ZlibDecoder::new(compressed.as_slice());
+            (&mut decoder)
+                .take((expected + 1) as u64)
+                .read_to_end(&mut decoded)?;
+            if decoded.len() != expected || decoder.total_in() != size as u64 {
+                return Err("Invalid police index block".into());
+            }
+            block.clear();
+            for bounds in offsets[tracks..=end].windows(2) {
+                let mut value = 0u32;
+                for index in bounds[0] as usize - start..bounds[1] as usize - start {
+                    value = value.wrapping_add(u32::from_le_bytes([
+                        decoded[index],
+                        decoded[index + rows],
+                        decoded[index + 2 * rows],
+                        decoded[index + 3 * rows],
+                    ]));
+                    counts[(value as usize) & (HASHES - 1)] += 1;
+                    block.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            track.write_all(&block)?;
+        }
+        if source.read(&mut [0u8])? != 0 {
+            return Err("Trailing police index data".into());
+        }
+    }
+    track.flush()?;
+    drop(track);
+
+    let eligible = |count| meta.full_postings || count <= meta.cap;
+    let mut candidate_offsets = Vec::with_capacity(HASHES + 1);
+    candidate_offsets.push(0usize);
+    for &count in &counts {
+        let count = if eligible(count) { count as usize } else { 0 };
+        candidate_offsets.push(candidate_offsets.last().ok_or("Missing offset")? + count);
+    }
+    if candidate_offsets[HASHES] != meta.stored_rows {
+        return Err("Police candidate posting total differs".into());
+    }
+    let count_width = if meta.full_postings && counts.iter().all(|&n| n <= u16::MAX as u32) {
+        2
+    } else {
+        4
+    };
+    let offset_width = if meta.full_postings && meta.stored_rows <= u32::MAX as usize {
+        4
+    } else {
+        8
+    };
+    write_values(
+        &root.join(format!("{PREFIX}{}", POSTINGS[4])),
+        count_width,
+        counts.len(),
+        counts.iter().map(|&n| u64::from(n)),
+    )?;
+    write_values(
+        &root.join(format!("{PREFIX}{}", POSTINGS[5])),
+        offset_width,
+        candidate_offsets.len(),
+        candidate_offsets.iter().map(|&n| n as u64),
+    )?;
+
+    let track_file = File::open(track_path)?;
+    let mut candidate_file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(root.join(format!("{PREFIX}{}", POSTINGS[6])))?;
+    let candidate_header = write_header(&mut candidate_file, 4, meta.stored_rows)?;
+    let data_bytes = meta
+        .stored_rows
+        .checked_mul(4)
+        .ok_or("Police candidate file is too large")?;
+    candidate_file.set_len((candidate_header + data_bytes) as u64)?;
+
+    // Both handles refer to files in private staging. No other component
+    // reads or changes these files until the installer publishes the directory.
+    let track_map = unsafe { Mmap::map(&track_file)? };
+    let mut candidate_map = unsafe { MmapMut::map_mut(&candidate_file)? };
+    let track_data = track_map
+        .get(track_header..)
+        .ok_or("Missing police track data")?
+        .as_chunks::<4>()
+        .0;
+    let candidate_data = candidate_map
+        .get_mut(candidate_header..)
+        .ok_or("Missing police candidate data")?
+        .as_chunks_mut::<4>()
+        .0;
+    let mut cursor = candidate_offsets[..HASHES].to_vec();
+    for (id, pair) in offsets.windows(2).enumerate() {
+        if id % TRACK_BLOCK == 0 {
+            check_cancel(cancel)?;
+        }
+        for &encoded in track_data
+            .get(pair[0] as usize..pair[1] as usize)
+            .ok_or("Invalid police track extent")?
+        {
+            let value = u32::from_le_bytes(encoded);
+            let hash = value as usize & (HASHES - 1);
+            if !eligible(counts[hash]) {
+                continue;
+            }
+            let frame = value >> HASH_BITS;
+            let index = cursor[hash];
+            if frame >= 1 << meta.frame_bits || index >= candidate_offsets[hash + 1] {
+                return Err("Invalid police frame or candidate extent".into());
+            }
+            candidate_data[index] = ((id as u32) << meta.frame_bits | frame).to_le_bytes();
+            cursor[hash] += 1;
+        }
+    }
+    if cursor != candidate_offsets[1..] {
+        return Err("Incomplete police candidate index".into());
+    }
+    candidate_map.flush()?;
+    Ok(())
+}
+
+fn write_header(writer: &mut impl Write, width: usize, len: usize) -> Result<usize> {
+    let header = format!("{{'descr': '<u{width}', 'fortran_order': False, 'shape': ({len},), }}");
+    // NumPy's v1 writer pads one-dimensional headers to a 64-byte boundary.
+    let total = (10 + header.len() + 1).next_multiple_of(64);
+    let size = total - 10;
+    writer.write_all(b"\x93NUMPY\x01\x00")?;
+    writer.write_all(&(size as u16).to_le_bytes())?;
+    writer.write_all(header.as_bytes())?;
+    writer.write_all(&vec![b' '; size - header.len() - 1])?;
+    writer.write_all(b"\n")?;
+    Ok(total)
+}
+
+fn write_values(
+    path: &Path,
+    width: usize,
+    len: usize,
+    values: impl Iterator<Item = u64>,
+) -> Result<()> {
+    let mut output = BufWriter::new(File::create(path)?);
+    write_header(&mut output, width, len)?;
+    for value in values {
+        output.write_all(&value.to_le_bytes()[..width])?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+fn verify_file(path: &Path, spec: &FileSpec, cancel: &AtomicBool) -> Result<()> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() != spec.bytes {
+        return Err(format!("Incorrect police resource size: {}", path.display()).into());
+    }
+    let mut hash = Sha256::new();
+    copy_cancelled(file, &mut hash, cancel)?;
+    if format!("{:x}", hash.finalize()) != spec.sha256 {
+        return Err(format!("Incorrect police resource checksum: {}", path.display()).into());
+    }
+    Ok(())
+}
+
+pub fn copy_cancelled(
+    mut input: impl Read,
+    mut output: impl Write,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut total = 0u64;
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        check_cancel(cancel)?;
+        let size = input.read(&mut buffer)?;
+        if size == 0 {
+            return Ok(total);
+        }
+        output.write_all(&buffer[..size])?;
+        total += size as u64;
+    }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("安装已取消。".into());
+    }
+    Ok(())
+}

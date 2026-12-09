@@ -1,0 +1,250 @@
+// Landmark extraction follows GameSub's vendored audfprint analyzer.
+// See THIRD_PARTY.md for the upstream notices.
+use std::f64::consts::TAU;
+
+pub const HOP: usize = 256;
+const FFT: usize = 512;
+const BINS: usize = FFT / 2;
+
+pub struct Analyzer {
+    window: [f64; FFT],
+    gaussian: [f64; BINS],
+    roots: [(f64, f64); BINS],
+}
+
+impl Analyzer {
+    pub fn new() -> Self {
+        Self {
+            window: std::array::from_fn(|index| {
+                0.5 - 0.5 * (TAU * (index + 1) as f64 / (FFT + 1) as f64).cos()
+            }),
+            gaussian: std::array::from_fn(|distance| {
+                (-0.5 * (distance as f64 / 30.0).powi(2)).exp()
+            }),
+            roots: std::array::from_fn(|index| {
+                let (sine, cosine) = (-TAU * index as f64 / FFT as f64).sin_cos();
+                (cosine, sine)
+            }),
+        }
+    }
+
+    pub fn hashes(&self, samples: &[f32], density: f64) -> Vec<(i32, u32)> {
+        if samples.len() < FFT {
+            return Vec::new();
+        }
+        let mut spectrum: Vec<_> = (0..=samples.len() / HOP)
+            .map(|frame| self.spectrum(samples, frame * HOP))
+            .collect();
+
+        let maximum = spectrum.iter().flatten().copied().fold(0.0, f64::max);
+        if maximum == 0.0 {
+            return Vec::new();
+        }
+        let floor = maximum / 1e6;
+        let mut sum = 0.0;
+        for magnitude in spectrum.iter_mut().flatten() {
+            *magnitude = magnitude.max(floor).ln();
+            sum += *magnitude;
+        }
+        let mean = sum / (spectrum.len() * (BINS + 1)) as f64;
+        let mut history = [0.0; BINS];
+        let mut previous = [0.0; BINS];
+        for frame in &mut spectrum {
+            for bin in 0..BINS {
+                let level = frame[bin] - mean;
+                history[bin] = level - previous[bin] + 0.98 * history[bin];
+                previous[bin] = level;
+                frame[bin] = history[bin];
+            }
+        }
+
+        let decay = 1.0 - 0.01 * density * (HOP as f64 / 352.8).sqrt() / 35.0;
+        let peaks = self.prune(&spectrum, decay);
+        let mut output = Vec::new();
+        for (frame, bins) in peaks.iter().enumerate() {
+            for &first in bins {
+                let mut pairs = 0;
+                'targets: for (distance, targets) in
+                    peaks[frame..].iter().enumerate().take(63).skip(2)
+                {
+                    for &second in targets {
+                        if first.abs_diff(second) < 31 {
+                            let delta = (second as i32 - first as i32) as u32 & 63;
+                            output.push((
+                                frame as i32,
+                                ((first as u32) << 12) | (delta << 6) | distance as u32,
+                            ));
+                            pairs += 1;
+                            if pairs == 3 {
+                                break 'targets;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    fn spectrum(&self, samples: &[f32], center: usize) -> [f64; BINS + 1] {
+        let mut values = [(0.0, 0.0); FFT];
+        for (offset, weight) in self.window.iter().enumerate() {
+            let source = center as isize + offset as isize - HOP as isize;
+            let source = if source < 0 {
+                -source as usize
+            } else if source as usize >= samples.len() {
+                2 * (samples.len() - 1) - source as usize
+            } else {
+                source as usize
+            };
+            let reversed = offset.reverse_bits() >> (usize::BITS - FFT.ilog2());
+            values[reversed].0 = f64::from(samples[source]) * weight;
+        }
+        for power in 1..=FFT.ilog2() {
+            let size = 1 << power;
+            let half = size / 2;
+            for group in values.chunks_exact_mut(size) {
+                for index in 0..half {
+                    let (a, b) = group[index];
+                    let (x, y) = group[half + index];
+                    let (u, v) = self.roots[index * FFT / size];
+                    let real = x * u - y * v;
+                    let imaginary = x * v + y * u;
+                    group[index] = (a + real, b + imaginary);
+                    group[half + index] = (a - real, b - imaginary);
+                }
+            }
+        }
+        std::array::from_fn(|bin| {
+            let (real, imaginary) = values[bin];
+            real.hypot(imaginary)
+        })
+    }
+
+    fn prune(&self, spectrum: &[[f64; BINS + 1]], decay: f64) -> Vec<Vec<usize>> {
+        let mut first = [f64::NEG_INFINITY; BINS];
+        for frame in spectrum.iter().take(10) {
+            for (value, &magnitude) in first.iter_mut().zip(frame) {
+                *value = value.max(magnitude);
+            }
+        }
+        let mut threshold = self.envelope(&first);
+        let mut peaks = Vec::with_capacity(spectrum.len());
+        for frame in spectrum {
+            let mut selected: Vec<_> = local_peaks(frame)
+                .filter(|&bin| frame[bin] > threshold[bin])
+                .collect();
+            selected.sort_unstable_by(|&a, &b| frame[b].total_cmp(&frame[a]).then(b.cmp(&a)));
+            selected.truncate(5);
+            for &bin in &selected {
+                self.spread(&mut threshold, bin, frame[bin]);
+            }
+            threshold.iter_mut().for_each(|value| *value *= decay);
+            peaks.push(selected);
+        }
+
+        threshold = self.envelope(&spectrum[spectrum.len() - 1]);
+        for time in (0..peaks.len()).rev() {
+            for bin in std::mem::take(&mut peaks[time]) {
+                let value = spectrum[time][bin];
+                if value >= threshold[bin] {
+                    peaks[time].push(bin);
+                    self.spread(&mut threshold, bin, value);
+                    if let Some(next) = peaks.get_mut(time + 1) {
+                        next.retain(|&following| following != bin);
+                    }
+                }
+            }
+            peaks[time].sort_unstable();
+            threshold.iter_mut().for_each(|value| *value *= decay);
+        }
+        peaks
+    }
+
+    fn envelope(&self, spectrum: &[f64]) -> [f64; BINS] {
+        let mut output = [0.0; BINS];
+        for bin in local_peaks(spectrum) {
+            self.spread(&mut output, bin, spectrum[bin]);
+        }
+        output
+    }
+
+    fn spread(&self, threshold: &mut [f64; BINS], bin: usize, value: f64) {
+        for (other, threshold) in threshold.iter_mut().enumerate() {
+            *threshold = threshold.max(value * self.gaussian[bin.abs_diff(other)]);
+        }
+    }
+}
+
+fn local_peaks(spectrum: &[f64]) -> impl Iterator<Item = usize> + '_ {
+    (0..BINS).filter(|&bin| {
+        (bin == 0 || spectrum[bin] >= spectrum[bin - 1])
+            && (bin + 1 == BINS || spectrum[bin] > spectrum[bin + 1])
+    })
+}
+
+// Centered, antialiased windowed sinc with the same Kaiser window and tap
+// support as GameSub's default resample_poly path.
+pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to {
+        return input.to_vec();
+    }
+    let cutoff = f64::from(to.min(from)) / f64::from(from);
+    let radius = 10.0 / cutoff;
+    let window_scale = bessel(5.0);
+    let kernel = |distance: f64| {
+        let phase = distance * cutoff * std::f64::consts::PI;
+        let sinc = if phase == 0.0 {
+            1.0
+        } else {
+            phase.sin() / phase
+        };
+        let window = bessel(5.0 * (1.0 - (distance / radius).powi(2)).max(0.0).sqrt());
+        cutoff * sinc * window / window_scale
+    };
+    let mut a = from;
+    let mut b = to;
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let (up, down) = (u64::from(to / a), u64::from(from / a));
+    let normalization: f64 = (-(10 * up.max(down) as i64)..=(10 * up.max(down) as i64))
+        .map(|step| kernel(step as f64 / up as f64))
+        .sum();
+    let taps: Vec<_> = (0..up)
+        .map(|phase| {
+            let fraction = phase as f64 / up as f64;
+            let first = (fraction - radius).ceil() as isize;
+            let last = (fraction + radius).floor() as isize;
+            let weights: Vec<_> = (first..=last)
+                .map(|tap| (kernel(tap as f64 - fraction) / normalization) as f32)
+                .collect();
+            (first, weights)
+        })
+        .collect();
+    (0..(input.len() as u64 * up).div_ceil(down))
+        .map(|index| {
+            let time = index * down;
+            let (first, weights) = &taps[(time % up) as usize];
+            let start = (time / up) as isize + first;
+            weights
+                .iter()
+                .enumerate()
+                .map(|(index, weight)| {
+                    let source = start + index as isize;
+                    input.get(source as usize).copied().unwrap_or(0.0) * weight
+                })
+                .sum()
+        })
+        .collect()
+}
+
+fn bessel(x: f64) -> f64 {
+    let mut term = 1.0;
+    let mut total = 1.0;
+    for index in 1..=15 {
+        term *= (x / (2.0 * f64::from(index))).powi(2);
+        total += term;
+    }
+    total
+}

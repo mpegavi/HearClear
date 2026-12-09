@@ -1,0 +1,104 @@
+name: Build HearClear for Windows
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      compile_only:
+        description: Compile and package without running tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build HearClear DLL
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Verify settings round-trip
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
+        shell: pwsh
+        run: cargo test --locked --release --lib --bin hearclear-setup --target x86_64-pc-windows-msvc
+
+      - name: Verify radio resource installation
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
+        shell: pwsh
+        run: |
+          $release = 'target/x86_64-pc-windows-msvc/release'
+          $testMods = Join-Path $env:RUNNER_TEMP 'hearclear-test-mods'
+          $installLog = Join-Path $env:RUNNER_TEMP 'hearclear-install-errors.log'
+          $install = Start-Process -FilePath "$release/hearclear-setup.exe" -ArgumentList @('--download-radio', ('"{0}"' -f $testMods)) -Wait -PassThru -RedirectStandardError $installLog
+          if ($install.ExitCode -ne 0) {
+            Get-Content $installLog
+            throw "HearClear setup exited with code $($install.ExitCode)"
+          }
+          & "$release/hearclear-check.exe" (Join-Path $testMods 'GameSub')
+
+      - name: Stage download
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'hearclear-package'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          $release = 'target/x86_64-pc-windows-msvc/release'
+          Copy-Item -Path "$release/hearclear.dll" -Destination (Join-Path $package 'HearClear.dll')
+          Copy-Item -Path "$release/hearclear-setup.exe" -Destination (Join-Path $package 'HearClear-Setup.exe')
+          Copy-Item -Path 'hearclear.example.json', 'hud-layout.example.json', 'README.md', 'LICENSE', 'THIRD_PARTY.md' -Destination $package
+          Copy-Item -Path 'licenses' -Destination $package -Recurse
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v7
+        with:
+          name: hearclear-windows-x64
+          path: ${{ runner.temp }}/hearclear-package/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged release notes
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Collect Windows build
+        uses: actions/download-artifact@v8
+        with:
+          name: hearclear-windows-x64
+          path: package
+
+      - name: Publish HearClear release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          notes="docs/releases/$RELEASE_TAG.md"
+          asset="HearClear-$RELEASE_TAG-windows-x64.zip"
+          test -s "$notes"
+          test -f package/HearClear.dll
+          test -f package/HearClear-Setup.exe
+          (cd package && zip -q -r "../$asset" .)
+          gh release create "$RELEASE_TAG" "$asset" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "HearClear $RELEASE_TAG · Windows x64" --notes-file "$notes"

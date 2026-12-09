@@ -1,0 +1,13 @@
+{
+  "resource_dir": "GameSub",
+  "language": "zh-Hans",
+  "display": "translation",
+  "text_size": 30,
+  "bottom_margin": 0.15,
+  "show_subtitles": true,
+  "channels": { "radio": true, "music": true, "npc": true, "police": true },
+  "steady_lyrics": false,
+  "settings_hotkey": "Ctrl+Shift+U",
+  "toggle_hotkey": "Ctrl+Shift+Y",
+  "use_custom_layout": true
+}

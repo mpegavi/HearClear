@@ -1,0 +1,696 @@
+pub use crate::police_status::Card as PoliceCard;
+use crate::{
+    fingerprint::{resample, Analyzer, HOP},
+    library::Library,
+    police_status::{Catalog, Status},
+    police_waveform::{self, Bank},
+    Result,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    path::Path,
+    sync::Arc,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Channel {
+    Radio,
+    Music,
+    Npc,
+    Police,
+}
+
+impl Channel {
+    pub const ALL: [Self; 4] = [Self::Radio, Self::Music, Self::Npc, Self::Police];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Radio => "radio",
+            Self::Music => "music",
+            Self::Npc => "npc",
+            Self::Police => "police_unified",
+        }
+    }
+
+    pub fn install_dir(self) -> &'static str {
+        match self {
+            Self::Radio => "radio-2026.12.7",
+            Self::Music => "music-2026.12.7",
+            Self::Npc => "npc-2026.12.7",
+            Self::Police => "police-2026.12.7",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub(crate) struct EngineConfig {
+    pub rate: u32,
+    pub density: f64,
+    pub window: f64,
+    pub interval: f64,
+    pub warmup: f64,
+    pub min_votes: usize,
+    pub margin: f64,
+    pub max_postings: usize,
+    pub fresh: f64,
+    pub coast: f64,
+    pub silence_db: f64,
+    pub confirm: u32,
+    pub track_error: f64,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            rate: 11025,
+            density: 70.0,
+            window: 2.35,
+            interval: 0.5,
+            warmup: 1.5,
+            min_votes: 9,
+            margin: 1.55,
+            max_postings: 240,
+            fresh: 0.6,
+            coast: 0.8,
+            silence_db: -65.0,
+            confirm: 2,
+            track_error: 0.24,
+        }
+    }
+}
+
+impl EngineConfig {
+    pub fn validate(&self) -> Result<()> {
+        if (6000..=48000).contains(&self.rate)
+            && (1.0..=300.0).contains(&self.density)
+            && (0.125..=self.warmup).contains(&self.interval)
+            && (self.interval..=self.window).contains(&self.warmup)
+            && (0.5..=12.0).contains(&self.window)
+            && (2..=1000).contains(&self.min_votes)
+            && (1.01..=100.0).contains(&self.margin)
+            && (1..=2000).contains(&self.max_postings)
+            && (0.05..=self.window).contains(&self.fresh)
+            && (self.fresh..=5.0).contains(&self.coast)
+            && (-160.0..=-1.0).contains(&self.silence_db)
+            && (1..=10).contains(&self.confirm)
+            && (0.01..=1.0).contains(&self.track_error)
+        {
+            return Ok(());
+        }
+        Err("Invalid radio fingerprint engine configuration".into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Cue {
+    pub start: f64,
+    pub end: f64,
+    pub source: String,
+    pub translation: String,
+    pub speaker: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Caption {
+    pub audio_id: String,
+    pub cue: Cue,
+}
+
+#[derive(Clone, Debug)]
+pub struct Song {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub cues: Arc<[Cue]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Lyrics {
+    pub song: Arc<Song>,
+    pub index: usize,
+    pub active: bool,
+    pub show_neighbors: bool,
+}
+
+struct Playable {
+    track: i64,
+    cues: Arc<[Cue]>,
+    song: Option<Arc<Song>>,
+}
+
+pub fn resource_present(root: &Path, channel: Channel) -> Result<bool> {
+    crate::library::resource_present(root, channel)
+}
+
+#[derive(Clone, Copy)]
+struct Match {
+    track: i64,
+    position: f64,
+    observed_at: f64,
+    waveform: bool,
+}
+
+impl Match {
+    fn position_at(self, time: f64) -> f64 {
+        self.position + time - self.observed_at
+    }
+}
+
+pub struct Radio {
+    library: Library,
+    analyzer: Analyzer,
+    pending: Option<(Match, u32)>,
+    locked: Option<Match>,
+    cached: Option<Playable>,
+    channel: Channel,
+    last_music_position: Option<f64>,
+    shown: Option<Caption>,
+    continuing: bool,
+    attempted_windows: u64,
+    police: Option<Police>,
+}
+
+struct Police {
+    bank: Option<Bank>,
+    catalog: Option<Catalog>,
+    status: Status,
+    notices: Vec<String>,
+    waveform_error_reported: bool,
+    catalog_error_reported: bool,
+}
+
+impl Police {
+    fn open(library: &Library) -> Self {
+        let mut notices = Vec::new();
+        let bank = match (|| {
+            let path = library
+                .waveform_path
+                .as_ref()
+                .ok_or("Missing waveform bank path")?;
+            let (id, revision, signature) = library.waveform_binding()?;
+            Bank::open(path, &id, &revision, &signature)
+        })() {
+            Ok(bank) => {
+                notices.push("Police DCT waveform bank ready".into());
+                Some(bank)
+            }
+            Err(error) => {
+                notices.push(format!("Police waveform bank unavailable: {error}"));
+                None
+            }
+        };
+        let catalog = match (|| {
+            let path = library
+                .police_metadata_path
+                .as_ref()
+                .ok_or("Missing police metadata path")?;
+            Catalog::open(path)
+        })() {
+            Ok(catalog) => {
+                notices.push("Police status catalog ready".into());
+                Some(catalog)
+            }
+            Err(error) => {
+                notices.push(format!("Police status catalog unavailable: {error}"));
+                None
+            }
+        };
+        Self {
+            bank,
+            catalog,
+            status: Status::default(),
+            notices,
+            waveform_error_reported: false,
+            catalog_error_reported: false,
+        }
+    }
+
+    fn observe(&mut self, library: &Library, matched: Match) {
+        if !matched.waveform {
+            return;
+        }
+        if let Some(catalog) = &self.catalog {
+            let audio_id = &library.tracks[&matched.track].id;
+            let onset = matched.observed_at - matched.position;
+            if let Err(error) =
+                self.status
+                    .observe(catalog, audio_id, onset, matched.observed_at, || {
+                        library.aliases(audio_id)
+                    })
+            {
+                if !self.catalog_error_reported {
+                    self.notices
+                        .push(format!("Police status lookup failed: {error}"));
+                    self.catalog_error_reported = true;
+                }
+            }
+        }
+    }
+}
+
+impl Radio {
+    pub fn open(root: &Path, language: &str) -> Result<Self> {
+        Self::open_channel(root, language, Channel::Radio)
+    }
+
+    pub fn open_channel(root: &Path, language: &str, channel: Channel) -> Result<Self> {
+        let library = Library::open(root, language, channel)?;
+        let police = (channel == Channel::Police).then(|| Police::open(&library));
+        Ok(Self {
+            library,
+            analyzer: Analyzer::new(),
+            pending: None,
+            locked: None,
+            cached: None,
+            channel,
+            last_music_position: None,
+            shown: None,
+            continuing: false,
+            attempted_windows: 0,
+            police,
+        })
+    }
+
+    pub fn stream(self, rate: u32) -> Result<Stream> {
+        if !(6000..=192000).contains(&rate) {
+            return Err("Unsupported input sample rate".into());
+        }
+        let config = &self.library.config;
+        let frames = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
+        Ok(Stream {
+            warmup: frames(config.warmup),
+            interval: frames(config.interval),
+            limit: frames(config.window),
+            until_query: frames(config.warmup),
+            radio: self,
+            rate,
+            samples: VecDeque::new(),
+        })
+    }
+
+    fn analyze(&mut self, input: &[f32], rate: u32, time: f64) -> Result<()> {
+        let config = &self.library.config;
+        let tail = &input[input.len().saturating_sub(rate as usize / 8)..];
+        let energy = tail
+            .iter()
+            .map(|&sample| f64::from(sample).powi(2))
+            .sum::<f64>()
+            / tail.len() as f64;
+        if energy < 10f64.powf(config.silence_db / 10.0) {
+            self.reset();
+            return Ok(());
+        }
+        self.attempted_windows += 1;
+        let samples = resample(input, rate, config.rate);
+        let matched = self.probe(&samples, time)?;
+        let config = &self.library.config;
+        let compatible = |a: Match, b: Match| {
+            a.track == b.track
+                && (a.position_at(b.observed_at) - b.position).abs() <= config.track_error
+        };
+        if let Some(mut matched) = matched {
+            if let Some(old) = self
+                .locked
+                .filter(|old| compatible(*old, matched) && time - old.observed_at <= config.coast)
+            {
+                if self.channel == Channel::Music {
+                    let predicted = old.position_at(time);
+                    matched.position =
+                        predicted + (matched.position - predicted).clamp(-0.10, 0.10) * 0.35;
+                }
+                self.pending = None;
+                self.locked = Some(matched);
+                self.continuing = true;
+                if let Some(police) = &mut self.police {
+                    police.observe(&self.library, matched);
+                }
+                return Ok(());
+            }
+            let count = self
+                .pending
+                .filter(|(old, _)| compatible(*old, matched))
+                .map_or(1, |(_, count)| count + 1);
+            if matched.waveform || count >= config.confirm {
+                if self
+                    .cached
+                    .as_ref()
+                    .is_none_or(|data| data.track != matched.track)
+                {
+                    let mut cues = self.library.cues(matched.track)?;
+                    if cues.iter().any(|cue| cue.speaker.trim().is_empty()) {
+                        if let Some(catalog) = self
+                            .police
+                            .as_ref()
+                            .and_then(|police| police.catalog.as_ref())
+                        {
+                            let role = self
+                                .library
+                                .aliases(&self.library.tracks[&matched.track].id)
+                                .and_then(|aliases| catalog.speaker(&aliases))
+                                .unwrap_or_default();
+                            if let Some(role) = role {
+                                for cue in
+                                    cues.iter_mut().filter(|cue| cue.speaker.trim().is_empty())
+                                {
+                                    cue.speaker = role.into();
+                                }
+                            }
+                        }
+                    }
+                    let cues: Arc<[Cue]> = cues.into();
+                    let song = if self.channel == Channel::Music {
+                        let (title, artist) =
+                            self.library.track_title(matched.track).unwrap_or_default();
+                        Some(Arc::new(Song {
+                            id: self.library.tracks[&matched.track].id.clone(),
+                            title,
+                            artist,
+                            cues: Arc::clone(&cues),
+                        }))
+                    } else {
+                        None
+                    };
+                    self.cached = Some(Playable {
+                        track: matched.track,
+                        cues,
+                        song,
+                    });
+                }
+                self.locked = Some(matched);
+                self.last_music_position = None;
+                self.continuing = true;
+                self.pending = None;
+                self.shown = None;
+                if let Some(police) = &mut self.police {
+                    police.observe(&self.library, matched);
+                }
+                return Ok(());
+            }
+            self.pending = Some((matched, count));
+        } else {
+            self.pending = None;
+        }
+        self.continuing = false;
+        Ok(())
+    }
+
+    fn probe(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+        let config = self.library.config.clone();
+        let duration = samples.len() as f64 / f64::from(config.rate);
+        let frame = HOP as f64 / f64::from(config.rate);
+        let mut query = BTreeMap::<u32, BTreeSet<i32>>::new();
+        for shift in [0, HOP / 2] {
+            for (offset, hash) in self.analyzer.hashes(&samples[shift..], config.density) {
+                query.entry(hash).or_default().insert(offset);
+            }
+        }
+
+        let mut postings = Vec::new();
+        let mut hits = HashMap::<(i64, i64), Vec<(u32, i32)>>::new();
+        let mut upper = HashMap::<(i64, i64), usize>::new();
+        for (hash, times) in query {
+            self.library.postings(hash, &mut postings)?;
+            for &(track, reference) in &postings {
+                for &offset in &times {
+                    let shift = reference - i64::from(offset);
+                    hits.entry((track, shift)).or_default().push((hash, offset));
+                    for adjacent in shift - 1..=shift + 1 {
+                        *upper.entry((track, adjacent)).or_default() += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<_> = upper.into_iter().collect();
+        ranked.sort_unstable_by_key(|&((track, offset), votes)| {
+            (std::cmp::Reverse(votes), track, offset)
+        });
+        let mut candidates: Vec<(usize, i64, i64, f64)> = Vec::new();
+        let can_verify = self
+            .police
+            .as_ref()
+            .is_some_and(|police| police.bank.is_some());
+        let limit = if can_verify { 6 } else { 2 };
+        for ((track, shift), votes) in ranked {
+            if votes < config.min_votes / 2
+                || (candidates.len() == limit && votes <= candidates[limit - 1].0)
+            {
+                break;
+            }
+            if candidates
+                .iter()
+                .any(|&(_, n, other, _)| n == track && shift.abs_diff(other) <= 4)
+            {
+                continue;
+            }
+            let Some(info) = self.library.tracks.get(&track) else {
+                continue;
+            };
+            let position = shift as f64 * frame + duration;
+            if !(0.0..=info.duration + 0.12).contains(&position) {
+                continue;
+            }
+            let mut hashes = HashSet::new();
+            let mut fresh = HashSet::new();
+            let mut first = i32::MAX;
+            let mut last = i32::MIN;
+            for delta in shift - 1..=shift + 1 {
+                for &(hash, offset) in hits.get(&(track, delta)).into_iter().flatten() {
+                    first = first.min(offset);
+                    last = last.max(offset);
+                    hashes.insert(hash);
+                    let endpoint = offset + (hash & 63) as i32;
+                    if f64::from(endpoint) * frame >= duration - config.fresh {
+                        fresh.insert(endpoint);
+                    }
+                }
+            }
+            if fresh.len() < 2 || f64::from(last - first) * frame < 0.22 {
+                continue;
+            }
+            candidates.push((
+                hashes.len(),
+                track,
+                shift,
+                if can_verify {
+                    position
+                } else {
+                    position.min(info.duration)
+                },
+            ));
+            candidates.sort_unstable_by_key(|&(votes, track, shift, _)| {
+                (std::cmp::Reverse(votes), track, shift)
+            });
+            candidates.truncate(limit);
+        }
+        let Some(&(votes, track, _, position)) = candidates.first() else {
+            return Ok(None);
+        };
+        if can_verify && votes >= config.min_votes {
+            let police = self
+                .police
+                .as_mut()
+                .expect("Police waveform requires police resources");
+            let bank = police.bank.as_mut().expect("Waveform bank is present");
+            let query = police_waveform::filter(samples);
+            let mut verified: Vec<(usize, i64, f64)> = Vec::new();
+            for &(count, candidate, _, position) in &candidates {
+                if count < config.min_votes {
+                    break;
+                }
+                let info = &self.library.tracks[&candidate];
+                match bank.reference(candidate, info.duration) {
+                    Ok(Some(reference)) => {
+                        if let Some(position) =
+                            police_waveform::verify(&query, &reference, position)
+                        {
+                            verified.push((count, candidate, position));
+                        }
+                    }
+                    Err(error) if !police.waveform_error_reported => {
+                        police
+                            .notices
+                            .push(format!("Police waveform packet rejected: {error}"));
+                        police.waveform_error_reported = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(&(count, track, position)) = verified.first() {
+                let rival = verified.iter().skip(1).find(|&&(_, other, _)| {
+                    self.library.tracks[&track].id != self.library.tracks[&other].id
+                });
+                if rival.is_some_and(|&(other_votes, _, _)| {
+                    (count as f64) < config.margin * other_votes as f64
+                }) {
+                    return Ok(None);
+                }
+                return Ok(Some(Match {
+                    track,
+                    position,
+                    observed_at: time,
+                    waveform: true,
+                }));
+            }
+        }
+        let runner_up = if self.police.is_some() {
+            candidates
+                .iter()
+                .skip(1)
+                .find(|&&(_, other, _, _)| {
+                    self.library.tracks[&track].id != self.library.tracks[&other].id
+                })
+                .map_or(0, |candidate| candidate.0)
+        } else {
+            candidates.get(1).map_or(0, |candidate| candidate.0)
+        };
+        if votes < config.min_votes || (votes as f64) < config.margin * runner_up as f64 {
+            return Ok(None);
+        }
+        Ok(Some(Match {
+            track,
+            position: position.min(self.library.tracks[&track].duration),
+            observed_at: time,
+            waveform: false,
+        }))
+    }
+
+    fn caption(&mut self, time: f64) -> Option<Caption> {
+        let locked = self.locked?;
+        let position = locked.position_at(time);
+        if time - locked.observed_at > self.library.config.coast {
+            self.locked = None;
+            self.shown = None;
+            return None;
+        }
+        if self.continuing {
+            let data = self.cached.as_ref()?;
+            self.shown = data
+                .cues
+                .iter()
+                .rev()
+                .find(|cue| {
+                    cue.start <= position
+                        && position < cue.end
+                        && (!cue.source.is_empty() || !cue.translation.is_empty())
+                })
+                .map(|cue| Caption {
+                    audio_id: self.library.tracks[&locked.track].id.clone(),
+                    cue: cue.clone(),
+                });
+        } else if self
+            .shown
+            .as_ref()
+            .is_some_and(|caption| position >= caption.cue.end)
+        {
+            self.shown = None;
+        }
+        self.shown.clone()
+    }
+
+    fn lyrics(&mut self, now: f64) -> Option<Lyrics> {
+        let locked = self.locked?;
+        if now - locked.observed_at > self.library.config.coast {
+            return None;
+        }
+        let song = self.cached.as_ref()?.song.as_ref()?;
+        let position = locked
+            .position_at(now)
+            .max(self.last_music_position.unwrap_or(0.0));
+        self.last_music_position = Some(position);
+        let next = song.cues.partition_point(|cue| cue.start <= position);
+        let previous = next.saturating_sub(1);
+        let cue = song.cues.get(previous)?;
+        let upcoming = song.cues.get(next);
+        let active = next > 0 && position < cue.end;
+        let show_neighbors = active
+            || upcoming.is_some_and(|cue| cue.start - position <= 4.0)
+            || (next > 0 && position - cue.end <= 1.25);
+        Some(Lyrics {
+            song: Arc::clone(song),
+            index: previous,
+            active,
+            show_neighbors,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+        self.locked = None;
+        self.last_music_position = None;
+        self.shown = None;
+        self.continuing = false;
+    }
+}
+
+pub struct Stream {
+    radio: Radio,
+    rate: u32,
+    samples: VecDeque<f32>,
+    warmup: usize,
+    interval: usize,
+    limit: usize,
+    until_query: usize,
+}
+
+impl Stream {
+    /// Push contiguous mono PCM. `end` is the time of the sample after the packet.
+    pub fn push(&mut self, mut packet: &[f32], end: f64) -> Result<()> {
+        while !packet.is_empty() {
+            let take = packet.len().min(self.until_query);
+            let excess = (self.samples.len() + take).saturating_sub(self.limit);
+            self.samples.drain(..excess);
+            self.samples
+                .extend(packet[..take].iter().copied().map(|sample| {
+                    if sample.is_finite() {
+                        sample.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                }));
+            packet = &packet[take..];
+            self.until_query -= take;
+            if self.until_query == 0 {
+                let time = end - packet.len() as f64 / f64::from(self.rate);
+                self.until_query = self.interval;
+                self.radio
+                    .analyze(self.samples.make_contiguous(), self.rate, time)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn caption(&mut self, now: f64) -> Option<Caption> {
+        self.radio.caption(now)
+    }
+
+    pub fn lyrics(&mut self, now: f64) -> Option<Lyrics> {
+        self.radio.lyrics(now)
+    }
+
+    pub fn police_card(&self, now: f64) -> Option<PoliceCard> {
+        self.radio.police.as_ref()?.status.card(now)
+    }
+
+    pub fn take_notices(&mut self) -> Vec<String> {
+        self.radio
+            .police
+            .as_mut()
+            .map(|police| std::mem::take(&mut police.notices))
+            .unwrap_or_default()
+    }
+
+    /// Recognition attempts on non-silent audio since opening the stream.
+    pub fn attempted_windows(&self) -> u64 {
+        self.radio.attempted_windows
+    }
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.until_query = self.warmup;
+        self.radio.reset();
+    }
+}
