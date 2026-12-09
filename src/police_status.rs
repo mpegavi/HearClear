@@ -8,7 +8,7 @@ use std::{
 };
 
 const CARD_LIFE: f64 = 35.0;
-const FOLLOWUP_LIFE: f64 = 6.0;
+const FOLLOWUP_LIFE: f64 = 9.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
@@ -422,7 +422,8 @@ impl Status {
             }
         }
         if let Some(meaning) = &self.meaning {
-            lines.push(meaning.clone());
+            lines.retain(|line| line != meaning);
+            lines.insert(0, meaning.clone());
         }
         lines.truncate(7);
         (!lines.is_empty()).then_some(Card {

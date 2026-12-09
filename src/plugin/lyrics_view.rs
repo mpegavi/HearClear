@@ -1,11 +1,15 @@
-use super::alpha::{Surface, CENTER, SINGLE, WRAP};
+use super::{
+    alpha::{Surface, CENTER, SINGLE, WRAP},
+    reading_time,
+};
 use crate::{
     radio::{Cue, Lyrics},
-    Display,
+    Display, LyricsMode,
 };
 use std::time::{Duration, Instant};
 
 const SLIDE: Duration = Duration::from_millis(185);
+const SCROLL_HOLD: Duration = Duration::from_millis(950);
 const ACTIVE: [u8; 3] = [217, 247, 236];
 const DETAIL: [u8; 3] = [216, 222, 218];
 const NEIGHBOR: [u8; 3] = [169, 182, 174];
@@ -16,14 +20,48 @@ pub struct View {
     slide: Option<(Instant, f64)>,
     layout: Option<Rows>,
     lost_at: Option<Instant>,
+    read_until: Option<Instant>,
 }
 
 impl View {
-    pub fn update(&mut self, now: Instant, next: Option<Lyrics>, animate: bool) -> bool {
-        if next.is_none() && self.current.is_some() {
+    pub fn update(
+        &mut self,
+        now: Instant,
+        next: Option<Lyrics>,
+        mode: LyricsMode,
+        animate: bool,
+    ) -> bool {
+        if mode == LyricsMode::SingleLine {
+            if let Some(line) = next.as_ref().filter(|line| line.active) {
+                let same = self.current.as_ref().is_some_and(|current| {
+                    current.song.id == line.song.id && current.index == line.index && current.active
+                });
+                if !same || self.read_until.is_none() {
+                    self.read_until = line.song.cues.get(line.index).map(|cue| {
+                        now + reading_time(cue).min(Duration::from_secs(4))
+                    });
+                }
+                let tail = now + Duration::from_millis(350);
+                self.read_until = Some(self.read_until.unwrap_or(tail).max(tail));
+            } else if self.read_until.is_some_and(|end| now < end)
+                && self.current.as_ref().is_some_and(|current| {
+                    current.active && next.as_ref().is_none_or(|line| line.song.id == current.song.id)
+                })
+            {
+                return self.slide.take().is_some();
+            } else {
+                self.read_until = None;
+            }
+        } else {
+            self.read_until = None;
+        }
+        if mode == LyricsMode::Scroll && next.is_none() && self.current.is_some() {
             let lost = *self.lost_at.get_or_insert(now);
-            if now - lost < Duration::from_millis(240) {
-                return self.slide.is_some_and(|(start, _)| now - start < SLIDE);
+            if now - lost < SCROLL_HOLD {
+                if !animate || self.slide.is_some_and(|(start, _)| now - start >= SLIDE) {
+                    return self.slide.take().is_some();
+                }
+                return self.slide.is_some();
             }
         } else {
             self.lost_at = None;
@@ -47,7 +85,6 @@ impl View {
                     .is_some_and(|(old, new)| {
                         old.song.id == new.song.id
                             && old.index.checked_add(1) == Some(new.index)
-                            && old.show_neighbors
                             && new.active
                     });
             self.slide = can_slide.then(|| (now, (1.0 + self.travel(now)).min(1.4)));
@@ -65,8 +102,10 @@ impl View {
         self.slide.is_some()
     }
 
-    pub fn visible(&self) -> bool {
-        self.current.is_some()
+    pub fn visible(&self, mode: LyricsMode) -> bool {
+        self.current.as_ref().is_some_and(|current| {
+            mode == LyricsMode::Scroll || current.active
+        })
     }
 
     fn travel(&self, now: Instant) -> f64 {
@@ -82,13 +121,21 @@ impl View {
         surface: &mut Surface,
         font: i32,
         mode: Display,
-        compact: bool,
+        lyrics_mode: LyricsMode,
         now: Instant,
     ) {
         let Some(current) = &self.current else { return };
+        if lyrics_mode == LyricsMode::SingleLine {
+            if let Some(cue) = current.song.cues.get(current.index) {
+                draw_single_line(surface, cue, font, mode);
+            }
+            return;
+        }
         let [width, height] = surface.size();
-        let key = ([width, height], font, mode, compact);
-        if self.layout.as_ref().is_none_or(|rows| rows.key != key) {
+        let key = ([width, height], font, mode);
+        if self.layout.as_ref().is_none_or(|rows| {
+            rows.key != key || rows.font_family != surface.font_family()
+        }) {
             self.layout = Some(Rows::new(surface, key, current));
         }
         if let Some(rows) = &self.layout {
@@ -97,10 +144,11 @@ impl View {
     }
 }
 
-type LayoutKey = ([i32; 2], i32, Display, bool);
+type LayoutKey = ([i32; 2], i32, Display);
 
 struct Rows {
     key: LayoutKey,
+    font_family: String,
     edge: i32,
     title: Vec<u16>,
     title_size: i32,
@@ -110,17 +158,15 @@ struct Rows {
     prev: Option<LyricRow>,
     next: Option<LyricRow>,
     active: bool,
-    compact: bool,
 }
 
 impl Rows {
     fn new(surface: &mut Surface, key: LayoutKey, current: &Lyrics) -> Self {
-        let ([width, height], font, mode, compact_preset) = key;
-        let flow = current.show_neighbors;
-        let compact = compact_preset || height < 7 * font || width < 10 * font;
+        let ([width, height], font, mode) = key;
+        let compact = height < 7 * font || width < 10 * font;
         let edge = (font / 3).max(4);
         let title_size = (font * 2 / 3).max(10);
-        let title = if compact_preset || compact && current.active {
+        let title = if compact && current.active {
             Vec::new()
         } else {
             [&current.song.title, &current.song.artist]
@@ -147,9 +193,7 @@ impl Rows {
         } else {
             font
         };
-        let current_row = flow
-            .then(|| current.song.cues.get(current.index))
-            .flatten()
+        let current_row = current.song.cues.get(current.index)
             .map(|cue| LyricRow::new(surface, cue, mode, wide, main_size, current.active, body))
             .unwrap_or_default();
         let neighbor = |surface: &mut Surface, index: usize| {
@@ -165,7 +209,7 @@ impl Rows {
                 )
             })
         };
-        let prev = if !compact && flow {
+        let prev = if !compact {
             current
                 .index
                 .checked_sub(1)
@@ -173,43 +217,36 @@ impl Rows {
         } else {
             None
         };
-        let next = if !compact && flow {
+        let next = if !compact {
             neighbor(surface, current.index + 1)
         } else {
             None
         };
         Self {
             key,
+            font_family: surface.font_family().into(),
             edge,
             title,
             title_size,
             title_end,
-            center: if compact {
-                title_end + ((body - current_row.height) / 2).max(0)
-            } else {
-                title_end + body / 3
-            },
+            center: title_end + ((body - current_row.height) / 2).max(0),
             current: current_row,
             prev,
             next,
             active: current.active,
-            compact,
         }
     }
 
     fn draw(&self, surface: &mut Surface, phase: f64) {
-        let ([width, height], font, _, _) = self.key;
+        let ([width, height], font, _) = self.key;
         let gap = (font / 3).max(4);
         let left = self.edge;
         let right = width - left;
         let stride = self.prev.as_ref().map_or(font, |row| row.height) + gap;
-        let movement = if self.compact {
-            0
-        } else {
-            (phase * f64::from(stride)).round() as i32
-        };
-        let top = self.center + movement;
         let area = [left, self.title_end, right, height - self.edge];
+        let motion = (phase * f64::from(stride)).round() as i32;
+        let last_top = (area[3] - self.current.height).max(self.title_end);
+        let top = (self.center + motion).min(last_top);
         if let Some(prev) = &self.prev {
             prev.draw(surface, area, top - stride, NEIGHBOR);
         }
@@ -233,6 +270,37 @@ impl Rows {
     }
 }
 
+fn draw_single_line(surface: &mut Surface, cue: &Cue, font: i32, mode: Display) {
+    let (primary, original) = lyric_text(cue, mode);
+    let text = if original.is_empty() {
+        encode(primary)
+    } else {
+        encode(&format!("{primary}  /  {original}"))
+    };
+    let [width, height] = surface.size();
+    let edge = (font / 3).max(4);
+    surface.text(
+        &text,
+        [edge, 0, width - edge, height],
+        font,
+        true,
+        CENTER | SINGLE | windows_sys::Win32::Graphics::Gdi::DT_VCENTER,
+        ACTIVE,
+    );
+}
+
+fn lyric_text(cue: &Cue, mode: Display) -> (&str, &str) {
+    let source = cue.source.trim();
+    let translated = cue.translation.trim();
+    let primary = if (mode == Display::Source && !source.is_empty()) || translated.is_empty() {
+        source
+    } else {
+        translated
+    };
+    let original = if mode == Display::Bilingual && source != primary { source } else { "" };
+    (primary, original)
+}
+
 #[derive(Default)]
 struct LyricRow {
     main: Vec<u16>,
@@ -254,23 +322,9 @@ impl LyricRow {
         strong: bool,
         available: i32,
     ) -> Self {
-        let translated = cue.translation.trim();
-        let source = cue.source.trim();
-        let primary = if (mode == Display::Source && !source.is_empty()) || translated.is_empty() {
-            source
-        } else {
-            translated
-        };
+        let (primary, original) = lyric_text(cue, mode);
         let main = encode(primary);
-        let detail = if strong
-            && mode == Display::Bilingual
-            && !translated.is_empty()
-            && source != translated
-        {
-            encode(source)
-        } else {
-            Vec::new()
-        };
+        let detail = if strong { encode(original) } else { Vec::new() };
         let detail_size = (size * 7 / 10).max(9);
         let max_main =
             (available.max(size) - if detail.is_empty() { 0 } else { detail_size }).max(size);

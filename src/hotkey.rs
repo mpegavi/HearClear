@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Modifiers {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Modifiers {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
@@ -20,14 +20,35 @@ const CTRL_SHIFT: Modifiers = Modifiers {
     shift: true,
     alt: false,
 };
-pub(crate) const OPEN_SETTINGS: Hotkey = Hotkey {
-    key: b'U' as u16,
-    modifiers: CTRL_SHIFT,
-};
-pub(crate) const TOGGLE_SUBTITLES: Hotkey = Hotkey {
-    key: b'Y' as u16,
-    modifiers: CTRL_SHIFT,
-};
+pub(crate) const OPEN_SETTINGS: Hotkey = ctrl_shift(b'U');
+pub(crate) const TOGGLE_SUBTITLES: Hotkey = ctrl_shift(b'Y');
+pub(crate) const CHANNEL_HOTKEYS: [Option<Hotkey>; crate::radio::Channel::ALL.len()] = [
+    Some(ctrl_shift(b'1')),
+    Some(ctrl_shift(b'2')),
+    Some(ctrl_shift(b'3')),
+    Some(ctrl_shift(b'4')),
+];
+
+const fn ctrl_shift(key: u8) -> Hotkey {
+    Hotkey {
+        key: key as u16,
+        modifiers: CTRL_SHIFT,
+    }
+}
+
+const INVALID_PRIMARY_KEY: &str = "使用字母、数字或 F1–F24 作为主键。";
+
+impl Hotkey {
+    pub fn from_virtual_key(key: u16, modifiers: Modifiers) -> Result<Self, &'static str> {
+        if !matches!(key, 0x30..=0x39 | 0x41..=0x5a | 0x70..=0x87) {
+            return Err(INVALID_PRIMARY_KEY);
+        }
+        if modifiers == Modifiers::default() {
+            return Err("请至少加一个修饰键，例如 Ctrl+Shift+1。");
+        }
+        Ok(Self { key, modifiers })
+    }
+}
 
 impl FromStr for Hotkey {
     type Err = &'static str;
@@ -42,30 +63,23 @@ impl FromStr for Hotkey {
                 .and_then(|number| number.parse::<u16>().ok())
                 .filter(|number| (1..=24).contains(number))
                 .map(|number| 0x6f + number)
-                .ok_or("使用字母、数字或 F1–F24 作为主键。")?,
+                .ok_or(INVALID_PRIMARY_KEY)?,
         };
 
-        let mut modifiers = Modifiers {
-            ctrl: false,
-            shift: false,
-            alt: false,
-        };
+        let mut modifiers = Modifiers::default();
         for part in parts {
             let flag = match part.trim().to_ascii_lowercase().as_str() {
                 "ctrl" => &mut modifiers.ctrl,
                 "shift" => &mut modifiers.shift,
                 "alt" => &mut modifiers.alt,
-                _ => return Err("组合键使用 Ctrl、Shift 或 Alt，例如 Ctrl+Shift+U。"),
+                _ => return Err("组合键使用 Ctrl、Shift 或 Alt，例如 Ctrl+Shift+1。"),
             };
             if *flag {
                 return Err("组合键的修饰键不能重复。");
             }
             *flag = true;
         }
-        if !modifiers.ctrl && !modifiers.shift && !modifiers.alt {
-            return Err("请至少加一个修饰键，例如 Ctrl+Shift+U。");
-        }
-        Ok(Self { key, modifiers })
+        Self::from_virtual_key(key, modifiers)
     }
 }
 

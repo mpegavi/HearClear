@@ -13,6 +13,8 @@ use std::{
     sync::Arc,
 };
 
+const MUSIC_MATCH_COAST: f64 = 1.75;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Channel {
@@ -319,7 +321,14 @@ impl Radio {
             .sum::<f64>()
             / tail.len() as f64;
         if energy < 10f64.powf(config.silence_db / 10.0) {
-            self.reset();
+            if self.channel == Channel::Music {
+                self.pending = None;
+                if self.locked.is_some_and(|locked| time - locked.observed_at > self.music_coast()) {
+                    self.reset();
+                }
+            } else {
+                self.reset();
+            }
             return Ok(());
         }
         self.attempted_windows += 1;
@@ -330,10 +339,11 @@ impl Radio {
             a.track == b.track
                 && (a.position_at(b.observed_at) - b.position).abs() <= config.track_error
         };
+        let coast = if self.channel == Channel::Music { self.music_coast() } else { config.coast };
         if let Some(mut matched) = matched {
             if let Some(old) = self
                 .locked
-                .filter(|old| compatible(*old, matched) && time - old.observed_at <= config.coast)
+                .filter(|old| compatible(*old, matched) && time - old.observed_at <= coast)
             {
                 if self.channel == Channel::Music {
                     let predicted = old.position_at(time);
@@ -612,13 +622,16 @@ impl Radio {
 
     fn lyrics(&mut self, now: f64, lead: f64) -> Option<Lyrics> {
         let locked = self.locked?;
-        if now - locked.observed_at > self.library.config.coast {
+        if now - locked.observed_at > self.music_coast() {
             return None;
         }
         let song = self.cached.as_ref()?.song.as_ref()?;
         let position = locked
             .position_at(now)
             .max(self.last_music_position.unwrap_or(0.0));
+        if position >= self.library.tracks.get(&locked.track)?.duration {
+            return None;
+        }
         self.last_music_position = Some(position);
         let position = position + lead;
         let next = song.cues.partition_point(|cue| cue.start <= position);
@@ -635,6 +648,10 @@ impl Radio {
             active,
             show_neighbors,
         })
+    }
+
+    fn music_coast(&self) -> f64 {
+        self.library.config.coast.max(MUSIC_MATCH_COAST)
     }
 
     fn reset(&mut self) {

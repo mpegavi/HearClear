@@ -1,4 +1,5 @@
 use super::{
+    layout_preview::LayoutPreview,
     preferences::{self, Preferences, StylesPage},
     release_catalog::{Catalog, LIST_FRESHNESS},
     resources::{self, Pack},
@@ -40,10 +41,14 @@ const DOWNLOADS_TAB: usize = 103;
 const CHANNELS_TAB: usize = 104;
 const REFRESH_RELEASES: usize = 105;
 const STYLES_TAB: usize = 106;
+const POSITION_TAB: usize = 107;
+const RESET_POSITIONS: usize = 108;
 const CHECKED: usize = 1;
+const CHANNEL_NAMES: [&str; Channel::ALL.len()] = ["电台与播客", "音乐歌词", "路人对白", "警频字幕与警情卡"];
 
 enum Update {
     Status(String),
+    Installed(Pack),
     Finished(Result<String>),
 }
 
@@ -56,6 +61,7 @@ struct Job {
 enum Page {
     Preferences,
     Styles,
+    Position,
     Channels,
     Downloads,
 }
@@ -65,6 +71,10 @@ struct SetupWindow {
     preferences: Preferences,
     styles: StylesPage,
     styles_tab: HWND,
+    preview: LayoutPreview,
+    position_tab: HWND,
+    position_hint: HWND,
+    reset_positions: HWND,
     preferences_status: HWND,
     apply: HWND,
     subtitles_tab: HWND,
@@ -72,14 +82,16 @@ struct SetupWindow {
     channels_tab: HWND,
     page: Page,
     channel_checks: [HWND; 4],
+    channel_hotkeys: [HWND; Channel::ALL.len()],
     channel_status: [HWND; 4],
     channel_labels: [Option<ChannelStatus>; 4],
-    channel_hint: HWND,
+    channel_labels_and_hint: [HWND; 4],
     steady_lyrics: HWND,
     next_status: Instant,
     language: String,
-    download_controls: [HWND; 9],
+    download_controls: [HWND; 10],
     download_hint: HWND,
+    download_selection: HWND,
     refresh_releases: HWND,
     catalog: Option<Catalog>,
     catalog_lookup: Option<mpsc::Receiver<Catalog>>,
@@ -166,12 +178,19 @@ pub fn open() -> Result<()> {
                 return Err(std::io::Error::last_os_error().into());
             }
             0 => return Ok(()),
-            _ => unsafe {
-                if IsDialogMessageW(hwnd, &message) == 0 {
-                    TranslateMessage(&message);
-                    DispatchMessageW(&message);
+            _ => {
+                let recording_hotkey = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                    && state.borrow().is_hotkey_input(message.hwnd);
+                if recording_hotkey && preferences::capture_hotkey(&message) {
+                    continue;
                 }
-            },
+                unsafe {
+                    if IsDialogMessageW(hwnd, &message) == 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
         }
     }
 }
@@ -199,12 +218,19 @@ impl SetupWindow {
                 content,
             )
         };
-        let subtitles_tab = tab([20, 17, 125, 29], SUBTITLES_TAB, "字幕设置")?;
-        let styles_tab = tab([152, 17, 125, 29], STYLES_TAB, "样式与同步")?;
-        let channels_tab = tab([284, 17, 125, 29], CHANNELS_TAB, "频道状态")?;
-        let downloads_tab = tab([416, 17, 125, 29], DOWNLOADS_TAB, "资源下载")?;
-        let styles = StylesPage::create(hwnd, module, settings)?;
+        let subtitles_tab = tab([20, 17, 100, 29], SUBTITLES_TAB, "字幕设置")?;
+        let styles_tab = tab([125, 17, 100, 29], STYLES_TAB, "样式与同步")?;
+        let position_tab = tab([230, 17, 100, 29], POSITION_TAB, "位置预览")?;
+        let channels_tab = tab([335, 17, 100, 29], CHANNELS_TAB, "频道状态")?;
+        let downloads_tab = tab([440, 17, 101, 29], DOWNLOADS_TAB, "资源下载")?;
+        let styles = StylesPage::create(hwnd, module, settings, &directory)?;
         let form = Preferences::create(hwnd, module, settings, &directory)?;
+        let position_hint = text(
+            [20, 64, 512, 37],
+            "拖动字幕块放置位置。也可用空格选中区域，方向键微调。",
+        )?;
+        let preview = LayoutPreview::create(hwnd, module, settings)?;
+        let reset_positions = button([20, 408, 133, 28], RESET_POSITIONS, "重置拖动位置")?;
         let preferences_status = text(
             [20, 461, 521, 30],
             "显示设置即时生效。更换目录或数据库语言后重启游戏。",
@@ -212,8 +238,11 @@ impl SetupWindow {
 
         let channel_hint = text(
             [20, 62, 521, 38],
-            "勾选要识别的频道。保存设置后在游戏内生效。",
+            "勾选要默认显示的频道。点击快捷键框后按组合键，按退格键可清空。",
         )?;
+        let default_display_heading = text([20, 100, 151, 22], "默认显示")?;
+        let channel_hotkey_heading = text([192, 100, 153, 22], "游戏内显示开关")?;
+        let channel_status_heading = text([367, 100, 174, 22], "资源状态")?;
         let checkbox = |bounds, title: &str, value| -> Result<HWND> {
             let handle = control(
                 hwnd,
@@ -228,16 +257,16 @@ impl SetupWindow {
             Ok(handle)
         };
         let mut channel_checks = [0; 4];
+        let mut channel_hotkeys = [0; Channel::ALL.len()];
         let mut channel_status = [0; 4];
-        for (i, (channel, name)) in Channel::ALL
-            .into_iter()
-            .zip(["电台与播客", "音乐歌词", "NPC 对白", "警频字幕与警情卡"])
-            .enumerate()
-        {
-            let y = 108 + 44 * i as i32;
+        let shortcuts = settings.channel_hotkeys();
+        for (i, channel) in Channel::ALL.into_iter().enumerate() {
+            let y = 127 + 44 * i as i32;
             channel_checks[i] =
-                checkbox([20, y, 204, 28], name, settings.channels.enabled(channel))?;
-            channel_status[i] = text([248, y + 4, 293, 22], "")?;
+                checkbox([20, y, 165, 28], CHANNEL_NAMES[i], settings.channels.enabled(channel))?;
+            channel_hotkeys[i] =
+                preferences::hotkey_input(hwnd, module, [192, y, 153, 25], shortcuts[i])?;
+            channel_status[i] = text([367, y + 4, 174, 22], "")?;
         }
         let steady_lyrics = checkbox(
             [20, 314, 521, 28],
@@ -261,12 +290,12 @@ impl SetupWindow {
                 pack.label(),
             )?;
         }
-        preferences::set_checked(packs[0], true);
         let resource_dir = settings.resource_root(&directory);
         let resource_label = text(
             [20, 256, 521, 58],
             &format!("资源安装目录：{}", resource_dir.display()),
         )?;
+        let download_selection = text([20, 317, 521, 24], "")?;
         let status = text([20, 348, 521, 100], "")?;
         let apply = button([301, 492, 125, 30], preferences::SAVE, "保存设置")?;
         let download = button([301, 492, 125, 30], DOWNLOAD, "下载／更新所选")?;
@@ -277,6 +306,10 @@ impl SetupWindow {
             preferences: form,
             styles,
             styles_tab,
+            preview,
+            position_tab,
+            position_hint,
+            reset_positions,
             preferences_status,
             apply,
             subtitles_tab,
@@ -284,13 +317,20 @@ impl SetupWindow {
             channels_tab,
             page: Page::Preferences,
             channel_checks,
+            channel_hotkeys,
             channel_status,
             channel_labels: [None; 4],
-            channel_hint,
+            channel_labels_and_hint: [
+                channel_hint,
+                default_display_heading,
+                channel_hotkey_heading,
+                channel_status_heading,
+            ],
             steady_lyrics,
             next_status: Instant::now(),
             language: settings.language.clone(),
             download_hint,
+            download_selection,
             refresh_releases,
             catalog: None,
             catalog_lookup: None,
@@ -302,6 +342,7 @@ impl SetupWindow {
                 packs[2],
                 packs[3],
                 resource_label,
+                download_selection,
                 status,
                 download,
                 refresh_releases,
@@ -330,16 +371,29 @@ impl SetupWindow {
         self.preferences.show(page == Page::Preferences);
         preferences::set_checked(self.styles_tab, page == Page::Styles);
         self.styles.show(page == Page::Styles);
+        preferences::set_checked(self.position_tab, page == Page::Position);
         let show =
             |hwnd, visible| unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
+        if page == Page::Position {
+            let (settings, layout) = self.preferences.preview_settings(
+                &self.directory,
+                self.styles.preview_values(),
+            );
+            self.preview.refresh(settings, layout);
+        }
+        for hwnd in [self.position_hint, self.preview.hwnd, self.reset_positions] {
+            show(hwnd, page == Page::Position);
+        }
         for hwnd in self.download_controls {
             show(hwnd, page == Page::Downloads);
         }
         for hwnd in self
             .channel_checks
             .into_iter()
+            .chain(self.channel_hotkeys)
             .chain(self.channel_status)
-            .chain([self.channel_hint, self.steady_lyrics])
+            .chain(self.channel_labels_and_hint)
+            .chain([self.steady_lyrics])
         {
             show(hwnd, page == Page::Channels);
         }
@@ -360,6 +414,10 @@ impl SetupWindow {
         }
     }
 
+    fn is_hotkey_input(&self, input: HWND) -> bool {
+        self.preferences.is_hotkey_input(input) || self.channel_hotkeys.contains(&input)
+    }
+
     fn check_catalog(&mut self) {
         if self.catalog_lookup.is_some() || self.job.is_some() {
             return;
@@ -376,7 +434,10 @@ impl SetupWindow {
                 set_text(self.status, "");
                 self.refresh_download_options();
             }
-            Err(error) => set_text(self.status, &format!("无法检查更新：{error}")),
+            Err(error) => {
+                set_text(self.status, &format!("无法检查更新：{error}"));
+                self.refresh_download_options();
+            }
         }
     }
 
@@ -408,14 +469,15 @@ impl SetupWindow {
                 set_text(self.status, catalog.status.as_deref().unwrap_or(""));
                 self.catalog = Some(catalog);
             }
-            None => set_text(self.status, "版本查询意外退出，请重新检查。"),
+            None => {
+                set_text(self.download_hint, "版本查询未完成，可以重新检查更新。");
+                set_text(self.status, "版本查询意外退出。");
+            }
         }
         self.refresh_download_options();
     }
 
     fn refresh_download_options(&self) {
-        let idle = self.catalog_lookup.is_none() && self.job.is_none();
-        let mut any = false;
         for (pack, button) in Pack::ALL.into_iter().zip(self.packs) {
             let current = installed_version(&self.resource_dir, pack.channel())
                 .ok()
@@ -452,12 +514,41 @@ impl SetupWindow {
                 }
             }
             set_text(button, &label);
-            any |= download.is_some();
-            unsafe { EnableWindow(button, i32::from(idle && download.is_some())) };
         }
+        self.refresh_download_selection();
+    }
+
+    fn refresh_download_selection(&self) {
+        let checking = self.catalog_lookup.is_some();
+        let busy = self.job.is_some();
+        let mut selected = 0;
+        let mut unavailable = 0;
+        for (pack, button) in Pack::ALL.into_iter().zip(self.packs) {
+            let chosen = checked(button);
+            let available = self.catalog.as_ref().is_some_and(|catalog| catalog.get(pack).is_some());
+            selected += usize::from(chosen);
+            unavailable += usize::from(chosen && !available);
+            // Allow users to clear a selection even if the refreshed catalog omits that pack.
+            let selectable = !busy && (checking || self.catalog.is_none() || available || chosen);
+            unsafe { EnableWindow(button, i32::from(selectable)) };
+        }
+        let hint = if busy {
+            "正在处理所选资源。".to_owned()
+        } else if checking {
+            format!("已选 {selected} 项。可以继续勾选，检查完成后即可下载。")
+        } else if self.catalog.is_none() {
+            "请先检查更新，可提前勾选资源。".into()
+        } else if selected == 0 {
+            "勾选要下载或更新的资源库。".into()
+        } else if unavailable != 0 {
+            format!("已选 {selected} 项，其中 {unavailable} 项暂不可下载。请取消该项或重新检查。")
+        } else {
+            format!("已选 {selected} 项。")
+        };
+        set_text(self.download_selection, &hint);
         unsafe {
-            EnableWindow(self.download, i32::from(idle && any));
-            EnableWindow(self.refresh_releases, i32::from(idle));
+            EnableWindow(self.download, i32::from(!busy && !checking && selected > 0 && unavailable == 0));
+            EnableWindow(self.refresh_releases, i32::from(!busy && !checking));
         }
     }
 
@@ -484,10 +575,16 @@ impl SetupWindow {
             npc,
             police,
         };
-        let styles = self.styles.values().and_then(|styles| {
+        let styles = self.styles.values().and_then(|mut styles| {
+            self.preview.apply_positions(&mut styles);
+            let mut channel_hotkeys = [None; Channel::ALL.len()];
+            for (i, control) in self.channel_hotkeys.into_iter().enumerate() {
+                channel_hotkeys[i] = preferences::read_hotkey(control, CHANNEL_NAMES[i])?;
+            }
             self.preferences.apply(
                 &self.directory,
                 channels,
+                channel_hotkeys,
                 checked(self.steady_lyrics),
                 styles,
             )
@@ -516,14 +613,18 @@ impl SetupWindow {
         if self.job.is_some() || self.catalog_lookup.is_some() {
             return;
         }
-        let Some(catalog) = self.catalog.clone() else {
+        let Some(catalog) = &self.catalog else {
             self.check_catalog();
             return;
         };
-        let selected: Vec<_> = Pack::ALL.into_iter().zip(self.packs)
-            .filter(|&(_, button)| unsafe { SendMessageW(button, BM_GETCHECK, 0, 0) } == CHECKED as isize)
-            .filter_map(|(pack, _)| catalog.get(pack).cloned().map(|item| (pack, item)))
+        let selected: Option<Vec<_>> = Pack::ALL.into_iter().zip(self.packs)
+            .filter(|&(_, button)| checked(button))
+            .map(|(pack, _)| catalog.get(pack).cloned().map(|item| (pack, item)))
             .collect();
+        let Some(selected) = selected else {
+            self.refresh_download_selection();
+            return;
+        };
         if selected.is_empty() {
             set_text(self.status, "请至少选择一个资源库。");
             return;
@@ -546,7 +647,10 @@ impl SetupWindow {
                     for (pack, asset) in selected {
                         match resources::fetch(pack, &asset, &cache, &root, &worker_cancel, &status)
                         {
-                            Ok(message) => installed.push(message),
+                            Ok(message) => {
+                                installed.push(message);
+                                let _ = sender.send(Update::Installed(pack));
+                            }
                             Err(error) if worker_cancel.load(Ordering::Relaxed) => {
                                 return Err(error)
                             }
@@ -578,6 +682,10 @@ impl SetupWindow {
                     set_text(self.status, &message);
                     continue;
                 }
+                Ok(Update::Installed(pack)) => {
+                    preferences::set_checked(self.packs[pack as usize], false);
+                    continue;
+                }
                 Ok(Update::Finished(result)) => result,
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => Err("下载任务意外退出。".into()),
@@ -601,6 +709,7 @@ impl SetupWindow {
         for button in [
             self.subtitles_tab,
             self.styles_tab,
+            self.position_tab,
             self.channels_tab,
             self.downloads_tab,
         ] {
@@ -676,6 +785,8 @@ unsafe extern "system" fn window_proc(
                     match (control_id, notification) {
                         (SUBTITLES_TAB, BN_CLICKED) => state.show_page(Page::Preferences),
                         (STYLES_TAB, BN_CLICKED) => state.show_page(Page::Styles),
+                        (POSITION_TAB, BN_CLICKED) => state.show_page(Page::Position),
+                        (RESET_POSITIONS, BN_CLICKED) => state.preview.reset(),
                         (CHANNELS_TAB, BN_CLICKED) => state.show_page(Page::Channels),
                         (DOWNLOADS_TAB, BN_CLICKED) => state.show_page(Page::Downloads),
                         (preferences::SAVE, BN_CLICKED) => state.save(),
@@ -701,6 +812,9 @@ unsafe extern "system" fn window_proc(
                         }
                         (DOWNLOAD, BN_CLICKED) => state.start(),
                         (REFRESH_RELEASES, BN_CLICKED) => state.check_catalog(),
+                        (_, BN_CLICKED) if state.packs.contains(&lparam) => {
+                            state.refresh_download_selection();
+                        }
                         (CLOSE, BN_CLICKED) => state.close(hwnd),
                         (_, EN_CHANGE) if state.preferences.layout_input_changed(lparam) => {
                             state.preferences.refresh_layout(&state.directory);

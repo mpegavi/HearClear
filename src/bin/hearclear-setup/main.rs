@@ -5,6 +5,8 @@ mod release_catalog;
 mod resources;
 
 #[cfg(windows)]
+mod layout_preview;
+#[cfg(windows)]
 mod preferences;
 #[cfg(windows)]
 mod window;

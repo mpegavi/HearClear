@@ -1,6 +1,6 @@
 //! Reusable premultiplied BGRA surface for the click-through HUD.
 
-use crate::Result;
+use crate::{Result, DEFAULT_FONT_FAMILY};
 use std::{collections::HashMap, ffi::c_void, mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
@@ -106,6 +106,7 @@ pub struct Surface {
     canvas: Bitmap,
     mask: Bitmap,
     fonts: HashMap<(i32, bool), HFONT>,
+    font_family: String,
 }
 
 impl Surface {
@@ -122,6 +123,7 @@ impl Surface {
             canvas,
             mask,
             fonts: HashMap::new(),
+            font_family: DEFAULT_FONT_FAMILY.into(),
         })
     }
 
@@ -133,8 +135,27 @@ impl Surface {
         self.canvas.pixels_mut().fill([0; 4]);
     }
 
+    pub fn font_family(&self) -> &str {
+        &self.font_family
+    }
+
+    pub fn set_font_family(&mut self, family: &str) {
+        if self.font_family != family {
+            self.clear_fonts();
+            self.font_family = family.into();
+        }
+    }
+
+    fn clear_fonts(&mut self) {
+        for (_, font) in self.fonts.drain().filter(|&(_, font)| font != 0) {
+            unsafe { DeleteObject(font) };
+        }
+    }
+
     fn font(&mut self, size: i32, bold: bool) -> HFONT {
+        let family = &self.font_family;
         *self.fonts.entry((size, bold)).or_insert_with(|| unsafe {
+            let family: Vec<_> = family.encode_utf16().chain(Some(0)).collect();
             CreateFontW(
                 -size,
                 0,
@@ -149,7 +170,7 @@ impl Surface {
                 CLIP_DEFAULT_PRECIS as u32,
                 ANTIALIASED_QUALITY as u32,
                 DEFAULT_PITCH as u32,
-                windows_sys::core::w!("Microsoft YaHei UI"),
+                family.as_ptr(),
             )
         })
     }
@@ -293,9 +314,7 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        for &font in self.fonts.values().filter(|&&font| font != 0) {
-            unsafe { DeleteObject(font) };
-        }
+        self.clear_fonts();
     }
 }
 

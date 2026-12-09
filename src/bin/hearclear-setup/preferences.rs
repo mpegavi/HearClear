@@ -1,7 +1,10 @@
 use super::window::{control, set_text};
 use hearclear::{
-    hotkey::Hotkey, hud_layout::HudLayout, radio::Channel, ChannelStyle, Channels, Display,
-    LyricsPosition, PoliceDisplay, Result, Settings, SubtitleStyles, MAX_SUBTITLE_OFFSET_MS,
+    hotkey::{Hotkey, Modifiers},
+    hud_layout::{HudLayout, Module},
+    radio::Channel,
+    Channels, Display, LyricsMode, PoliceDisplay, PoliceFeedMode, Result, Settings, SubtitleStyles,
+    DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
 };
 use std::{
     ffi::{c_void, OsString},
@@ -19,7 +22,10 @@ use windows_sys::{
                 CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
                 OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
-            Input::KeyboardAndMouse::EnableWindow,
+            Input::KeyboardAndMouse::{
+                EnableWindow, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN,
+                VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB,
+            },
             Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS},
             WindowsAndMessaging::*,
         },
@@ -38,7 +44,7 @@ pub(super) struct Preferences {
     display: HWND,
     language: HWND,
     text_size: HWND,
-    bottom_margin: HWND,
+    bottom_margin: f64,
     use_layout: HWND,
     layout_file: HWND,
     resource_dir: HWND,
@@ -79,20 +85,13 @@ impl Preferences {
             usize::from(settings.language == "zh-Hant"),
         )?;
 
-        form.label([20, 166, 122, 22], "字幕字号")?;
+        form.label([20, 166, 122, 22], "默认字号")?;
         let text_size = form.edit([151, 162, 83, 24], &settings.text_size.to_string())?;
         form.label([244, 166, 300, 22], "16–72 px（以 1080p 为基准）")?;
-        form.label([20, 200, 122, 22], "距画面底部")?;
-        let bottom_margin = form.edit(
-            [151, 196, 83, 24],
-            &(settings.bottom_margin * 100.0).to_string(),
-        )?;
-        form.label([244, 200, 300, 22], "2–45 %")?;
-
         let use_layout = form.checkbox(
-            [20, 235, 510, 24],
+            [20, 209, 510, 24],
             USE_LAYOUT,
-            "使用自定义 HUD 布局",
+            "使用导入的 HUD 布局",
             settings.use_custom_layout,
         )?;
         let layout_text = settings
@@ -100,36 +99,24 @@ impl Preferences {
             .as_deref()
             .map(|path| path.to_string_lossy())
             .unwrap_or_default();
-        let layout_file = form.edit([20, 264, 420, 25], &layout_text)?;
-        form.button([451, 263, 90, 26], BROWSE_LAYOUT, "选择文件…")?;
-        let layout_hint = form.label([20, 294, 527, 32], "")?;
+        let layout_file = form.edit([20, 238, 420, 25], &layout_text)?;
+        form.button([451, 237, 90, 26], BROWSE_LAYOUT, "选择文件…")?;
+        let layout_hint = form.label([20, 268, 527, 32], "")?;
 
-        form.label([20, 330, 122, 22], "GameSub 目录")?;
+        form.label([20, 304, 122, 22], "GameSub 目录")?;
         let resource_dir = form.edit(
-            [151, 326, 289, 25],
+            [151, 300, 289, 25],
             &settings.resource_dir.to_string_lossy(),
         )?;
-        form.button([451, 325, 90, 26], BROWSE_RESOURCES, "浏览…")?;
+        form.button([451, 299, 90, 26], BROWSE_RESOURCES, "浏览…")?;
 
-        form.label([20, 368, 122, 22], "打开设置快捷键")?;
-        let settings_hotkey = form.edit(
-            [151, 364, 390, 25],
-            &settings
-                .settings_hotkey
-                .map(|key| key.to_string())
-                .unwrap_or_default(),
-        )?;
-        form.label([20, 402, 122, 22], "切换字幕快捷键")?;
-        let toggle_hotkey = form.edit(
-            [151, 398, 390, 25],
-            &settings
-                .toggle_hotkey
-                .map(|key| key.to_string())
-                .unwrap_or_default(),
-        )?;
+        form.label([20, 342, 122, 22], "打开设置快捷键")?;
+        let settings_hotkey = form.hotkey([151, 338, 390, 25], settings.settings_hotkey)?;
+        form.label([20, 376, 122, 22], "切换字幕快捷键")?;
+        let toggle_hotkey = form.hotkey([151, 372, 390, 25], settings.toggle_hotkey)?;
         form.label(
-            [20, 430, 521, 25],
-            "格式示例：Ctrl+Shift+U。清空某项可关闭该快捷键。",
+            [20, 404, 521, 25],
+            "点击输入框后按下组合键。按退格键或 Delete 可清空。",
         )?;
 
         let page = Self {
@@ -138,7 +125,7 @@ impl Preferences {
             display,
             language,
             text_size,
-            bottom_margin,
+            bottom_margin: settings.bottom_margin,
             use_layout,
             layout_file,
             resource_dir,
@@ -160,12 +147,14 @@ impl Preferences {
         &self,
         directory: &Path,
         channels: Channels,
+        channel_hotkeys: [Option<Hotkey>; Channel::ALL.len()],
         steady_lyrics: bool,
         subtitle_styles: SubtitleStyles,
     ) -> Result<Settings> {
         let mut settings = self.layout_settings();
         settings.show_subtitles = checked(self.show_subtitles);
         settings.channels = channels;
+        settings.channel_hotkeys = Some(channel_hotkeys);
         settings.steady_lyrics = steady_lyrics;
         settings.subtitle_styles = subtitle_styles;
         settings.display = match current(self.display) {
@@ -183,11 +172,6 @@ impl Preferences {
             .trim()
             .parse()
             .map_err(|_| "字号请输入 16 到 72 之间的整数。")?;
-        settings.bottom_margin = entered(self.bottom_margin)
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| "距画面底部请输入 2 到 45 之间的百分比。")?
-            / 100.0;
         settings.settings_hotkey = read_hotkey(self.settings_hotkey, "打开设置快捷键")?;
         settings.toggle_hotkey = read_hotkey(self.toggle_hotkey, "切换字幕快捷键")?;
         if settings.use_custom_layout && settings.hud_layout_file.is_some() {
@@ -220,6 +204,10 @@ impl Preferences {
         [self.layout_file, self.resource_dir].contains(&input)
     }
 
+    pub fn is_hotkey_input(&self, input: HWND) -> bool {
+        [self.settings_hotkey, self.toggle_hotkey].contains(&input)
+    }
+
     pub fn refresh_layout(&self, directory: &Path) {
         let settings = self.layout_settings();
         let active = if settings.use_custom_layout {
@@ -227,7 +215,7 @@ impl Preferences {
                 Ok(Some(_)) => {
                     set_text(
                         self.layout_hint,
-                        "已选用 HUD 布局文件。关闭自定义布局可恢复预设字号和位置。",
+                        "已导入 HUD 布局。拖动过的区域优先使用预览中保存的位置。",
                     );
                     true
                 }
@@ -249,14 +237,31 @@ impl Preferences {
         } else {
             set_text(
                 self.layout_hint,
-                "使用预设字号和位置。文件留空时会查找默认的 hud-layout.json。",
+                "位置可以在「位置预览」中调整。",
             );
             false
         };
         unsafe {
             EnableWindow(self.text_size, i32::from(!active));
-            EnableWindow(self.bottom_margin, i32::from(!active));
         }
+    }
+
+    pub fn preview_settings(
+        &self,
+        directory: &Path,
+        styles: SubtitleStyles,
+    ) -> (Settings, Option<HudLayout>) {
+        let mut settings = self.layout_settings();
+        settings.subtitle_styles = styles;
+        if let Ok(size) = entered(self.text_size).trim().parse::<i32>() {
+            if (16..=72).contains(&size) {
+                settings.text_size = size;
+            }
+        }
+        let layout = settings.use_custom_layout
+            .then(|| settings.load_hud_layout(directory).ok().flatten())
+            .flatten();
+        (settings, layout)
     }
 
     fn layout_settings(&self) -> Settings {
@@ -264,6 +269,7 @@ impl Preferences {
         let resources = entered(self.resource_dir);
         Settings {
             resource_dir: PathBuf::from(resources.trim()),
+            bottom_margin: self.bottom_margin,
             hud_layout_file: (!layout_path.trim().is_empty())
                 .then(|| PathBuf::from(layout_path.trim())),
             use_custom_layout: checked(self.use_layout),
@@ -272,96 +278,107 @@ impl Preferences {
     }
 }
 
-const CHANNEL_NAMES: [&str; 4] = ["电台与播客", "音乐歌词", "NPC 对白", "警频播报"];
-const LYRIC_POSITIONS: [LyricsPosition; 5] = [
-    LyricsPosition::FollowLayout,
-    LyricsPosition::Left,
-    LyricsPosition::Right,
-    LyricsPosition::Top,
-    LyricsPosition::Bottom,
+const CHANNEL_NAMES: [&str; 4] = ["电台与播客", "音乐歌词", "路人对白", "警频播报"];
+const FONT_OPTIONS: [&str; 7] = [
+    "默认字体",
+    DEFAULT_FONT_FAMILY,
+    "SimHei",
+    "SimSun",
+    "DengXian",
+    "Segoe UI",
+    "Arial",
 ];
 
 pub(super) struct StylesPage {
     controls: Vec<HWND>,
+    original: SubtitleStyles,
     displays: [HWND; 4],
     offsets: [HWND; 4],
-    lyrics_position: HWND,
-    lyrics_size: HWND,
+    fonts: [HWND; Module::ALL.len()],
+    sizes: [HWND; Module::ALL.len()],
+    lyrics_mode: HWND,
     police_display: HWND,
+    police_feed: HWND,
 }
 
 impl StylesPage {
-    pub fn create(parent: HWND, module: HINSTANCE, settings: &Settings) -> Result<Self> {
+    pub fn create(parent: HWND, module: HINSTANCE, settings: &Settings, directory: &Path) -> Result<Self> {
         let mut form = Form {
             parent,
             module,
             controls: Vec::new(),
         };
-        let styles = settings.subtitle_styles;
-        form.label([20, 64, 135, 22], "频道")?;
-        form.label([166, 64, 204, 22], "字幕显示方式")?;
-        form.label([393, 64, 145, 22], "时间微调（毫秒）")?;
+        let styles = &settings.subtitle_styles;
+        let layout = settings.use_custom_layout
+            .then(|| settings.load_hud_layout(directory).ok().flatten())
+            .flatten();
+        form.label([20, 64, 98, 22], "区域")?;
+        form.label([120, 64, 147, 22], "字体")?;
+        form.label([277, 64, 63, 22], "字号")?;
+        form.label([346, 64, 105, 22], "显示语言")?;
+        form.label([457, 64, 84, 22], "同步（ms）")?;
+
+        let mut fonts = [0; Module::ALL.len()];
+        let mut sizes = [0; Module::ALL.len()];
         let mut displays = [0; 4];
         let mut offsets = [0; 4];
-        for (i, channel) in Channel::ALL.into_iter().enumerate() {
-            let style = styles.channel(channel);
-            let y = 96 + i as i32 * 37;
-            form.label([20, y + 4, 133, 24], CHANNEL_NAMES[i])?;
-            displays[i] = form.combo(
-                [166, y, 204, 130],
-                &["跟随全局", "中文优先", "仅显示原文", "双语"],
-                style.display.map_or(0, |v| display_index(v) + 1),
+        let names = ["电台与播客", "音乐歌词", "路人对白", "警频播报", "警情卡"];
+        for (i, block) in Module::ALL.into_iter().enumerate() {
+            let style = styles.blocks.get(block);
+            let y = 92 + i as i32 * 37;
+            form.label([20, y + 4, 98, 24], names[i])?;
+            fonts[i] = form.font_combo([120, y, 147, 174], style.font_family.as_deref())?;
+            let size = if block == Module::Lyrics {
+                style.text_size.or(styles.lyrics_size)
+            } else {
+                style.text_size
+            };
+            sizes[i] = form.edit(
+                [277, y, 58, 24],
+                &size.map_or_else(String::new, |size| size.to_string()),
             )?;
-            offsets[i] = form.edit([393, y, 148, 24], &style.offset_ms.to_string())?;
+
+            if let Some(&channel) = Channel::ALL.get(i) {
+                let style = styles.channel(channel);
+                displays[i] = form.combo(
+                    [346, y, 105, 130],
+                    &["跟随全局", "中文优先", "仅显示原文", "双语"],
+                    style.display.map_or(0, |v| display_index(v) + 1),
+                )?;
+                offsets[i] = form.edit([457, y, 84, 24], &style.offset_ms.to_string())?;
+            }
         }
-        form.label(
-            [20, 249, 521, 24],
-            "正数提前，负数延后。范围 −5000 至 5000，0 为原始时间。",
-        )?;
+        form.label([20, 287, 521, 20], "字号 16–72，留空沿用默认字号。可选择字体，也可输入已安装的字体名。")?;
+        form.label([20, 311, 521, 20], "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。")?;
 
-        form.label([20, 295, 133, 24], "歌词位置")?;
-        let position = LYRIC_POSITIONS
-            .iter()
-            .position(|value| *value == styles.lyrics_position)
-            .unwrap_or(0);
-        let lyrics_position = form.combo(
-            [166, 291, 375, 156],
-            &[
-                "沿用 HUD 布局",
-                "左侧滚动",
-                "右侧滚动",
-                "顶部精简",
-                "底部精简",
-            ],
-            position,
+        form.label([20, 348, 95, 24], "歌词样式")?;
+        let lyrics_mode = form.combo(
+            [120, 344, 421, 96],
+            &["QQ 式滚动歌词", "单行歌词"],
+            usize::from(styles.lyrics_mode(layout.as_ref()) == LyricsMode::SingleLine),
         )?;
-
-        form.label([20, 333, 133, 24], "歌词字号")?;
-        let lyrics_size = form.edit(
-            [166, 329, 104, 24],
-            &styles
-                .lyrics_size
-                .map_or_else(String::new, |size| size.to_string()),
-        )?;
-        form.label([286, 333, 255, 22], "16–72 px，留空跟随布局或全局字号")?;
-
-        form.label([20, 371, 133, 24], "警频模式")?;
+        form.label([20, 386, 95, 24], "警频模式")?;
         let police_display = form.combo(
-            [166, 367, 375, 110],
+            [120, 382, 421, 96],
             &["只显示语音播报", "语音播报＋警情卡"],
             usize::from(styles.police_display == PoliceDisplay::RadioAndCard),
         )?;
-        form.label(
-            [20, 413, 521, 36],
-            "歌词位置预设只影响歌词。警情卡的位置仍可由 HUD 布局调整。",
+        form.label([20, 424, 95, 24], "警情条数")?;
+        let police_feed = form.combo(
+            [120, 420, 421, 98],
+            &["单条（最新通报）", "多条（最近三条通报）"],
+            usize::from(styles.police_feed == PoliceFeedMode::Recent),
         )?;
         Ok(Self {
             controls: form.controls,
+            original: styles.clone(),
             displays,
             offsets,
-            lyrics_position,
-            lyrics_size,
+            fonts,
+            sizes,
+            lyrics_mode,
             police_display,
+            police_feed,
         })
     }
 
@@ -371,59 +388,64 @@ impl StylesPage {
         }
     }
 
+    pub fn preview_values(&self) -> SubtitleStyles {
+        let mut styles = self.original.clone();
+        styles.lyrics_size = None;
+        styles.lyrics_mode = Some(if current(self.lyrics_mode) == 1 {
+            LyricsMode::SingleLine
+        } else {
+            LyricsMode::Scroll
+        });
+        styles.police_feed = if current(self.police_feed) == 1 {
+            PoliceFeedMode::Recent
+        } else {
+            PoliceFeedMode::Latest
+        };
+        for (i, module) in Module::ALL.into_iter().enumerate() {
+            let block = styles.blocks.get_mut(module);
+            block.text_size = entered(self.sizes[i])
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|size| (16..=72).contains(size));
+            let name = entered(self.fonts[i]);
+            let name = name.trim();
+            block.font_family = (!name.is_empty() && name != FONT_OPTIONS[0]).then(|| name.into());
+        }
+        styles
+    }
+
     pub fn values(&self) -> Result<SubtitleStyles> {
-        let mut channels = [ChannelStyle::default(); 4];
-        for (i, style) in channels.iter_mut().enumerate() {
+        let styles = self.preview_values();
+        for (i, module) in Module::ALL.into_iter().enumerate() {
+            if !entered(self.sizes[i]).trim().is_empty() && styles.blocks.get(module).text_size.is_none() {
+                return Err("各区域字号请输入 16 到 72 之间的整数。".into());
+            }
+        }
+        let mut blocks = [styles.radio, styles.music, styles.npc, styles.police];
+        for (i, style) in blocks.iter_mut().enumerate() {
             style.display = match current(self.displays[i]) {
                 1 => Some(Display::Translation),
                 2 => Some(Display::Source),
                 3 => Some(Display::Bilingual),
                 _ => None,
             };
-            let value = entered(self.offsets[i]);
-            style.offset_ms = value
+            style.offset_ms = entered(self.offsets[i])
                 .trim()
                 .parse::<i32>()
                 .ok()
-                .filter(|offset| {
-                    (-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(offset)
-                })
+                .filter(|offset| (-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(offset))
                 .ok_or_else(|| {
-                    format!(
-                        "{}的时间微调请输入 -5000 到 5000 之间的整数。",
-                        CHANNEL_NAMES[i]
-                    )
+                    format!("{}的时间微调请输入 -5000 到 5000 之间的整数。", CHANNEL_NAMES[i])
                 })?;
         }
-        let size = entered(self.lyrics_size);
-        let lyrics_size = if size.trim().is_empty() {
-            None
+        let [radio, music, npc, police] = blocks;
+        let police_display = if current(self.police_display) == 0 {
+            PoliceDisplay::RadioOnly
         } else {
-            Some(
-                size.trim()
-                    .parse::<i32>()
-                    .ok()
-                    .filter(|size| (16..=72).contains(size))
-                    .ok_or("歌词字号请输入 16 到 72 之间的整数。")?,
-            )
+            PoliceDisplay::RadioAndCard
         };
-        let [radio, music, npc, police] = channels;
-        Ok(SubtitleStyles {
-            radio,
-            music,
-            npc,
-            police,
-            lyrics_size,
-            lyrics_position: LYRIC_POSITIONS
-                .get(current(self.lyrics_position) as usize)
-                .copied()
-                .unwrap_or_default(),
-            police_display: if current(self.police_display) == 0 {
-                PoliceDisplay::RadioOnly
-            } else {
-                PoliceDisplay::RadioAndCard
-            },
-        })
+        Ok(SubtitleStyles { radio, music, npc, police, police_display, ..styles })
     }
 }
 
@@ -477,6 +499,28 @@ impl Form {
         )
     }
 
+    fn hotkey(&mut self, bounds: [i32; 4], shortcut: Option<Hotkey>) -> Result<HWND> {
+        let hwnd = hotkey_input(self.parent, self.module, bounds, shortcut)?;
+        self.controls.push(hwnd);
+        Ok(hwnd)
+    }
+
+    fn font_combo(&mut self, bounds: [i32; 4], family: Option<&str>) -> Result<HWND> {
+        let control = self.add(
+            w!("COMBOBOX"),
+            WS_TABSTOP | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            bounds,
+            0,
+            "",
+        )?;
+        unsafe { SendMessageW(control, CB_LIMITTEXT, 31, 0) };
+        Self::populate_combo(control, &FONT_OPTIONS, 0)?;
+        if let Some(family) = family {
+            set_text(control, family);
+        }
+        Ok(control)
+    }
+
     fn combo(&mut self, bounds: [i32; 4], options: &[&str], selected: usize) -> Result<HWND> {
         let control = self.add(
             w!("COMBOBOX"),
@@ -485,6 +529,11 @@ impl Form {
             0,
             "",
         )?;
+        Self::populate_combo(control, options, selected)?;
+        Ok(control)
+    }
+
+    fn populate_combo(control: HWND, options: &[&str], selected: usize) -> Result<()> {
         for option in options {
             let text: Vec<_> = option.encode_utf16().chain(Some(0)).collect();
             if unsafe { SendMessageW(control, CB_ADDSTRING, 0, text.as_ptr() as isize) } < 0 {
@@ -492,7 +541,7 @@ impl Form {
             }
         }
         unsafe { SendMessageW(control, CB_SETCURSEL, selected, 0) };
-        Ok(control)
+        Ok(())
     }
 }
 
@@ -516,7 +565,48 @@ pub(super) fn set_checked(control: HWND, value: bool) {
     unsafe { SendMessageW(control, BM_SETCHECK, usize::from(value), 0) };
 }
 
-fn read_hotkey(control: HWND, label: &str) -> Result<Option<Hotkey>> {
+pub(super) fn hotkey_input(
+    parent: HWND,
+    module: HINSTANCE,
+    bounds: [i32; 4],
+    shortcut: Option<Hotkey>,
+) -> Result<HWND> {
+    let text = shortcut.map(|key| key.to_string()).unwrap_or_default();
+    control(
+        parent,
+        module,
+        w!("EDIT"),
+        WS_TABSTOP | WS_BORDER | (ES_AUTOHSCROLL | ES_READONLY) as u32,
+        bounds,
+        0,
+        &text,
+    )
+}
+
+pub(super) fn capture_hotkey(message: &MSG) -> bool {
+    let key = message.wParam as u16;
+    let down = |key| unsafe { GetKeyState(i32::from(key)) < 0 };
+    if matches!(key, VK_TAB | VK_ESCAPE) || down(VK_LWIN) || down(VK_RWIN) {
+        return false;
+    }
+    if message.lParam & (1 << 30) != 0 {
+        return true;
+    }
+
+    let modifiers = Modifiers {
+        ctrl: down(VK_CONTROL),
+        shift: down(VK_SHIFT),
+        alt: down(VK_MENU),
+    };
+    if matches!(key, VK_BACK | VK_DELETE) && modifiers == Modifiers::default() {
+        set_text(message.hwnd, "");
+    } else if let Ok(hotkey) = Hotkey::from_virtual_key(key, modifiers) {
+        set_text(message.hwnd, &hotkey.to_string());
+    }
+    true
+}
+
+pub(super) fn read_hotkey(control: HWND, label: &str) -> Result<Option<Hotkey>> {
     let input = entered(control);
     let input = input.trim();
     if input.is_empty() {
@@ -655,7 +745,8 @@ mod tests {
             if parent == 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            let form = Preferences::create(parent, module, &Settings::default(), &directory)?;
+            let initial = Settings { bottom_margin: 0.125, ..Settings::default() };
+            let form = Preferences::create(parent, module, &initial, &directory)?;
             set_checked(form.show_subtitles, false);
             set_checked(form.use_layout, false);
             unsafe {
@@ -663,13 +754,13 @@ mod tests {
                 SendMessageW(form.language, CB_SETCURSEL, 1, 0);
             }
             set_text(form.text_size, "36");
-            set_text(form.bottom_margin, "12.5");
             set_text(form.resource_dir, "字幕库");
             set_text(form.settings_hotkey, "");
             set_text(form.toggle_hotkey, "shift + ctrl + f23");
             let saved = form.apply(
                 &directory,
                 Channels::default(),
+                Settings::default().channel_hotkeys(),
                 false,
                 SubtitleStyles::default(),
             )?;
@@ -688,6 +779,7 @@ mod tests {
                 .apply(
                     &directory,
                     Channels::default(),
+                    Settings::default().channel_hotkeys(),
                     false,
                     SubtitleStyles::default()
                 )
@@ -699,6 +791,7 @@ mod tests {
                 .apply(
                     &directory,
                     Channels::default(),
+                    Settings::default().channel_hotkeys(),
                     false,
                     SubtitleStyles::default()
                 )

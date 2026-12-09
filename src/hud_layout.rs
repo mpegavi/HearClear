@@ -1,6 +1,6 @@
 //! The JSON layout exported by Veyra-LocalizationPlus's offline HUD editor.
 
-use crate::Result;
+use crate::{LyricsMode, LyricsPosition, PoliceFeedMode, Result, Settings};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -12,7 +12,7 @@ const DESIGN_WIDTH: f64 = 1920.0;
 const DESIGN_HEIGHT: f64 = 1080.0;
 const MAX_FILE_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Module {
     Dialogue,
@@ -20,6 +20,144 @@ pub enum Module {
     Lyrics,
     PoliceStatus,
     PoliceRadio,
+}
+
+impl Module {
+    pub const ALL: [Self; 5] = [
+        Self::Dialogue,
+        Self::Lyrics,
+        Self::Npc,
+        Self::PoliceRadio,
+        Self::PoliceStatus,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HudPanel {
+    pub bounds: [i32; 4],
+    pub font_size: i32,
+    pub top_inset: Option<i32>,
+}
+
+impl HudPanel {
+    pub fn place(
+        module: Module,
+        [width, height]: [i32; 2],
+        settings: &Settings,
+        layout: Option<&HudLayout>,
+    ) -> Self {
+        let styles = &settings.subtitle_styles;
+        let block = styles.blocks.get(module);
+        let is_lyrics = module == Module::Lyrics;
+        let recent_police = styles.police_feed == PoliceFeedMode::Recent;
+        let lyrics_mode = styles.lyrics_mode(layout);
+        let imported = layout
+            .filter(|_| !is_lyrics || styles.lyrics_position == LyricsPosition::FollowLayout)
+            .map(|layout| layout.place(module, width as u32, height as u32));
+        let height_scale = f64::from(height) / DESIGN_HEIGHT;
+        let viewport_scale = height_scale.min(f64::from(width) / DESIGN_WIDTH);
+
+        let font_size = match (block.text_size, imported) {
+            (Some(size), _) => f64::from(size) * height_scale,
+            (None, Some(target)) => {
+                let size = match module {
+                    Module::PoliceStatus => 22,
+                    Module::Lyrics => styles.lyrics_size.unwrap_or(27),
+                    _ => 27,
+                };
+                f64::from(size) * target.scale
+            }
+            (None, None) => {
+                let size = match module {
+                    Module::Lyrics => styles.lyrics_size.unwrap_or(settings.text_size),
+                    Module::PoliceStatus => settings.text_size * 4 / 5,
+                    _ => settings.text_size,
+                };
+                f64::from(size) * height_scale
+            }
+        };
+        let min_font = if is_lyrics || imported.is_some() { 10 } else { 13 };
+        let font_size = (font_size.round() as i32).clamp(min_font, 144);
+        let [mut x, mut y, mut panel_width, mut panel_height] = if let Some(target) = imported {
+            [target.x, target.y, target.width, target.height].map(|value| value.round() as i32)
+        } else {
+            let base_font = (f64::from(settings.text_size) * height_scale).round() as i32;
+            let caption_height = (font_size * 5).min(height / 2);
+            let base_height = (base_font.clamp(16, 96) * 5).min(height / 2);
+            let margin = (f64::from(height) * settings.bottom_margin).round() as i32;
+            let dialogue_top = height - margin - caption_height;
+            let caption_width = if block.position.is_some() { width * 3 / 5 } else { width * 84 / 100 };
+            let center = (width - caption_width) / 2;
+            match module {
+                Module::Dialogue => [center, dialogue_top, caption_width, caption_height],
+                Module::Npc => [center, dialogue_top - base_height, caption_width, caption_height],
+                Module::PoliceRadio => [width * 3 / 100, height / 8, width / 3, caption_height],
+                Module::PoliceStatus => {
+                    let top = if recent_police && styles.blocks.police_radio.position.is_none() {
+                        let [_, top, _, rows] = Self::place(Module::PoliceRadio, [width, height], settings, layout).bounds;
+                        top + rows + 8
+                    } else {
+                        height / 8 + base_height + 8
+                    };
+                    [width * 3 / 100, top, width * 19 / 100, (height - top).min(font_size * 22)]
+                }
+                Module::Lyrics if styles.lyrics_position.compact() => {
+                    let edge = height / 20;
+                    let rows = font_size * 3;
+                    let top = if styles.lyrics_position == LyricsPosition::Top {
+                        edge
+                    } else {
+                        height - edge - rows
+                    };
+                    [width / 8, top, width * 3 / 4, rows]
+                }
+                Module::Lyrics => {
+                    let left = if styles.lyrics_position == LyricsPosition::Left {
+                        width * 3 / 100
+                    } else {
+                        width * 72 / 100
+                    };
+                    [left, height / 5, width / 4, height * 39 / 100]
+                }
+            }
+        };
+        if is_lyrics {
+            match lyrics_mode {
+                LyricsMode::Scroll => {
+                    panel_width = panel_width.max(font_size * 11);
+                    panel_height = panel_height.max(font_size * 8);
+                }
+                LyricsMode::SingleLine => {
+                    panel_width = panel_width.max(width / 2);
+                    panel_height = font_size * 2;
+                }
+            }
+        } else if module == Module::PoliceRadio && recent_police {
+            panel_width = panel_width.max(font_size * 12);
+            panel_height = panel_height.max((font_size * 13).min(height / 2));
+        } else if module == Module::PoliceStatus {
+            panel_width = panel_width.max(font_size * 8);
+        } else if block.text_size.is_some() {
+            panel_height = panel_height.max(font_size * 5);
+        }
+        panel_width = panel_width.clamp(1, width.max(1));
+        panel_height = panel_height.clamp(1, height.max(1));
+        if let Some(position) = block.position {
+            x = (position.x * f64::from(width)).round() as i32;
+            y = (position.y * f64::from(height)).round() as i32;
+        }
+        Self {
+            bounds: [
+                x.clamp(0, (width - panel_width).max(0)),
+                y.clamp(0, (height - panel_height).max(0)),
+                panel_width,
+                panel_height,
+            ],
+            font_size,
+            top_inset: imported.map(|target| (4.0 * target.scale).round() as i32)
+                .or_else(|| is_lyrics.then_some((4.0 * viewport_scale).round() as i32)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -63,6 +201,11 @@ fn default_width() -> f64 {
 }
 
 impl HudLayout {
+    pub fn compact_lyrics(&self) -> bool {
+        let lyrics = &self.modules.lyrics;
+        lyrics.y >= 0.60 && (0.10..=0.65).contains(&lyrics.x)
+    }
+
     /// A missing file is normal. A corrupt or unsupported file is reported to the caller.
     pub fn read(path: &Path) -> Result<Option<Self>> {
         let file = match File::open(path) {
@@ -91,7 +234,7 @@ impl HudLayout {
             Module::Lyrics => {
                 let lyrics = &self.modules.lyrics;
                 // The editor classifies the requested anchor before moving it inside the viewport.
-                if lyrics.y >= 0.60 && (0.10..=0.65).contains(&lyrics.x) {
+                if self.compact_lyrics() {
                     (lyrics, 840.0, 96.0)
                 } else {
                     (lyrics, 396.0, 420.0)

@@ -1,6 +1,6 @@
 use crate::{
-    hotkey::{Hotkey, OPEN_SETTINGS, TOGGLE_SUBTITLES},
-    hud_layout::HudLayout,
+    hotkey::{Hotkey, CHANNEL_HOTKEYS, OPEN_SETTINGS, TOGGLE_SUBTITLES},
+    hud_layout::{HudLayout, Module},
     radio::Channel,
     Result,
 };
@@ -41,6 +41,14 @@ impl Default for Channels {
 }
 
 impl Channels {
+    #[cfg(windows)]
+    pub(crate) const HIDDEN: Self = Self {
+        radio: false,
+        music: false,
+        npc: false,
+        police: false,
+    };
+
     pub fn enabled(self, channel: Channel) -> bool {
         match channel {
             Channel::Radio => self.radio,
@@ -54,6 +62,18 @@ impl Channels {
         Channel::ALL.into_iter().fold(0, |mask, ch| {
             mask | (u8::from(self.enabled(ch)) << ch as usize)
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn toggle(&mut self, channel: Channel) -> bool {
+        let visible = match channel {
+            Channel::Radio => &mut self.radio,
+            Channel::Music => &mut self.music,
+            Channel::Npc => &mut self.npc,
+            Channel::Police => &mut self.police,
+        };
+        *visible = !*visible;
+        *visible
     }
 }
 
@@ -93,6 +113,78 @@ pub enum PoliceDisplay {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PoliceFeedMode {
+    #[default]
+    Latest,
+    Recent,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LyricsMode {
+    Scroll,
+    SingleLine,
+}
+
+pub const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HudPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BlockStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<HudPosition>,
+}
+
+impl BlockStyle {
+    pub fn font_family(&self) -> &str {
+        self.font_family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct BlockStyles {
+    pub dialogue: BlockStyle,
+    pub npc: BlockStyle,
+    pub lyrics: BlockStyle,
+    pub police_radio: BlockStyle,
+    pub police_status: BlockStyle,
+}
+
+impl BlockStyles {
+    pub fn get(&self, module: Module) -> &BlockStyle {
+        match module {
+            Module::Dialogue => &self.dialogue,
+            Module::Npc => &self.npc,
+            Module::Lyrics => &self.lyrics,
+            Module::PoliceRadio => &self.police_radio,
+            Module::PoliceStatus => &self.police_status,
+        }
+    }
+
+    pub fn get_mut(&mut self, module: Module) -> &mut BlockStyle {
+        match module {
+            Module::Dialogue => &mut self.dialogue,
+            Module::Npc => &mut self.npc,
+            Module::Lyrics => &mut self.lyrics,
+            Module::PoliceRadio => &mut self.police_radio,
+            Module::PoliceStatus => &mut self.police_status,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubtitleStyles {
     pub radio: ChannelStyle,
@@ -102,17 +194,30 @@ pub struct SubtitleStyles {
     pub lyrics_position: LyricsPosition,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyrics_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lyrics_mode: Option<LyricsMode>,
+    pub blocks: BlockStyles,
     pub police_display: PoliceDisplay,
+    pub police_feed: PoliceFeedMode,
 }
 
 impl SubtitleStyles {
-    pub fn channel(self, channel: Channel) -> ChannelStyle {
+    pub fn channel(&self, channel: Channel) -> ChannelStyle {
         match channel {
             Channel::Radio => self.radio,
             Channel::Music => self.music,
             Channel::Npc => self.npc,
             Channel::Police => self.police,
         }
+    }
+
+    pub fn lyrics_mode(&self, layout: Option<&HudLayout>) -> LyricsMode {
+        self.lyrics_mode.unwrap_or_else(|| {
+            let compact = self.lyrics_position.compact()
+                || (self.lyrics_position == LyricsPosition::FollowLayout
+                    && layout.is_some_and(HudLayout::compact_lyrics));
+            if compact { LyricsMode::SingleLine } else { LyricsMode::Scroll }
+        })
     }
 }
 
@@ -130,6 +235,8 @@ pub struct Settings {
     pub steady_lyrics: bool,
     pub settings_hotkey: Option<Hotkey>,
     pub toggle_hotkey: Option<Hotkey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_hotkeys: Option<[Option<Hotkey>; Channel::ALL.len()]>,
     pub use_custom_layout: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hud_layout_file: Option<PathBuf>,
@@ -149,6 +256,7 @@ impl Default for Settings {
             steady_lyrics: false,
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
+            channel_hotkeys: None,
             // Existing installs automatically use hud-layout.json when present.
             use_custom_layout: true,
             hud_layout_file: None,
@@ -194,6 +302,17 @@ impl Settings {
             .channel(channel)
             .display
             .unwrap_or(self.display)
+    }
+
+    pub fn channel_hotkeys(&self) -> [Option<Hotkey>; Channel::ALL.len()] {
+        self.channel_hotkeys.unwrap_or_else(|| {
+            // Older files can already use a number shortcut for a global action.
+            CHANNEL_HOTKEYS.map(|key| {
+                key.filter(|&key| {
+                    Some(key) != self.settings_hotkey && Some(key) != self.toggle_hotkey
+                })
+            })
+        })
     }
 
     pub fn resource_root(&self, directory: &Path) -> PathBuf {
@@ -243,6 +362,22 @@ impl Settings {
         {
             return Err("歌词字号请输入 16 到 72 之间的整数。".into());
         }
+        for module in Module::ALL {
+            let style = self.subtitle_styles.blocks.get(module);
+            if style.text_size.is_some_and(|size| !(16..=72).contains(&size)) {
+                return Err("各区域字号请输入 16 到 72 之间的整数。".into());
+            }
+            if style.font_family.as_ref().is_some_and(|name| {
+                name.trim().is_empty() || name.encode_utf16().count() > 31 || name.contains('\0')
+            }) {
+                return Err("请输入有效的字体名称。".into());
+            }
+            if style.position.is_some_and(|position| {
+                !(0.0..=1.0).contains(&position.x) || !(0.0..=1.0).contains(&position.y)
+            }) {
+                return Err("字幕位置超出预览画面。".into());
+            }
+        }
         if Channel::ALL.into_iter().any(|channel| {
             let offset = self.subtitle_styles.channel(channel).offset_ms;
             !(-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(&offset)
@@ -252,8 +387,16 @@ impl Settings {
         if !(0.02..=0.45).contains(&self.bottom_margin) {
             return Err("距画面底部请输入 2 到 45 之间的百分比。".into());
         }
-        if self.settings_hotkey.is_some() && self.settings_hotkey == self.toggle_hotkey {
-            return Err("打开设置和切换字幕不能使用同一组快捷键。".into());
+        let hotkeys = [self.settings_hotkey, self.toggle_hotkey]
+            .into_iter()
+            .chain(self.channel_hotkeys())
+            .flatten();
+        let mut assigned = Vec::new();
+        for key in hotkeys {
+            if assigned.contains(&key) {
+                return Err(format!("快捷键 {key} 已分配给另一项功能。").into());
+            }
+            assigned.push(key);
         }
         if self.resource_dir.as_os_str().is_empty() {
             return Err("请选择 GameSub 资源目录。".into());

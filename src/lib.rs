@@ -16,8 +16,9 @@ pub mod runtime_status;
 pub mod wav;
 
 pub use settings::{
-    configured_resource_directory, ChannelStyle, Channels, Display, LyricsPosition, PoliceDisplay,
-    Settings, SubtitleStyles, MAX_SUBTITLE_OFFSET_MS,
+    configured_resource_directory, BlockStyle, BlockStyles, ChannelStyle, Channels, Display,
+    HudPosition, LyricsMode, LyricsPosition, PoliceDisplay, PoliceFeedMode, Settings, SubtitleStyles,
+    DEFAULT_FONT_FAMILY, MAX_SUBTITLE_OFFSET_MS,
 };
 
 #[cfg(windows)]

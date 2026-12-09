@@ -4,7 +4,7 @@ mod lyrics_view;
 mod overlay;
 
 use crate::{
-    radio::{Caption, Channel, Lyrics, PoliceCard, Radio, Stream},
+    radio::{Caption, Channel, Cue, Lyrics, PoliceCard, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
     settings::{Display, Settings, MAX_SUBTITLE_OFFSET_MS},
     Result,
@@ -106,8 +106,18 @@ fn module_path(module: HMODULE) -> Result<PathBuf> {
 struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
     police: Option<PoliceCard>,
+    police_broadcasts: VecDeque<PoliceBroadcast>,
     lyrics: Option<Lyrics>,
     status: [ChannelStatus; 4],
+}
+
+const POLICE_FEED_LIMIT: usize = 3;
+const POLICE_FEED_LIFE: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct PoliceBroadcast {
+    text: Caption,
+    show_until: Instant,
 }
 
 struct LiveControls {
@@ -133,6 +143,10 @@ impl LiveControls {
         }
         self.enabled
             .store(settings.channels.mask(), Ordering::Relaxed);
+    }
+
+    fn enable_channel(&self, channel: Channel) {
+        self.enabled.fetch_or(1 << channel as usize, Ordering::Relaxed);
     }
 }
 
@@ -208,6 +222,7 @@ impl ChannelWorker<'_> {
                 hud.captions[self.channel as usize] = None;
                 if self.channel == Channel::Police {
                     hud.police = None;
+                    hud.police_broadcasts.clear();
                 }
                 if self.channel == Channel::Music {
                     hud.lyrics = None;
@@ -447,6 +462,19 @@ fn match_audio(
         };
         {
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
+            if channel == Channel::Police {
+                hud.police_broadcasts.retain(|entry| now < entry.show_until);
+                if let Some(new) = &current {
+                    let show_until = now + POLICE_FEED_LIFE;
+                    if let Some(latest) = hud.police_broadcasts.front_mut().filter(|entry| &entry.text == new) {
+                        latest.show_until = show_until;
+                    } else {
+                        hud.police_broadcasts.retain(|entry| &entry.text != new);
+                        hud.police_broadcasts.push_front(PoliceBroadcast { text: new.clone(), show_until });
+                        hud.police_broadcasts.truncate(POLICE_FEED_LIMIT);
+                    }
+                }
+            }
             hud.captions[slot] = current;
             if channel == Channel::Music {
                 hud.lyrics = lyrics;
@@ -512,6 +540,17 @@ struct StableCaption {
     last_observed: f64,
 }
 
+fn reading_time(cue: &Cue) -> Duration {
+    let length = |text: &str| {
+        text.chars()
+            .filter(|character| !character.is_whitespace())
+            .map(|character| if character.is_ascii() { 0.42 } else { 1.0 })
+            .sum::<f64>()
+    };
+    let units = length(&cue.source).max(length(&cue.translation));
+    Duration::from_secs_f64((0.9 + units / 6.5).clamp(1.8, 7.0))
+}
+
 impl StableCaption {
     fn present(&mut self, next: Option<Caption>, now: f64) -> Option<Caption> {
         if let Some(next) = next {
@@ -522,14 +561,14 @@ impl StableCaption {
                     && old.cue.translation == next.cue.translation
             });
             if !same || (self.hidden && now - self.last_observed > 1.0) {
-                self.shown_until = now + 0.8;
+                self.shown_until = now + reading_time(&next.cue).as_secs_f64();
                 self.hidden = false;
                 self.seen = Some(next);
             }
             self.last_observed = now;
             return if self.hidden { None } else { self.seen.clone() };
         }
-        if !self.hidden && now < self.shown_until {
+        if !self.hidden && now < self.shown_until.max(self.last_observed + 0.45) {
             return self.seen.clone();
         }
         self.hidden = true;
