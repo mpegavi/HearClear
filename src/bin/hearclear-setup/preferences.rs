@@ -1,5 +1,8 @@
 use super::window::{control, set_text};
-use hearclear::{hotkey::Hotkey, hud_layout::HudLayout, Channels, Display, Result, Settings};
+use hearclear::{
+    hotkey::Hotkey, hud_layout::HudLayout, radio::Channel, ChannelStyle, Channels, Display,
+    LyricsPosition, PoliceDisplay, Result, Settings, SubtitleStyles, MAX_SUBTITLE_OFFSET_MS,
+};
 use std::{
     ffi::{c_void, OsString},
     mem::{size_of, zeroed},
@@ -158,11 +161,13 @@ impl Preferences {
         directory: &Path,
         channels: Channels,
         steady_lyrics: bool,
+        subtitle_styles: SubtitleStyles,
     ) -> Result<Settings> {
         let mut settings = self.layout_settings();
         settings.show_subtitles = checked(self.show_subtitles);
         settings.channels = channels;
         settings.steady_lyrics = steady_lyrics;
+        settings.subtitle_styles = subtitle_styles;
         settings.display = match current(self.display) {
             1 => Display::Source,
             2 => Display::Bilingual,
@@ -264,6 +269,161 @@ impl Preferences {
             use_custom_layout: checked(self.use_layout),
             ..Settings::default()
         }
+    }
+}
+
+const CHANNEL_NAMES: [&str; 4] = ["电台与播客", "音乐歌词", "NPC 对白", "警频播报"];
+const LYRIC_POSITIONS: [LyricsPosition; 5] = [
+    LyricsPosition::FollowLayout,
+    LyricsPosition::Left,
+    LyricsPosition::Right,
+    LyricsPosition::Top,
+    LyricsPosition::Bottom,
+];
+
+pub(super) struct StylesPage {
+    controls: Vec<HWND>,
+    displays: [HWND; 4],
+    offsets: [HWND; 4],
+    lyrics_position: HWND,
+    lyrics_size: HWND,
+    police_display: HWND,
+}
+
+impl StylesPage {
+    pub fn create(parent: HWND, module: HINSTANCE, settings: &Settings) -> Result<Self> {
+        let mut form = Form {
+            parent,
+            module,
+            controls: Vec::new(),
+        };
+        let styles = settings.subtitle_styles;
+        form.label([20, 64, 135, 22], "频道")?;
+        form.label([166, 64, 204, 22], "字幕显示方式")?;
+        form.label([393, 64, 145, 22], "时间微调（毫秒）")?;
+        let mut displays = [0; 4];
+        let mut offsets = [0; 4];
+        for (i, channel) in Channel::ALL.into_iter().enumerate() {
+            let style = styles.channel(channel);
+            let y = 96 + i as i32 * 37;
+            form.label([20, y + 4, 133, 24], CHANNEL_NAMES[i])?;
+            displays[i] = form.combo(
+                [166, y, 204, 130],
+                &["跟随全局", "中文优先", "仅显示原文", "双语"],
+                style.display.map_or(0, |v| display_index(v) + 1),
+            )?;
+            offsets[i] = form.edit([393, y, 148, 24], &style.offset_ms.to_string())?;
+        }
+        form.label(
+            [20, 249, 521, 24],
+            "正数提前，负数延后。范围 −5000 至 5000，0 为原始时间。",
+        )?;
+
+        form.label([20, 295, 133, 24], "歌词位置")?;
+        let position = LYRIC_POSITIONS
+            .iter()
+            .position(|value| *value == styles.lyrics_position)
+            .unwrap_or(0);
+        let lyrics_position = form.combo(
+            [166, 291, 375, 156],
+            &[
+                "沿用 HUD 布局",
+                "左侧滚动",
+                "右侧滚动",
+                "顶部精简",
+                "底部精简",
+            ],
+            position,
+        )?;
+
+        form.label([20, 333, 133, 24], "歌词字号")?;
+        let lyrics_size = form.edit(
+            [166, 329, 104, 24],
+            &styles
+                .lyrics_size
+                .map_or_else(String::new, |size| size.to_string()),
+        )?;
+        form.label([286, 333, 255, 22], "16–72 px，留空跟随布局或全局字号")?;
+
+        form.label([20, 371, 133, 24], "警频模式")?;
+        let police_display = form.combo(
+            [166, 367, 375, 110],
+            &["只显示语音播报", "语音播报＋警情卡"],
+            usize::from(styles.police_display == PoliceDisplay::RadioAndCard),
+        )?;
+        form.label(
+            [20, 413, 521, 36],
+            "歌词位置预设只影响歌词。警情卡的位置仍可由 HUD 布局调整。",
+        )?;
+        Ok(Self {
+            controls: form.controls,
+            displays,
+            offsets,
+            lyrics_position,
+            lyrics_size,
+            police_display,
+        })
+    }
+
+    pub fn show(&self, show: bool) {
+        for &control in &self.controls {
+            unsafe { ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE }) };
+        }
+    }
+
+    pub fn values(&self) -> Result<SubtitleStyles> {
+        let mut channels = [ChannelStyle::default(); 4];
+        for (i, style) in channels.iter_mut().enumerate() {
+            style.display = match current(self.displays[i]) {
+                1 => Some(Display::Translation),
+                2 => Some(Display::Source),
+                3 => Some(Display::Bilingual),
+                _ => None,
+            };
+            let value = entered(self.offsets[i]);
+            style.offset_ms = value
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|offset| {
+                    (-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(offset)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{}的时间微调请输入 -5000 到 5000 之间的整数。",
+                        CHANNEL_NAMES[i]
+                    )
+                })?;
+        }
+        let size = entered(self.lyrics_size);
+        let lyrics_size = if size.trim().is_empty() {
+            None
+        } else {
+            Some(
+                size.trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|size| (16..=72).contains(size))
+                    .ok_or("歌词字号请输入 16 到 72 之间的整数。")?,
+            )
+        };
+        let [radio, music, npc, police] = channels;
+        Ok(SubtitleStyles {
+            radio,
+            music,
+            npc,
+            police,
+            lyrics_size,
+            lyrics_position: LYRIC_POSITIONS
+                .get(current(self.lyrics_position) as usize)
+                .copied()
+                .unwrap_or_default(),
+            police_display: if current(self.police_display) == 0 {
+                PoliceDisplay::RadioOnly
+            } else {
+                PoliceDisplay::RadioAndCard
+            },
+        })
     }
 }
 
@@ -507,7 +667,12 @@ mod tests {
             set_text(form.resource_dir, "字幕库");
             set_text(form.settings_hotkey, "");
             set_text(form.toggle_hotkey, "shift + ctrl + f23");
-            let saved = form.apply(&directory, Channels::default(), false)?;
+            let saved = form.apply(
+                &directory,
+                Channels::default(),
+                false,
+                SubtitleStyles::default(),
+            )?;
             assert_eq!(saved, Settings::read(&directory.join("hearclear.json"))?);
             assert_eq!(saved.display, Display::Bilingual);
             assert_eq!(saved.language, "zh-Hant");
@@ -519,11 +684,25 @@ mod tests {
             assert_eq!(saved.toggle_hotkey, Some("Ctrl+Shift+F23".parse()?));
 
             set_text(form.settings_hotkey, "Ctrl+Shift+F23");
-            assert!(form.apply(&directory, Channels::default(), false).is_err());
+            assert!(form
+                .apply(
+                    &directory,
+                    Channels::default(),
+                    false,
+                    SubtitleStyles::default()
+                )
+                .is_err());
             set_text(form.settings_hotkey, "");
 
             set_text(form.text_size, "9");
-            assert!(form.apply(&directory, Channels::default(), false).is_err());
+            assert!(form
+                .apply(
+                    &directory,
+                    Channels::default(),
+                    false,
+                    SubtitleStyles::default()
+                )
+                .is_err());
             assert_eq!(Settings::read(&directory.join("hearclear.json"))?, saved);
             Ok(())
         })();

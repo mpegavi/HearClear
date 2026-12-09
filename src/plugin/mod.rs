@@ -6,17 +6,18 @@ mod overlay;
 use crate::{
     radio::{Caption, Channel, Lyrics, PoliceCard, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
-    settings::{Display, Settings},
+    settings::{Display, Settings, MAX_SUBTITLE_OFFSET_MS},
     Result,
 };
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicI32, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
@@ -109,11 +110,37 @@ struct Hud {
     status: [ChannelStatus; 4],
 }
 
+struct LiveControls {
+    enabled: AtomicU8,
+    offsets: [AtomicI32; 4],
+}
+
+impl LiveControls {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            enabled: AtomicU8::new(settings.channels.mask()),
+            offsets: Channel::ALL
+                .map(|channel| AtomicI32::new(settings.subtitle_styles.channel(channel).offset_ms)),
+        }
+    }
+
+    fn apply(&self, settings: &Settings) {
+        for channel in Channel::ALL {
+            self.offsets[channel as usize].store(
+                settings.subtitle_styles.channel(channel).offset_ms,
+                Ordering::Relaxed,
+            );
+        }
+        self.enabled
+            .store(settings.channels.mask(), Ordering::Relaxed);
+    }
+}
+
 fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     let settings = Settings::read(&directory.join("hearclear.json"))?;
     let root = settings.resource_root(directory);
     let shared = Arc::new(Mutex::new(Hud::default()));
-    let enabled = Arc::new(AtomicU8::new(settings.channels.mask()));
+    let controls = Arc::new(LiveControls::new(&settings));
     let mut overlay = overlay::Window::create(module)?;
     let pid = unsafe { GetCurrentProcessId() };
     let mut report = Report::new(pid, root.clone(), settings.language.clone());
@@ -127,7 +154,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         let root = root.clone();
         let language = settings.language.clone();
         let state = Arc::clone(&shared);
-        let enabled = Arc::clone(&enabled);
+        let controls = Arc::clone(&controls);
         thread::Builder::new()
             .name(format!("GameSub {}", channel.id()))
             .spawn(move || {
@@ -136,7 +163,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
                     root,
                     language,
                     state: &state,
-                    enabled: &enabled,
+                    controls: &controls,
                     log: &log,
                 };
                 runner.run(receiver);
@@ -144,14 +171,14 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         senders.push((channel, sender));
     }
     let audio_log = log.to_path_buf();
-    let capture_enabled = Arc::clone(&enabled);
+    let capture_controls = Arc::clone(&controls);
     thread::Builder::new()
         .name("HearClear audio capture".into())
-        .spawn(move || capture_audio(pid, senders, &capture_enabled, &audio_log))?;
+        .spawn(move || capture_audio(pid, senders, &capture_controls.enabled, &audio_log))?;
     overlay.run(
         pid,
         &shared,
-        &enabled,
+        &controls,
         report.as_mut(),
         &settings,
         directory,
@@ -169,7 +196,7 @@ struct ChannelWorker<'a> {
     root: PathBuf,
     language: String,
     state: &'a Mutex<Hud>,
-    enabled: &'a AtomicU8,
+    controls: &'a LiveControls,
     log: &'a Path,
 }
 
@@ -191,9 +218,9 @@ impl ChannelWorker<'_> {
 
     fn run(&self, receiver: Receiver<AudioPacket>) {
         loop {
-            if !is_enabled(self.enabled, self.channel) {
+            if !is_enabled(&self.controls.enabled, self.channel) {
                 self.publish(ChannelStatus::Disabled);
-                while !is_enabled(self.enabled, self.channel) {
+                while !is_enabled(&self.controls.enabled, self.channel) {
                     match receiver.recv_timeout(Duration::from_millis(150)) {
                         Err(RecvTimeoutError::Disconnected) => return,
                         _ => {}
@@ -218,7 +245,7 @@ impl ChannelWorker<'_> {
                         self.channel,
                         &receiver,
                         self.state,
-                        self.enabled,
+                        self.controls,
                         self.log,
                     )
                 })() {
@@ -233,7 +260,7 @@ impl ChannelWorker<'_> {
                     }
                 }
             }
-            while is_enabled(self.enabled, self.channel) {
+            while is_enabled(&self.controls.enabled, self.channel) {
                 match receiver.recv_timeout(Duration::from_millis(250)) {
                     Err(RecvTimeoutError::Disconnected) => return,
                     _ => {}
@@ -318,7 +345,7 @@ fn match_audio(
     channel: Channel,
     receiver: &Receiver<AudioPacket>,
     shared: &Mutex<Hud>,
-    enabled: &AtomicU8,
+    controls: &LiveControls,
     log: &Path,
 ) -> Result<bool> {
     let clock = audio::Clock::new()?;
@@ -332,7 +359,8 @@ fn match_audio(
         record(log, &notice);
     }
     let mut stable = StableCaption::default();
-    while is_enabled(enabled, channel) {
+    let mut timing = SubtitleTiming::default();
+    while is_enabled(&controls.enabled, channel) {
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(packet) => {
                 if clock.now() - packet.end > 0.25 {
@@ -366,17 +394,31 @@ fn match_audio(
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
         }
         let clock_now = clock.now();
-        let current = if channel == Channel::Music {
-            None
+        let offset = controls.offsets[slot].load(Ordering::Relaxed);
+        let lead = offset.max(0);
+        if timing.lead != lead {
+            timing.lead = lead;
+            timing.events.clear();
+            stable = StableCaption::default();
+        }
+        let lead_seconds = f64::from(lead) / 1000.0;
+        let observed = if channel == Channel::Music {
+            SubtitleFrame {
+                caption: None,
+                lyrics: stream.lyrics_with_lead(clock_now, lead_seconds),
+            }
         } else {
-            stable.present(stream.caption(clock_now), clock_now)
+            SubtitleFrame {
+                caption: stable
+                    .present(stream.caption_with_lead(clock_now, lead_seconds), clock_now),
+                lyrics: None,
+            }
         };
-        let lyrics = (channel == Channel::Music).then(|| stream.lyrics(clock_now));
-        if lyrics
-            .as_ref()
-            .and_then(Option::as_ref)
-            .is_some_and(|lyrics| lyrics.active)
-        {
+        let SubtitleFrame {
+            caption: current,
+            lyrics,
+        } = timing.display(clock_now, offset, observed);
+        if lyrics.as_ref().is_some_and(|lyrics| lyrics.active) {
             stats.had_caption = true;
         }
         if let Some(current) = &current {
@@ -406,7 +448,7 @@ fn match_audio(
         {
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
             hud.captions[slot] = current;
-            if let Some(lyrics) = lyrics {
+            if channel == Channel::Music {
                 hud.lyrics = lyrics;
             }
             if let Some(card) = card {
@@ -419,6 +461,47 @@ fn match_audio(
         }
     }
     Ok(true)
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct SubtitleFrame {
+    caption: Option<Caption>,
+    lyrics: Option<Lyrics>,
+}
+
+#[derive(Default)]
+struct SubtitleTiming {
+    lead: i32,
+    events: VecDeque<(f64, SubtitleFrame)>,
+}
+
+impl SubtitleTiming {
+    fn display(&mut self, now: f64, offset_ms: i32, observed: SubtitleFrame) -> SubtitleFrame {
+        if offset_ms > 0 {
+            return observed;
+        }
+        if self
+            .events
+            .back()
+            .is_none_or(|(_, previous)| *previous != observed)
+        {
+            self.events.push_back((now, observed.clone()));
+        }
+        let cutoff = now - f64::from(MAX_SUBTITLE_OFFSET_MS) / 1000.0;
+        while self.events.get(1).is_some_and(|(time, _)| *time <= cutoff) {
+            self.events.pop_front();
+        }
+        if offset_ms == 0 {
+            return observed;
+        }
+        let target = now + f64::from(offset_ms) / 1000.0;
+        self.events
+            .iter()
+            .rev()
+            .find(|(time, _)| *time <= target)
+            .map(|(_, frame)| frame.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Default)]

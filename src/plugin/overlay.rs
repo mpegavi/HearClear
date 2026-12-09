@@ -1,13 +1,13 @@
 use super::{
     alpha::{Surface, CENTER, LEFT, SINGLE, WRAP},
-    lyrics_view, record, Display, Hud, Settings,
+    lyrics_view, record, Display, Hud, LiveControls, Settings,
 };
 use crate::{
     hotkey::{KeyPress, Modifiers},
     hud_layout::{HudLayout, Module},
     radio::{Caption, Channel, PoliceCard},
     runtime_status::Report,
-    Result,
+    LyricsPosition, PoliceDisplay, Result,
 };
 use std::{
     ffi::c_void,
@@ -16,10 +16,7 @@ use std::{
     path::Path,
     process::Command,
     ptr::null,
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -61,12 +58,21 @@ impl Panel {
         settings: &Settings,
         layout: Option<&HudLayout>,
     ) -> Self {
-        if let Some(layout) = layout {
+        let lyrics = matches!(module, Module::Lyrics);
+        let lyrics_position = settings.subtitle_styles.lyrics_position;
+        if let Some(layout) =
+            layout.filter(|_| !lyrics || lyrics_position == LyricsPosition::FollowLayout)
+        {
             let target = layout.place(module, width as u32, height as u32);
             let left = target.x.round() as i32;
             let top = target.y.round() as i32;
             let right = (target.x + target.width).round() as i32;
             let bottom = (target.y + target.height).round() as i32;
+            let base_font = match module {
+                Module::PoliceStatus => 22,
+                Module::Lyrics => settings.subtitle_styles.lyrics_size.unwrap_or(27),
+                _ => 27,
+            };
             return Self {
                 bounds: [
                     x + left,
@@ -75,19 +81,21 @@ impl Panel {
                     (bottom - top).max(1),
                 ],
                 style: CaptionStyle {
-                    font: ((if matches!(module, Module::PoliceStatus) {
-                        22.0
-                    } else {
-                        27.0
-                    }) * target.scale)
-                        .round()
-                        .max(1.0) as i32,
+                    font: (f64::from(base_font) * target.scale).round().max(1.0) as i32,
                     top_inset: Some((4.0 * target.scale).round() as i32),
                 },
             };
         }
-        let font = (f64::from(settings.text_size) * f64::from(height) / 1080.0).round() as i32;
-        let font = font.clamp(16, 96);
+        let base_font = if lyrics {
+            settings
+                .subtitle_styles
+                .lyrics_size
+                .unwrap_or(settings.text_size)
+        } else {
+            settings.text_size
+        };
+        let font = (f64::from(base_font) * f64::from(height) / 1080.0).round() as i32;
+        let font = font.clamp(if lyrics { 10 } else { 16 }, 96);
         let panel_width = (width * 84 / 100).max(30);
         let panel_height = (font * 5).min(height / 2);
         let bottom = (f64::from(height) * settings.bottom_margin).round() as i32;
@@ -97,13 +105,31 @@ impl Panel {
             Module::Dialogue => [center, dialogue_top, panel_width],
             Module::Npc => [center, dialogue_top - panel_height, panel_width],
             Module::Lyrics => {
-                return Self {
-                    bounds: [
-                        x + width * 72 / 100,
+                let rail_width = width / 4;
+                let bounds = if lyrics_position.compact() {
+                    let edge = height * 5 / 100;
+                    let compact_height = (font * 4).clamp(20, height / 3);
+                    let top = if lyrics_position == LyricsPosition::Top {
+                        edge
+                    } else {
+                        height - edge - compact_height
+                    };
+                    [x + width / 8, y + top, width * 3 / 4, compact_height]
+                } else {
+                    let left = if lyrics_position == LyricsPosition::Left {
+                        width * 3 / 100
+                    } else {
+                        width * 72 / 100
+                    };
+                    [
+                        x + left,
                         y + height / 5,
-                        width / 4,
+                        rail_width,
                         (height * 39 / 100).max(64),
-                    ],
+                    ]
+                };
+                return Self {
+                    bounds,
                     style: CaptionStyle {
                         font,
                         top_inset: Some(0),
@@ -299,7 +325,7 @@ impl Window {
         &mut self,
         pid: u32,
         shared: &Mutex<Hud>,
-        channel_mask: &AtomicU8,
+        controls: &LiveControls,
         mut report: Option<&mut Report>,
         settings: &Settings,
         directory: &Path,
@@ -312,7 +338,8 @@ impl Window {
         let mut layout = None;
         let mut layout_stamp = None;
         let mut last_layout_error = None;
-        let mut last_display = settings.display;
+        let mut last_displays = Channel::ALL.map(|channel| settings.channel_display(channel));
+        let mut last_lyrics_position = settings.subtitle_styles.lyrics_position;
         let mut next_refresh = Instant::now();
         let mut allow_motion = true;
         let mut toggle_key = KeyPress::default();
@@ -355,7 +382,7 @@ impl Window {
                             if next.show_subtitles != settings.show_subtitles {
                                 enabled = next.show_subtitles;
                             }
-                            channel_mask.store(next.channels.mask(), Ordering::Relaxed);
+                            controls.apply(&next);
                             settings = next;
                         }
                         Err(error) => {
@@ -430,6 +457,7 @@ impl Window {
                     }
                 }
             }
+            let displays = Channel::ALL.map(|channel| settings.channel_display(channel));
             for ((channel, module), window) in [
                 (Channel::Radio, Module::Dialogue),
                 (Channel::Npc, Module::Npc),
@@ -441,33 +469,45 @@ impl Window {
                 let panel = active_bounds
                     .filter(|_| settings.channels.enabled(channel))
                     .map(|bounds| Panel::new(module, bounds, &settings, layout.as_ref()));
+                let index = channel as usize;
                 window.caption(
-                    hud.captions[channel as usize].take(),
+                    hud.captions[index].take(),
                     panel,
-                    settings.display,
-                    last_display != settings.display,
+                    displays[index],
+                    last_displays[index] != displays[index],
                     channel == Channel::Police,
                 );
             }
             let card_panel = active_bounds
-                .filter(|_| settings.channels.police)
+                .filter(|_| {
+                    settings.channels.police
+                        && settings.subtitle_styles.police_display == PoliceDisplay::RadioAndCard
+                })
                 .map(|bounds| Panel::new(Module::PoliceStatus, bounds, &settings, layout.as_ref()));
             self.police_card.card(hud.police, card_panel);
             let lyrics_panel = active_bounds
                 .filter(|_| settings.channels.music)
                 .map(|bounds| Panel::new(Module::Lyrics, bounds, &settings, layout.as_ref()));
-            let animate = lyrics_panel.is_some_and(|panel| {
-                panel.bounds[3] >= 7 * panel.style.font && panel.bounds[2] >= 10 * panel.style.font
-            }) && allow_motion
+            let lyrics_position = settings.subtitle_styles.lyrics_position;
+            let compact = lyrics_position.compact();
+            let animate = !compact
+                && lyrics_panel.is_some_and(|panel| {
+                    panel.bounds[3] >= 7 * panel.style.font
+                        && panel.bounds[2] >= 10 * panel.style.font
+                })
+                && allow_motion
                 && !settings.steady_lyrics;
             let tick = self.lyrics.update(now, hud.lyrics, animate);
             let view = &mut self.lyrics;
+            let index = Channel::Music as usize;
             self.lyrics_window.render(
                 lyrics_panel.filter(|_| view.visible()),
-                tick || last_display != settings.display,
-                |surface, style| view.draw(surface, style.font, settings.display, now),
+                tick || last_displays[index] != displays[index]
+                    || last_lyrics_position != lyrics_position,
+                |surface, style| view.draw(surface, style.font, displays[index], compact, now),
             );
-            last_display = settings.display;
+            last_displays = displays;
+            last_lyrics_position = lyrics_position;
             thread::sleep(Duration::from_millis(16));
         }
     }

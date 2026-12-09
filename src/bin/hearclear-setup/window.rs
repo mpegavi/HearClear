@@ -1,5 +1,5 @@
 use super::{
-    preferences::{self, Preferences},
+    preferences::{self, Preferences, StylesPage},
     release_catalog::{Catalog, LIST_FRESHNESS},
     resources::{self, Pack},
 };
@@ -39,6 +39,7 @@ const SUBTITLES_TAB: usize = 102;
 const DOWNLOADS_TAB: usize = 103;
 const CHANNELS_TAB: usize = 104;
 const REFRESH_RELEASES: usize = 105;
+const STYLES_TAB: usize = 106;
 const CHECKED: usize = 1;
 
 enum Update {
@@ -54,6 +55,7 @@ struct Job {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Preferences,
+    Styles,
     Channels,
     Downloads,
 }
@@ -61,6 +63,8 @@ enum Page {
 struct SetupWindow {
     directory: PathBuf,
     preferences: Preferences,
+    styles: StylesPage,
+    styles_tab: HWND,
     preferences_status: HWND,
     apply: HWND,
     subtitles_tab: HWND,
@@ -195,9 +199,11 @@ impl SetupWindow {
                 content,
             )
         };
-        let subtitles_tab = tab([20, 17, 142, 29], SUBTITLES_TAB, "字幕设置")?;
-        let channels_tab = tab([171, 17, 142, 29], CHANNELS_TAB, "频道状态")?;
-        let downloads_tab = tab([322, 17, 142, 29], DOWNLOADS_TAB, "资源下载")?;
+        let subtitles_tab = tab([20, 17, 125, 29], SUBTITLES_TAB, "字幕设置")?;
+        let styles_tab = tab([152, 17, 125, 29], STYLES_TAB, "样式与同步")?;
+        let channels_tab = tab([284, 17, 125, 29], CHANNELS_TAB, "频道状态")?;
+        let downloads_tab = tab([416, 17, 125, 29], DOWNLOADS_TAB, "资源下载")?;
+        let styles = StylesPage::create(hwnd, module, settings)?;
         let form = Preferences::create(hwnd, module, settings, &directory)?;
         let preferences_status = text(
             [20, 461, 521, 30],
@@ -269,6 +275,8 @@ impl SetupWindow {
         let mut state = Self {
             directory: directory.clone(),
             preferences: form,
+            styles,
+            styles_tab,
             preferences_status,
             apply,
             subtitles_tab,
@@ -320,6 +328,8 @@ impl SetupWindow {
         preferences::set_checked(self.channels_tab, page == Page::Channels);
         preferences::set_checked(self.downloads_tab, page == Page::Downloads);
         self.preferences.show(page == Page::Preferences);
+        preferences::set_checked(self.styles_tab, page == Page::Styles);
+        self.styles.show(page == Page::Styles);
         let show =
             |hwnd, visible| unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
         for hwnd in self.download_controls {
@@ -474,10 +484,15 @@ impl SetupWindow {
             npc,
             police,
         };
-        match self
-            .preferences
-            .apply(&self.directory, channels, checked(self.steady_lyrics))
-        {
+        let styles = self.styles.values().and_then(|styles| {
+            self.preferences.apply(
+                &self.directory,
+                channels,
+                checked(self.steady_lyrics),
+                styles,
+            )
+        });
+        match styles {
             Ok(settings) => {
                 self.resource_dir = settings.resource_root(&self.directory);
                 self.language = settings.language;
@@ -583,7 +598,12 @@ impl SetupWindow {
     }
 
     fn set_busy(&self, busy: bool) {
-        for button in [self.subtitles_tab, self.channels_tab, self.downloads_tab] {
+        for button in [
+            self.subtitles_tab,
+            self.styles_tab,
+            self.channels_tab,
+            self.downloads_tab,
+        ] {
             unsafe { EnableWindow(button, i32::from(!busy)) };
         }
         self.refresh_download_options();
@@ -655,6 +675,7 @@ unsafe extern "system" fn window_proc(
                     let notification = (wparam >> 16) as u32;
                     match (control_id, notification) {
                         (SUBTITLES_TAB, BN_CLICKED) => state.show_page(Page::Preferences),
+                        (STYLES_TAB, BN_CLICKED) => state.show_page(Page::Styles),
                         (CHANNELS_TAB, BN_CLICKED) => state.show_page(Page::Channels),
                         (DOWNLOADS_TAB, BN_CLICKED) => state.show_page(Page::Downloads),
                         (preferences::SAVE, BN_CLICKED) => state.save(),

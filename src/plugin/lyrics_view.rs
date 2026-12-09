@@ -77,10 +77,17 @@ impl View {
         })
     }
 
-    pub fn draw(&mut self, surface: &mut Surface, font: i32, mode: Display, now: Instant) {
+    pub fn draw(
+        &mut self,
+        surface: &mut Surface,
+        font: i32,
+        mode: Display,
+        compact: bool,
+        now: Instant,
+    ) {
         let Some(current) = &self.current else { return };
         let [width, height] = surface.size();
-        let key = ([width, height], font, mode);
+        let key = ([width, height], font, mode, compact);
         if self.layout.as_ref().is_none_or(|rows| rows.key != key) {
             self.layout = Some(Rows::new(surface, key, current));
         }
@@ -90,7 +97,7 @@ impl View {
     }
 }
 
-type LayoutKey = ([i32; 2], i32, Display);
+type LayoutKey = ([i32; 2], i32, Display, bool);
 
 struct Rows {
     key: LayoutKey,
@@ -108,12 +115,12 @@ struct Rows {
 
 impl Rows {
     fn new(surface: &mut Surface, key: LayoutKey, current: &Lyrics) -> Self {
-        let ([width, height], font, mode) = key;
+        let ([width, height], font, mode, compact_preset) = key;
         let flow = current.show_neighbors;
-        let compact = height < 7 * font || width < 10 * font;
+        let compact = compact_preset || height < 7 * font || width < 10 * font;
         let edge = (font / 3).max(4);
         let title_size = (font * 2 / 3).max(10);
-        let title = if compact && current.active {
+        let title = if compact_preset || compact && current.active {
             Vec::new()
         } else {
             [&current.song.title, &current.song.artist]
@@ -191,7 +198,7 @@ impl Rows {
     }
 
     fn draw(&self, surface: &mut Surface, phase: f64) {
-        let ([width, height], font, _) = self.key;
+        let ([width, height], font, _, _) = self.key;
         let gap = (font / 3).max(4);
         let left = self.edge;
         let right = width - left;

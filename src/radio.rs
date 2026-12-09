@@ -135,6 +135,15 @@ pub struct Lyrics {
     pub show_neighbors: bool,
 }
 
+impl PartialEq for Lyrics {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.song, &other.song)
+            && self.index == other.index
+            && self.active == other.active
+            && self.show_neighbors == other.show_neighbors
+    }
+}
+
 struct Playable {
     track: i64,
     cues: Arc<[Cue]>,
@@ -568,9 +577,9 @@ impl Radio {
         }))
     }
 
-    fn caption(&mut self, time: f64) -> Option<Caption> {
+    fn caption(&mut self, time: f64, lead: f64) -> Option<Caption> {
         let locked = self.locked?;
-        let position = locked.position_at(time);
+        let position = locked.position_at(time) + lead;
         if time - locked.observed_at > self.library.config.coast {
             self.locked = None;
             self.shown = None;
@@ -601,7 +610,7 @@ impl Radio {
         self.shown.clone()
     }
 
-    fn lyrics(&mut self, now: f64) -> Option<Lyrics> {
+    fn lyrics(&mut self, now: f64, lead: f64) -> Option<Lyrics> {
         let locked = self.locked?;
         if now - locked.observed_at > self.library.config.coast {
             return None;
@@ -611,6 +620,7 @@ impl Radio {
             .position_at(now)
             .max(self.last_music_position.unwrap_or(0.0));
         self.last_music_position = Some(position);
+        let position = position + lead;
         let next = song.cues.partition_point(|cue| cue.start <= position);
         let previous = next.saturating_sub(1);
         let cue = song.cues.get(previous)?;
@@ -674,11 +684,19 @@ impl Stream {
     }
 
     pub fn caption(&mut self, now: f64) -> Option<Caption> {
-        self.radio.caption(now)
+        self.caption_with_lead(now, 0.0)
+    }
+
+    pub fn caption_with_lead(&mut self, now: f64, lead: f64) -> Option<Caption> {
+        self.radio.caption(now, lead)
     }
 
     pub fn lyrics(&mut self, now: f64) -> Option<Lyrics> {
-        self.radio.lyrics(now)
+        self.lyrics_with_lead(now, 0.0)
+    }
+
+    pub fn lyrics_with_lead(&mut self, now: f64, lead: f64) -> Option<Lyrics> {
+        self.radio.lyrics(now, lead)
     }
 
     pub fn police_card(&self, now: f64) -> Option<PoliceCard> {

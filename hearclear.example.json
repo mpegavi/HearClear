@@ -7,6 +7,14 @@
   "show_subtitles": true,
   "channels": { "radio": true, "music": true, "npc": true, "police": true },
   "steady_lyrics": false,
+  "subtitle_styles": {
+    "radio": { "offset_ms": 0 },
+    "music": { "offset_ms": 0 },
+    "npc": { "offset_ms": 0 },
+    "police": { "offset_ms": 0 },
+    "lyrics_position": "follow-layout",
+    "police_display": "radio-and-card"
+  },
   "settings_hotkey": "Ctrl+Shift+U",
   "toggle_hotkey": "Ctrl+Shift+Y",
   "use_custom_layout": true

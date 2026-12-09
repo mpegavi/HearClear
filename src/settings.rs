@@ -57,6 +57,65 @@ impl Channels {
     }
 }
 
+pub const MAX_SUBTITLE_OFFSET_MS: i32 = 5000;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChannelStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<Display>,
+    pub offset_ms: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LyricsPosition {
+    #[default]
+    FollowLayout,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl LyricsPosition {
+    pub fn compact(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PoliceDisplay {
+    RadioOnly,
+    #[default]
+    RadioAndCard,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubtitleStyles {
+    pub radio: ChannelStyle,
+    pub music: ChannelStyle,
+    pub npc: ChannelStyle,
+    pub police: ChannelStyle,
+    pub lyrics_position: LyricsPosition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lyrics_size: Option<i32>,
+    pub police_display: PoliceDisplay,
+}
+
+impl SubtitleStyles {
+    pub fn channel(self, channel: Channel) -> ChannelStyle {
+        match channel {
+            Channel::Radio => self.radio,
+            Channel::Music => self.music,
+            Channel::Npc => self.npc,
+            Channel::Police => self.police,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -67,6 +126,7 @@ pub struct Settings {
     pub bottom_margin: f64,
     pub show_subtitles: bool,
     pub channels: Channels,
+    pub subtitle_styles: SubtitleStyles,
     pub steady_lyrics: bool,
     pub settings_hotkey: Option<Hotkey>,
     pub toggle_hotkey: Option<Hotkey>,
@@ -85,6 +145,7 @@ impl Default for Settings {
             bottom_margin: 0.15,
             show_subtitles: true,
             channels: Channels::default(),
+            subtitle_styles: SubtitleStyles::default(),
             steady_lyrics: false,
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
@@ -128,6 +189,13 @@ impl Settings {
         result
     }
 
+    pub fn channel_display(&self, channel: Channel) -> Display {
+        self.subtitle_styles
+            .channel(channel)
+            .display
+            .unwrap_or(self.display)
+    }
+
     pub fn resource_root(&self, directory: &Path) -> PathBuf {
         directory.join(&self.resource_dir)
     }
@@ -167,6 +235,19 @@ impl Settings {
         }
         if !(16..=72).contains(&self.text_size) {
             return Err("字号请输入 16 到 72 之间的整数。".into());
+        }
+        if self
+            .subtitle_styles
+            .lyrics_size
+            .is_some_and(|size| !(16..=72).contains(&size))
+        {
+            return Err("歌词字号请输入 16 到 72 之间的整数。".into());
+        }
+        if Channel::ALL.into_iter().any(|channel| {
+            let offset = self.subtitle_styles.channel(channel).offset_ms;
+            !(-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(&offset)
+        }) {
+            return Err("字幕时间微调请输入 -5000 到 5000 之间的整数。".into());
         }
         if !(0.02..=0.45).contains(&self.bottom_margin) {
             return Err("距画面底部请输入 2 到 45 之间的百分比。".into());

@@ -15,7 +15,10 @@ pub mod resource_prepare;
 pub mod runtime_status;
 pub mod wav;
 
-pub use settings::{configured_resource_directory, Channels, Display, Settings};
+pub use settings::{
+    configured_resource_directory, ChannelStyle, Channels, Display, LyricsPosition, PoliceDisplay,
+    Settings, SubtitleStyles, MAX_SUBTITLE_OFFSET_MS,
+};
 
 #[cfg(windows)]
 mod plugin;
