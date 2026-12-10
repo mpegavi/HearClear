@@ -2933,6 +2933,35 @@ mod tests {
     }
 
     #[test]
+    fn a_retraction_leaves_the_rest_of_the_card_alone() {
+        // Upstream keeps a retraction as a state change: it removes the fact it
+        // names and leaves the card up with the others. Hiding the whole card
+        // would take away a place and a vehicle that are still valid.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
+                {"target":"mobility","values":{"mode":"car","model":"轿跑"}},
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket"}}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","operation":"clear","values":{"scope":["clothing"]}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.card(13.0).expect("the card is still up");
+        let kinds: Vec<_> = card.fields.iter().map(|field| field.kind).collect();
+        assert!(!kinds.contains(&CardFieldKind::Clothing), "{kinds:?}");
+        assert!(kinds.contains(&CardFieldKind::Location), "{kinds:?}");
+        assert!(kinds.contains(&CardFieldKind::Mobility), "{kinds:?}");
+    }
+
+    #[test]
     fn a_robbery_in_progress_is_a_response_not_a_report() {
         // Upstream gives this rule the "responding" phase: officers are on
         // their way to a crime that is still happening. HearClear has the
