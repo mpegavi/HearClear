@@ -548,7 +548,10 @@ impl Report {
             || context.starts_with("dispatch_confirm_wanted_vehicle")
             || confirmed["utterance_en"]
                 .as_str()
-                .is_some_and(|line| line.starts_with("Visual ID on our "));
+                .is_some_and(|line| line.starts_with("Visual ID on our "))
+            // 从戒严转入追捕，表示警方重新看到了目标才开始追。
+            // 只写阶段会让卡片说「正在追捕」却没有任何目视信息。
+            || rule.starts_with("dispatch: transition from heat to wanted ");
         // A reported loss in the same sentence still wins, so "we saw them and
         // then lost them" is not recorded as sight.
         let lost_sight = matches!(
@@ -2733,6 +2736,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn leaving_curfew_for_a_pursuit_is_also_a_sighting() {
+        // 从戒严转入追捕，意味着警方重新看到目标才开始追。
+        // 只写阶段会让卡片说「正在追捕」，却没有任何目视信息。
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Fugitive spotted in central Lummox County.",
+                "grammar_expansions":[
+                    {"native_rule_name":"dispatch: transition from heat to wanted 3 stars"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(11.0).unwrap();
+        assert_eq!(card.heading, "警方发现目标");
+    }
+
+    #[test]
     fn a_line_that_matches_two_rules_keeps_what_both_say() {
         // 真实库里 3,893 条核验记录同时对上两条规则，多数是「4 星 + 5 星」这类
         // 星级过渡：同一条声音，规则读到的星级不同。之前这种记录被整个丢掉，
@@ -2751,7 +2774,11 @@ mod tests {
         let mut status = Status::default();
         status.apply(report_of(&two_levels), 10.0, 10.0);
         let card = status.card(11.0).expect("two agreeing rules still say something");
-        assert_eq!(card.heading, "正在追捕", "星级读不准时不该写任何一个");
+        // 从戒严转追捕同时是一次目视，所以标题是「发现目标」；
+        // 两条规则的阶段一致，星级读不准，所以正文只写阶段、不写星级。
+        assert_eq!(card.heading, "警方发现目标");
+        assert_eq!(card.fields.len(), 1, "{:?}", card.fields.iter().map(|f| &f.value).collect::<Vec<_>>());
+        assert_eq!(card.fields[0].value, "正在追捕", "星级读不准时不该写任何一个");
     }
 
     #[test]
@@ -2770,7 +2797,9 @@ mod tests {
         });
         let mut status = Status::default();
         status.apply(report_of(&same_level), 10.0, 10.0);
-        assert_eq!(status.card(11.0).unwrap().heading, "正在追捕 · 4 星");
+        let card = status.card(11.0).unwrap();
+        assert_eq!(card.heading, "警方发现目标");
+        assert_eq!(card.fields[0].value, "正在追捕 · 4 星");
     }
 
     #[test]
