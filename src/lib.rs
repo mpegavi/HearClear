@@ -1,5 +1,6 @@
 mod compact;
 mod conversation_catalog;
+pub mod benchmark;
 mod fingerprint;
 mod library;
 mod overlap;

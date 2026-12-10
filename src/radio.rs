@@ -2416,6 +2416,16 @@ impl Stream {
         self.caption_with_lead(now, 0.0)
     }
 
+    /// The locked recording and its position, for offline scoring.
+    ///
+    /// Reports what the matcher currently believes, independent of whether a
+    /// cue is on screen: a wrong recording and a wrong clock are scored apart.
+    pub fn locked(&self, now: f64) -> Option<(String, f64)> {
+        let locked = self.radio.locked?;
+        let track = self.radio.library.tracks.get(&locked.track)?;
+        Some((track.id.clone(), locked.position_at(now)))
+    }
+
     pub fn caption_with_lead(&mut self, now: f64, lead: f64) -> Option<Caption> {
         self.radio.caption(now, lead)
     }

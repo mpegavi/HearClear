@@ -1,16 +1,21 @@
 use hearclear::{
+    benchmark::{score_at, Outcome, Region, RegionScore},
     hud_layout::{HudLayout, Module},
     radio::Radio,
     wav::Wav,
     Result,
 };
+use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
 fn run() -> Result<()> {
-    let usage = "Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]";
+    let usage = "Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]\n       hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]";
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--layout") {
         return inspect_layout(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "--score") {
+        return score_recording(&args[1..]);
     }
     if !(1..=3).contains(&args.len()) {
         return Err(usage.into());
@@ -45,6 +50,123 @@ fn run() -> Result<()> {
             println!("{}", serde_json::json!({"time": time, "caption": caption}));
             last = caption;
         }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Labels {
+    regions: Vec<Region>,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    audio_seconds: f64,
+    regions: usize,
+    offset_tolerance_seconds: f64,
+    correct: u64,
+    wrong: u64,
+    wrong_id: u64,
+    wrong_timeline: u64,
+    false_positive: u64,
+    missed: u64,
+    precision: Option<f64>,
+    /// Per-region results, in the order they were labelled.
+    detail: Vec<RegionScore>,
+}
+
+/// Replay a WAV and score the matcher against labelled regions.
+///
+/// This is the offline check for threshold work: the same recording scored
+/// before and after a change shows whether wrong answers went down, rather
+/// than whether a single example happened to look better.
+fn score_recording(args: &[OsString]) -> Result<()> {
+    let usage = "Usage: hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]";
+    if !(3..=4).contains(&args.len()) {
+        return Err(usage.into());
+    }
+    let text = |value: &OsString| value.to_str().map(str::to_owned).ok_or(usage);
+    let root = text(&args[0])?;
+    let wav_path = text(&args[1])?;
+    let labels_path = text(&args[2])?;
+    let language = match args.get(3) {
+        Some(value) => text(value)?,
+        None => "zh-Hans".into(),
+    };
+    if !matches!(language.as_str(), "zh-Hans" | "zh-Hant") {
+        return Err(usage.into());
+    }
+    let labels: Labels = serde_json::from_str(
+        &std::fs::read_to_string(&labels_path)
+            .map_err(|error| format!("{labels_path}: {error}"))?,
+    )
+    .map_err(|error| format!("{labels_path}: {error}"))?;
+    if labels.regions.iter().any(|region| {
+        !region.start.is_finite()
+            || !region.end.is_finite()
+            || region.end <= region.start
+            || !region.offset.is_finite()
+    }) {
+        return Err("Invalid region: need start < end and a finite offset".into());
+    }
+    let radio = Radio::open(Path::new(&root), &language)?;
+    let mut wav = Wav::open(Path::new(&wav_path))?;
+    let mut stream = radio.stream(wav.rate)?;
+    let mut scores = vec![RegionScore::default(); labels.regions.len()];
+    let mut samples = Vec::new();
+    let mut cursor = 0u64;
+    let mut ambiguous_ticks = 0u64;
+    loop {
+        wav.read(&mut samples, (wav.rate / 20).max(1) as usize)?;
+        if samples.is_empty() {
+            break;
+        }
+        cursor += samples.len() as u64;
+        let time = cursor as f64 / f64::from(wav.rate);
+        stream.push(&samples, time)?;
+        let Some(index) = labels
+            .regions
+            .iter()
+            .position(|region| region.start <= time && time < region.end)
+        else {
+            continue;
+        };
+        let locked = stream.locked(time);
+        let observed = locked
+            .as_ref()
+            .map(|(id, position)| (id.as_str(), *position));
+        let outcome = score_at(&labels.regions[index], time, observed);
+        if outcome == Outcome::Unlabelled && labels.regions[index].ambiguous {
+            ambiguous_ticks += 1;
+        }
+        scores[index].record(outcome);
+    }
+    let detail: Vec<RegionScore> = scores;
+    let mut total = RegionScore::default();
+    for score in &detail {
+        total.ticks += score.ticks;
+        total.correct += score.correct;
+        total.wrong_id += score.wrong_id;
+        total.wrong_timeline += score.wrong_timeline;
+        total.missed += score.missed;
+        total.false_positive += score.false_positive;
+    }
+    let summary = Summary {
+        audio_seconds: cursor as f64 / f64::from(wav.rate),
+        regions: labels.regions.len(),
+        offset_tolerance_seconds: hearclear::benchmark::OFFSET_TOLERANCE,
+        correct: total.correct,
+        wrong: total.wrong(),
+        wrong_id: total.wrong_id,
+        wrong_timeline: total.wrong_timeline,
+        false_positive: total.false_positive,
+        missed: total.missed,
+        precision: total.precision(),
+        detail,
+    };
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    if ambiguous_ticks > 0 {
+        eprintln!("HearClear: {ambiguous_ticks} ticks inside ambiguous regions were not scored");
     }
     Ok(())
 }
