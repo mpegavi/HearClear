@@ -1541,6 +1541,27 @@ impl Intelligence {
             previous.map_or_else(BTreeMap::new, |old| old.values.clone())
         };
         values.extend(fact.values.clone());
+        // A fact whose certainty is only possible says so in its own text, the
+        // way upstream qualifies it. The location row already carries a 疑似
+        // role and the notice slot its own hedge; the rest have none.
+        if possible {
+            let marked = match key.target.as_str() {
+                "appearance" | "clothing" => &["description", "type", "marking"][..],
+                "mobility" => &["model", "vehicleClass", "description"][..],
+                _ => &[][..],
+            };
+            for name in marked {
+                let hedgeable = values.get(*name).is_some_and(|text| {
+                    !text.is_empty()
+                        && !text.starts_with("可能")
+                        && !text.starts_with("疑似")
+                });
+                if hedgeable {
+                    let text = format!("可能：{}", values[*name]);
+                    values.insert((*name).into(), text);
+                }
+            }
+        }
         // "The suspect is in a vehicle" must not turn a known motorcycle,
         // boat, or bicycle into the vague word. Upstream keeps the specific
         // kind unless the report explicitly replaces the vehicle.
@@ -1558,20 +1579,6 @@ impl Intelligence {
                 })
             {
                 values.insert("mode".into(), mode.clone());
-            }
-        }
-        // A description whose certainty is only possible says so in the text,
-        // the way upstream qualifies it. The location row already carries a
-        // 疑似 role and the notice slot its own hedge; these two have none.
-        if possible && matches!(key.target.as_str(), "appearance" | "clothing") {
-            for name in ["description", "type", "marking"] {
-                let marked = values
-                    .get(name)
-                    .is_some_and(|text| !text.is_empty() && !text.starts_with("可能") && !text.starts_with("疑似"));
-                if marked {
-                    let text = format!("可能：{}", values[name]);
-                    values.insert(name.into(), text);
-                }
             }
         }
         if key.target == "appearance" {
@@ -3019,6 +3026,30 @@ mod tests {
             .find(|field| field.kind == CardFieldKind::Event)
             .expect("the alert");
         assert_eq!(alert.value, "单个空中单位暂不可用");
+    }
+
+    #[test]
+    fn a_possible_vehicle_says_it_is_only_possible() {
+        // The same hedge applies to the vehicle row: a witness who thinks the
+        // car was a coupe has not confirmed it.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{"mode":"car","model":"轿跑"},
+                 "qualifiers":{"certainty":"possible"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let row = status
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .expect("the vehicle row");
+        assert!(row.value.contains("可能"), "{}", row.value);
+        assert!(row.value.contains("轿跑"), "{}", row.value);
     }
 
     #[test]
