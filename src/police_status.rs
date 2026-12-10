@@ -890,6 +890,28 @@ fn support_line_open(
     now <= until.max(held)
 }
 
+/// The place name without the word that introduced it.
+///
+/// A slot bound as `at the Windward Islands` or `位于西风群岛` is the same place
+/// as `Windward Islands`, and the row already says what the place is for. A
+/// leading preposition would only repeat that. Upstream strips the same set.
+fn strip_place_lead(place: &str) -> String {
+    // The same three English forms and the two Chinese ones upstream strips,
+    // and nothing more: a longer list would eat the first word of a real name.
+    let mut text = place.trim();
+    loop {
+        let lowered = text.to_lowercase();
+        let lead = ["at the ", "at ", "位于", "在"]
+            .into_iter()
+            .find(|prefix| lowered.starts_with(prefix));
+        match lead {
+            Some(prefix) => text = text[prefix.len()..].trim_start(),
+            None => break,
+        }
+    }
+    text.to_string()
+}
+
 /// One place written two ways, as a key for comparing two aliases.
 ///
 /// A grammar slot can be read as `Windward Islands` in one alias and
@@ -2085,14 +2107,16 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
     };
     let label = match key.target.as_str() {
         "location" => {
-            let place = value("place").or_else(|| value("placeLabelEn"));
+            let place = value("place")
+                .or_else(|| value("placeLabelEn"))
+                .map(strip_place_lead);
             // A direction on its own is not a place. Upstream keeps it in the
             // snapshot but draws no row, because there is nowhere to point at.
             let place = place.filter(|text| !text.trim().is_empty())?;
-            let direction = value("direction").filter(|direction| Some(*direction) != Some(place));
-            let heading = value("heading").filter(|heading| {
-                Some(*heading) != Some(place) && Some(*heading) != direction
-            });
+            let place = place.as_str();
+            let direction = value("direction").filter(|direction| *direction != place);
+            let heading = value("heading")
+                .filter(|heading| *heading != place && Some(*heading) != direction);
             let location = [Some(place), direction, heading]
                 .into_iter()
                 .flatten()
@@ -2730,6 +2754,103 @@ mod tests {
         assert_eq!(line("高个子").age, Some(10));
         assert_eq!(line("白衬衫").age, Some(10));
         assert_eq!(line("黑帽").age, Some(5));
+    }
+
+    #[test]
+    fn removing_one_garment_leaves_the_others_on_the_card() {
+        // Upstream clears the parts a retraction names, one at a time: a
+        // suspect who took off a jacket is still wearing the hat and trousers.
+        // A retraction the card cannot read as one part must not take the rest.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{
+                    "headgear":{"type":"黑帽","typeKey":"cap"},
+                    "top":{"type":"夹克","typeKey":"jacket"},
+                    "bottom":{"type":"牛仔裤","typeKey":"jeans"}}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","operation":"clear","values":{"subjectId":"first","parts":["top"]}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.card(13.0).unwrap();
+        let text: Vec<_> = card
+            .fields
+            .iter()
+            .filter(|field| field.kind == CardFieldKind::Clothing)
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(text.iter().any(|line| line.contains("黑帽")), "{text:?}");
+        assert!(text.iter().any(|line| line.contains("牛仔裤")), "{text:?}");
+        assert!(!text.iter().any(|line| line.contains("夹克")), "{text:?}");
+    }
+
+    #[test]
+    fn a_place_does_not_repeat_the_word_that_introduced_it() {
+        // Upstream strips the leading preposition from a place so the row read
+        // "last seen · Windward Islands" instead of "last seen · at the ..."
+        for (written, wanted) in [
+            ("在 西风群岛", "西风群岛"),
+            ("位于西风群岛", "西风群岛"),
+            ("at the Windward Islands", "Windward Islands"),
+            ("at Windward Islands", "Windward Islands"),
+        ] {
+            let mut status = Status::default();
+            status.apply(
+                reviewed(json!([
+                    {"target":"location","values":{"role":"last_seen","place":written}}
+                ])),
+                10.0,
+                10.0,
+            );
+            let card = status.card(11.0).unwrap();
+            let row = card
+                .fields
+                .iter()
+                .find(|field| field.kind == CardFieldKind::Location)
+                .expect("the place row");
+            assert!(row.value.contains(wanted), "{written} -> {}", row.value);
+            assert_eq!(row.value, format!("最后目击 · {wanted}"), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_retraction_naming_another_garment_leaves_this_one_alone() {
+        // Upstream checks the removed item against the part it is clearing:
+        // "the suspect took off a coat" says nothing about the jacket on the
+        // card, so the jacket stays.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{
+                    "top":{"type":"夹克","typeKey":"jacket"}}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","operation":"clear","values":{
+                    "subjectId":"first","parts":["top"],
+                    "removedItemKey":"coat","removedItem":"外套"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.card(13.0).unwrap();
+        let text: Vec<_> = card
+            .fields
+            .iter()
+            .filter(|field| field.kind == CardFieldKind::Clothing)
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(text.iter().any(|line| line.contains("夹克")), "{text:?}");
     }
 
     #[test]
