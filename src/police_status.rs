@@ -2803,6 +2803,47 @@ mod tests {
     }
 
     #[test]
+    fn a_direction_still_shows_beside_a_place_whose_lead_was_dropped() {
+        // Stripping the lead happens before the direction is compared, so the
+        // comparison must use the stripped place. Otherwise "at 西风群岛" and
+        // "西风群岛" would differ and the same word would print twice.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"at 西风群岛","direction":"西风群岛"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let row = status
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Location)
+            .expect("the place row");
+        assert_eq!(row.value, "最后目击 · 西风群岛");
+
+        // A real direction is still printed after the place.
+        let mut north = Status::default();
+        north.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"at 西风群岛","direction":"向北"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let row = north
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Location)
+            .expect("the place row");
+        assert_eq!(row.value, "最后目击 · 西风群岛 · 向北");
+    }
+
+    #[test]
     fn a_repeated_alert_keeps_the_time_it_first_appeared() {
         // Upstream: an ordinary update does not restart an alert that is
         // already showing. The alert is a fixed notice, and re-stamping it
