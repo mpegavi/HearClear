@@ -2962,6 +2962,40 @@ mod tests {
     }
 
     #[test]
+    fn a_possible_garment_does_not_replace_a_confirmed_one() {
+        // Upstream drops a "possible" clothing part when the same part is
+        // already asserted: the card would otherwise trade a confirmed jacket
+        // for a guess at a coat.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket"}}},
+                 "qualifiers":{"certainty":"asserted"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"外套","typeKey":"coat"}}},
+                 "qualifiers":{"certainty":"possible"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let tops: Vec<_> = status
+            .card(13.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .filter(|field| field.kind == CardFieldKind::Clothing)
+            .map(|field| field.value)
+            .collect();
+        assert!(tops.iter().any(|top| top.contains("夹克")), "{tops:?}");
+        assert!(!tops.iter().any(|top| top.contains("外套")), "{tops:?}");
+    }
+
+    #[test]
     fn a_possible_place_does_not_replace_a_confirmed_one() {
         // Upstream refuses a "possible" location while the displayed one is
         // asserted: a maybe is not better information than what is known.
