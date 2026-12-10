@@ -38,26 +38,84 @@ impl PartialEq for FeedEntry {
     }
 }
 
-pub(crate) fn observe(feed: &mut VecDeque<FeedEntry>, broadcast: Option<Broadcast>, now: Instant) {
-    feed.retain(|entry| now < entry.show_until);
+/// 一句播报退场的记录：它原本该显示到什么时候。
+///
+/// 满位时新播报会把最旧的一条挤出屏幕。被挤掉的句子如果之后又被同一段音频
+/// 报上来，不能当成新的一句重新打开——那会让已经退场的话重新出现，
+/// 并且重新拿到一整段停留时间。只要原来的期限还没过，就一律忽略。
+#[derive(Clone)]
+struct Retired {
+    audio_id: String,
+    cue_start: f64,
+    cue_end: f64,
+    started_at: f64,
+    until: Instant,
+}
+
+/// 警频字幕队列，外加一张已退场句子的表。
+///
+/// 对 `VecDeque<FeedEntry>` 做 `Deref`，所以调用方照旧可以用 `iter`、`len`、
+/// `clear` 这些方法，只有 `observe` 需要看到整张表。
+#[derive(Clone, Default)]
+pub(crate) struct Feed {
+    visible: VecDeque<FeedEntry>,
+    retired: Vec<Retired>,
+}
+
+impl std::ops::Deref for Feed {
+    type Target = VecDeque<FeedEntry>;
+    fn deref(&self) -> &Self::Target {
+        &self.visible
+    }
+}
+
+impl std::ops::DerefMut for Feed {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.visible
+    }
+}
+
+impl Feed {
+    /// 采集流断开或偏移改变后整个作废：屏幕上和退场表都不能留下痕迹。
+    pub(crate) fn reset(&mut self) {
+        self.visible.clear();
+        self.retired.clear();
+    }
+}
+
+pub(crate) fn observe(feed: &mut Feed, broadcast: Option<Broadcast>, now: Instant) {
+    feed.visible.retain(|entry| now < entry.show_until);
+    feed.retired.retain(|entry| now < entry.until);
     let Some(broadcast) = broadcast else { return };
-    let show_until = now + Duration::from_secs_f64(reading_seconds(&broadcast.caption) + REVEAL_ALLOWANCE);
-    if let Some(index) = feed.iter().position(|entry| {
-        entry.broadcast.caption.audio_id == broadcast.caption.audio_id
-            && entry.broadcast.caption.cue.start == broadcast.caption.cue.start
-            && entry.broadcast.caption.cue.end == broadcast.caption.cue.end
-            && (entry.broadcast.started_at - broadcast.started_at).abs() < 0.16
-    }) {
-        // The same utterance keeps its original reading deadline. It must also
-        // keep its place in audio order: two lines can be on screen at once, and
-        // moving an older one to the front would swap them mid-display.
-        let entry = feed.remove(index).expect("police line");
-        let at = feed.partition_point(|other| other.broadcast.started_at >= entry.broadcast.started_at);
-        feed.insert(at, entry);
+    let same = |entry: &Broadcast| {
+        entry.caption.audio_id == broadcast.caption.audio_id
+            && entry.caption.cue.start == broadcast.caption.cue.start
+            && entry.caption.cue.end == broadcast.caption.cue.end
+            && (entry.started_at - broadcast.started_at).abs() < 0.16
+    };
+    if let Some(index) = feed.visible.iter().position(|entry| same(&entry.broadcast)) {
+        // 同一句仍在屏幕上：保留原来的停留期限，也保留它按音频顺序的位置。
+        // 两条可以同时在屏上，把旧的一条挪到最前会让它们每次刷新都交换位置。
+        let entry = feed.visible.remove(index).expect("police line");
+        let at = feed.visible.partition_point(|other| other.broadcast.started_at >= entry.broadcast.started_at);
+        feed.visible.insert(at, entry);
         return;
     }
-    let index = feed.partition_point(|entry| entry.broadcast.started_at >= broadcast.started_at);
-    feed.insert(
+    // 已经被挤下屏幕、但原定期限还没过的句子，不能借一份新证据重新出现。
+    if feed.retired.iter().any(|entry| {
+        entry.audio_id == broadcast.caption.audio_id
+            && entry.cue_start == broadcast.caption.cue.start
+            && entry.cue_end == broadcast.caption.cue.end
+            && (entry.started_at - broadcast.started_at).abs() < 0.16
+    }) {
+        return;
+    }
+    let show_until =
+        now + Duration::from_secs_f64(reading_seconds(&broadcast.caption) + REVEAL_ALLOWANCE);
+    let index = feed
+        .visible
+        .partition_point(|entry| entry.broadcast.started_at >= broadcast.started_at);
+    feed.visible.insert(
         index,
         FeedEntry {
             broadcast,
@@ -65,7 +123,18 @@ pub(crate) fn observe(feed: &mut VecDeque<FeedEntry>, broadcast: Option<Broadcas
             show_until,
         },
     );
-    feed.truncate(usize::from(MAX_POLICE_RECENT_LINES));
+    let cap = usize::from(MAX_POLICE_RECENT_LINES);
+    while feed.visible.len() > cap {
+        if let Some(entry) = feed.visible.pop_back() {
+            feed.retired.push(Retired {
+                audio_id: entry.broadcast.caption.audio_id,
+                cue_start: entry.broadcast.caption.cue.start,
+                cue_end: entry.broadcast.caption.cue.end,
+                started_at: entry.broadcast.started_at,
+                until: entry.show_until,
+            });
+        }
+    }
 }
 
 /// How long one police line stays on screen.
@@ -134,11 +203,81 @@ mod tests {
     }
 
     #[test]
+    fn a_displaced_long_line_cannot_return_before_its_deadline() {
+        // 长播报被 12 条短播报挤下屏幕，但它的停留期限还远没有到。
+        // 短播报过期后队列空了，这时长播报又被同一段音频报上来——
+        // 不能重新出现，否则已经退场的话会回来，还多拿一整段停留时间。
+        let long = Broadcast::new(
+            Caption {
+                audio_id: "long".into(),
+                cue: Cue {
+                    start: 0.0,
+                    end: 40.0,
+                    source: "字".repeat(300),
+                    translation: String::new(),
+                    speaker: String::new(),
+                },
+                podcast: false,
+            },
+            1.0,
+        );
+        let mut feed = Feed::default();
+        let start = Instant::now();
+        observe(&mut feed, Some(long.clone()), start);
+        let deadline = feed[0].show_until;
+        for index in 0..usize::from(MAX_POLICE_RECENT_LINES) {
+            observe(
+                &mut feed,
+                Some(broadcast(&format!("s{index}"), 2.0 + index as f64)),
+                start,
+            );
+        }
+        assert!(
+            !feed.iter().any(|entry| entry.broadcast.caption.audio_id == "long"),
+            "长播报应该已经被挤掉"
+        );
+        // 短播报都过期了，但长播报自己的期限还没到。
+        let later = start + Duration::from_secs(6);
+        assert!(deadline > later, "precondition: deadline is still ahead");
+        observe(&mut feed, Some(broadcast("fresh", 20.0)), later);
+        observe(&mut feed, Some(long), later);
+        assert!(
+            !feed.iter().any(|entry| entry.broadcast.caption.audio_id == "long"),
+            "被挤掉的长播报重新出现了"
+        );
+    }
+
+    #[test]
+    fn a_line_pushed_out_by_newer_speech_cannot_come_back() {
+        // 满位时新播报把最旧的一条挤掉。被挤掉的这一句如果之后又被同一段音频
+        // 报上来，不能当成新的一句重新打开——那会让已经退场的话重新出现，
+        // 并且重新拿到一整段停留时间。
+        let mut feed = Feed::default();
+        let start = Instant::now();
+        let cap = usize::from(MAX_POLICE_RECENT_LINES);
+        for index in 0..=cap {
+            observe(&mut feed, Some(broadcast(&format!("line{index}"), 1.0 + index as f64)), start);
+        }
+        // 队列已满，最早那句被挤掉了。
+        assert_eq!(feed.len(), cap);
+        assert!(
+            !feed.iter().any(|entry| entry.broadcast.caption.audio_id == "line0"),
+            "line0 应该已经被挤掉"
+        );
+        // 它又被报了回来：不能重新出现。
+        observe(&mut feed, Some(broadcast("line0", 1.0)), start + Duration::from_millis(500));
+        assert!(
+            !feed.iter().any(|entry| entry.broadcast.caption.audio_id == "line0"),
+            "被挤掉的句子重新出现了"
+        );
+    }
+
+    #[test]
     fn a_new_line_keeps_its_full_reading_time_after_it_has_grown_in() {
         // 新条目进来时先从零高度长起来（260 ms）。这段时间里文字还没排满，
         // 读者读不到完整的一句，所以停留时长要额外补上入场的余量，
         // 否则「4 秒的阅读时间」里有一段其实是看动画。
-        let mut feed = VecDeque::new();
+        let mut feed = Feed::default();
         let now = Instant::now();
         observe(&mut feed, Some(broadcast("a", 1.0)), now);
         let shown = (feed[0].show_until - now).as_secs_f64();
@@ -189,7 +328,7 @@ mod tests {
 
     #[test]
     fn delayed_matches_keep_audio_order_and_repeated_calls_remain_distinct() {
-        let mut feed = VecDeque::new();
+        let mut feed = Feed::default();
         let now = Instant::now();
         for (id, start) in [("a", 7.0), ("b", 5.0), ("a", 7.15), ("a", 9.0), ("c", 8.0)] {
             observe(&mut feed, Some(broadcast(id, start)), now);
@@ -204,7 +343,7 @@ mod tests {
 
     #[test]
     fn the_same_police_line_does_not_extend_its_reading_time() {
-        let mut feed = VecDeque::new();
+        let mut feed = Feed::default();
         let start = Instant::now();
         observe(&mut feed, Some(broadcast("a", 1.0)), start);
         let until = feed[0].show_until;
@@ -223,7 +362,7 @@ mod tests {
         // Two lanes can be on screen together. Re-reporting the older one must
         // not move it in front of the newer one, or the pair would swap places
         // on every window.
-        let mut feed = VecDeque::new();
+        let mut feed = Feed::default();
         let start = Instant::now();
         observe(&mut feed, Some(broadcast("partner", 9.5)), start);
         observe(&mut feed, Some(broadcast("main", 10.0)), start);

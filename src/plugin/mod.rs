@@ -8,7 +8,7 @@ pub use font_render::initialize_hud_fonts;
 
 use crate::{
     caption_timing::StableCaption,
-    police_feed::{self, Broadcast, FeedEntry},
+    police_feed::{self, Broadcast},
     radio::{Caption, Channel, Lyrics, PoliceCard, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
     settings::{Display, Settings, MAX_SUBTITLE_OFFSET_MS},
@@ -112,7 +112,7 @@ struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
     companions: [Option<Caption>; Channel::ALL.len()],
     police: Option<PoliceCard>,
-    police_broadcasts: VecDeque<FeedEntry>,
+    police_broadcasts: police_feed::Feed,
     lyrics: Option<Lyrics>,
     status: [ChannelStatus; 4],
     detail: [String; 4],
@@ -236,7 +236,7 @@ impl ChannelWorker<'_> {
                 hud.companions[self.channel as usize] = None;
                 if self.channel == Channel::Police {
                     hud.police = None;
-                    hud.police_broadcasts.clear();
+                    hud.police_broadcasts.reset();
                 }
                 if self.channel == Channel::Music {
                     hud.lyrics = None;
@@ -557,7 +557,7 @@ fn match_audio(
                 // confirm them, so their reading deadlines stop counting. The
                 // same holds when the offset moved under them.
                 if gapped || reframed {
-                    hud.police_broadcasts.clear();
+                    hud.police_broadcasts.reset();
                 }
                 police_feed::observe(&mut hud.police_broadcasts, broadcast, now);
                 police_feed::observe(&mut hud.police_broadcasts, partner, now);
