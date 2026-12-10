@@ -155,6 +155,8 @@ impl LayoutPreview {
             let block = styles.blocks.get_mut(module);
             block.position = draft.position;
             block.size = draft.size;
+            block.scale = draft.scale;
+            block.wrap_width = draft.wrap_width;
         }
     }
 
@@ -164,6 +166,8 @@ impl LayoutPreview {
             let block = state.settings.subtitle_styles.blocks.get_mut(module);
             block.position = None;
             block.size = None;
+            block.scale = None;
+            block.wrap_width = None;
         }
         state.update_readout();
         redraw(self.hwnd);

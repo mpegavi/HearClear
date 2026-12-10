@@ -3333,7 +3333,9 @@ impl Stream {
             crate::police_feed::Broadcast::new(caption, started_at)
         });
         let second = self.radio.partner_caption(now, lead).map(|(caption, start)| {
-            crate::police_feed::Broadcast::new(caption, start + caption.cue.start)
+            // 先记下句首，再把字幕交出去。交出去之后就不能再读 cue。
+            let started_at = start + caption.cue.start;
+            crate::police_feed::Broadcast::new(caption, started_at)
         });
         (first, second)
     }
