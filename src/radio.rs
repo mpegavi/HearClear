@@ -251,6 +251,31 @@ struct Plan {
     duration: f64,
 }
 
+/// 第一个真正「开口」的位置：连续两块活跃才算起音。
+///
+/// 补全的回复只在确实有人说话时才补。一块 20 ms 的爆音（关门、枪声、
+/// 远方的音效）也会越过静音门限，但它后面立刻又安静下来；那不是起音。
+/// 要求下一块也是活跃的，才说明是持续的声音开始，而不是一次瞬态。
+///
+/// 返回的是第一块活跃样本在整个切片里的偏移，和原来的行为一致：
+/// 定位到起音的第一块，而不是第二块。
+fn onset_at(samples: &[f32], begin: usize, step: usize, silence: f32) -> Option<usize> {
+    let step = step.max(1);
+    if begin >= samples.len() {
+        return None;
+    }
+    let active = |block: &[f32]| {
+        let rms = (block.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / block.len() as f64)
+            .sqrt();
+        rms >= f64::from(silence)
+    };
+    let blocks: Vec<&[f32]> = samples[begin..].chunks_exact(step).collect();
+    blocks
+        .windows(2)
+        .position(|pair| active(pair[0]) && active(pair[1]))
+        .map(|index| begin + index * step)
+}
+
 /// First sample of a catalog reply inside this window.
 ///
 /// The known line must end inside the window. A boundary before the window
@@ -734,16 +759,7 @@ impl Radio {
         }
         let step = (0.02 * rate).round().max(1.0) as usize;
         let silence = 10f64.powf(config.silence_db / 20.0);
-        let onset = samples[begin..]
-            .chunks_exact(step)
-            .position(|block| {
-                let rms = (block.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>()
-                    / block.len() as f64)
-                    .sqrt();
-                rms >= silence
-            })
-            .map(|index| begin + index * step);
-        let Some(onset) = onset else {
+        let Some(onset) = onset_at(samples, begin, step, silence as f32) else {
             return Ok(());
         };
         self.bridge = Some(Bridge {
@@ -2436,6 +2452,35 @@ fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_loud_block_is_not_an_onset() {
+        // 一句补全的回复只在「真的有人开口」时才补。一块 20 ms 的爆音
+        // （关门、枪声、音效）也会越过静音门限，但它后面立刻又安静了，
+        // 那不是起音。要求连续两块都活跃，才说明是持续的声音开始。
+        let rate = 2000.0f64;
+        let step = (0.02 * rate).round().max(1.0) as usize;
+        let silence = 10f64.powf(-65.0 / 20.0) as f32;
+        let quiet = 0.0f32;
+        let loud = 0.5f32;
+
+        // 一块爆音夹在静音里：不算起音。
+        let mut burst = vec![quiet; step * 8];
+        for sample in burst.iter_mut().skip(step * 3).take(step) {
+            *sample = loud;
+        }
+        assert_eq!(onset_at(&burst, 0, step, silence), None);
+
+        // 连续两块响亮：这才是起音，位置在第一块。
+        let mut voice = vec![quiet; step * 8];
+        for sample in voice.iter_mut().skip(step * 4).take(step * 2) {
+            *sample = loud;
+        }
+        assert_eq!(onset_at(&voice, 0, step, silence), Some(step * 4));
+
+        // 一直安静就永远没有起音。
+        assert_eq!(onset_at(&burst[..step * 2], 0, step, silence), None);
+    }
 
     #[test]
     fn npc_admission_needs_fresh_support_not_just_two_hits() {
