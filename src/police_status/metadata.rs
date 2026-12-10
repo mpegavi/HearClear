@@ -375,19 +375,39 @@ fn native_parts(confirmed: &Value, slots: &[&Value]) -> Map<String, Value> {
     parts
 }
 
-/// Vehicle detail reported by a rule that also named a mode.
+/// The single verified value behind a slot name.
 ///
+/// A sentence can name two streets, two colours or two people. Upstream keeps
+/// such a slot out of the card rather than picking one, because the chosen value
+/// would be a guess. Only a slot whose repeats all agree is returned.
+fn agreed_slot<'a>(slots: &[&'a Value], names: &[&str]) -> Option<&'a Value> {
+    let found: Vec<&'a Value> = slots
+        .iter()
+        .copied()
+        .filter(|row| {
+            row["slot_name"]
+                .as_str()
+                .is_some_and(|name| names.contains(&name))
+        })
+        .collect();
+    let first = *found.first()?;
+    let key = |row: &Value| {
+        (
+            row["value_en"].as_str().unwrap_or_default().to_string(),
+            row["value_zh"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    let agreed = key(first);
+    found.iter().all(|row| key(row) == agreed).then_some(first)
+}
+
 /// A "found suspect in a new vehicle" line carries the colour, model, class,
 /// modifier and era as separate verified slots. Without them the card can only
 /// say "乘车", which throws away what the dispatch actually told the player.
 pub(super) fn native_vehicle(confirmed: &Value) -> Option<Fact> {
     let mut slots = Vec::new();
     verified_slots(&confirmed["parameters"], false, &mut slots);
-    let pick = |names: &[&str]| -> Option<&Value> {
-        names
-            .iter()
-            .find_map(|name| slots.iter().copied().find(|row| row["slot_name"] == *name))
-    };
+    let pick = |names: &[&str]| agreed_slot(&slots, names);
     let text = |row: &Value| -> String {
         row["value_zh"]
             .as_str()
@@ -472,14 +492,10 @@ pub(super) fn native_place(confirmed: &Value, rules: &BTreeSet<&str>) -> Option<
     let mut slots = Vec::new();
     verified_slots(&confirmed["parameters"], false, &mut slots);
     let value = |names: &[&str]| -> Option<String> {
-        names.iter().find_map(|name| {
-            slots
-                .iter()
-                .find(|row| row["slot_name"] == *name)
-                .and_then(|row| row["value_zh"].as_str().or(row["value_en"].as_str()))
-                .map(|text| bare(text).to_string())
-                .filter(|text| !text.is_empty())
-        })
+        agreed_slot(&slots, names)
+            .and_then(|row| row["value_zh"].as_str().or(row["value_en"].as_str()))
+            .map(|text| bare(text).to_string())
+            .filter(|text| !text.is_empty())
     };
     let place = value(&[
         "in area",
@@ -578,7 +594,7 @@ pub(super) fn native_appearance(confirmed: &Value, rules: &BTreeSet<&str>) -> Op
         "suspect height",
         "hair color",
     ] {
-        let Some(row) = slots.iter().find(|row| row["slot_name"] == *name) else {
+        let Some(row) = agreed_slot(&slots, &[name]) else {
             continue;
         };
         let text = row["value_zh"]

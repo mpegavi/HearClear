@@ -2556,6 +2556,56 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_named_twice_with_different_values_is_not_guessed() {
+        // A sentence can name two streets. Picking one would be a guess, so the
+        // card gets no location at all.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect moved from Main Street to Bay Road.",
+                "grammar_expansions":[{"native_rule_name":"commentary: suspect on foot"}],
+                "parameters":[
+                    {"slot_name":"street","value_en":"Main Street","value_zh":"主街",
+                     "value_basis":"verified_original_grammar_expansion"},
+                    {"slot_name":"street","value_en":"Bay Road","value_zh":"海湾路",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        assert!(status.card(12.0).is_none_or(|card| card
+            .fields
+            .iter()
+            .all(|field| field.kind != CardFieldKind::Location)));
+    }
+
+    #[test]
+    fn a_slot_named_twice_with_the_same_value_is_kept() {
+        // The same street said twice is still one answer.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect on foot on Main Street.",
+                "grammar_expansions":[{"native_rule_name":"commentary: suspect on foot"}],
+                "parameters":[
+                    {"slot_name":"street","value_en":"Main Street","value_zh":"主街",
+                     "value_basis":"verified_original_grammar_expansion"},
+                    {"slot_name":"street","value_en":"Main Street","value_zh":"主街",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        assert!(status.card(12.0).unwrap().fields.iter().any(|field| {
+            field.kind == CardFieldKind::Location && field.value.contains("主街")
+        }));
+    }
+
+    #[test]
     fn a_named_identity_rule_confirms_the_suspect_without_review_refs() {
         // Upstream promotes the identity for a complete "suspect known" event
         // even when the annotation carries other effects and no review refs:
