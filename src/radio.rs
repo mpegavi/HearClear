@@ -1946,6 +1946,7 @@ impl Radio {
     /// Returns the caption and the audio time its first cue starts at, so the
     /// caller can place it on the broadcast timeline independently.
     #[cfg(any(windows, test))]
+    #[cfg_attr(not(windows), allow(dead_code))] // compiled here for type checking only
     fn partner_caption(&mut self, time: f64, lead: f64) -> Option<(Caption, f64)> {
         let partner = self.partner?;
         if time - partner.observed_at > self.library.config.coast {
