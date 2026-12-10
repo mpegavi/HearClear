@@ -1859,9 +1859,17 @@ impl Intelligence {
                     .cmp(&rank(b, b_field))
                     .then_with(|| a_field.observed_at.total_cmp(&b_field.observed_at))
             });
+        // Only an asserted sighting supersedes an older one. A "possible"
+        // report is a lead, not a correction: it must not erase the place the
+        // police actually have.
         let newest_sighting = entries
             .iter()
-            .filter(|(key, _, _)| key.target == "location" && sighting(&key.detail))
+            .filter(|(key, field, _)| {
+                key.target == "location"
+                    && sighting(&key.detail)
+                    && field.values.get("evidenceCertainty").map(String::as_str)
+                        != Some("possible")
+            })
             .map(|(_, field, _)| field.observed_at)
             .reduce(f64::max);
         let direct_visual = entries.iter().any(|(key, field, _)| {
@@ -2951,6 +2959,43 @@ mod tests {
             .find(|field| field.kind == CardFieldKind::Event)
             .expect("the alert");
         assert_eq!(alert.value, "单个空中单位暂不可用");
+    }
+
+    #[test]
+    fn a_possible_place_does_not_replace_a_confirmed_one() {
+        // Upstream refuses a "possible" location while the displayed one is
+        // asserted: a maybe is not better information than what is known.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"},
+                 "qualifiers":{"certainty":"asserted","time_scope":"current"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"possible_location","place":"东站"},
+                 "qualifiers":{"certainty":"possible","time_scope":"current"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let places: Vec<_> = status
+            .card(13.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .filter(|field| field.kind == CardFieldKind::Location)
+            .map(|field| field.value)
+            .collect();
+        // A lead is shown beside the known place, not instead of it.
+        assert!(
+            places.iter().any(|place| place.contains("旧码头")),
+            "{places:?}"
+        );
+        assert!(places.iter().any(|place| place.contains("东站")), "{places:?}");
     }
 
     #[test]
