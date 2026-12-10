@@ -1934,8 +1934,35 @@ impl Intelligence {
                 )
                 && field.values.get("evidenceCertainty").map(String::as_str) != Some("possible")
         });
+        // A sighting that is newer than the loss ends both the loss and the
+        // search it caused: the card cannot say "发现目标" in the heading and
+        // still list "跟丢目标" and "正在搜寻" underneath. A search ordered after
+        // the sighting is a new action and stays.
+        let sighted_at = entries
+            .iter()
+            .filter(|(key, field, _)| {
+                key.target == "visual"
+                    && matches!(
+                        field.values.get("state").map(String::as_str),
+                        Some("visual" | "regained")
+                    )
+                    && field.values.get("evidenceCertainty").map(String::as_str)
+                        != Some("possible")
+            })
+            .map(|(_, field, _)| field.observed_at)
+            .reduce(f64::max);
+        let superseded = |key: &FieldKey, field: &KnownField| {
+            let Some(sighted_at) = sighted_at else {
+                return false;
+            };
+            field.observed_at <= sighted_at
+                && ((key.target == "wantedPhase"
+                    && matches!(field.value("state"), "visual_lost" | "lost"))
+                    || key.target == "search")
+        };
         let mut fields: Vec<_> = entries
             .iter()
+            .filter(|(key, field, _)| !superseded(key, field))
             .filter_map(|(key, field, value)| {
                 let value = match &search_heading {
                     Some(heading) if heading.included.contains(&Some(*key)) => {
@@ -3050,6 +3077,78 @@ mod tests {
             .expect("the vehicle row");
         assert!(row.value.contains("可能"), "{}", row.value);
         assert!(row.value.contains("轿跑"), "{}", row.value);
+    }
+
+    #[test]
+    fn a_search_ordered_after_the_sighting_is_still_shown() {
+        // Only what the sighting superseded goes away. A search ordered after
+        // it is a new action and belongs on the card.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"visual_lost"}},
+                {"target":"search","values":{"state":"active"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","observerId":"air_1"}}
+            ])),
+            14.0,
+            14.0,
+        );
+        status.apply(
+            reviewed(json!([{"target":"search","values":{"state":"active"}}])),
+            16.0,
+            16.0,
+        );
+        let card = status.card(17.0).unwrap();
+        let rows: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("搜寻")), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("跟丢")), "{rows:?}");
+    }
+
+    #[test]
+    fn a_fresh_sighting_clears_the_loss_and_search_rows() {
+        // A confirmed sighting means the search is over: the card cannot say
+        // "发现目标" in the heading and "跟丢目标" and "正在搜寻" underneath.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"visual_lost"}},
+                {"target":"search","values":{"state":"active"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","observerId":"air_1"}}
+            ])),
+            14.0,
+            14.0,
+        );
+        let card = status.card(15.0).unwrap();
+        assert_eq!(card.heading, "警方发现目标");
+        let rows: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(
+            !rows.iter().any(|row| row.contains("跟丢")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("搜寻")),
+            "{rows:?}"
+        );
     }
 
     #[test]
