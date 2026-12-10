@@ -430,6 +430,9 @@ impl Report {
         if let Some(place) = metadata::native_place(confirmed, rules) {
             self.facts.push(place);
         }
+        if let Some(look) = metadata::native_appearance(confirmed, rules) {
+            self.facts.push(look);
+        }
         if rules.len() > 1 {
             return;
         }
@@ -2515,6 +2518,64 @@ mod tests {
         assert!(values.contains(&"部分警犬 · 已到场"), "{values:?}");
         // The bare unit must not appear as an extra label.
         assert!(!values.iter().any(|value| value.ends_with("· 空中单位")), "{values:?}");
+    }
+
+    #[test]
+    fn a_native_description_reaches_the_card_without_naming_anyone() {
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect is a tall male in his thirties.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect description"}],
+                "parameters":[
+                    {"slot_name":"presenting gender","value_en":"male","value_zh":"男性",
+                     "value_basis":"verified_original_grammar_expansion"},
+                    {"slot_name":"suspect age","value_en":"in his thirties","value_zh":"三十多岁",
+                     "value_basis":"verified_original_grammar_expansion"},
+                    {"slot_name":"suspect height","value_en":"tall","value_zh":"高个",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(12.0).unwrap();
+        let looks: Vec<_> = card
+            .fields
+            .iter()
+            .filter(|field| field.kind == CardFieldKind::Appearance)
+            .map(|field| field.value.as_str())
+            .collect();
+        assert_eq!(looks.len(), 1, "one line: {looks:?}");
+        assert!(looks[0].contains("男性"), "{looks:?}");
+        assert!(looks[0].contains("三十多岁"), "{looks:?}");
+        assert!(looks[0].contains("高个"), "{looks:?}");
+        // A description never names a person.
+        assert!(looks.iter().all(|value| !value.contains("身份已确认")), "{looks:?}");
+    }
+
+    #[test]
+    fn a_description_needs_a_description_rule() {
+        // The slots alone must not produce a description on an unrelated line.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Officer down.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: officer down"}],
+                "parameters":[
+                    {"slot_name":"suspect height","value_en":"tall","value_zh":"高个",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        assert!(status.card(12.0).is_none_or(|card| card
+            .fields
+            .iter()
+            .all(|field| field.kind != CardFieldKind::Appearance)));
     }
 
     #[test]

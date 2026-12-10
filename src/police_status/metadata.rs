@@ -498,6 +498,58 @@ pub(super) fn native_place(confirmed: &Value, rules: &BTreeSet<&str>) -> Option<
     })
 }
 
+/// Physical description named by a verified rule.
+///
+/// The slots are the parts a dispatcher reads out: gender, age, build, height
+/// and hair colour. They are joined into one line because they describe one
+/// person at one moment, and only a description rule may produce them.
+pub(super) fn native_appearance(confirmed: &Value, rules: &BTreeSet<&str>) -> Option<Fact> {
+    let described = rules.iter().any(|rule| {
+        rule.contains("suspect description")
+            || rule.contains("new look")
+            || rule.starts_with("dispatch: suspect hair description")
+    });
+    if !described {
+        return None;
+    }
+    let mut slots = Vec::new();
+    verified_slots(&confirmed["parameters"], false, &mut slots);
+    let mut parts: Vec<String> = Vec::new();
+    for name in [
+        "a ethnicity presenting gender",
+        "presenting gender",
+        "ethnicity presenting gender",
+        "suspect age",
+        "suspect build",
+        "suspect height",
+        "hair color",
+    ] {
+        let Some(row) = slots.iter().find(|row| row["slot_name"] == *name) else {
+            continue;
+        };
+        let text = row["value_zh"]
+            .as_str()
+            .map(bare)
+            .or_else(|| row["value_en"].as_str().map(bare))
+            .unwrap_or_default();
+        if !text.is_empty() && !parts.iter().any(|known| known == text) {
+            parts.push(text.to_string());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut values = BTreeMap::new();
+    values.insert("description".into(), parts.join(" · "));
+    // A description never names a person: voice and pronouns do not identify one.
+    values.insert("subjectId".into(), "unattributed".into());
+    Some(Fact {
+        target: "appearance".into(),
+        operation: "set".into(),
+        values,
+    })
+}
+
 pub(super) fn native_clothing(confirmed: &Value) -> Vec<Fact> {
     let mut slots = Vec::new();
     verified_slots(&confirmed["parameters"], false, &mut slots);
