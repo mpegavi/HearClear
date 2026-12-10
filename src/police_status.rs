@@ -413,7 +413,18 @@ impl Report {
         if let Some(fact) = support::requested(context) {
             self.facts.push(fact);
         }
-        if let Some(fact) = support::mobility_rule(rules, confirmed["utterance_en"].as_str().unwrap_or_default()) {
+        // Movement and vehicle detail are one row: they share a field key, so
+        // writing them as two facts would let the second replace the first.
+        let movement = support::mobility_rule(rules, confirmed["utterance_en"].as_str().unwrap_or_default());
+        let detail = metadata::native_vehicle(confirmed);
+        let mut moved = movement;
+        if let Some(detail) = detail {
+            match &mut moved {
+                Some(fact) => fact.values.extend(detail.values),
+                None => moved = Some(detail),
+            }
+        }
+        if let Some(fact) = moved {
             self.facts.push(fact);
         }
         if rules.len() > 1 {
@@ -2501,6 +2512,40 @@ mod tests {
         assert!(values.contains(&"部分警犬 · 已到场"), "{values:?}");
         // The bare unit must not appear as an extra label.
         assert!(!values.iter().any(|value| value.ends_with("· 空中单位")), "{values:?}");
+    }
+
+    #[test]
+    fn a_new_vehicle_line_carries_its_colour_and_model() {
+        // The rule says "new vehicle"; the slots say which one. Without them the
+        // card could only say 乘车, which is what the player already knew.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect left in a black Gauntlet.",
+                "grammar_expansions":[{
+                    "native_rule_name":"commentary: update - found suspect in a new vehicle"
+                }],
+                "parameters":[
+                    {"slot_name":"a automobile model","value_en":"Gauntlet","value_zh":"骏马",
+                     "value_basis":"verified_original_grammar_expansion"},
+                    {"slot_name":"a color","value_en":"black","value_zh":"黑色",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(12.0).unwrap();
+        let mobility: Vec<_> = card
+            .fields
+            .iter()
+            .filter(|field| field.kind == CardFieldKind::Mobility)
+            .map(|field| field.value.as_str())
+            .collect();
+        assert_eq!(mobility.len(), 1, "one row, not two: {mobility:?}");
+        assert!(mobility[0].contains("黑色"), "{mobility:?}");
+        assert!(mobility[0].contains("骏马"), "{mobility:?}");
     }
 
     #[test]

@@ -321,6 +321,92 @@ fn native_parts(confirmed: &Value, slots: &[&Value]) -> Map<String, Value> {
     parts
 }
 
+/// Vehicle detail reported by a rule that also named a mode.
+///
+/// A "found suspect in a new vehicle" line carries the colour, model, class,
+/// modifier and era as separate verified slots. Without them the card can only
+/// say "乘车", which throws away what the dispatch actually told the player.
+pub(super) fn native_vehicle(confirmed: &Value) -> Option<Fact> {
+    let mut slots = Vec::new();
+    verified_slots(&confirmed["parameters"], false, &mut slots);
+    let pick = |names: &[&str]| -> Option<&Value> {
+        names
+            .iter()
+            .find_map(|name| slots.iter().copied().find(|row| row["slot_name"] == *name))
+    };
+    let text = |row: &Value| -> String {
+        row["value_zh"]
+            .as_str()
+            .map(bare)
+            .or_else(|| row["value_en"].as_str().map(bare))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut values = BTreeMap::new();
+    // The model is the most specific name; the class is the fallback.
+    if let Some(row) = pick(&["automobile model", "a automobile model"]) {
+        let name = text(row);
+        if !name.is_empty() {
+            values.insert("model".into(), name);
+            if let Some(en) = row["value_en"].as_str().map(bare) {
+                values.insert("modelKey".into(), en.to_lowercase());
+            }
+        }
+    }
+    if let Some(row) = pick(&[
+        "automobile class",
+        "a automobile class",
+        "road vehicle class",
+        "a road vehicle class",
+        "driving a road vehicle class",
+        "in a road vehicle class",
+        "motorcycle class",
+        "a motorcycle class",
+        "bicycle class",
+        "a bicycle class",
+        "aircraft class",
+        "a aircraft class",
+        "boat class",
+        "a boat class",
+        "a special vehicle",
+    ]) {
+        let name = text(row);
+        if !name.is_empty() {
+            values.insert("vehicleClass".into(), name);
+            if let Some(en) = row["value_en"].as_str().map(bare) {
+                values.insert("vehicleClassKey".into(), en.to_lowercase());
+            }
+        }
+    }
+    if let Some(row) = pick(&["a color", "color"]) {
+        let label = text(row);
+        let key = row["value_en"]
+            .as_str()
+            .map(bare)
+            .map(str::to_lowercase)
+            .unwrap_or_default();
+        if !label.is_empty() {
+            values.insert("colorLabel".into(), label);
+        }
+        if !key.is_empty() {
+            values.insert("colorKey".into(), key);
+        }
+    }
+    for (slot, field) in [("a vehicle adjective", "modifier"), ("vehicle era", "era")] {
+        if let Some(row) = pick(&[slot]) {
+            let value = text(row);
+            if !value.is_empty() {
+                values.insert(field.into(), value);
+            }
+        }
+    }
+    (!values.is_empty()).then(|| Fact {
+        target: "mobility".into(),
+        operation: "replace".into(),
+        values,
+    })
+}
+
 pub(super) fn native_clothing(confirmed: &Value) -> Vec<Fact> {
     let mut slots = Vec::new();
     verified_slots(&confirmed["parameters"], false, &mut slots);
