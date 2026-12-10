@@ -42,9 +42,12 @@ pub(crate) fn observe(feed: &mut VecDeque<FeedEntry>, broadcast: Option<Broadcas
             && entry.broadcast.caption.cue.end == broadcast.caption.cue.end
             && (entry.broadcast.started_at - broadcast.started_at).abs() < 0.16
     }) {
-        // The same utterance keeps its original reading deadline.
+        // The same utterance keeps its original reading deadline. It must also
+        // keep its place in audio order: two lines can be on screen at once, and
+        // moving an older one to the front would swap them mid-display.
         let entry = feed.remove(index).expect("police line");
-        feed.push_front(entry);
+        let at = feed.partition_point(|other| other.broadcast.started_at >= entry.broadcast.started_at);
+        feed.insert(at, entry);
         return;
     }
     let index = feed.partition_point(|entry| entry.broadcast.started_at >= broadcast.started_at);
@@ -183,6 +186,35 @@ mod tests {
         assert_eq!(feed[0].show_until, until);
         assert!((until - start).as_secs_f64() >= 4.0);
         assert!((until - start).as_secs_f64() <= 60.0);
+    }
+
+    #[test]
+    fn a_repeated_line_keeps_its_place_in_audio_order() {
+        // Two lanes can be on screen together. Re-reporting the older one must
+        // not move it in front of the newer one, or the pair would swap places
+        // on every window.
+        let mut feed = VecDeque::new();
+        let start = Instant::now();
+        observe(&mut feed, Some(broadcast("partner", 9.5)), start);
+        observe(&mut feed, Some(broadcast("main", 10.0)), start);
+        assert_eq!(
+            feed.iter()
+                .map(|entry| entry.broadcast.started_at)
+                .collect::<Vec<_>>(),
+            [10.0, 9.5]
+        );
+        // The partner is reported again on the next window, as a lane would be.
+        observe(
+            &mut feed,
+            Some(broadcast("partner", 9.5)),
+            start + Duration::from_millis(500),
+        );
+        assert_eq!(
+            feed.iter()
+                .map(|entry| entry.broadcast.started_at)
+                .collect::<Vec<_>>(),
+            [10.0, 9.5]
+        );
     }
 
     #[test]
