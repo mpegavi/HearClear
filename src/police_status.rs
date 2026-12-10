@@ -2415,6 +2415,41 @@ mod tests {
     }
 
     #[test]
+    fn a_look_arriving_after_the_only_named_person_still_binds() {
+        // Upstream requires this to work in both arrival orders: the anonymous
+        // look can arrive after the name, in a later report.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","identityConfirmed":true,"name":"杰森"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"unattributed","marking":"染料包墨迹","description":"短发"}},
+                {"target":"clothing","values":{"subjectId":"unattributed","parts":{"top":"夹克"}}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.card(14.0).unwrap();
+        let sections = card.sections();
+        assert!(
+            sections.iter().all(|section| section.label != "未归属特征"),
+            "the look should join the only named person"
+        );
+        let person = sections
+            .iter()
+            .find(|section| section.label == "嫌疑人 A")
+            .expect("named person group");
+        assert!(person.lines.iter().any(|line| line.text.contains("杰森")));
+        assert!(person.lines.iter().any(|line| line.text.contains("短发")));
+        assert!(person.lines.iter().any(|line| line.text.contains("夹克")));
+    }
+
+    #[test]
     fn several_people_leave_unassigned_looks_in_their_own_group() {
         let mut status = Status::default();
         status.apply(
