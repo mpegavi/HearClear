@@ -2423,8 +2423,15 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 .into_iter()
                 .chain(["type", "description", "pattern", "label"].into_iter().filter_map(value))
             {
-                if !text.contains(&piece) {
-                    text.push(piece);
+                // 真实库里 `description` 常常就是把颜色和类型拼好的整串
+                // （`橙色 · 束身衣`），直接加会写成「橙色 · 束身衣 · 橙色 · 束身衣」。
+                // 但只跳过「整串都重复」还不够：`衬衫` 已出现、`漂白水洗的` 是新的时，
+                // 整串被加进去又会写成「衬衫 · 漂白水洗的 · 衬衫」。
+                // 所以按片段过滤，只补进还没出现过的部分。
+                for part in piece.split(" · ") {
+                    if !part.is_empty() && !text.contains(&part) {
+                        text.push(part);
+                    }
                 }
             }
             let text = if text.is_empty() {
@@ -2643,6 +2650,55 @@ fn alert_text<'a>(value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_garment_is_not_described_twice() {
+        // 真实库里 `description` 常常已经把颜色和类型拼好了
+        // （`麻灰色 · 束身衣`），而卡片又从 colorLabel、type、description 各取一次，
+        // 于是同一件衣服写成「橙色 · 束身衣 · 橙色 · 束身衣」。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{
+                    "type":"束身衣","typeKey":"corset",
+                    "colorLabel":"橙色","colorKey":"orange",
+                    "description":"橙色 · 束身衣"}}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let row = status
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Clothing)
+            .expect("the garment row");
+        assert_eq!(row.value, "上装 · 橙色 · 束身衣", "{}", row.value);
+
+        // 只重复了一部分也要处理：`衬衫` 已出现、`漂白水洗的` 是新的。
+        // 整串加进去会写成「衬衫 · 漂白水洗的 · 衬衫」。
+        let mut partial = Status::default();
+        partial.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{
+                    "type":"衬衫","typeKey":"shirt",
+                    "colorLabel":"漂白水洗的","colorKey":"bleach wash",
+                    "description":"漂白水洗的 · 衬衫"}}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let row = partial
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Clothing)
+            .expect("the garment row");
+        assert_eq!(row.value, "上装 · 漂白水洗的 · 衬衫", "{}", row.value);
+    }
+
     use serde_json::json;
 
     #[test]
