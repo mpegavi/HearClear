@@ -2734,9 +2734,64 @@ fn alert_text<'a>(value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
     )
 }
 
+/// 警频字幕开头的说话人。空中单位和军方要单独写，不能因为带有 air 或 unit 就被收成别的角色。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SpeakerKind {
+    Dispatch,
+    AirSupport,
+    AirUnit,
+    Ground,
+    Military,
+    Channel,
+    Other,
+}
+
+pub(crate) fn speaker_kind(speaker: &str) -> SpeakerKind {
+    let speaker = speaker.trim();
+    let role = speaker.to_ascii_lowercase();
+    if speaker.is_empty() {
+        SpeakerKind::Channel
+    } else if role == "military" || speaker == "军方" {
+        SpeakerKind::Military
+    } else if role == "air_unit" || speaker == "空中单位" {
+        SpeakerKind::AirUnit
+    } else if role.contains("heli") || role.contains("air") || speaker.contains("空中") {
+        SpeakerKind::AirSupport
+    } else if role.contains("dispatch") || speaker.contains("调度") || speaker.contains("調度") {
+        SpeakerKind::Dispatch
+    } else if role.contains("unit")
+        || role.contains("officer")
+        || role == "police_radio"
+        || speaker.contains("警员")
+        || speaker.contains("警員")
+        || speaker.contains("警官")
+    {
+        SpeakerKind::Ground
+    } else {
+        SpeakerKind::Other
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn military_and_air_units_are_not_folded_into_the_older_roles() {
+        assert_eq!(speaker_kind("air_dispatch"), SpeakerKind::AirSupport);
+        assert_eq!(speaker_kind("dispatch_heli"), SpeakerKind::AirSupport);
+        assert_eq!(speaker_kind("空中支援"), SpeakerKind::AirSupport);
+        assert_eq!(speaker_kind("air_unit"), SpeakerKind::AirUnit);
+        assert_eq!(speaker_kind("空中单位"), SpeakerKind::AirUnit);
+        assert_eq!(speaker_kind("military"), SpeakerKind::Military);
+        assert_eq!(speaker_kind("军方"), SpeakerKind::Military);
+        assert_eq!(speaker_kind("dispatch"), SpeakerKind::Dispatch);
+        assert_eq!(speaker_kind("调度中心"), SpeakerKind::Dispatch);
+        assert_eq!(speaker_kind("officer"), SpeakerKind::Ground);
+        assert_eq!(speaker_kind("地面警员"), SpeakerKind::Ground);
+        assert_eq!(speaker_kind(""), SpeakerKind::Channel);
+        assert_eq!(speaker_kind("杰森"), SpeakerKind::Other);
+    }
 
     #[test]
     fn leaving_curfew_for_a_pursuit_is_also_a_sighting() {

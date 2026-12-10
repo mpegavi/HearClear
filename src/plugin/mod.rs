@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicI32, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
@@ -123,6 +123,7 @@ struct LiveControls {
     enabled: AtomicU8,
     offsets: [AtomicI32; 4],
     police_idle_seconds: AtomicU8,
+    media_stereo_filter: AtomicBool,
 }
 
 impl LiveControls {
@@ -132,6 +133,7 @@ impl LiveControls {
             offsets: Channel::ALL
                 .map(|channel| AtomicI32::new(settings.subtitle_styles.channel(channel).offset_ms)),
             police_idle_seconds: AtomicU8::new(settings.subtitle_styles.police_idle_seconds()),
+            media_stereo_filter: AtomicBool::new(settings.media_stereo_filter),
         }
     }
 
@@ -148,6 +150,8 @@ impl LiveControls {
             settings.subtitle_styles.police_idle_seconds(),
             Ordering::Relaxed,
         );
+        self.media_stereo_filter
+            .store(settings.media_stereo_filter, Ordering::Relaxed);
     }
 
     fn enable_channel(&self, channel: Channel) {
@@ -417,6 +421,8 @@ fn match_audio(
     while is_enabled(&controls.enabled, channel) {
         if channel == Channel::Police {
             stream.set_police_idle_seconds(controls.police_idle_seconds.load(Ordering::Relaxed));
+        } else if matches!(channel, Channel::Radio | Channel::Music) {
+            stream.set_media_stereo_filter(controls.media_stereo_filter.load(Ordering::Relaxed));
         }
         // A gap means the audio after it cannot be attributed to the lines that
         // were on screen, so their reading deadlines stop counting from there.

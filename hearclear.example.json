@@ -7,6 +7,7 @@
   "show_subtitles": true,
   "channels": { "radio": true, "music": true, "npc": true, "police": true },
   "steady_lyrics": false,
+  "media_stereo_filter": true,
   "subtitle_styles": {
     "radio": { "offset_ms": 0 },
     "music": { "offset_ms": 0 },

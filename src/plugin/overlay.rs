@@ -1452,20 +1452,16 @@ impl BroadcastRow {
 }
 
 fn police_label(speaker: &str) -> (&str, [u8; 3]) {
-    let speaker = speaker.trim();
-    let role = speaker.to_ascii_lowercase();
-    if role.contains("heli") || role.contains("air") || speaker.contains("空中") {
-        ("空中支援", [222, 209, 140])
-    } else if role.contains("dispatch") || speaker.contains("调度") || speaker.contains("調度") {
-        ("调度中心", AMBER)
-    } else if role.contains("unit") || role.contains("officer") || role == "police_radio"
-        || speaker.contains("警员") || speaker.contains("警員") || speaker.contains("警官")
-    {
-        ("地面警员", [241, 188, 142])
-    } else if speaker.is_empty() {
-        ("警用频道", AMBER)
-    } else {
-        (speaker, AMBER)
+    use crate::police_status::{speaker_kind, SpeakerKind};
+    // 颜色沿用原来的三档。军方和空中单位是后加的两种说话人，各自用一个不和旧角色撞车的颜色。
+    match speaker_kind(speaker) {
+        SpeakerKind::Dispatch => ("调度中心", AMBER),
+        SpeakerKind::AirSupport => ("空中支援", [222, 209, 140]),
+        SpeakerKind::AirUnit => ("空中单位", [196, 206, 150]),
+        SpeakerKind::Ground => ("地面警员", [241, 188, 142]),
+        SpeakerKind::Military => ("军方", [155, 196, 175]),
+        SpeakerKind::Channel => ("警用频道", AMBER),
+        SpeakerKind::Other => (speaker.trim(), AMBER),
     }
 }
 

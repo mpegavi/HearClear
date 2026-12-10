@@ -225,6 +225,13 @@ pub struct Radio {
     partner: Option<Match>,
     /// Cues for the partner line, loaded when it is first adopted.
     partner_cached: Option<Playable>,
+    /// 电台和音乐：左右声道差过大时只藏字幕，不解开锁定。
+    media_gate: crate::media_balance::MediaStereoGate,
+    /// 用户关掉过滤时仍继续记账，再次打开沿用刚才的隐藏状态。
+    media_filter: bool,
+    /// 最近一次命中带回来的指纹峰，帧号对着送去查询的那段音频。
+    media_pairs: Vec<(u32, i32)>,
+    media_queried: usize,
 }
 
 /// A catalog-constrained reply played into the gap after a known line ends.
@@ -759,6 +766,10 @@ impl Radio {
             startup_probe: false,
             partner: None,
             partner_cached: None,
+            media_gate: crate::media_balance::MediaStereoGate::default(),
+            media_filter: true,
+            media_pairs: Vec::new(),
+            media_queried: 0,
         })
     }
 
@@ -886,6 +897,9 @@ impl Radio {
     }
 
     fn analyze(&mut self, input: &[f32], left: &[f32], right: &[f32], rate: u32, time: f64) -> Result<()> {
+        // 上一窗的峰不能拿来解释这一窗。查询若没命中，就当这一窗测不出来。
+        self.media_pairs.clear();
+        self.media_queried = 0;
         let config = &self.library.config;
         let block = rate as usize / 8;
         let tail_samples = if self.channel == Channel::Police {
@@ -928,6 +942,7 @@ impl Radio {
             } else {
                 self.reset();
             }
+            self.observe_media(time, None, left, right, rate);
             return Ok(());
         }
         self.quiet_since = None;
@@ -953,7 +968,10 @@ impl Radio {
             if let Some(police) = self.police.as_mut() {
                 if let Some(detector) = police.reset_audio.as_mut() {
                     if let Some(hit) = detector.observe(&samples, rate, time) {
-                        police.status.end_pursuit(hit.time);
+                        // 只有被击倒或被捕的提示音才收起追捕。别的名字即使误入也不动卡片。
+                        if matches!(hit.event.as_str(), "wasted" | "busted") {
+                            police.status.end_pursuit(hit.time);
+                        }
                     }
                 }
             }
@@ -972,20 +990,41 @@ impl Radio {
             }
         } else {
             match self.probe(&samples, time)? {
-                Heard::Hold => return Ok(()),
+                Heard::Hold => {
+                    self.observe_media(time, None, left, right, rate);
+                    return Ok(());
+                }
                 Heard::Found(matched) => matched,
             }
         };
+        let primary_pairs = self.media_pairs.clone();
+        let primary_queried = self.media_queried;
         let matched = if channels_differ(left, right) {
             let left_samples = shared_resample(left, rate, self.library.config.rate);
             let right_samples = shared_resample(right, rate, self.library.config.rate);
             let left_hit = self.probe_channel(&left_samples, time, false)?.found();
+            let left_pairs = self.media_pairs.clone();
+            let left_queried = self.media_queried;
             let right_hit = self.probe_channel(&right_samples, time, false)?.found();
+            let right_pairs = self.media_pairs.clone();
+            let right_queried = self.media_queried;
             let track_error = self.library.config.track_error;
             if views_conflict(&[matched, left_hit, right_hit], track_error) {
+                self.media_pairs.clear();
+                self.media_queried = 0;
                 None
+            } else if matched.is_some() {
+                self.media_pairs = primary_pairs;
+                self.media_queried = primary_queried;
+                matched
+            } else if left_hit.is_some() {
+                self.media_pairs = left_pairs;
+                self.media_queried = left_queried;
+                left_hit
             } else {
-                matched.or(left_hit).or(right_hit)
+                self.media_pairs = right_pairs;
+                self.media_queried = right_queried;
+                right_hit
             }
         } else {
             matched
@@ -1007,6 +1046,7 @@ impl Radio {
                     )
             });
         if self.startup_probe && !startup_commit {
+            self.observe_media(time, None, left, right, rate);
             return Ok(());
         }
         // 有波形库时，警频候选的寿命由 0.75 秒的复核窗口决定。
@@ -1034,6 +1074,7 @@ impl Radio {
                     && predicted > duration
                     && (matched.position - predicted).abs() <= config.track_error
                 {
+                    self.observe_media(time, None, left, right, rate);
                     return Ok(());
                 }
             }
@@ -1054,6 +1095,7 @@ impl Radio {
                 if let Some(police) = self.police.as_mut().filter(|_| !matched.continuation) {
                     police.observe(&self.library, matched);
                 }
+                self.observe_media(time, Some(matched), left, right, rate);
                 return Ok(());
             }
             let count = self
@@ -1147,6 +1189,7 @@ impl Radio {
                     police.observe(&self.library, matched);
                 }
                 self.adopt_partner(time);
+                self.observe_media(time, Some(matched), left, right, rate);
                 return Ok(());
             }
             self.pending = Some((matched, count));
@@ -1160,7 +1203,49 @@ impl Radio {
         }
         self.continuing = self.channel != Channel::Music
             && self.locked.is_some_and(|locked| time - locked.observed_at <= coast);
+        // 还没锁定的候选不能当成已经在听的节目。已有的锁定若这一窗没有新观测，只让恢复计时自然过期。
+        self.observe_media(time, None, left, right, rate);
         Ok(())
+    }
+
+    /// 用这一窗的指纹峰更新左右声道差。只作用于电台和音乐，测不出来就不改隐藏状态。
+    fn observe_media(
+        &mut self,
+        time: f64,
+        hit: Option<Match>,
+        left: &[f32],
+        right: &[f32],
+        capture_rate: u32,
+    ) {
+        if !matches!(self.channel, Channel::Radio | Channel::Music) {
+            return;
+        }
+        let fresh = hit.filter(|hit| (hit.observed_at - time).abs() < 1e-3);
+        let difference = fresh.and_then(|_| {
+            let fingerprint_rate = self.library.config.rate;
+            let left = shared_resample(left, capture_rate, fingerprint_rate);
+            let right = shared_resample(right, capture_rate, fingerprint_rate);
+            let left = channel_tail(&left, self.media_queried);
+            let right = channel_tail(&right, self.media_queried);
+            crate::media_balance::matched_stereo_difference(
+                &self.analyzer,
+                left,
+                right,
+                fingerprint_rate,
+                &self.media_pairs,
+            )
+        });
+        let track = fresh.map(|hit| hit.track);
+        let origin = fresh.map(|hit| hit.observed_at - hit.position);
+        let interval = self.library.config.interval;
+        self.media_gate
+            .update(track, origin, time, difference, interval, JUMP);
+    }
+
+    fn hides_media(&self) -> bool {
+        self.media_filter
+            && self.media_gate.blocked()
+            && matches!(self.channel, Channel::Radio | Channel::Music)
     }
 
     fn police_tail(&self) -> f64 {
@@ -2277,7 +2362,7 @@ impl Radio {
             });
             candidates.truncate(limit);
         }
-        let Some(&(votes, track, _, position)) = candidates.first() else {
+        let Some(&(votes, track, shift, position)) = candidates.first() else {
             self.runner_up = None;
             // 整库查询才记录票数：定向查询（`only_track`）只查一条录音，
             // 它的票数不能代表这一窗有没有足够证据。
@@ -2405,22 +2490,29 @@ impl Radio {
             };
             let fresh = |old: &Match| time - old.observed_at <= memory;
             let prior = self.locked.filter(fresh);
-            return Ok(prior.and_then(|prior| {
+            let continued = prior.and_then(|prior| {
                 let expected = prior.position_at(time);
-                candidates.iter().find(|&&(count, candidate, _, position)| {
-                    candidate == prior.track
+                candidates.iter().find_map(|&(count, candidate, shift, position)| {
+                    (candidate == prior.track
                         && local_continuation(count)
                         && (position - expected).abs() <= config.track_error
-                        && position <= self.library.tracks[&candidate].duration + landmark_tail
-                }).map(|&(_, track, _, position)| Match {
+                        && position <= self.library.tracks[&candidate].duration + landmark_tail)
+                        .then_some((shift, position))
+                })
+            });
+            if let Some((shift, position)) = continued {
+                let track = prior.expect("a continuation belongs to the locked recording").track;
+                self.remember_media_pairs(&hits, track, shift, samples.len());
+                return Ok(Some(Match {
                     track,
                     position,
                     observed_at: time,
                     waveform: false,
                     alternate: false,
                     continuation: true,
-                })
-            }));
+                }));
+            }
+            return Ok(None);
         }
         if let Some(old) = self.locked.filter(|old| {
             matches!(self.channel, Channel::Radio | Channel::Npc)
@@ -2440,6 +2532,7 @@ impl Radio {
                 return Ok(None);
             }
         }
+        self.remember_media_pairs(&hits, track, shift, samples.len());
         Ok(Some(Match {
             track,
             position: if music {
@@ -2452,6 +2545,26 @@ impl Radio {
             alternate: false,
             continuation: false,
         }))
+    }
+
+    /// 记下这一条录音在查询里对上的峰。左右差只认这些峰，不认整段频谱。
+    fn remember_media_pairs(
+        &mut self,
+        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        track: i64,
+        shift: i64,
+        queried: usize,
+    ) {
+        if !matches!(self.channel, Channel::Radio | Channel::Music) {
+            return;
+        }
+        self.media_queried = queried;
+        self.media_pairs.clear();
+        for delta in shift - 1..=shift + 1 {
+            if let Some(list) = hits.get(&(track, delta)) {
+                self.media_pairs.extend(list.iter().copied());
+            }
+        }
     }
 
     /// The second police line, with its own onset, while it is still fresh.
@@ -2499,7 +2612,7 @@ impl Radio {
             let position = time - bridge.started_at;
             if position >= 0.0 && position <= bridge.duration + 1.2 {
                 if let Some(caption) = bridge.caption(position) {
-                    return Some(caption);
+                    return (!self.hides_media()).then_some(caption);
                 }
             } else if position > bridge.duration + 1.2 {
                 self.bridge = None;
@@ -2520,7 +2633,8 @@ impl Radio {
             // Recognition has expired, but a sentence already on screen keeps
             // the time its own cue has left. Only the cue's end stops it.
             if let Some(held) = held_past_expiry(self.shown.as_ref(), target) {
-                return Some(held.clone());
+                // 已经超限时，句尾还没读完也不能把这句留在屏幕上。
+                return (!self.hides_media()).then(|| held.clone());
             }
             self.locked = None;
             self.shown = None;
@@ -2545,7 +2659,11 @@ impl Radio {
         {
             self.shown = None;
         }
-        self.shown.clone()
+        if self.hides_media() {
+            None
+        } else {
+            self.shown.clone()
+        }
     }
 
     fn lyrics(&mut self, now: f64, lead: f64) -> Option<Lyrics> {
@@ -2573,7 +2691,7 @@ impl Radio {
         let show_neighbors = active
             || upcoming.is_some_and(|cue| cue.start - position <= 4.0)
             || cue.is_some_and(|cue| next > 0 && position - cue.end <= 1.25);
-        Some(Lyrics {
+        (!self.hides_media()).then(|| Lyrics {
             song: Arc::clone(song),
             index: previous,
             active,
@@ -2608,6 +2726,9 @@ impl Radio {
         self.bridge_plan = None;
         self.partner = None;
         self.partner_cached = None;
+        self.media_gate.reset();
+        self.media_pairs.clear();
+        self.media_queried = 0;
         if let Some(discovery) = &self.discovery {
             discovery.reset();
         }
@@ -2625,6 +2746,14 @@ impl Radio {
 /// Upstream holds the natural segment that contained the match: recognition
 /// expiry may stop new lines, but it must not cut a sentence that is already
 /// on screen. Only the cue's own end stops it.
+fn channel_tail(samples: &[f32], queried: usize) -> &[f32] {
+    if queried == 0 || samples.is_empty() {
+        return &[];
+    }
+    let start = samples.len().saturating_sub(queried);
+    &samples[start..]
+}
+
 fn held_past_expiry<'a>(shown: Option<&'a Caption>, target: f64) -> Option<&'a Caption> {
     shown.filter(|caption| target < caption.cue.end)
 }
@@ -3363,6 +3492,10 @@ impl Stream {
         if let Some(police) = &mut self.radio.police {
             police.status.set_wanted_stars(stars);
         }
+    }
+
+    pub fn set_media_stereo_filter(&mut self, enabled: bool) {
+        self.radio.media_filter = enabled;
     }
 
     #[cfg(windows)]

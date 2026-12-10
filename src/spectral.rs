@@ -3,15 +3,19 @@
 //! This is not a search. It only scores the nominated offset and a new tail.
 
 use crate::{fingerprint::Analyzer, library::read_json, Result};
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::read::ZlibDecoder;
+#[cfg(test)]
+use flate2::{write::ZlibEncoder, Compression};
 use serde::Deserialize;
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     path::Path,
     sync::{Arc, OnceLock},
 };
+#[cfg(test)]
+use std::io::Write;
 
 pub const RATE: usize = 11025;
 pub const SHORT_SECONDS: f64 = 2.0;
@@ -144,6 +148,8 @@ fn temporal(values: &[[f64; 16]], step: usize) -> Vec<[f64; 16]> {
     out
 }
 
+/// 把布尔掩码收成字节。只有测试里生成模板时才走这条路，游戏里只解码现成的包。
+#[cfg(test)]
 fn pack_bits(bits: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0; bits.len().div_ceil(8)];
     for (index, bit) in bits.iter().enumerate() {
@@ -160,6 +166,8 @@ fn unpack_bits(bytes: &[u8], count: usize) -> Vec<bool> {
         .collect()
 }
 
+/// 把一段短样本收成测试用的频谱包。安装包里的模板是现成的，运行时只解码。
+#[cfg(test)]
 pub fn encode(samples: &[f32]) -> Result<Vec<u8>> {
     if samples.is_empty() || samples.len() > 3 * RATE || samples.iter().any(|sample| !sample.is_finite()) {
         return Err("Invalid source for short spectral template".into());

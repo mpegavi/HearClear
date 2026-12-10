@@ -156,6 +156,7 @@ impl Preferences {
         channels: Channels,
         channel_hotkeys: [Option<Hotkey>; Channel::ALL.len()],
         steady_lyrics: bool,
+        media_stereo_filter: bool,
         subtitle_styles: SubtitleStyles,
     ) -> Result<Settings> {
         let mut settings = self.layout_settings();
@@ -163,6 +164,7 @@ impl Preferences {
         settings.channels = channels;
         settings.channel_hotkeys = Some(channel_hotkeys);
         settings.steady_lyrics = steady_lyrics;
+        settings.media_stereo_filter = media_stereo_filter;
         settings.subtitle_styles = subtitle_styles;
         settings.display = self.display_mode();
         settings.language = if current(self.language) == 1 {

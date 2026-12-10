@@ -105,6 +105,7 @@ struct SetupWindow {
     channel_note: String,
     channel_labels_and_hint: [HWND; 5],
     steady_lyrics: HWND,
+    media_stereo_filter: HWND,
     next_status: Instant,
     language: String,
     download_controls: [HWND; 10],
@@ -297,6 +298,11 @@ impl SetupWindow {
             "减少歌词动态效果（换句时直接切换）",
             settings.steady_lyrics,
         )?;
+        let media_stereo_filter = checkbox(
+            [20, 348, 521, 28],
+            "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
+            settings.media_stereo_filter,
+        )?;
 
         let download_hint = text(
             [20, 62, 521, 42],
@@ -362,6 +368,7 @@ impl SetupWindow {
                 channel_live_heading,
             ],
             steady_lyrics,
+            media_stereo_filter,
             next_status: Instant::now(),
             language: settings.language.clone(),
             download_hint,
@@ -457,7 +464,7 @@ impl SetupWindow {
             .chain(self.channel_status)
             .chain(self.channel_live)
             .chain(self.channel_labels_and_hint)
-            .chain([self.steady_lyrics])
+            .chain([self.steady_lyrics, self.media_stereo_filter])
         {
             show(hwnd, page == Page::Channels);
         }
@@ -774,6 +781,7 @@ impl SetupWindow {
                 channels,
                 channel_hotkeys,
                 checked(self.steady_lyrics),
+                checked(self.media_stereo_filter),
                 styles,
             )
         });

@@ -329,6 +329,8 @@ pub struct Settings {
     pub channels: Channels,
     pub subtitle_styles: SubtitleStyles,
     pub steady_lyrics: bool,
+    /// 左右声道差超过 8 dB 时隐藏电台、播客和歌词。关掉后识别进度不变，只是不再藏。
+    pub media_stereo_filter: bool,
     pub settings_hotkey: Option<Hotkey>,
     pub toggle_hotkey: Option<Hotkey>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,6 +352,7 @@ impl Default for Settings {
             channels: Channels::default(),
             subtitle_styles: SubtitleStyles::default(),
             steady_lyrics: false,
+            media_stereo_filter: true,
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
             channel_hotkeys: None,
@@ -559,6 +562,7 @@ mod tests {
             let before = Settings::read(&file)?;
             assert_eq!(before.subtitle_styles.blocks.dialogue.letter_spacing, 0);
             assert!(before.use_custom_layout && before.show_subtitles);
+            assert!(before.media_stereo_filter);
             assert_eq!(before.settings_hotkey, Some(OPEN_SETTINGS));
             assert_eq!(before.toggle_hotkey, Some(TOGGLE_SUBTITLES));
             assert_eq!(before.resource_root(&root), root.join("字幕库"));

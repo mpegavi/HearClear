@@ -3,6 +3,7 @@ mod conversation_catalog;
 pub mod benchmark;
 mod fingerprint;
 mod library;
+mod media_balance;
 pub mod lyric_text;
 mod overlap;
 mod spectral;
