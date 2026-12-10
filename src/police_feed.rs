@@ -59,6 +59,11 @@ pub(crate) fn observe(feed: &mut VecDeque<FeedEntry>, broadcast: Option<Broadcas
     feed.truncate(usize::from(MAX_POLICE_RECENT_LINES));
 }
 
+/// How long one police line stays on screen.
+///
+/// A short line spoken slowly needs longer than its text suggests, so the
+/// voice's own length plus two seconds sets a floor under the reading time.
+/// Upstream applies the same floor before its reveal allowance.
 fn reading_seconds(caption: &crate::radio::Caption) -> f64 {
     let text = if caption.cue.translation.trim().is_empty() {
         caption.cue.source.as_str()
@@ -66,7 +71,9 @@ fn reading_seconds(caption: &crate::radio::Caption) -> f64 {
         caption.cue.translation.as_str()
     };
     let chars = text.chars().filter(|character| !character.is_whitespace()).count() as f64;
-    (2.5 + chars / 4.0).clamp(4.0, 60.0)
+    let reading = (2.5 + chars / 4.0).clamp(4.0, 60.0);
+    let voice = (caption.cue.end - caption.cue.start).max(0.0) + 2.0;
+    reading.max(voice).min(60.0)
 }
 
 pub(crate) fn complete_rows(
@@ -107,6 +114,44 @@ mod tests {
             },
             started_at,
         )
+    }
+
+    #[test]
+    fn a_slow_short_line_stays_until_its_voice_has_finished() {
+        // Five characters spoken over six seconds: the text alone would ask for
+        // four seconds, so the line would vanish while still being spoken.
+        let slow = Broadcast::new(
+            Caption {
+                audio_id: "slow".into(),
+                cue: Cue {
+                    start: 0.0,
+                    end: 6.0,
+                    source: "收到收到".into(),
+                    translation: String::new(),
+                    speaker: String::new(),
+                },
+                podcast: false,
+            },
+            1.0,
+        );
+        let reading = reading_seconds(&slow.caption);
+        assert!(reading >= 8.0, "{reading}");
+        // A long line is still capped.
+        let long = Broadcast::new(
+            Caption {
+                audio_id: "long".into(),
+                cue: Cue {
+                    start: 0.0,
+                    end: 120.0,
+                    source: "字".repeat(400),
+                    translation: String::new(),
+                    speaker: String::new(),
+                },
+                podcast: false,
+            },
+            1.0,
+        );
+        assert!(reading_seconds(&long.caption) <= 60.0);
     }
 
     #[test]

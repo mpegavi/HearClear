@@ -65,7 +65,13 @@ impl StableCaption {
             if let Some((caption, _)) = self.waiting.take() {
                 let read = reading_time(&caption.cue).as_secs_f64();
                 let (minimum, hold) = if channel == Channel::Police {
-                    ((read * 0.5).clamp(1.2, 1.8), (read + 4.0).max(8.0))
+                    // A slow line outlasts its text estimate; keep it until the
+                    // voice has finished, as the multi-line feed does.
+                    let voice = (caption.cue.end - caption.cue.start).max(0.0) + 2.0;
+                    (
+                        (read * 0.5).clamp(1.2, 1.8),
+                        (read + 4.0).max(8.0).max(voice).min(60.0),
+                    )
                 } else {
                     ((read * 0.45).clamp(0.85, 1.45), read)
                 };
@@ -106,6 +112,38 @@ mod tests {
             },
             podcast: false,
         }
+    }
+
+    /// A short line spoken slowly: the text estimate is shorter than the voice.
+    fn slow_caption(text: &str, end: f64) -> Caption {
+        Caption {
+            audio_id: text.into(),
+            cue: Cue {
+                start: 0.0,
+                end,
+                source: text.into(),
+                translation: String::new(),
+                speaker: String::new(),
+            },
+            podcast: false,
+        }
+    }
+
+    #[test]
+    fn a_slow_police_line_stays_until_its_voice_ends() {
+        let mut stage = StableCaption::default();
+        // Ten seconds of voice for six characters: reading alone would ask for
+        // about five seconds and the line would vanish mid-sentence.
+        let slow = slow_caption("收到收到", 10.0);
+        assert_eq!(
+            stage.present(Some(slow.clone()), 0.0, Channel::Police),
+            Some(slow.clone())
+        );
+        assert_eq!(
+            stage.present(None, 11.9, Channel::Police),
+            Some(slow.clone())
+        );
+        assert_eq!(stage.present(None, 12.1, Channel::Police), None);
     }
 
     #[test]
