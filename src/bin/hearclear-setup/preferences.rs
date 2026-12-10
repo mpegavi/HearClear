@@ -218,7 +218,7 @@ impl Preferences {
                 Ok(Some(_)) => {
                     set_text(
                         self.layout_hint,
-                        "已导入 HUD 布局。拖动过的区域优先使用预览中保存的位置。",
+                        "已导入 HUD 布局。拖过的位置、缩放和换行宽度优先于布局文件。",
                     );
                     true
                 }

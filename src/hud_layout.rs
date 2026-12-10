@@ -103,7 +103,7 @@ impl HudPanel {
         let lyrics_mode = styles.lyrics_mode(layout);
         let imported = layout
             .filter(|_| !is_lyrics || styles.lyrics_position == LyricsPosition::FollowLayout)
-            .map(|layout| layout.place(module, width as u32, height as u32));
+            .map(|layout| layout.place_adjusted(module, width as u32, height as u32, block));
         let height_scale = f64::from(height) / DESIGN_HEIGHT;
         let viewport_scale = height_scale.min(f64::from(width) / DESIGN_WIDTH);
 
@@ -303,6 +303,70 @@ mod tests {
         ).unwrap();
         assert_eq!(repositioned.bounds, [x, native_top - 10 - height, width, height]);
     }
+
+    fn layout() -> HudLayout {
+        HudLayout::parse(
+            br#"{"version":1,"modules":{
+                "dialogue":{"x":0,"y":0,"scale":1,"width":1},
+                "npc":{"x":0.25,"y":0.755,"scale":1},
+                "lyrics":{"x":0.2,"y":0.7,"scale":1},
+                "policeStatus":{"x":0.025,"y":0.415,"scale":1},
+                "policeRadio":{"x":0.38,"y":0.1,"scale":1}
+            }}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_layout_scale_override_grows_the_box_and_the_type_together() {
+        let layout = layout();
+        let mut settings = Settings::default();
+        let plain = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, Some(&layout));
+        settings.subtitle_styles.blocks.dialogue.scale = Some(2.0);
+        let scaled = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, Some(&layout));
+        assert_eq!(scaled.bounds[2], plain.bounds[2] * 2);
+        assert_eq!(scaled.bounds[3], plain.bounds[3] * 2);
+        assert_eq!(scaled.font_size, plain.font_size * 2);
+    }
+
+    #[test]
+    fn wrap_width_changes_the_line_and_leaves_the_height() {
+        let layout = layout();
+        let mut settings = Settings::default();
+        let plain = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, Some(&layout));
+        // 0.53 按 5% 一档收成 0.55，高度不动。
+        settings.subtitle_styles.blocks.dialogue.wrap_width = Some(0.53);
+        let wrapped = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, Some(&layout));
+        assert_eq!(wrapped.bounds[2], (plain.bounds[2] as f64 * 0.55).round() as i32);
+        assert_eq!(wrapped.bounds[3], plain.bounds[3]);
+    }
+
+    #[test]
+    fn a_saved_free_rectangle_still_wins_over_scale() {
+        let layout = layout();
+        let mut settings = Settings::default();
+        settings.subtitle_styles.blocks.dialogue.scale = Some(2.0);
+        settings.subtitle_styles.blocks.dialogue.size = Some(crate::HudSize {
+            width: 0.25,
+            height: 0.10,
+        });
+        let panel = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, Some(&layout));
+        assert_eq!(panel.bounds[2], 480);
+        assert_eq!(panel.bounds[3], 108);
+    }
+
+    #[test]
+    fn dragging_the_corner_changes_scale_and_the_edge_changes_wrap() {
+        // 沿着盒子对角线拖过自身的宽和高，缩放加 1，并且不超过 200%。
+        let grown = scale_after_drag(1.0, 840.0, 128.0, (840.0, 128.0));
+        assert!((grown - 2.0).abs() < 1e-9, "{grown}");
+        assert!((scale_after_drag(1.9, 840.0, 128.0, (840.0, 128.0)) - 2.0).abs() < 1e-9);
+        assert!((scale_after_drag(0.6, -840.0, -128.0, (840.0, 128.0)) - 0.5).abs() < 1e-9);
+        let wrap = wrap_after_drag(Module::Dialogue, 840.0, 1.0, 1.0, -0.47 * 840.0);
+        assert!((wrap - 0.55).abs() < 1e-9, "{wrap}");
+        // 歌词和警频没有换行宽度，拖右边不改这个数。
+        assert!((wrap_after_drag(Module::Lyrics, 396.0, 1.0, 1.0, -100.0) - 1.0).abs() < 1e-9);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -361,64 +425,143 @@ impl HudLayout {
         let mut bytes = Vec::new();
         file.take((MAX_FILE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
+        Self::parse(&bytes).map(Some)
+    }
+
+    pub fn place(&self, module: Module, viewport_width: u32, viewport_height: u32) -> Placement {
+        let (x, y, scale, wrap) = self.anchor(module);
+        project(module, x, y, scale, wrap, viewport_width, viewport_height)
+    }
+
+    /// 用样式里拖过的缩放、换行或位置重算这一块。
+    ///
+    /// 已经存过自由矩形的仍走文件原样，矩形在后面整块盖掉。
+    /// 只拖过位置时也重算，歌词进了底部那一带才会换成矮的一行。
+    pub fn place_adjusted(
+        &self,
+        module: Module,
+        viewport_width: u32,
+        viewport_height: u32,
+        block: &crate::BlockStyle,
+    ) -> Placement {
+        if block.size.is_some()
+            || (block.scale.is_none() && block.wrap_width.is_none() && block.position.is_none())
+        {
+            return self.place(module, viewport_width, viewport_height);
+        }
+        let (file_x, file_y, file_scale, file_wrap) = self.anchor(module);
+        let x = block.position.map(|position| position.x).unwrap_or(file_x);
+        let y = block.position.map(|position| position.y).unwrap_or(file_y);
+        project(
+            module,
+            x,
+            y,
+            block.scale.unwrap_or(file_scale),
+            block.wrap_width.unwrap_or(file_wrap),
+            viewport_width,
+            viewport_height,
+        )
+    }
+
+    /// 文件里这一块的锚点、缩放和换行宽度，还没按窗口缩放。
+    pub fn anchor(&self, module: Module) -> (f64, f64, f64, f64) {
+        let config = match module {
+            Module::Dialogue => &self.modules.dialogue,
+            Module::Npc => &self.modules.npc,
+            Module::Lyrics => &self.modules.lyrics,
+            Module::PoliceStatus => &self.modules.police_status,
+            Module::PoliceRadio => &self.modules.police_radio,
+        };
+        (config.x, config.y, config.scale, config.width)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_FILE_BYTES {
             return Err("HUD layout exceeds the Veyra editor's 16 KiB limit".into());
         }
-        let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
         let config: Self = serde_json::from_slice(body)?;
         if config.version != 1.0 {
             return Err(format!("Unsupported HUD layout version {}", config.version).into());
         }
-        Ok(Some(config))
+        Ok(config)
     }
+}
 
-    pub fn place(&self, module: Module, viewport_width: u32, viewport_height: u32) -> Placement {
-        let (config, width, height) = match module {
-            Module::Dialogue => (&self.modules.dialogue, 840.0, 128.0),
-            Module::Npc => (&self.modules.npc, 840.0, 128.0),
-            Module::Lyrics => {
-                let lyrics = &self.modules.lyrics;
-                // The editor classifies the requested anchor before moving it inside the viewport.
-                if self.compact_lyrics() {
-                    (lyrics, 840.0, 96.0)
-                } else {
-                    (lyrics, 396.0, 420.0)
-                }
-            }
-            Module::PoliceStatus => (&self.modules.police_status, 300.0, 568.0),
-            Module::PoliceRadio => (&self.modules.police_radio, 500.0, 324.0),
-        };
+/// 模块在 1920×1080 上的名义尺寸。歌词锚点落在底部那一带时换成矮的一行。
+/// 分类用拖动前的锚点，不先夹进画面。
+pub fn footprint(module: Module, x: f64, y: f64) -> (f64, f64) {
+    match module {
+        Module::Dialogue | Module::Npc => (840.0, 128.0),
+        Module::Lyrics if y >= 0.60 && (0.10..=0.65).contains(&x) => (840.0, 96.0),
+        Module::Lyrics => (396.0, 420.0),
+        Module::PoliceStatus => (300.0, 568.0),
+        Module::PoliceRadio => (500.0, 324.0),
+    }
+}
 
-        let scale = config.scale.clamp(0.5, 2.0);
-        let width = if matches!(module, Module::Dialogue | Module::Npc) {
-            // Veyra quantizes width in 5% steps, including the upper limit after scaling.
-            let max_steps = (DESIGN_WIDTH / (width * scale) * 20.0).floor().min(30.0);
-            width * ((config.width * 20.0).round().clamp(10.0, max_steps) / 20.0)
-        } else {
-            width
-        };
-        let view_width = f64::from(viewport_width);
-        let view_height = f64::from(viewport_height);
-        let scale_in_view = scale * (view_width / DESIGN_WIDTH).min(view_height / DESIGN_HEIGHT);
-        let width_in_view = width * scale_in_view;
-        let height_in_view = height * scale_in_view;
+/// 角落拖动之后的缩放。位移按名义宽高投影到对角线上，结果限制在 50% 到 200%。
+pub fn scale_after_drag(start: f64, dx: f64, dy: f64, footprint: (f64, f64)) -> f64 {
+    let (width, height) = footprint;
+    let denom = width * width + height * height;
+    let delta = if denom > 0.0 {
+        (dx * width + dy * height) / denom
+    } else {
+        0.0
+    };
+    (start + delta).clamp(0.5, 2.0)
+}
 
-        // Preserve the editor's normalized anchor at other window aspects. Clip
-        // the projected reservation to the actual game client if it cannot fit.
-        let x = config
-            .x
-            .clamp(0.0, (1.0 - width * scale / DESIGN_WIDTH).max(0.0))
-            * view_width;
-        let y = config
-            .y
-            .clamp(0.0, (1.0 - height * scale / DESIGN_HEIGHT).max(0.0))
-            * view_height;
-        Placement {
-            x,
-            y,
-            width: width_in_view.min((view_width - x).max(0.0)),
-            height: height_in_view.min((view_height - y).max(0.0)),
-            scale: scale_in_view,
-        }
+/// 右边拖动之后的换行宽度。只有电台和路人会变，并且收成 5% 一档。
+pub fn wrap_after_drag(module: Module, nominal: f64, scale: f64, start: f64, dx: f64) -> f64 {
+    if !matches!(module, Module::Dialogue | Module::Npc) {
+        return start;
+    }
+    let scale = scale.clamp(0.5, 2.0);
+    let step = if nominal * scale == 0.0 {
+        0.0
+    } else {
+        dx / (nominal * scale)
+    };
+    quantize_wrap(nominal, scale, start + step)
+}
+
+fn quantize_wrap(nominal: f64, scale: f64, requested: f64) -> f64 {
+    let scale = scale.clamp(0.5, 2.0);
+    let max_steps = (DESIGN_WIDTH / (nominal * scale) * 20.0).floor().min(30.0);
+    (requested * 20.0).round().clamp(10.0, max_steps) / 20.0
+}
+
+fn project(
+    module: Module,
+    x: f64,
+    y: f64,
+    scale: f64,
+    wrap: f64,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> Placement {
+    let scale = scale.clamp(0.5, 2.0);
+    let (nominal_width, nominal_height) = footprint(module, x, y);
+    let width = if matches!(module, Module::Dialogue | Module::Npc) {
+        nominal_width * quantize_wrap(nominal_width, scale, wrap)
+    } else {
+        nominal_width
+    };
+    let view_width = f64::from(viewport_width);
+    let view_height = f64::from(viewport_height);
+    let fit = (view_width / DESIGN_WIDTH).min(view_height / DESIGN_HEIGHT);
+    let scale_in_view = scale * fit;
+    let width_in_view = width * scale_in_view;
+    let height_in_view = nominal_height * scale_in_view;
+    // 锚点按 1920×1080 夹住，再投到实际窗口。放不下的部分裁到客户区里。
+    let x = x.clamp(0.0, (1.0 - width * scale / DESIGN_WIDTH).max(0.0)) * view_width;
+    let y = y.clamp(0.0, (1.0 - nominal_height * scale / DESIGN_HEIGHT).max(0.0)) * view_height;
+    Placement {
+        x,
+        y,
+        width: width_in_view.min((view_width - x).max(0.0)),
+        height: height_in_view.min((view_height - y).max(0.0)),
+        scale: scale_in_view,
     }
 }

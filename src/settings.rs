@@ -216,6 +216,12 @@ pub struct BlockStyle {
     pub position: Option<HudPosition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<HudSize>,
+    /// 布局文件上的整块缩放，0.5 到 2。有自由矩形时仍以矩形为准。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    /// 电台和路人的换行宽度，相对模块名义宽度，按 5% 一档。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrap_width: Option<f64>,
     #[serde(skip_serializing_if = "BlockPaint::is_default")]
     pub paint: BlockPaint,
 }

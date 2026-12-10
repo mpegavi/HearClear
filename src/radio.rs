@@ -219,6 +219,8 @@ pub struct Radio {
     last_votes: usize,
     /// 次优候选（不同录音）的票数，用来判断最佳是否明显领先。
     last_runner_up_votes: usize,
+    /// 这一窗是插在正常间隔中间的路人探测。弱命中不能改待确认。
+    startup_probe: bool,
     /// A second police line whose own reference shows it is sounding too.
     partner: Option<Match>,
     /// Cues for the partner line, loaded when it is first adopted.
@@ -343,6 +345,68 @@ fn music_warmup(warmup: f64, interval: f64) -> f64 {
 /// `BroadcastSpeechTracker` coasts the same way.
 fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
+}
+
+/// 同一句允许的位置差。超过这个值就是另一处，要重新确认，不能靠挪时钟补上。
+const JUMP: f64 = 0.65;
+/// 一次查询最多把时钟挪这么多。大误差分几次慢慢跟上，避免字幕跳一下。
+const SLEW: f64 = 0.07;
+/// 每次只吃掉误差的这个比例，剩下的留给后面的查询。
+const SLEW_GAIN: f64 = 0.45;
+/// 字幕时钟停了以后，搜索锚点还留这么久。下一句可以只在这条录音上核对。
+const TRACK_MEMORY: f64 = 2.0;
+/// 已经锁定的录音，本地对齐有这么多票就够延续，不必再达到整库发现的门槛。
+const TRACK_VOTES: usize = 5;
+/// 警频一条还没锁定的候选，只在这么长的新音频里接受波形复核。
+const POLICE_PENDING_SECONDS: f64 = 0.75;
+/// 路人还没锁定时，正常查询之间插入探测的间隔。
+const NPC_STARTUP_SECONDS: f64 = 0.125;
+
+/// 把测量到的位置轻轻拽向预测。差得太远就返回 `None`，调用方要把它当新的一句。
+fn follow_position(predicted: f64, measured: f64) -> Option<f64> {
+    let error = measured - predicted;
+    if !error.is_finite() || error.abs() >= JUMP {
+        return None;
+    }
+    Some(predicted + (error * SLEW_GAIN).clamp(-SLEW, SLEW))
+}
+
+/// 搜索锚点能留多久。歌曲和它的显示一样是 5 秒；说话的频道比字幕时钟多留到 2 秒。
+fn search_anchor(music: bool) -> f64 {
+    if music {
+        TRACK_MEMORY.max(5.0)
+    } else {
+        TRACK_MEMORY
+    }
+}
+
+/// 两次待确认的命中，位置差要小于半跳，才算在说同一处。
+fn pending_aligned(error: f64) -> bool {
+    error.is_finite() && error.abs() < JUMP / 2.0
+}
+
+/// 本地延续只看票数够不够，不要求它打过整库的第一名。
+fn local_continuation(votes: usize) -> bool {
+    votes >= TRACK_VOTES
+}
+
+/// 警频候选的年龄落在 (0, 0.75] 才还开放着。零和负数不是新到的声音。
+fn pending_open(age: f64, ttl: f64) -> bool {
+    age.is_finite() && ttl > 0.0 && age > 0.0 && age <= ttl
+}
+
+/// 路人额外探测能不能直接锁定。
+///
+/// 至少 12 票，并且不少于第二名的两倍。第二名是 0 时按 1 算，所以 12 票仍然要压过「一个人」。
+/// 只到常规的 9 票不算强，这种窗口不能给待确认加票，也不能把原来的候选挤掉。
+fn startup_locks(votes: usize, runner_up: usize, min_votes: usize) -> bool {
+    let strong = votes >= 12.max(min_votes.saturating_add(3));
+    strong && votes >= runner_up.max(1).saturating_mul(2)
+}
+
+/// 第几拍是插在正常间隔中间的探测。第 0 拍和刚好走到正常间隔的那一拍都不是。
+fn startup_tick_is_extra(step: u32, startup: f64, interval: f64) -> bool {
+    step > 0 && (step as f64) * startup < interval - 1e-6
 }
 
 /// 救援这一遍的结果，只在它通过门槛时才留下。
@@ -692,6 +756,7 @@ impl Radio {
             runner_up: None,
             last_votes: 0,
             last_runner_up_votes: 0,
+            startup_probe: false,
             partner: None,
             partner_cached: None,
         })
@@ -718,10 +783,19 @@ impl Radio {
         } else {
             (config.warmup.min(0.85), config.interval.min(0.30))
         };
+        // 路人还没锁定时，正常的半秒查询之间每 125 毫秒再探一次。
+        // 其它频道保持原来的节奏。
+        let npc_startup = if self.channel == Channel::Npc {
+            frames(NPC_STARTUP_SECONDS)
+        } else {
+            0
+        };
         Ok(Stream {
             warmup: frames(warmup),
             interval: frames(config.interval),
             retry: frames(retry),
+            npc_startup,
+            regular_queries: 0,
             limit: frames(config.window),
             until_query: frames(warmup),
             radio: self,
@@ -837,13 +911,14 @@ impl Radio {
                     self.reset();
                 }
             } else if matches!(self.channel, Channel::Radio | Channel::Npc) {
-                // Keep the locked recording so the next phrase can confirm locally.
+                // 静音立刻收起正在显示的句子，但锁定的录音还留着。
+                // 字幕时钟大约 1.3 秒就停，搜索锚点留到 2 秒，下一句仍能对着这一条核对。
                 self.shown = None;
                 self.continuing = false;
                 // A predicted reply is only held while sound continues. Silence
                 // ends it; the window is spent and cannot be predicted again.
                 self.bridge = None;
-                let memory = self.speech_coast();
+                let memory = search_anchor(false);
                 if self
                     .locked
                     .is_some_and(|locked| time - locked.observed_at > memory)
@@ -918,11 +993,26 @@ impl Radio {
         if matched.is_none() && self.channel == Channel::Npc {
             self.predict_bridge(&samples, time)?;
         }
+        // 警频的待确认不能靠第二窗的地标票锁定。库里有波形时，必须用这段新音频复核。
+        let matched = self.police_pending_gate(&samples, time, matched)?;
+        // 路人快探测只有「强命中」能锁定。没到这个强度就原样返回，待确认的票数不动。
+        let startup_commit = self.startup_probe
+            && matched.is_some_and(|hit| {
+                !hit.continuation
+                    && !hit.alternate
+                    && startup_locks(
+                        self.last_votes,
+                        self.last_runner_up_votes,
+                        self.library.config.min_votes,
+                    )
+            });
+        if self.startup_probe && !startup_commit {
+            return Ok(());
+        }
+        // 有波形库时，警频候选的寿命由 0.75 秒的复核窗口决定。
+        // 不能再套用「两倍间隔没再中一次就丢掉」，那会把还在复核期内的候选清掉。
+        let police_holds = self.channel == Channel::Police && self.waveform_ready();
         let config = &self.library.config;
-        let compatible = |a: Match, b: Match| {
-            a.track == b.track
-                && (a.position_at(b.observed_at) - b.position).abs() <= config.track_error
-        };
         let coast = if self.channel == Channel::Music {
             self.music_coast()
         } else if matches!(self.channel, Channel::Radio | Channel::Npc) {
@@ -947,17 +1037,17 @@ impl Radio {
                     return Ok(());
                 }
             }
-            if let Some(old) = self
-                .locked
-                .filter(|old| compatible(*old, matched) && time - old.observed_at <= coast)
-            {
-                let predicted = old.position_at(time);
-                let (limit, gain) = if self.channel == Channel::Music {
-                    (0.10, 0.35)
-                } else {
-                    (0.07, 0.45)
-                };
-                matched.position = predicted + (matched.position - predicted).clamp(-limit, limit) * gain;
+            // 差不到一跳就还是这一句。歌曲的锚点是 5 秒，说话的频道是 2 秒，
+            // 都比字幕自己的停留更长，所以一句已经收起之后仍能把时钟接上。
+            // 差到一跳以外这里不返回，落到下面重新确认。
+            let anchor = search_anchor(self.channel == Channel::Music);
+            let followed = self.locked.filter(|old| {
+                old.track == matched.track && time - old.observed_at <= anchor
+            }).and_then(|old| {
+                follow_position(old.position_at(time), matched.position).map(|position| (old, position))
+            });
+            if let Some((old, position)) = followed {
+                matched.position = position;
                 self.pending = None;
                 self.locked = Some(Match { waveform: old.waveform || matched.waveform, ..matched });
                 self.continuing = true;
@@ -968,8 +1058,12 @@ impl Radio {
             }
             let count = self
                 .pending
-                .filter(|(old, _)| compatible(*old, matched)
-                    && (self.channel == Channel::Music || time - old.observed_at <= config.interval * 2.1))
+                .filter(|(old, _)| {
+                    pending_aligned(old.position_at(matched.observed_at) - matched.position)
+                        && old.track == matched.track
+                        && (self.channel == Channel::Music
+                            || time - old.observed_at <= config.interval * 2.1)
+                })
                 .map_or(1, |(_, count)| count + 1);
             let replacing = self.locked.is_some_and(|old| {
                 old.track != matched.track && time - old.observed_at <= coast
@@ -983,7 +1077,8 @@ impl Radio {
             } else {
                 config.confirm
             };
-            if matched.waveform || count >= confirmations {
+            // 快探测的强命中直接锁定，不等下一拍再凑一次确认。
+            if matched.waveform || startup_commit || count >= confirmations {
                 if self
                     .cached
                     .as_ref()
@@ -1055,9 +1150,12 @@ impl Radio {
                 return Ok(());
             }
             self.pending = Some((matched, count));
-        } else if self.channel == Channel::Music || self.pending.is_some_and(|(old, _)| {
-            time - old.observed_at > config.interval * 2.1
-        }) {
+        } else if !police_holds
+            && (self.channel == Channel::Music
+                || self.pending.is_some_and(|(old, _)| {
+                    time - old.observed_at > config.interval * 2.1
+                }))
+        {
             self.pending = None;
         }
         self.continuing = self.channel != Channel::Music
@@ -1067,6 +1165,48 @@ impl Radio {
 
     fn police_tail(&self) -> f64 {
         self.library.config.interval.clamp(0.25, 0.55)
+    }
+
+    /// 波形库在，警频候选才能拿新音频复核。没有库时仍走原来的两次地标确认。
+    fn waveform_ready(&self) -> bool {
+        self.library.config.rate as usize == police_waveform::RATE
+            && self.police.as_ref().is_some_and(|police| police.bank.is_some())
+    }
+
+    /// 决定这一窗的警频命中要不要被待确认的复核结果换掉。
+    ///
+    /// 候选还在 0.75 秒里时，用当前这段声音对它再验一次波形。验过了，这次命中就是
+    /// 复核结果，后面可以一次锁定。验不过，同一条录音的地标票作废，候选留着；
+    /// 换了一条录音，或者已经超过 0.75 秒，候选丢掉，这一窗的新命中从零开始计。
+    fn police_pending_gate(
+        &mut self,
+        samples: &[f32],
+        time: f64,
+        matched: Option<Match>,
+    ) -> Result<Option<Match>> {
+        if self.channel != Channel::Police || !self.waveform_ready() {
+            return Ok(matched);
+        }
+        let Some((pending, _)) = self.pending else {
+            return Ok(matched);
+        };
+        let age = time - pending.observed_at;
+        if !pending_open(age, POLICE_PENDING_SECONDS) {
+            self.pending = None;
+            return Ok(matched);
+        }
+        if matched.is_some_and(|hit| hit.track != pending.track && !hit.continuation) {
+            self.pending = None;
+            return Ok(matched);
+        }
+        if let Some(verified) = self.directed(samples, time, pending)? {
+            return Ok(Some(verified));
+        }
+        // 这一窗自己已经用波形确认过的结果仍然有效。没确认过的地标票不能给候选加一票。
+        if matched.is_some_and(|hit| hit.waveform) {
+            return Ok(matched);
+        }
+        Ok(None)
     }
 
     /// Take the confirmed partner line as a second police caption.
@@ -2256,16 +2396,20 @@ impl Radio {
             if !matches!(self.channel, Channel::Radio | Channel::Npc | Channel::Police) {
                 return Ok(None);
             }
-            // Ambiguous mixed audio can extend a recent timeline if a candidate
-            // still agrees with it. An unrelated clip must win on its own evidence.
-            let fresh = |old: &Match| time - old.observed_at <= config.coast.min(config.interval * 2.1);
+            // 整库这一窗认不清时，锁定的录音只要本地有 5 票、位置还在误差内，就延续。
+            // 说话的频道这个窗口跟搜索锚点一样是 2 秒，不跟字幕时钟一起停。
+            let memory = if matches!(self.channel, Channel::Radio | Channel::Npc) {
+                search_anchor(false)
+            } else {
+                config.coast.min(config.interval * 2.1)
+            };
+            let fresh = |old: &Match| time - old.observed_at <= memory;
             let prior = self.locked.filter(fresh);
             return Ok(prior.and_then(|prior| {
                 let expected = prior.position_at(time);
                 candidates.iter().find(|&&(count, candidate, _, position)| {
                     candidate == prior.track
-                        && count >= config.min_votes
-                        && count as f64 * config.margin >= votes as f64
+                        && local_continuation(count)
                         && (position - expected).abs() <= config.track_error
                         && position <= self.library.tracks[&candidate].duration + landmark_tail
                 }).map(|&(_, track, _, position)| Match {
@@ -2451,6 +2595,7 @@ impl Radio {
     }
 
     fn reset(&mut self) {
+        self.startup_probe = false;
         self.pending = None;
         self.locked = None;
         self.last_music_position = None;
@@ -2983,6 +3128,69 @@ mod tests {
         assert!(channels_differ(&[0.0, 0.4], &[0.0, 0.0]));
         assert!(!channels_differ(&[0.2, 0.2], &[0.2, 0.21]));
     }
+
+    #[test]
+    fn a_small_clock_error_is_pulled_in_and_a_jump_is_not() {
+        // 差 0.20 秒仍是同一句：修正量是误差的 45%，并且不超过 0.07 秒。
+        let nudged = follow_position(10.0, 10.20).unwrap();
+        assert!((nudged - 10.07).abs() < 1e-9, "{nudged}");
+        // 差 0.10 秒时 45% 只有 0.045，不到上限，就走这么多。
+        let small = follow_position(10.0, 10.10).unwrap();
+        assert!((small - 10.045).abs() < 1e-9, "{small}");
+        // 差到 0.65 秒已经是另一处，不能靠挪时钟蒙混过去。
+        assert_eq!(follow_position(10.0, 10.65), None);
+        assert_eq!(follow_position(10.0, 9.0), None);
+        // 两次确认要落在半跳以内。0.30 秒还算同一次，0.33 秒就是另一次。
+        assert!(pending_aligned(0.30));
+        assert!(!pending_aligned(0.325));
+    }
+
+    #[test]
+    fn the_search_anchor_outlives_the_caption_clock() {
+        // 字幕时钟在 1.3 秒后停，搜索锚点留到 2 秒，下一句还能对着这条录音核对。
+        assert!((speech_coast(0.8, 0.5) - 1.3).abs() < 1e-9);
+        assert!((search_anchor(false) - 2.0).abs() < 1e-9);
+        // 歌曲的锚点和显示是同一个 5 秒。
+        assert!((search_anchor(true) - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_local_follow_needs_five_votes_not_a_full_discovery() {
+        assert!(local_continuation(5));
+        assert!(!local_continuation(4));
+    }
+
+    #[test]
+    fn a_police_candidate_only_stays_open_for_three_quarters_of_a_second() {
+        assert!(pending_open(0.25, POLICE_PENDING_SECONDS));
+        assert!(pending_open(0.75, POLICE_PENDING_SECONDS));
+        // 刚好到期的下一刻、同一段音频再贴一次、以及时间倒流，都不算新证据。
+        assert!(!pending_open(0.750_001, POLICE_PENDING_SECONDS));
+        assert!(!pending_open(0.0, POLICE_PENDING_SECONDS));
+        assert!(!pending_open(-0.1, POLICE_PENDING_SECONDS));
+    }
+
+    #[test]
+    fn an_extra_npc_window_locks_only_on_a_strong_hit() {
+        // 常规门槛是 9 票。快探测要求至少 12 票，并且不少于第二名的两倍。
+        assert!(startup_locks(12, 4, 9));
+        assert!(startup_locks(12, 0, 9));
+        assert!(!startup_locks(12, 7, 9));
+        assert!(!startup_locks(11, 0, 9));
+        assert!(!startup_locks(9, 0, 9));
+    }
+
+    #[test]
+    fn npc_startup_ticks_between_regular_queries_are_extra() {
+        let interval = 0.5;
+        let startup = 0.125;
+        // 第 0 拍是正常查询。随后三拍是额外探测。第 4 拍回到正常间隔。
+        assert!(!startup_tick_is_extra(0, startup, interval));
+        assert!(startup_tick_is_extra(1, startup, interval));
+        assert!(startup_tick_is_extra(2, startup, interval));
+        assert!(startup_tick_is_extra(3, startup, interval));
+        assert!(!startup_tick_is_extra(4, startup, interval));
+    }
 }
 
 pub struct Stream {
@@ -2994,11 +3202,45 @@ pub struct Stream {
     warmup: usize,
     interval: usize,
     retry: usize,
+    /// 路人启动探测的采样数。不是路人频道时为 0。
+    npc_startup: usize,
+    /// 距上一次正常查询已经插入了多少次探测。锁定之后清零。
+    regular_queries: u32,
     limit: usize,
     until_query: usize,
 }
 
 impl Stream {
+    /// 这一拍是不是插在正常查询中间的路人探测。
+    ///
+    /// 还没锁定时，第 0 拍是正常查询，后面每 125 毫秒一拍，直到凑满正常间隔再回到第 0 拍。
+    /// 已经锁定，或者根本不是路人频道，就没有额外探测。
+    fn note_startup_tick(&mut self) -> bool {
+        if self.npc_startup == 0 || self.radio.locked.is_some() {
+            self.regular_queries = 0;
+            return false;
+        }
+        let startup = self.npc_startup as f64 / f64::from(self.rate);
+        let interval = self.interval as f64 / f64::from(self.rate);
+        let extra = startup_tick_is_extra(self.regular_queries, startup, interval);
+        self.regular_queries = self.regular_queries.saturating_add(1);
+        if (self.regular_queries as f64) * startup >= interval - 1e-6 {
+            self.regular_queries = 0;
+        }
+        extra
+    }
+
+    /// 下一窗等多久。路人没锁定时用 125 毫秒，好让强命中不必干等半秒。
+    fn next_gap(&self) -> usize {
+        if self.npc_startup > 0 && self.radio.locked.is_none() {
+            self.npc_startup
+        } else if self.radio.locked.is_none() || self.radio.pending.is_some() {
+            self.retry
+        } else {
+            self.interval
+        }
+    }
+
     /// Push contiguous mono PCM. `end` is the time of the sample after the packet.
     pub fn push(&mut self, packet: &[f32], end: f64) -> Result<()> {
         self.push_channels(packet, packet, packet, end)
@@ -3039,13 +3281,18 @@ impl Stream {
                 let center = self.samples.make_contiguous().to_vec();
                 let left_window = self.left.make_contiguous().to_vec();
                 let right_window = self.right.make_contiguous().to_vec();
-                self.radio
-                    .analyze(&center, &left_window, &right_window, self.rate, time)?;
-                self.until_query = if self.radio.locked.is_none() || self.radio.pending.is_some() {
-                    self.retry
-                } else {
-                    self.interval
-                };
+                // 先记下这一拍是不是额外探测，分析完立刻清掉，避免失败路径把标志留住。
+                self.radio.startup_probe = self.note_startup_tick();
+                let analyzed = self.radio.analyze(
+                    &center,
+                    &left_window,
+                    &right_window,
+                    self.rate,
+                    time,
+                );
+                self.radio.startup_probe = false;
+                analyzed?;
+                self.until_query = self.next_gap();
             }
         }
         Ok(())
@@ -3152,6 +3399,7 @@ impl Stream {
         self.left.clear();
         self.right.clear();
         self.until_query = self.warmup;
+        self.regular_queries = 0;
         self.radio.reset();
         if let Some(police) = self.radio.police.as_mut() {
             police.status.forget();

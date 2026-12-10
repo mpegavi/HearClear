@@ -1,6 +1,8 @@
 use super::window::{control, set_text};
 use hearclear::{
-    hud_layout::{HudLayout, HudPanel, Module},
+    hud_layout::{
+        footprint, scale_after_drag, wrap_after_drag, HudLayout, HudPanel, Module,
+    },
     HudPosition, HudSize, PreviewPainter, Result, Settings, SubtitleStyles,
 };
 use std::{cell::RefCell, mem::zeroed};
@@ -69,6 +71,8 @@ struct Drag {
     bounds: [i32; 4],
     saved_position: Option<HudPosition>,
     saved_size: Option<HudSize>,
+    saved_scale: Option<f64>,
+    saved_wrap: Option<f64>,
     gesture: Gesture,
     moved: bool,
 }
@@ -238,10 +242,17 @@ impl State {
                 (x - right).abs() <= GRIP && (top - GRIP..=bottom + GRIP).contains(&y);
             let under_bottom =
                 (y - bottom).abs() <= GRIP && (left - GRIP..=right + GRIP).contains(&x);
-            if let Some(gesture) = match (under_right, under_bottom) {
-                (true, true) => Some(Gesture::Both),
-                (true, false) => Some(Gesture::Width),
-                (false, true) => Some(Gesture::Height),
+            // 打开了布局文件时，角上拖的是整块缩放，右边只给会换行的对白改宽度。
+            // 高度跟着缩放走，不再单独拉。没有布局文件时仍是自由矩形。
+            let laid_out = self.layout.is_some();
+            let reflow = matches!(module, Module::Dialogue | Module::Npc);
+            if let Some(gesture) = match (under_right, under_bottom, laid_out, reflow) {
+                (true, true, true, _) => Some(Gesture::Both),
+                (true, false, true, true) => Some(Gesture::Width),
+                (_, true, true, _) | (true, false, true, false) => None,
+                (true, true, false, _) => Some(Gesture::Both),
+                (true, false, false, _) => Some(Gesture::Width),
+                (false, true, false, _) => Some(Gesture::Height),
                 _ => None,
             } {
                 return Some((module, gesture));
@@ -287,7 +298,24 @@ impl State {
                 } else {
                     top + height
                 };
-                format!("{source} {w} × {h}    X {x} / Y {y}    区域 {width} × {height} px")
+                let file = self.layout.as_ref().map(|layout| {
+                    let (_, _, scale, wrap) = layout.anchor(module);
+                    (scale, wrap)
+                });
+                let fitted = file.map(|(file_scale, file_wrap)| {
+                    let block = self.settings.subtitle_styles.blocks.get(module);
+                    let scale = block.scale.unwrap_or(file_scale) * 100.0;
+                    let wrap = block.wrap_width.unwrap_or(file_wrap) * 100.0;
+                    if matches!(module, Module::Dialogue | Module::Npc) {
+                        format!("    缩放 {scale:.0}%    换行 {wrap:.0}%")
+                    } else {
+                        format!("    缩放 {scale:.0}%")
+                    }
+                });
+                format!(
+                    "{source} {w} × {h}    X {x} / Y {y}    区域 {width} × {height} px{}",
+                    fitted.unwrap_or_default()
+                )
             },
         );
         set_text(self.readout, &label);
@@ -304,6 +332,8 @@ impl State {
             let block = self.settings.subtitle_styles.blocks.get_mut(module);
             block.position = drag.saved_position;
             block.size = drag.saved_size;
+            block.scale = drag.saved_scale;
+            block.wrap_width = drag.saved_wrap;
             self.update_readout();
             return true;
         }
@@ -314,6 +344,8 @@ impl State {
         let dy = f64::from(current[1] - drag.start_cursor[1]) * f64::from(view_h) / f64::from(h);
         if matches!(drag.gesture, Gesture::Move) {
             self.move_to(module, [f64::from(x) + dx, f64::from(y) + dy]);
+        } else if self.layout.is_some() {
+            self.resize_layout(module, drag, dx, dy);
         } else {
             let resize_width = matches!(drag.gesture, Gesture::Width | Gesture::Both);
             let resize_height = matches!(drag.gesture, Gesture::Height | Gesture::Both);
@@ -339,6 +371,43 @@ impl State {
             ..drag
         });
         true
+    }
+
+    /// 布局文件打开时，角上的拖动改整块缩放，右边的拖动改换行宽度。
+    ///
+    /// 位移先换回 1920×1080 上的像素，再按名义尺寸投影。自由矩形会被清掉，
+    /// 否则旧的宽高会继续盖住这次缩放。
+    fn resize_layout(&mut self, module: Module, drag: Drag, dx: f64, dy: f64) {
+        let Some((file_x, file_y, file_scale, file_wrap)) = self
+            .layout
+            .as_ref()
+            .map(|layout| layout.anchor(module))
+        else {
+            return;
+        };
+        let block = self.settings.subtitle_styles.blocks.get(module);
+        let x = block.position.map(|position| position.x).unwrap_or(file_x);
+        let y = block.position.map(|position| position.y).unwrap_or(file_y);
+        let scale = drag.saved_scale.unwrap_or(file_scale);
+        let wrap = drag.saved_wrap.unwrap_or(file_wrap);
+        let [view_w, view_h] = self.viewport;
+        let fit = (f64::from(view_w) / 1920.0)
+            .min(f64::from(view_h) / 1080.0)
+            .max(1e-6);
+        let nominal = footprint(module, x, y);
+        let block = self.settings.subtitle_styles.blocks.get_mut(module);
+        match drag.gesture {
+            Gesture::Both => {
+                block.scale = Some(scale_after_drag(scale, dx / fit, dy / fit, nominal));
+                block.size = None;
+            }
+            Gesture::Width => {
+                block.wrap_width = Some(wrap_after_drag(module, nominal.0, scale, wrap, dx / fit));
+                block.size = None;
+            }
+            Gesture::Move | Gesture::Height => {}
+        }
+        self.update_readout();
     }
 
     fn paint(&mut self, dc: HDC) {
@@ -495,13 +564,16 @@ unsafe extern "system" fn window_proc(
                 let mut state = state.borrow_mut();
                 let bounds = state.panel(module).bounds;
                 let block = state.settings.subtitle_styles.blocks.get(module);
-                let (saved_position, saved_size) = (block.position, block.size);
+                let (saved_position, saved_size, saved_scale, saved_wrap) =
+                    (block.position, block.size, block.scale, block.wrap_width);
                 state.selected = Some(module);
                 state.drag = Some(Drag {
                     start_cursor: cursor,
                     bounds,
                     saved_position,
                     saved_size,
+                    saved_scale,
+                    saved_wrap,
                     gesture,
                     moved: false,
                 });
