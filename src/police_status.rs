@@ -360,8 +360,10 @@ struct Fact {
 fn fact_signature(fact: &Fact) -> Fact {
     let mut value = fact.clone();
     if value.target == "location" {
-        if let Some(label) = value.values.get_mut("placeLabelEn") {
-            *label = place_key(label);
+        for name in ["place", "placeLabelEn"] {
+            if let Some(label) = value.values.get_mut(name) {
+                *label = place_key(label);
+            }
         }
     }
     let phase = value.values.get("actionPhase").map(String::as_str);
@@ -898,6 +900,24 @@ fn support_line_open(
     now <= until.max(held)
 }
 
+/// Fold full-width characters to their half-width forms.
+///
+/// A place can bind as `１２号公路` in one alias and `12号公路` in another; they
+/// are the same name. This is the part of NFKC that matters for these names:
+/// the full-width ASCII block, the ideographic space, and the full-width
+/// comma. Comparing without it made one place look like two.
+fn width_fold(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => {
+                char::from_u32(character as u32 - 0xFEE0).unwrap_or(character)
+            }
+            other => other,
+        })
+        .collect()
+}
+
 /// The place name without the word that introduced it.
 ///
 /// A slot bound as `at the Windward Islands` or `位于西风群岛` is the same place
@@ -928,7 +948,8 @@ fn strip_place_lead(place: &str) -> String {
 /// this: without it the two aliases vote each other out and the card loses a
 /// place both of them reported.
 fn place_key(label: &str) -> String {
-    let mut words: Vec<&str> = label.split_whitespace().collect();
+    let folded = width_fold(label);
+    let mut words: Vec<&str> = folded.split_whitespace().collect();
     if words
         .first()
         .is_some_and(|word| matches!(word.to_lowercase().as_str(), "in" | "on" | "at" | "near"))
@@ -2930,6 +2951,34 @@ mod tests {
             .find(|field| field.kind == CardFieldKind::Event)
             .expect("the alert");
         assert_eq!(alert.value, "单个空中单位暂不可用");
+    }
+
+    #[test]
+    fn a_place_name_is_compared_through_its_character_width() {
+        // Upstream normalizes to NFKC before comparing two aliases, so a
+        // full-width "１２号" and a half-width "12号" name the same place. Only
+        // folding the case made them two different facts, and the aliases
+        // voted each other out.
+        let wide = Fact {
+            target: "location".into(),
+            operation: "set".into(),
+            values: [
+                ("place".to_string(), "１２号公路".to_string()),
+                ("placeLabelEn".to_string(), "Route 12".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let narrow = Fact {
+            values: [
+                ("place".to_string(), "12号公路".to_string()),
+                ("placeLabelEn".to_string(), "Route 12".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..wide.clone()
+        };
+        assert_eq!(fact_signature(&wide), fact_signature(&narrow));
     }
 
     #[test]
