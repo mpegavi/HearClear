@@ -2628,11 +2628,19 @@ impl Stream {
         self.radio.attempted_windows
     }
 
+    /// Start over after a gap in the capture stream.
+    ///
+    /// The audio after a gap cannot be attributed to the lines that were on
+    /// screen, so the police card is forgotten too. Only the settings survive;
+    /// a card left up would describe a moment the stream no longer carries.
     pub fn reset(&mut self) {
         self.samples.clear();
         self.left.clear();
         self.right.clear();
         self.until_query = self.warmup;
         self.radio.reset();
+        if let Some(police) = self.radio.police.as_mut() {
+            police.status.forget();
+        }
     }
 }

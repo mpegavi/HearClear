@@ -1117,6 +1117,23 @@ impl Status {
     }
 
     #[cfg(any(windows, test))]
+    /// Forget every fact after a stream gap.
+    ///
+    /// A gap means the audio after it cannot be attributed to the lines that
+    /// were on screen, so the card starts over. The idle timeout is a setting
+    /// and stays; the wanted level is re-read on the next report.
+    pub fn forget(&mut self) {
+        self.recent.clear();
+        self.reports.clear();
+        self.checkpoint = Intelligence::default();
+        self.checkpoint_at = None;
+        self.facts = Intelligence::default();
+        self.last_activity = None;
+        self.pursuit_boundary = None;
+        self.support_until.clear();
+        self.wanted_stars = None;
+    }
+
     pub fn set_idle_seconds(&mut self, seconds: u8) {
         self.idle_seconds = Some(seconds);
     }
@@ -3077,6 +3094,39 @@ mod tests {
             .expect("the vehicle row");
         assert!(row.value.contains("可能"), "{}", row.value);
         assert!(row.value.contains("轿跑"), "{}", row.value);
+    }
+
+    #[test]
+    fn a_stream_gap_forgets_the_card_but_keeps_the_settings() {
+        // A gap means the audio after it cannot be attributed to what was on
+        // screen, so the facts go. The idle timeout and the wanted level are
+        // settings, not intelligence, and survive.
+        let mut status = Status::default();
+        status.set_idle_seconds(40);
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
+                {"target":"mobility","values":{"mode":"car","model":"轿跑"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert!(status.card(11.0).is_some(), "the card is up before the gap");
+        status.forget();
+        assert!(status.card(11.0).is_none(), "the card is gone after the gap");
+        // A later report starts a fresh card, and the idle setting still holds.
+        status.apply(
+            reviewed(json!([{"target":"location","values":{"role":"last_seen","place":"东站"}}])),
+            12.0,
+            12.0,
+        );
+        let card = status.card(13.0).unwrap();
+        let places: Vec<_> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        assert!(places.iter().any(|place| place.contains("东站")), "{places:?}");
+        assert!(!places.iter().any(|place| place.contains("旧码头")), "{places:?}");
+        assert!(!places.iter().any(|place| place.contains("轿跑")), "{places:?}");
+        // The idle timeout is a setting, not intelligence: it must survive.
+        assert_eq!(status.idle_seconds, Some(40), "idle setting kept");
     }
 
     #[test]
