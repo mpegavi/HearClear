@@ -407,6 +407,97 @@ pub(super) fn native_vehicle(confirmed: &Value) -> Option<Fact> {
     })
 }
 
+/// Place named by a verified rule, with the role and source the rule implies.
+///
+/// Native police lines mention a place as a slot; which slot name is used says
+/// what the place is. A crime report names the incident site, a "heading to"
+/// report names a destination, and everything else is where the suspect was
+/// last reported. The source follows the same rule: a tracker or camera call
+/// is not the same as an officer's own sighting.
+pub(super) fn native_place(confirmed: &Value, rules: &BTreeSet<&str>) -> Option<Fact> {
+    let mut slots = Vec::new();
+    verified_slots(&confirmed["parameters"], false, &mut slots);
+    let value = |names: &[&str]| -> Option<String> {
+        names.iter().find_map(|name| {
+            slots
+                .iter()
+                .find(|row| row["slot_name"] == *name)
+                .and_then(|row| row["value_zh"].as_str().or(row["value_en"].as_str()))
+                .map(|text| bare(text).to_string())
+                .filter(|text| !text.is_empty())
+        })
+    };
+    let place = value(&[
+        "in area",
+        "at location",
+        "specific building with address - enterable only",
+        "specific building - enterable only",
+        "specific building",
+        "building name on street",
+        "building name",
+        "street crossing",
+        "street",
+        "area",
+    ])?;
+    // Only a rule about the suspect or a crime can name a place for the card. A
+    // stray place slot on an unrelated line would otherwise look like a sighting.
+    let suspect = rules.iter().any(|rule| {
+        rule.starts_with("commentary: suspect ")
+            || rule.starts_with("commentary: tracking location")
+            || rule.starts_with("dispatch: suspect spotted")
+            || rule.starts_with("dispatch: last known location")
+            || rule.starts_with("dispatch: ping from")
+            || matches!(
+                *rule,
+                "commentary: lost eyes on suspect"
+                    | "dispatch: copy unit lost visual"
+                    | "dispatch: suspect spotted in location"
+            )
+            || rule.starts_with("commentary: lost visual ")
+            || rule.starts_with("commentary: regained visual ")
+    });
+    let incident = rules
+        .iter()
+        .any(|rule| rule.starts_with("dispatch: crime ") || rule.starts_with("dispatch: reports of "));
+    if !suspect && !incident {
+        return None;
+    }
+    let source = if rules.iter().any(|rule| {
+        rule.contains("tracker") || *rule == "commentary: tracking location update"
+    }) {
+        "tracker"
+    } else if rules.contains("dispatch: suspect spotted via cctv tapes") {
+        "cctv"
+    } else if incident || rules.contains("dispatch: last known location from caller") {
+        "witness"
+    } else {
+        "officer"
+    };
+    let role = if incident {
+        "incident"
+    } else if rules.iter().any(|rule| rule.contains("heading to location")) {
+        "destination"
+    } else {
+        "reported"
+    };
+    let place = match value(&["parking structure"]) {
+        Some(structure) => format!("{structure} · {place}"),
+        None => place,
+    };
+    let mut values = BTreeMap::new();
+    values.insert("place".into(), place);
+    values.insert("source".into(), source.into());
+    values.insert("role".into(), role.into());
+    if let Some(direction) = value(&["direction bound", "direction"]) {
+        values.insert("direction".into(), direction);
+    }
+    Some(Fact {
+        target: "location".into(),
+        operation: "set".into(),
+        values,
+    })
+}
+
 pub(super) fn native_clothing(confirmed: &Value) -> Vec<Fact> {
     let mut slots = Vec::new();
     verified_slots(&confirmed["parameters"], false, &mut slots);

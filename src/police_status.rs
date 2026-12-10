@@ -427,6 +427,9 @@ impl Report {
         if let Some(fact) = moved {
             self.facts.push(fact);
         }
+        if let Some(place) = metadata::native_place(confirmed, rules) {
+            self.facts.push(place);
+        }
         if rules.len() > 1 {
             return;
         }
@@ -2512,6 +2515,86 @@ mod tests {
         assert!(values.contains(&"部分警犬 · 已到场"), "{values:?}");
         // The bare unit must not appear as an extra label.
         assert!(!values.iter().any(|value| value.ends_with("· 空中单位")), "{values:?}");
+    }
+
+    #[test]
+    fn a_native_crime_line_names_the_incident_site() {
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Reports of a robbery on Main Street.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: crime near location"}],
+                "parameters":[
+                    {"slot_name":"street","value_en":"Main Street","value_zh":"主街",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(12.0).unwrap();
+        let place = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Location)
+            .map(|field| field.value.as_str())
+            .unwrap_or_default();
+        // A crime report is the incident site, seen by a caller.
+        assert!(place.contains("事发地"), "{place}");
+        assert!(place.contains("主街"), "{place}");
+        assert!(place.contains("目击者"), "{place}");
+    }
+
+    #[test]
+    fn a_tracker_line_names_the_last_known_place_from_the_tracker() {
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Tracker ping from the old pier.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: ping from super tracker"}],
+                "parameters":[
+                    {"slot_name":"in area","value_en":"the old pier","value_zh":"旧码头",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(12.0).unwrap();
+        let place = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Location)
+            .map(|field| field.value.as_str())
+            .unwrap_or_default();
+        assert!(place.contains("旧码头"), "{place}");
+        assert!(place.contains("追踪器"), "{place}");
+    }
+
+    #[test]
+    fn a_place_on_an_unrelated_rule_is_not_a_sighting() {
+        // The place slot alone must not become a location: only a rule about the
+        // suspect or a crime can say where they are.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"All units stand down.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: officer down"}],
+                "parameters":[
+                    {"slot_name":"area","value_en":"downtown","value_zh":"市中心",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        assert!(status.card(12.0).is_none_or(|card| card
+            .fields
+            .iter()
+            .all(|field| field.kind != CardFieldKind::Location)));
     }
 
     #[test]
