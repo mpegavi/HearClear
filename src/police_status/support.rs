@@ -7,31 +7,34 @@ use super::Fact;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Native rule name to the unit it dispatches.
+///
+/// The name is what a player reads on the card, so each one says which kind of
+/// unit it is rather than repeating the rule title's wording.
 const DISPATCH_UNITS: [(&str, &str); 24] = [
-    ("any available units to location", "警力"),
-    ("any available units to location - major incident", "警力"),
-    ("unit to location", "警力"),
+    ("any available units to location", "巡逻警力"),
+    ("any available units to location - major incident", "巡逻警力"),
+    ("unit to location", "巡逻警力"),
     ("swat units to location", "特警"),
-    ("tactical units to location", "战术单位"),
+    ("tactical units to location", "战术小队"),
     ("air unit to location", "空中单位"),
     ("emt to location", "急救"),
     ("fire to location", "消防"),
-    ("k9 unit to location", "警犬单位"),
+    ("k9 unit to location", "警犬"),
     ("copy unit requests emt", "急救"),
-    ("response to k9 unit dispatch", "警犬单位"),
+    ("response to k9 unit dispatch", "警犬"),
     ("reinforcements", "增援"),
-    ("requesting tactical units", "战术单位"),
+    ("requesting tactical units", "战术小队"),
     ("six star reinforcements - armed noose", "国安局"),
     ("six star reinforcements - coastguard", "海岸警卫队"),
-    ("six star reinforcements - tank", "坦克支援"),
-    ("rappeling reinforcements", "绳降单位"),
-    ("boat reinforcements", "水上单位"),
-    ("military sending reinforcements", "军方增援"),
+    ("six star reinforcements - tank", "坦克"),
+    ("rappeling reinforcements", "索降小队"),
+    ("boat reinforcements", "水警"),
+    ("military sending reinforcements", "军方支援"),
     ("swat units arriving", "特警"),
     ("noose units arriving", "国安局"),
-    ("tactical units arriving", "战术单位"),
+    ("tactical units arriving", "战术小队"),
     ("additional reinforcements arriving", "增援"),
-    ("additional cop units arriving", "警力"),
+    ("additional cop units arriving", "巡逻警力"),
 ];
 
 /// Speech context to the purpose of a fixed request.
@@ -53,6 +56,36 @@ const ROADBLOCK_KINDS: [(&str, &str); 6] = [
     ("perpendicular", "横向"),
     ("ahead", "前方"),
 ];
+
+/// One display name per unit, so a variant spelling cannot become a second row.
+///
+/// The card keys a support line by its unit, so `警犬单位` and `警犬` reported for
+/// one call would otherwise sit on two rows. Only spellings that name the same
+/// unit are merged. A call sign such as `空中一号` is kept: it identifies which
+/// aircraft is speaking, and folding it into `空中单位` loses that. Rappelling
+/// and sniping stay separate from tactical for the same reason: they are
+/// different teams, even though upstream folds them together.
+const UNIT_ALIASES: [(&str, &str); 10] = [
+    ("空中支援", "空中单位"),
+    ("警犬单位", "警犬"),
+    ("警犬小队", "警犬"),
+    ("特警队", "特警"),
+    ("战术单位", "战术小队"),
+    ("水上单位", "水警"),
+    ("坦克支援", "坦克"),
+    ("军方", "军方支援"),
+    ("医疗", "急救"),
+    ("消防队", "消防"),
+];
+
+/// The canonical unit name. An unknown unit is kept as written.
+pub(super) fn canonical_unit(unit: &str) -> &str {
+    let trimmed = unit.trim();
+    UNIT_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == trimmed)
+        .map_or(trimmed, |(_, canonical)| *canonical)
+}
 
 /// Lowercased alphanumeric words, keeping contractions together.
 fn words(text: &str) -> Vec<&str> {
@@ -177,7 +210,7 @@ fn stage(tokens: &[&str]) -> &'static str {
 
 fn deployment(unit: &str, stage: &str, label: &str) -> Fact {
     let mut values = BTreeMap::new();
-    values.insert("unit".into(), unit.to_string());
+    values.insert("unit".into(), canonical_unit(unit).to_string());
     values.insert("stage".into(), stage.to_string());
     if !label.is_empty() {
         values.insert("label".into(), label.to_string());
@@ -291,6 +324,37 @@ pub(super) fn requested(context: &str) -> Option<Fact> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_spelling_per_unit_so_a_variant_cannot_add_a_row() {
+        assert_eq!(canonical_unit("警犬单位"), "警犬");
+        assert_eq!(canonical_unit("战术单位"), "战术小队");
+        assert_eq!(canonical_unit("军方"), "军方支援");
+        assert_eq!(canonical_unit("水上单位"), "水警");
+        // A call sign identifies which aircraft is speaking and is kept.
+        assert_eq!(canonical_unit("空中一号"), "空中一号");
+        // Units with no variant are left as written.
+        assert_eq!(canonical_unit("特警"), "特警");
+        assert_eq!(canonical_unit(" 急救 "), "急救");
+    }
+
+    #[test]
+    fn a_named_unit_is_what_the_card_shows() {
+        let rules: BTreeSet<&str> = ["dispatch: boat reinforcements"].into_iter().collect();
+        let boat = support_update(&rules, "Boat units are en route.").unwrap();
+        assert_eq!(boat.values["unit"], "水警");
+        let rained: BTreeSet<&str> = ["dispatch: rappeling reinforcements"].into_iter().collect();
+        let team = support_update(&rained, "Rappelling units are on scene.").unwrap();
+        assert_eq!(team.values["unit"], "索降小队");
+        let cops: BTreeSet<&str> = ["dispatch: additional cop units arriving"].into_iter().collect();
+        let patrol = support_update(&cops, "Additional officers are on scene.").unwrap();
+        assert_eq!(patrol.values["unit"], "巡逻警力");
+        let army: BTreeSet<&str> = ["dispatch: military sending reinforcements"]
+            .into_iter()
+            .collect();
+        let military = support_update(&army, "Military reinforcements are en route.").unwrap();
+        assert_eq!(military.values["unit"], "军方支援");
+    }
 
     #[test]
     fn a_spoken_stage_overrides_the_rule_title() {

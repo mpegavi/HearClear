@@ -607,6 +607,23 @@ fn suspect_down(doc: &Value) -> bool {
     associated && hashes.iter().all(known_hash) && names.iter().all(known_name)
 }
 
+/// A copy of the fact with its unit in display form, when that changes it.
+///
+/// Writing and clearing both go through this so a variant spelling keys the
+/// same row as the canonical one.
+fn canonical_fact(fact: &Fact) -> Option<Fact> {
+    if fact.target != "deployment" {
+        return None;
+    }
+    let unit = fact.values.get("unit")?;
+    let canonical = support::canonical_unit(unit);
+    (canonical != unit).then(|| {
+        let mut copy = fact.clone();
+        copy.values.insert("unit".into(), canonical.into());
+        copy
+    })
+}
+
 fn wanted_level(rule: &str) -> Option<u8> {
     let suffix = rule
         .strip_prefix("dispatch: transition from wanted to heat ")
@@ -1137,6 +1154,11 @@ impl Intelligence {
         if fact.target == "clear" || fact.operation == "clear" {
             return self.clear_fact(fact);
         }
+        // One display name per unit, whatever source wrote it, so a variant
+        // spelling cannot key a second support row. Only support facts carry a
+        // unit, so nothing else is copied.
+        let renamed = canonical_fact(fact);
+        let fact = renamed.as_ref().unwrap_or(fact);
         let Some(mut key) = fact.key() else {
             return false;
         };
@@ -1335,6 +1357,8 @@ impl Intelligence {
     }
 
     fn clear_fact(&mut self, fact: &Fact) -> bool {
+        let renamed = canonical_fact(fact);
+        let fact = renamed.as_ref().unwrap_or(fact);
         let Some(mut key) = fact.key() else { return false };
         self.bind_subject(&mut key);
         let scopes = fact.value("scope");
