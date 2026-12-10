@@ -297,6 +297,120 @@ fn voice_band(samples: &[f32], emphasis: f64) -> Vec<f32> {
         .collect()
 }
 
+/// Block length for the joint source test: 120 ms at the bank rate.
+const JOINT_BLOCK: usize = RATE * 120 / 1000;
+/// Two references that look alike cannot be told apart by this test.
+const JOINT_RESEMBLANCE: f64 = 0.8;
+/// Each source must explain independent detail in the mixed block.
+const JOINT_CORRELATION: f64 = 0.28;
+const JOINT_IMPROVEMENT: f64 = 0.05;
+const JOINT_EXPLAINED: f64 = 0.3;
+
+fn dot_product(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| f64::from(*x) * f64::from(*y))
+        .sum()
+}
+
+/// Whether both references are genuinely sounding in this window.
+///
+/// One source alone cannot pass: the gains are fitted once on one block, then
+/// each source must keep explaining independent detail on later blocks. A
+/// second reference that is really the same sound, or absent, fails here.
+pub fn two_sources(
+    query: &[f32],
+    first: &[f32],
+    second: &[f32],
+    first_position: f64,
+    second_position: f64,
+) -> bool {
+    let first_start = query.len() as isize - (first_position * RATE as f64).round() as isize;
+    let second_start = query.len() as isize - (second_position * RATE as f64).round() as isize;
+    let begin = first_start.max(second_start).max(0) as usize;
+    let end = (query.len() as isize)
+        .min(first_start + first.len() as isize)
+        .min(second_start + second.len() as isize)
+        .max(0) as usize;
+    if end <= begin {
+        return false;
+    }
+    let blocks = (end - begin) / JOINT_BLOCK;
+    if blocks < 3 {
+        return false;
+    }
+    let mut gains: Option<(f64, f64)> = None;
+    let mut held = 0;
+    let mut last = 0;
+    for index in 0..blocks {
+        let at = begin + index * JOINT_BLOCK;
+        let query_block = &query[at..at + JOINT_BLOCK];
+        let first_at = (at as isize - first_start) as usize;
+        let second_at = (at as isize - second_start) as usize;
+        if first_at + JOINT_BLOCK > first.len() || second_at + JOINT_BLOCK > second.len() {
+            break;
+        }
+        let x = &first[first_at..first_at + JOINT_BLOCK];
+        let y = &second[second_at..second_at + JOINT_BLOCK];
+        let (xx, yy, xy, zz) = (
+            dot_product(x, x),
+            dot_product(y, y),
+            dot_product(x, y),
+            dot_product(query_block, query_block),
+        );
+        if xx.min(yy).min(zz) < 1e-8 || xy.abs() / (xx * yy).sqrt() > JOINT_RESEMBLANCE {
+            continue;
+        }
+        let (zx, zy) = (dot_product(query_block, x), dot_product(query_block, y));
+        let Some((g1, g2)) = gains else {
+            // Fit both gains once, then never refit on later blocks.
+            let det = xx * yy - xy * xy;
+            if det.abs() < 1e-12 {
+                return false;
+            }
+            gains = Some(((zx * yy - zy * xy) / det, (zy * xx - zx * xy) / det));
+            last = index;
+            continue;
+        };
+        // Leave a block between the fit and each check so a steady vowel fails.
+        if index <= last + 1 {
+            continue;
+        }
+        let mut residual = 0.0;
+        let mut first_only = 0.0;
+        let mut second_only = 0.0;
+        for i in 0..JOINT_BLOCK {
+            let target = f64::from(query_block[i]);
+            let error = target - g1 * f64::from(x[i]) - g2 * f64::from(y[i]);
+            residual += error * error;
+            let without_second = target - g2 * f64::from(y[i]);
+            first_only += without_second * without_second;
+            let without_first = target - g1 * f64::from(x[i]);
+            second_only += without_first * without_first;
+        }
+        let improvement_first = (first_only - residual) / zz;
+        let improvement_second = (second_only - residual) / zz;
+        // Partial correlation removes the other reference before asking whether
+        // this source explains any independent detail.
+        let c1 = (zx - zy * xy / yy)
+            / ((xx - xy * xy / yy) * (zz - zy * zy / yy)).max(1e-20).sqrt();
+        let c2 = (zy - zx * xy / xx)
+            / ((yy - xy * xy / xx) * (zz - zx * zx / xx)).max(1e-20).sqrt();
+        if c1.min(c2) < JOINT_CORRELATION
+            || improvement_first.min(improvement_second) < JOINT_IMPROVEMENT
+            || 1.0 - residual / zz < JOINT_EXPLAINED
+        {
+            continue;
+        }
+        held += 1;
+        last = index;
+        if held >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct Verification {
     pub position: f64,
     pub score: f32,
@@ -375,4 +489,55 @@ fn normalized(a: &[f32], b: &[f32], stride: usize, shift: usize) -> f32 {
         power_b += y * y;
     }
     dot.abs() / (power_a * power_b).max(1e-20).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::two_sources;
+
+    /// Broadband noise, so two seeds are uncorrelated but each is self-similar.
+    fn noise(seed: u64, len: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as f64 / (1u64 << 24) as f64 - 0.5) as f32
+            })
+            .collect()
+    }
+
+    fn mix(first: &[f32], second: &[f32], a: f32, b: f32) -> Vec<f32> {
+        first
+            .iter()
+            .zip(second)
+            .map(|(x, y)| a * x + b * y)
+            .collect()
+    }
+
+    #[test]
+    fn two_different_references_mixed_together_are_both_present() {
+        let len = 17640;
+        let first = noise(11, len);
+        let second = noise(29, len);
+        let query = mix(&first, &second, 0.7, 0.5);
+        assert!(two_sources(&query, &first, &second, 1.6, 1.6));
+    }
+
+    #[test]
+    fn one_reference_alone_is_not_a_second_source() {
+        let len = 17640;
+        let first = noise(11, len);
+        let second = noise(29, len);
+        // Only the first recording is audible; the second must not be claimed.
+        assert!(!two_sources(&first, &first, &second, 1.6, 1.6));
+    }
+
+    #[test]
+    fn the_same_reference_twice_is_never_two_sources() {
+        let len = 17640;
+        let first = noise(11, len);
+        assert!(!two_sources(&first, &first, &first, 1.6, 1.6));
+    }
 }
