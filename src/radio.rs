@@ -70,6 +70,11 @@ pub(crate) struct EngineConfig {
     pub silence_db: f64,
     pub confirm: u32,
     pub track_error: f64,
+    /// 第二遍查询用的峰密度。0 表示关闭这一遍。
+    ///
+    /// 常规 `density` 取得稳，但被更强的声音盖住时可能一条峰都对不上。
+    /// 这一遍把峰取密一档再查一次，只用来救第一遍完全落空的情况。
+    pub overlap_density: f64,
 }
 
 impl Default for EngineConfig {
@@ -88,6 +93,7 @@ impl Default for EngineConfig {
             silence_db: -65.0,
             confirm: 2,
             track_error: 0.24,
+            overlap_density: 140.0,
         }
     }
 }
@@ -107,6 +113,7 @@ impl EngineConfig {
             && (-160.0..=-1.0).contains(&self.silence_db)
             && (1..=10).contains(&self.confirm)
             && (0.01..=1.0).contains(&self.track_error)
+            && (0.0..=300.0).contains(&self.overlap_density)
         {
             return Ok(());
         }
@@ -208,6 +215,10 @@ pub struct Radio {
     bridge_plan: Option<(i64, Option<Plan>)>,
     /// A different recording that also scored well in the latest search.
     runner_up: Option<Match>,
+    /// 最近一遍查询里最佳候选命中的不同哈希条数。
+    last_votes: usize,
+    /// 次优候选（不同录音）的票数，用来判断最佳是否明显领先。
+    last_runner_up_votes: usize,
     /// A second police line whose own reference shows it is sounding too.
     partner: Option<Match>,
     /// Cues for the partner line, loaded when it is first adopted.
@@ -268,6 +279,22 @@ fn music_warmup(warmup: f64, interval: f64) -> f64 {
 /// `BroadcastSpeechTracker` coasts the same way.
 fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
+}
+
+/// 第二遍高密度查询能否顶掉第一遍的结果。
+///
+/// 被更强的声音盖住时，第一遍按常规峰密度可能一条都对不上。第二遍把峰取得更密，
+/// 能挖出被压住的成分，但代价是票数普遍上涨、误配也跟着变多。
+/// 所以它不能只凭「有个候选」就成立，要同时满足两件事：
+///
+/// - **绝对票数够**：至少 `min_votes + 3` 条不同哈希。比常规门槛多留三票，
+///   用来抵掉高密度本身带来的额外票数。
+/// - **明显领先第二名**：至少是第二名的 2.5 倍。没有明显领先说明这一窗
+///   本来就认不清，宁可什么都不显示，也不要顶上一个靠噪声堆出来的候选。
+///
+/// 没有第二名（`runner_up == 0`）时只要求票数够。
+fn overlap_rescue_admits(votes: usize, runner_up: usize, min_votes: usize) -> bool {
+    votes >= min_votes + 3 && votes >= runner_up.saturating_mul(5) / 2
 }
 
 /// 一窗信号尾部的总能量，用来挑出真正带声音的那个视图。
@@ -570,6 +597,8 @@ impl Radio {
             bridged: false,
             bridge_plan: None,
             runner_up: None,
+            last_votes: 0,
+            last_runner_up_votes: 0,
             partner: None,
             partner_cached: None,
         })
@@ -1675,6 +1704,7 @@ impl Radio {
     }
 
     fn discover(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+        let config = self.library.config.clone();
         let waveform = OnceCell::new();
         let shifts = [0, HOP / 2];
         let locked = self
@@ -1682,22 +1712,28 @@ impl Radio {
             .filter(|_| self.channel != Channel::Police)
             .map(|matched| matched.track);
         if let Some(track) = locked {
-            if let Some(found) = self.probe_pass(samples, samples, &waveform, time, false, &shifts, Some(track))? {
+            if let Some(found) =
+                self.probe_pass(samples, samples, &waveform, time, false, &shifts, Some(track), config.density)?
+            {
                 return Ok(Some(found));
             }
         }
-        let raw = self.probe_pass(samples, samples, &waveform, time, false, &shifts, None)?;
-        let can_verify = self.library.config.rate as usize == police_waveform::RATE
+        let raw = self.probe_pass(samples, samples, &waveform, time, false, &shifts, None, config.density)?;
+        let can_verify = config.rate as usize == police_waveform::RATE
             && self.police.as_ref().is_some_and(|police| police.bank.is_some());
         if can_verify && raw.is_none_or(|matched| !matched.waveform) {
             let speech = police_waveform::bandpass(samples);
-            if let Some(verified) = self.probe_pass(&speech, samples, &waveform, time, true, &shifts, None)? {
+            if let Some(verified) =
+                self.probe_pass(&speech, samples, &waveform, time, true, &shifts, None, config.density)?
+            {
                 return Ok(Some(verified));
             }
         }
         if self.channel == Channel::Police && raw.is_none() {
             let extra = [HOP / 4, HOP * 3 / 4];
-            if let Some(found) = self.probe_pass(samples, samples, &waveform, time, false, &extra, None)? {
+            if let Some(found) =
+                self.probe_pass(samples, samples, &waveform, time, false, &extra, None, config.density)?
+            {
                 return Ok(Some(found));
             }
         }
@@ -1705,11 +1741,43 @@ impl Radio {
             || !matches!(self.channel, Channel::Radio | Channel::Npc) {
             return Ok(raw);
         }
-        let alternate = speech_band(samples, self.library.config.rate);
-        let speech = self.probe_pass(&alternate, samples, &waveform, time, false, &shifts, None)?;
-        Ok(speech.filter(|matched| !matched.continuation)
+        let alternate = speech_band(samples, config.rate);
+        let speech =
+            self.probe_pass(&alternate, samples, &waveform, time, false, &shifts, None, config.density)?;
+        let found = speech
+            .filter(|matched| !matched.continuation)
             .map(|matched| Match { alternate: true, ..matched })
-            .or(raw).or(speech))
+            .or(raw)
+            .or(speech);
+        if found.is_some() {
+            return Ok(found);
+        }
+        // 到这一步说明常规密度一条都没命中，而这一段音频并不安静
+        // （静音在之前就返回了）。被更响的声音盖住时，常规峰密度可能整窗落空；
+        // 把峰取密一档再查一次。救援结果必须明显领先第二名才成立，
+        // 否则高密度带来的额外票数会让噪声冒充候选。
+        if config.overlap_density <= config.density {
+            return Ok(found);
+        }
+        let rescue = self.probe_pass(
+            samples,
+            samples,
+            &waveform,
+            time,
+            false,
+            &shifts,
+            None,
+            config.overlap_density,
+        )?;
+        // 判断用的是**救援这一遍自己**的票数和领先幅度，不是第一遍的。
+        // 走到这里第一遍已经落空，它的票数是 0；拿它来判门槛，
+        // 救援永远不可能成立。`probe_pass` 刚写过这两个字段，正是救援的。
+        if rescue.is_some()
+            && overlap_rescue_admits(self.last_votes, self.last_runner_up_votes, config.min_votes)
+        {
+            return Ok(rescue);
+        }
+        Ok(found)
     }
 
     fn supplement_short(
@@ -1757,6 +1825,12 @@ impl Radio {
         Ok(())
     }
 
+    /// 一次完整查询。
+    ///
+    /// `density` 是这一次查询用的峰密度，平时传配置里的 `density`；
+    /// 第二遍救援查询传更高的 `overlap_density`，用更密的峰去找被盖住的成分。
+    /// 哈希缓存按 (样本, 密度) 配对命中，所以两种密度各自缓存、互不覆盖。
+    #[allow(clippy::too_many_arguments)]
     fn probe_pass(
         &mut self,
         samples: &[f32],
@@ -1766,6 +1840,7 @@ impl Radio {
         voice_only: bool,
         shifts: &[usize],
         only_track: Option<i64>,
+        density: f64,
     ) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
@@ -1775,7 +1850,7 @@ impl Radio {
             if *shift >= samples.len() {
                 continue;
             }
-            for (offset, hash) in shared_hashes(&samples[*shift..], config.density).iter().copied() {
+            for (offset, hash) in shared_hashes(&samples[*shift..], density).iter().copied() {
                 query.entry(hash).or_default().insert(offset);
             }
         }
@@ -1960,8 +2035,27 @@ impl Radio {
         }
         let Some(&(votes, track, _, position)) = candidates.first() else {
             self.runner_up = None;
+            // 整库查询才记录票数：定向查询（`only_track`）只查一条录音，
+            // 它的票数不能代表这一窗有没有足够证据。
+            if only_track.is_none() {
+                self.last_votes = 0;
+                self.last_runner_up_votes = 0;
+            }
             return Ok(None);
         };
+        // 第二遍救援查询要不要成立，取决于第一遍的票数和领先幅度，
+        // 所以整库查询把这两个数留下来。不同录音才算第二名，
+        // 同一条录音的相邻偏移不是另一个候选。
+        if only_track.is_none() {
+            self.last_votes = votes;
+            self.last_runner_up_votes = candidates
+                .iter()
+                .skip(1)
+                .find(|&&(_, other, _, _)| {
+                    self.library.tracks[&track].id != self.library.tracks[&other].id
+                })
+                .map_or(0, |&(other_votes, _, _, _)| other_votes);
+        }
         // A different recording can explain the same window. Keep it so the
         // player thread can confirm it against its own reference.
         self.runner_up = candidates
@@ -2505,6 +2599,51 @@ mod tests {
         counts2.insert(12u32, 1usize);
         assert!(single < rare_weight(1, cap) + rare_weight(1, cap));
         assert_eq!(rank_candidates(&upper2, &hits2, &counts2, cap).len(), 1);
+    }
+
+    #[test]
+    fn the_rescue_density_defaults_above_the_regular_one() {
+        // 救援查询只在峰更密时才有意义。默认值必须高于常规密度，
+        // 否则 `discover` 里那句 `overlap_density <= density` 会直接跳过它，
+        // 等于这个功能从来没打开过。
+        let config = EngineConfig::default();
+        assert!(
+            config.overlap_density > config.density,
+            "{} vs {}",
+            config.overlap_density,
+            config.density
+        );
+        assert_eq!(config.overlap_density, 140.0);
+        assert!(config.validate().is_ok());
+        // 0 显式关闭这一遍，也必须能通过校验。
+        let off = EngineConfig {
+            overlap_density: 0.0,
+            ..EngineConfig::default()
+        };
+        assert!(off.validate().is_ok());
+        // 超出范围的值要被拒绝。
+        let too_high = EngineConfig {
+            overlap_density: 301.0,
+            ..EngineConfig::default()
+        };
+        assert!(too_high.validate().is_err());
+    }
+
+    #[test]
+    fn a_rescue_pass_must_clearly_beat_its_runner_up() {
+        // 第二遍用更密的峰去找被盖住的声音，代价是票数普遍变多、误配也变多，
+        // 所以它不能只凭「比别的候选高一点」就顶掉第一遍的结果。
+        // 要同时满足两个条件：绝对票数够（min_votes + 3），
+        // 并且明显领先第二名（2.5 倍），才算第二遍真的找到了东西。
+        let min_votes = 9;
+        // 票够、也明显领先：接受。
+        assert!(overlap_rescue_admits(min_votes + 3, 4, min_votes));
+        // 票够，但只比第二名高一点点：不接受，这只是噪声。
+        assert!(!overlap_rescue_admits(min_votes + 3, min_votes + 2, min_votes));
+        // 领先很多，但绝对票数不够：不接受。
+        assert!(!overlap_rescue_admits(min_votes - 1, 1, min_votes));
+        // 没有第二名时，只要票够就算通过。
+        assert!(overlap_rescue_admits(min_votes + 3, 0, min_votes));
     }
 
     #[test]
