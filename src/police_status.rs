@@ -1541,6 +1541,25 @@ impl Intelligence {
             previous.map_or_else(BTreeMap::new, |old| old.values.clone())
         };
         values.extend(fact.values.clone());
+        // "The suspect is in a vehicle" must not turn a known motorcycle,
+        // boat, or bicycle into the vague word. Upstream keeps the specific
+        // kind unless the report explicitly replaces the vehicle.
+        if key.target == "mobility"
+            && fact.operation != "replace"
+            && fact.value("mode") == "vehicle"
+        {
+            if let Some(mode) = previous
+                .and_then(|old| old.values.get("mode"))
+                .filter(|old| {
+                    matches!(
+                        old.as_str(),
+                        "car" | "bicycle" | "motorcycle" | "boat" | "aircraft" | "train"
+                    )
+                })
+            {
+                values.insert("mode".into(), mode.clone());
+            }
+        }
         if key.target == "appearance" {
             if let Some(name) = values.get("name").map(String::as_str) {
                 let short = short_name(name);
@@ -2959,6 +2978,41 @@ mod tests {
             .find(|field| field.kind == CardFieldKind::Event)
             .expect("the alert");
         assert_eq!(alert.value, "单个空中单位暂不可用");
+    }
+
+    #[test]
+    fn a_generic_vehicle_report_keeps_the_known_kind() {
+        // Upstream: "the suspect is in a vehicle" must not turn a known
+        // motorcycle, boat or bicycle into the vague word "vehicle". Only an
+        // explicit replacement changes the kind.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{"mode":"motorcycle"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert_eq!(
+            status.card(11.0).unwrap().fields[0].value,
+            "摩托车",
+            "the mode is shown when no model is known"
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{"mode":"vehicle"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let row = status
+            .card(13.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .expect("the vehicle row");
+        assert_eq!(row.value, "摩托车", "the vague word did not replace it");
     }
 
     #[test]
