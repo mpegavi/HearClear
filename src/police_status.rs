@@ -2012,11 +2012,14 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
     let label = match key.target.as_str() {
         "location" => {
             let place = value("place").or_else(|| value("placeLabelEn"));
-            let direction = value("direction").filter(|direction| Some(*direction) != place);
+            // A direction on its own is not a place. Upstream keeps it in the
+            // snapshot but draws no row, because there is nowhere to point at.
+            let place = place.filter(|text| !text.trim().is_empty())?;
+            let direction = value("direction").filter(|direction| Some(*direction) != Some(place));
             let heading = value("heading").filter(|heading| {
-                Some(*heading) != place && Some(*heading) != direction
+                Some(*heading) != Some(place) && Some(*heading) != direction
             });
-            let location = [place, direction, heading]
+            let location = [Some(place), direction, heading]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -3008,6 +3011,30 @@ mod tests {
             let card = status.card(12.0).unwrap();
             assert_eq!(card.heading, "警方跟丢目标", "{context}");
         }
+    }
+
+    #[test]
+    fn a_direction_without_a_place_makes_no_location_row() {
+        // Upstream says a report that only has a direction does not produce a
+        // location row: there is nowhere to put on the card.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"place":"","direction":"north","role":"reported"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert!(
+            status.card(12.0).is_none_or(|card| card
+                .fields
+                .iter()
+                .all(|field| field.kind != CardFieldKind::Location)),
+            "{:?}",
+            status
+                .card(12.0)
+                .map(|card| card.fields.iter().map(|field| field.value.clone()).collect::<Vec<_>>())
+        );
     }
 
     #[test]
