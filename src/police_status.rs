@@ -416,7 +416,7 @@ impl Report {
         // Movement and vehicle detail are one row: they share a field key, so
         // writing them as two facts would let the second replace the first.
         let movement = support::mobility_rule(rules, confirmed["utterance_en"].as_str().unwrap_or_default());
-        let detail = metadata::native_vehicle(confirmed);
+        let detail = metadata::native_vehicle(confirmed, rules);
         let mut moved = movement;
         if let Some(detail) = detail {
             match &mut moved {
@@ -2780,6 +2780,30 @@ mod tests {
             .fields
             .iter()
             .all(|field| field.kind != CardFieldKind::Location)));
+    }
+
+    #[test]
+    fn a_colour_slot_without_a_vehicle_rule_is_not_a_vehicle() {
+        // A colour slot alone must not become a vehicle: the same slot names a
+        // paint colour only when a vehicle rule is being reported.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Officer down.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: officer down"}],
+                "parameters":[
+                    {"slot_name":"a color","value_en":"black","value_zh":"黑色",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        assert!(status.card(12.0).is_none_or(|card| card
+            .fields
+            .iter()
+            .all(|field| field.kind != CardFieldKind::Mobility)));
     }
 
     #[test]

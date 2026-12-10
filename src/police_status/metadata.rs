@@ -404,7 +404,25 @@ fn agreed_slot<'a>(slots: &[&'a Value], names: &[&str]) -> Option<&'a Value> {
 /// A "found suspect in a new vehicle" line carries the colour, model, class,
 /// modifier and era as separate verified slots. Without them the card can only
 /// say "乘车", which throws away what the dispatch actually told the player.
-pub(super) fn native_vehicle(confirmed: &Value) -> Option<Fact> {
+///
+/// Only a vehicle rule may produce this. The colour slot alone also appears on
+/// clothing and other lines, and reading it there would invent a car.
+pub(super) fn native_vehicle(confirmed: &Value, rules: &BTreeSet<&str>) -> Option<Fact> {
+    let vehicle_rule = rules.iter().any(|rule| {
+        rule.starts_with("dispatch: suspect automobile description")
+            || rule.starts_with("commentary: update - found suspect in a new vehicle")
+            || matches!(
+                *rule,
+                "dispatch: heat reminder suspect last seen driving"
+                    | "dispatch: suspect driving a special vehicle"
+                    | "dispatch: suspect in a special vehicle"
+                    | "commentary: suspect heading in a vehicle"
+                    | "commentary: suspect heading in a road vehicle"
+            )
+    });
+    if !vehicle_rule {
+        return None;
+    }
     let mut slots = Vec::new();
     verified_slots(&confirmed["parameters"], false, &mut slots);
     let pick = |names: &[&str]| agreed_slot(&slots, names);
