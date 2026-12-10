@@ -924,8 +924,8 @@ fn width_fold(text: &str) -> String {
 /// as `Windward Islands`, and the row already says what the place is for. A
 /// leading preposition would only repeat that. Upstream strips the same set.
 fn strip_place_lead(place: &str) -> String {
-    // The same three English forms and the two Chinese ones upstream strips,
-    // and nothing more: a longer list would eat the first word of a real name.
+    // The same four forms upstream strips, and nothing more: a longer list
+    // would eat the first word of a real name.
     let mut text = place.trim();
     loop {
         let lowered = text.to_lowercase();
