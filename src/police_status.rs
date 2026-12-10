@@ -1452,7 +1452,18 @@ impl Intelligence {
                 item
             };
             let scoped = scope(field.target.as_str()) && detail;
+            // A retraction that names no unit cannot erase another unit's live
+            // sight: one unit reporting it lost the suspect says nothing about
+            // what the others can see.
+            let unbound_live_sight = field.target == "visual"
+                && key.subject.is_empty()
+                && fact.value("subjectId").is_empty()
+                && matches!(
+                    stored.values.get("state").map(String::as_str),
+                    Some("visual" | "regained")
+                );
             let remove = (scoped || candidate_visual)
+                && !unbound_live_sight
                 && (key.subject.is_empty() && fact.value("subjectId").is_empty()
                     || field.subject == key.subject)
                 && (item.is_empty()
@@ -2866,6 +2877,30 @@ mod tests {
         assert!(value.contains("红色"), "{value}");
         // The old model belongs to the previous car, so it must not carry over.
         assert!(!value.contains("骏马"), "the old car stayed: {value}");
+    }
+
+    #[test]
+    fn an_unbound_visual_retraction_does_not_erase_a_live_sight() {
+        // One unit says it lost sight, without saying whose. Upstream refuses to
+        // let that wipe another unit's live visual.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","observerId":"air_1"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"clear","values":{"scope":"visual"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        // A lone sight is the heading, so that is where it has to survive.
+        let card = status.card(13.0).unwrap();
+        assert_eq!(card.heading, "警方发现目标");
     }
 
     #[test]
