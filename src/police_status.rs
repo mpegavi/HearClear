@@ -356,7 +356,7 @@ fn fact_signature(fact: &Fact) -> Fact {
     let mut value = fact.clone();
     if value.target == "location" {
         if let Some(label) = value.values.get_mut("placeLabelEn") {
-            *label = label.to_lowercase();
+            *label = place_key(label);
         }
     }
     let phase = value.values.get("actionPhase").map(String::as_str);
@@ -888,6 +888,30 @@ fn support_line_open(
         .copied()
         .unwrap_or(until);
     now <= until.max(held)
+}
+
+/// One place written two ways, as a key for comparing two aliases.
+///
+/// A grammar slot can be read as `Windward Islands` in one alias and
+/// `in the Windward Islands` in another; both name the same place. Upstream
+/// strips the leading preposition and article before comparing, and so does
+/// this: without it the two aliases vote each other out and the card loses a
+/// place both of them reported.
+fn place_key(label: &str) -> String {
+    let mut words: Vec<&str> = label.split_whitespace().collect();
+    if words
+        .first()
+        .is_some_and(|word| matches!(word.to_lowercase().as_str(), "in" | "on" | "at" | "near"))
+    {
+        words.remove(0);
+        if words
+            .first()
+            .is_some_and(|word| word.eq_ignore_ascii_case("the"))
+        {
+            words.remove(0);
+        }
+    }
+    words.join(" ").to_lowercase()
 }
 
 /// The name the card calls a known suspect by.
@@ -2677,6 +2701,44 @@ mod tests {
         assert_eq!(line("高个子").age, Some(10));
         assert_eq!(line("白衬衫").age, Some(10));
         assert_eq!(line("黑帽").age, Some(5));
+    }
+
+    #[test]
+    fn one_place_written_with_a_leading_word_is_the_same_place() {
+        // Two aliases of the same recording can write the same place as
+        // "the Windward Islands" and "in Windward Islands". They agree on the
+        // fact, so the card must keep it instead of losing the row.
+        let bare = Fact {
+            target: "location".into(),
+            operation: "set".into(),
+            values: [
+                ("place".to_string(), "西风群岛".to_string()),
+                ("placeLabelEn".to_string(), "Windward Islands".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let with_word = Fact {
+            values: [
+                ("place".to_string(), "西风群岛".to_string()),
+                ("placeLabelEn".to_string(), "in the Windward Islands".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..bare.clone()
+        };
+        assert_eq!(fact_signature(&bare), fact_signature(&with_word));
+        // A different place still cannot pass as the same one.
+        let elsewhere = Fact {
+            values: [
+                ("place".to_string(), "海湾大道".to_string()),
+                ("placeLabelEn".to_string(), "Bay Avenue".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..bare.clone()
+        };
+        assert_ne!(fact_signature(&bare), fact_signature(&elsewhere));
     }
 
     #[test]
