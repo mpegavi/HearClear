@@ -890,6 +890,19 @@ fn support_line_open(
     now <= until.max(held)
 }
 
+/// The name the card calls a known suspect by.
+///
+/// A reviewed annotation may carry the full name while the native rule carries
+/// the short one. Both name the same person, so the card uses the short form
+/// whichever source wrote it, and the row cannot change wording between them.
+fn short_name(name: &str) -> &str {
+    match name.trim() {
+        "杰森·杜瓦尔" | "jason duval" => "杰森",
+        "露西娅·卡米诺斯" | "lucia caminos" => "露西娅",
+        other => other,
+    }
+}
+
 fn subject_id(id: &str) -> &str {
     match id {
         "unassigned" | "unknown" | "unattributed" => "",
@@ -1431,6 +1444,14 @@ impl Intelligence {
             previous.map_or_else(BTreeMap::new, |old| old.values.clone())
         };
         values.extend(fact.values.clone());
+        if key.target == "appearance" {
+            if let Some(name) = values.get("name").map(String::as_str) {
+                let short = short_name(name);
+                if short != name {
+                    values.insert("name".into(), short.to_string());
+                }
+            }
+        }
         if key.target == "location"
             && fact.value("place").is_empty()
             && fact.value("placeLabelEn").is_empty()
@@ -2656,6 +2677,29 @@ mod tests {
         assert_eq!(line("高个子").age, Some(10));
         assert_eq!(line("白衬衫").age, Some(10));
         assert_eq!(line("黑帽").age, Some(5));
+    }
+
+    #[test]
+    fn a_confirmed_name_uses_the_short_form_on_the_card() {
+        // Upstream rewrites the two named suspects to the given name they are
+        // called by, whichever spelling the reviewed annotation carries.
+        for (full, short, surname) in [
+            ("杰森·杜瓦尔", "杰森", "杜瓦尔"),
+            ("露西娅·卡米诺斯", "露西娅", "卡米诺斯"),
+        ] {
+            let mut status = Status::default();
+            status.apply(
+                reviewed(json!([
+                    {"target":"appearance","values":{"subjectId":"first","identityConfirmed":true,"name":full}}
+                ])),
+                10.0,
+                10.0,
+            );
+            let card = status.card(11.0).unwrap();
+            let text: Vec<_> = card.fields.iter().map(|field| field.value.as_str()).collect();
+            assert!(text.iter().any(|value| value.contains(short)), "{full}: {text:?}");
+            assert!(!text.iter().any(|value| value.contains(surname)), "{full}: {text:?}");
+        }
     }
 
     #[test]
