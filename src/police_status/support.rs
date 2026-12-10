@@ -155,6 +155,7 @@ fn stage(tokens: &[&str]) -> &'static str {
         tokens,
         &[
             &["on", "scene"],
+            &["onscene"],
             &["have", "arrived"],
             &["has", "arrived"],
             &["now", "here"],
@@ -165,11 +166,13 @@ fn stage(tokens: &[&str]) -> &'static str {
         tokens,
         &[
             &["en", "route"],
+            &["enroute"],
             &["inbound"],
             &["incoming"],
             &["coming", "in"],
             &["headed"],
             &["heading"],
+            &["head"],
             &["on", "the", "move"],
             &["on", "the", "way"],
             &["on", "their", "way"],
@@ -181,17 +184,29 @@ fn stage(tokens: &[&str]) -> &'static str {
     } else if any_phrase(
         tokens,
         &[
+            &["dispatch"],
             &["dispatching"],
             &["dispatched"],
             &["sending"],
             &["being", "sent"],
             &["being", "deployed"],
+            &["deploy"],
             &["deploying"],
             &["deployed"],
         ],
     ) {
         "dispatched"
-    } else if any_word(tokens, &["requesting", "requested", "needed", "required"]) {
+    } else if any_word(
+        tokens,
+        &[
+            "request",
+            "requesting",
+            "requested",
+            "need",
+            "needed",
+            "required",
+        ],
+    ) {
         "requested"
     } else if any_phrase(
         tokens,
@@ -242,6 +257,7 @@ pub(super) fn support_update(rules: &BTreeSet<&str>, line: &str) -> Option<Fact>
             &tokens,
             &[
                 &["being", "implemented"],
+                &["being", "stopped"],
                 &["being", "set"],
                 &["are", "stopping"],
                 &["in", "progress"],
@@ -324,6 +340,32 @@ pub(super) fn requested(context: &str) -> Option<Fact> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_dispatch_or_request_word_still_names_the_stage() {
+        // Upstream's patterns accept the bare verb, not only its inflections.
+        let rules: BTreeSet<&str> = ["dispatch: swat units to location"].into_iter().collect();
+        let dispatch = support_update(&rules, "Dispatch SWAT.").unwrap();
+        assert_eq!(dispatch.values["stage"], "dispatched");
+        let deploy = support_update(&rules, "SWAT deploy now.").unwrap();
+        assert_eq!(deploy.values["stage"], "dispatched");
+        let request = support_update(&rules, "I request SWAT.").unwrap();
+        assert_eq!(request.values["stage"], "requested");
+        let need = support_update(&rules, "We need SWAT.").unwrap();
+        assert_eq!(need.values["stage"], "requested");
+        // A hyphenated or closed form reads the same as the spaced one.
+        let closed = support_update(&rules, "SWAT is onscene.").unwrap();
+        assert_eq!(closed.values["stage"], "on_scene");
+        let hyphen = support_update(&rules, "SWAT is en-route.").unwrap();
+        assert_eq!(hyphen.values["stage"], "en_route");
+    }
+
+    #[test]
+    fn a_roadblock_being_stopped_counts_as_in_progress() {
+        let rules: BTreeSet<&str> = ["dispatch: roadblock on street"].into_iter().collect();
+        let stopping = support_update(&rules, "A roadblock is being stopped up ahead.").unwrap();
+        assert_eq!(stopping.values["stage"], "deploying");
+    }
 
     #[test]
     fn one_spelling_per_unit_so_a_variant_cannot_add_a_row() {
