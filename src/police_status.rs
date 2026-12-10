@@ -1394,11 +1394,24 @@ impl Intelligence {
         } else {
             String::new()
         };
+        // A vehicle row describes one car, so its clock is the oldest part it
+        // shows. Upstream keeps a stamp per component for this reason: a later
+        // line that only names the paint must not make the car look new.
+        let observed_at = if key.target == "mobility" {
+            for name in ["model", "vehicleClass", "colorKey", "modifier", "era"] {
+                if fact.values.get(name).is_some_and(|value| !value.is_empty()) {
+                    values.insert(format!("{name}UpdatedAt"), onset.to_string());
+                }
+            }
+            mobility_clock(&values, onset)
+        } else {
+            onset
+        };
         self.fields.insert(
             key,
             KnownField {
                 values,
-                observed_at: onset,
+                observed_at,
                 source,
             },
         );
@@ -1802,6 +1815,33 @@ fn age_seconds(now: f64, time: f64) -> u32 {
     let seconds = (now - time).max(0.0) as u32;
     let step = if seconds >= 60 { 60 } else { 5 };
     seconds / step * step
+}
+
+/// The clock of a vehicle row: the oldest part it currently displays.
+///
+/// A car is named by its model, and the paint, modifier and era refine it. The
+/// row is as old as the oldest of those, so a supplement cannot make an older
+/// description look freshly confirmed.
+fn mobility_clock(values: &BTreeMap<String, String>, fallback: f64) -> f64 {
+    let stamp = |name: &str| {
+        values
+            .get(&format!("{name}UpdatedAt"))
+            .and_then(|value| value.parse::<f64>().ok())
+    };
+    let label = if values.get("model").is_some_and(|value| !value.is_empty()) {
+        "model"
+    } else {
+        "vehicleClass"
+    };
+    let mut clock = stamp(label).unwrap_or(fallback);
+    for name in ["colorKey", "modifier", "era"] {
+        if values.get(name).is_some_and(|value| !value.is_empty()) {
+            if let Some(time) = stamp(name) {
+                clock = clock.min(time);
+            }
+        }
+    }
+    clock
 }
 
 fn garment_type(values: &BTreeMap<String, String>) -> &str {
@@ -2826,6 +2866,47 @@ mod tests {
         assert!(value.contains("红色"), "{value}");
         // The old model belongs to the previous car, so it must not carry over.
         assert!(!value.contains("骏马"), "the old car stayed: {value}");
+    }
+
+    #[test]
+    fn a_supplement_does_not_make_the_row_look_newer() {
+        // The model was reported at 10 s and the paint at 20 s. The row describes
+        // one vehicle, so its clock is when the vehicle was first described, not
+        // when the last detail arrived.
+        let first = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect in a Gauntlet.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect automobile description"}],
+                "parameters":[
+                    {"slot_name":"a automobile model","value_en":"Gauntlet","value_zh":"骏马",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let second = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"The vehicle is black.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect automobile description"}],
+                "parameters":[
+                    {"slot_name":"a color","value_en":"black","value_zh":"黑色",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&first), 10.0, 10.0);
+        status.apply(report_of(&second), 20.0, 20.0);
+        let card = status.card(21.0).unwrap();
+        let age = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .and_then(|field| field.age);
+        assert_eq!(age, Some(10), "row clock should follow the oldest part");
     }
 
     #[test]
