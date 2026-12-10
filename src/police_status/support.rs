@@ -284,7 +284,9 @@ pub(super) fn mobility_rule(rules: &BTreeSet<&str>, line: &str) -> Option<Fact> 
     }
     Some(Fact {
         target: "mobility".into(),
-        operation: "replace".into(),
+        // A mode on its own refines the row. `changed_vehicle` replaces the row
+        // when the mode or model actually differs, and `newVehicle` forces it.
+        operation: "set".into(),
         values,
     })
 }
@@ -477,7 +479,9 @@ mod tests {
             let rules: BTreeSet<&str> = [rule].into_iter().collect();
             let fact = mobility_rule(&rules, "Anything at all.").unwrap();
             assert_eq!(fact.values["mode"], mode, "{rule}");
-            assert_eq!(fact.operation, "replace");
+            // A mode refines the row; the field logic replaces it when the mode
+            // actually differs, and `on foot` always starts a fresh row.
+            assert_eq!(fact.operation, "set");
         }
     }
 

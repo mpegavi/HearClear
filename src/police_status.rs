@@ -1289,6 +1289,7 @@ impl Intelligence {
 
         let changed_vehicle = key.target == "mobility"
             && (fact.operation == "replace"
+                || fact.value("newVehicle") == "true"
                 || matches!(fact.value("mode"), "foot" | "on_foot")
                 || previous.is_some_and(|old| {
                     old.observed_at < onset && {
@@ -2780,6 +2781,93 @@ mod tests {
             .fields
             .iter()
             .all(|field| field.kind != CardFieldKind::Location)));
+    }
+
+    #[test]
+    fn a_new_vehicle_replaces_the_previous_one() {
+        let first = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect in a Gauntlet.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect automobile description"}],
+                "parameters":[
+                    {"slot_name":"a automobile model","value_en":"Gauntlet","value_zh":"骏马",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let second = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                // The new car is only described by its paint, so nothing else in
+                // the line says it is a different vehicle.
+                "utterance_en":"Suspect left in a new vehicle: it is red.",
+                "grammar_expansions":[{
+                    "native_rule_name":"commentary: update - found suspect in a new vehicle"
+                }],
+                "parameters":[
+                    {"slot_name":"a color","value_en":"red","value_zh":"红色",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&first), 10.0, 10.0);
+        status.apply(report_of(&second), 12.0, 12.0);
+        let card = status.card(13.0).unwrap();
+        let value = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .map(|field| field.value.as_str())
+            .unwrap_or_default();
+        assert!(value.contains("红色"), "{value}");
+        // The old model belongs to the previous car, so it must not carry over.
+        assert!(!value.contains("骏马"), "the old car stayed: {value}");
+    }
+
+    #[test]
+    fn a_colour_only_update_keeps_the_known_model() {
+        // The model was reported first; a later line that only names the paint
+        // must not erase it.
+        let first = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect in a Gauntlet.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect automobile description"}],
+                "parameters":[
+                    {"slot_name":"a automobile model","value_en":"Gauntlet","value_zh":"骏马",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let second = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"The vehicle is black.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect automobile description"}],
+                "parameters":[
+                    {"slot_name":"a color","value_en":"black","value_zh":"黑色",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&first), 10.0, 10.0);
+        status.apply(report_of(&second), 12.0, 12.0);
+        let card = status.card(13.0).unwrap();
+        let value = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .map(|field| field.value.as_str())
+            .unwrap_or_default();
+        assert!(value.contains("黑色"), "{value}");
+        assert!(value.contains("骏马"), "model was lost: {value}");
     }
 
     #[test]

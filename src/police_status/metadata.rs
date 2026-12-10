@@ -494,6 +494,8 @@ pub(super) fn native_vehicle(confirmed: &Value, rules: &BTreeSet<&str>) -> Optio
     }
     (!values.is_empty()).then(|| Fact {
         target: "mobility".into(),
+        // The caller merges this into the movement fact, whose operation decides
+        // whether the row is refined or replaced, so this one is not used.
         operation: "replace".into(),
         values,
     })
