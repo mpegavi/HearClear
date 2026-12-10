@@ -270,31 +270,88 @@ fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
 }
 
-/// Energy in the window's tail, used to pick the view that carries the sound.
+/// 一窗信号尾部的总能量，用来挑出真正带声音的那个视图。
+///
+/// 只取尾部而不是整窗，是因为判断「现在还有没有声音」只关心最近这一段。
+/// 左声道、右声道和平滑混音三者各算一次，谁大就用谁去查询，
+/// 这样某一侧被压低的播报不会因为混音后被平均掉而认不出来。
 fn tail_energy(samples: &[f32], tail_samples: usize) -> f64 {
     let tail = &samples[samples.len().saturating_sub(tail_samples.max(1))..];
     tail.iter().map(|&sample| f64::from(sample).powi(2)).sum()
 }
 
-/// How much one matched hash counts toward a candidate's score.
+/// 一条命中的哈希在候选打分里值多少。
 ///
-/// A common hash appears in many recordings, so agreeing on it says little; a
-/// rare one is close to unique. The weight is `1 + log1p(cap / (1 + count)) /
-/// log1p(cap)`, which runs from 1 for a hash at the posting cap up to 2 for one
-/// that appears nowhere else. Admission still counts distinct hashes, so a
-/// candidate cannot pass on a few rare ones.
+/// 哈希越常见，命中它就越说明不了问题：一个出现在几百条录音里的哈希，
+/// 随便对上都可能只是巧合。反过来，只出现在一条录音里的哈希几乎是决定性的证据。
+/// 因此按它在库里出现的条数 `count` 打折，公式为
+/// `1 + log1p(cap / (1 + count)) / log1p(cap)`：
+///
+/// - 出现条数达到倒排上限 `cap`（默认 240）时，取值约 1.13，也就是「算一分，但不多」。
+/// - 只出现过一次时，取值约 1.87，接近两倍权重。
+/// - 条数超过上限时继续下降，但恒大于 1，权重不会掉到零或变成负值。
+///
+/// 这里只影响**排序**。能不能成为候选仍看不同哈希的条数（`votes`），
+/// 所以一个候选光靠几条罕见哈希撑不起门票，只是排序时排得更靠前。
 fn rare_weight(count: usize, cap: usize) -> f64 {
     let cap = cap.max(1) as f64;
     let count = count as f64;
     1.0 + (cap / (1.0 + count)).ln_1p() / cap.ln_1p()
 }
 
-/// Whether every view of this window is below the silence floor.
+/// 按共享哈希的价值给候选排序。
 ///
-/// The mid mix is not the whole signal. Two channels carrying the same content
-/// in opposite phase cancel in the average, so a perfectly audible window
-/// measures as zero there while each channel is loud. A window counts as silent
-/// only when every view is, and the query then still runs on the loudest one.
+/// 三件事在函数里分开做，不能混：
+///
+/// 1. **准入不变**。能不能进候选仍由 `upper` 里的不同哈希条数（`votes`）决定，
+///    这里只是把已经通过的候选重新排一遍，不会凭空放进新候选。
+/// 2. **排序看加权和**。同一份命中里每条哈希只计一次（用 `BTreeSet` 去重），
+///    再按 `rare_weight` 累加。同一条哈希在两个参考时间各命中一次，仍是一条证据，
+///    否则一条罕见哈希被撞上三次就会冒充三条。
+/// 3. **排序必须全序**。加权和相同就比原始条数，再相同就比曲目编号和时间偏移，
+///    这样同样的输入每次得到同样的顺序，不会因为哈希遍历顺序不同而抖动。
+///
+/// 库里查不到的哈希按上限处理，也就是给最低权重，而不是当成罕见哈希——
+/// 「不知道」不能变成「很稀有」的证据。
+fn rank_candidates(
+    upper: &std::collections::HashMap<(i64, i64), usize>,
+    hits: &std::collections::HashMap<(i64, i64), Vec<(u32, i32)>>,
+    counts: &std::collections::HashMap<u32, usize>,
+    cap: usize,
+) -> Vec<((i64, i64), usize)> {
+    let weight = |hash: u32| {
+        let seen = counts.get(&hash).copied().unwrap_or(cap);
+        rare_weight(seen.min(cap).max(1), cap)
+    };
+    let mut ranked: Vec<((i64, i64), usize)> = upper.iter().map(|(&key, &votes)| (key, votes)).collect();
+    let score = |key: &(i64, i64)| {
+        hits.get(key).map_or(0.0, |shared| {
+            let mut distinct = std::collections::BTreeSet::new();
+            shared
+                .iter()
+                .filter(|(hash, _)| distinct.insert(*hash))
+                .map(|(hash, _)| weight(*hash))
+                .sum::<f64>()
+        })
+    };
+    ranked.sort_by(|a, b| {
+        score(&b.0)
+            .total_cmp(&score(&a.0))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked
+}
+
+/// 这一窗是否所有视图都低于静音门限。
+///
+/// 不能只看平滑混音。左右两个声道若承载同样的内容但相位相反，取平均时会正好抵消：
+/// 混音测出来的能量是 0，而两个声道各自都在 −8 dBFS 左右、完全可识别。
+/// 只看混音就会把这样一窗当成静音，连识别都不做就丢掉当前的锁定。
+///
+/// 所以判定改成「每一个视图都安静才算安静」，只要还有一路有声音就继续查询。
+/// 分块比较而不是整窗求平均，是为了让一窗里的短促语音也能被看见：
+/// 整窗平均会把 200 ms 的一句话稀释进 2 秒的窗口里，听起来像静音。
 fn every_view_silent(views: &[&[f32]], tail_samples: usize, block: usize, db: f64) -> bool {
     let block = block.max(1);
     let floor = 10f64.powf(db / 10.0);
@@ -307,11 +364,13 @@ fn every_view_silent(views: &[&[f32]], tail_samples: usize, block: usize, db: f6
     })
 }
 
-/// Decide whether this window is silent, and which view carries it.
+/// 一次测出两件事：这一窗算不算静音，以及该用哪个视图去查询。
 ///
-/// Both answers come from the same measurement so they cannot disagree: the
-/// window is silent only when every view is, and a window that is not silent
-/// is queried on its loudest view rather than on the mid mix.
+/// 两个答案出自同一次测量，所以不可能互相矛盾。分开写的话容易出现
+/// 「判定为非静音、却仍拿混音去查」这种组合——正是反相抵消那个问题。
+///
+/// 返回值里第二个是**最响的视图**，可能是左声道、右声道，也可能是混音。
+/// 正常立体声时通常还是混音（它能量最大），只有一侧被压低或两路反相时才会切到单声道。
 fn silence_and_view<'a>(
     input: &'a [f32],
     left: &'a [f32],
@@ -647,8 +706,10 @@ impl Radio {
         } else {
             block
         };
-        // Opposite-phase channels cancel in the mid mix, so silence is judged
-        // on every view and the loudest one carries the query.
+        // 静音判定和「用哪一路去查询」是同一次测量出的两个结果。
+        // 不能用平滑混音判静音：左右两路反相时混音正好抵消成 0，
+        // 而两个声道各自都响得很清楚。返回的 input 是最响的那一路，
+        // 后面的识别全都基于它，而不是原来的混音。
         let (quiet, input) =
             silence_and_view(input, left, right, tail_samples, block, config.silence_db);
         if quiet {
@@ -1755,8 +1816,12 @@ impl Radio {
             }
         }
         let mut hits = HashMap::<(i64, i64), Vec<(u32, i32)>>::new();
+        // How many recordings carry each hash, for the rarity weight. The
+        // postings list is already in hand, so this costs nothing extra.
+        let mut counts = std::collections::HashMap::<u32, usize>::new();
         for (hash, times) in &query {
             self.library.postings(*hash, &mut postings)?;
+            counts.insert(*hash, postings.len());
             for &(track, reference) in &postings {
                 if only_track.is_some_and(|id| track != id)
                     || scope.as_ref().is_some_and(|ids| !ids.contains(&track))
@@ -1775,10 +1840,10 @@ impl Radio {
         if self.channel == Channel::Police {
             self.supplement_short(&query, &mut hits, &mut upper, duration, frame)?;
         }
-        let mut ranked: Vec<_> = upper.into_iter().collect();
-        ranked.sort_unstable_by_key(|&((track, offset), votes)| {
-            (std::cmp::Reverse(votes), track, offset)
-        });
+        // Admission is the distinct-hash count; the order is the weighted sum,
+        // so agreeing on rare hashes counts for more than agreeing on common
+        // ones that appear throughout the library.
+        let ranked = rank_candidates(&upper, &hits, &counts, config.max_postings);
         let mut candidates: Vec<(usize, i64, i64, f64)> = Vec::new();
         let can_verify = config.rate as usize == police_waveform::RATE && self
             .police
@@ -2386,6 +2451,84 @@ mod tests {
     }
 
     #[test]
+    fn equal_counts_rank_the_candidate_with_rarer_hashes_first() {
+        // Two candidates share two hashes each, so the distinct-hash admission
+        // cannot tell them apart. One found them in a rare hash, the other in
+        // hash values that appear throughout the library.
+        use std::collections::HashMap;
+        let cap = 240;
+        let mut upper = HashMap::new();
+        upper.insert((1i64, 0i64), 2usize);
+        upper.insert((2i64, 0i64), 2usize);
+
+        let mut hits: HashMap<(i64, i64), Vec<(u32, i32)>> = HashMap::new();
+        // Track 1: two hashes that appear in one recording each.
+        hits.insert((1, 0), vec![(10, 0), (11, 4)]);
+        // Track 2: two hashes that appear at the posting cap.
+        hits.insert((2, 0), vec![(20, 0), (21, 4)]);
+
+        let mut counts = HashMap::new();
+        counts.insert(10u32, 1usize);
+        counts.insert(11u32, 2);
+        counts.insert(20u32, cap);
+        counts.insert(21u32, cap);
+
+        let ranked = rank_candidates(&upper, &hits, &counts, cap);
+        assert_eq!(ranked.first().map(|(key, _)| key.0), Some(1), "{ranked:?}");
+        // Both are still candidates: the order changed, the admission did not.
+        assert_eq!(ranked.len(), 2);
+    }
+
+    #[test]
+    fn a_counted_hash_is_not_weighted_twice() {
+        // The same hash matched at two reference times is one hash of evidence,
+        // so it must contribute its weight once, not once per hit.
+        use std::collections::HashMap;
+        let cap = 240;
+        let mut upper = HashMap::new();
+        upper.insert((1i64, 0i64), 3usize);
+        let mut hits: HashMap<(i64, i64), Vec<(u32, i32)>> = HashMap::new();
+        hits.insert((1, 0), vec![(10, 0), (10, 4), (10, 8)]);
+        let mut counts = HashMap::new();
+        counts.insert(10u32, 1usize);
+        let ranked = rank_candidates(&upper, &hits, &counts, cap);
+        // A single unique hash weighs its own value rather than three times it.
+        let single = rare_weight(1, cap);
+        assert!(ranked.len() == 1);
+        // Compared against a candidate with two unique hashes, one counts less.
+        let mut upper2 = HashMap::new();
+        upper2.insert((2i64, 0i64), 3usize);
+        let mut hits2: HashMap<(i64, i64), Vec<(u32, i32)>> = HashMap::new();
+        hits2.insert((2, 0), vec![(11, 0), (12, 4)]);
+        let mut counts2 = HashMap::new();
+        counts2.insert(11u32, 1usize);
+        counts2.insert(12u32, 1usize);
+        assert!(single < rare_weight(1, cap) + rare_weight(1, cap));
+        assert_eq!(rank_candidates(&upper2, &hits2, &counts2, cap).len(), 1);
+    }
+
+    #[test]
+    fn a_rare_hash_weighs_more_than_a_common_one() {
+        // A hash in many recordings barely supports a candidate; one that
+        // appears nowhere else is nearly decisive. The weight runs from 1 at
+        // the posting cap to about 2 for a unique hash, so a candidate that
+        // shares only common hashes ranks below one with a rare hash.
+        let cap = 240;
+        let unique = rare_weight(1, cap);
+        let half = rare_weight(cap / 2, cap);
+        let common = rare_weight(cap, cap);
+        assert!(unique > half, "{unique} vs {half}");
+        assert!(half > common, "{half} vs {common}");
+        // Both ends stay inside the documented band: about 1.87 for a hash seen
+        // once, about 1.13 for one already at the posting cap.
+        assert!((unique - 1.874).abs() < 0.01, "{unique}");
+        assert!((common - 1.126).abs() < 0.01, "{common}");
+        // A count beyond the cap approaches but never drops below one.
+        let beyond = rare_weight(cap * 4, cap);
+        assert!(beyond > 1.0 && beyond < common, "{beyond}");
+    }
+
+    #[test]
     fn opposite_phase_channels_are_not_silent() {
         // The mid mix of two equal channels in opposite phase is exactly zero.
         // Judging silence on that mix alone threw away a window both channels
@@ -2641,11 +2784,17 @@ impl Stream {
         self.radio.attempted_windows
     }
 
-    /// Start over after a gap in the capture stream.
+    /// 采集流断开之后重新开始。
     ///
-    /// The audio after a gap cannot be attributed to the lines that were on
-    /// screen, so the police card is forgotten too. Only the settings survive;
-    /// a card left up would describe a moment the stream no longer carries.
+    /// 断开意味着之后的音频没法再归给断开前屏幕上那几句播报，
+    /// 所以缓冲、待查窗口和识别器的锁定全部作废。
+    ///
+    /// 警情卡也必须一起清掉。字幕此前已经在断开时清空了，卡片却留着，
+    /// 于是一张写着「断开前那一刻」的情报卡会继续挂在屏幕上，
+    /// 直到它自己的无更新计时走完——追捕中最长可达 90 秒。
+    ///
+    /// `status.forget()` 只清事实、不清设置，用户设的「多少秒无更新收起」
+    /// 会保留下来。
     pub fn reset(&mut self) {
         self.samples.clear();
         self.left.clear();

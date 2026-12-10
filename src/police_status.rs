@@ -1116,11 +1116,25 @@ impl Status {
         f64::from(self.idle_seconds.unwrap_or(DEFAULT_POLICE_IDLE_SECONDS))
     }
 
-    /// Forget every fact after a stream gap.
+    /// 采集流断开之后，把卡片上的一切事实忘掉。
     ///
-    /// A gap means the audio after it cannot be attributed to the lines that
-    /// were on screen, so the card starts over. The idle timeout is a setting
-    /// and stays; the wanted level is re-read on the next report.
+    /// 断开的含义是：之后的音频没法再归到断开前屏幕上那几句播报上。
+    /// 字幕那边早就这么做了，卡片原先却留着，最坏情况要等到追捕中 90 秒的
+    /// 无更新计时走完才消失——这段时间里卡上写的是断开前那一刻的情报。
+    ///
+    /// 逐个字段清掉的原因：
+    ///
+    /// - `recent` / `reports`：去重记录和可重放的报告窗口，留着会让断线前的声音
+    ///   在断线后被当成「已经见过」，也可能让它们重新参与重放。
+    /// - `checkpoint` / `checkpoint_at`：已经结算的旧事实快照，是上面重放的起点。
+    /// - `facts`：当前显示的事实本体。
+    /// - `last_activity`：没有新情报时用来撑一句「收到警频通报」的时间。
+    /// - `pursuit_boundary`：追捕结束的时间线，属于上一段音频。
+    /// - `support_until`：支援条的续时期限，同样对应已经作废的字幕。
+    /// - `wanted_stars`：星级是每帧重读的，清掉让下一份报告重新写入。
+    ///
+    /// **`idle_seconds` 故意不清**：那是用户设置，不是情报。清掉会悄悄把
+    /// 「追捕中多少秒无更新收起」重置回默认值。
     pub fn forget(&mut self) {
         self.recent.clear();
         self.reports.clear();
