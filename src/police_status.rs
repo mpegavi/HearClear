@@ -637,11 +637,9 @@ impl Report {
             }
             _ => {}
         }
-        if rule.starts_with("commentary: update found suspect in a new look ")
-            || rule.starts_with("dispatch: singular suspect description")
-        {
-            self.facts.extend(metadata::native_clothing(confirmed));
-        }
+        // 衣着槽位本身已经过核验（`verified_slots` 会过滤），所以按槽位取就够，
+        // 不需要再按规则名放行。只认两个规则名会漏掉真实库里大量带衣着槽位的播报。
+        self.facts.extend(metadata::native_clothing(confirmed));
     }
 }
 
@@ -2650,6 +2648,49 @@ fn alert_text<'a>(value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_description_update_reaches_the_card_from_its_slots() {
+        // 真实库里 55,968 条 `commentary: updated suspect description part 2`
+        // 只带衣着槽位、没有已审效果，走的是按槽位提取那条路。
+        // 早先只放行两个规则名，这批记录一条都不产出：
+        // 一句话明明在讲「条纹背心和长裤」，卡片上却什么也没有。
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"They are now wearing a striped tanktop and pants.",
+                "grammar_expansions":[
+                    {"native_rule_name":"commentary: updated suspect description part 2"}
+                ],
+                "parameters":[
+                    {"slot_name":"a clothing colors","value_en":"striped","value_zh":"条纹的",
+                     "value_basis":"verified_original_grammar_expansion"},
+                    {"slot_name":"clothing top type","value_en":"tanktop","value_zh":"背心",
+                     "value_basis":"verified_original_grammar_expansion"},
+                    {"slot_name":"clothing bottom type","value_en":"pants","value_zh":"长裤",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let rows: Vec<_> = status
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .filter(|field| field.kind == CardFieldKind::Clothing)
+            .map(|field| field.value)
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("背心")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("长裤")), "{rows:?}");
+        // 颜色只跟着它紧挨着的那件，不会串到长裤上。
+        let top = rows.iter().find(|row| row.contains("背心")).expect("the top");
+        assert!(top.contains("条纹的"), "{top}");
+        let bottom = rows.iter().find(|row| row.contains("长裤")).expect("the bottom");
+        assert!(!bottom.contains("条纹的"), "{bottom}");
+    }
 
     #[test]
     fn a_garment_is_not_described_twice() {
