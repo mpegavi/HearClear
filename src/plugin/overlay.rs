@@ -129,6 +129,7 @@ struct CaptionWindow {
     police_broadcasts: Vec<FeedEntry>,
     broadcast_slide: Option<BroadcastSlide>,
     broadcast_heights: Vec<i32>,
+    broadcast_parts: Vec<(String, usize)>,
     broadcast_pages: Vec<usize>,
     broadcast_paginated: bool,
     card: Option<PoliceCard>,
@@ -190,6 +191,7 @@ impl CaptionWindow {
             police_broadcasts: Vec::new(),
             broadcast_slide: None,
             broadcast_heights: Vec::new(),
+            broadcast_parts: Vec::new(),
             broadcast_pages: Vec::new(),
             broadcast_paginated: false,
             card: None,
@@ -367,15 +369,29 @@ impl CaptionWindow {
                 });
             }
         }
+        // A message that had to be split shares its reading time across its
+        // pages, so a long line is not rushed by a fixed interval. The split is
+        // matched by audio id, so a new line cannot inherit an old line's pages.
         let pages: Vec<_> = broadcasts
             .iter()
-            .map(|entry| {
-                (now.saturating_duration_since(entry.arrived_at).as_millis() / 3_500) as usize
+            .enumerate()
+            .map(|(index, entry)| {
+                let id = &entry.broadcast.caption.audio_id;
+                let parts = self
+                    .broadcast_parts
+                    .get(index)
+                    .filter(|(known, _)| known == id)
+                    .map_or(1, |(_, parts)| (*parts).max(1));
+                let reading = crate::police_feed::reading_seconds(&entry.broadcast.caption);
+                let page_ms = crate::police_feed::page_seconds(reading, parts) * 1000.0;
+                let elapsed = now.saturating_duration_since(entry.arrived_at).as_millis() as f64;
+                (elapsed / page_ms) as usize
             })
             .collect();
         let mut paginated = self.broadcast_paginated;
         let advance = paginated && pages != self.broadcast_pages;
         let mut drawn_heights = Vec::new();
+        let mut drawn_parts = Vec::new();
         self.render(
             panel.filter(|_| !broadcasts.is_empty()),
             font_family,
@@ -385,14 +401,18 @@ impl CaptionWindow {
                     .iter()
                     .zip(pages.iter().copied())
                     .map(|(entry, page)| (&entry.broadcast.caption, page));
-                let (paged, heights) =
+                let (paged, heights, parts) =
                     draw_broadcasts(surface, style, lines, display, grow, leave_gap);
                 paginated = paged;
                 drawn_heights = heights;
+                drawn_parts = parts;
             },
         );
         if !drawn_heights.is_empty() {
             self.broadcast_heights = drawn_heights;
+        }
+        if !drawn_parts.is_empty() {
+            self.broadcast_parts = drawn_parts;
         }
         self.broadcast_pages = pages;
         self.broadcast_paginated = paginated && !broadcasts.is_empty() && panel.is_some();
@@ -1122,17 +1142,20 @@ fn draw_broadcasts<'a>(
     display: Display,
     grow: f64,
     leave: Option<(usize, i32)>,
-) -> (bool, Vec<i32>) {
+) -> (bool, Vec<i32>, Vec<(String, usize)>) {
     let height = surface.size()[1];
     let gap = (style.font_size / 3).max(4).min((height / 8).max(1));
     let top_edge = style.top_inset.unwrap_or(gap).max(3).min(height / 4);
     let bottom_edge = height - gap;
     let available = (bottom_edge - top_edge).max(0);
     let mut paginated = false;
+    let mut part_counts = Vec::new();
     let rows: Vec<_> = broadcasts
         .into_iter()
         .filter_map(|(caption, page)| {
             let mut parts = BroadcastRow::fit(surface, caption, display, style, available);
+            // Recorded by audio id so a later line cannot inherit the split.
+            part_counts.push((caption.audio_id.clone(), parts.len().max(1)));
             if parts.is_empty() {
                 return None;
             }
@@ -1143,6 +1166,13 @@ fn draw_broadcasts<'a>(
         .collect();
     let count = complete_rows(rows.iter().map(BroadcastRow::height), available, gap);
     let heights: Vec<i32> = rows.iter().map(BroadcastRow::height).collect();
+    // A region shorter than one whole line would otherwise show nothing even
+    // though a line is being spoken. Keep the newest one and clip it instead.
+    let count = if count == 0 && !rows.is_empty() && available > 0 {
+        1
+    } else {
+        count
+    };
     // The newest line grows up from the bottom edge. Older lines sit on top of
     // whatever height it has reached, so they only move as it opens.
     let mut bottom = bottom_edge;
@@ -1172,7 +1202,7 @@ fn draw_broadcasts<'a>(
         };
         bottom = top - spacing;
     }
-    (paginated, heights)
+    (paginated, heights, part_counts)
 }
 
 struct BroadcastRow {
@@ -2026,7 +2056,7 @@ fn draw_sample(
                     sample_caption("地面单位正在接近。", "Ground unit approaching.", "officer");
                 let third = sample_caption("空中单位已抵达搜索区。", "Air unit over the search area.", "heli");
                 let broadcasts = [third, second, first];
-                draw_broadcasts(
+                let _ = draw_broadcasts(
                     surface,
                     panel,
                     broadcasts.iter().map(|caption| (caption, 0)),

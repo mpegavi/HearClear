@@ -67,7 +67,7 @@ pub(crate) fn observe(feed: &mut VecDeque<FeedEntry>, broadcast: Option<Broadcas
 /// A short line spoken slowly needs longer than its text suggests, so the
 /// voice's own length plus two seconds sets a floor under the reading time.
 /// Upstream applies the same floor before its reveal allowance.
-fn reading_seconds(caption: &crate::radio::Caption) -> f64 {
+pub(crate) fn reading_seconds(caption: &crate::radio::Caption) -> f64 {
     let text = if caption.cue.translation.trim().is_empty() {
         caption.cue.source.as_str()
     } else {
@@ -77,6 +77,14 @@ fn reading_seconds(caption: &crate::radio::Caption) -> f64 {
     let reading = (2.5 + chars / 4.0).clamp(4.0, 60.0);
     let voice = (caption.cue.end - caption.cue.start).max(0.0) + 2.0;
     reading.max(voice).min(60.0)
+}
+
+/// How long each page of a split message stays up.
+///
+/// A message that had to be split gets its whole reading time shared evenly, so
+/// the pages of a long line are not rushed by a fixed interval.
+pub(crate) fn page_seconds(reading: f64, parts: usize) -> f64 {
+    (reading / parts.max(1) as f64).max(1.2)
 }
 
 pub(crate) fn complete_rows(
@@ -215,6 +223,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             [10.0, 9.5]
         );
+    }
+
+    #[test]
+    fn a_split_message_gives_each_page_an_equal_share() {
+        // Ten seconds of reading split over four pages is 2.5 s each, not a
+        // fixed interval that would rush the later pages.
+        assert!((page_seconds(10.0, 4) - 2.5).abs() < 1e-9);
+        assert!((page_seconds(10.0, 1) - 10.0).abs() < 1e-9);
+        // A very short page still gets a readable floor.
+        assert!((page_seconds(4.0, 8) - 1.2).abs() < 1e-9);
+        // A zero part count cannot divide by zero.
+        assert!((page_seconds(6.0, 0) - 6.0).abs() < 1e-9);
     }
 
     #[test]

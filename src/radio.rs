@@ -255,6 +255,15 @@ fn music_warmup(warmup: f64, interval: f64) -> f64 {
     warmup.min(1.0).max(interval)
 }
 
+/// How long a speech channel keeps its clock without new evidence.
+///
+/// One extra query interval, so the next phrase can confirm against the locked
+/// recording instead of searching the whole library again. Upstream's
+/// `BroadcastSpeechTracker` coasts the same way.
+fn speech_coast(coast: f64, interval: f64) -> f64 {
+    coast + interval
+}
+
 struct Police {
     bank: Option<Bank>,
     spectral: Option<crate::spectral::Bank>,
@@ -580,7 +589,7 @@ impl Radio {
                 // A predicted reply is only held while sound continues. Silence
                 // ends it; the window is spent and cannot be predicted again.
                 self.bridge = None;
-                let memory = config.coast + config.interval;
+                let memory = self.speech_coast();
                 if self
                     .locked
                     .is_some_and(|locked| time - locked.observed_at > memory)
@@ -660,7 +669,13 @@ impl Radio {
             a.track == b.track
                 && (a.position_at(b.observed_at) - b.position).abs() <= config.track_error
         };
-        let coast = if self.channel == Channel::Music { self.music_coast() } else { config.coast };
+        let coast = if self.channel == Channel::Music {
+            self.music_coast()
+        } else if matches!(self.channel, Channel::Radio | Channel::Npc) {
+            self.speech_coast()
+        } else {
+            config.coast
+        };
         if let Some(mut matched) = matched {
             if let Some(old) = self.locked {
                 let predicted = old.position_at(time);
@@ -1998,7 +2013,14 @@ impl Radio {
             .max(self.last_caption_position.unwrap_or(0.0));
         self.last_caption_position = Some(position);
         let target = position + lead;
-        if time - locked.observed_at > self.library.config.coast {
+        let coast = if self.channel == Channel::Music {
+            self.music_coast()
+        } else if matches!(self.channel, Channel::Radio | Channel::Npc) {
+            self.speech_coast()
+        } else {
+            self.library.config.coast
+        };
+        if time - locked.observed_at > coast {
             self.locked = None;
             self.shown = None;
             return None;
@@ -2057,6 +2079,14 @@ impl Radio {
             show_neighbors,
             progress,
         })
+    }
+
+    /// How long a speech channel keeps its clock without new evidence.
+    ///
+    /// The display and the matcher must use one value, or the caption clock
+    /// discards the lock before the matcher can use it.
+    fn speech_coast(&self) -> f64 {
+        speech_coast(self.library.config.coast, self.library.config.interval)
     }
 
     fn music_coast(&self) -> f64 {
@@ -2226,6 +2256,17 @@ mod tests {
         assert_eq!(second.map(|matched| matched.track), Some(9));
         // The result is consumed once.
         assert!(mailbox.poll(10.0, 0.6).is_none());
+    }
+
+    #[test]
+    fn a_speech_channel_coasts_one_extra_interval() {
+        // Radio and NPC keep the locked recording long enough for one more
+        // query, so the next phrase can confirm locally.
+        assert_eq!(speech_coast(0.8, 0.5), 1.3);
+        assert_eq!(speech_coast(1.2, 0.25), 1.45);
+        // The shipped pack values.
+        let config = EngineConfig::default();
+        assert!((speech_coast(config.coast, config.interval) - 1.3).abs() < 1e-9);
     }
 
     #[test]
