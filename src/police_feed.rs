@@ -203,6 +203,39 @@ mod tests {
     }
 
     #[test]
+    fn the_plugin_surface_compiles_here_too() {
+        // `plugin/mod.rs` 整体是 cfg(windows)，这台机器编译不到它。
+        // 这里把那边对 `Feed` 用到的每一种操作都在能编译的地方走一遍：
+        // Hud 派生出来的 Clone 和 Default、reset、observe、iter、下标和 len。
+        // 这些一旦不成立，Windows 上就会编译失败，而这里先会失败。
+        let mut hud_like = Feed::default();
+        let copy = hud_like.clone();
+        assert!(copy.is_empty(), "Default 出来的队列应当是空的");
+
+        let now = Instant::now();
+        observe(&mut hud_like, Some(broadcast("a", 1.0)), now);
+        // 渲染端按 show_until 过滤，再把结果收成 Vec。
+        let shown: Vec<FeedEntry> = hud_like
+            .iter()
+            .filter(|entry| now < entry.show_until)
+            .take(usize::from(MAX_POLICE_RECENT_LINES))
+            .cloned()
+            .collect();
+        assert_eq!(shown.len(), 1);
+        // 另一处只问「有没有还在屏上的」。
+        assert!(hud_like.iter().any(|entry| now < entry.show_until));
+        assert_eq!(hud_like.len(), 1);
+        assert_eq!(hud_like[0].broadcast.caption.audio_id, "a");
+
+        // 断开和换偏移都走 reset，两个方向都不能留痕迹。
+        hud_like.reset();
+        assert!(hud_like.is_empty());
+        // 重置之后同一句可以重新进来，说明退场表确实被清了。
+        observe(&mut hud_like, Some(broadcast("a", 1.0)), now + Duration::from_secs(1));
+        assert_eq!(hud_like.len(), 1);
+    }
+
+    #[test]
     fn a_displaced_long_line_cannot_return_before_its_deadline() {
         // 长播报被 12 条短播报挤下屏幕，但它的停留期限还远没有到。
         // 短播报过期后队列空了，这时长播报又被同一段音频报上来——
