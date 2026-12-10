@@ -270,6 +270,57 @@ fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
 }
 
+/// Energy in the window's tail, used to pick the view that carries the sound.
+fn tail_energy(samples: &[f32], tail_samples: usize) -> f64 {
+    let tail = &samples[samples.len().saturating_sub(tail_samples.max(1))..];
+    tail.iter().map(|&sample| f64::from(sample).powi(2)).sum()
+}
+
+/// Whether every view of this window is below the silence floor.
+///
+/// The mid mix is not the whole signal. Two channels carrying the same content
+/// in opposite phase cancel in the average, so a perfectly audible window
+/// measures as zero there while each channel is loud. A window counts as silent
+/// only when every view is, and the query then still runs on the loudest one.
+fn every_view_silent(views: &[&[f32]], tail_samples: usize, block: usize, db: f64) -> bool {
+    let block = block.max(1);
+    let floor = 10f64.powf(db / 10.0);
+    views.iter().all(|samples| {
+        let tail = &samples[samples.len().saturating_sub(tail_samples.max(1))..];
+        tail.rchunks(block).all(|window| {
+            window.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>()
+                < floor * window.len() as f64
+        })
+    })
+}
+
+/// Decide whether this window is silent, and which view carries it.
+///
+/// Both answers come from the same measurement so they cannot disagree: the
+/// window is silent only when every view is, and a window that is not silent
+/// is queried on its loudest view rather than on the mid mix.
+fn silence_and_view<'a>(
+    input: &'a [f32],
+    left: &'a [f32],
+    right: &'a [f32],
+    tail_samples: usize,
+    block: usize,
+    db: f64,
+) -> (bool, &'a [f32]) {
+    let views: [&'a [f32]; 3] = [input, left, right];
+    let quiet = every_view_silent(&views, tail_samples, block, db);
+    let loudest = views
+        .into_iter()
+        .fold(input, |loudest, view| {
+            if tail_energy(view, tail_samples) > tail_energy(loudest, tail_samples) {
+                view
+            } else {
+                loudest
+            }
+        });
+    (quiet, loudest)
+}
+
 /// A caption clock that may be pulled back slightly, but not rewound.
 ///
 /// A late recognition can place the clock a little behind what is already
@@ -583,12 +634,10 @@ impl Radio {
         } else {
             block
         };
-        let tail = &input[input.len().saturating_sub(tail_samples)..];
-        let silence = 10f64.powf(config.silence_db / 10.0);
-        let quiet = tail.rchunks(block).all(|window| {
-            window.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>()
-                < silence * window.len() as f64
-        });
+        // Opposite-phase channels cancel in the mid mix, so silence is judged
+        // on every view and the loudest one carries the query.
+        let (quiet, input) =
+            silence_and_view(input, left, right, tail_samples, block, config.silence_db);
         if quiet {
             let since = *self.quiet_since.get_or_insert(time);
             self.pending = None;
@@ -2321,6 +2370,51 @@ mod tests {
         assert_eq!(caption_position(10.4, Some(10.0)), 10.4);
         // The first observation has nothing to compare against.
         assert_eq!(caption_position(3.0, None), 3.0);
+    }
+
+    #[test]
+    fn opposite_phase_channels_are_not_silent() {
+        // The mid mix of two equal channels in opposite phase is exactly zero.
+        // Judging silence on that mix alone threw away a window both channels
+        // carried clearly.
+        let rate = 16_000usize;
+        let tone: Vec<f32> = (0..rate)
+            .map(|index| {
+                let t = index as f64 / rate as f64;
+                (12_000.0 * (std::f64::consts::TAU * 440.0 * t).sin()) as f32 / 32_768.0
+            })
+            .collect();
+        let inverted: Vec<f32> = tone.iter().map(|sample| -sample).collect();
+        let mid: Vec<f32> = tone.iter().map(|_| 0.0).collect();
+        let block = rate / 8;
+        let views: [&[f32]; 3] = [&mid, &tone, &inverted];
+
+        // The mid view alone really is silent, which is what made the window
+        // vanish before.
+        assert!(every_view_silent(&[&mid], rate, block, -65.0));
+
+        // The decision the caller makes: audible, and queried on a channel that
+        // actually carries the sound rather than on the cancelled mid mix.
+        let (quiet, view) = silence_and_view(&mid, &tone, &inverted, rate, block, -65.0);
+        assert!(!quiet, "opposite-phase channels are audible");
+        assert!(
+            view == tone || view == inverted,
+            "the query must use a channel, not the cancelled mix"
+        );
+        assert!(tail_energy(view, rate) > 1.0);
+    }
+
+    #[test]
+    fn a_genuinely_quiet_window_is_still_silent_on_every_view() {
+        let rate = 16_000usize;
+        let quiet = vec![0.0f32; rate];
+        let tiny = vec![1.0e-5f32; rate];
+        let block = rate / 8;
+        let views: [&[f32]; 3] = [&quiet, &quiet, &quiet];
+        assert!(every_view_silent(&views, rate, block, -65.0));
+        // A view just under the floor does not make the window audible.
+        let views: [&[f32]; 3] = [&quiet, &tiny, &tiny];
+        assert!(every_view_silent(&views, rate, block, -65.0));
     }
 
     #[test]
