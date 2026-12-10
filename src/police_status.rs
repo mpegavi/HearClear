@@ -547,6 +547,18 @@ fn annotation_accepted(annotation: &Value) -> bool {    annotation["review_statu
         })
 }
 
+/// A native rule hash in comparable form: lowercase, without a `0x` prefix.
+///
+/// The archives store the same hash both ways, so comparing only the lowercase
+/// form would drop a rule that carries the prefix.
+fn rule_hash(value: &str) -> String {
+    let lower = value.trim().to_lowercase();
+    match lower.strip_prefix("0x") {
+        Some(stripped) => stripped.to_owned(),
+        None => lower,
+    }
+}
+
 /// Whether this document is one of the two native suspect-down calls.
 ///
 /// A document can carry several native associations, so every hash and name it
@@ -562,7 +574,7 @@ fn suspect_down(doc: &Value) -> bool {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|hash| hash.to_lowercase())
+        .map(rule_hash)
         .collect();
     let expansions: Vec<&Value> = confirmed["grammar_expansions"]
         .as_array()
@@ -573,7 +585,7 @@ fn suspect_down(doc: &Value) -> bool {
         expansions
             .iter()
             .filter_map(|rule| rule["native_rule_hash"].as_str())
-            .map(|hash| hash.to_lowercase()),
+            .map(rule_hash),
     );
     let names: BTreeSet<&str> = expansions
         .iter()
@@ -599,7 +611,7 @@ fn suspect_down(doc: &Value) -> bool {
         if refs.is_empty() || refs.iter().any(|parts| parts.len() != 4 || parts[0] != "native") {
             return false;
         }
-        hashes.extend(refs.iter().map(|parts| parts[2].to_lowercase()));
+        hashes.extend(refs.iter().map(|parts| rule_hash(parts[2])));
     }
     let known_hash = |hash: &String| SUSPECT_DOWN_HASHES.contains(&hash.as_str());
     let known_name = |name: &&str| SUSPECT_DOWN_NAMES.contains(name);
@@ -2724,6 +2736,23 @@ mod tests {
                     .as_ref()
                     .is_some_and(|subject| subject.label == "嫌疑人 A")));
         assert!(card.fields.iter().any(|field| field.value == "北区"));
+    }
+
+    #[test]
+    fn a_prefixed_or_uppercase_rule_hash_still_identifies_the_call() {
+        // The archives store the same hash with and without a 0x prefix.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "native_rule_hashes":["0x42F6722A"],
+                "grammar_expansions":[{
+                    "native_rule_hash":"0x6FF3AB17",
+                    "native_rule_name":"dispatch: final suspect down"
+                }]
+            }
+        });
+        assert_eq!(report_of(&document).terminal, Some("追捕已结束"));
     }
 
     #[test]
