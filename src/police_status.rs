@@ -568,6 +568,9 @@ impl Report {
             "visual_lost"
         } else if rule.starts_with("dispatch: crime ") {
             "reported"
+        } else if rule == "dispatch: response to arrival robbery in progress" {
+            // Officers are on their way to a crime that is still happening.
+            "responding"
         } else {
             ""
         };
@@ -2927,6 +2930,31 @@ mod tests {
             .find(|field| field.kind == CardFieldKind::Event)
             .expect("the alert");
         assert_eq!(alert.value, "单个空中单位暂不可用");
+    }
+
+    #[test]
+    fn a_robbery_in_progress_is_a_response_not_a_report() {
+        // Upstream gives this rule the "responding" phase: officers are on
+        // their way to a crime that is still happening. HearClear has the
+        // same phase word but nothing wrote it, so the card said the generic
+        // "收到报警" instead of saying units are responding.
+        //
+        // Upstream's other half of this pair, an alarm call, becomes a lost
+        // sighting there. That is not copied: nobody has seen the suspect yet,
+        // so "警方跟丢目标" would claim a loss that never happened.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Robbery in progress.",
+                "grammar_expansions":[
+                    {"native_rule_name":"dispatch: response to arrival robbery in progress"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        assert_eq!(status.card(11.0).unwrap().heading, "正在响应");
     }
 
     #[test]
