@@ -1017,6 +1017,28 @@ fn switch_allowed(
     hashes(&distinct).len() >= need && ends(&distinct).len() >= 2 && !reused
 }
 
+/// Whether the recent tail of a candidate is real speech, not just room tone.
+///
+/// The thresholds come from upstream's NPC admission: at least six distinct
+/// hashes in the fresh tail, at least three independent endings, coverage of
+/// the query's fresh pairs, a minimum span, and an ending close to now. A
+/// short line with two coincidental hits is not enough to show.
+#[derive(Clone, Copy, Debug)]
+struct NpcQuality {
+    hashes: usize,
+    ends: usize,
+    coverage: f64,
+    span: f64,
+    age: f64,
+}
+
+impl NpcQuality {
+    fn accepted(&self) -> bool {
+        self.hashes >= 6 && self.ends >= 3 && self.coverage >= 0.10 && self.span >= 0.12
+            && self.age <= 0.20
+    }
+}
+
 fn npc_audible(samples: &[f32], rate: u32, continuing: bool) -> bool {
     let threshold = if continuing { -48.0 } else { -42.0 };
     let width = (0.02 * f64::from(rate)).round().max(1.0) as usize;
@@ -1444,6 +1466,25 @@ impl Radio {
             landmark_tail
         };
         let verify_votes = config.min_votes.saturating_sub(2).max(config.min_votes.min(6));
+        // Upstream's NPC admission measures coverage against the query's own
+        // recent pairs, so count them once instead of per candidate.
+        let npc = self.channel == Channel::Npc;
+        let recent_total: usize = if npc {
+            let cutoff = duration - 0.6;
+            query
+                .iter()
+                .flat_map(|(hash, offsets)| {
+                    let end = (hash & 63) as i32;
+                    offsets
+                        .iter()
+                        .map(move |offset| offset + end)
+                        .filter(move |endpoint| f64::from(*endpoint) * frame >= cutoff)
+                })
+                .count()
+                .max(1)
+        } else {
+            1
+        };
         for ((track, shift), votes) in ranked {
             if votes < config.min_votes / 2
                 || (candidates.len() == limit && votes <= candidates[limit - 1].0)
@@ -1467,6 +1508,10 @@ impl Radio {
             let mut fresh = HashSet::new();
             let mut first = i32::MAX;
             let mut last = i32::MIN;
+            let mut recent_hashes = HashSet::new();
+            let mut recent_ends = HashSet::new();
+            let mut recent_span = (i32::MAX, i32::MIN);
+            let mut recent_pairs = HashSet::new();
             for delta in shift - 1..=shift + 1 {
                 for &(hash, offset) in hits.get(&(track, delta)).into_iter().flatten() {
                     first = first.min(offset);
@@ -1477,10 +1522,38 @@ impl Radio {
                     if f64::from(endpoint) * frame >= duration - fresh_window {
                         fresh.insert(endpoint);
                     }
+                    // Upstream's NPC admission looks at the last 0.6 s only.
+                    if npc && f64::from(endpoint) * frame >= duration - 0.6 {
+                        recent_hashes.insert(hash);
+                        recent_ends.insert(endpoint);
+                        recent_span.0 = recent_span.0.min(endpoint);
+                        recent_span.1 = recent_span.1.max(endpoint);
+                        recent_pairs.insert((hash, offset));
+                    }
                 }
             }
             if fresh.len() < 2 || f64::from(last - first) * frame < 0.22 {
                 continue;
+            }
+            if npc {
+                let quality = NpcQuality {
+                    hashes: recent_hashes.len(),
+                    ends: recent_ends.len(),
+                    coverage: recent_pairs.len() as f64 / recent_total as f64,
+                    span: if recent_ends.is_empty() {
+                        0.0
+                    } else {
+                        f64::from(recent_span.1 - recent_span.0) * frame
+                    },
+                    age: if recent_ends.is_empty() {
+                        duration
+                    } else {
+                        (duration - f64::from(recent_span.1) * frame).max(0.0)
+                    },
+                };
+                if !quality.accepted() {
+                    continue;
+                }
             }
             candidates.push((
                 hashes.len(),
@@ -1743,6 +1816,28 @@ fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npc_admission_needs_fresh_support_not_just_two_hits() {
+        let good = NpcQuality {
+            hashes: 6,
+            ends: 3,
+            coverage: 0.10,
+            span: 0.12,
+            age: 0.20,
+        };
+        assert!(good.accepted());
+        for weak in [
+            NpcQuality { hashes: 5, ..good },
+            NpcQuality { ends: 2, ..good },
+            NpcQuality { coverage: 0.09, ..good },
+            NpcQuality { span: 0.11, ..good },
+            // An ending older than the fresh window is not a live observation.
+            NpcQuality { age: 0.21, ..good },
+        ] {
+            assert!(!weak.accepted(), "{weak:?}");
+        }
+    }
 
     #[test]
     fn a_catalog_reply_needs_its_boundary_inside_the_window() {
