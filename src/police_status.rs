@@ -1429,6 +1429,15 @@ impl Intelligence {
                 key.detail = "plan".into();
             }
         }
+        // The alert is one fixed notice, not a stream of updates. Upstream keeps
+        // the time it first appeared, so repeating the same call does not
+        // restart its own clock.
+        let alert_at = match self.fields.get(&key) {
+            Some(old) if key.target == "majorEvent" && old.values.get("kind") == fact.values.get("kind") => {
+                old.observed_at
+            }
+            _ => onset,
+        };
         let previous = self.fields.get(&key);
         if previous.is_some_and(|old| {
             let value = |key: &str| old.values.get(key).map(String::as_str);
@@ -1568,7 +1577,9 @@ impl Intelligence {
         // A vehicle row describes one car, so its clock is the oldest part it
         // shows. Upstream keeps a stamp per component for this reason: a later
         // line that only names the paint must not make the car look new.
-        let observed_at = if key.target == "mobility" {
+        let observed_at = if key.target == "majorEvent" {
+            alert_at
+        } else if key.target == "mobility" {
             for name in ["model", "vehicleClass", "colorKey", "modifier", "era"] {
                 if fact.values.get(name).is_some_and(|value| !value.is_empty()) {
                     values.insert(format!("{name}UpdatedAt"), onset.to_string());
@@ -2789,6 +2800,37 @@ mod tests {
         assert!(text.iter().any(|line| line.contains("黑帽")), "{text:?}");
         assert!(text.iter().any(|line| line.contains("牛仔裤")), "{text:?}");
         assert!(!text.iter().any(|line| line.contains("夹克")), "{text:?}");
+    }
+
+    #[test]
+    fn a_repeated_alert_keeps_the_time_it_first_appeared() {
+        // Upstream: an ordinary update does not restart an alert that is
+        // already showing. The alert is a fixed notice, and re-stamping it
+        // would keep it on the card indefinitely.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"officer_down"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"officer_down"}}
+            ])),
+            13.0,
+            13.0,
+        );
+        let card = status.card(22.0).unwrap();
+        let alert = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Event)
+            .expect("the alert");
+        // Twelve seconds since it first appeared. A restamped alert would show
+        // nine, because the age column rounds down to five-second steps.
+        assert_eq!(alert.age, Some(10));
     }
 
     #[test]
