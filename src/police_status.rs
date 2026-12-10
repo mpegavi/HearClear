@@ -2134,7 +2134,7 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
         }
         (!fields.is_empty()).then(|| fields.join(" · "))
     };
-    let label = match key.target.as_str() {
+    match key.target.as_str() {
         "location" => {
             let place = value("place")
                 .or_else(|| value("placeLabelEn"))
@@ -2426,13 +2426,7 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 .join(" · "),
             );
         }
-        "majorEvent" => match value("kind")? {
-            "officer_down" => "警员倒地",
-            "officer_injured" => "警员受伤",
-            "officer_killed" => "警员阵亡",
-            "radio_report" | "unit_report" => value("label").unwrap_or("警情通报"),
-            _ => return None,
-        },
+        "majorEvent" => return alert_text(value),
         "wantedPhase" => {
             let phase = match value("state")? {
                 "reported" => "收到报警",
@@ -2445,20 +2439,48 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 _ => return None,
             };
             let level = wanted_stars(values);
-            return Some(level.map_or_else(|| phase.into(), |n| format!("{phase} · {n} 星")));
+            Some(level.map_or_else(|| phase.into(), |n| format!("{phase} · {n} 星")))
         }
         "visual" | "search" => {
             let label = action_label(&key.target, value("state")?);
             let detail = reported_action_detail(key, values);
-            return match (label, detail) {
+            match (label, detail) {
                 (Some(label), Some(detail)) => Some(format!("{label} · {detail}")),
                 (Some(label), None) | (None, Some(label)) => Some(label.into()),
                 (None, None) => None,
-            };
+            }
         }
+        _ => None,
+    }
+}
+
+/// The notice slot's text, with the hedge an unconfirmed report needs.
+///
+/// Upstream prefixes "疑似" unless the wording already hedges, so an
+/// unconfirmed report never reads as fact.
+fn alert_text<'a>(value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let label = match value("kind")? {
+        "officer_down" => "警员倒地",
+        "officer_injured" => "警员受伤",
+        "officer_killed" => "警员阵亡",
+        "radio_report" | "unit_report" => value("label").unwrap_or_default(),
         _ => return None,
     };
-    Some(label.into())
+    let label = if label.is_empty() {
+        "警情通报"
+    } else {
+        label
+    };
+    Some(
+        if value("evidenceCertainty") == Some("possible")
+            && !label.starts_with("疑似")
+            && !label.starts_with("可能")
+        {
+            format!("疑似{label}")
+        } else {
+            label.to_string()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2818,6 +2840,48 @@ mod tests {
         assert!(text.iter().any(|line| line.contains("黑帽")), "{text:?}");
         assert!(text.iter().any(|line| line.contains("牛仔裤")), "{text:?}");
         assert!(!text.iter().any(|line| line.contains("夹克")), "{text:?}");
+    }
+
+    #[test]
+    fn an_unconfirmed_notice_says_so_before_its_label() {
+        // Upstream prefixes an unconfirmed notice with "疑似" unless the label
+        // already hedges. Without it an unconfirmed report reads as fact.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"radio_report","label":"有人持械"},
+                 "qualifiers":{"certainty":"possible"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let alert = status
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Event)
+            .expect("the notice");
+        assert_eq!(alert.value, "疑似有人持械");
+
+        // A label that already hedges is not hedged twice.
+        let mut hedged = Status::default();
+        hedged.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"radio_report","label":"疑似有人持械"},
+                 "qualifiers":{"certainty":"possible"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let alert = hedged
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Event)
+            .expect("the notice");
+        assert_eq!(alert.value, "疑似有人持械");
     }
 
     #[test]
