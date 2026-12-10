@@ -652,7 +652,7 @@ const SUSPECT_DOWN_NAMES: [&str; 2] = [
     "dispatch: final suspect down",
 ];
 
-fn verified_status(doc: &Value) -> bool {
+pub(super) fn verified_status(doc: &Value) -> bool {
     matches!(
         doc["metadata_status"].as_str(),
         Some("verified_event" | "verified_speech_context" | "verified_grammar_no_event_id")
@@ -3077,6 +3077,52 @@ mod tests {
             .expect("the vehicle row");
         assert!(row.value.contains("可能"), "{}", row.value);
         assert!(row.value.contains("轿跑"), "{}", row.value);
+    }
+
+    #[test]
+    fn an_unverified_event_does_not_confirm_a_named_identity() {
+        // The rule title names the person, but only a verified document may say
+        // the identity is confirmed. A suspect-down check already requires the
+        // same status, and an unverified record must not put a badge on the card
+        // that the record itself cannot back.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"unverified",
+            "confirmed":{
+                "utterance_en":"Suspect known.",
+                "grammar_expansions":[
+                    {"native_rule_name":"dispatch: suspect known - jason duval"}
+                ]
+            },
+            "ui_annotation":{
+                "schema_version":2,
+                "review_status":"accepted",
+                "review_policy":"single_agent",
+                "reviewers":["reviewer"],
+                "ui_relevance":"update",
+                "effects":[],
+                "contextual_effects":[
+                    {"target":"appearance","values":{
+                        "subjectId":"jason_duval","identityConfirmed":true,"name":"杰森"
+                    },"qualifiers":{"time_scope":"current","certainty":"asserted"}}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let values: Vec<_> = status
+            .card(11.0)
+            .map(|card| {
+                card.fields
+                    .into_iter()
+                    .map(|field| field.value)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            !values.iter().any(|value| value.contains("身份已确认")),
+            "{values:?}"
+        );
     }
 
     #[test]

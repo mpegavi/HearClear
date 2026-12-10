@@ -21,8 +21,15 @@ const NATIVE_NAMED_IDENTITIES: [(&str, &str); 4] = [
 /// The reviewed identity is stored in `contextual_effects`, which normally needs
 /// a review ref to reach the card. For these events the rule title already is
 /// the identity, so the contextual entry is promoted when the whole document
-/// agrees on one subject.
+/// agrees on one subject and the record itself was verified.
+///
+/// The verification check is not decoration: an unverified record would put a
+/// confirmed-identity badge on the card on the strength of a rule title alone,
+/// which is the same reason a suspect-down call requires a verified status.
 fn named_identity<'a>(doc: &'a Value, annotation: &'a Value) -> Option<&'a Value> {
+    if !super::verified_status(doc) {
+        return None;
+    }
     let confirmed = &doc["confirmed"];
     let subjects: BTreeSet<&str> = ["events", "grammar_expansions"]
         .into_iter()
