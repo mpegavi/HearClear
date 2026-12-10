@@ -1553,6 +1553,17 @@ impl Intelligence {
                 }
             }
             mobility_clock(&values, onset)
+        } else if key.target == "clothing" {
+            // One garment is one item, like one car: its clock is the older of
+            // the type and the colour that describes it. Upstream stamps each
+            // part this way, so naming the paint of a jacket reported a minute
+            // ago does not restart the row's clock.
+            for name in ["type", "colorKey"] {
+                if fact.values.get(name).is_some_and(|value| !value.is_empty()) {
+                    values.insert(format!("{name}UpdatedAt"), onset.to_string());
+                }
+            }
+            garment_clock(&values, onset)
         } else {
             onset
         };
@@ -2002,6 +2013,24 @@ fn mobility_clock(values: &BTreeMap<String, String>, fallback: f64) -> f64 {
         }
     }
     clock
+}
+
+/// The clock of one garment row: this report, or the paint it still shows.
+///
+/// Upstream stamps a part with `min(stamp, colorUpdatedAt)`. Repeating a jacket
+/// without naming its colour therefore keeps the colour's own time, and the row
+/// does not look freshly confirmed. This matches it, so a restatement cannot
+/// make an old description look new.
+fn garment_clock(values: &BTreeMap<String, String>, onset: f64) -> f64 {
+    if values.get("colorKey").is_some_and(|value| !value.is_empty()) {
+        if let Some(time) = values
+            .get("colorKeyUpdatedAt")
+            .and_then(|value| value.parse::<f64>().ok())
+        {
+            return onset.min(time);
+        }
+    }
+    onset
 }
 
 fn garment_type(values: &BTreeMap<String, String>) -> &str {
@@ -2701,6 +2730,72 @@ mod tests {
         assert_eq!(line("高个子").age, Some(10));
         assert_eq!(line("白衬衫").age, Some(10));
         assert_eq!(line("黑帽").age, Some(5));
+    }
+
+    #[test]
+    fn restating_a_garment_does_not_refresh_the_colour_reported_earlier() {
+        // Upstream stamps a clothing part with the older of its type and its
+        // colour, so a later line that only repeats the type does not make the
+        // colour look newly confirmed. The vehicle row already works this way.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket","colorLabel":"红色","colorKey":"red"}}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket"}}}}
+            ])),
+            16.0,
+            16.0,
+        );
+        let card = status.card(17.0).unwrap();
+        let top = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Clothing)
+            .expect("the jacket row");
+        // The colour is still shown, at the age it was reported.
+        assert!(top.value.contains("红色"), "{}", top.value);
+        // Seven seconds since the colour was reported, not zero.
+        assert!(top.age.is_some_and(|age| age >= 5), "{:?}", top.age);
+    }
+
+    #[test]
+    fn a_colour_supplement_still_refines_the_garment_row() {
+        // The clock above must not cost the detail: a later line that only
+        // names the paint still adds it to the jacket already on the card.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket"}}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"colorLabel":"灰色","colorKey":"grey"}}}}
+            ])),
+            13.0,
+            13.0,
+        );
+        let card = status.card(20.0).unwrap();
+        let top = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Clothing)
+            .expect("the jacket row");
+        assert!(top.value.contains("灰色"), "{}", top.value);
+        assert!(top.value.contains("夹克"), "{}", top.value);
+        // The paint was named at 13, so the row keeps that time instead of
+        // looking one second old. The clock rounds to five-second steps.
+        assert_eq!(top.age, Some(5));
+        // Adding the paint still refines the row rather than adding a second one.
+        assert_eq!(card.fields.len(), 1);
     }
 
     #[test]
