@@ -413,6 +413,9 @@ impl Report {
         if let Some(fact) = support::requested(context) {
             self.facts.push(fact);
         }
+        if let Some(fact) = support::mobility_rule(rules, confirmed["utterance_en"].as_str().unwrap_or_default()) {
+            self.facts.push(fact);
+        }
         if rules.len() > 1 {
             return;
         }
@@ -504,9 +507,6 @@ impl Report {
                         ("identityConfirmed", "true"),
                     ],
                 );
-            }
-            "dispatch: suspect on foot" | "commentary: suspect on foot" => {
-                add("mobility", "replace", &[("mode", "foot")]);
             }
             _ => {}
         }

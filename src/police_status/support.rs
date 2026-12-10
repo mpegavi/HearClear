@@ -223,6 +223,72 @@ fn stage(tokens: &[&str]) -> &'static str {
     }
 }
 
+/// Movement reported by a verified rule, with the rule's own wording as the check.
+///
+/// A rule title alone is ambiguous for vehicles: "suspect automobile description"
+/// and "suspect on foot" both describe movement, but only the second names a mode.
+/// The vehicle classes are taken from the rule name, which upstream does the same
+/// way, while a rule that only says "abandoned vehicle" depends on the line.
+pub(super) fn mobility_rule(rules: &BTreeSet<&str>, line: &str) -> Option<Fact> {
+    let has = |name: &str| rules.contains(name);
+    let text = line.replace('\u{2019}', "'").to_lowercase();
+    let tokens = words(&text);
+    // An explicit fragment in the rule name is the clearest source of a mode.
+    let named = [
+        ("on foot", "foot"),
+        ("on motorcycle", "motorcycle"),
+        ("on bicycle", "bicycle"),
+        ("in aircraft", "aircraft"),
+        ("in boat", "boat"),
+    ]
+    .into_iter()
+    .find(|(fragment, _)| {
+        has(&format!("dispatch: suspect {fragment}"))
+            || has(&format!("commentary: suspect {fragment}"))
+    })
+    .map(|(_, mode)| mode);
+    // A vehicle description implies a car unless a fragment said otherwise.
+    let described = rules.iter().any(|rule| {
+        rule.starts_with("dispatch: suspect automobile description")
+            || rule.starts_with("commentary: update - found suspect in a new vehicle")
+            || matches!(
+                *rule,
+                "dispatch: heat reminder suspect last seen driving"
+                    | "dispatch: suspect driving a special vehicle"
+                    | "dispatch: suspect in a special vehicle"
+                    | "commentary: suspect heading in a vehicle"
+                    | "commentary: suspect heading in a road vehicle"
+            )
+    });
+    let mode = if has("dispatch: suspect abandoned vehicle") {
+        // Stepping out of a car is only "on foot" when the line says so. Without
+        // that, no mode is written at all: claiming "on foot" would be a guess,
+        // and an empty row would replace a vehicle the suspect may still be near.
+        if phrase(&tokens, &["on", "foot"]) {
+            "foot"
+        } else {
+            return None;
+        }
+    } else {
+        named.or(described.then_some("car"))?
+    };
+    // A newly reported mode replaces the previous one: the suspect is no longer
+    // in the vehicle they were in before.
+    let mut values = BTreeMap::new();
+    values.insert("mode".into(), mode.to_string());
+    if rules
+        .iter()
+        .any(|rule| rule.starts_with("commentary: update - found suspect in a new vehicle"))
+    {
+        values.insert("newVehicle".into(), "true".into());
+    }
+    Some(Fact {
+        target: "mobility".into(),
+        operation: "replace".into(),
+        values,
+    })
+}
+
 fn deployment(unit: &str, stage: &str, label: &str) -> Fact {
     let mut values = BTreeMap::new();
     values.insert("unit".into(), canonical_unit(unit).to_string());
@@ -396,6 +462,57 @@ mod tests {
             .collect();
         let military = support_update(&army, "Military reinforcements are en route.").unwrap();
         assert_eq!(military.values["unit"], "军方支援");
+    }
+
+    #[test]
+    fn every_named_mode_reaches_the_card() {
+        for (rule, mode) in [
+            ("dispatch: suspect on foot", "foot"),
+            ("dispatch: suspect on motorcycle", "motorcycle"),
+            ("dispatch: suspect on bicycle", "bicycle"),
+            ("dispatch: suspect in aircraft", "aircraft"),
+            ("dispatch: suspect in boat", "boat"),
+            ("commentary: suspect on foot", "foot"),
+        ] {
+            let rules: BTreeSet<&str> = [rule].into_iter().collect();
+            let fact = mobility_rule(&rules, "Anything at all.").unwrap();
+            assert_eq!(fact.values["mode"], mode, "{rule}");
+            assert_eq!(fact.operation, "replace");
+        }
+    }
+
+    #[test]
+    fn a_vehicle_description_names_a_car_and_marks_a_new_one() {
+        let rules: BTreeSet<&str> =
+            ["commentary: update - found suspect in a new vehicle"].into_iter().collect();
+        let fact = mobility_rule(&rules, "Suspect is in a blue sedan.").unwrap();
+        assert_eq!(fact.values["mode"], "car");
+        assert_eq!(fact.values["newVehicle"], "true");
+
+        let plain: BTreeSet<&str> = ["dispatch: suspect automobile description"]
+            .into_iter()
+            .collect();
+        let fact = mobility_rule(&plain, "Suspect driving.").unwrap();
+        assert_eq!(fact.values["mode"], "car");
+        assert!(!fact.values.contains_key("newVehicle"));
+    }
+
+    #[test]
+    fn an_abandoned_vehicle_needs_the_line_to_say_on_foot() {
+        let rules: BTreeSet<&str> = ["dispatch: suspect abandoned vehicle"]
+            .into_iter()
+            .collect();
+        let left = mobility_rule(&rules, "Suspect abandoned the vehicle and is on foot.").unwrap();
+        assert_eq!(left.values["mode"], "foot");
+        // Without that, nothing is claimed: guessing "on foot" would be wrong,
+        // and an empty row would displace a vehicle that may still be in use.
+        assert!(mobility_rule(&rules, "Suspect abandoned the vehicle.").is_none());
+    }
+
+    #[test]
+    fn a_rule_that_says_nothing_about_movement_writes_no_fact() {
+        let rules: BTreeSet<&str> = ["dispatch: officer down"].into_iter().collect();
+        assert!(mobility_rule(&rules, "Officer down.").is_none());
     }
 
     #[test]
