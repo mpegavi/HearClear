@@ -680,9 +680,13 @@ fn facts_from_effect(item: &Value, doc: &Value, slots: &[&Value]) -> Vec<Fact> {
         .as_str()
         .or_else(|| item["subject"].as_str())
         .unwrap_or_default();
+    // The card describes the suspect. Every scope upstream lists here is
+    // someone else, so their looks, clothing, vehicle, and sighting are not the
+    // suspect's. A missing one puts a SWAT vest on the wanted person.
     let other_actor = matches!(
         subject_scope,
         "police"
+            | "police_unit"
             | "officer"
             | "support_unit"
             | "bystander"
@@ -691,12 +695,17 @@ fn facts_from_effect(item: &Value, doc: &Value, slots: &[&Value]) -> Vec<Fact> {
             | "speaker_officer"
             | "speaker_unit"
             | "addressed_units"
+            | "addressed_police_units"
             | "responding_police_units"
             | "all_police_units"
             | "pursuit_units"
             | "canine"
+            | "canine_unit"
+            | "swat_officers"
+            | "rappel_officers"
             | "ems"
             | "fire_department"
+            | "emergency_response"
     ) || ["police_", "officer_", "support_"]
         .iter()
         .any(|prefix| subject_scope.starts_with(prefix));

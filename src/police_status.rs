@@ -2659,6 +2659,44 @@ mod tests {
     }
 
     #[test]
+    fn a_description_of_the_police_never_becomes_the_suspect_description() {
+        // The card describes the suspect. Upstream lists every scope that is
+        // someone else -- the responding officers, SWAT, the canine handler,
+        // EMS -- and refuses their looks, clothing, and vehicle.
+        for scope in [
+            "police_unit",
+            "canine_unit",
+            "swat_officers",
+            "rappel_officers",
+            "emergency_response",
+            "addressed_police_units",
+        ] {
+            let mut status = Status::default();
+            status.apply(
+                reviewed(json!([
+                    {"target":"clothing","qualifiers":{"subject_scope":scope},
+                     "values":{"subjectId":"unattributed","parts":{"top":{"type":"战术背心"}}}},
+                    {"target":"appearance","qualifiers":{"subject_scope":scope},
+                     "values":{"subjectId":"unattributed","attributes":{"build":{"description":"壮实"}}}},
+                    {"target":"mobility","qualifiers":{"subject_scope":scope},
+                     "values":{"mode":"car","model":"巡逻车"}}
+                ])),
+                10.0,
+                10.0,
+            );
+            assert!(
+                status.card(11.0).is_none_or(|card| card.fields.is_empty()),
+                "{scope} wrote {:?}",
+                status.card(11.0).map(|card| card
+                    .fields
+                    .iter()
+                    .map(|field| field.value.clone())
+                    .collect::<Vec<_>>())
+            );
+        }
+    }
+
+    #[test]
     fn a_partial_fleet_report_does_not_speak_for_the_whole_unit() {
         // A disabled aircraft is one unit, not the whole air fleet. Upstream
         // marks these so the line cannot be read as a fleet-wide change.
