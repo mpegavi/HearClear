@@ -241,6 +241,14 @@ fn bridge_begin(boundary: f64, time: f64, window: f64, rate: f64) -> Option<usiz
     Some((start * rate).round() as usize)
 }
 
+/// Startup wait before the first music query.
+///
+/// Upstream starts collecting music matches after one second while keeping the
+/// pack's interval, so this only shortens how long a song waits to be seen.
+fn music_warmup(warmup: f64, interval: f64) -> f64 {
+    warmup.min(1.0).max(interval)
+}
+
 struct Police {
     bank: Option<Bank>,
     spectral: Option<crate::spectral::Bank>,
@@ -425,7 +433,7 @@ impl Radio {
         let config = &self.library.config;
         let frames = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
         let (warmup, retry) = if self.channel == Channel::Music {
-            (config.warmup, config.interval)
+            (music_warmup(config.warmup, config.interval), config.interval)
         } else {
             (config.warmup.min(0.85), config.interval.min(0.30))
         };
@@ -1837,6 +1845,16 @@ mod tests {
         ] {
             assert!(!weak.accepted(), "{weak:?}");
         }
+    }
+
+    #[test]
+    fn music_starts_querying_after_one_second_but_keeps_the_pack_interval() {
+        // The shipped pack warms up for 1.5 s; music only waits one second.
+        assert_eq!(music_warmup(1.5, 0.5), 1.0);
+        // A pack with a slower interval is never queried before that interval.
+        assert_eq!(music_warmup(1.5, 2.0), 2.0);
+        // A pack that already warms up sooner keeps its own value.
+        assert_eq!(music_warmup(0.8, 0.5), 0.8);
     }
 
     #[test]
