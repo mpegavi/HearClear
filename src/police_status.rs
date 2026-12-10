@@ -1509,6 +1509,9 @@ impl Intelligence {
             return None;
         }
         let search_heading = self.search_heading(now, life, hold);
+        // The heat label needs the whole card, not one field: a name, a
+        // description, a garment or a described vehicle all count as detail.
+        let traits = traits_known(&self.fields);
         let entries: Vec<_> = self
             .fields
             .iter()
@@ -1517,14 +1520,24 @@ impl Intelligence {
                     && support_line_open(key, value, now, support_until)
             })
             .filter_map(|(key, field)| {
-                let text = field_text(key, &field.values)?;
-                let text = if key.target == "visual"
+                let mut text = field_text(key, &field.values)?;
+                if key.target == "wantedPhase" && field.value("state") == "heat" {
+                    text = format!(
+                        "区域警戒 · {}",
+                        if traits {
+                            "已掌握目标特征"
+                        } else {
+                            "目标特征未知"
+                        }
+                    );
+                    if let Some(stars) = wanted_stars(&field.values) {
+                        text = format!("{text} · {stars} 星");
+                    }
+                } else if key.target == "visual"
                     || (key.target == "wantedPhase" && field.value("state") == "visual_lost")
                 {
-                    visual_age_label(&text, now, field.observed_at)
-                } else {
-                    text
-                };
+                    text = visual_age_label(&text, now, field.observed_at);
+                }
                 Some((key, field, text))
             })
             .collect();
@@ -1760,6 +1773,35 @@ fn garment_type(values: &BTreeMap<String, String>) -> &str {
         .or_else(|| values.get("type"))
         .map(String::as_str)
         .unwrap_or_default()
+}
+
+/// Whether the card already holds identifying detail about the suspects.
+///
+/// Upstream derives this from the whole status rather than from one field: a
+/// name, a description, a marking, a garment, or a described vehicle all count.
+/// A suspect at six stars is excluded because that entry is the wanted level,
+/// not a description.
+fn traits_known(fields: &BTreeMap<FieldKey, KnownField>) -> bool {
+    let reliable = |field: &KnownField| field.value("evidenceCertainty") != "possible";
+    fields.iter().any(|(key, field)| {
+        if !reliable(field) || key.subject == "suspect_c" {
+            return false;
+        }
+        match key.target.as_str() {
+            "suspects" => field.value("state") == "identified",
+            "appearance" => ["description", "marking", "known", "identityConfirmed"]
+                .into_iter()
+                .any(|name| !field.value(name).is_empty()),
+            "clothing" => !field.value("description").is_empty() || !field.value("type").is_empty(),
+            "mobility" => {
+                !matches!(field.value("mode"), "foot" | "on_foot")
+                    && ["model", "vehicleClass", "colorKey"]
+                        .into_iter()
+                        .any(|name| !field.value(name).is_empty())
+            }
+            _ => false,
+        }
+    })
 }
 
 fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<String> {
@@ -2066,11 +2108,9 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 "responding" => "正在响应",
                 "pursuit" => "正在追捕",
                 "visual_lost" => "警方跟丢目标",
-                "heat" => match value("traitsKnown") {
-                    Some("true") => "区域警戒 · 已掌握目标特征",
-                    Some("false") => "区域警戒 · 目标特征未知",
-                    _ => "区域警戒",
-                },
+                // The card substitutes the trait hint, which depends on the
+                // whole card rather than on this one fact.
+                "heat" => "区域警戒",
                 _ => return None,
             };
             let level = wanted_stars(values);
@@ -2412,6 +2452,51 @@ mod tests {
         assert_eq!(line("高个子").age, Some(10));
         assert_eq!(line("白衬衫").age, Some(10));
         assert_eq!(line("黑帽").age, Some(5));
+    }
+
+    #[test]
+    fn the_heat_label_says_whether_the_suspect_is_described() {
+        // The heat state is the card heading, not one of its lines.
+        let mut known = Status::default();
+        known.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat"}},
+                {"target":"appearance","values":{"subjectId":"first","identityConfirmed":true,"name":"杰森"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert_eq!(
+            known.card(12.0).unwrap().heading,
+            "区域警戒 · 已掌握目标特征"
+        );
+
+        // With no description at all, the label says so instead of guessing.
+        let mut unknown = Status::default();
+        unknown.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"heat"}}])),
+            10.0,
+            10.0,
+        );
+        assert_eq!(
+            unknown.card(12.0).unwrap().heading,
+            "区域警戒 · 目标特征未知"
+        );
+
+        // `possible` detail is not detail.
+        let mut possible = Status::default();
+        possible.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat"}},
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"},"qualifiers":{"certainty":"possible"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert_eq!(
+            possible.card(12.0).unwrap().heading,
+            "区域警戒 · 目标特征未知"
+        );
     }
 
     #[test]
