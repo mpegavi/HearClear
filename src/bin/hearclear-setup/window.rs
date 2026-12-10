@@ -5,7 +5,7 @@ use super::{
     resources::{self, Pack},
 };
 use hearclear::{
-    database_version::installed_version,
+    database_version::{installed_version, DatabaseVersion},
     radio::Channel,
     runtime_status::{ChannelStatus, Report},
     Channels, Result, Settings,
@@ -50,6 +50,7 @@ const CHECKED: usize = 1;
 const COMPACT_WINDOW: [i32; 2] = [580, 580];
 const POSITION_WINDOW: [i32; 2] = [880, 725];
 const CHANNEL_NAMES: [&str; Channel::ALL.len()] = ["电台与播客", "音乐歌词", "路人对白", "警频字幕与警情卡"];
+const CHANNEL_HINT: &str = "勾选设置默认开关。「游戏内状态」会跟随游戏内的快捷键刷新。";
 
 enum Update {
     Status(String),
@@ -101,6 +102,7 @@ struct SetupWindow {
     channel_live: [HWND; 4],
     channel_labels: [Option<ChannelStatus>; 4],
     channel_live_labels: [&'static str; 4],
+    channel_note: String,
     channel_labels_and_hint: [HWND; 5],
     steady_lyrics: HWND,
     next_status: Instant,
@@ -258,10 +260,7 @@ impl SetupWindow {
             "显示设置即时生效。更换目录或数据库语言后重启游戏。",
         )?;
 
-        let channel_hint = text(
-            [20, 62, 521, 38],
-            "勾选设置默认开关。「游戏内状态」会跟随游戏内的快捷键刷新。",
-        )?;
+        let channel_hint = text([20, 62, 521, 38], CHANNEL_HINT)?;
         let default_display_heading = text([20, 100, 137, 22], "默认开启")?;
         let channel_hotkey_heading = text([163, 100, 128, 22], "切换快捷键")?;
         let channel_status_heading = text([303, 100, 103, 22], "资源状态")?;
@@ -301,7 +300,7 @@ impl SetupWindow {
 
         let download_hint = text(
             [20, 62, 521, 42],
-            "下载后自动安装，重启游戏后加载。警频解包需要时间，建议预留 12 GB 空间。",
+            "下载后自动安装。游戏已打开时，关掉再打开该频道即可。警频解包需要时间，建议预留 12 GB 空间。",
         )?;
         let mut packs = [0; 4];
         for (index, pack) in Pack::ALL.into_iter().enumerate() {
@@ -354,6 +353,7 @@ impl SetupWindow {
             channel_live,
             channel_labels: [None; 4],
             channel_live_labels: [""; 4],
+            channel_note: CHANNEL_HINT.into(),
             channel_labels_and_hint: [
                 channel_hint,
                 default_display_heading,
@@ -594,7 +594,7 @@ impl SetupWindow {
                 set_text(
                     self.download_hint,
                     &format!(
-                        "{label}  {}\n安装完成后重启游戏。警频解包建议预留 12 GB。",
+                        "{label}  {}\n安装后，游戏里关掉再打开该频道即可。警频解包建议预留 12 GB。",
                         catalog.newest
                     ),
                 );
@@ -704,6 +704,52 @@ impl SetupWindow {
                 set_text(self.channel_live[index], display);
                 self.channel_live_labels[index] = display;
             }
+        }
+        let note = resources
+            .and_then(|report| {
+                report
+                    .details
+                    .iter()
+                    .enumerate()
+                    .find(|(index, detail)| {
+                        report.channels[*index] == ChannelStatus::Failed && !detail.is_empty()
+                    })
+                    .map(|(index, detail)| format!("{}：{detail}", CHANNEL_NAMES[index]))
+                    .or_else(|| {
+                        report.loaded.iter().enumerate().find_map(|(index, loaded)| {
+                            let loaded = loaded.parse::<DatabaseVersion>().ok()?;
+                            let installed =
+                                installed_version(&self.resource_dir, Channel::ALL[index])
+                                    .ok()
+                                    .flatten()?;
+                            (installed > loaded).then(|| {
+                                format!(
+                                    "{}有新版本。在游戏里关掉再打开该频道后加载。",
+                                    CHANNEL_NAMES[index]
+                                )
+                            })
+                        })
+                    })
+                    .or_else(|| {
+                        report.channels.iter().enumerate().find_map(|(index, status)| {
+                            (*status == ChannelStatus::Missing
+                                && installed_version(&self.resource_dir, Channel::ALL[index])
+                                    .ok()
+                                    .flatten()
+                                    .is_some())
+                            .then(|| {
+                                format!(
+                                    "{}已安装。在游戏里关掉再打开该频道后加载。",
+                                    CHANNEL_NAMES[index]
+                                )
+                            })
+                        })
+                    })
+            })
+            .unwrap_or_else(|| CHANNEL_HINT.to_string());
+        if self.channel_note != note {
+            set_text(self.channel_labels_and_hint[0], &note);
+            self.channel_note = note;
         }
     }
 

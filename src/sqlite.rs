@@ -35,6 +35,7 @@ extern "C" {
     ) -> c_int;
     fn sqlite3_column_int64(stmt: *mut c_void, column: c_int) -> i64;
     fn sqlite3_column_double(stmt: *mut c_void, column: c_int) -> f64;
+    fn sqlite3_column_blob(stmt: *mut c_void, column: c_int) -> *const c_void;
     fn sqlite3_column_text(stmt: *mut c_void, column: c_int) -> *const c_uchar;
     fn sqlite3_column_bytes(stmt: *mut c_void, column: c_int) -> c_int;
 }
@@ -122,6 +123,19 @@ impl Statement<'_> {
 
     pub fn real(&self, column: c_int) -> f64 {
         unsafe { sqlite3_column_double(self.stmt.as_ptr(), column) }
+    }
+
+    pub fn blob(&self, column: c_int) -> Vec<u8> {
+        let pointer = unsafe { sqlite3_column_blob(self.stmt.as_ptr(), column) };
+        if pointer.is_null() {
+            return Vec::new();
+        }
+        let length = unsafe { sqlite3_column_bytes(self.stmt.as_ptr(), column) };
+        if length <= 0 {
+            return Vec::new();
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, length as usize) };
+        bytes.to_vec()
     }
 
     pub fn text(&self, column: c_int) -> String {

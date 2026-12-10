@@ -1,6 +1,6 @@
 pub use crate::police_status::Card as PoliceCard;
 use crate::{
-    fingerprint::{resample, speech_band, Analyzer, HOP},
+    fingerprint::{shared_hashes, shared_resample, speech_band, Analyzer, HOP},
     library::Library,
     police_status::{Catalog, Status},
     police_waveform::{self, Bank},
@@ -11,10 +11,11 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
-    sync::Arc,
+    sync::{mpsc, Arc, Condvar, Mutex},
 };
 
-const MUSIC_MATCH_COAST: f64 = 1.75;
+const MUSIC_MATCH_COAST: f64 = 5.0;
+const MUSIC_SILENCE_HOLD: f64 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -189,18 +190,23 @@ pub struct Radio {
     last_caption_position: Option<f64>,
     shown: Option<Caption>,
     continuing: bool,
+    quiet_since: Option<f64>,
     attempted_windows: u64,
     police: Option<Police>,
+    discovery: Option<Discovery>,
 }
 
 struct Police {
     bank: Option<Bank>,
+    spectral: Option<crate::spectral::Bank>,
     catalog: Option<Catalog>,
+    reset_audio: Option<crate::police_reset::Detector>,
     status: Status,
     #[cfg(windows)]
     feed_onset: f64,
     notices: Vec<String>,
     waveform_error_reported: bool,
+    spectral_error_reported: bool,
     catalog_error_reported: bool,
 }
 
@@ -224,6 +230,45 @@ impl Police {
                 None
             }
         };
+        let spectral = match library.spectral_path.as_ref() {
+            None => None,
+            Some(path) => match (|| {
+                let (id, revision, signature) = library.waveform_binding()?;
+                let mut short = Vec::new();
+                for (&track, info) in &library.tracks {
+                    if info.duration > 0.0 && info.duration < crate::spectral::SHORT_SECONDS {
+                        short.push(u32::try_from(track).map_err(|_| "Spectral track id does not fit")?);
+                    }
+                }
+                short.sort_unstable();
+                crate::spectral::Bank::open(path, &id, &revision, &signature, &short)
+            })() {
+                Ok(bank) => {
+                    notices.push("Police spectral templates ready".into());
+                    Some(bank)
+                }
+                Err(error) => {
+                    notices.push(format!("Police spectral templates unavailable: {error}"));
+                    None
+                }
+            },
+        };
+        if let Some(notice) = &library.reference_notice {
+            notices.push(notice.clone());
+        }
+        let reset_audio = match library.police_reset_path.as_ref() {
+            None => None,
+            Some(path) => match crate::police_reset::Detector::load(path) {
+                Ok(detector) => {
+                    notices.push("Police reset stingers ready".into());
+                    Some(detector)
+                }
+                Err(error) => {
+                    notices.push(format!("Police reset stingers unavailable: {error}"));
+                    None
+                }
+            },
+        };
         let catalog = match (|| {
             let path = library
                 .police_metadata_path
@@ -242,12 +287,15 @@ impl Police {
         };
         Self {
             bank,
+            spectral,
             catalog,
+            reset_audio,
             status: Status::default(),
             #[cfg(windows)]
             feed_onset: 0.0,
             notices,
             waveform_error_reported: false,
+            spectral_error_reported: false,
             catalog_error_reported: false,
         }
     }
@@ -278,8 +326,22 @@ impl Radio {
     }
 
     pub fn open_channel(root: &Path, language: &str, channel: Channel) -> Result<Self> {
+        Self::open_with(root, language, channel, true)
+    }
+
+    /// Landmark search only. The player thread keeps the waveform banks and confirms proposals.
+    fn open_searcher(root: &Path, language: &str) -> Result<Self> {
+        Self::open_with(root, language, Channel::Police, false)
+    }
+
+    fn open_with(root: &Path, language: &str, channel: Channel, discover: bool) -> Result<Self> {
         let library = Library::open(root, language, channel)?;
-        let police = (channel == Channel::Police).then(|| Police::open(&library));
+        let police = (discover && channel == Channel::Police).then(|| Police::open(&library));
+        let discovery = if discover && channel == Channel::Police {
+            Some(Discovery::spawn(root, language)?)
+        } else {
+            None
+        };
         Ok(Self {
             library,
             analyzer: Analyzer::new(),
@@ -291,8 +353,10 @@ impl Radio {
             last_caption_position: None,
             shown: None,
             continuing: false,
+            quiet_since: None,
             attempted_windows: 0,
             police,
+            discovery,
         })
     }
 
@@ -326,10 +390,12 @@ impl Radio {
             radio: self,
             rate,
             samples: VecDeque::new(),
+            left: VecDeque::new(),
+            right: VecDeque::new(),
         })
     }
 
-    fn analyze(&mut self, input: &[f32], rate: u32, time: f64) -> Result<()> {
+    fn analyze(&mut self, input: &[f32], left: &[f32], right: &[f32], rate: u32, time: f64) -> Result<()> {
         let config = &self.library.config;
         let block = rate as usize / 8;
         let tail_samples = if self.channel == Channel::Police {
@@ -344,9 +410,25 @@ impl Radio {
                 < silence * window.len() as f64
         });
         if quiet {
+            let since = *self.quiet_since.get_or_insert(time);
+            self.pending = None;
             if self.channel == Channel::Music {
-                self.pending = None;
-                if self.locked.is_some_and(|locked| time - locked.observed_at > self.music_coast()) {
+                if time - since >= MUSIC_SILENCE_HOLD
+                    && self
+                        .locked
+                        .is_some_and(|locked| time - locked.observed_at > self.music_coast())
+                {
+                    self.reset();
+                }
+            } else if matches!(self.channel, Channel::Radio | Channel::Npc) {
+                // Keep the locked recording so the next phrase can confirm locally.
+                self.shown = None;
+                self.continuing = false;
+                let memory = config.coast + config.interval;
+                if self
+                    .locked
+                    .is_some_and(|locked| time - locked.observed_at > memory)
+                {
                     self.reset();
                 }
             } else {
@@ -354,9 +436,62 @@ impl Radio {
             }
             return Ok(());
         }
+        self.quiet_since = None;
         self.attempted_windows += 1;
-        let samples = resample(input, rate, config.rate);
-        let matched = self.probe(&samples, time)?;
+        let samples = shared_resample(input, rate, config.rate);
+        if self.channel == Channel::Npc
+            && !npc_audible(&samples, config.rate, self.locked.is_some())
+        {
+            if self.locked.is_none() {
+                self.pending = None;
+            }
+            self.continuing = self
+                .locked
+                .is_some_and(|locked| time - locked.observed_at <= config.coast);
+            return Ok(());
+        }
+        if self.channel == Channel::Police {
+            let rate = config.rate;
+            if let Some(police) = self.police.as_mut() {
+                if let Some(detector) = police.reset_audio.as_mut() {
+                    if let Some(hit) = detector.observe(&samples, rate, time) {
+                        police.status.end_pursuit(hit.time);
+                    }
+                }
+            }
+        }
+        let matched = if self.channel == Channel::Music {
+            let tail = (1.5 * f64::from(config.rate)).round() as usize;
+            let quick = if samples.len() > tail {
+                self.probe(&samples[samples.len() - tail..], time)?.found()
+            } else {
+                None
+            };
+            if quick.is_some() {
+                quick
+            } else {
+                self.probe(&samples, time)?.found()
+            }
+        } else {
+            match self.probe(&samples, time)? {
+                Heard::Hold => return Ok(()),
+                Heard::Found(matched) => matched,
+            }
+        };
+        let matched = if channels_differ(left, right) {
+            let left_samples = shared_resample(left, rate, self.library.config.rate);
+            let right_samples = shared_resample(right, rate, self.library.config.rate);
+            let left_hit = self.probe_channel(&left_samples, time, false)?.found();
+            let right_hit = self.probe_channel(&right_samples, time, false)?.found();
+            let track_error = self.library.config.track_error;
+            if views_conflict(&[matched, left_hit, right_hit], track_error) {
+                None
+            } else {
+                matched.or(left_hit).or(right_hit)
+            }
+        } else {
+            matched
+        };
         let config = &self.library.config;
         let compatible = |a: Match, b: Match| {
             a.track == b.track
@@ -364,15 +499,33 @@ impl Radio {
         };
         let coast = if self.channel == Channel::Music { self.music_coast() } else { config.coast };
         if let Some(mut matched) = matched {
+            if let Some(old) = self.locked {
+                let predicted = old.position_at(time);
+                let duration = self
+                    .library
+                    .tracks
+                    .get(&old.track)
+                    .map(|track| track.duration)
+                    .unwrap_or(0.0);
+                // A tail of the same recording, already past its end, is not a replay.
+                if old.track == matched.track
+                    && predicted > duration
+                    && (matched.position - predicted).abs() <= config.track_error
+                {
+                    return Ok(());
+                }
+            }
             if let Some(old) = self
                 .locked
                 .filter(|old| compatible(*old, matched) && time - old.observed_at <= coast)
             {
-                if self.channel == Channel::Music {
-                    let predicted = old.position_at(time);
-                    matched.position =
-                        predicted + (matched.position - predicted).clamp(-0.10, 0.10) * 0.35;
-                }
+                let predicted = old.position_at(time);
+                let (limit, gain) = if self.channel == Channel::Music {
+                    (0.10, 0.35)
+                } else {
+                    (0.07, 0.45)
+                };
+                matched.position = predicted + (matched.position - predicted).clamp(-limit, limit) * gain;
                 self.pending = None;
                 self.locked = Some(Match { waveform: old.waveform || matched.waveform, ..matched });
                 self.continuing = true;
@@ -386,7 +539,18 @@ impl Radio {
                 .filter(|(old, _)| compatible(*old, matched)
                     && (self.channel == Channel::Music || time - old.observed_at <= config.interval * 2.1))
                 .map_or(1, |(_, count)| count + 1);
-            let confirmations = if matched.alternate { config.confirm.max(2) } else { config.confirm };
+            let replacing = self.locked.is_some_and(|old| {
+                old.track != matched.track && time - old.observed_at <= coast
+            });
+            // A repeated jingle must win twice, and once more when it would replace
+            // a line that is still on its clock. A waveform check can lock at once.
+            let confirmations = if matched.waveform {
+                1
+            } else if matched.alternate || replacing {
+                config.confirm.max(2) + u32::from(replacing)
+            } else {
+                config.confirm
+            };
             if matched.waveform || count >= confirmations {
                 if self
                     .cached
@@ -464,16 +628,517 @@ impl Radio {
     fn police_tail(&self) -> f64 {
         self.library.config.interval.clamp(0.25, 0.55)
     }
+}
 
-    fn probe(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+enum Heard {
+    Found(Option<Match>),
+    /// The directed check ran past 200 ms. Leave the candidate where it was.
+    Hold,
+}
+
+impl Heard {
+    fn found(self) -> Option<Match> {
+        match self {
+            Heard::Found(matched) => matched,
+            Heard::Hold => None,
+        }
+    }
+}
+
+enum Verification {
+    Hold,
+    Use,
+    Search,
+}
+
+fn verification_budget(elapsed: std::time::Duration, matched: bool) -> Verification {
+    if elapsed > std::time::Duration::from_millis(200) {
+        Verification::Hold
+    } else if matched {
+        Verification::Use
+    } else {
+        Verification::Search
+    }
+}
+
+struct DiscoveryJob {
+    generation: u64,
+    time: f64,
+    samples: Vec<f32>,
+}
+
+struct DiscoveryState {
+    job: Option<DiscoveryJob>,
+    result: Option<(u64, f64, Option<Match>)>,
+    generation: u64,
+    stop: bool,
+}
+
+struct Mailbox {
+    state: Mutex<DiscoveryState>,
+    wake: Condvar,
+}
+
+impl Mailbox {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(DiscoveryState {
+                job: None,
+                result: None,
+                generation: 0,
+                stop: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DiscoveryState> {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn submit(&self, samples: Vec<f32>, time: f64) {
+        let mut state = self.lock();
+        let generation = state.generation;
+        state.job = Some(DiscoveryJob { generation, time, samples });
+        self.wake.notify_one();
+    }
+
+    fn poll(&self, now: f64, fresh: f64) -> Option<Option<Match>> {
+        let mut state = self.lock();
+        let (generation, time, matched) = state.result.take()?;
+        if generation != state.generation || now < time || now - time > fresh {
+            return None;
+        }
+        Some(matched)
+    }
+
+    fn reset(&self) {
+        let mut state = self.lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.job = None;
+        state.result = None;
+        self.wake.notify_one();
+    }
+
+    fn stop(&self) {
+        let mut state = self.lock();
+        state.stop = true;
+        state.job = None;
+        self.wake.notify_one();
+    }
+
+    fn wait_job(&self) -> Option<DiscoveryJob> {
+        let mut state = self.lock();
+        loop {
+            if state.stop {
+                return None;
+            }
+            if let Some(job) = state.job.take() {
+                return Some(job);
+            }
+            state = self.wake.wait(state).unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
+    fn publish(&self, generation: u64, time: f64, matched: Option<Match>) {
+        let mut state = self.lock();
+        if state.stop || state.generation != generation || state.job.is_some() {
+            return;
+        }
+        state.result = Some((generation, time, matched));
+    }
+}
+
+struct Discovery {
+    mailbox: Arc<Mailbox>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Discovery {
+    fn spawn(root: &Path, language: &str) -> Result<Self> {
+        let root = root.to_path_buf();
+        let language = language.to_string();
+        let mailbox = Arc::new(Mailbox::new());
+        let worker = Arc::clone(&mailbox);
+        let (started, started_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("HearClear police discovery".into())
+            .spawn(move || {
+                let searcher = match Radio::open_searcher(&root, &language) {
+                    Ok(radio) => radio,
+                    Err(error) => {
+                        let _ = started.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                let _ = started.send(Ok(()));
+                discovery_loop(searcher, worker);
+            })
+            .map_err(|error| format!("Police discovery thread did not start: {error}"))?;
+        match started_rx.recv() {
+            Ok(Ok(())) => Ok(Self { mailbox, thread: Some(thread) }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error.into())
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("Police discovery thread stopped before it opened the library".into())
+            }
+        }
+    }
+
+    fn submit(&self, samples: Vec<f32>, time: f64) {
+        self.mailbox.submit(samples, time);
+    }
+
+    fn poll(&self, now: f64, fresh: f64) -> Option<Option<Match>> {
+        self.mailbox.poll(now, fresh)
+    }
+
+    fn reset(&self) {
+        self.mailbox.reset();
+    }
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        self.mailbox.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
+    while let Some(job) = mailbox.wait_job() {
+        let matched = searcher.discover(&job.samples, job.time).ok().flatten();
+        let stopped = mailbox.lock().stop;
+        if stopped {
+            break;
+        }
+        mailbox.publish(job.generation, job.time, matched);
+    }
+}
+
+fn switch_allowed(
+    hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+    current: i64,
+    expected_position: f64,
+    winner: i64,
+    winner_position: f64,
+    config: &EngineConfig,
+    duration: f64,
+    frame: f64,
+) -> bool {
+    if frame <= 0.0 {
+        return false;
+    }
+    let shift_of = |position: f64| ((position - duration) / frame).round() as i64;
+    let window = ((config.track_error / frame).round() as i64).max(1);
+    let endpoint = |hash: u32, offset: i32| offset + (hash & 63) as i32;
+    let mut owned = HashSet::<(u32, i32)>::new();
+    let expected = shift_of(expected_position);
+    for delta in expected - window - 1..=expected + window + 1 {
+        if let Some(list) = hits.get(&(current, delta)) {
+            owned.extend(list.iter().copied());
+        }
+    }
+    let cutoff = ((duration - config.fresh.min(config.interval)) / frame).floor() as i32;
+    let mut recent = Vec::new();
+    let winner_shift = shift_of(winner_position);
+    for delta in winner_shift - 1..=winner_shift + 1 {
+        if let Some(list) = hits.get(&(winner, delta)) {
+            recent.extend(list.iter().copied().filter(|(hash, offset)| endpoint(*hash, *offset) >= cutoff));
+        }
+    }
+    let hashes = |rows: &[(u32, i32)]| rows.iter().map(|row| row.0).collect::<HashSet<_>>();
+    let ends = |rows: &[(u32, i32)]| {
+        rows.iter()
+            .map(|row| endpoint(row.0, row.1))
+            .collect::<HashSet<_>>()
+    };
+    let shared: Vec<_> = recent.iter().copied().filter(|hit| owned.contains(hit)).collect();
+    let distinct: Vec<_> = recent.iter().copied().filter(|hit| !owned.contains(hit)).collect();
+    let reused = hashes(&shared).len() >= 3
+        && ends(&shared).len() >= 2
+        && shared.len().saturating_mul(4) >= recent.len().max(1);
+    let need = 3.max((config.min_votes as usize + 1) / 2);
+    hashes(&distinct).len() >= need && ends(&distinct).len() >= 2 && !reused
+}
+
+fn npc_audible(samples: &[f32], rate: u32, continuing: bool) -> bool {
+    let threshold = if continuing { -48.0 } else { -42.0 };
+    let width = (0.02 * f64::from(rate)).round().max(1.0) as usize;
+    let tail_len = ((0.5 * f64::from(rate)).round() as usize).min(samples.len());
+    if tail_len < width * 3 {
+        return false;
+    }
+    let tail = &samples[samples.len() - tail_len..];
+    let mut longest = 0;
+    let mut run = 0;
+    for block in tail.chunks_exact(width) {
+        let mean = block.iter().map(|sample| f64::from(*sample)).sum::<f64>() / width as f64;
+        let energy = block
+            .iter()
+            .map(|sample| {
+                let centered = f64::from(*sample) - mean;
+                centered * centered
+            })
+            .sum::<f64>()
+            / width as f64;
+        if 10.0 * energy.max(1e-12).log10() >= threshold {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest >= 3
+}
+
+pub(crate) fn channels_differ(left: &[f32], right: &[f32]) -> bool {
+    if left.len() != right.len() || left.is_empty() {
+        return false;
+    }
+    let mut difference = 0.0f32;
+    let mut peak = 0.0f32;
+    for (&left, &right) in left.iter().zip(right) {
+        difference = difference.max((left - right).abs());
+        peak = peak.max(left.abs().max(right.abs()));
+    }
+    difference > 0.02 && difference > peak * 0.25
+}
+
+fn views_conflict(found: &[Option<Match>], track_error: f64) -> bool {
+    let mut seen: Option<Match> = None;
+    for item in found.iter().flatten() {
+        if let Some(previous) = seen {
+            if previous.track != item.track || (previous.position - item.position).abs() > track_error {
+                return true;
+            }
+        } else {
+            seen = Some(*item);
+        }
+    }
+    false
+}
+
+fn confirmed(track: i64, position: f64, time: f64) -> Match {
+    Match {
+        track,
+        position: position.max(0.0),
+        observed_at: time,
+        waveform: true,
+        alternate: false,
+        continuation: false,
+    }
+}
+
+impl Radio {
+    fn probe(&mut self, samples: &[f32], time: f64) -> Result<Heard> {
+        self.probe_channel(samples, time, true)
+    }
+
+    fn probe_channel(&mut self, samples: &[f32], time: f64, submit: bool) -> Result<Heard> {
+        if self.discovery.is_some() {
+            return self.probe_with_discovery(samples, time, submit);
+        }
+        if self.channel == Channel::Police {
+            if let Some(seed) = self.locked.or_else(|| self.pending.map(|(matched, _)| matched)) {
+                let started = std::time::Instant::now();
+                let directed = self.directed(samples, time, seed)?;
+                match verification_budget(started.elapsed(), directed.is_some()) {
+                    Verification::Hold => return Ok(Heard::Hold),
+                    Verification::Use => return Ok(Heard::Found(directed)),
+                    Verification::Search => {}
+                }
+            }
+        }
+        let found = self.discover(samples, time)?;
+        if found.is_none() {
+            if let Some(continued) = self.masked(samples, time)? {
+                return Ok(Heard::Found(Some(continued)));
+            }
+        }
+        Ok(Heard::Found(found))
+    }
+
+    fn probe_with_discovery(&mut self, samples: &[f32], time: f64, submit: bool) -> Result<Heard> {
+        let finish = |radio: &mut Self, heard| {
+            if submit {
+                radio.hand_off(samples, time, heard)
+            } else {
+                Ok(heard)
+            }
+        };
+        let fresh = self.library.config.fresh;
+        let seed = self.locked.or_else(|| self.pending.map(|(matched, _)| matched));
+        if let Some(seed) = seed {
+            let started = std::time::Instant::now();
+            let directed = self.directed(samples, time, seed)?;
+            match verification_budget(started.elapsed(), directed.is_some()) {
+                Verification::Hold => return finish(self, Heard::Hold),
+                Verification::Use => return finish(self, Heard::Found(directed)),
+                Verification::Search => {}
+            }
+        }
+        if let Some(proposal) = self.discovery.as_ref().and_then(|discovery| discovery.poll(time, fresh)) {
+            if let Some(seed) = proposal {
+                let started = std::time::Instant::now();
+                let directed = self.directed(samples, time, seed)?;
+                match verification_budget(started.elapsed(), directed.is_some()) {
+                    Verification::Hold => return finish(self, Heard::Hold),
+                    Verification::Use => return finish(self, Heard::Found(directed)),
+                    Verification::Search => {}
+                }
+            }
+        }
+        let continued = self.masked(samples, time)?;
+        finish(self, Heard::Found(continued))
+    }
+
+    fn hand_off(&mut self, samples: &[f32], time: f64, heard: Heard) -> Result<Heard> {
+        if let Some(discovery) = &self.discovery {
+            discovery.submit(samples.to_vec(), time);
+        }
+        Ok(heard)
+    }
+
+    fn directed(&mut self, samples: &[f32], time: f64, seed: Match) -> Result<Option<Match>> {
+        let Some(duration) = self.library.tracks.get(&seed.track).map(|track| track.duration) else {
+            return Ok(None);
+        };
+        let position = seed.position_at(time);
+        let fresh = self.library.config.fresh;
+        let rate_matches = self.library.config.rate as usize == police_waveform::RATE;
+        if rate_matches && self.police.as_ref().is_some_and(|police| police.bank.is_some()) {
+            let query = police_waveform::filter(samples);
+            let police = self.police.as_mut().expect("Police waveform requires police resources");
+            let looked_up = police
+                .bank
+                .as_mut()
+                .expect("Waveform bank is present")
+                .reference(seed.track, duration);
+            match looked_up {
+                Ok(Some(reference)) => {
+                    if let Some(verified) = police_waveform::verify(&query, &reference, position) {
+                        return Ok(Some(confirmed(seed.track, verified.position, time)));
+                    }
+                }
+                Err(error) if !police.waveform_error_reported => {
+                    police
+                        .notices
+                        .push(format!("Police waveform packet rejected: {error}"));
+                    police.waveform_error_reported = true;
+                }
+                _ => {}
+            }
+        }
+        let age = time - seed.observed_at;
+        if age <= 0.0 || !(0.0..crate::spectral::SHORT_SECONDS).contains(&duration) || !rate_matches {
+            return Ok(None);
+        }
+        let fetched = {
+            let Some(police) = self.police.as_mut() else {
+                return Ok(None);
+            };
+            let Some(bank) = police.spectral.as_mut() else {
+                return Ok(None);
+            };
+            bank.get(seed.track)
+        };
+        let reference = match fetched {
+            Ok(reference) => reference,
+            Err(error) => {
+                if let Some(police) = self.police.as_mut() {
+                    if !police.spectral_error_reported {
+                        police
+                            .notices
+                            .push(format!("Police spectral packet rejected: {error}"));
+                        police.spectral_error_reported = true;
+                    }
+                }
+                return Ok(None);
+            }
+        };
+        let Some(reference) = reference else {
+            return Ok(None);
+        };
+        if let Some(hit) = crate::spectral::verify(&self.analyzer, samples, &reference, position, age) {
+            if hit.evidence_age <= fresh && (0.0..=duration + fresh.min(0.35)).contains(&hit.position) {
+                return Ok(Some(confirmed(seed.track, hit.position, time)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn masked(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+        let Some(locked) = self.locked else {
+            return Ok(None);
+        };
+        let config = self.library.config.clone();
+        let duration = samples.len() as f64 / f64::from(config.rate);
+        let frame = HOP as f64 / f64::from(config.rate);
+        let center = ((locked.position_at(time) - duration) / frame).round() as i32;
+        let frames = 1 + samples.len() as i32 / HOP as i32;
+        let Some(rows) = self.library.reference_rows(
+            locked.track,
+            i64::from(center + 1),
+            i64::from(center + frames - 3),
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some((origin, _, end)) = crate::overlap::verify_rows(&self.analyzer, &rows, samples, center) else {
+            return Ok(None);
+        };
+        let age = (duration - f64::from(end) * frame).max(0.0);
+        let observed = f64::from(origin) * frame + duration;
+        let track_duration = self
+            .library
+            .tracks
+            .get(&locked.track)
+            .map(|track| track.duration)
+            .unwrap_or(0.0);
+        if age <= 0.30_f64.min(config.fresh) && (0.0..=track_duration).contains(&observed) {
+            return Ok(Some(Match {
+                track: locked.track,
+                position: observed,
+                observed_at: time,
+                waveform: false,
+                alternate: false,
+                continuation: true,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn discover(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
         let waveform = OnceCell::new();
-        let raw = self.probe_pass(samples, samples, &waveform, time, false)?;
+        let shifts = [0, HOP / 2];
+        let locked = self
+            .locked
+            .filter(|_| self.channel != Channel::Police)
+            .map(|matched| matched.track);
+        if let Some(track) = locked {
+            if let Some(found) = self.probe_pass(samples, samples, &waveform, time, false, &shifts, Some(track))? {
+                return Ok(Some(found));
+            }
+        }
+        let raw = self.probe_pass(samples, samples, &waveform, time, false, &shifts, None)?;
         let can_verify = self.library.config.rate as usize == police_waveform::RATE
             && self.police.as_ref().is_some_and(|police| police.bank.is_some());
         if can_verify && raw.is_none_or(|matched| !matched.waveform) {
             let speech = police_waveform::bandpass(samples);
-            if let Some(verified) = self.probe_pass(&speech, samples, &waveform, time, true)? {
+            if let Some(verified) = self.probe_pass(&speech, samples, &waveform, time, true, &shifts, None)? {
                 return Ok(Some(verified));
+            }
+        }
+        if self.channel == Channel::Police && raw.is_none() {
+            let extra = [HOP / 4, HOP * 3 / 4];
+            if let Some(found) = self.probe_pass(samples, samples, &waveform, time, false, &extra, None)? {
+                return Ok(Some(found));
             }
         }
         if raw.is_some_and(|matched| !matched.continuation)
@@ -481,10 +1146,55 @@ impl Radio {
             return Ok(raw);
         }
         let alternate = speech_band(samples, self.library.config.rate);
-        let speech = self.probe_pass(&alternate, samples, &waveform, time, false)?;
+        let speech = self.probe_pass(&alternate, samples, &waveform, time, false, &shifts, None)?;
         Ok(speech.filter(|matched| !matched.continuation)
             .map(|matched| Match { alternate: true, ..matched })
             .or(raw).or(speech))
+    }
+
+    fn supplement_short(
+        &mut self,
+        query: &BTreeMap<u32, BTreeSet<i32>>,
+        hits: &mut HashMap<(i64, i64), Vec<(u32, i32)>>,
+        upper: &mut HashMap<(i64, i64), usize>,
+        duration: f64,
+        frame: f64,
+    ) -> Result<()> {
+        let seeds: Vec<(i64, i64)> = upper
+            .iter()
+            .filter_map(|(&(track, shift), _)| {
+                let length = self.library.tracks.get(&track)?.duration;
+                (length > 0.0 && length < 2.0).then_some((track, shift))
+            })
+            .collect();
+        for (track, shift) in seeds {
+            let known = hits.get(&(track, shift)).map(|list| {
+                list.iter().map(|hit| hit.0).collect::<HashSet<_>>()
+            });
+            if known.as_ref().is_none_or(|hashes| hashes.len() < 4) {
+                continue;
+            }
+            let frames = (duration / frame).ceil() as i64;
+            let Some(rows) = self.library.reference_rows(track, shift - 1, shift + frames + 1)? else {
+                break;
+            };
+            let list = hits.entry((track, shift)).or_default();
+            for (reference, hash) in rows {
+                let Some(times) = query.get(&hash) else { continue };
+                for &offset in times {
+                    if (i64::from(reference) - i64::from(offset) - shift).abs() <= 1
+                        && !list.contains(&(hash, offset))
+                    {
+                        list.push((hash, offset));
+                    }
+                }
+            }
+            let unique = list.iter().map(|hit| hit.0).collect::<HashSet<_>>().len();
+            if let Some(votes) = upper.get_mut(&(track, shift)) {
+                *votes = (*votes).max(unique);
+            }
+        }
+        Ok(())
     }
 
     fn probe_pass(
@@ -494,33 +1204,78 @@ impl Radio {
         waveform: &OnceCell<Vec<f32>>,
         time: f64,
         voice_only: bool,
+        shifts: &[usize],
+        only_track: Option<i64>,
     ) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
         let frame = HOP as f64 / f64::from(config.rate);
         let mut query = BTreeMap::<u32, BTreeSet<i32>>::new();
-        for shift in [0, HOP / 2] {
-            for (offset, hash) in self.analyzer.hashes(&samples[shift..], config.density) {
+        for shift in shifts {
+            if *shift >= samples.len() {
+                continue;
+            }
+            for (offset, hash) in shared_hashes(&samples[*shift..], config.density).iter().copied() {
                 query.entry(hash).or_default().insert(offset);
             }
         }
 
         let mut postings = Vec::new();
-        let mut hits = HashMap::<(i64, i64), Vec<(u32, i32)>>::new();
         let mut upper = HashMap::<(i64, i64), usize>::new();
-        for (hash, times) in query {
-            self.library.postings(hash, &mut postings)?;
-            for &(track, reference) in &postings {
-                for &offset in &times {
+        let scope = if self.channel == Channel::Npc && only_track.is_none() {
+            self.locked.and_then(|matched| self.library.npc_scope.get(&matched.track).cloned())
+        } else {
+            None
+        };
+        let count_hit = |upper: &mut HashMap<(i64, i64), usize>, postings: &[(i64, i64)], times: &BTreeSet<i32>| {
+            for &(track, reference) in postings {
+                if only_track.is_some_and(|id| track != id)
+                    || scope.as_ref().is_some_and(|ids| !ids.contains(&track))
+                {
+                    continue;
+                }
+                for &offset in times {
                     let shift = reference - i64::from(offset);
-                    hits.entry((track, shift)).or_default().push((hash, offset));
                     for adjacent in shift - 1..=shift + 1 {
                         *upper.entry((track, adjacent)).or_default() += 1;
                     }
                 }
             }
+        };
+        for (hash, times) in &query {
+            self.library.postings(*hash, &mut postings)?;
+            count_hit(&mut upper, &postings, times);
+        }
+        let floor = config.min_votes / 2;
+        let mut keep = HashSet::<(i64, i64)>::new();
+        for (&(track, shift), &votes) in &upper {
+            if votes >= floor {
+                for adjacent in shift - 1..=shift + 1 {
+                    keep.insert((track, adjacent));
+                }
+            }
+        }
+        let mut hits = HashMap::<(i64, i64), Vec<(u32, i32)>>::new();
+        for (hash, times) in &query {
+            self.library.postings(*hash, &mut postings)?;
+            for &(track, reference) in &postings {
+                if only_track.is_some_and(|id| track != id)
+                    || scope.as_ref().is_some_and(|ids| !ids.contains(&track))
+                {
+                    continue;
+                }
+                for &offset in times {
+                    let shift = reference - i64::from(offset);
+                    if keep.contains(&(track, shift)) {
+                        hits.entry((track, shift)).or_default().push((*hash, offset));
+                    }
+                }
+            }
         }
 
+        if self.channel == Channel::Police {
+            self.supplement_short(&query, &mut hits, &mut upper, duration, frame)?;
+        }
         let mut ranked: Vec<_> = upper.into_iter().collect();
         ranked.sort_unstable_by_key(|&((track, offset), votes)| {
             (std::cmp::Reverse(votes), track, offset)
@@ -682,6 +1437,24 @@ impl Radio {
                 })
             }));
         }
+        if let Some(old) = self.locked.filter(|old| {
+            matches!(self.channel, Channel::Radio | Channel::Npc)
+                && old.track != track
+                && time - old.observed_at <= config.coast
+        }) {
+            if !switch_allowed(
+                &hits,
+                old.track,
+                old.position_at(time),
+                track,
+                position,
+                &config,
+                duration,
+                frame,
+            ) {
+                return Ok(None);
+            }
+        }
         Ok(Some(Match {
             track,
             position: if music {
@@ -775,6 +1548,15 @@ impl Radio {
         self.last_caption_position = None;
         self.shown = None;
         self.continuing = false;
+        self.quiet_since = None;
+        if let Some(discovery) = &self.discovery {
+            discovery.reset();
+        }
+        if let Some(police) = &mut self.police {
+            if let Some(detector) = &mut police.reset_audio {
+                detector.reset();
+            }
+        }
     }
 }
 
@@ -812,12 +1594,100 @@ mod tests {
         assert_eq!(speech_cue(&cues, 0.8, 1.0, 0.7), Some(&cues[1]));
         assert_eq!(speech_cue(&cues, 2.2, 2.2, 0.7), None);
     }
+
+    #[test]
+    fn a_late_verification_does_not_confirm_or_count_as_a_miss() {
+        use std::time::Duration;
+        assert!(matches!(
+            verification_budget(Duration::from_millis(200), true),
+            Verification::Use
+        ));
+        assert!(matches!(
+            verification_budget(Duration::from_millis(201), true),
+            Verification::Hold
+        ));
+        assert!(matches!(
+            verification_budget(Duration::from_millis(20), false),
+            Verification::Search
+        ));
+    }
+
+    #[test]
+    fn discovery_keeps_the_latest_window_and_drops_a_reset() {
+        let mailbox = Mailbox::new();
+        mailbox.submit(vec![1.0], 10.0);
+        mailbox.submit(vec![2.0], 10.5);
+        let job = mailbox.wait_job().expect("latest window");
+        assert_eq!(job.time, 10.5);
+        assert!(mailbox.lock().job.is_none());
+        mailbox.publish(job.generation, job.time, None);
+        assert!(mailbox.poll(10.5, 0.6).unwrap().is_none());
+        mailbox.reset();
+        mailbox.publish(job.generation, 11.0, None);
+        assert!(mailbox.poll(11.0, 0.6).is_none());
+        mailbox.submit(vec![3.0], 12.0);
+        let again = mailbox.wait_job().expect("after reset");
+        mailbox.publish(again.generation, 12.0, None);
+        assert!(mailbox.poll(12.7, 0.6).is_none());
+        mailbox.publish(again.generation, 12.0, None);
+        assert!(mailbox.poll(12.4, 0.6).is_some());
+    }
+
+    #[test]
+    fn a_repeated_jingle_cannot_replace_the_current_line() {
+        let config = EngineConfig::default();
+        let frame = 256.0 / f64::from(config.rate);
+        let duration = 2.0;
+        let position = 10.0 * frame + duration;
+        let shared = vec![(1u32, 80), (2, 84), (3, 88), (4, 92)];
+        let mut hits = HashMap::new();
+        hits.insert((1i64, 10i64), shared.clone());
+        hits.insert((2, 10), shared);
+        assert!(!switch_allowed(&hits, 1, position, 2, position, &config, duration, frame));
+        hits.insert((2, 10), vec![(20, 80), (21, 86), (22, 90), (23, 96), (24, 100)]);
+        assert!(switch_allowed(&hits, 1, position, 2, position, &config, duration, frame));
+    }
+
+    #[test]
+    fn npc_captions_wait_for_a_voice_and_ignore_a_click() {
+        let rate = 11_025u32;
+        let samples = rate as usize;
+        assert!(!npc_audible(&vec![0.0; samples], rate, false));
+        let mut voice = vec![0.0; samples / 2];
+        for (index, sample) in voice.iter_mut().enumerate().take(samples / 10) {
+            *sample = (index as f32 * 0.2).sin() * 0.2;
+        }
+        assert!(npc_audible(&voice, rate, false));
+        let mut click = vec![0.0; samples / 2];
+        click[100] = 0.8;
+        click[101] = -0.8;
+        assert!(!npc_audible(&click, rate, false));
+    }
+
+    #[test]
+    fn disagreeing_channels_do_not_form_one_identity() {
+        let left = Match {
+            track: 1,
+            position: 1.0,
+            observed_at: 4.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let right = Match { track: 2, ..left };
+        assert!(views_conflict(&[Some(left), Some(right)], 0.24));
+        assert!(!views_conflict(&[Some(left), Some(left), None], 0.24));
+        assert!(channels_differ(&[0.0, 0.4], &[0.0, 0.0]));
+        assert!(!channels_differ(&[0.2, 0.2], &[0.2, 0.21]));
+    }
 }
 
 pub struct Stream {
     radio: Radio,
     rate: u32,
     samples: VecDeque<f32>,
+    left: VecDeque<f32>,
+    right: VecDeque<f32>,
     warmup: usize,
     interval: usize,
     retry: usize,
@@ -827,25 +1697,47 @@ pub struct Stream {
 
 impl Stream {
     /// Push contiguous mono PCM. `end` is the time of the sample after the packet.
-    pub fn push(&mut self, mut packet: &[f32], end: f64) -> Result<()> {
-        while !packet.is_empty() {
-            let take = packet.len().min(self.until_query);
+    pub fn push(&mut self, packet: &[f32], end: f64) -> Result<()> {
+        self.push_channels(packet, packet, packet, end)
+    }
+
+    /// Push one capture window. Left and right are queried separately when they differ.
+    pub fn push_channels(&mut self, mid: &[f32], left: &[f32], right: &[f32], end: f64) -> Result<()> {
+        let (left, right) = if left.len() == mid.len() && right.len() == mid.len() {
+            (left, right)
+        } else {
+            (mid, mid)
+        };
+        let mut mid = mid;
+        let mut left = left;
+        let mut right = right;
+        while !mid.is_empty() {
+            let take = mid.len().min(self.until_query);
             let excess = (self.samples.len() + take).saturating_sub(self.limit);
             self.samples.drain(..excess);
-            self.samples
-                .extend(packet[..take].iter().copied().map(|sample| {
-                    if sample.is_finite() {
-                        sample.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                }));
-            packet = &packet[take..];
+            self.left.drain(..excess.min(self.left.len()));
+            self.right.drain(..excess.min(self.right.len()));
+            let clean = |sample: f32| {
+                if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+            self.samples.extend(mid[..take].iter().copied().map(clean));
+            self.left.extend(left[..take].iter().copied().map(clean));
+            self.right.extend(right[..take].iter().copied().map(clean));
+            mid = &mid[take..];
+            left = &left[take..];
+            right = &right[take..];
             self.until_query -= take;
             if self.until_query == 0 {
-                let time = end - packet.len() as f64 / f64::from(self.rate);
+                let time = end - mid.len() as f64 / f64::from(self.rate);
+                let center = self.samples.make_contiguous().to_vec();
+                let left_window = self.left.make_contiguous().to_vec();
+                let right_window = self.right.make_contiguous().to_vec();
                 self.radio
-                    .analyze(self.samples.make_contiguous(), self.rate, time)?;
+                    .analyze(&center, &left_window, &right_window, self.rate, time)?;
                 self.until_query = if self.radio.locked.is_none() || self.radio.pending.is_some() {
                     self.retry
                 } else {
@@ -887,6 +1779,19 @@ impl Stream {
         self.radio.police.as_ref()?.status.card(now)
     }
 
+    pub(crate) fn note_visible_police(&mut self, ids: &[String], now: f64) {
+        if let Some(police) = &mut self.radio.police {
+            police.status.note_visible_audio(ids, now);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_wanted_stars(&mut self, stars: Option<u8>) {
+        if let Some(police) = &mut self.radio.police {
+            police.status.set_wanted_stars(stars);
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn set_police_idle_seconds(&mut self, seconds: u8) {
         if let Some(police) = &mut self.radio.police {
@@ -909,6 +1814,8 @@ impl Stream {
 
     pub fn reset(&mut self) {
         self.samples.clear();
+        self.left.clear();
+        self.right.clear();
         self.until_query = self.warmup;
         self.radio.reset();
     }

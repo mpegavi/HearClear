@@ -372,8 +372,8 @@ fn draw_single_line(surface: &mut Surface, cue: &Cue, style: HudPanel, mode: Dis
             .map(|unit| if matches!(unit, 10 | 13) { 32 } else { unit })
             .collect::<Vec<_>>()
     };
-    let primary = flatten(primary);
-    let original = flatten(original);
+    let primary = flatten(&primary);
+    let original = flatten(&original);
     let [width, height] = surface.size();
     let edge = (font / 3).max(4);
     let icon = note_size(style, width, height);
@@ -430,20 +430,45 @@ fn draw_single_line(surface: &mut Surface, cue: &Cue, style: HudPanel, mode: Dis
     }
 }
 
-fn lyric_text(cue: &Cue, mode: Display) -> (&str, &str) {
-    let source = cue.source.trim();
-    let translated = cue.translation.trim();
+fn lyric_text(cue: &Cue, mode: Display) -> (String, String) {
+    let source = display_lyric(cue.source.trim());
+    let translated = display_lyric(cue.translation.trim());
     let primary = if (mode == Display::Source && !source.is_empty()) || translated.is_empty() {
-        source
+        source.clone()
     } else {
         translated
     };
     let original = if mode == Display::Bilingual && source != primary {
         source
     } else {
-        ""
+        String::new()
     };
     (primary, original)
+}
+
+/// Drop periods that only close a lyric line. Stored cue text and timing stay unchanged.
+fn display_lyric(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let closers = [
+                ' ', '\t', '.', '。', '．', '"', '\'', '”', '’', '」', '』', '）', ')', ']', '】',
+                '》', '〉', '}', '»',
+            ];
+            let chars: Vec<char> = line.chars().collect();
+            let mut index = chars.len();
+            while index > 0 && closers.contains(&chars[index - 1]) {
+                index -= 1;
+            }
+            if chars[index..].iter().any(|c| matches!(c, '.' | '。' | '．')) {
+                let mut kept = chars[..index].to_vec();
+                kept.extend(chars[index..].iter().copied().filter(|c| !matches!(c, '.' | '。' | '．')));
+                kept.into_iter().collect()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Default)]
@@ -470,8 +495,8 @@ impl LyricRow {
         note_size: i32,
     ) -> Self {
         let (primary, original) = lyric_text(cue, mode);
-        let main = encode(primary);
-        let detail = if strong { encode(original) } else { Vec::new() };
+        let main = encode(&primary);
+        let detail = if strong { encode(&original) } else { Vec::new() };
         let detail_size = (size * 7 / 10).max(9);
         let note = if note_size > 0 && !main.is_empty() {
             let width_note = surface.music_note_width(note_size);

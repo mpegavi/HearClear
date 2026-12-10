@@ -30,8 +30,19 @@ pub struct Library {
     pub config: EngineConfig,
     pub waveform_path: Option<PathBuf>,
     pub police_metadata_path: Option<PathBuf>,
+    pub spectral_path: Option<PathBuf>,
+    pub police_reset_path: Option<PathBuf>,
+    references: References,
+    pub reference_notice: Option<String>,
+    pub npc_scope: HashMap<i64, std::collections::HashSet<i64>>,
     police_aliases: bool,
     preferred_subtitle: bool,
+}
+
+enum References {
+    None,
+    Sqlite,
+    Track(crate::compact::TrackIndex),
 }
 
 #[derive(Deserialize)]
@@ -52,6 +63,14 @@ struct Resource {
     index: Option<PathBuf>,
     templates: Option<PathBuf>,
     police_metadata: Option<PathBuf>,
+    #[serde(default)]
+    spectral_templates: Option<PathBuf>,
+    #[serde(default)]
+    track_index: Option<PathBuf>,
+    #[serde(default)]
+    police_reset_audio: Option<PathBuf>,
+    #[serde(default)]
+    conversations: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +150,10 @@ impl Library {
         let id = channel.id();
         let mut waveform_path = None;
         let mut police_metadata_path = None;
+        let mut spectral_path = None;
+        let mut police_reset_path = None;
+        let mut conversations_path = None;
+        let mut track_index_path = None;
         let manifest_path = root.join("resources.json");
         let (database_path, subtitles_path, index, config) = if manifest_path.try_exists()? {
             let manifest: Manifest = read_json(&manifest_path)?;
@@ -151,7 +174,11 @@ impl Library {
             if channel == Channel::Police {
                 waveform_path = entry.templates.map(|path| root.join(path));
                 police_metadata_path = entry.police_metadata.map(|path| root.join(path));
+                spectral_path = entry.spectral_templates.map(|path| root.join(path));
+                police_reset_path = entry.police_reset_audio.map(|path| root.join(path));
+                conversations_path = entry.conversations.map(|path| root.join(path));
             }
+            track_index_path = entry.track_index.map(|path| root.join(path));
             let index = match entry.backend.as_str() {
                 "landmark" => None,
                 backend
@@ -230,7 +257,7 @@ impl Library {
             );
         }
 
-        let postings = if let Some(path) = index {
+        let mut postings = if let Some(path) = index {
             Postings::Compact(Compact::open(
                 &path,
                 &database_path,
@@ -295,10 +322,22 @@ impl Library {
         if tracks.is_empty() {
             return Err(format!("Empty GameSub {id} database").into());
         }
+        let (references, reference_notice) = match (&mut postings, track_index_path) {
+            (Postings::Compact(compact), Some(path)) => match crate::compact::TrackIndex::open(&path, compact) {
+                Ok(index) => (References::Track(index), None),
+                Err(error) => (References::None, Some(format!("Track index unavailable: {error}"))),
+            },
+            (Postings::Sqlite, _) => (References::Sqlite, None),
+            _ => (References::None, None),
+        };
         let preferred_subtitle = match &subtitles {
             Some(db) if police_aliases => db.table_exists("subtitle_sources")?,
             _ => false,
         };
+        let npc_scope = conversations_path
+            .as_ref()
+            .and_then(|path| load_npc_scope(path, &tracks).ok())
+            .unwrap_or_default();
         Ok(Self {
             database,
             subtitles,
@@ -307,9 +346,50 @@ impl Library {
             config,
             waveform_path,
             police_metadata_path,
+            spectral_path,
+            police_reset_path,
+            references,
+            reference_notice,
+            npc_scope,
             police_aliases,
             preferred_subtitle,
         })
+    }
+
+    /// Reference hashes for one known recording. `None` means this library has no per-track index.
+    pub fn reference_rows(&mut self, track: i64, first: i64, last: i64) -> Result<Option<Vec<(i32, u32)>>> {
+        match &mut self.references {
+            References::None => Ok(None),
+            References::Track(index) => index.rows(track, first, last).map(Some),
+            References::Sqlite => {
+                let read = (|| -> Result<Vec<(i32, u32)>> {
+                    let mut rows = self.database.prepare(
+                        "SELECT t,h FROM fp WHERE n=?1 AND t>=?2 AND t<=?3 LIMIT 8001",
+                    )?;
+                    rows.integer_arg(1, track)?;
+                    rows.integer_arg(2, first)?;
+                    rows.integer_arg(3, last)?;
+                    let mut found = Vec::new();
+                    while rows.step()? {
+                        let time = rows.integer(0);
+                        let hash = rows.integer(1);
+                        if !(0..=i64::from(i32::MAX)).contains(&time) || !(0..=i64::from(u32::MAX)).contains(&hash) {
+                            return Err("Invalid reference fingerprint".into());
+                        }
+                        found.push((time as i32, hash as u32));
+                    }
+                    Ok(found)
+                })();
+                match read {
+                    Ok(found) if found.len() <= 8000 => Ok(Some(found)),
+                    Ok(_) => Ok(None),
+                    Err(_) => {
+                        self.references = References::None;
+                        Ok(None)
+                    }
+                }
+            }
+        }
     }
 
     pub fn postings(&mut self, hash: u32, output: &mut Vec<(i64, i64)>) -> Result<()> {
@@ -433,6 +513,49 @@ impl Library {
             field("fingerprint")?,
         ))
     }
+}
+
+fn load_npc_scope(
+    path: &Path,
+    tracks: &HashMap<i64, Track>,
+) -> Result<HashMap<i64, std::collections::HashSet<i64>>> {
+    let document: serde_json::Value = read_json(path)?;
+    if document["version"] != 1 {
+        return Err("Unsupported NPC conversation catalog".into());
+    }
+    let mut by_id = HashMap::<&str, i64>::new();
+    for (track, info) in tracks {
+        by_id.insert(info.id.as_str(), *track);
+    }
+    let mut contexts = HashMap::<&str, Vec<i64>>::new();
+    let clips = document["clips"].as_object().ok_or("NPC catalog has no clips")?;
+    for (audio_id, clip) in clips {
+        let acoustic = clip["acoustic_id"].as_str().unwrap_or(audio_id);
+        let Some(track) = by_id.get(acoustic).or_else(|| by_id.get(audio_id.as_str())).copied() else {
+            continue;
+        };
+        if let Some(context) = clip["context"].as_str() {
+            contexts.entry(context).or_default().push(track);
+        }
+    }
+    let mut scope: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
+    let topics = document["topics"].as_array().ok_or("NPC catalog has no topics")?;
+    for topic in topics {
+        let mut members = std::collections::HashSet::new();
+        for slot in topic["slots"].as_array().into_iter().flatten() {
+            for context in slot["contexts"].as_array().into_iter().flatten() {
+                if let Some(name) = context.as_str() {
+                    if let Some(tracks) = contexts.get(name) {
+                        members.extend(tracks.iter().copied());
+                    }
+                }
+            }
+        }
+        for track in &members {
+            scope.entry(*track).or_default().extend(members.iter().copied());
+        }
+    }
+    Ok(scope)
 }
 
 fn podcast_metadata(info: &str) -> bool {

@@ -72,13 +72,14 @@ const POLICE_EXPANDED: [&str; 7] = [
 ];
 
 #[cfg(windows)]
-const POLICE_OPTIONAL: [&str; 6] = [
+const POLICE_OPTIONAL: [&str; 7] = [
     "police/unified.spectral.entries.npy",
     "police/unified.spectral.packets.bin",
     "police/unified.spectral.templates.json",
     "police/unified.track-postings.index.json",
     "police/unified.track-postings.offsets.npy",
     "police/unified.track-postings.packed.npy",
+    "police/police-reset-audio.sqlite",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,7 +151,7 @@ pub enum RadioInstall {
 impl RadioInstall {
     pub fn summary(&self) -> &'static str {
         match self {
-            Self::Installed => "电台库已安装，重启游戏后生效。",
+            Self::Installed => "电台库已安装。游戏已打开时，关掉再打开电台频道即可。",
             Self::Existing => "已有电台资源，已保留现有安装。",
         }
     }
@@ -158,7 +159,7 @@ impl RadioInstall {
 
 pub fn install_local_archive(archive: &Path, root: &Path) -> Result<RadioInstall> {
     let cancel = AtomicBool::new(false);
-    if sha256(archive, &cancel)? != Pack::Radio.bundled_digest() {
+    if sha256(archive, &cancel, &|_, _| {})? != Pack::Radio.bundled_digest() {
         return Err("The archive does not match the bundled radio release SHA-256".into());
     }
     install_database(
@@ -191,32 +192,41 @@ pub fn fetch(
     let destination = cache.join(&download.filename);
     let valid_cache = if destination.try_exists()? {
         status(format!("正在检查已下载的{}…", pack.label()));
-        matches_download(&destination, download, cancel)?
+        matches_download(&destination, download, cancel, &|_, _| {})?
     } else {
         false
     };
 
     if !valid_cache {
-        let stage = Stage::new(cache)?;
-        let partial = stage.0.join("download.zip");
+        fs::create_dir_all(cache)?;
+        let partial = cache.join(format!("{}.partial", download.filename));
         let mut command = release_catalog::curl()?;
         command.args([
             "--connect-timeout",
             "20",
             "--retry",
             "2",
+            "--retry-all-errors",
             "--max-time",
-            "3600",
+            "43200",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "30",
         ]);
+        if partial.is_file() && fs::metadata(&partial).is_ok_and(|info| info.len() > 0) {
+            command.args(["--continue-at", "-"]);
+        }
         if let Some(size) = download.size {
             command.arg("--max-filesize").arg(size.to_string());
         }
+        let log = cache.join(format!("{}.log", download.filename));
         let mut child = command
             .arg("--output")
             .arg(&partial)
             .arg(&download.url)
             .stdout(Stdio::null())
-            .stderr(File::create(stage.0.join("curl.log"))?)
+            .stderr(File::create(&log)?)
             .spawn()?;
         let exit = loop {
             if cancel.load(Ordering::Relaxed) {
@@ -240,11 +250,22 @@ pub fn fetch(
             thread::sleep(Duration::from_millis(400));
         };
         if !exit.success() {
-            let detail = fs::read_to_string(stage.0.join("curl.log")).unwrap_or_default();
+            let detail = fs::read_to_string(&log).unwrap_or_default();
             return Err(format!("{}下载失败（{exit}）\n{}", pack.label(), detail.trim()).into());
         }
-        status(format!("正在校验{}…", pack.label()));
-        if !matches_download(&partial, download, cancel)? {
+        let label = pack.label();
+        if !matches_download(&partial, download, cancel, &|read, total| {
+            let total = if total == 0 {
+                String::new()
+            } else {
+                format!(" / {} MiB", total / 1_048_576)
+            };
+            status(format!(
+                "正在校验{label}… {} MiB{total}",
+                read / 1_048_576
+            ));
+        })? {
+            let _ = fs::remove_file(&partial);
             return Err(format!("{}的文件大小或 SHA-256 与发布记录不符。", pack.label()).into());
         }
         check_cancel(cancel)?;
@@ -257,9 +278,12 @@ pub fn fetch(
     ));
     let outcome = install_database(pack, &destination, root, download.version, cancel, status)
         .map_err(|error| format!("{} 安装失败，保留原有字幕库。\n{error}", download.version))?;
+    if matches!(outcome, RadioInstall::Installed) {
+        let _ = prune_older(root, pack.channel(), download.version);
+    }
     Ok(match outcome {
         RadioInstall::Installed => format!(
-            "{} {} 已安装，重启游戏后生效。",
+            "{} {} 已安装。游戏已打开时，关掉再打开该频道即可。",
             pack.label(),
             download.version
         ),
@@ -268,13 +292,44 @@ pub fn fetch(
 }
 
 #[cfg(windows)]
-fn matches_download(path: &Path, item: &Download, cancel: &AtomicBool) -> Result<bool> {
+fn matches_download(
+    path: &Path,
+    item: &Download,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64, u64),
+) -> Result<bool> {
     if let Some(expected) = item.size {
         if fs::metadata(path)?.len() != expected {
             return Ok(false);
         }
     }
-    Ok(sha256(path, cancel)? == item.digest)
+    Ok(sha256(path, cancel, progress)? == item.digest)
+}
+
+fn prune_older(root: &Path, channel: Channel, installed: DatabaseVersion) -> Result<()> {
+    let parent = hearclear::database_version::managed_path(root, channel);
+    let entries = match fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(version) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<DatabaseVersion>().ok())
+        else {
+            continue;
+        };
+        if version < installed {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
 }
 
 fn extract(
@@ -424,7 +479,7 @@ fn install_police(
     }
     // The DLL receives fixed local paths. Paths embedded in an upstream manifest
     // are never used to select files on the player's computer.
-    Ok(serde_json::json!({
+    let mut entry = serde_json::json!({
         "id": "police_unified",
         "backend": "police_unified",
         "database": "police/unified.tracks.sqlite",
@@ -433,7 +488,17 @@ fn install_police(
         "police_metadata": "police/police-metadata.sqlite",
         "config": "police/unified.engine.json",
         "subtitles": {"default": "police/unified.subtitles.zh-Hans.sqlite"}
-    }))
+    });
+    if ready.join("police/unified.spectral.templates.json").is_file() {
+        entry["spectral_templates"] = "police/unified.spectral.templates.json".into();
+    }
+    if ready.join("police/unified.track-postings.index.json").is_file() {
+        entry["track_index"] = "police/unified.track-postings.index.json".into();
+    }
+    if ready.join("police/police-reset-audio.sqlite").is_file() {
+        entry["police_reset_audio"] = "police/police-reset-audio.sqlite".into();
+    }
+    Ok(entry)
 }
 
 #[cfg(windows)]
@@ -448,10 +513,12 @@ pub fn system_curl() -> Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length])).join("curl.exe"))
 }
 
-fn sha256(path: &Path, cancel: &AtomicBool) -> Result<String> {
+fn sha256(path: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> Result<String> {
     let mut file = File::open(path)?;
+    let total = file.metadata().map(|info| info.len()).unwrap_or(0);
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 256 * 1024];
+    let mut read = 0u64;
     loop {
         check_cancel(cancel)?;
         let size = file.read(&mut buffer)?;
@@ -459,6 +526,10 @@ fn sha256(path: &Path, cancel: &AtomicBool) -> Result<String> {
             break;
         }
         hash.update(&buffer[..size]);
+        read += size as u64;
+        if read == total || read.is_multiple_of(32 * 1_048_576) {
+            progress(read, total);
+        }
     }
     Ok(format!("{:x}", hash.finalize()))
 }

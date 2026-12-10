@@ -98,6 +98,25 @@ impl Analyzer {
         output
     }
 
+    pub(crate) fn magnitude_frame(&self, samples: &[f32], center: usize) -> [f64; BINS] {
+        let full = self.spectrum(samples, center);
+        std::array::from_fn(|bin| full[bin])
+    }
+
+    /// Real power spectrum of 512 time samples. Used by the short police templates.
+    pub(crate) fn power(&self, input: &[f64; FFT]) -> [f64; BINS + 1] {
+        let mut values = [(0.0, 0.0); FFT];
+        for (offset, sample) in input.iter().enumerate() {
+            let reversed = offset.reverse_bits() >> (usize::BITS - FFT.ilog2());
+            values[reversed].0 = *sample;
+        }
+        self.transform(&mut values);
+        std::array::from_fn(|bin| {
+            let (real, imaginary) = values[bin];
+            real * real + imaginary * imaginary
+        })
+    }
+
     fn spectrum(&self, samples: &[f32], center: usize) -> [f64; BINS + 1] {
         let mut values = [(0.0, 0.0); FFT];
         for (offset, weight) in self.window.iter().enumerate() {
@@ -112,6 +131,14 @@ impl Analyzer {
             let reversed = offset.reverse_bits() >> (usize::BITS - FFT.ilog2());
             values[reversed].0 = f64::from(samples[source]) * weight;
         }
+        self.transform(&mut values);
+        std::array::from_fn(|bin| {
+            let (real, imaginary) = values[bin];
+            real.hypot(imaginary)
+        })
+    }
+
+    fn transform(&self, values: &mut [(f64, f64); FFT]) {
         for power in 1..=FFT.ilog2() {
             let size = 1 << power;
             let half = size / 2;
@@ -127,10 +154,6 @@ impl Analyzer {
                 }
             }
         }
-        std::array::from_fn(|bin| {
-            let (real, imaginary) = values[bin];
-            real.hypot(imaginary)
-        })
     }
 
     fn prune(&self, spectrum: &[[f64; BINS + 1]], decay: f64) -> Vec<Vec<usize>> {
@@ -249,6 +272,70 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
                 .sum()
         })
         .collect()
+}
+
+fn content_key(samples: &[f32]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for sample in samples.iter().step_by(8) {
+        hash ^= sample.to_bits() as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^ samples.len() as u64
+}
+
+struct SharedFeatures {
+    resampled: std::collections::VecDeque<(u64, u32, u32, std::sync::Arc<[f32]>)>,
+    hashes: std::collections::VecDeque<(u64, u64, std::sync::Arc<[(i32, u32)]>)>,
+}
+
+fn shared() -> &'static std::sync::Mutex<SharedFeatures> {
+    static SHARED: std::sync::OnceLock<std::sync::Mutex<SharedFeatures>> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| {
+        std::sync::Mutex::new(SharedFeatures {
+            resampled: std::collections::VecDeque::new(),
+            hashes: std::collections::VecDeque::new(),
+        })
+    })
+}
+
+/// Reuse a resample when another channel just converted the same audio.
+pub fn shared_resample(input: &[f32], from: u32, to: u32) -> std::sync::Arc<[f32]> {
+    let key = content_key(input);
+    let cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, _, _, audio)) = cache
+        .resampled
+        .iter()
+        .find(|(found, source, target, _)| *found == key && *source == from && *target == to)
+    {
+        return std::sync::Arc::clone(audio);
+    }
+    drop(cache);
+    let audio: std::sync::Arc<[f32]> = resample(input, from, to).into();
+    let mut cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
+    cache.resampled.push_front((key, from, to, std::sync::Arc::clone(&audio)));
+    cache.resampled.truncate(8);
+    audio
+}
+
+/// Reuse landmark hashes when the samples and density match a recent window.
+pub fn shared_hashes(samples: &[f32], density: f64) -> std::sync::Arc<[(i32, u32)]> {
+    let key = content_key(samples);
+    let density_key = density.to_bits();
+    let cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, _, hashes)) = cache
+        .hashes
+        .iter()
+        .find(|(found, used, _)| *found == key && *used == density_key)
+    {
+        return std::sync::Arc::clone(hashes);
+    }
+    drop(cache);
+    let analyzer = Analyzer::new();
+    let hashes: std::sync::Arc<[(i32, u32)]> = analyzer.hashes(samples, density).into();
+    let mut cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
+    cache.hashes.push_front((key, density_key, std::sync::Arc::clone(&hashes)));
+    cache.hashes.truncate(8);
+    hashes
 }
 
 fn bessel(x: f64) -> f64 {

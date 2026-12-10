@@ -115,6 +115,8 @@ struct Hud {
     police_broadcasts: VecDeque<FeedEntry>,
     lyrics: Option<Lyrics>,
     status: [ChannelStatus; 4],
+    detail: [String; 4],
+    loaded: [String; 4],
 }
 
 struct LiveControls {
@@ -223,9 +225,12 @@ struct ChannelWorker<'a> {
 }
 
 impl ChannelWorker<'_> {
-    fn publish(&self, status: ChannelStatus) {
+    fn publish(&self, status: ChannelStatus, detail: &str, loaded: &str) {
         if let Ok(mut hud) = self.state.lock() {
-            hud.status[self.channel as usize] = status;
+            let index = self.channel as usize;
+            hud.status[index] = status;
+            hud.detail[index] = detail.to_string();
+            hud.loaded[index] = loaded.to_string();
             if status != ChannelStatus::Ready {
                 hud.captions[self.channel as usize] = None;
                 hud.companions[self.channel as usize] = None;
@@ -243,7 +248,7 @@ impl ChannelWorker<'_> {
     fn run(&self, receiver: Receiver<AudioPacket>) {
         loop {
             if !is_enabled(&self.controls.enabled, self.channel) {
-                self.publish(ChannelStatus::Disabled);
+                self.publish(ChannelStatus::Disabled, "", "");
                 while !is_enabled(&self.controls.enabled, self.channel) {
                     match receiver.recv_timeout(Duration::from_millis(150)) {
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -251,15 +256,20 @@ impl ChannelWorker<'_> {
                     }
                 }
             }
-            self.publish(ChannelStatus::Loading);
+            self.publish(ChannelStatus::Loading, "", "");
             let presence = ChannelStatus::inspect(&self.root, self.channel);
             if presence == ChannelStatus::Missing {
-                self.publish(ChannelStatus::Missing);
+                self.publish(ChannelStatus::Missing, "", "");
             } else {
                 match (|| {
                     let stream = Radio::open_channel(&self.root, &self.language, self.channel)?
                         .stream(audio::RATE)?;
-                    self.publish(ChannelStatus::Ready);
+                    let loaded = crate::database_version::installed_version(&self.root, self.channel)
+                        .ok()
+                        .flatten()
+                        .map(|version| version.to_string())
+                        .unwrap_or_default();
+                    self.publish(ChannelStatus::Ready, "", &loaded);
                     record(
                         self.log,
                         &format!("{} resource ready ({})", self.channel.id(), self.language),
@@ -276,7 +286,8 @@ impl ChannelWorker<'_> {
                     Ok(true) => continue,
                     Ok(false) => return,
                     Err(error) => {
-                        self.publish(ChannelStatus::Failed);
+                        let detail = brief_error(&error.to_string());
+                        self.publish(ChannelStatus::Failed, &detail, "");
                         record(
                             self.log,
                             &format!("{} resource stopped: {error}", self.channel.id()),
@@ -294,7 +305,22 @@ impl ChannelWorker<'_> {
     }
 }
 
+fn brief_error(error: &str) -> String {
+    let line = error.lines().next().unwrap_or(error).trim();
+    line.chars().take(48).collect()
+}
+
 fn record(path: &Path, message: &str) {
+    if std::fs::metadata(path).is_ok_and(|info| info.len() > 256 * 1024) {
+        if let Ok(bytes) = std::fs::read(path) {
+            let tail = bytes.len().saturating_sub(64 * 1024);
+            let start = bytes[tail..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(tail, |index| tail + index + 1);
+            let _ = std::fs::write(path, &bytes[start..]);
+        }
+    }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{message}");
     }
@@ -303,6 +329,8 @@ fn record(path: &Path, message: &str) {
 #[derive(Clone)]
 struct AudioPacket {
     samples: Arc<[f32]>,
+    left: Arc<[f32]>,
+    right: Arc<[f32]>,
     end: f64,
     discontinuity: bool,
     sequence: u64,
@@ -336,6 +364,8 @@ fn capture_audio(
                     }
                     let packet = AudioPacket {
                         samples: Arc::from(samples.as_slice()),
+                        left: Arc::from(packet.left.as_slice()),
+                        right: Arc::from(packet.right.as_slice()),
                         end: packet.end,
                         discontinuity: packet.discontinuity,
                         sequence,
@@ -397,17 +427,16 @@ fn match_audio(
                     }
                 } else {
                     let start = packet.end - packet.samples.len() as f64 / f64::from(audio::RATE);
+                    // A full matcher queue drops packets. Continuous timestamps are
+                    // the same stream; only a real time jump starts over.
                     if packet.discontinuity
-                        || previous.is_some_and(|(sequence, end)| {
-                            packet.sequence != sequence.wrapping_add(1)
-                                || (start - end).abs() > 0.15
-                        })
+                        || previous.is_some_and(|(_, end)| (start - end).abs() > 0.15)
                     {
                         stats.gaps += 1;
                         stream.reset();
                     }
                     stats.packet(&packet.samples);
-                    stream.push(&packet.samples, packet.end)?;
+                    stream.push_channels(&packet.samples, &packet.left, &packet.right, packet.end)?;
                     previous = Some((packet.sequence, packet.end));
                 }
             }
@@ -479,7 +508,28 @@ fn match_audio(
             for notice in stream.take_notices() {
                 record(log, &notice);
             }
-            Some(stream.police_card(clock.now()))
+            Some({
+                stream.set_wanted_stars(crate::wanted::player_stars());
+                let mut ids = shared
+                    .lock()
+                    .map(|hud| {
+                        hud.police_broadcasts
+                            .iter()
+                            .filter(|entry| now < entry.show_until)
+                            .map(|entry| entry.broadcast.caption.audio_id.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if let Some(entry) = &broadcast {
+                    let id = entry.caption.audio_id.clone();
+                    if !id.is_empty() && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                let audio_now = clock.now();
+                stream.note_visible_police(&ids, audio_now);
+                stream.police_card(audio_now)
+            })
         } else {
             None
         };

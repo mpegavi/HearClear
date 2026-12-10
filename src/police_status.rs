@@ -13,6 +13,8 @@ use std::{
 
 const CARD_LIFE: f64 = 18.0;
 const FOLLOWUP_LIFE: f64 = 5.0;
+const SUPPORT_LIFE: f64 = 20.0;
+const SUPPORT_TAIL: f64 = 5.0;
 const ACTIVITY_LIFE: f64 = 7.0;
 const VISUAL_STALE_AFTER: f64 = 30.0;
 const FACT_HISTORY: f64 = 90.0;
@@ -30,6 +32,19 @@ pub(crate) fn card_page(elapsed: Duration, page_count: usize, review_window: Dur
     }
     let page_ms = (review_window.as_millis() / page_count as u128).clamp(1_000, 7_000);
     ((elapsed.as_millis() / page_ms) % page_count as u128) as usize
+}
+
+#[cfg(windows)]
+pub(crate) fn elapsed_for_page(
+    page: usize,
+    page_count: usize,
+    review_window: Duration,
+) -> Duration {
+    if page_count <= 1 || page == 0 {
+        return Duration::ZERO;
+    }
+    let page_ms = (review_window.as_millis() / page_count as u128).clamp(1_000, 7_000);
+    Duration::from_millis((page as u128 * page_ms) as u64)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +78,20 @@ pub struct CardField {
     pub age: Option<u32>,
     pub(crate) subject: Option<CardSubject>,
     pub(crate) observed_at_us: i64,
+}
+
+impl Card {
+    /// Seconds on the clock are not a new fact. Paging stays on the same card.
+    pub(crate) fn same_facts(&self, other: &Self) -> bool {
+        self.heading == other.heading
+            && self.fields.len() == other.fields.len()
+            && self.fields.iter().zip(&other.fields).all(|(left, right)| {
+                left.kind == right.kind
+                    && left.value == right.value
+                    && left.subject == right.subject
+                    && left.observed_at_us == right.observed_at_us
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -126,25 +155,25 @@ impl Card {
                 let mut lines: Vec<CardLine> = Vec::new();
                 let mut available = BTreeMap::<_, usize>::new();
                 for field in fields {
-                    let text = match field.kind {
-                        Mobility => format!("移动方式 · {}", field.value),
-                        Tracker => format!("定位 · {}", field.value),
-                        _ => field.value.clone(),
+                    let text = if field.kind == Tracker {
+                        format!("定位 · {}", field.value)
+                    } else {
+                        field.value.clone()
                     };
-                    let timestamp = (field.observed_at_us, field.age, field.subject.as_ref());
-                    let person_detail = matches!(group, Subject(_) | Unassigned)
-                        && matches!(field.kind, Appearance | Clothing);
-                    let line = if (group == Scene && field.kind == Mobility) || person_detail {
-                        available.remove(&timestamp)
+                    // Join only facts that share one update time, and keep that time.
+                    let stamp = field.observed_at_us;
+                    let joinable = field.kind == PoliceLocation;
+                    let line = if joinable {
+                        available.remove(&stamp)
                     } else {
                         None
                     };
                     if let Some(index) = line {
-                        lines[index].text.push_str("  /  ");
+                        lines[index].text.push_str(" / ");
                         lines[index].text.push_str(&text);
                     } else {
-                        if (group == Scene && field.kind == Location) || person_detail {
-                            available.entry(timestamp).or_insert(lines.len());
+                        if joinable {
+                            available.insert(stamp, lines.len());
                         }
                         lines.push(CardLine {
                             text,
@@ -260,6 +289,8 @@ struct Fact {
 struct Report {
     facts: Vec<Fact>,
     terminal: Option<&'static str>,
+    /// Audio that produced this report. A visible matching subtitle can hold its support line.
+    asset_id: String,
 }
 
 impl Report {
@@ -509,6 +540,12 @@ pub struct Status {
     facts: Intelligence,
     last_activity: Option<(f64, f64)>,
     idle_seconds: Option<u8>,
+    /// Live wanted stars from the game. `None` means the level could not be read.
+    wanted_stars: Option<u8>,
+    /// Audio time of a wasted or busted stinger. Reports that started at or before it stay out.
+    pursuit_boundary: Option<f64>,
+    /// Support lines already extended by a subtitle that has since left the screen.
+    support_until: BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Default)]
@@ -518,6 +555,10 @@ struct Intelligence {
     updated: Option<f64>,
     last_contact: Option<f64>,
     pursuit_active: bool,
+    /// Once two people, or a split, have been reported, later anonymous facts stay anonymous.
+    several_people: bool,
+    /// The one named person anonymous appearance and clothing attach to.
+    sole_person: Option<String>,
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -531,6 +572,7 @@ struct FieldKey {
 struct KnownField {
     values: BTreeMap<String, String>,
     observed_at: f64,
+    source: String,
 }
 
 impl KnownField {
@@ -551,6 +593,35 @@ struct SearchHeading<'a> {
     text: String,
     observed_at: f64,
     included: [Option<&'a FieldKey>; 3],
+}
+
+fn person_fact(target: &str) -> bool {
+    matches!(target, "appearance" | "clothing" | "threat")
+}
+
+fn sighting(detail: &str) -> bool {
+    matches!(detail, "known" | "possible" | "historical" | "incident")
+}
+
+fn support_hold_key(unit: &str, observed_at: f64) -> String {
+    format!("{unit}:{}", (observed_at * 1_000_000.0).round() as i64)
+}
+
+fn support_line_open(
+    key: &FieldKey,
+    field: &KnownField,
+    now: f64,
+    holds: &BTreeMap<String, f64>,
+) -> bool {
+    if key.target != "deployment" {
+        return true;
+    }
+    let until = field.observed_at + SUPPORT_LIFE;
+    let held = holds
+        .get(&support_hold_key(&key.subject, field.observed_at))
+        .copied()
+        .unwrap_or(until);
+    now <= until.max(held)
 }
 
 fn subject_id(id: &str) -> &str {
@@ -696,6 +767,35 @@ impl Status {
         self.idle_seconds = Some(seconds);
     }
 
+    /// `Some(0)` closes the card. `Some(1..=6)` keeps it up until the stars
+    /// disappear. `None` leaves the idle timeout in charge.
+    /// Drop pursuit facts that started at or before the stinger. A later broadcast can still open a new card.
+    pub fn end_pursuit(&mut self, stamp: f64) -> bool {
+        if !stamp.is_finite() || self.pursuit_boundary.is_some_and(|bound| stamp <= bound) {
+            return false;
+        }
+        self.pursuit_boundary = Some(stamp);
+        self.reports.retain(|(onset, _)| *onset > stamp);
+        self.checkpoint = Intelligence::default();
+        self.checkpoint_at = Some(stamp);
+        self.facts = Intelligence::default();
+        let idle = self.idle_timeout();
+        let hold = self.stars_hold();
+        for (time, report) in &self.reports {
+            self.facts.apply(report, *time, idle, hold);
+        }
+        self.last_activity = self.reports.last().map(|(time, _)| (*time, *time));
+        true
+    }
+
+    pub fn set_wanted_stars(&mut self, stars: Option<u8>) {
+        self.wanted_stars = stars.filter(|level| *level <= 6);
+    }
+
+    fn stars_hold(&self) -> bool {
+        matches!(self.wanted_stars, Some(1..=6))
+    }
+
     pub fn observe(
         &mut self,
         catalog: Option<&Catalog>,
@@ -725,7 +825,8 @@ impl Status {
         if self.recent.len() > REPORT_LIMIT {
             self.recent.pop_front();
         }
-        if let Some(report) = report {
+        if let Some(mut report) = report {
+            report.asset_id = id.to_string();
             self.apply(report, onset, now);
         }
         Ok(())
@@ -735,10 +836,13 @@ impl Status {
         if report.facts.is_empty() && report.terminal.is_none() {
             return;
         }
-        if self.checkpoint_at.is_some_and(|time| onset <= time) {
+        if self.pursuit_boundary.is_some_and(|bound| onset <= bound)
+            || self.checkpoint_at.is_some_and(|time| onset <= time)
+        {
             return;
         }
         let idle_timeout = self.idle_timeout();
+        let hold = self.stars_hold();
         let index = self.reports.partition_point(|(time, _)| *time <= onset);
         self.reports.insert(index, (onset, report));
         let settled = self
@@ -746,19 +850,44 @@ impl Status {
             .partition_point(|(time, _)| now - time >= FACT_HISTORY)
             .max(self.reports.len().saturating_sub(REPORT_LIMIT));
         for (time, report) in self.reports.drain(..settled) {
-            self.checkpoint.apply(&report, time, idle_timeout);
+            self.checkpoint.apply(&report, time, idle_timeout, hold);
             self.checkpoint_at = Some(time);
         }
         // Recognition may finish out of order when several units are speaking.
         // Replay bounded recent reports so each field follows the audio timeline.
         self.facts.clone_from(&self.checkpoint);
         for (time, report) in &self.reports {
-            self.facts.apply(report, *time, idle_timeout);
+            self.facts.apply(report, *time, idle_timeout, hold);
         }
     }
 
+    /// The matching police subtitle is still on screen. Its support line stays at least five seconds after this moment.
+    pub(crate) fn note_visible_audio(&mut self, ids: &[String], now: f64) {
+        for (key, field) in &self.facts.fields {
+            if key.target != "deployment"
+                || field.source.is_empty()
+                || !ids.iter().any(|id| id == &field.source)
+            {
+                continue;
+            }
+            let until = (field.observed_at + SUPPORT_LIFE).max(now + SUPPORT_TAIL);
+            let hold = support_hold_key(&key.subject, field.observed_at);
+            self.support_until
+                .entry(hold)
+                .and_modify(|old| *old = (*old).max(until))
+                .or_insert(until);
+        }
+        self.support_until.retain(|_, until| *until > now);
+    }
+
     pub fn card(&self, now: f64) -> Option<Card> {
-        self.facts.card(now, self.idle_timeout()).or_else(|| {
+        if self.wanted_stars == Some(0) {
+            return self.facts.ending(now);
+        }
+        let hold = self.stars_hold();
+        self.facts
+            .card(now, self.idle_timeout(), hold, &self.support_until)
+            .or_else(|| {
             let (onset, time) = self.last_activity?;
             let after_end = self.facts.terminal.is_none_or(|(_, end)| onset > end);
             (after_end && now - time < ACTIVITY_LIFE).then(|| Card {
@@ -771,10 +900,20 @@ impl Status {
 }
 
 impl Intelligence {
-    fn apply(&mut self, report: &Report, onset: f64, idle_timeout: f64) {
-        if self
-            .updated
-            .is_some_and(|time| onset - time >= self.life(idle_timeout))
+    fn ending(&self, now: f64) -> Option<Card> {
+        let (label, time) = self.terminal?;
+        (now - time < FOLLOWUP_LIFE).then(|| Card {
+            heading: label.into(),
+            heading_age: Some(age_seconds(now, time)),
+            fields: Vec::new(),
+        })
+    }
+
+    fn apply(&mut self, report: &Report, onset: f64, idle_timeout: f64, hold: bool) {
+        if !hold
+            && self
+                .updated
+                .is_some_and(|time| onset - time >= self.life(idle_timeout))
         {
             *self = Self::default();
         }
@@ -791,13 +930,19 @@ impl Intelligence {
             self.updated = Some(onset);
             self.last_contact = None;
             self.pursuit_active = false;
+            self.several_people = false;
+            self.sole_person = None;
             return;
         }
         if report.facts.iter().any(Fact::starts_pursuit) {
             self.pursuit_active = true;
         }
+        self.note_people(report);
+        if let Some(subject) = self.sole_person.clone() {
+            self.bind_anonymous(&subject);
+        }
         for fact in &report.facts {
-            if self.apply_fact(fact, onset) {
+            if self.apply_fact(fact, onset, &report.asset_id) {
                 self.terminal = None;
                 self.updated = Some(onset);
             }
@@ -812,13 +957,117 @@ impl Intelligence {
         }
     }
 
-    fn apply_fact(&mut self, fact: &Fact, onset: f64) -> bool {
+    fn note_people(&mut self, report: &Report) {
+        if report.facts.iter().any(|fact| {
+            fact.target == "suspects" && matches!(fact.value("state"), "multiple" | "split")
+        }) {
+            self.several_people = true;
+        }
+        let mut named = BTreeSet::new();
+        for key in self.fields.keys() {
+            if person_fact(&key.target) && !key.subject.is_empty() {
+                named.insert(key.subject.clone());
+            }
+        }
+        for fact in &report.facts {
+            if fact.operation == "clear" || !person_fact(&fact.target) {
+                continue;
+            }
+            let id = subject_id(fact.value("subjectId"));
+            if !id.is_empty() {
+                named.insert(id.to_string());
+            }
+        }
+        if named.len() > 1 {
+            self.several_people = true;
+        }
+        self.sole_person = (!self.several_people && named.len() == 1)
+            .then(|| named.into_iter().next().unwrap());
+    }
+
+    /// Anonymous appearance, clothing, and threat follow the only named person. Each stored fact keeps its own time.
+    fn bind_anonymous(&mut self, subject: &str) {
+        let keys: Vec<FieldKey> = self
+            .fields
+            .keys()
+            .filter(|key| key.subject.is_empty() && person_fact(&key.target))
+            .cloned()
+            .collect();
+        for key in keys {
+            let Some(anonymous) = self.fields.remove(&key) else {
+                continue;
+            };
+            let mut bound = key;
+            bound.subject = subject.to_string();
+            match self.fields.remove(&bound) {
+                Some(existing) if existing.observed_at > anonymous.observed_at => {
+                    self.fields.insert(bound, existing);
+                }
+                Some(existing) => {
+                    let observed_at = anonymous.observed_at;
+                    let mut values = existing.values;
+                    values.extend(anonymous.values);
+                    let source = if anonymous.source.is_empty() {
+                        existing.source
+                    } else {
+                        anonymous.source
+                    };
+                    self.fields.insert(
+                        bound,
+                        KnownField {
+                            values,
+                            observed_at,
+                            source,
+                        },
+                    );
+                }
+                None => {
+                    self.fields.insert(bound, anonymous);
+                }
+            }
+        }
+    }
+
+    fn bind_subject(&self, key: &mut FieldKey) {
+        if key.subject.is_empty() && person_fact(&key.target) {
+            if let Some(subject) = &self.sole_person {
+                key.subject = subject.clone();
+            }
+        }
+    }
+
+    fn apply_fact(&mut self, fact: &Fact, onset: f64, asset: &str) -> bool {
         if fact.target == "clear" || fact.operation == "clear" {
             return self.clear_fact(fact);
         }
         let Some(mut key) = fact.key() else {
             return false;
         };
+        self.bind_subject(&mut key);
+        if key.target == "deployment" {
+            if let Some(previous) = self.fields.get(&key) {
+                let old = previous.values.get("stage").map(String::as_str);
+                let new = fact.value("stage");
+                let action = fact.value("action");
+                // A unit already on scene stays there. A later request does not put it back in transit.
+                // A return or stand-down order still updates that unit.
+                if matches!(old, Some("arrived" | "on_scene" | "deployed" | "set"))
+                    && matches!(
+                        new,
+                        "requested"
+                            | "ordered"
+                            | "expected"
+                            | "dispatched"
+                            | "assigned"
+                            | "en_route"
+                            | "responding"
+                    )
+                    && !matches!(action, "return_to_base" | "stand_down")
+                {
+                    return false;
+                }
+            }
+        }
         let state = fact.value("state");
         let time = fact.value("timeScope");
         let possible = fact.value("evidenceCertainty") == "possible";
@@ -972,18 +1221,25 @@ impl Intelligence {
         {
             self.last_contact = Some(onset);
         }
+        let source = if key.target == "deployment" {
+            asset.to_string()
+        } else {
+            String::new()
+        };
         self.fields.insert(
             key,
             KnownField {
                 values,
                 observed_at: onset,
+                source,
             },
         );
         true
     }
 
     fn clear_fact(&mut self, fact: &Fact) -> bool {
-        let Some(key) = fact.key() else { return false };
+        let Some(mut key) = fact.key() else { return false };
+        self.bind_subject(&mut key);
         let scopes = fact.value("scope");
         if fact.value("reference").starts_with("speaker_") {
             return false;
@@ -1041,7 +1297,7 @@ impl Intelligence {
         changed
     }
 
-    fn search_heading(&self, now: f64, life: f64) -> Option<SearchHeading<'_>> {
+    fn search_heading(&self, now: f64, life: f64, hold: bool) -> Option<SearchHeading<'_>> {
         let general = |target: &str| {
             self.fields.iter().find(|(key, field)| {
                 key.target == target
@@ -1051,7 +1307,7 @@ impl Intelligence {
             })
         };
         let (search_key, search) = general("search")?;
-        if search.value("state") != "active" || now - search.observed_at >= life {
+        if search.value("state") != "active" || (!hold && now - search.observed_at >= life) {
             return None;
         }
         let phase = general("wantedPhase");
@@ -1098,7 +1354,13 @@ impl Intelligence {
         })
     }
 
-    fn card(&self, now: f64, idle_timeout: f64) -> Option<Card> {
+    fn card(
+        &self,
+        now: f64,
+        idle_timeout: f64,
+        hold: bool,
+        support_until: &BTreeMap<String, f64>,
+    ) -> Option<Card> {
         let age = self.updated.map_or(f64::INFINITY, |time| now - time);
         if let Some((label, time)) = self.terminal {
             if age < FOLLOWUP_LIFE {
@@ -1110,14 +1372,17 @@ impl Intelligence {
             }
         }
         let life = self.life(idle_timeout);
-        if age >= life {
+        if !hold && age >= life {
             return None;
         }
-        let search_heading = self.search_heading(now, life);
+        let search_heading = self.search_heading(now, life, hold);
         let entries: Vec<_> = self
             .fields
             .iter()
-            .filter(|(_, value)| self.pursuit_active || now - value.observed_at < FACT_HISTORY)
+            .filter(|(key, value)| {
+                (hold || self.pursuit_active || now - value.observed_at < FACT_HISTORY)
+                    && support_line_open(key, value, now, support_until)
+            })
             .filter_map(|(key, field)| {
                 let text = field_text(key, &field.values)?;
                 let text = if key.target == "visual"
@@ -1152,6 +1417,19 @@ impl Intelligence {
                     .cmp(&rank(b, b_field))
                     .then_with(|| a_field.observed_at.total_cmp(&b_field.observed_at))
             });
+        let newest_sighting = entries
+            .iter()
+            .filter(|(key, _, _)| key.target == "location" && sighting(&key.detail))
+            .map(|(_, field, _)| field.observed_at)
+            .reduce(f64::max);
+        let direct_visual = entries.iter().any(|(key, field, _)| {
+            key.target == "visual"
+                && matches!(
+                    field.values.get("state").map(String::as_str),
+                    Some("visual" | "regained")
+                )
+                && field.values.get("evidenceCertainty").map(String::as_str) != Some("possible")
+        });
         let mut fields: Vec<_> = entries
             .iter()
             .filter_map(|(key, field, value)| {
@@ -1188,6 +1466,15 @@ impl Intelligence {
                     "deployment" => CardFieldKind::Support,
                     _ => return None,
                 };
+                if direct_visual && kind == CardFieldKind::Location {
+                    return None;
+                }
+                if kind == CardFieldKind::Location
+                    && sighting(&key.detail)
+                    && newest_sighting.is_some_and(|time| field.observed_at < time)
+                {
+                    return None;
+                }
                 let person = match key.subject.as_str() {
                     "suspect_a" => "嫌疑人 A",
                     "suspect_b" => "嫌疑人 B",
@@ -1359,11 +1646,17 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
         "location" => {
             let place = value("place").or_else(|| value("placeLabelEn"));
             let direction = value("direction").filter(|direction| Some(*direction) != place);
-            let location = match (place, direction) {
-                (Some(place), Some(direction)) => format!("{place} · {direction}"),
-                (Some(text), None) | (None, Some(text)) => text.into(),
-                (None, None) => return None,
-            };
+            let heading = value("heading").filter(|heading| {
+                Some(*heading) != place && Some(*heading) != direction
+            });
+            let location = [place, direction, heading]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if location.is_empty() {
+                return None;
+            }
             let reported_role = value("role").unwrap_or_default();
             let possible = value("evidenceCertainty") == Some("possible")
                 || reported_role.starts_with("possible_");
@@ -1412,7 +1705,17 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             });
         }
         "mobility" => {
-            return join(&["colorLabel", "model", "vehicleClass", "description"]).or_else(|| {
+            let mut described = Vec::new();
+            for text in value("colorLabel")
+                .or_else(|| value("colorKey"))
+                .into_iter()
+                .chain(["model", "vehicleClass", "description", "modifier", "era"].into_iter().filter_map(value))
+            {
+                if !described.contains(&text) {
+                    described.push(text);
+                }
+            }
+            return (!described.is_empty()).then(|| described.join(" · ")).or_else(|| {
                 Some(
                     match value("mode")? {
                         "foot" | "on_foot" => "徒步",
@@ -1473,7 +1776,21 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 "fullBody" => "连身装",
                 _ => "",
             };
-            let text = join(&["colorLabel", "type"]).or_else(|| join(&["description", "label"]))?;
+            let mut text = Vec::new();
+            for piece in value("colorLabel")
+                .or_else(|| value("colorKey"))
+                .into_iter()
+                .chain(["type", "description", "pattern", "label"].into_iter().filter_map(value))
+            {
+                if !text.contains(&piece) {
+                    text.push(piece);
+                }
+            }
+            let text = if text.is_empty() {
+                return None;
+            } else {
+                text.join(" · ")
+            };
             return Some(if part.is_empty() {
                 text
             } else {
@@ -1644,6 +1961,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_ticking_clock_is_the_same_card() {
+        let mut current = Card {
+            heading: "正在追捕".into(),
+            heading_age: Some(3),
+            fields: vec![CardField {
+                kind: CardFieldKind::Location,
+                value: "旧码头".into(),
+                age: Some(3),
+                subject: None,
+                observed_at_us: 1_000_000,
+            }],
+        };
+        let mut later = current.clone();
+        later.heading_age = Some(4);
+        later.fields[0].age = Some(4);
+        assert!(current.same_facts(&later));
+        current.fields[0].value = "东站".into();
+        assert!(!current.same_facts(&later));
+    }
+
+    #[test]
     fn shorter_cards_reach_later_pages_before_their_timeout() {
         let window = Duration::from_secs(18);
         assert_eq!(card_page(Duration::ZERO, 4, window), 0);
@@ -1690,14 +2028,23 @@ mod tests {
             120.0,
             121.0,
         );
+        assert!(status.card(139.0).unwrap().fields.iter().any(|field| {
+            field.value == "空中一号 · 返航中"
+        }));
         let card = status.card(144.0).unwrap();
         assert!(card.fields.iter().any(|field| field.value == "北桥"));
         assert!(card
             .fields
             .iter()
-            .any(|field| field.value == "空中一号 · 返航中"));
+            .all(|field| field.value != "空中一号 · 返航中"));
 
         assert!(status.card(145.0).is_none());
+        status.set_wanted_stars(Some(3));
+        assert!(status.card(200.0).is_some());
+        status.set_wanted_stars(Some(0));
+        assert!(status.card(200.0).is_none());
+        status.set_wanted_stars(None);
+        assert!(status.card(110.0).is_some());
         status.apply(
             reviewed(json!([
                 {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
@@ -1841,25 +2188,249 @@ mod tests {
         };
         assert_eq!(
             values(&sections[0]),
-            [
-                "最后目击 · 旧码头（目击者）  /  移动方式 · 蓝色 · 轿车",
-                "疑似地点 · 东站",
-            ]
+            ["疑似地点 · 东站", "蓝色 · 轿车"]
         );
         assert_eq!(
             values(&sections[1]),
             [
-                "警方搜寻范围 · 港区",
-                "封路地点 · 西桥",
+                "警方搜寻范围 · 港区 / 封路地点 · 西桥",
                 "地面二组 · 已到场",
                 "空中一号 · 在途",
             ]
         );
         assert_eq!(
             values(&sections[2]),
-            ["约 30 岁 · 高个子  /  上装 · 灰色 · 夹克"]
+            ["约 30 岁 · 高个子", "上装 · 灰色 · 夹克"]
         );
         assert_eq!(values(&sections[3]), ["戴眼镜", "下装 · 长裤"]);
+    }
+
+    #[test]
+    fn direct_visual_hides_the_known_place_and_an_on_scene_unit_stays() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
+                {"target":"visual","values":{"state":"visual","observerId":"air_1"}},
+                {"target":"deployment","values":{"unit":"地面二组","stage":"on_scene"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"地面二组","stage":"requested"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.card(13.0).unwrap();
+        let text = card
+            .sections()
+            .into_iter()
+            .flat_map(|section| section.lines)
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("已到场")));
+        assert!(text.iter().all(|line| !line.contains("旧码头")));
+        assert!(text.iter().all(|line| !line.contains("请求支援")));
+    }
+
+    #[test]
+    fn one_known_person_takes_unassigned_looks_and_keeps_each_time() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"unattributed","attributes":{"build":{"description":"高个子"}}}},
+                {"target":"clothing","values":{"subjectId":"unattributed","parts":{"top":"白衬衫"}}},
+                {"target":"appearance","values":{"subjectId":"first","identityConfirmed":true,"name":"杰森"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"clothing","values":{"subjectId":"unattributed","parts":{"headgear":{"type":"黑帽"}}}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.card(20.0).unwrap();
+        let sections = card.sections();
+        assert!(sections.iter().all(|section| section.label != "未归属特征"));
+        let person = sections
+            .iter()
+            .find(|section| section.label == "嫌疑人 A")
+            .unwrap();
+        let line = |text: &str| {
+            person
+                .lines
+                .iter()
+                .find(|line| line.text.contains(text))
+                .unwrap_or_else(|| panic!("{text}"))
+        };
+        assert!(line("杰森").text.contains("身份已确认"));
+        assert_eq!(line("高个子").age, Some(10));
+        assert_eq!(line("白衬衫").age, Some(10));
+        assert_eq!(line("黑帽").age, Some(5));
+    }
+
+    #[test]
+    fn several_people_leave_unassigned_looks_in_their_own_group() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"}},
+                {"target":"appearance","values":{"subjectId":"second","description":"戴眼镜"}},
+                {"target":"clothing","values":{"subjectId":"unattributed","parts":{"top":"夹克"}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let labels: Vec<_> = status
+            .card(12.0)
+            .unwrap()
+            .sections()
+            .into_iter()
+            .map(|section| (section.label.to_string(), section.lines))
+            .collect();
+        let unassigned = labels
+            .iter()
+            .find(|(label, _)| label == "未归属特征")
+            .unwrap();
+        assert!(unassigned.1.iter().any(|line| line.text.contains("夹克")));
+        assert!(labels.iter().any(|(label, lines)| {
+            label == "嫌疑人 A" && lines.iter().all(|line| !line.text.contains("夹克"))
+        }));
+    }
+
+    #[test]
+    fn a_split_keeps_later_unassigned_looks_apart() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"}},
+                {"target":"clothing","values":{"subjectId":"unattributed","parts":{"top":"夹克"}}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert!(status.card(11.0).unwrap().sections().iter().all(|section| {
+            section.label != "未归属特征"
+        }));
+        status.apply(
+            reviewed(json!([
+                {"target":"suspects","values":{"state":"split"}},
+                {"target":"clothing","values":{"subjectId":"unattributed","parts":{"bottom":"长裤"}}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.card(14.0).unwrap();
+        let sections = card.sections();
+        assert!(sections.iter().any(|section| {
+            section.label == "嫌疑人 A" && section.lines.iter().any(|line| line.text.contains("夹克"))
+        }));
+        assert!(sections.iter().any(|section| {
+            section.label == "未归属特征"
+                && section.lines.iter().any(|line| line.text.contains("长裤"))
+                && section.lines.iter().all(|line| !line.text.contains("夹克"))
+        }));
+    }
+
+    #[test]
+    fn one_known_person_takes_an_unassigned_threat() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"}},
+                {"target":"threat","values":{"subjectId":"unattributed","certainty":"confirmed","armed":true}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(12.0).unwrap();
+        let sections = card.sections();
+        assert!(sections.iter().all(|section| section.label != "警情提醒"));
+        assert!(sections.iter().any(|section| {
+            section.label == "嫌疑人 A" && section.lines.iter().any(|line| line.text.contains("持械"))
+        }));
+    }
+
+    #[test]
+    fn support_leaves_on_its_own_and_a_visible_subtitle_holds_it() {
+        let mut status = Status::default();
+        let mut report = reviewed(json!([
+            {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+            {"target":"deployment","values":{"unit":"空中一号","stage":"en_route"}},
+            {"target":"clothing","values":{"subjectId":"first","parts":{"top":"夹克"}}},
+            {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
+            {"target":"location","values":{"role":"possible_location","place":"东站"}}
+        ]));
+        report.asset_id = "air".into();
+        status.apply(report, 10.0, 10.0);
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"南门"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let shows = |status: &Status, now: f64, text: &str| {
+            status.card(now).is_some_and(|card| {
+                card.fields.iter().any(|field| field.value.contains(text))
+            })
+        };
+        assert!(shows(&status, 29.0, "空中一号"));
+        assert!(shows(&status, 29.0, "夹克"));
+        assert!(shows(&status, 29.0, "南门"));
+        assert!(!shows(&status, 29.0, "旧码头"));
+        assert!(!shows(&status, 29.0, "东站"));
+        assert!(!shows(&status, 31.0, "空中一号"));
+        assert!(shows(&status, 31.0, "夹克"));
+        status.note_visible_audio(&["air".into()], 30.0);
+        assert!(shows(&status, 34.0, "空中一号"));
+        assert!(!shows(&status, 36.0, "空中一号"));
+    }
+
+    #[test]
+    fn a_wasted_stinger_drops_the_old_pursuit_and_keeps_a_later_one() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"place":"旧码头","role":"last_seen"}}
+            ])),
+            9.0,
+            10.0,
+        );
+        assert!(status.card(10.0).is_some());
+        assert!(status.end_pursuit(12.0));
+        assert!(status.card(12.2).is_none());
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"place":"旧码头","role":"last_seen"}}
+            ])),
+            11.0,
+            12.5,
+        );
+        assert!(status.card(12.5).is_none());
+        status.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{"mode":"foot"}}
+            ])),
+            12.7,
+            13.0,
+        );
+        let card = status.card(13.0).unwrap();
+        let text = card
+            .sections()
+            .into_iter()
+            .flat_map(|section| section.lines)
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("徒步")));
+        assert!(text.iter().all(|line| !line.contains("旧码头")));
+        assert!(!status.end_pursuit(12.0));
     }
 
     #[test]

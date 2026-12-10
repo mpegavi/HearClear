@@ -6,7 +6,9 @@ use crate::{
     hotkey::{KeyPress, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
     police_feed::{complete_rows, FeedEntry},
-    police_status::{card_page, card_review_window, CardField, CardFieldKind, CardSubject},
+    police_status::{
+        card_page, card_review_window, elapsed_for_page, CardField, CardFieldKind, CardSubject,
+    },
     radio::{Caption, Channel, PoliceCard},
     runtime_status::{HudStatus, Report},
     Channels, LyricsMode, PoliceFeedMode, Result,
@@ -126,6 +128,7 @@ struct CaptionWindow {
     companion: Option<Caption>,
     police_broadcasts: Vec<FeedEntry>,
     broadcast_slide: Option<BroadcastSlide>,
+    broadcast_heights: Vec<i32>,
     broadcast_pages: Vec<usize>,
     broadcast_paginated: bool,
     card: Option<PoliceCard>,
@@ -136,9 +139,13 @@ struct CaptionWindow {
     visible: bool,
 }
 
+#[derive(Clone, Copy)]
 struct BroadcastSlide {
     started: Instant,
-    entered: usize,
+    /// The newest line grows up from the bottom edge.
+    grow_newest: bool,
+    /// A departed line keeps this much space, then the rows above settle into it.
+    leave: Option<(usize, i32)>,
 }
 
 type PanelLayout = [Option<HudPanel>; Module::ALL.len()];
@@ -182,6 +189,7 @@ impl CaptionWindow {
             companion: None,
             police_broadcasts: Vec::new(),
             broadcast_slide: None,
+            broadcast_heights: Vec::new(),
             broadcast_pages: Vec::new(),
             broadcast_paginated: false,
             card: None,
@@ -323,32 +331,40 @@ impl CaptionWindow {
     ) {
         let changed = self.caption.take().is_some() || self.police_broadcasts != broadcasts;
         let was_animating = self.broadcast_slide.is_some();
+        let newest_arrived = match (broadcasts.first(), self.police_broadcasts.first()) {
+            (Some(incoming), Some(old)) => incoming.broadcast.started_at > old.broadcast.started_at,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let leave = removed_broadcast(&self.police_broadcasts, &broadcasts).and_then(|index| {
+            self.broadcast_heights
+                .get(index)
+                .copied()
+                .filter(|height| *height > 0)
+                .map(|height| (index, height))
+        });
         if !animate || broadcasts.is_empty() || panel.is_none() {
             self.broadcast_slide = None;
-        } else if broadcasts
-            .first()
-            .zip(self.police_broadcasts.first())
-            .is_some_and(|(incoming, old)| incoming.broadcast.started_at > old.broadcast.started_at)
-        {
-            let entered = self
-                .police_broadcasts
-                .first()
-                .and_then(|old| broadcasts.iter().position(|caption| caption == old))
-                .unwrap_or(1)
-                .max(1);
+        } else if newest_arrived || leave.is_some() {
             self.broadcast_slide = Some(BroadcastSlide {
                 started: now,
-                entered,
+                grow_newest: newest_arrived,
+                leave,
             });
         }
-        let mut easing = (0, 0.0);
-        if let Some(slide) = &self.broadcast_slide {
+        let mut grow = 1.0;
+        let mut leave_gap = None;
+        if let Some(slide) = self.broadcast_slide {
             let elapsed = now.saturating_duration_since(slide.started);
             if elapsed >= POLICE_SCROLL_DURATION {
                 self.broadcast_slide = None;
             } else {
                 let time = elapsed.as_secs_f64() / POLICE_SCROLL_DURATION.as_secs_f64();
-                easing = (slide.entered, (1.0 - time).powi(3));
+                let settled = 1.0 - (1.0 - time).powi(3);
+                grow = if slide.grow_newest { settled } else { 1.0 };
+                leave_gap = slide.leave.map(|(index, height)| {
+                    (index, (f64::from(height) * (1.0 - settled)).round() as i32)
+                });
             }
         }
         let pages: Vec<_> = broadcasts
@@ -359,6 +375,7 @@ impl CaptionWindow {
             .collect();
         let mut paginated = self.broadcast_paginated;
         let advance = paginated && pages != self.broadcast_pages;
+        let mut drawn_heights = Vec::new();
         self.render(
             panel.filter(|_| !broadcasts.is_empty()),
             font_family,
@@ -368,9 +385,15 @@ impl CaptionWindow {
                     .iter()
                     .zip(pages.iter().copied())
                     .map(|(entry, page)| (&entry.broadcast.caption, page));
-                paginated = draw_broadcasts(surface, style, lines, display, easing);
+                let (paged, heights) =
+                    draw_broadcasts(surface, style, lines, display, grow, leave_gap);
+                paginated = paged;
+                drawn_heights = heights;
             },
         );
+        if !drawn_heights.is_empty() {
+            self.broadcast_heights = drawn_heights;
+        }
         self.broadcast_pages = pages;
         self.broadcast_paginated = paginated && !broadcasts.is_empty() && panel.is_some();
         if changed {
@@ -386,7 +409,12 @@ impl CaptionWindow {
         now: Instant,
         review_window: Duration,
     ) {
-        if self.card.as_ref().map(|card| &card.heading) != card.as_ref().map(|card| &card.heading) {
+        let content_changed = match (&self.card, &card) {
+            (Some(previous), Some(next)) => !previous.same_facts(next),
+            (None, None) => false,
+            _ => true,
+        };
+        if content_changed {
             self.card_since = None;
         }
         let elapsed = if card.is_some() && panel.is_some() {
@@ -415,7 +443,19 @@ impl CaptionWindow {
         );
         self.card = card;
         self.card_pages = pages;
-        self.card_page = card_page(elapsed, pages, review_window);
+        if content_changed && pages > 1 {
+            let elapsed = elapsed_for_page(pages - 1, pages, review_window);
+            self.card_since = now.checked_sub(elapsed);
+            self.card_page = pages - 1;
+        } else {
+            self.card_page = card_page(
+                self.card_since
+                    .map(|since| now.saturating_duration_since(since))
+                    .unwrap_or(elapsed),
+                pages,
+                review_window,
+            );
+        }
     }
 }
 
@@ -603,6 +643,13 @@ impl Window {
             let lyrics_mode = settings.subtitle_styles.lyrics_mode(layout.as_ref());
             let animate = lyrics_mode == LyricsMode::Scroll && allow_motion && !settings.steady_lyrics;
             let tick = self.lyrics.update(now, hud.lyrics, lyrics_mode, animate);
+            if hud.captions[Channel::Radio as usize].is_some()
+                || hud.companions[Channel::Radio as usize].is_some()
+                || self.lyrics.visible(lyrics_mode)
+            {
+                hud.captions[Channel::Npc as usize] = None;
+                hud.companions[Channel::Npc as usize] = None;
+            }
             let police_mode = settings.subtitle_styles.police_display;
             let recent = settings.subtitle_styles.police_feed == PoliceFeedMode::Recent;
             let has_caption = |channel: Channel| {
@@ -710,12 +757,32 @@ impl Window {
                         },
                     };
                     let viewport = foreground.map(|[_, _, w, h]| [w, h]).or(report.viewport);
-                    let previous = (report.channels, report.hud, report.viewport);
-                    let updated = (hud.status, Some(display), viewport);
+                    let previous = (
+                        report.channels,
+                        report.details.clone(),
+                        report.loaded.clone(),
+                        report.hud,
+                        report.viewport,
+                    );
+                    let updated = (
+                        hud.status,
+                        hud.detail.clone(),
+                        hud.loaded.clone(),
+                        Some(display),
+                        viewport,
+                    );
                     if previous != updated {
-                        (report.channels, report.hud, report.viewport) = updated;
+                        report.channels = updated.0;
+                        report.details = updated.1;
+                        report.loaded = updated.2;
+                        report.hud = updated.3;
+                        report.viewport = updated.4;
                         if let Err(error) = report.write(directory) {
-                            (report.channels, report.hud, report.viewport) = previous;
+                            report.channels = previous.0;
+                            report.details = previous.1;
+                            report.loaded = previous.2;
+                            report.hud = previous.3;
+                            report.viewport = previous.4;
                             record(log, &format!("HearClear status could not be saved: {error}"));
                         }
                     }
@@ -1043,13 +1110,19 @@ impl DialogueRows {
     }
 }
 
+fn removed_broadcast(previous: &[FeedEntry], next: &[FeedEntry]) -> Option<usize> {
+    let index = previous.iter().position(|old| !next.contains(old))?;
+    (index < next.len()).then_some(index)
+}
+
 fn draw_broadcasts<'a>(
     surface: &mut Surface,
     style: HudPanel,
     broadcasts: impl IntoIterator<Item = (&'a Caption, usize)>,
     display: Display,
-    slide: (usize, f64),
-) -> bool {
+    grow: f64,
+    leave: Option<(usize, i32)>,
+) -> (bool, Vec<i32>) {
     let height = surface.size()[1];
     let gap = (style.font_size / 3).max(4).min((height / 8).max(1));
     let top_edge = style.top_inset.unwrap_or(gap).max(3).min(height / 4);
@@ -1069,23 +1142,37 @@ fn draw_broadcasts<'a>(
         })
         .collect();
     let count = complete_rows(rows.iter().map(BroadcastRow::height), available, gap);
-    // The new stack starts below its resting position and moves upward. The
-    // bottom margin absorbs this movement so no message is clipped on entry.
-    let mut bottom = bottom_edge + (f64::from(gap) * slide.1).round() as i32;
-    surface.with_vertical_text_clip([top_edge, height], |surface| {
-        for (index, row) in rows.iter().take(count).enumerate() {
-            let top = bottom - row.height();
-            let opacity = if index == 0 { 255 } else { 205 };
-            let opacity = if index < slide.0 {
-                (f64::from(opacity) * (1.0 - slide.1 * 0.55)).round() as u8
-            } else {
-                opacity
-            };
-            row.paint(surface, top, bottom, style, opacity);
-            bottom = top - gap;
+    let heights: Vec<i32> = rows.iter().map(BroadcastRow::height).collect();
+    // The newest line grows up from the bottom edge. Older lines sit on top of
+    // whatever height it has reached, so they only move as it opens.
+    let mut bottom = bottom_edge;
+    for (index, row) in rows.iter().take(count).enumerate() {
+        if leave.is_some_and(|(slot, _)| slot == index) {
+            bottom -= leave.map(|(_, gap_left)| gap_left).unwrap_or(0);
         }
-    });
-    paginated
+        let full = row.height();
+        let visible = if index == 0 {
+            (f64::from(full) * grow.clamp(0.0, 1.0)).round() as i32
+        } else {
+            full
+        };
+        if visible <= 0 {
+            continue;
+        }
+        let top = bottom - visible;
+        let clip_top = top.max(top_edge);
+        let clip_bottom = bottom.min(height);
+        surface.with_vertical_text_clip([clip_top, clip_bottom], |surface| {
+            row.paint(surface, top, bottom, style, if index == 0 { 255 } else { 205 });
+        });
+        let spacing = if index == 0 {
+            (f64::from(gap) * grow.clamp(0.0, 1.0)).round() as i32
+        } else {
+            gap
+        };
+        bottom = top - spacing;
+    }
+    (paginated, heights)
 }
 
 struct BroadcastRow {
@@ -1944,7 +2031,8 @@ fn draw_sample(
                     panel,
                     broadcasts.iter().map(|caption| (caption, 0)),
                     display,
-                    (0, 0.0),
+                    1.0,
+                    None,
                 );
             } else {
                 draw_caption(surface, panel, &first, display, module);

@@ -25,6 +25,8 @@ struct Index {
     postings_revision: Option<String>,
     #[serde(default)]
     full_postings: bool,
+    source_rows: Option<u64>,
+    source_sha256: Option<String>,
 }
 
 pub struct Compact {
@@ -32,6 +34,9 @@ pub struct Compact {
     offsets: Vec<u64>,
     postings: Npy,
     frame_bits: u32,
+    pub(crate) metadata_sha256: Option<String>,
+    pub(crate) source_rows: Option<u64>,
+    pub(crate) source_sha256: Option<String>,
 }
 
 impl Compact {
@@ -67,12 +72,18 @@ impl Compact {
         }
 
         let stat = fs::metadata(database)?;
+        let mut metadata_sha256 = None;
         let valid = match index.binding.as_deref() {
             Some("metadata_sha256") => {
                 if index.metadata_bytes != Some(stat.len()) {
                     false
                 } else {
-                    index.metadata_sha256.as_deref() == Some(&sha256(database)?)
+                    let digest = sha256(database)?;
+                    let matches = index.metadata_sha256.as_deref() == Some(digest.as_str());
+                    if matches {
+                        metadata_sha256 = Some(digest);
+                    }
+                    matches
                 }
             }
             Some("resource_revision") => {
@@ -121,6 +132,9 @@ impl Compact {
             offsets,
             postings,
             frame_bits: index.frame_bits,
+            metadata_sha256,
+            source_rows: index.source_rows,
+            source_sha256: index.source_sha256,
         })
     }
 
@@ -235,6 +249,139 @@ impl Npy {
                 value[..bytes.len()].copy_from_slice(bytes);
                 u64::from_le_bytes(value)
             })
+            .collect())
+    }
+}
+
+#[derive(Deserialize)]
+struct TrackManifest {
+    version: u32,
+    metadata_sha256: String,
+    rows: u64,
+    source_sha256: Option<String>,
+    track_slots: u32,
+    pages_per_track: Option<u32>,
+    maximum_frame: Option<u64>,
+}
+
+pub struct TrackIndex {
+    version: u32,
+    slots: u32,
+    pages: u32,
+    offsets: Vec<u32>,
+    packed: Npy,
+}
+
+impl TrackIndex {
+    pub fn open(path: &Path, compact: &Compact) -> Result<Self> {
+        let digest = compact
+            .metadata_sha256
+            .as_deref()
+            .ok_or("Track postings require a metadata checksum binding")?;
+        let source_rows = compact
+            .source_rows
+            .ok_or("Track postings require the candidate row count")?;
+        let resolve = |leaf: &str| -> Result<PathBuf> {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("");
+            let prefix = name
+                .strip_suffix("index.json")
+                .filter(|prefix| prefix.ends_with('.') && !prefix.is_empty())
+                .ok_or("Expected a *.index.json track posting file")?;
+            Ok(path.with_file_name(format!("{prefix}{leaf}")))
+        };
+        let manifest: TrackManifest = crate::library::read_json(path)?;
+        let pages = if manifest.version == 1 {
+            1
+        } else if manifest.version == 2 {
+            let maximum = manifest.maximum_frame.ok_or("Missing track posting frame count")?;
+            let pages = manifest.pages_per_track.ok_or("Missing track posting pages")?;
+            if pages < 1 || u64::from(pages) != maximum / 4096 + 1 {
+                return Err("Bad track posting page layout".into());
+            }
+            pages
+        } else {
+            return Err("Unsupported track posting version".into());
+        };
+        if manifest.metadata_sha256 != digest
+            || manifest.rows != source_rows
+            || (manifest.version == 2
+                && compact.source_sha256.is_some()
+                && manifest.source_sha256 != compact.source_sha256)
+        {
+            return Err("Track postings differ from the candidate index".into());
+        }
+        let slots = u64::from(manifest.track_slots);
+        let offset_count = slots * u64::from(pages) + 1;
+        if offset_count > 50_000_000 {
+            return Err("Track posting offset table is too large".into());
+        }
+        let offsets = Npy::open(&resolve("offsets.npy")?, &[4])?.read_all(offset_count as usize)?;
+        if offsets.iter().any(|value| *value > u64::from(u32::MAX))
+            || offsets.first() != Some(&0)
+            || offsets.last() != Some(&manifest.rows)
+            || offsets.windows(2).any(|pair| pair[1] < pair[0])
+        {
+            return Err("Incomplete track posting offsets".into());
+        }
+        let packed = Npy::open(&resolve("packed.npy")?, &[4])?;
+        if packed.len != manifest.rows {
+            return Err("Incomplete track posting rows".into());
+        }
+        Ok(Self {
+            version: manifest.version,
+            slots: manifest.track_slots,
+            pages,
+            offsets: offsets.into_iter().map(|value| value as u32).collect(),
+            packed,
+        })
+    }
+
+    pub fn rows(&mut self, track: i64, first: i64, last: i64) -> Result<Vec<(i32, u32)>> {
+        let max_frame = i64::from(self.pages) * 4096 - 1;
+        let first = first.clamp(0, max_frame);
+        let last = last.clamp(0, max_frame);
+        if track < 0 || track >= i64::from(self.slots) || last < first {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        let mut page = first / 4096;
+        while page <= last / 4096 {
+            let slot = track as usize * self.pages as usize + page as usize;
+            let start = u64::from(self.offsets[slot]);
+            let end = u64::from(self.offsets[slot + 1]);
+            let values = self.read_page(start, end)?;
+            let base = page * 4096;
+            let low = ((first - base).clamp(0, 4095) as u32) << 20;
+            let high = (((last - base).clamp(0, 4095) as u32) << 20) | ((1 << 20) - 1);
+            let from = values.partition_point(|value| *value < low);
+            let to = values.partition_point(|value| *value <= high);
+            for value in &values[from..to] {
+                found.push((((value >> 20) as i64 + base) as i32, value & ((1 << 20) - 1)));
+            }
+            page += 1;
+        }
+        if self.version == 2 {
+            found.sort_unstable_by_key(|&(time, hash)| (hash, time));
+        }
+        Ok(found)
+    }
+
+    fn read_page(&mut self, start: u64, end: u64) -> Result<Vec<u32>> {
+        if end < start || end > self.packed.len {
+            return Err("Track posting page is outside the packed rows".into());
+        }
+        let count = (end - start) as usize;
+        self.packed
+            .file
+            .seek(SeekFrom::Start(self.packed.data + start * 4))?;
+        let mut bytes = vec![0; count * 4];
+        self.packed.file.read_exact(&mut bytes)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four bytes")))
             .collect())
     }
 }

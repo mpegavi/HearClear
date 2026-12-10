@@ -191,6 +191,8 @@ pub struct Capture {
 pub struct Packet {
     pub end: f64,
     pub discontinuity: bool,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
 }
 
 pub struct Clock(i64);
@@ -372,16 +374,30 @@ impl Capture {
             return Ok(None);
         }
         samples.clear();
+        let mut left_channel = Vec::with_capacity(frames as usize);
+        let mut right_channel = Vec::with_capacity(frames as usize);
         if flags & AUDCLNT_BUFFERFLAGS_SILENT as u32 != 0 || data.is_null() {
             samples.resize(frames as usize, 0.0);
+            left_channel.resize(frames as usize, 0.0);
+            right_channel.resize(frames as usize, 0.0);
         } else {
             // WASAPI owns this buffer until ReleaseBuffer on this same thread.
             let bytes = unsafe { std::slice::from_raw_parts(data, frames as usize * 4) };
-            samples.extend(bytes.as_chunks::<4>().0.iter().map(|frame| {
+            for frame in bytes.as_chunks::<4>().0 {
                 let left = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
                 let right = i32::from(i16::from_le_bytes([frame[2], frame[3]]));
-                (left + right) as f32 / 65536.0
-            }));
+                let louder = left.abs().max(right.abs());
+                let quieter = left.abs().min(right.abs());
+                // A voice on one side stays intact. Similar sides stay averaged.
+                let mixed = if louder > 1_000 && louder > quieter.saturating_mul(4) {
+                    louder as f32 / 32_768.0
+                } else {
+                    (left + right) as f32 / 65_536.0
+                };
+                samples.push(mixed);
+                left_channel.push(left as f32 / 32_768.0);
+                right_channel.push(right as f32 / 32_768.0);
+            }
         }
         check(
             unsafe { release(self.capture.0, frames) },
@@ -395,6 +411,8 @@ impl Capture {
         Ok(Some(Packet {
             end,
             discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY as u32 != 0,
+            left: left_channel,
+            right: right_channel,
         }))
     }
 }

@@ -35,12 +35,16 @@ impl PartialEq for FeedEntry {
 pub(crate) fn observe(feed: &mut VecDeque<FeedEntry>, broadcast: Option<Broadcast>, now: Instant) {
     feed.retain(|entry| now < entry.show_until);
     let Some(broadcast) = broadcast else { return };
-    let show_until = now + Duration::from_secs(25);
-    if let Some(existing) = feed.iter_mut().find(|entry| {
-        entry.broadcast.caption == broadcast.caption
-            && (entry.broadcast.started_at - broadcast.started_at).abs() < 0.45
+    let show_until = now + Duration::from_secs_f64(reading_seconds(&broadcast.caption));
+    if let Some(index) = feed.iter().position(|entry| {
+        entry.broadcast.caption.audio_id == broadcast.caption.audio_id
+            && entry.broadcast.caption.cue.start == broadcast.caption.cue.start
+            && entry.broadcast.caption.cue.end == broadcast.caption.cue.end
+            && (entry.broadcast.started_at - broadcast.started_at).abs() < 0.16
     }) {
-        existing.show_until = show_until;
+        // The same utterance keeps its original reading deadline.
+        let entry = feed.remove(index).expect("police line");
+        feed.push_front(entry);
         return;
     }
     let index = feed.partition_point(|entry| entry.broadcast.started_at >= broadcast.started_at);
@@ -53,6 +57,16 @@ pub(crate) fn observe(feed: &mut VecDeque<FeedEntry>, broadcast: Option<Broadcas
         },
     );
     feed.truncate(usize::from(MAX_POLICE_RECENT_LINES));
+}
+
+fn reading_seconds(caption: &crate::radio::Caption) -> f64 {
+    let text = if caption.cue.translation.trim().is_empty() {
+        caption.cue.source.as_str()
+    } else {
+        caption.cue.translation.as_str()
+    };
+    let chars = text.chars().filter(|character| !character.is_whitespace()).count() as f64;
+    (2.5 + chars / 4.0).clamp(4.0, 60.0)
 }
 
 pub(crate) fn complete_rows(
@@ -108,6 +122,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             [9.0, 8.0, 7.0, 5.0]
         );
+    }
+
+    #[test]
+    fn the_same_police_line_does_not_extend_its_reading_time() {
+        let mut feed = VecDeque::new();
+        let start = Instant::now();
+        observe(&mut feed, Some(broadcast("a", 1.0)), start);
+        let until = feed[0].show_until;
+        observe(
+            &mut feed,
+            Some(broadcast("a", 1.1)),
+            start + Duration::from_secs(1),
+        );
+        assert_eq!(feed[0].show_until, until);
+        assert!((until - start).as_secs_f64() >= 4.0);
+        assert!((until - start).as_secs_f64() <= 60.0);
     }
 
     #[test]

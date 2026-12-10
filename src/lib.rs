@@ -1,10 +1,14 @@
 mod compact;
 mod fingerprint;
 mod library;
+mod overlap;
+mod spectral;
 #[cfg(any(windows, test))]
 mod police_feed;
+mod police_reset;
 mod police_status;
 mod police_waveform;
+mod wanted;
 mod settings;
 mod sqlite;
 #[cfg(any(windows, test))]

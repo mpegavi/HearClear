@@ -83,6 +83,12 @@ pub struct Report {
     root: PathBuf,
     language: String,
     pub channels: [ChannelStatus; 4],
+    /// Why a channel failed to load. Empty unless that channel is `Failed`.
+    #[serde(default)]
+    pub details: [String; 4],
+    /// Database version the running game actually opened.
+    #[serde(default)]
+    pub loaded: [String; 4],
     #[serde(default)]
     pub hud: Option<HudStatus>,
     #[serde(default)]
@@ -97,6 +103,8 @@ impl Report {
             root,
             language,
             channels: [ChannelStatus::Loading; 4],
+            details: Default::default(),
+            loaded: Default::default(),
             hud: None,
             viewport: None,
         })
