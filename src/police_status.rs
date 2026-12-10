@@ -1560,6 +1560,20 @@ impl Intelligence {
                 values.insert("mode".into(), mode.clone());
             }
         }
+        // A description whose certainty is only possible says so in the text,
+        // the way upstream qualifies it. The location row already carries a
+        // 疑似 role and the notice slot its own hedge; these two have none.
+        if possible && matches!(key.target.as_str(), "appearance" | "clothing") {
+            for name in ["description", "type", "marking"] {
+                let marked = values
+                    .get(name)
+                    .is_some_and(|text| !text.is_empty() && !text.starts_with("可能") && !text.starts_with("疑似"));
+                if marked {
+                    let text = format!("可能：{}", values[name]);
+                    values.insert(name.into(), text);
+                }
+            }
+        }
         if key.target == "appearance" {
             if let Some(name) = values.get("name").map(String::as_str) {
                 let short = short_name(name);
@@ -3005,6 +3019,34 @@ mod tests {
             .find(|field| field.kind == CardFieldKind::Event)
             .expect("the alert");
         assert_eq!(alert.value, "单个空中单位暂不可用");
+    }
+
+    #[test]
+    fn a_possible_description_says_it_is_only_possible() {
+        // Upstream marks a fact whose certainty is only possible in the text
+        // itself, so a guess never reads as an observation. The location row
+        // already says 疑似; a description and a garment must say so too.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"},
+                 "qualifiers":{"certainty":"possible"}},
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket"}}},
+                 "qualifiers":{"certainty":"possible"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(11.0).expect("the card");
+        let text: Vec<_> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        assert!(
+            text.iter().any(|line| line.contains("短发") && line.contains("可能")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("夹克") && line.contains("可能")),
+            "{text:?}"
+        );
     }
 
     #[test]
