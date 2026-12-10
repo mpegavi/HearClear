@@ -1908,6 +1908,8 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 "withdrawn" => "已撤离",
                 "returning" => "返航中",
                 "refueling" => "补给中",
+                "refueling_outbound" => "前往补给",
+                "out_of_fuel" => "燃油不足",
                 "unavailable" => "暂不可用",
                 "reported" if !key.detail.is_empty() => "通报",
                 _ => return None,
@@ -2023,6 +2025,10 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    fn report_of(document: &Value) -> Report {
+        Report::from_document(document).unwrap()
     }
 
     #[test]
@@ -2613,6 +2619,69 @@ mod tests {
                     .as_ref()
                     .is_some_and(|subject| subject.label == "嫌疑人 A")));
         assert!(card.fields.iter().any(|field| field.value == "北区"));
+    }
+
+    #[test]
+    fn a_native_dispatch_rule_renders_one_support_line() {
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Air unit is returning to base.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: air unit return to base"}]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 4.0, 4.0);
+        let card = status.card(5.0).unwrap();
+        assert!(card
+            .fields
+            .iter()
+            .any(|field| field.kind == CardFieldKind::Support
+                && field.value == "空中单位 · 返航中"));
+    }
+
+    #[test]
+    fn a_bare_mention_of_a_unit_writes_no_support_fact() {
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"SWAT is at the bank.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: swat units to location"}]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 4.0, 4.0);
+        assert!(status
+            .card(5.0)
+            .is_none_or(|card| card
+                .fields
+                .iter()
+                .all(|field| field.kind != CardFieldKind::Support)));
+    }
+
+    #[test]
+    fn a_native_rule_naming_two_units_adds_no_support_line() {
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"SWAT and EMT are en route.",
+                "grammar_expansions":[
+                    {"native_rule_name":"dispatch: swat units to location"},
+                    {"native_rule_name":"dispatch: emt to location"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 4.0, 4.0);
+        assert!(status
+            .card(5.0)
+            .is_none_or(|card| card
+                .fields
+                .iter()
+                .all(|field| field.kind != CardFieldKind::Support)));
     }
 
     #[test]

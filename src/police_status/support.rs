@@ -34,15 +34,15 @@ const DISPATCH_UNITS: [(&str, &str); 24] = [
     ("additional cop units arriving", "警力"),
 ];
 
-/// Speech context to a fixed request.
+/// Speech context to the purpose of a fixed request.
 const REQUESTS: [(&str, &str, &str); 7] = [
-    ("request_aviation_search", "空中单位", "已请求航空搜索"),
-    ("request_emt", "急救", "已请求急救"),
-    ("request_emt_lowkey", "急救", "已请求急救"),
-    ("update_request_air", "空中单位", "空中支援请求"),
-    ("update_request_backup", "增援", "已请求增援"),
-    ("update_request_swat", "特警", "已请求特警"),
-    ("update_request_noose_overwhelmed", "国安局", "已请求国安局支援"),
+    ("request_aviation_search", "空中单位", "航空搜索"),
+    ("request_emt", "急救", ""),
+    ("request_emt_lowkey", "急救", ""),
+    ("update_request_air", "空中单位", "支援请求"),
+    ("update_request_backup", "增援", ""),
+    ("update_request_swat", "特警", ""),
+    ("update_request_noose_overwhelmed", "国安局", "支援"),
 ];
 
 const ROADBLOCK_KINDS: [(&str, &str); 6] = [
@@ -190,6 +190,9 @@ fn deployment(unit: &str, stage: &str, label: &str) -> Fact {
 }
 
 /// One explicit support fact from the verified rules and the spoken line.
+///
+/// The card renders `unit · stage · label`, so a label only carries what the
+/// unit and stage do not already say.
 pub(super) fn support_update(rules: &BTreeSet<&str>, line: &str) -> Option<Fact> {
     let text = line.replace('\u{2019}', "'").to_lowercase();
     let tokens = words(&text);
@@ -213,33 +216,33 @@ pub(super) fn support_update(rules: &BTreeSet<&str>, line: &str) -> Option<Fact>
             ],
         );
         return Some(if working {
-            deployment("路障", "deploying", "路障部署中")
+            deployment("路障", "deploying", "")
         } else {
-            deployment("路障", "ordered", "路障部署指令")
+            deployment("路障", "ordered", "")
         });
     }
     if native.contains(&"air unit not available") {
-        return Some(deployment("空中单位", "unavailable", "空中单位暂不可用"));
+        return Some(deployment("空中单位", "unavailable", ""));
     }
     if native.contains(&"air unit return to base") {
-        return Some(deployment("空中单位", "returning", "空中单位返航"));
+        return Some(deployment("空中单位", "returning", ""));
     }
     if native.contains(&"air unit refuelling") || native.contains(&"air unit out of fuel") {
         if phrase(&tokens, &["return"]) || phrase(&tokens, &["base"]) {
-            return Some(deployment("空中单位", "returning", "空中单位返回加油"));
+            return Some(deployment("空中单位", "returning", "返回加油"));
         }
         if any_stem(&tokens, "refuel") {
-            let label = if preceded(&tokens, "currently", "refuel")
+            let stage = if preceded(&tokens, "currently", "refuel")
                 || preceded(&tokens, "is", "refuel")
                 || preceded(&tokens, "are", "refuel")
             {
-                "空中单位加油中"
+                "refueling"
             } else {
-                "空中单位前往加油"
+                "refueling_outbound"
             };
-            return Some(deployment("空中单位", "refueling", label));
+            return Some(deployment("空中单位", stage, ""));
         }
-        return Some(deployment("空中单位", "unavailable", "空中单位燃油不足"));
+        return Some(deployment("空中单位", "out_of_fuel", ""));
     }
 
     // A single rule naming two different units is not one support fact.
@@ -263,32 +266,26 @@ pub(super) fn support_update(rules: &BTreeSet<&str>, line: &str) -> Option<Fact>
     } else {
         *unit
     };
-    let stage = stage(&tokens);
-    let label = match (stage, unit) {
-        ("reported", _) => "支援通报",
-        ("requested", "增援") => "已请求增援",
-        _ => "",
-    };
-    Some(deployment(unit, stage, label))
+    Some(deployment(unit, stage(&tokens), ""))
 }
 
 /// A request named by speech context, independent of the recognized sentence.
 pub(super) fn requested(context: &str) -> Option<Fact> {
     let short = context.strip_prefix("dispatch_").unwrap_or(context);
     if short.starts_with("call_for_backup") {
-        return Some(deployment("增援", "requested", "已请求增援"));
+        return Some(deployment("增援", "requested", ""));
     }
-    if let Some((_, unit, label)) = REQUESTS.iter().find(|(name, _, _)| *name == short) {
-        return Some(deployment(unit, "requested", label));
+    if let Some((_, unit, purpose)) = REQUESTS.iter().find(|(name, _, _)| *name == short) {
+        return Some(deployment(unit, "requested", purpose));
     }
     let kind = short.strip_prefix("roadblock_set")?;
     let kind = kind.trim_start_matches('_');
     let label = ROADBLOCK_KINDS
         .iter()
         .find(|(name, _)| *name == kind)
-        .map(|(_, label)| format!("{label}路障已设置"))
-        .unwrap_or_else(|| "路障已设置".into());
-    Some(deployment("路障", "on_scene", &label))
+        .map(|(_, label)| (*label).to_string())
+        .unwrap_or_default();
+    Some(deployment("路障", "set", &label))
 }
 
 #[cfg(test)]
@@ -314,9 +311,10 @@ mod tests {
         let rules: BTreeSet<&str> = ["dispatch: roadblock on street"].into_iter().collect();
         let setting = support_update(&rules, "Units are setting up a roadblock.").unwrap();
         assert_eq!(setting.values["stage"], "deploying");
-        assert_eq!(setting.values["label"], "路障部署中");
         let ordered = support_update(&rules, "I want a roadblock on that street.").unwrap();
         assert_eq!(ordered.values["stage"], "ordered");
+        // The card already prints the unit and stage, so no label repeats them.
+        assert!(!ordered.values.contains_key("label"));
     }
 
     #[test]
@@ -338,8 +336,8 @@ mod tests {
         assert_eq!(request.values["unit"], "特警");
         assert_eq!(request.values["stage"], "requested");
         let ramp = requested("dispatch_roadblock_set_highway_ramp").unwrap();
-        assert_eq!(ramp.values["label"], "匝道路障已设置");
-        assert_eq!(ramp.values["stage"], "on_scene");
+        assert_eq!(ramp.values["label"], "匝道");
+        assert_eq!(ramp.values["stage"], "set");
         assert!(requested("dispatch_crime_in_progress").is_none());
     }
 
@@ -348,10 +346,15 @@ mod tests {
         let rules: BTreeSet<&str> = ["dispatch: air unit refuelling"].into_iter().collect();
         let refuel = support_update(&rules, "Air unit is currently refueling.").unwrap();
         assert_eq!(refuel.values["stage"], "refueling");
+        let outbound = support_update(&rules, "Air unit is going to refuel.").unwrap();
+        assert_eq!(outbound.values["stage"], "refueling_outbound");
         let back = support_update(&rules, "Air unit is returning to base.").unwrap();
         assert_eq!(back.values["stage"], "returning");
         let empty: BTreeSet<&str> = ["dispatch: air unit out of fuel"].into_iter().collect();
         let dry = support_update(&empty, "Air unit is out of fuel.").unwrap();
-        assert_eq!(dry.values["stage"], "unavailable");
+        assert_eq!(dry.values["stage"], "out_of_fuel");
+        let gone: BTreeSet<&str> = ["dispatch: air unit not available"].into_iter().collect();
+        let off = support_update(&gone, "Air support is not available.").unwrap();
+        assert_eq!(off.values["stage"], "unavailable");
     }
 }
