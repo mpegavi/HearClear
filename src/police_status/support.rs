@@ -1,0 +1,357 @@
+//! Reported support states from verified native rules and original grammar text.
+//!
+//! Only a verified native rule name that names one unit is used. The spoken line
+//! decides the stage, so a plan is never read back as an arrival.
+
+use super::Fact;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Native rule name to the unit it dispatches.
+const DISPATCH_UNITS: [(&str, &str); 24] = [
+    ("any available units to location", "警力"),
+    ("any available units to location - major incident", "警力"),
+    ("unit to location", "警力"),
+    ("swat units to location", "特警"),
+    ("tactical units to location", "战术单位"),
+    ("air unit to location", "空中单位"),
+    ("emt to location", "急救"),
+    ("fire to location", "消防"),
+    ("k9 unit to location", "警犬单位"),
+    ("copy unit requests emt", "急救"),
+    ("response to k9 unit dispatch", "警犬单位"),
+    ("reinforcements", "增援"),
+    ("requesting tactical units", "战术单位"),
+    ("six star reinforcements - armed noose", "国安局"),
+    ("six star reinforcements - coastguard", "海岸警卫队"),
+    ("six star reinforcements - tank", "坦克支援"),
+    ("rappeling reinforcements", "绳降单位"),
+    ("boat reinforcements", "水上单位"),
+    ("military sending reinforcements", "军方增援"),
+    ("swat units arriving", "特警"),
+    ("noose units arriving", "国安局"),
+    ("tactical units arriving", "战术单位"),
+    ("additional reinforcements arriving", "增援"),
+    ("additional cop units arriving", "警力"),
+];
+
+/// Speech context to a fixed request.
+const REQUESTS: [(&str, &str, &str); 7] = [
+    ("request_aviation_search", "空中单位", "已请求航空搜索"),
+    ("request_emt", "急救", "已请求急救"),
+    ("request_emt_lowkey", "急救", "已请求急救"),
+    ("update_request_air", "空中单位", "空中支援请求"),
+    ("update_request_backup", "增援", "已请求增援"),
+    ("update_request_swat", "特警", "已请求特警"),
+    ("update_request_noose_overwhelmed", "国安局", "已请求国安局支援"),
+];
+
+const ROADBLOCK_KINDS: [(&str, &str); 6] = [
+    ("highway", "公路"),
+    ("highway_ramp", "匝道"),
+    ("intersection", "路口"),
+    ("exit", "出口"),
+    ("perpendicular", "横向"),
+    ("ahead", "前方"),
+];
+
+/// Lowercased alphanumeric words, keeping contractions together.
+fn words(text: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut start = None;
+    for (index, character) in text.char_indices() {
+        if character.is_alphanumeric() || character == '\'' {
+            start.get_or_insert(index);
+        } else if let Some(begin) = start.take() {
+            result.push(&text[begin..index]);
+        }
+    }
+    if let Some(begin) = start {
+        result.push(&text[begin..]);
+    }
+    result
+}
+
+fn phrase(tokens: &[&str], wanted: &[&str]) -> bool {
+    !wanted.is_empty() && tokens.windows(wanted.len()).any(|window| window == wanted)
+}
+
+fn any_phrase(tokens: &[&str], wanted: &[&[&str]]) -> bool {
+    wanted.iter().any(|words| phrase(tokens, words))
+}
+
+fn any_word(tokens: &[&str], wanted: &[&str]) -> bool {
+    tokens.iter().any(|word| wanted.contains(word))
+}
+
+fn any_stem(tokens: &[&str], stem: &str) -> bool {
+    tokens.iter().any(|word| word.starts_with(stem))
+}
+
+/// A lead word immediately followed by a word that starts with `stem`.
+fn preceded(tokens: &[&str], lead: &str, stem: &str) -> bool {
+    tokens
+        .windows(2)
+        .any(|window| window[0] == lead && window[1].starts_with(stem))
+}
+
+fn stage(tokens: &[&str]) -> &'static str {
+    if any_word(tokens, &["should", "expected", "expect"])
+        && any_word(tokens, &["soon", "shortly"])
+    {
+        "expected"
+    } else if any_phrase(
+        tokens,
+        &[
+            &["required", "on", "scene"],
+            &["needed", "on", "scene"],
+            &["requested", "on", "scene"],
+        ],
+    ) {
+        "requested"
+    } else if any_phrase(
+        tokens,
+        &[
+            &["arriving"],
+            &["approaching"],
+            &["almost", "there"],
+            &["almost", "on", "scene"],
+        ],
+    ) {
+        "arriving"
+    } else if any_phrase(
+        tokens,
+        &[
+            &["on", "scene"],
+            &["have", "arrived"],
+            &["has", "arrived"],
+            &["now", "here"],
+        ],
+    ) {
+        "on_scene"
+    } else if any_phrase(
+        tokens,
+        &[
+            &["en", "route"],
+            &["inbound"],
+            &["incoming"],
+            &["coming", "in"],
+            &["headed"],
+            &["heading"],
+            &["on", "the", "move"],
+            &["on", "the", "way"],
+            &["on", "their", "way"],
+            &["on", "our", "way"],
+            &["responding"],
+        ],
+    ) {
+        "en_route"
+    } else if any_phrase(
+        tokens,
+        &[
+            &["dispatching"],
+            &["dispatched"],
+            &["sending"],
+            &["being", "sent"],
+            &["being", "deployed"],
+            &["deploying"],
+            &["deployed"],
+        ],
+    ) {
+        "dispatched"
+    } else if any_word(tokens, &["requesting", "requested", "needed", "required"]) {
+        "requested"
+    } else if any_phrase(
+        tokens,
+        &[
+            &["please", "respond"],
+            &["respond", "to"],
+            &["respond", "immediately"],
+            &["report", "to"],
+        ],
+    ) {
+        "ordered"
+    } else {
+        "reported"
+    }
+}
+
+fn deployment(unit: &str, stage: &str, label: &str) -> Fact {
+    let mut values = BTreeMap::new();
+    values.insert("unit".into(), unit.to_string());
+    values.insert("stage".into(), stage.to_string());
+    if !label.is_empty() {
+        values.insert("label".into(), label.to_string());
+    }
+    Fact {
+        target: "deployment".into(),
+        operation: "set".into(),
+        values,
+    }
+}
+
+/// One explicit support fact from the verified rules and the spoken line.
+pub(super) fn support_update(rules: &BTreeSet<&str>, line: &str) -> Option<Fact> {
+    let text = line.replace('\u{2019}', "'").to_lowercase();
+    let tokens = words(&text);
+    let native: Vec<&str> = rules
+        .iter()
+        .map(|rule| rule.strip_prefix("dispatch: ").unwrap_or(rule))
+        .collect();
+
+    if native.iter().any(|rule| rule.starts_with("roadblock on street"))
+        || native.contains(&"six star reinforcements - armed vehicle roadblocks")
+    {
+        // A roadblock is set at once unless the line says it is still being placed.
+        let working = any_phrase(
+            &tokens,
+            &[
+                &["being", "implemented"],
+                &["being", "set"],
+                &["are", "stopping"],
+                &["in", "progress"],
+                &["setting", "up"],
+            ],
+        );
+        return Some(if working {
+            deployment("路障", "deploying", "路障部署中")
+        } else {
+            deployment("路障", "ordered", "路障部署指令")
+        });
+    }
+    if native.contains(&"air unit not available") {
+        return Some(deployment("空中单位", "unavailable", "空中单位暂不可用"));
+    }
+    if native.contains(&"air unit return to base") {
+        return Some(deployment("空中单位", "returning", "空中单位返航"));
+    }
+    if native.contains(&"air unit refuelling") || native.contains(&"air unit out of fuel") {
+        if phrase(&tokens, &["return"]) || phrase(&tokens, &["base"]) {
+            return Some(deployment("空中单位", "returning", "空中单位返回加油"));
+        }
+        if any_stem(&tokens, "refuel") {
+            let label = if preceded(&tokens, "currently", "refuel")
+                || preceded(&tokens, "is", "refuel")
+                || preceded(&tokens, "are", "refuel")
+            {
+                "空中单位加油中"
+            } else {
+                "空中单位前往加油"
+            };
+            return Some(deployment("空中单位", "refueling", label));
+        }
+        return Some(deployment("空中单位", "unavailable", "空中单位燃油不足"));
+    }
+
+    // A single rule naming two different units is not one support fact.
+    let units: BTreeSet<&str> = native
+        .iter()
+        .filter_map(|rule| {
+            DISPATCH_UNITS
+                .iter()
+                .find(|(name, _)| name == rule)
+                .map(|(_, unit)| *unit)
+        })
+        .collect();
+    let mut found = units.iter();
+    let (Some(unit), None) = (found.next(), found.next()) else {
+        return None;
+    };
+    let unit = if phrase(&tokens, &["swat"]) {
+        "特警"
+    } else if phrase(&tokens, &["noose"]) {
+        "国安局"
+    } else {
+        *unit
+    };
+    let stage = stage(&tokens);
+    let label = match (stage, unit) {
+        ("reported", _) => "支援通报",
+        ("requested", "增援") => "已请求增援",
+        _ => "",
+    };
+    Some(deployment(unit, stage, label))
+}
+
+/// A request named by speech context, independent of the recognized sentence.
+pub(super) fn requested(context: &str) -> Option<Fact> {
+    let short = context.strip_prefix("dispatch_").unwrap_or(context);
+    if short.starts_with("call_for_backup") {
+        return Some(deployment("增援", "requested", "已请求增援"));
+    }
+    if let Some((_, unit, label)) = REQUESTS.iter().find(|(name, _, _)| *name == short) {
+        return Some(deployment(unit, "requested", label));
+    }
+    let kind = short.strip_prefix("roadblock_set")?;
+    let kind = kind.trim_start_matches('_');
+    let label = ROADBLOCK_KINDS
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, label)| format!("{label}路障已设置"))
+        .unwrap_or_else(|| "路障已设置".into());
+    Some(deployment("路障", "on_scene", &label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spoken_stage_overrides_the_rule_title() {
+        let rules: BTreeSet<&str> = ["dispatch: swat units to location"].into_iter().collect();
+        let going = support_update(&rules, "SWAT units are en route to the location.").unwrap();
+        assert_eq!(going.values["unit"], "特警");
+        assert_eq!(going.values["stage"], "en_route");
+        let there = support_update(&rules, "SWAT units are on scene.").unwrap();
+        assert_eq!(there.values["stage"], "on_scene");
+        let planned = support_update(&rules, "SWAT units should be there soon.").unwrap();
+        assert_eq!(planned.values["stage"], "expected");
+        let required = support_update(&rules, "SWAT units are required on scene soon.").unwrap();
+        assert_eq!(required.values["stage"], "requested");
+    }
+
+    #[test]
+    fn a_roadblock_reports_its_setting_verb() {
+        let rules: BTreeSet<&str> = ["dispatch: roadblock on street"].into_iter().collect();
+        let setting = support_update(&rules, "Units are setting up a roadblock.").unwrap();
+        assert_eq!(setting.values["stage"], "deploying");
+        assert_eq!(setting.values["label"], "路障部署中");
+        let ordered = support_update(&rules, "I want a roadblock on that street.").unwrap();
+        assert_eq!(ordered.values["stage"], "ordered");
+    }
+
+    #[test]
+    fn a_rule_naming_two_units_writes_nothing() {
+        let none: BTreeSet<&str> = ["dispatch: crime in progress"].into_iter().collect();
+        assert!(support_update(&none, "We have a 211 in progress.").is_none());
+        let mixed: BTreeSet<&str> = [
+            "dispatch: swat units to location",
+            "dispatch: emt to location",
+        ]
+        .into_iter()
+        .collect();
+        assert!(support_update(&mixed, "SWAT and EMT are en route.").is_none());
+    }
+
+    #[test]
+    fn a_context_request_and_roadblock_kind_are_named() {
+        let request = requested("dispatch_update_request_swat").unwrap();
+        assert_eq!(request.values["unit"], "特警");
+        assert_eq!(request.values["stage"], "requested");
+        let ramp = requested("dispatch_roadblock_set_highway_ramp").unwrap();
+        assert_eq!(ramp.values["label"], "匝道路障已设置");
+        assert_eq!(ramp.values["stage"], "on_scene");
+        assert!(requested("dispatch_crime_in_progress").is_none());
+    }
+
+    #[test]
+    fn fuel_and_unavailable_never_read_as_arrival() {
+        let rules: BTreeSet<&str> = ["dispatch: air unit refuelling"].into_iter().collect();
+        let refuel = support_update(&rules, "Air unit is currently refueling.").unwrap();
+        assert_eq!(refuel.values["stage"], "refueling");
+        let back = support_update(&rules, "Air unit is returning to base.").unwrap();
+        assert_eq!(back.values["stage"], "returning");
+        let empty: BTreeSet<&str> = ["dispatch: air unit out of fuel"].into_iter().collect();
+        let dry = support_update(&empty, "Air unit is out of fuel.").unwrap();
+        assert_eq!(dry.values["stage"], "unavailable");
+    }
+}

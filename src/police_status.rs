@@ -1,6 +1,7 @@
 //! Project verified GameSub radio metadata onto the in-game status card.
 
 mod metadata;
+mod support;
 
 use crate::{sqlite::Db, Result, DEFAULT_POLICE_IDLE_SECONDS};
 use serde_json::Value;
@@ -269,7 +270,17 @@ impl Catalog {
                 return Ok(None);
             };
             // Shared audio can represent multiple rules; use only common facts.
-            result.facts.retain(|fact| next.facts.contains(fact));
+            let mut remaining = next.facts;
+            result.facts.retain(|fact| {
+                let key = fact_signature(fact);
+                remaining
+                    .iter()
+                    .position(|other| fact_signature(other) == key)
+                    .is_some_and(|index| {
+                        remaining.swap_remove(index);
+                        true
+                    })
+            });
             if result.terminal != next.terminal {
                 result.terminal = None;
             }
@@ -283,6 +294,22 @@ struct Fact {
     target: String,
     operation: String,
     values: BTreeMap<String, String>,
+}
+
+/// Two annotations can state one fact with a different reporting verb or label case.
+/// Compare them as the same fact, keeping every field that would change the meaning.
+fn fact_signature(fact: &Fact) -> Fact {
+    let mut value = fact.clone();
+    if value.target == "location" {
+        if let Some(label) = value.values.get_mut("placeLabelEn") {
+            *label = label.to_lowercase();
+        }
+    }
+    let phase = value.values.get("actionPhase").map(String::as_str);
+    if matches!(phase, Some("reported" | "observed")) {
+        value.values.insert("actionPhase".into(), "reported".into());
+    }
+    value
 }
 
 #[derive(Default)]
@@ -384,13 +411,20 @@ impl Report {
     }
 
     fn native_facts(&mut self, rules: &BTreeSet<&str>, confirmed: &Value) {
+        let context = confirmed["speech_context_name"]
+            .as_str()
+            .unwrap_or_default();
+        let line = confirmed["utterance_en"].as_str().unwrap_or_default();
+        if let Some(fact) = support::support_update(rules, line) {
+            self.facts.push(fact);
+        }
+        if let Some(fact) = support::requested(context) {
+            self.facts.push(fact);
+        }
         if rules.len() > 1 {
             return;
         }
         let rule = rules.first().copied().unwrap_or_default();
-        let context = confirmed["speech_context_name"]
-            .as_str()
-            .unwrap_or_default();
         let mut add = |target: &str, operation: &str, values: &[(&str, &str)]| {
             self.facts.push(Fact {
                 target: target.into(),
@@ -476,24 +510,6 @@ impl Report {
                         ("subjectId", "lucia_caminos"),
                         ("name", "露西娅"),
                         ("identityConfirmed", "true"),
-                    ],
-                );
-            }
-            "dispatch: air unit not available" => {
-                add(
-                    "deployment",
-                    "set",
-                    &[("unit", "空中单位"), ("stage", "unavailable")],
-                );
-            }
-            "dispatch: air unit return to base" => {
-                add(
-                    "deployment",
-                    "set",
-                    &[
-                        ("unit", "空中单位"),
-                        ("stage", "ordered"),
-                        ("action", "return_to_base"),
                     ],
                 );
             }

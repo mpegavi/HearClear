@@ -194,6 +194,51 @@ pub struct Radio {
     attempted_windows: u64,
     police: Option<Police>,
     discovery: Option<Discovery>,
+    /// One short reply predicted from the conversation catalog after a known line.
+    bridge: Option<Bridge>,
+    /// The current lock has already used its single catalog bridge.
+    bridged: bool,
+    /// Cached catalog answer for one track. A refusal is cached too.
+    bridge_plan: Option<(i64, Option<Plan>)>,
+}
+
+/// A catalog-constrained reply played into the gap after a known line ends.
+struct Bridge {
+    audio_id: String,
+    cues: Arc<[Cue]>,
+    started_at: f64,
+    duration: f64,
+}
+
+impl Bridge {
+    fn caption(&self, position: f64) -> Option<Caption> {
+        let cue = speech_cue(&self.cues, position, position, 0.95)?;
+        Some(Caption {
+            audio_id: self.audio_id.clone(),
+            cue: cue.clone(),
+            podcast: false,
+        })
+    }
+}
+
+/// What the catalog says follows one line, before any sound is heard.
+struct Plan {
+    audio_id: String,
+    cues: Arc<[Cue]>,
+    duration: f64,
+}
+
+/// First sample of a catalog reply inside this window.
+///
+/// The known line must end inside the window. A boundary before the window
+/// opened means the reply may already be playing, so any onset belongs to a
+/// previous line and no bridge is allowed for that gap.
+fn bridge_begin(boundary: f64, time: f64, window: f64, rate: f64) -> Option<usize> {
+    let start = boundary - (time - window);
+    if !start.is_finite() || !(0.0..window).contains(&start) {
+        return None;
+    }
+    Some((start * rate).round() as usize)
 }
 
 struct Police {
@@ -357,6 +402,9 @@ impl Radio {
             attempted_windows: 0,
             police,
             discovery,
+            bridge: None,
+            bridged: false,
+            bridge_plan: None,
         })
     }
 
@@ -395,6 +443,94 @@ impl Radio {
         })
     }
 
+    fn catalog_reply(&self, track: i64) -> Result<Option<Plan>> {
+        let Some(catalog) = self.library.conversation.as_ref() else {
+            return Ok(None);
+        };
+        let Some(ids) = catalog.replies(track) else {
+            return Ok(None);
+        };
+        if ids.len() > 256 {
+            return Ok(None);
+        }
+        let acoustic: Vec<i64> = ids.iter().map(|id| catalog.acoustic(*id)).collect();
+        let Some((picked, duration, cues)) = self.library.consensus(&acoustic)? else {
+            return Ok(None);
+        };
+        // Only a bounded short reply. A long predicted line would sit on screen
+        // with no sound to justify it.
+        if duration >= 4.0 {
+            return Ok(None);
+        }
+        Ok(Some(Plan {
+            audio_id: self.library.tracks[&picked].id.clone(),
+            cues: cues.into(),
+            duration,
+        }))
+    }
+
+    /// Predict one short catalog reply in the gap after a known line ends.
+    ///
+    /// The catalog must name the reply without ambiguity, the known line must
+    /// end inside this window, real sound must start after that boundary, and a
+    /// lock may use this once. Otherwise nothing is shown.
+    fn predict_bridge(&mut self, samples: &[f32], time: f64) -> Result<()> {
+        if self.channel != Channel::Npc || self.bridged {
+            return Ok(());
+        }
+        let Some(locked) = self.locked else {
+            return Ok(());
+        };
+        let Some(track) = self.library.tracks.get(&locked.track) else {
+            return Ok(());
+        };
+        let boundary = locked.observed_at - locked.position + track.duration;
+        if time < boundary || time - boundary > 3.4 || time - locked.observed_at > 2.6 {
+            return Ok(());
+        }
+        if self
+            .bridge_plan
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != locked.track)
+        {
+            let plan = self.catalog_reply(locked.track)?;
+            self.bridge_plan = Some((locked.track, plan));
+        }
+        let Some((_, Some(plan))) = self.bridge_plan.as_ref() else {
+            return Ok(());
+        };
+        let config = &self.library.config;
+        let rate = f64::from(config.rate);
+        let Some(begin) = bridge_begin(boundary, time, samples.len() as f64 / rate, rate) else {
+            return Ok(());
+        };
+        if begin >= samples.len() {
+            return Ok(());
+        }
+        let step = (0.02 * rate).round().max(1.0) as usize;
+        let silence = 10f64.powf(config.silence_db / 20.0);
+        let onset = samples[begin..]
+            .chunks_exact(step)
+            .position(|block| {
+                let rms = (block.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>()
+                    / block.len() as f64)
+                    .sqrt();
+                rms >= silence
+            })
+            .map(|index| begin + index * step);
+        let Some(onset) = onset else {
+            return Ok(());
+        };
+        self.bridge = Some(Bridge {
+            audio_id: plan.audio_id.clone(),
+            cues: Arc::clone(&plan.cues),
+            started_at: time - (samples.len() - onset) as f64 / rate,
+            duration: plan.duration.max(0.8),
+        });
+        self.bridged = true;
+        Ok(())
+    }
+
     fn analyze(&mut self, input: &[f32], left: &[f32], right: &[f32], rate: u32, time: f64) -> Result<()> {
         let config = &self.library.config;
         let block = rate as usize / 8;
@@ -424,6 +560,9 @@ impl Radio {
                 // Keep the locked recording so the next phrase can confirm locally.
                 self.shown = None;
                 self.continuing = false;
+                // A predicted reply is only held while sound continues. Silence
+                // ends it; the window is spent and cannot be predicted again.
+                self.bridge = None;
                 let memory = config.coast + config.interval;
                 if self
                     .locked
@@ -445,9 +584,13 @@ impl Radio {
             if self.locked.is_none() {
                 self.pending = None;
             }
+            let coast = config.coast;
+            // A quiet reply still bridges if the catalog names it and real sound
+            // starts after the boundary; predict_bridge applies its own gate.
+            self.predict_bridge(&samples, time)?;
             self.continuing = self
                 .locked
-                .is_some_and(|locked| time - locked.observed_at <= config.coast);
+                .is_some_and(|locked| time - locked.observed_at <= coast);
             return Ok(());
         }
         if self.channel == Channel::Police {
@@ -492,6 +635,9 @@ impl Radio {
         } else {
             matched
         };
+        if matched.is_none() && self.channel == Channel::Npc {
+            self.predict_bridge(&samples, time)?;
+        }
         let config = &self.library.config;
         let compatible = |a: Match, b: Match| {
             a.track == b.track
@@ -605,6 +751,10 @@ impl Radio {
                 self.continuing = true;
                 self.pending = None;
                 self.shown = None;
+                // A new line earns its own single catalog reply.
+                self.bridge = None;
+                self.bridged = false;
+                self.bridge_plan = None;
                 if let Some(police) = &mut self.police {
                     #[cfg(windows)]
                     {
@@ -1470,6 +1620,18 @@ impl Radio {
     }
 
     fn caption(&mut self, time: f64, lead: f64) -> Option<Caption> {
+        // A catalog reply plays before the current line's own cues: it starts at
+        // the observed onset and ends at its own recorded duration.
+        if let Some(bridge) = &self.bridge {
+            let position = time - bridge.started_at;
+            if position >= 0.0 && position <= bridge.duration + 1.2 {
+                if let Some(caption) = bridge.caption(position) {
+                    return Some(caption);
+                }
+            } else if position > bridge.duration + 1.2 {
+                self.bridge = None;
+            }
+        }
         let locked = self.locked?;
         let position = locked
             .position_at(time)
@@ -1549,6 +1711,9 @@ impl Radio {
         self.shown = None;
         self.continuing = false;
         self.quiet_since = None;
+        self.bridge = None;
+        self.bridged = false;
+        self.bridge_plan = None;
         if let Some(discovery) = &self.discovery {
             discovery.reset();
         }
@@ -1578,6 +1743,17 @@ fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_catalog_reply_needs_its_boundary_inside_the_window() {
+        // A 2 s window ending at 10 covers 8..10.
+        assert_eq!(bridge_begin(9.0, 10.0, 2.0, 11025.0), Some(11025));
+        // The line ended before the window opened, so any onset is not the reply.
+        assert_eq!(bridge_begin(7.5, 10.0, 2.0, 11025.0), None);
+        // A boundary still in the future has no onset yet.
+        assert_eq!(bridge_begin(10.5, 10.0, 2.0, 11025.0), None);
+        assert_eq!(bridge_begin(f64::NAN, 10.0, 2.0, 11025.0), None);
+    }
 
     #[test]
     fn speech_backfills_a_recent_line_and_switches_to_the_current_one() {

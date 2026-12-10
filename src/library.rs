@@ -35,6 +35,7 @@ pub struct Library {
     references: References,
     pub reference_notice: Option<String>,
     pub npc_scope: HashMap<i64, std::collections::HashSet<i64>>,
+    pub conversation: Option<crate::conversation_catalog::Catalog>,
     police_aliases: bool,
     preferred_subtitle: bool,
 }
@@ -338,6 +339,9 @@ impl Library {
             .as_ref()
             .and_then(|path| load_npc_scope(path, &tracks).ok())
             .unwrap_or_default();
+        let conversation = conversations_path
+            .as_ref()
+            .and_then(|path| crate::conversation_catalog::Catalog::load(path, &tracks).ok());
         Ok(Self {
             database,
             subtitles,
@@ -351,6 +355,7 @@ impl Library {
             references,
             reference_notice,
             npc_scope,
+            conversation,
             police_aliases,
             preferred_subtitle,
         })
@@ -415,6 +420,46 @@ impl Library {
                 Ok(())
             }
         }
+    }
+
+    /// The one short reply these tracks agree on, as `(track, duration, cues)`.
+    ///
+    /// Every candidate must carry identical text in both languages. Different
+    /// text, missing text, or an empty cue list refuses the answer.
+    pub fn consensus(&self, ids: &[i64]) -> Result<Option<(i64, f64, Vec<Cue>)>> {
+        let text_key = |text: &str| -> String {
+            text.chars()
+                .filter(|character| character.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        let mut keys = std::collections::BTreeSet::new();
+        let mut shortest: Option<(i64, f64)> = None;
+        for id in ids {
+            let Some(track) = self.tracks.get(id) else {
+                return Ok(None);
+            };
+            let cues = self.cues(*id)?;
+            if cues.is_empty() {
+                return Ok(None);
+            }
+            let source: String = cues.iter().map(|cue| text_key(&cue.source)).collect();
+            let translation: String = cues.iter().map(|cue| text_key(&cue.translation)).collect();
+            if source.is_empty() && translation.is_empty() {
+                return Ok(None);
+            }
+            keys.insert((source, translation));
+            if shortest.is_none_or(|(_, duration)| track.duration < duration) {
+                shortest = Some((*id, track.duration));
+            }
+        }
+        if keys.len() != 1 {
+            return Ok(None);
+        }
+        let Some((id, duration)) = shortest else {
+            return Ok(None);
+        };
+        Ok(Some((id, duration, self.cues(id)?)))
     }
 
     pub fn cues(&self, track: i64) -> Result<Vec<Cue>> {
