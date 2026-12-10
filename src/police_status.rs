@@ -462,6 +462,18 @@ impl Report {
         if rules.contains("dispatch: search around suspect vehicle") {
             add("search", "set", &[("state", "ordered")]);
         }
+        // Some lines carry no rule that says "we can see them"; the speech
+        // context does. Upstream reads an arrival, a wanted-suspect
+        // confirmation, or a spoken "visual ID on our ..." the same way.
+        let confirmed_sight = context == "dispatch_arrival_visual"
+            || context.starts_with("dispatch_confirm_wanted_suspect")
+            || context.starts_with("dispatch_confirm_wanted_vehicle")
+            || confirmed["utterance_en"]
+                .as_str()
+                .is_some_and(|line| line.starts_with("Visual ID on our "));
+        if confirmed_sight && !rules.iter().any(|rule| rule.starts_with("commentary: lost visual ")) {
+            add("visual", "set", &[("state", "visual"), ("source", "officer")]);
+        }
         let state = if rule.starts_with("dispatch: transition from wanted to heat ")
             || matches!(
                 rule,
@@ -2877,6 +2889,29 @@ mod tests {
         assert!(value.contains("红色"), "{value}");
         // The old model belongs to the previous car, so it must not carry over.
         assert!(!value.contains("骏马"), "the old car stayed: {value}");
+    }
+
+    #[test]
+    fn a_context_that_confirms_a_wanted_suspect_is_a_sight() {
+        // The rule title says nothing, but the speech context says the unit has
+        // visual ID on the wanted suspect. Upstream reads that context as sight.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_speech_context",
+            "confirmed":{
+                "speech_context_name":"dispatch_confirm_wanted_suspect_air",
+                "utterance_en":"We have visual ID on our suspect.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: officer down"}]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(12.0).unwrap();
+        assert!(
+            card.heading.contains("发现目标"),
+            "{}",
+            card.heading
+        );
     }
 
     #[test]
