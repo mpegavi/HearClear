@@ -2485,6 +2485,25 @@ mod tests {
     }
 
     #[test]
+    fn a_heat_heading_keeps_its_stars_once() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat","level":3}},
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        // The trait hint and the star level are both added by the card, so the
+        // label must not carry either of them a second time.
+        assert_eq!(
+            status.card(12.0).unwrap().heading,
+            "区域警戒 · 已掌握目标特征 · 3 星"
+        );
+    }
+
+    #[test]
     fn the_heat_label_says_whether_the_suspect_is_described() {
         // The heat state is the card heading, not one of its lines.
         let mut known = Status::default();
