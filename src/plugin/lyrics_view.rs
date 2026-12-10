@@ -431,8 +431,8 @@ fn draw_single_line(surface: &mut Surface, cue: &Cue, style: HudPanel, mode: Dis
 }
 
 fn lyric_text(cue: &Cue, mode: Display) -> (String, String) {
-    let source = display_lyric(cue.source.trim());
-    let translated = display_lyric(cue.translation.trim());
+    let source = crate::lyric_text::display_text(cue.source.trim());
+    let translated = crate::lyric_text::display_text(cue.translation.trim());
     let primary = if (mode == Display::Source && !source.is_empty()) || translated.is_empty() {
         source.clone()
     } else {
@@ -444,31 +444,6 @@ fn lyric_text(cue: &Cue, mode: Display) -> (String, String) {
         String::new()
     };
     (primary, original)
-}
-
-/// Drop periods that only close a lyric line. Stored cue text and timing stay unchanged.
-fn display_lyric(text: &str) -> String {
-    text.lines()
-        .map(|line| {
-            let closers = [
-                ' ', '\t', '.', '。', '．', '"', '\'', '”', '’', '」', '』', '）', ')', ']', '】',
-                '》', '〉', '}', '»',
-            ];
-            let chars: Vec<char> = line.chars().collect();
-            let mut index = chars.len();
-            while index > 0 && closers.contains(&chars[index - 1]) {
-                index -= 1;
-            }
-            if chars[index..].iter().any(|c| matches!(c, '.' | '。' | '．')) {
-                let mut kept = chars[..index].to_vec();
-                kept.extend(chars[index..].iter().copied().filter(|c| !matches!(c, '.' | '。' | '．')));
-                kept.into_iter().collect()
-            } else {
-                line.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[derive(Default)]

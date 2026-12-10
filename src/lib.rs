@@ -3,6 +3,7 @@ mod conversation_catalog;
 pub mod benchmark;
 mod fingerprint;
 mod library;
+pub mod lyric_text;
 mod overlap;
 mod spectral;
 #[cfg(any(windows, test))]
