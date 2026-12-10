@@ -418,12 +418,16 @@ fn match_audio(
         if channel == Channel::Police {
             stream.set_police_idle_seconds(controls.police_idle_seconds.load(Ordering::Relaxed));
         }
+        // A gap means the audio after it cannot be attributed to the lines that
+        // were on screen, so their reading deadlines stop counting from there.
+        let mut gapped = false;
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(packet) => {
                 if clock.now() - packet.end > 0.25 {
                     if previous.take().is_some() {
                         stream.reset();
                         stats.gaps += 1;
+                        gapped = true;
                     }
                 } else {
                     let start = packet.end - packet.samples.len() as f64 / f64::from(audio::RATE);
@@ -434,6 +438,7 @@ fn match_audio(
                     {
                         stats.gaps += 1;
                         stream.reset();
+                        gapped = true;
                     }
                     stats.packet(&packet.samples);
                     stream.push_channels(&packet.samples, &packet.left, &packet.right, packet.end)?;
@@ -445,6 +450,7 @@ fn match_audio(
                     stats.gaps += 1;
                     previous = None;
                     stream.reset();
+                    gapped = true;
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
@@ -539,6 +545,11 @@ fn match_audio(
         {
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
             if channel == Channel::Police {
+                // A gap invalidates the lines that were up: nothing after it can
+                // confirm them, so their reading deadlines stop counting.
+                if gapped {
+                    hud.police_broadcasts.clear();
+                }
                 police_feed::observe(&mut hud.police_broadcasts, broadcast, now);
                 police_feed::observe(&mut hud.police_broadcasts, partner, now);
             }

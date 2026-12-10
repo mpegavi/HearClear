@@ -16,6 +16,12 @@ use std::{
 
 const MUSIC_MATCH_COAST: f64 = 5.0;
 const MUSIC_SILENCE_HOLD: f64 = 1.5;
+/// How far a fresh lock may pull a speech caption's clock back.
+///
+/// A late recognition can place the clock slightly behind what is already
+/// shown; that correction is wanted. A large step back is a mis-lock, and
+/// rewinding a line that is being read would look like a skip.
+const CAPTION_REWIND: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -262,6 +268,18 @@ fn music_warmup(warmup: f64, interval: f64) -> f64 {
 /// `BroadcastSpeechTracker` coasts the same way.
 fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
+}
+
+/// A caption clock that may be pulled back slightly, but not rewound.
+///
+/// A late recognition can place the clock a little behind what is already
+/// shown, and that correction should be taken. A larger step back is a
+/// mis-lock; rewinding a line that is being read would look like a skip.
+fn caption_position(raw: f64, last: Option<f64>) -> f64 {
+    match last {
+        Some(last) => raw.max(last - CAPTION_REWIND),
+        None => raw,
+    }
 }
 
 struct Police {
@@ -2008,9 +2026,7 @@ impl Radio {
             }
         }
         let locked = self.locked?;
-        let position = locked
-            .position_at(time)
-            .max(self.last_caption_position.unwrap_or(0.0));
+        let position = caption_position(locked.position_at(time), self.last_caption_position);
         self.last_caption_position = Some(position);
         let target = position + lead;
         let coast = if self.channel == Channel::Music {
@@ -2256,6 +2272,18 @@ mod tests {
         assert_eq!(second.map(|matched| matched.track), Some(9));
         // The result is consumed once.
         assert!(mailbox.poll(10.0, 0.6).is_none());
+    }
+
+    #[test]
+    fn a_late_recognition_may_pull_the_clock_back_a_little() {
+        // Slightly behind what is shown: take the correction.
+        assert_eq!(caption_position(9.8, Some(10.0)), 9.8);
+        // Far behind is a mis-lock; do not rewind the line being read.
+        assert_eq!(caption_position(8.0, Some(10.0)), 9.5);
+        // Forward always wins.
+        assert_eq!(caption_position(10.4, Some(10.0)), 10.4);
+        // The first observation has nothing to compare against.
+        assert_eq!(caption_position(3.0, None), 3.0);
     }
 
     #[test]

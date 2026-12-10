@@ -11,7 +11,6 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use zip::ZipArchive;
 
@@ -340,12 +339,17 @@ fn extract(
 ) -> Result<()> {
     check_cancel(cancel)?;
     let target = ready.join(name);
+    let entry = zip.by_name(&format!("GameSub/{name}"))?;
+    // Resume: a retry after a cancelled run finds the files already written.
+    // A complete file is the same size the archive declares, so it is skipped.
+    if fs::metadata(&target).is_ok_and(|info| info.len() == entry.size()) {
+        return Ok(());
+    }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let input = zip.by_name(&format!("GameSub/{name}"))?;
     let mut output = File::create(target)?;
-    resource_prepare::copy_cancelled(input, &mut output, cancel)?;
+    resource_prepare::copy_cancelled(entry, &mut output, cancel)?;
     Ok(())
 }
 
@@ -363,9 +367,9 @@ fn install_database(
         return Ok(RadioInstall::Existing);
     }
     let parent = managed_path(root, channel);
-    let stage = Stage::new(&parent)?;
-    let ready = stage.0.join("ready");
-    fs::create_dir(&ready)?;
+    let stage = Stage::new(&parent, version)?;
+    let ready = stage.ready();
+    fs::create_dir_all(&ready)?;
     let mut zip = ZipArchive::new(File::open(archive)?)?;
 
     let mut entry = match pack {
@@ -413,10 +417,14 @@ fn install_database(
     let installed = parent.join(version.to_string());
     if let Err(error) = move_new(&ready, &installed) {
         if installed.join("resources.json").is_file() {
+            stage.finish();
             return Ok(RadioInstall::Existing);
         }
         return Err(error.into());
     }
+    // The finished tree now lives at `installed`; the staging shell is no longer
+    // needed, and a stale one would make the next run look resumable.
+    stage.finish();
     Ok(RadioInstall::Installed)
 }
 
@@ -573,23 +581,41 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-struct Stage(PathBuf);
+/// A staging directory that survives an interrupted run.
+///
+/// The name is fixed per version, so a retry resumes into the same directory and
+/// skips files that already extracted. `done` is set once the finished tree has
+/// been moved into place; until then the directory is left alone, so a cancelled
+/// run keeps its partial work instead of throwing away a large extraction.
+struct Stage {
+    path: PathBuf,
+    done: bool,
+}
 
 impl Stage {
-    fn new(parent: &Path) -> io::Result<Self> {
+    fn new(parent: &Path, version: DatabaseVersion) -> io::Result<Self> {
         fs::create_dir_all(parent)?;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = parent.join(format!(".hearclear-setup-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
+        let path = parent.join(format!(".hearclear-stage-{version}"));
+        // An existing directory is left in place: it is this version's partial
+        // work from an interrupted run, and `extract` skips what is complete.
+        fs::create_dir_all(path.join("ready"))?;
+        Ok(Self { path, done: false })
+    }
+
+    fn ready(&self) -> PathBuf {
+        self.path.join("ready")
+    }
+
+    fn finish(mut self) {
+        self.done = true;
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.done {
+            return;
+        }
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
