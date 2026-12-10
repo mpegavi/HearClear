@@ -188,9 +188,54 @@ impl Card {
     }
 }
 
+/// Reviewed repairs for place and building names.
+///
+/// Keyed by `(slot_name, value_en)`. The stored Chinese for a slot is replaced
+/// only when it is one of the recorded wrong variants, so a correct value is
+/// never touched. The English, the evidence and the event set stay as they were.
+type Glosses = BTreeMap<(String, String), (String, BTreeSet<String>)>;
+
+/// Apply the reviewed gloss repairs to every slot in a document.
+fn repair_glosses(document: &mut Value, glosses: &Glosses) {
+    if glosses.is_empty() {
+        return;
+    }
+    fn walk(value: &mut Value, glosses: &Glosses) {
+        match value {
+            Value::Object(map) => {
+                let key = map
+                    .get("slot_name")
+                    .and_then(Value::as_str)
+                    .zip(map.get("value_en").and_then(Value::as_str))
+                    .map(|(slot, english)| (slot.to_string(), english.to_string()));
+                if let Some((correct, wrong)) = key.and_then(|key| glosses.get(&key)) {
+                    if map
+                        .get("value_zh")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| wrong.contains(text))
+                    {
+                        map.insert("value_zh".into(), Value::from(correct.clone()));
+                    }
+                }
+                for child in map.values_mut() {
+                    walk(child, glosses);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, glosses);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(document, glosses);
+}
+
 pub struct Catalog {
     database: Db,
     reset_table: bool,
+    glosses: Glosses,
 }
 
 impl Catalog {
@@ -204,9 +249,16 @@ impl Catalog {
             database.prepare("SELECT metadata_json FROM audio_metadata WHERE asset_id=?1")?;
         }
         let reset_table = database.table_exists("pursuit_reset_audio")?;
+        // Older catalogs have no repair table; they still load unchanged.
+        let glosses = if database.table_exists("official_parameter_translations")? {
+            read_glosses(&database)?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
             database,
             reset_table,
+            glosses,
         })
     }
 
@@ -234,7 +286,9 @@ impl Catalog {
         if !row.step()? {
             return Ok(None);
         }
-        Ok(Some(serde_json::from_str(&row.text(0))?))
+        let mut document: Value = serde_json::from_str(&row.text(0))?;
+        repair_glosses(&mut document, &self.glosses);
+        Ok(Some(document))
     }
 
     pub fn speaker(&self, aliases: &[String]) -> Result<Option<&'static str>> {
@@ -697,6 +751,29 @@ fn canonical_fact(fact: &Fact) -> Option<Fact> {
         copy.values.insert("unit".into(), canonical.into());
         copy
     })
+}
+
+/// Read the reviewed place-name repairs.
+fn read_glosses(database: &Db) -> Result<Glosses> {
+    let mut rows = database.prepare(
+        "SELECT slot_name,value_en,value_zh,original_zh_variants_json \
+         FROM official_parameter_translations",
+    )?;
+    let mut glosses = BTreeMap::new();
+    while rows.step()? {
+        let slot = rows.text(0);
+        let english = rows.text(1);
+        let chinese = rows.text(2);
+        if slot.is_empty() || english.is_empty() || chinese.is_empty() {
+            continue;
+        }
+        let originals: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&rows.text(3))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        glosses.insert((slot, english), (chinese, originals));
+    }
+    Ok(glosses)
 }
 
 fn wanted_level(rule: &str) -> Option<u8> {
@@ -2931,6 +3008,50 @@ mod tests {
             let card = status.card(12.0).unwrap();
             assert_eq!(card.heading, "警方跟丢目标", "{context}");
         }
+    }
+
+    #[test]
+    fn a_reviewed_place_name_replaces_only_the_wrong_variant() {
+        let mut glosses: Glosses = BTreeMap::new();
+        glosses.insert(
+            ("street".into(), "Bay Road".into()),
+            (
+                "海湾大道".into(),
+                ["海湾路"].into_iter().map(String::from).collect(),
+            ),
+        );
+        // The recorded wrong variant is replaced.
+        let mut wrong = json!({"parameters":[{"slot_name":"street","value_en":"Bay Road","value_zh":"海湾路"}]});
+        repair_glosses(&mut wrong, &glosses);
+        assert_eq!(wrong["parameters"][0]["value_zh"], "海湾大道");
+        // A different Chinese value is left alone: it was not the reviewed error.
+        let mut other = json!({"parameters":[{"slot_name":"street","value_en":"Bay Road","value_zh":"别的译名"}]});
+        repair_glosses(&mut other, &glosses);
+        assert_eq!(other["parameters"][0]["value_zh"], "别的译名");
+        // The English value and everything else stay as they were.
+        assert_eq!(other["parameters"][0]["value_en"], "Bay Road");
+    }
+
+    #[test]
+    fn a_nested_slot_is_repaired_too() {
+        let mut glosses: Glosses = BTreeMap::new();
+        glosses.insert(
+            ("building name".into(), "Pier 45".into()),
+            (
+                "45 号码头".into(),
+                ["四十五号码头"].into_iter().map(String::from).collect(),
+            ),
+        );
+        let mut document = json!({
+            "confirmed":{"parameters":[{"slot_name":"outer","children":[
+                {"slot_name":"building name","value_en":"Pier 45","value_zh":"四十五号码头"}
+            ]}]}
+        });
+        repair_glosses(&mut document, &glosses);
+        assert_eq!(
+            document["confirmed"]["parameters"][0]["children"][0]["value_zh"],
+            "45 号码头"
+        );
     }
 
     #[test]
