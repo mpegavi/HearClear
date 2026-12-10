@@ -166,11 +166,14 @@ impl Card {
                     } else {
                         field.value.clone()
                     };
-                    // Join only facts that share one update time, and keep that time.
+                    // 同一更新时间的几项并成一句，时间用这个时间。
+                    // 这里用 `get` 而不是 `remove`：一条通报可能同时给出搜寻范围、
+                    // 路障、封路三项，取走记录会让第三项找不到前面那句，另起一行。
+                    // 只认 `PoliceLocation`，别的事实各占一行。
                     let stamp = field.observed_at_us;
                     let joinable = field.kind == PoliceLocation;
                     let line = if joinable {
-                        available.remove(&stamp)
+                        available.get(&stamp).copied()
                     } else {
                         None
                     };
@@ -2894,6 +2897,39 @@ mod tests {
     }
 
     use serde_json::json;
+
+    #[test]
+    fn every_police_place_from_one_report_joins_one_line() {
+        // 同一条通报里的搜寻范围、路障、封路要连成一句，用「 / 」隔开。
+        // 三条以上时只有前两条能连上，第三条另起一行——那是分行错误，
+        // 不是设计。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"search_area","place":"西门"}},
+                {"target":"location","values":{"role":"roadblock_site","place":"桥南"}},
+                {"target":"location","values":{"role":"road_closure","place":"北高架"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(11.0).unwrap();
+        let lines: Vec<_> = card
+            .sections()
+            .into_iter()
+            .flat_map(|section| section.lines)
+            .map(|line| line.text)
+            .collect();
+        let joined = lines.iter().filter(|line| line.contains("西门")).count();
+        assert_eq!(joined, 1, "{lines:?}");
+        let places = lines
+            .iter()
+            .find(|line| line.contains("西门"))
+            .expect("the joined line");
+        assert!(places.contains("桥南"), "{places}");
+        assert!(places.contains("北高架"), "{places}");
+        assert_eq!(lines.len(), 1, "三项应当只有一行: {lines:?}");
+    }
 
     #[test]
     fn a_ticking_clock_is_the_same_card() {
