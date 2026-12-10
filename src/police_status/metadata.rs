@@ -205,6 +205,50 @@ pub(super) fn bare(value: &str) -> &str {
     value
 }
 
+/// A vehicle name without the grammar's wrapper.
+///
+/// A slot binds as `在一辆轿跑内` when the line says the suspect is inside a
+/// car. The row shows the car, so the verb, the article, the measure word and
+/// the closing particle are removed. This mirrors upstream's `_vehicle_name`:
+/// strip `(驾驶|在)?一[辆架艘台]`, then a trailing `内` when the binding started
+/// with `在`, then a leading `driving`/`in` and `a`/`an`.
+pub(super) fn vehicle_name(text: &str) -> String {
+    let text = text.trim();
+    let inside = text.starts_with("在一");
+    let mut name = text;
+    for verb in ["驾驶", "在", ""] {
+        let Some(rest) = name.strip_prefix(verb) else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix('一') else {
+            continue;
+        };
+        if let Some(rest) = rest
+            .strip_prefix(['辆', '架', '艘', '台'])
+        {
+            name = rest;
+            break;
+        }
+    }
+    if inside {
+        name = name.strip_suffix('内').unwrap_or(name);
+    }
+    let lowered = name.to_lowercase();
+    for prefix in ["driving ", "in "].into_iter().chain([""]) {
+        if lowered.starts_with(prefix) {
+            let rest = &name[prefix.len()..];
+            let rest_lowered = rest.to_lowercase();
+            for article in ["an ", "a "] {
+                if rest_lowered.starts_with(article) {
+                    return rest[article.len()..].trim().to_string();
+                }
+            }
+            return rest.trim().to_string();
+        }
+    }
+    name.trim().to_string()
+}
+
 fn slot_names(value: &Value) -> impl Iterator<Item = &str> {
     value.as_str().into_iter().chain(
         value
@@ -437,7 +481,7 @@ pub(super) fn native_vehicle(confirmed: &Value, rules: &BTreeSet<&str>) -> Optio
     let mut values = BTreeMap::new();
     // The model is the most specific name; the class is the fallback.
     if let Some(row) = pick(&["automobile model", "a automobile model"]) {
-        let name = text(row);
+        let name = vehicle_name(&text(row));
         if !name.is_empty() {
             values.insert("model".into(), name);
             if let Some(en) = row["value_en"].as_str().map(bare) {
@@ -462,7 +506,7 @@ pub(super) fn native_vehicle(confirmed: &Value, rules: &BTreeSet<&str>) -> Optio
         "a boat class",
         "a special vehicle",
     ]) {
-        let name = text(row);
+        let name = vehicle_name(&text(row));
         if !name.is_empty() {
             values.insert("vehicleClass".into(), name);
             if let Some(en) = row["value_en"].as_str().map(bare) {
@@ -853,4 +897,31 @@ fn flatten(values: &Map<String, Value>) -> BTreeMap<String, String> {
             Some((key.clone(), text))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vehicle_name;
+
+    #[test]
+    fn a_vehicle_name_keeps_only_the_name() {
+        // The slot carries the sentence's wrapper around the car's name.
+        for (bound, wanted) in [
+            ("在一辆轿跑内", "轿跑"),
+            ("一辆轿跑", "轿跑"),
+            ("驾驶一辆轿跑", "轿跑"),
+            ("在一艘快艇内", "快艇"),
+            ("a coupe", "coupe"),
+            ("an SUV", "SUV"),
+            ("in a coupe", "coupe"),
+            ("driving an SUV", "SUV"),
+        ] {
+            assert_eq!(vehicle_name(bound), wanted, "{bound}");
+        }
+        // A name that already stands alone is left as it is, including a
+        // leading character that looks like the verb.
+        for name in ["轿跑", "SUV", "在野马", "驾驶者"] {
+            assert_eq!(vehicle_name(name), name, "{name}");
+        }
+    }
 }

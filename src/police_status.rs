@@ -2930,6 +2930,37 @@ mod tests {
     }
 
     #[test]
+    fn a_vehicle_name_drops_the_words_around_it() {
+        // A grammar slot can bind as "在一辆轿跑内" for the car the suspect is
+        // in. Upstream removes the verb, article, measure word and the wrapper
+        // before the name reaches the row; only the model belongs there.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect in a car.",
+                "grammar_expansions":[
+                    {"native_rule_name":"dispatch: suspect automobile description"}
+                ],
+                "parameters":[
+                    {"slot_name":"a automobile model","value_en":"a coupe","value_zh":"在一辆轿跑内",
+                     "value_basis":"verified_original_grammar_expansion"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let row = status
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .expect("the vehicle row");
+        assert_eq!(row.value, "轿跑", "{}", row.value);
+    }
+
+    #[test]
     fn a_direction_still_shows_beside_a_place_whose_lead_was_dropped() {
         // Stripping the lead happens before the direction is compared, so the
         // comparison must use the stripped place. Otherwise "at 西风群岛" and
