@@ -464,8 +464,10 @@ fn match_audio(
                 ..SubtitleFrame::default()
             }
         } else if channel == Channel::Police {
+            let (broadcast, partner) = stream.police_broadcasts(clock_now, lead_seconds);
             SubtitleFrame {
-                broadcast: stream.police_broadcast(clock_now, lead_seconds),
+                broadcast,
+                partner,
                 ..SubtitleFrame::default()
             }
         } else {
@@ -477,6 +479,7 @@ fn match_audio(
         let SubtitleFrame {
             caption: recognized,
             broadcast,
+            partner,
             lyrics,
         } = timing.display(clock_now, offset, observed);
         let recognized = recognized.or_else(|| broadcast.as_ref().map(|entry| entry.caption.clone()));
@@ -520,7 +523,7 @@ fn match_audio(
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                if let Some(entry) = &broadcast {
+                for entry in broadcast.iter().chain(partner.iter()) {
                     let id = entry.caption.audio_id.clone();
                     if !id.is_empty() && !ids.contains(&id) {
                         ids.push(id);
@@ -537,6 +540,7 @@ fn match_audio(
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
             if channel == Channel::Police {
                 police_feed::observe(&mut hud.police_broadcasts, broadcast, now);
+                police_feed::observe(&mut hud.police_broadcasts, partner, now);
             }
             hud.captions[slot] = current;
             hud.companions[slot] = stable.companion(clock_now);
@@ -559,6 +563,8 @@ fn match_audio(
 struct SubtitleFrame {
     caption: Option<Caption>,
     broadcast: Option<Broadcast>,
+    /// A second police line confirmed in the same window.
+    partner: Option<Broadcast>,
     lyrics: Option<Lyrics>,
 }
 

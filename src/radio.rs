@@ -200,6 +200,12 @@ pub struct Radio {
     bridged: bool,
     /// Cached catalog answer for one track. A refusal is cached too.
     bridge_plan: Option<(i64, Option<Plan>)>,
+    /// A different recording that also scored well in the latest search.
+    runner_up: Option<Match>,
+    /// A second police line whose own reference shows it is sounding too.
+    partner: Option<Match>,
+    /// Cues for the partner line, loaded when it is first adopted.
+    partner_cached: Option<Playable>,
 }
 
 /// A catalog-constrained reply played into the gap after a known line ends.
@@ -413,6 +419,9 @@ impl Radio {
             bridge: None,
             bridged: false,
             bridge_plan: None,
+            runner_up: None,
+            partner: None,
+            partner_cached: None,
         })
     }
 
@@ -540,6 +549,8 @@ impl Radio {
     }
 
     fn analyze(&mut self, input: &[f32], left: &[f32], right: &[f32], rate: u32, time: f64) -> Result<()> {
+        // A partner line must be confirmed again in every window it is shown.
+        self.partner = None;
         let config = &self.library.config;
         let block = rate as usize / 8;
         let tail_samples = if self.channel == Channel::Police {
@@ -770,6 +781,7 @@ impl Radio {
                     }
                     police.observe(&self.library, matched);
                 }
+                self.adopt_partner(time);
                 return Ok(());
             }
             self.pending = Some((matched, count));
@@ -785,6 +797,51 @@ impl Radio {
 
     fn police_tail(&self) -> f64 {
         self.library.config.interval.clamp(0.25, 0.55)
+    }
+
+    /// Take the confirmed partner line as a second police caption.
+    ///
+    /// Only a window that passed `two_sources` reaches this. The partner keeps
+    /// its own clock and cues; it is dropped on the next window unless it is
+    /// confirmed again.
+    fn adopt_partner(&mut self, time: f64) {
+        let Some(partner) = self.partner else {
+            return;
+        };
+        if self.channel != Channel::Police {
+            return;
+        }
+        let Some(duration) = self
+            .library
+            .tracks
+            .get(&partner.track)
+            .map(|track| track.duration)
+        else {
+            return;
+        };
+        if partner.position_at(time) > duration {
+            self.partner = None;
+            return;
+        }
+        if self
+            .partner_cached
+            .as_ref()
+            .is_none_or(|data| data.track != partner.track)
+        {
+            let Ok(cues) = self.library.cues(partner.track) else {
+                self.partner = None;
+                return;
+            };
+            self.partner_cached = Some(Playable {
+                track: partner.track,
+                cues: cues.into(),
+                song: None,
+                podcast: false,
+            });
+        }
+        if let Some(police) = &mut self.police {
+            police.observe(&self.library, partner);
+        }
     }
 }
 
@@ -827,7 +884,8 @@ struct DiscoveryJob {
 
 struct DiscoveryState {
     job: Option<DiscoveryJob>,
-    result: Option<(u64, f64, Option<Match>)>,
+    /// Main candidate and a different recording that also scored well.
+    result: Option<(u64, f64, Option<Match>, Option<Match>)>,
     generation: u64,
     stop: bool,
 }
@@ -861,13 +919,13 @@ impl Mailbox {
         self.wake.notify_one();
     }
 
-    fn poll(&self, now: f64, fresh: f64) -> Option<Option<Match>> {
+    fn poll(&self, now: f64, fresh: f64) -> Option<(Option<Match>, Option<Match>)> {
         let mut state = self.lock();
-        let (generation, time, matched) = state.result.take()?;
+        let (generation, time, matched, partner) = state.result.take()?;
         if generation != state.generation || now < time || now - time > fresh {
             return None;
         }
-        Some(matched)
+        Some((matched, partner))
     }
 
     fn reset(&self) {
@@ -898,12 +956,12 @@ impl Mailbox {
         }
     }
 
-    fn publish(&self, generation: u64, time: f64, matched: Option<Match>) {
+    fn publish(&self, generation: u64, time: f64, matched: Option<Match>, partner: Option<Match>) {
         let mut state = self.lock();
         if state.stop || state.generation != generation || state.job.is_some() {
             return;
         }
-        state.result = Some((generation, time, matched));
+        state.result = Some((generation, time, matched, partner));
     }
 }
 
@@ -950,7 +1008,7 @@ impl Discovery {
         self.mailbox.submit(samples, time);
     }
 
-    fn poll(&self, now: f64, fresh: f64) -> Option<Option<Match>> {
+    fn poll(&self, now: f64, fresh: f64) -> Option<(Option<Match>, Option<Match>)> {
         self.mailbox.poll(now, fresh)
     }
 
@@ -971,11 +1029,14 @@ impl Drop for Discovery {
 fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
     while let Some(job) = mailbox.wait_job() {
         let matched = searcher.discover(&job.samples, job.time).ok().flatten();
+        // A different recording can explain the same window. It is only a
+        // nomination; the player thread owns the DCT bank that confirms it.
+        let partner = searcher.runner_up.take();
         let stopped = mailbox.lock().stop;
         if stopped {
             break;
         }
-        mailbox.publish(job.generation, job.time, matched);
+        mailbox.publish(job.generation, job.time, matched, partner);
     }
 }
 
@@ -1163,19 +1224,96 @@ impl Radio {
                 Verification::Search => {}
             }
         }
-        if let Some(proposal) = self.discovery.as_ref().and_then(|discovery| discovery.poll(time, fresh)) {
+        if let Some((proposal, partner_seed)) =
+            self.discovery.as_ref().and_then(|discovery| discovery.poll(time, fresh))
+        {
             if let Some(seed) = proposal {
                 let started = std::time::Instant::now();
                 let directed = self.directed(samples, time, seed)?;
                 match verification_budget(started.elapsed(), directed.is_some()) {
                     Verification::Hold => return finish(self, Heard::Hold),
-                    Verification::Use => return finish(self, Heard::Found(directed)),
+                    Verification::Use => {
+                        if let (Some(main), Some(partner)) = (directed, partner_seed) {
+                            self.check_partner(samples, time, main, partner)?;
+                        }
+                        return finish(self, Heard::Found(directed));
+                    }
                     Verification::Search => {}
                 }
             }
         }
         let continued = self.masked(samples, time)?;
         finish(self, Heard::Found(continued))
+    }
+
+    /// Confirm a second police line against its own reference, and keep it only
+    /// when both references explain this window independently.
+    ///
+    /// The discovery search only nominates the second recording. This runs on
+    /// the thread that owns the DCT bank, so a shared prefix cannot turn into a
+    /// second line.
+    fn check_partner(
+        &mut self,
+        samples: &[f32],
+        time: f64,
+        main: Match,
+        seed: Match,
+    ) -> Result<()> {
+        self.partner = None;
+        if self.channel != Channel::Police
+            || main.track == seed.track
+            || self.library.config.rate as usize != police_waveform::RATE
+        {
+            return Ok(());
+        }
+        let Some(partner) = self.directed(samples, time, seed)? else {
+            return Ok(());
+        };
+        if partner.track == main.track {
+            return Ok(());
+        }
+        let Some(main_duration) = self
+            .library
+            .tracks
+            .get(&main.track)
+            .map(|track| track.duration)
+        else {
+            return Ok(());
+        };
+        let Some(partner_duration) = self
+            .library
+            .tracks
+            .get(&partner.track)
+            .map(|track| track.duration)
+        else {
+            return Ok(());
+        };
+        let references = {
+            let Some(police) = self.police.as_mut() else {
+                return Ok(());
+            };
+            let Some(bank) = police.bank.as_mut() else {
+                return Ok(());
+            };
+            let (Ok(Some(first)), Ok(Some(second))) = (
+                bank.reference(main.track, main_duration),
+                bank.reference(partner.track, partner_duration),
+            ) else {
+                return Ok(());
+            };
+            (first, second)
+        };
+        let query = police_waveform::filter(samples);
+        if police_waveform::two_sources(
+            &query,
+            &references.0,
+            &references.1,
+            main.position_at(time),
+            partner.position_at(time),
+        ) {
+            self.partner = Some(partner);
+        }
+        Ok(())
     }
 
     fn hand_off(&mut self, samples: &[f32], time: f64, heard: Heard) -> Result<Heard> {
@@ -1575,8 +1713,25 @@ impl Radio {
             candidates.truncate(limit);
         }
         let Some(&(votes, track, _, position)) = candidates.first() else {
+            self.runner_up = None;
             return Ok(None);
         };
+        // A different recording can explain the same window. Keep it so the
+        // player thread can confirm it against its own reference.
+        self.runner_up = candidates
+            .iter()
+            .skip(1)
+            .find(|&&(_, other, _, _)| {
+                self.library.tracks[&track].id != self.library.tracks[&other].id
+            })
+            .map(|&(_, other, _, other_position)| Match {
+                track: other,
+                position: other_position,
+                observed_at: time,
+                waveform: false,
+                alternate: false,
+                continuation: false,
+            });
         if can_verify && votes >= verify_votes {
             let police = self
                 .police
@@ -1698,6 +1853,43 @@ impl Radio {
             alternate: false,
             continuation: false,
         }))
+    }
+
+    /// The second police line, with its own onset, while it is still fresh.
+    ///
+    /// Returns the caption and the audio time its first cue starts at, so the
+    /// caller can place it on the broadcast timeline independently.
+    #[cfg(any(windows, test))]
+    fn partner_caption(&mut self, time: f64, lead: f64) -> Option<(Caption, f64)> {
+        let partner = self.partner?;
+        if time - partner.observed_at > self.library.config.coast {
+            self.partner = None;
+            return None;
+        }
+        if self
+            .partner_cached
+            .as_ref()
+            .is_none_or(|data| data.track != partner.track)
+        {
+            let cues = self.library.cues(partner.track).ok()?;
+            self.partner_cached = Some(Playable {
+                track: partner.track,
+                cues: cues.into(),
+                song: None,
+                podcast: false,
+            });
+        }
+        let data = self.partner_cached.as_ref()?;
+        let position = partner.position_at(time);
+        let cue = speech_cue(&data.cues, position, position + lead, 0.95)?;
+        Some((
+            Caption {
+                audio_id: self.library.tracks[&partner.track].id.clone(),
+                cue: cue.clone(),
+                podcast: data.podcast,
+            },
+            partner.observed_at - partner.position,
+        ))
     }
 
     fn caption(&mut self, time: f64, lead: f64) -> Option<Caption> {
@@ -1909,17 +2101,42 @@ mod tests {
         let job = mailbox.wait_job().expect("latest window");
         assert_eq!(job.time, 10.5);
         assert!(mailbox.lock().job.is_none());
-        mailbox.publish(job.generation, job.time, None);
-        assert!(mailbox.poll(10.5, 0.6).unwrap().is_none());
+        mailbox.publish(job.generation, job.time, None, None);
+        assert!(mailbox.poll(10.5, 0.6).unwrap().0.is_none());
         mailbox.reset();
-        mailbox.publish(job.generation, 11.0, None);
+        mailbox.publish(job.generation, 11.0, None, None);
         assert!(mailbox.poll(11.0, 0.6).is_none());
         mailbox.submit(vec![3.0], 12.0);
         let again = mailbox.wait_job().expect("after reset");
-        mailbox.publish(again.generation, 12.0, None);
+        mailbox.publish(again.generation, 12.0, None, None);
         assert!(mailbox.poll(12.7, 0.6).is_none());
-        mailbox.publish(again.generation, 12.0, None);
+        mailbox.publish(again.generation, 12.0, None, None);
         assert!(mailbox.poll(12.4, 0.6).is_some());
+    }
+
+    #[test]
+    fn a_second_candidate_travels_with_the_first() {
+        let mailbox = Mailbox::new();
+        mailbox.submit(vec![1.0], 10.0);
+        let job = mailbox.wait_job().expect("window");
+        let main = Match {
+            track: 4,
+            position: 1.0,
+            observed_at: 10.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let partner = Match {
+            track: 9,
+            ..main
+        };
+        mailbox.publish(job.generation, job.time, Some(main), Some(partner));
+        let (found, second) = mailbox.poll(10.0, 0.6).expect("published");
+        assert_eq!(found.map(|matched| matched.track), Some(4));
+        assert_eq!(second.map(|matched| matched.track), Some(9));
+        // The result is consumed once.
+        assert!(mailbox.poll(10.0, 0.6).is_none());
     }
 
     #[test]
@@ -2046,14 +2263,25 @@ impl Stream {
     }
 
     #[cfg(windows)]
-    pub(crate) fn police_broadcast(
+    pub(crate) fn police_broadcasts(
         &mut self,
         now: f64,
         lead: f64,
-    ) -> Option<crate::police_feed::Broadcast> {
-        let caption = self.caption_with_lead(now, lead)?;
-        let started_at = self.radio.police.as_ref()?.feed_onset + caption.cue.start;
-        Some(crate::police_feed::Broadcast::new(caption, started_at))
+    ) -> (
+        Option<crate::police_feed::Broadcast>,
+        Option<crate::police_feed::Broadcast>,
+    ) {
+        let Some(onset) = self.radio.police.as_ref().map(|police| police.feed_onset) else {
+            return (None, None);
+        };
+        let first = self.caption_with_lead(now, lead).map(|caption| {
+            let started_at = onset + caption.cue.start;
+            crate::police_feed::Broadcast::new(caption, started_at)
+        });
+        let second = self.radio.partner_caption(now, lead).map(|(caption, start)| {
+            crate::police_feed::Broadcast::new(caption, start + caption.cue.start)
+        });
+        (first, second)
     }
 
     pub fn lyrics(&mut self, now: f64) -> Option<Lyrics> {
