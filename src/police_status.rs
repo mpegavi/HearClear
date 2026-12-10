@@ -14,6 +14,11 @@ use std::{
 
 const CARD_LIFE: f64 = 18.0;
 const FOLLOWUP_LIFE: f64 = 5.0;
+/// How long an officer-down alert holds the notice slot.
+///
+/// Upstream gives it 6.5 seconds before a single-unit notice may replace it,
+/// so a routine "helicopter unavailable" cannot hide a person on the ground.
+const OFFICER_ALERT_PRIORITY: f64 = 6.5;
 const SUPPORT_LIFE: f64 = 20.0;
 const SUPPORT_TAIL: f64 = 5.0;
 const ACTIVITY_LIFE: f64 = 7.0;
@@ -1429,6 +1434,19 @@ impl Intelligence {
                 key.detail = "plan".into();
             }
         }
+        // A unit notice must not bury an officer-down alert that has just been
+        // raised. Upstream keeps the officer alert for 6.5 seconds; a disabled
+        // helicopter is not more urgent than an officer on the ground.
+        if key.target == "majorEvent" && fact.value("kind") == "unit_report" {
+            if let Some(old) = self.fields.get(&key) {
+                let kind = old.values.get("kind").map(String::as_str);
+                if matches!(kind, Some("officer_down" | "officer_injured" | "officer_killed"))
+                    && onset - old.observed_at < OFFICER_ALERT_PRIORITY
+                {
+                    return false;
+                }
+            }
+        }
         // The alert is one fixed notice, not a stream of updates. Upstream keeps
         // the time it first appeared, so repeating the same call does not
         // restart its own clock.
@@ -2800,6 +2818,51 @@ mod tests {
         assert!(text.iter().any(|line| line.contains("黑帽")), "{text:?}");
         assert!(text.iter().any(|line| line.contains("牛仔裤")), "{text:?}");
         assert!(!text.iter().any(|line| line.contains("夹克")), "{text:?}");
+    }
+
+    #[test]
+    fn a_unit_notice_does_not_bury_an_officer_down_alert() {
+        // Upstream refuses to let a single-unit notice replace an
+        // officer-down alert raised within the last 6.5 seconds: a disabled
+        // helicopter is not more urgent than an officer on the ground.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"officer_down"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"unit_report","label":"单个空中单位暂不可用"}}
+            ])),
+            13.0,
+            13.0,
+        );
+        let card = status.card(14.0).unwrap();
+        let alert = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Event)
+            .expect("the alert");
+        assert_eq!(alert.value, "警员倒地");
+
+        // After the window the notice may take its place.
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"unit_report","label":"单个空中单位暂不可用"}}
+            ])),
+            18.0,
+            18.0,
+        );
+        let card = status.card(19.0).unwrap();
+        let alert = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Event)
+            .expect("the alert");
+        assert_eq!(alert.value, "单个空中单位暂不可用");
     }
 
     #[test]
