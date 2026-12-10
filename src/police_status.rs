@@ -1635,6 +1635,20 @@ impl Intelligence {
         } else {
             String::new()
         };
+        // A reminder of a place the card already has carries that place's own
+        // time. Upstream copies the known location's `updatedAt` for exactly
+        // this reason: being reminded of a sighting does not make it recent.
+        let reminder_at = match self.fields.iter().find(|(field, stored)| {
+            field.target == "location"
+                && field.subject == key.subject
+                && sighting(&field.detail)
+                && stored.observed_at < onset
+                && stored.values.get("place") == fact.values.get("place")
+                && fact.values.get("place").is_some_and(|place| !place.is_empty())
+        }) {
+            Some((_, stored)) if time == "historical" => stored.observed_at,
+            _ => onset,
+        };
         // A vehicle row describes one car, so its clock is the oldest part it
         // shows. Upstream keeps a stamp per component for this reason: a later
         // line that only names the paint must not make the car look new.
@@ -1659,7 +1673,7 @@ impl Intelligence {
             }
             garment_clock(&values, onset)
         } else {
-            onset
+            reminder_at
         };
         self.fields.insert(
             key,
@@ -2991,6 +3005,73 @@ mod tests {
             .find(|field| field.kind == CardFieldKind::Event)
             .expect("the alert");
         assert_eq!(alert.value, "单个空中单位暂不可用");
+    }
+
+    #[test]
+    fn a_current_sighting_at_the_same_place_still_refreshes_it() {
+        // The reminder rule above applies to a historical repeat only. Seeing
+        // the suspect at the same place again is new information and its own
+        // clock must move.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"},
+                 "qualifiers":{"time_scope":"current"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"},
+                 "qualifiers":{"time_scope":"current"}}
+            ])),
+            30.0,
+            30.0,
+        );
+        let card = status.card(31.0).unwrap();
+        let place = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Location)
+            .expect("the place row");
+        assert_eq!(place.age, Some(0), "{}", place.value);
+    }
+
+    #[test]
+    fn a_historical_reminder_keeps_the_time_it_was_observed() {
+        // Upstream keeps the observation time when a reminder repeats a place
+        // that is already known: being reminded of a sighting does not make it
+        // recent. Otherwise an old sighting looks fresh every time the
+        // dispatcher repeats it.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"},
+                 "qualifiers":{"time_scope":"current"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        for reminder in [20.0, 30.0] {
+            status.apply(
+                reviewed(json!([
+                    {"target":"location","values":{"role":"last_seen","place":"旧码头"},
+                     "qualifiers":{"time_scope":"historical"}}
+                ])),
+                reminder,
+                reminder,
+            );
+        }
+        let card = status.card(31.0).unwrap();
+        let place = card
+            .fields
+            .iter()
+            .find(|field| field.kind == CardFieldKind::Location)
+            .expect("the place row");
+        // Twenty-one seconds since the sighting itself, not since the last
+        // reminder; the age column rounds down to five-second steps.
+        assert_eq!(place.age, Some(20), "{}", place.value);
     }
 
     #[test]
