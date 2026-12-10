@@ -2037,6 +2037,11 @@ impl Radio {
             self.library.config.coast
         };
         if time - locked.observed_at > coast {
+            // Recognition has expired, but a sentence already on screen keeps
+            // the time its own cue has left. Only the cue's end stops it.
+            if let Some(held) = held_past_expiry(self.shown.as_ref(), target) {
+                return Some(held.clone());
+            }
             self.locked = None;
             self.shown = None;
             return None;
@@ -2131,6 +2136,16 @@ impl Radio {
             }
         }
     }
+}
+
+/// A confirmed line keeps the time its own cue still has, even after the
+/// recognition has expired.
+///
+/// Upstream holds the natural segment that contained the match: recognition
+/// expiry may stop new lines, but it must not cut a sentence that is already
+/// on screen. Only the cue's own end stops it.
+fn held_past_expiry<'a>(shown: Option<&'a Caption>, target: f64) -> Option<&'a Caption> {
+    shown.filter(|caption| target < caption.cue.end)
 }
 
 fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cue> {
@@ -2272,6 +2287,28 @@ mod tests {
         assert_eq!(second.map(|matched| matched.track), Some(9));
         // The result is consumed once.
         assert!(mailbox.poll(10.0, 0.6).is_none());
+    }
+
+    #[test]
+    fn a_sentence_already_on_screen_outlives_the_recognition() {
+        let caption = Caption {
+            audio_id: "line".into(),
+            cue: Cue {
+                start: 10.0,
+                end: 13.0,
+                source: "一句还没说完的话".into(),
+                translation: String::new(),
+                speaker: String::new(),
+            },
+            podcast: false,
+        };
+        let shown = Some(&caption);
+        // The cue is still running, so the line is held even though the
+        // recognition has expired.
+        assert!(held_past_expiry(shown, 12.5).is_some());
+        // Past the cue's own end, nothing is held.
+        assert!(held_past_expiry(shown, 13.0).is_none());
+        assert!(held_past_expiry(None, 12.0).is_none());
     }
 
     #[test]
