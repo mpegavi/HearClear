@@ -4,6 +4,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 新条目入场这段时间里，读者读不到完整的一句，要额外补进停留时长。
+///
+/// 入场动画 260 ms（`POLICE_SCROLL_DURATION`）里条目从零高度长起来，
+/// 文字还没排满。再加约 90 ms 给文字提交到画面的延迟。
+pub(crate) const REVEAL_ALLOWANCE: f64 = 0.35;
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct Broadcast {
     pub caption: Caption,
@@ -35,7 +41,7 @@ impl PartialEq for FeedEntry {
 pub(crate) fn observe(feed: &mut VecDeque<FeedEntry>, broadcast: Option<Broadcast>, now: Instant) {
     feed.retain(|entry| now < entry.show_until);
     let Some(broadcast) = broadcast else { return };
-    let show_until = now + Duration::from_secs_f64(reading_seconds(&broadcast.caption));
+    let show_until = now + Duration::from_secs_f64(reading_seconds(&broadcast.caption) + REVEAL_ALLOWANCE);
     if let Some(index) = feed.iter().position(|entry| {
         entry.broadcast.caption.audio_id == broadcast.caption.audio_id
             && entry.broadcast.caption.cue.start == broadcast.caption.cue.start
@@ -125,6 +131,22 @@ mod tests {
             },
             started_at,
         )
+    }
+
+    #[test]
+    fn a_new_line_keeps_its_full_reading_time_after_it_has_grown_in() {
+        // 新条目进来时先从零高度长起来（260 ms）。这段时间里文字还没排满，
+        // 读者读不到完整的一句，所以停留时长要额外补上入场的余量，
+        // 否则「4 秒的阅读时间」里有一段其实是看动画。
+        let mut feed = VecDeque::new();
+        let now = Instant::now();
+        observe(&mut feed, Some(broadcast("a", 1.0)), now);
+        let shown = (feed[0].show_until - now).as_secs_f64();
+        let reading = reading_seconds(&feed[0].broadcast.caption);
+        assert!(
+            shown >= reading + REVEAL_ALLOWANCE - 1e-6,
+            "停留 {shown}s，阅读 {reading}s，没有入场余量"
+        );
     }
 
     #[test]
