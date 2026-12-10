@@ -281,6 +281,21 @@ fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
 }
 
+/// 这一次要不要跑第二遍高密度查询。
+///
+/// 三个条件缺一不可：
+///
+/// - `found` 为假：第一遍已经有结果就不必再查，那是重复劳动。
+/// - `locked` 为假：手上还锁着一条录音时，正确的做法是先按它的位置去验证
+///   （`masked` 已经做过），而不是再整库搜一遍。没有锁定才说明可能是一条新播报。
+/// - `overlap_density > density`：峰更密才有意义，配置成 0 或更低就是明确关闭。
+///
+/// 这个闸门同时是开销边界：没有它，每一窗「什么都不是」的游戏噪声
+/// 都会触发一次全库查询，CPU 直接翻倍。
+fn may_run_rescue(found: bool, locked: bool, overlap_density: f64, density: f64) -> bool {
+    !found && !locked && overlap_density > density
+}
+
 /// 第二遍高密度查询能否顶掉第一遍的结果。
 ///
 /// 被更强的声音盖住时，第一遍按常规峰密度可能一条都对不上。第二遍把峰取得更密，
@@ -1737,26 +1752,44 @@ impl Radio {
                 return Ok(Some(found));
             }
         }
-        if raw.is_some_and(|matched| !matched.continuation)
-            || !matches!(self.channel, Channel::Radio | Channel::Npc) {
-            return Ok(raw);
-        }
-        let alternate = speech_band(samples, config.rate);
-        let speech =
-            self.probe_pass(&alternate, samples, &waveform, time, false, &shifts, None, config.density)?;
-        let found = speech
-            .filter(|matched| !matched.continuation)
-            .map(|matched| Match { alternate: true, ..matched })
-            .or(raw)
-            .or(speech);
+        // 电台和路人还有一条语音带通道：整窗落空时，把频带收敛到人声范围再查一遍，
+        // 能压掉音乐和音效。警频和音乐不走这一步。
+        let found = if raw.is_some_and(|matched| !matched.continuation)
+            || !matches!(self.channel, Channel::Radio | Channel::Npc)
+        {
+            raw
+        } else {
+            let alternate = speech_band(samples, config.rate);
+            let speech = self.probe_pass(
+                &alternate,
+                samples,
+                &waveform,
+                time,
+                false,
+                &shifts,
+                None,
+                config.density,
+            )?;
+            speech
+                .filter(|matched| !matched.continuation)
+                .map(|matched| Match { alternate: true, ..matched })
+                .or(raw)
+                .or(speech)
+        };
         if found.is_some() {
             return Ok(found);
         }
-        // 到这一步说明常规密度一条都没命中，而这一段音频并不安静
-        // （静音在之前就返回了）。被更响的声音盖住时，常规峰密度可能整窗落空；
-        // 把峰取密一档再查一次。救援结果必须明显领先第二名才成立，
-        // 否则高密度带来的额外票数会让噪声冒充候选。
-        if config.overlap_density <= config.density {
+        // 走到这里说明常规密度的所有通道都没命中，而这段音频并不安静
+        // （静音在更早的地方就返回了）。被更响的声音盖住时，常规峰密度可能整窗落空；
+        // 把峰取密一档再查一次。
+        // `found.is_some()` 在这里恒为假（上面已经返回过了），
+        // 仍然照实传进去，让闸门的四个条件都写在同一处、可以单独测。
+        if !may_run_rescue(
+            found.is_some(),
+            self.locked.is_some(),
+            config.overlap_density,
+            config.density,
+        ) {
             return Ok(found);
         }
         let rescue = self.probe_pass(
@@ -1769,9 +1802,8 @@ impl Radio {
             None,
             config.overlap_density,
         )?;
-        // 判断用的是**救援这一遍自己**的票数和领先幅度，不是第一遍的。
-        // 走到这里第一遍已经落空，它的票数是 0；拿它来判门槛，
-        // 救援永远不可能成立。`probe_pass` 刚写过这两个字段，正是救援的。
+        // 判断用的是**救援这一遍自己**的票数和领先幅度。走到这里第一遍已经落空，
+        // 它的票数是 0；拿它来判门槛，救援永远不可能成立。
         if rescue.is_some()
             && overlap_rescue_admits(self.last_votes, self.last_runner_up_votes, config.min_votes)
         {
@@ -2627,6 +2659,22 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(too_high.validate().is_err());
+    }
+
+    #[test]
+    fn the_rescue_pass_only_runs_when_nothing_else_answered() {
+        // Four conditions, each with a reason: a result already found makes the
+        // pass redundant; a live lock means verifying that lock is the answer,
+        // not searching the library again; and a density that is not higher
+        // than the regular one means the feature is switched off.
+        assert!(may_run_rescue(false, false, 140.0, 70.0));
+        // Nothing found but a lock is held: verify the lock instead.
+        assert!(!may_run_rescue(false, true, 140.0, 70.0));
+        // Something was found: no second search.
+        assert!(!may_run_rescue(true, false, 140.0, 70.0));
+        // Explicitly disabled, or not actually denser.
+        assert!(!may_run_rescue(false, false, 0.0, 70.0));
+        assert!(!may_run_rescue(false, false, 70.0, 70.0));
     }
 
     #[test]
