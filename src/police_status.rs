@@ -2456,11 +2456,24 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 _ => return None,
             };
             let detail = value("label").filter(|text| *text != unit && *text != named && *text != stage);
+            // A unit that has been told to leave is leaving, whatever stage the
+            // order was recorded under. Saying "已派遣" would claim it is still
+            // on its way in. Upstream shows the same two words for an
+            // outbound order: a ground unit withdraws, air support returns.
+            let leaving = matches!(value("stage"), Some("returning" | "withdrawing" | "withdrawn"));
+            let outbound = value("direction") == Some("outbound")
+                && matches!(value("action"), Some("return_to_base" | "stand_down"));
             let stage = if key.detail == "plan" {
                 match value("action") {
                     Some("return_to_base") => "奉命返航",
                     Some("stand_down") => "奉命撤回",
                     _ => detail.unwrap_or(stage),
+                }
+            } else if outbound && !leaving {
+                if named == "空中单位" {
+                    "返航中"
+                } else {
+                    "撤离中"
                 }
             } else {
                 stage
@@ -2978,6 +2991,50 @@ mod tests {
             .find(|field| field.kind == CardFieldKind::Event)
             .expect("the alert");
         assert_eq!(alert.value, "单个空中单位暂不可用");
+    }
+
+    #[test]
+    fn a_stand_down_order_reads_as_leaving_not_arriving() {
+        // Upstream: an outbound order shows "撤离中" for a ground unit and
+        // "返航中" for air support. Rendering the stage alone would leave the
+        // row saying "请求支援" for a unit that has been told to leave.
+        for (unit, wanted) in [("特警", "撤离中"), ("空中单位", "返航中")] {
+            let mut status = Status::default();
+            status.apply(
+                reviewed(json!([
+                    {"target":"deployment","values":{
+                        "unit":unit,"stage":"dispatched","direction":"outbound","action":"stand_down"}}
+                ])),
+                10.0,
+                10.0,
+            );
+            let row = status
+                .card(11.0)
+                .unwrap()
+                .fields
+                .into_iter()
+                .find(|field| field.kind == CardFieldKind::Support)
+                .expect("the support row");
+            assert!(row.value.contains(wanted), "{unit}: {}", row.value);
+            assert!(!row.value.contains("已派遣"), "{unit}: {}", row.value);
+        }
+        // A unit that was only dispatched still reads as dispatched.
+        let mut sent = Status::default();
+        sent.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"特警","stage":"dispatched"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let row = sent
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Support)
+            .expect("the support row");
+        assert_eq!(row.value, "特警 · 已派遣");
     }
 
     #[test]
