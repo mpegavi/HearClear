@@ -281,6 +281,20 @@ fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
 }
 
+/// 救援这一遍的结果，只在它通过门槛时才留下。
+///
+/// 没通过就返回 `None`。调用方必须**同时**清掉 `runner_up`：救援查询会写这个字段，
+/// 而它只是给警频第二路字幕提名的候选。一个没通过门槛的救援结果若留下提名，
+/// 就会在没有任何一条播报被确认的情况下，凭空多出一条第二路字幕。
+fn admitted_rescue(
+    rescue: Option<Match>,
+    votes: usize,
+    runner_up: usize,
+    min_votes: usize,
+) -> Option<Match> {
+    rescue.filter(|_| overlap_rescue_admits(votes, runner_up, min_votes))
+}
+
 /// 这一次要不要跑第二遍高密度查询。
 ///
 /// 三个条件缺一不可：
@@ -1804,11 +1818,14 @@ impl Radio {
         )?;
         // 判断用的是**救援这一遍自己**的票数和领先幅度。走到这里第一遍已经落空，
         // 它的票数是 0；拿它来判门槛，救援永远不可能成立。
-        if rescue.is_some()
-            && overlap_rescue_admits(self.last_votes, self.last_runner_up_votes, config.min_votes)
-        {
-            return Ok(rescue);
+        let admitted =
+            admitted_rescue(rescue, self.last_votes, self.last_runner_up_votes, config.min_votes);
+        if admitted.is_some() {
+            return Ok(admitted);
         }
+        // 救援没通过，它留下的提名也必须丢掉，否则警频会凭一个没过门槛的结果
+        // 多出一条第二路字幕。
+        self.runner_up = None;
         Ok(found)
     }
 
@@ -2659,6 +2676,29 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(too_high.validate().is_err());
+    }
+
+    #[test]
+    fn a_rescue_that_misses_the_gate_returns_nothing_at_all() {
+        // A rescue that does not clear the gate must not survive as a weaker
+        // result, because the police path reads `runner_up` as a nomination for
+        // a second line. Returning it here would add a caption nothing confirmed.
+        let weak = Match {
+            track: 1,
+            position: 10.0,
+            observed_at: 20.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        // Enough votes, but not 2.5 times the runner-up.
+        assert!(admitted_rescue(Some(weak), 12, 11, 9).is_none());
+        // Clearly ahead and enough votes: kept.
+        assert!(admitted_rescue(Some(weak), 12, 2, 9).is_some());
+        // Too few votes, even with a huge lead.
+        assert!(admitted_rescue(Some(weak), 8, 0, 9).is_none());
+        // Nothing was found at all.
+        assert!(admitted_rescue(None, 20, 1, 9).is_none());
     }
 
     #[test]
