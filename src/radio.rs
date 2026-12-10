@@ -549,8 +549,6 @@ impl Radio {
     }
 
     fn analyze(&mut self, input: &[f32], left: &[f32], right: &[f32], rate: u32, time: f64) -> Result<()> {
-        // A partner line must be confirmed again in every window it is shown.
-        self.partner = None;
         let config = &self.library.config;
         let block = rate as usize / 8;
         let tail_samples = if self.channel == Channel::Police {
@@ -774,6 +772,9 @@ impl Radio {
                 self.bridge = None;
                 self.bridged = false;
                 self.bridge_plan = None;
+                // The previous second line belongs to the line that just ended.
+                self.partner = None;
+                self.partner_cached = None;
                 if let Some(police) = &mut self.police {
                     #[cfg(windows)]
                     {
@@ -1220,7 +1221,13 @@ impl Radio {
             let directed = self.directed(samples, time, seed)?;
             match verification_budget(started.elapsed(), directed.is_some()) {
                 Verification::Hold => return finish(self, Heard::Hold),
-                Verification::Use => return finish(self, Heard::Found(directed)),
+                Verification::Use => {
+                    // Keep the second line alive only while both still hold.
+                    if let Some(main) = directed {
+                        self.refresh_partner(samples, time, main)?;
+                    }
+                    return finish(self, Heard::Found(directed));
+                }
                 Verification::Search => {}
             }
         }
@@ -1235,6 +1242,7 @@ impl Radio {
                     Verification::Use => {
                         if let (Some(main), Some(partner)) = (directed, partner_seed) {
                             self.check_partner(samples, time, main, partner)?;
+                            self.adopt_partner(time);
                         }
                         return finish(self, Heard::Found(directed));
                     }
@@ -1244,6 +1252,84 @@ impl Radio {
         }
         let continued = self.masked(samples, time)?;
         finish(self, Heard::Found(continued))
+    }
+
+    /// Re-check the second line in a later window, which keeps it on screen.
+    ///
+    /// The partner is only kept when its own reference still explains the sound
+    /// alongside the main line. Otherwise it is dropped that window.
+    fn refresh_partner(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
+        let Some(partner) = self.partner else {
+            return Ok(());
+        };
+        if self.channel != Channel::Police
+            || self.library.config.rate as usize != police_waveform::RATE
+            || partner.observed_at >= time
+        {
+            return Ok(());
+        }
+        let seed = Match {
+            position: partner.position_at(time),
+            observed_at: time,
+            ..partner
+        };
+        let Some(now) = self.directed(samples, time, seed)? else {
+            self.partner = None;
+            return Ok(());
+        };
+        if now.track == main.track || now.track != partner.track {
+            self.partner = None;
+            return Ok(());
+        }
+        let Some(main_duration) = self
+            .library
+            .tracks
+            .get(&main.track)
+            .map(|track| track.duration)
+        else {
+            self.partner = None;
+            return Ok(());
+        };
+        let Some(partner_duration) = self
+            .library
+            .tracks
+            .get(&now.track)
+            .map(|track| track.duration)
+        else {
+            self.partner = None;
+            return Ok(());
+        };
+        let references = {
+            let Some(police) = self.police.as_mut() else {
+                return Ok(());
+            };
+            let Some(bank) = police.bank.as_mut() else {
+                return Ok(());
+            };
+            let (Ok(Some(first)), Ok(Some(second))) = (
+                bank.reference(main.track, main_duration),
+                bank.reference(now.track, partner_duration),
+            ) else {
+                return Ok(());
+            };
+            (first, second)
+        };
+        let query = police_waveform::filter(samples);
+        if police_waveform::two_sources(
+            &query,
+            &references.0,
+            &references.1,
+            main.position_at(time),
+            now.position_at(time),
+        ) {
+            self.partner = Some(now);
+            if let Some(police) = &mut self.police {
+                police.observe(&self.library, now);
+            }
+        } else {
+            self.partner = None;
+        }
+        Ok(())
     }
 
     /// Confirm a second police line against its own reference, and keep it only
@@ -1987,6 +2073,8 @@ impl Radio {
         self.bridge = None;
         self.bridged = false;
         self.bridge_plan = None;
+        self.partner = None;
+        self.partner_cached = None;
         if let Some(discovery) = &self.discovery {
             discovery.reset();
         }
