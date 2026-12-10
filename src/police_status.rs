@@ -2051,7 +2051,16 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             return (!text.is_empty()).then_some(text);
         }
         "deployment" => {
-            let unit = value("unitLabel").or_else(|| value("unit"))?;
+            let named = value("unitLabel").or_else(|| value("unit"))?;
+            // A message about one unit, or some of a fleet, must not look like it
+            // speaks for the whole unit. Upstream marks these "单个" or "部分" so a
+            // disabled aircraft cannot be read as the fleet being unavailable.
+            let unit = match key.detail.as_str() {
+                "single_unspecified" => format!("单个{named}"),
+                "multiple_subset" => format!("部分{named}"),
+                _ => named.to_string(),
+            };
+            let unit = unit.as_str();
             let stage = match value("stage")? {
                 "requested" => "请求支援",
                 "ordered" => "已下令",
@@ -2073,7 +2082,7 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 "reported" if !key.detail.is_empty() => "通报",
                 _ => return None,
             };
-            let detail = value("label").filter(|text| *text != unit && *text != stage);
+            let detail = value("label").filter(|text| *text != unit && *text != named && *text != stage);
             let stage = if key.detail == "plan" {
                 match value("action") {
                     Some("return_to_base") => "奉命返航",
@@ -2452,6 +2461,27 @@ mod tests {
         assert_eq!(line("高个子").age, Some(10));
         assert_eq!(line("白衬衫").age, Some(10));
         assert_eq!(line("黑帽").age, Some(5));
+    }
+
+    #[test]
+    fn a_partial_fleet_report_does_not_speak_for_the_whole_unit() {
+        // A disabled aircraft is one unit, not the whole air fleet. Upstream
+        // marks these so the line cannot be read as a fleet-wide change.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"空中单位","stage":"unavailable","instanceScope":"single_unspecified"}},
+                {"target":"deployment","values":{"unit":"警犬","stage":"on_scene","instanceScope":"multiple_subset"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(12.0).unwrap();
+        let values: Vec<_> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        assert!(values.contains(&"单个空中单位 · 暂不可用"), "{values:?}");
+        assert!(values.contains(&"部分警犬 · 已到场"), "{values:?}");
+        // The bare unit must not appear as an extra label.
+        assert!(!values.iter().any(|value| value.ends_with("· 空中单位")), "{values:?}");
     }
 
     #[test]
