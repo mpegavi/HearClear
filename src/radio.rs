@@ -276,6 +276,19 @@ fn tail_energy(samples: &[f32], tail_samples: usize) -> f64 {
     tail.iter().map(|&sample| f64::from(sample).powi(2)).sum()
 }
 
+/// How much one matched hash counts toward a candidate's score.
+///
+/// A common hash appears in many recordings, so agreeing on it says little; a
+/// rare one is close to unique. The weight is `1 + log1p(cap / (1 + count)) /
+/// log1p(cap)`, which runs from 1 for a hash at the posting cap up to 2 for one
+/// that appears nowhere else. Admission still counts distinct hashes, so a
+/// candidate cannot pass on a few rare ones.
+fn rare_weight(count: usize, cap: usize) -> f64 {
+    let cap = cap.max(1) as f64;
+    let count = count as f64;
+    1.0 + (cap / (1.0 + count)).ln_1p() / cap.ln_1p()
+}
+
 /// Whether every view of this window is below the silence floor.
 ///
 /// The mid mix is not the whole signal. Two channels carrying the same content

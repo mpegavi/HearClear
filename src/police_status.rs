@@ -1116,7 +1116,6 @@ impl Status {
         f64::from(self.idle_seconds.unwrap_or(DEFAULT_POLICE_IDLE_SECONDS))
     }
 
-    #[cfg(any(windows, test))]
     /// Forget every fact after a stream gap.
     ///
     /// A gap means the audio after it cannot be attributed to the lines that
@@ -1134,6 +1133,7 @@ impl Status {
         self.wanted_stars = None;
     }
 
+    #[cfg(any(windows, test))]
     pub fn set_idle_seconds(&mut self, seconds: u8) {
         self.idle_seconds = Some(seconds);
     }
