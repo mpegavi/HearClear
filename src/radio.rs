@@ -251,6 +251,45 @@ struct Plan {
     duration: f64,
 }
 
+/// 一个验证结果是否构成主候选的**另一个**解释。
+///
+/// 同一条录音、几乎同一个位置，说明两个候选其实认的是同一处，
+/// 只是候选去重（±4 帧，约 93 ms）没把它们合并。那不是歧义。
+///
+/// 换了一条录音，或者同一条录音落在另一个时刻（超过 `track_error`），
+/// 才是这一窗的第二种解释，需要参与领先判定。
+fn a_separate_explanation(
+    best: (i64, f64),
+    rival: (i64, f64),
+    track_error: f64,
+) -> bool {
+    best.0 != rival.0 || (best.1 - rival.1).abs() > track_error
+}
+
+/// 两个都通过波形验证的候选，是否分不出胜负。
+///
+/// 波形验证只能证明「这段声音像这条录音」，不能证明「像在哪个位置」。
+/// 同一条录音在两个相距较远的偏移上都能验证通过，说明这一窗虽然认得出是哪条，
+/// 却认不准时间点——把「对的话」放在「错的时刻」上，和认错句子一样会让卡片写错。
+///
+/// 因此第二名不区分是不是同一条录音：候选去重只合并 ±4 帧（约 93 ms）以内的偏移，
+/// 能走到这里的同一条录音，本来就是另一个位置上的一次独立命中。
+///
+/// 两个条件要同时成立才算分不清：
+///
+/// - **票数没有明显领先**（不足 `margin` 倍）。票数领先说明主候选有更多独立哈希支持。
+/// - **波形得分接近**（差距小于 0.08，或不到次优的 16%）。
+///
+/// 只满足一个就放行：票数明显领先、或波形明显更好，都说明主候选确实更可信。
+fn waveform_ambiguous(best: (usize, f32), rival: Option<(usize, f32)>, margin: f64) -> bool {
+    let Some(rival) = rival else {
+        return false;
+    };
+    (best.0 as f64) < margin * rival.0 as f64 && best.1 - rival.1 < 0.08f32.max(rival.1 * 0.16)
+}
+
+
+
 /// 第一个真正「开口」的位置：连续两块活跃才算起音。
 ///
 /// 补全的回复只在确实有人说话时才补。一块 20 ms 的爆音（关门、枪声、
@@ -2169,13 +2208,24 @@ impl Radio {
             }
             verified.sort_by(|a, b| b.2.score.total_cmp(&a.2.score).then_with(|| b.0.cmp(&a.0)));
             if let Some((count, track, best)) = verified.first() {
-                let rival = verified.iter().skip(1).find(|(_, other, _)| {
-                    self.library.tracks[track].id != self.library.tracks[other].id
-                });
-                if rival.is_some_and(|(other_votes, _, other)| {
-                    (*count as f64) < config.margin * *other_votes as f64
-                        && best.score - other.score < 0.08f32.max(other.score * 0.16)
-                }) {
+                // 第二名不按录音过滤：同一条录音的另一个偏移也是这一窗的另一种解释。
+                // 相邻偏移在候选阶段已经合并过，这里剩下的都是真正不同的位置。
+                // 第二名只在它真的指向另一个时刻时才算竞争者。
+                // 候选去重只合并 ±4 帧（约 93 ms），而波形验证会在 ±75 ms 内
+                // 自己找对齐，所以同一条录音的两个相邻候选可能验证完落到同一处——
+                // 那是同一次命中的两种表述，不是两个解释。
+                let rival = verified
+                    .iter()
+                    .skip(1)
+                    .find(|(_, other_track, other)| {
+                        a_separate_explanation(
+                            (*track, best.position),
+                            (*other_track, other.position),
+                            config.track_error,
+                        )
+                    })
+                    .map(|(other_votes, _, other)| (*other_votes, other.score));
+                if waveform_ambiguous((*count, best.score), rival, config.margin) {
                     return Ok(None);
                 }
                 return Ok(Some(Match {
@@ -2452,6 +2502,36 @@ fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_different_recording_or_a_different_moment_is_a_rival() {
+        // 候选去重只合并 ±4 帧（约 93 ms），波形验证又在 ±75 ms 内自找对齐，
+        // 所以同一条录音的两个相邻候选可能落到几乎同一处。那是同一次命中的
+        // 两种表述，不算这一窗的第二种解释，否则正常的锁定会被自己的近邻否掉。
+        let track_error = 0.24;
+        // 同一条录音、差 30 ms：同一处。
+        assert!(!a_separate_explanation((7, 100.0), (7, 100.03), track_error));
+        // 同一条录音、差 900 ms：另一处，是真歧义。
+        assert!(a_separate_explanation((7, 100.0), (7, 100.9), track_error));
+        // 换了一条录音：不管位置都是另一种解释。
+        assert!(a_separate_explanation((7, 100.0), (9, 100.0), track_error));
+    }
+
+    #[test]
+    fn two_equally_good_verifications_at_different_positions_are_ambiguous() {
+        // 波形验证证明「像这条录音」，不证明「像在哪个位置」。
+        // 同一条录音在两个相距 >93 ms 的偏移上都验证通过，票数和波形得分又都接近，
+        // 说明这一窗认得出是哪条、认不准是哪一刻。把对的话放错时刻，同样是错。
+        let margin = 1.55;
+        // 票数接近、得分接近：分不清。
+        assert!(waveform_ambiguous((10, 0.50), Some((9, 0.48)), margin));
+        // 票数明显领先（≥1.55 倍）：主候选有更多独立哈希支持，放行。
+        assert!(!waveform_ambiguous((16, 0.50), Some((10, 0.48)), margin));
+        // 波形得分明显更好（差距 > 0.08 且 > 16%）：放行。
+        assert!(!waveform_ambiguous((10, 0.70), Some((9, 0.48)), margin));
+        // 没有第二名：没有歧义。
+        assert!(!waveform_ambiguous((10, 0.50), None, margin));
+    }
 
     #[test]
     fn a_single_loud_block_is_not_an_onset() {
