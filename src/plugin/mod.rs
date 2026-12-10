@@ -421,6 +421,8 @@ fn match_audio(
         // A gap means the audio after it cannot be attributed to the lines that
         // were on screen, so their reading deadlines stop counting from there.
         let mut gapped = false;
+        // The offset changed this tick, so anything on screen is stale.
+        let mut reframed = false;
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(packet) => {
                 if clock.now() - packet.end > 0.25 {
@@ -462,6 +464,12 @@ fn match_audio(
             timing.lead = lead;
             timing.events.clear();
             stable = StableCaption::default();
+            // A new offset moves every cue, so a police line still on screen no
+            // longer describes this moment. Upstream drops the reading hold for
+            // the same reason, and it is handled where the feed is written.
+            if channel == Channel::Police {
+                reframed = true;
+            }
         }
         let lead_seconds = f64::from(lead) / 1000.0;
         let observed = if channel == Channel::Music {
@@ -546,8 +554,9 @@ fn match_audio(
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
             if channel == Channel::Police {
                 // A gap invalidates the lines that were up: nothing after it can
-                // confirm them, so their reading deadlines stop counting.
-                if gapped {
+                // confirm them, so their reading deadlines stop counting. The
+                // same holds when the offset moved under them.
+                if gapped || reframed {
                     hud.police_broadcasts.clear();
                 }
                 police_feed::observe(&mut hud.police_broadcasts, broadcast, now);
