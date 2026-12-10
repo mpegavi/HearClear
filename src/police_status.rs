@@ -430,7 +430,26 @@ impl Report {
                     .collect(),
             });
         };
-        let state = if rule.starts_with("dispatch: transition from wanted to heat ") {
+        // Sight reported by someone else is still a sighting, but it is not the
+        // police seeing the suspect themselves. These rules carry that source in
+        // the rule name, so the line can say where it came from.
+        if rules.contains("dispatch: suspect spotted via cctv tapes") {
+            add("visual", "set", &[("state", "reported"), ("source", "cctv")]);
+        }
+        if rules
+            .iter()
+            .any(|rule| rule.starts_with("dispatch: possible suspect"))
+        {
+            add("visual", "set", &[("state", "suspected"), ("source", "witness")]);
+        }
+        if rules.contains("dispatch: search around suspect vehicle") {
+            add("search", "set", &[("state", "ordered")]);
+        }
+        let state = if rule.starts_with("dispatch: transition from wanted to heat ")
+            || matches!(
+                rule,
+                "commentary: lack of activity heat" | "dispatch: heat reminder suspect last seen driving"
+            ) {
             "heat"
         } else if rule.starts_with("dispatch: transition from heat to wanted ")
             || rule.starts_with("commentary: regained visual ")
@@ -2482,6 +2501,70 @@ mod tests {
         assert!(values.contains(&"部分警犬 · 已到场"), "{values:?}");
         // The bare unit must not appear as an extra label.
         assert!(!values.iter().any(|value| value.ends_with("· 空中单位")), "{values:?}");
+    }
+
+    #[test]
+    fn a_reported_sighting_says_who_saw_it() {
+        // The camera or a caller saw the suspect, not the police themselves.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat"}},
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let cctv = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect spotted via CCTV tapes.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect spotted via cctv tapes"}]
+            }
+        });
+        status.apply(report_of(&cctv), 12.0, 12.0);
+        let card = status.card(13.0).unwrap();
+        assert!(
+            card.fields
+                .iter()
+                .any(|field| field.value == "收到目击报告"),
+            "{:?}",
+            card.fields.iter().map(|field| &field.value).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_possible_sighting_is_suspected_and_ordered_search_is_kept() {
+        let mut status = Status::default();
+        let possible = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Possible suspect near the pier.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: possible suspect in area"}]
+            }
+        });
+        status.apply(report_of(&possible), 10.0, 10.0);
+        // A lone sighting line becomes the heading, as with heat.
+        let card = status.card(11.0).unwrap();
+        assert!(
+            card.heading.contains("疑似发现"),
+            "{:?}",
+            card.heading
+        );
+
+        let search = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Search around the suspect vehicle.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: search around suspect vehicle"}]
+            }
+        });
+        status.apply(report_of(&search), 12.0, 12.0);
+        // The ordered search is the latest phase, so it becomes the heading.
+        assert_eq!(status.card(13.0).unwrap().heading, "已下令搜寻");
     }
 
     #[test]
