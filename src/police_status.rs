@@ -335,23 +335,15 @@ impl Report {
         ) {
             return None;
         }
-        let native = matches!(
-            doc["metadata_status"].as_str(),
-            Some("verified_event" | "verified_speech_context" | "verified_grammar_no_event_id")
-        );
+        // A suspect-down call shows the same closing card as the stingers do.
+        // Only the two native rules that say so are accepted, and every hash
+        // the document carries must be one of them.
+        if suspect_down(doc) {
+            return Some(Self::standdown("追捕已结束"));
+        }
+        let native = verified_status(doc);
         let annotation = &doc["ui_annotation"];
-        let reviewed = annotation["review_status"] == "accepted"
-            && annotation["reviewers"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    >= if annotation["review_policy"] == "single_agent" {
-                        1
-                    } else {
-                        2
-                    }
-            });
+        let reviewed = annotation_accepted(annotation);
         if !native && !reviewed {
             return None;
         }
@@ -524,6 +516,95 @@ impl Report {
             self.facts.extend(metadata::native_clothing(confirmed));
         }
     }
+}
+
+/// Native rule hashes and names that report a suspect going down.
+const SUSPECT_DOWN_HASHES: [&str; 2] = ["42f6722a", "6ff3ab17"];
+const SUSPECT_DOWN_NAMES: [&str; 2] = [
+    "dispatch: one suspect down",
+    "dispatch: final suspect down",
+];
+
+fn verified_status(doc: &Value) -> bool {
+    matches!(
+        doc["metadata_status"].as_str(),
+        Some("verified_event" | "verified_speech_context" | "verified_grammar_no_event_id")
+    )
+}
+
+/// An accepted review, with as many distinct reviewers as its policy requires.
+fn annotation_accepted(annotation: &Value) -> bool {    annotation["review_status"] == "accepted"
+        && annotation["reviewers"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .collect::<BTreeSet<_>>()
+                .len()
+                >= if annotation["review_policy"] == "single_agent" {
+                    1
+                } else {
+                    2
+                }
+        })
+}
+
+/// Whether this document is one of the two native suspect-down calls.
+///
+/// A document can carry several native associations, so every hash and name it
+/// lists must belong to those two rules; one unrelated association refuses it.
+fn suspect_down(doc: &Value) -> bool {
+    if doc["category"].as_str() != Some("dispatch_central") {
+        return false;
+    }
+    let confirmed = &doc["confirmed"];
+    let annotation = &doc["ui_annotation"];
+    let mut hashes: Vec<String> = confirmed["native_rule_hashes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|hash| hash.to_lowercase())
+        .collect();
+    let expansions: Vec<&Value> = confirmed["grammar_expansions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    hashes.extend(
+        expansions
+            .iter()
+            .filter_map(|rule| rule["native_rule_hash"].as_str())
+            .map(|hash| hash.to_lowercase()),
+    );
+    let names: BTreeSet<&str> = expansions
+        .iter()
+        .filter_map(|rule| rule["native_rule_name"].as_str())
+        .collect();
+    let verified = verified_status(doc);
+    if !verified {
+        // Without a verified status the reviewed branch must match the same
+        // original text, and its references identify the native rule.
+        if annotation["association_basis"].as_str()
+            != Some("exact_resource_text_native_grammar_match")
+            || !annotation_accepted(annotation)
+        {
+            return false;
+        }
+        let refs: Vec<Vec<&str>> = annotation["review_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|reference| reference.split(':').collect())
+            .collect();
+        if refs.is_empty() || refs.iter().any(|parts| parts.len() != 4 || parts[0] != "native") {
+            return false;
+        }
+        hashes.extend(refs.iter().map(|parts| parts[2].to_lowercase()));
+    }
+    let known_hash = |hash: &String| SUSPECT_DOWN_HASHES.contains(&hash.as_str());
+    let known_name = |name: &&str| SUSPECT_DOWN_NAMES.contains(name);
+    let associated = !hashes.is_empty() || !names.is_empty();
+    associated && hashes.iter().all(known_hash) && names.iter().all(known_name)
 }
 
 fn wanted_level(rule: &str) -> Option<u8> {
@@ -2619,6 +2700,61 @@ mod tests {
                     .as_ref()
                     .is_some_and(|subject| subject.label == "嫌疑人 A")));
         assert!(card.fields.iter().any(|field| field.value == "北区"));
+    }
+
+    #[test]
+    fn a_native_suspect_down_call_ends_the_pursuit() {
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "native_rule_hashes":["42f6722a"],
+                "grammar_expansions":[{
+                    "native_rule_hash":"42f6722a",
+                    "native_rule_name":"dispatch: one suspect down"
+                }]
+            }
+        });
+        let report = report_of(&document);
+        assert_eq!(report.terminal, Some("追捕已结束"));
+        assert!(report.facts.is_empty());
+    }
+
+    #[test]
+    fn a_suspect_down_rule_with_a_foreign_association_is_not_terminal() {
+        // A document can carry several native associations; one unrelated rule
+        // means this is not a clean suspect-down call.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "native_rule_hashes":["42f6722a","deadbeef"],
+                "grammar_expansions":[{
+                    "native_rule_hash":"42f6722a",
+                    "native_rule_name":"dispatch: one suspect down"
+                }]
+            }
+        });
+        let report = report_of(&document);
+        assert!(report.terminal.is_none());
+
+        let other = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "grammar_expansions":[{"native_rule_name":"dispatch: officer down"}]
+            }
+        });
+        assert!(report_of(&other).terminal.is_none());
+        // The rule only counts for dispatch central, not a heli or patrol unit.
+        let heli = json!({
+            "category":"dispatch_heli",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "grammar_expansions":[{"native_rule_name":"dispatch: final suspect down"}]
+            }
+        });
+        assert!(report_of(&heli).terminal.is_none());
     }
 
     #[test]
