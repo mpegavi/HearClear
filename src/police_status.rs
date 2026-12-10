@@ -2521,6 +2521,80 @@ mod tests {
     }
 
     #[test]
+    fn two_different_named_identities_confirm_nobody() {
+        // An audio shared by two named rules cannot say which person it is.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect known.",
+                "grammar_expansions":[
+                    {"native_rule_name":"dispatch: suspect known - jason duval"},
+                    {"native_rule_name":"dispatch: suspect known - lucia caminos"}
+                ]
+            },
+            "ui_annotation":{
+                "schema_version":2,
+                "review_status":"accepted",
+                "review_policy":"single_agent",
+                "reviewers":["reviewer"],
+                "ui_relevance":"update",
+                "effects":[{"target":"location","values":{"place":"北桥"}}],
+                "contextual_effects":[
+                    {"target":"appearance","values":{
+                        "subjectId":"jason_duval","identityConfirmed":true,"name":"杰森"
+                    },"qualifiers":{"time_scope":"current","certainty":"asserted"}}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        assert!(status.card(12.0).is_none_or(|card| card
+            .fields
+            .iter()
+            .all(|field| field.kind != CardFieldKind::Appearance)));
+    }
+
+    #[test]
+    fn a_named_identity_rule_confirms_the_suspect_without_review_refs() {
+        // Upstream promotes the identity for a complete "suspect known" event
+        // even when the annotation carries other effects and no review refs:
+        // the event itself already names the suspect.
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect is Jason Duval.",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect known - jason duval"}]
+            },
+            "ui_annotation":{
+                "schema_version":2,
+                "review_status":"accepted",
+                "review_policy":"single_agent",
+                "reviewers":["reviewer"],
+                "ui_relevance":"update",
+                "effects":[{"target":"location","values":{"place":"北桥"}}],
+                "contextual_effects":[
+                    {"target":"appearance","values":{
+                        "subjectId":"jason_duval","identityConfirmed":true,"name":"杰森"
+                    },"qualifiers":{"time_scope":"current","certainty":"asserted"}}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(12.0).unwrap();
+        assert!(
+            card.fields
+                .iter()
+                .any(|field| field.kind == CardFieldKind::Appearance
+                    && field.value.contains("杰森")),
+            "{:?}",
+            card.fields.iter().map(|field| &field.value).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn a_native_description_reaches_the_card_without_naming_anyone() {
         let document = json!({
             "category":"dispatch_central",

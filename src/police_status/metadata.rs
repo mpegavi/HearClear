@@ -9,6 +9,51 @@ const GARMENTS: [(&str, &[&str]); 4] = [
     ("fullBody", &["clothing full body type"]),
 ];
 
+const NATIVE_NAMED_IDENTITIES: [(&str, &str); 4] = [
+    ("dispatch: suspect known - jason duval", "jason_duval"),
+    ("dispatch: suspect known with priors - jason duval", "jason_duval"),
+    ("dispatch: suspect known - lucia caminos", "lucia_caminos"),
+    ("dispatch: suspect known with priors - lucia caminos", "lucia_caminos"),
+];
+
+/// A complete "suspect known" event names the person by itself.
+///
+/// The reviewed identity is stored in `contextual_effects`, which normally needs
+/// a review ref to reach the card. For these events the rule title already is
+/// the identity, so the contextual entry is promoted when the whole document
+/// agrees on one subject.
+fn named_identity<'a>(doc: &'a Value, annotation: &'a Value) -> Option<&'a Value> {
+    let confirmed = &doc["confirmed"];
+    let subjects: BTreeSet<&str> = ["events", "grammar_expansions"]
+        .into_iter()
+        .flat_map(|key| confirmed[key].as_array().into_iter().flatten())
+        .filter_map(|row| {
+            let name = row["native_rule_name"].as_str()?;
+            NATIVE_NAMED_IDENTITIES
+                .iter()
+                .find(|(rule, _)| *rule == name)
+                .map(|(_, subject)| *subject)
+        })
+        .collect();
+    if subjects.len() != 1 {
+        return None;
+    }
+    let subject = *subjects.first()?;
+    annotation["contextual_effects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| {
+            item["target"] == "appearance"
+                && item["operation"].as_str().unwrap_or("set") == "set"
+                && item["values"]["subjectId"] == subject
+                && item["values"]["identityConfirmed"] == true
+                && item["values"]["name"].as_str().is_some_and(|name| !name.trim().is_empty())
+                && item["qualifiers"]["time_scope"] == "current"
+                && item["qualifiers"]["certainty"] == "asserted"
+        })
+}
+
 pub(super) fn reviewed_facts(doc: &Value, annotation: &Value) -> Vec<Fact> {
     let mut slots = Vec::new();
     verified_slots(&doc["confirmed"]["parameters"], false, &mut slots);
@@ -29,6 +74,15 @@ pub(super) fn reviewed_facts(doc: &Value, annotation: &Value) -> Vec<Fact> {
                     .is_some_and(|target| Some(target) == legacy_target)
             }),
     );
+    // A named-identity event confirms its own subject even when the annotation
+    // carries other effects and no refs to point at the rule.
+    if annotation["review_refs"].as_array().is_none_or(Vec::is_empty) {
+        if let Some(identity) = named_identity(doc, annotation) {
+            if !items.contains(&identity) {
+                items.push(identity);
+            }
+        }
+    }
     for branch in annotation["conditional_effects"]
         .as_array()
         .into_iter()
