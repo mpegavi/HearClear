@@ -494,12 +494,29 @@ impl Report {
         if let Some(look) = metadata::native_appearance(confirmed, rules) {
             self.facts.push(look);
         }
-        if rules.len() > 1 {
-            return;
+        // 一条声音可能同时对上几条规则（真实库里 3,893 条是这样，多半是
+        // 「4 星 + 5 星」这类星级过渡）。逐条算出各自的事实，只保留几条规则
+        // 都认同的部分——按其中任意一条去写，都是替另一条规则下结论。
+        let mut per_rule: Vec<Vec<Fact>> = Vec::new();
+        for rule in rules {
+            per_rule.push(self.rule_facts(rule, rules, confirmed));
         }
-        let rule = rules.first().copied().unwrap_or_default();
+        let common = match per_rule.len() {
+            0 => Vec::new(),
+            1 => per_rule.pop().unwrap_or_default(),
+            _ => facts_common_to_all(&per_rule),
+        };
+        self.facts.extend(common);
+    }
+
+    /// 单条规则能写出的事实。
+    fn rule_facts(&self, rule: &str, rules: &BTreeSet<&str>, confirmed: &Value) -> Vec<Fact> {
+        let context = confirmed["speech_context_name"]
+            .as_str()
+            .unwrap_or_default();
+        let mut facts = Vec::new();
         let mut add = |target: &str, operation: &str, values: &[(&str, &str)]| {
-            self.facts.push(Fact {
+            facts.push(Fact {
                 target: target.into(),
                 operation: operation.into(),
                 values: values
@@ -639,8 +656,74 @@ impl Report {
         }
         // 衣着槽位本身已经过核验（`verified_slots` 会过滤），所以按槽位取就够，
         // 不需要再按规则名放行。只认两个规则名会漏掉真实库里大量带衣着槽位的播报。
-        self.facts.extend(metadata::native_clothing(confirmed));
+        facts.extend(metadata::native_clothing(confirmed));
+        facts
     }
+}
+
+/// 每条规则都认同的事实，保留其中一份。
+///
+/// 逐条规则算出各自的事实之后，只留下几条规则都给出的事实。
+/// 例如「4 星」和「5 星」两条都说出「正在追捕」，星级本身不一致，
+/// 于是留下「正在追捕」而不写任何星级——凭其中一条写 4 星等于替另一条下结论。
+///
+/// 同一条事实出现几次也要对上：一条规则给出两份、另一条只给一份时，
+/// 只留一份，不会凭空多出一条。
+fn facts_common_to_all(per_rule: &[Vec<Fact>]) -> Vec<Fact> {
+    let Some(first) = per_rule.first() else {
+        return Vec::new();
+    };
+    // 星级不参与比较：同一条声音可能同时对上「4 星」和「5 星」两条规则，
+    // 两条都说「正在追捕」，只是星级读不准。凭其中一条写 4 星等于替另一条下结论，
+    // 所以比较时把星级放在一边，只有所有规则都读到同一个星级才补回去。
+    let comparable = |fact: &Fact| {
+        let mut fact = fact.clone();
+        if fact.target == "wantedPhase" {
+            fact.values.remove("level");
+        }
+        fact
+    };
+    let count = |facts: &[Fact], wanted: &Fact| {
+        facts.iter().filter(|fact| comparable(fact) == *wanted).count()
+    };
+    let mut out: Vec<Fact> = Vec::new();
+    let mut handled: Vec<Fact> = Vec::new();
+    for fact in first {
+        let shape = comparable(fact);
+        if handled.contains(&shape) {
+            continue;
+        }
+        handled.push(shape.clone());
+        // 这条事实在每条规则里各出现几次，取最小值：一条给两份、另一条给一份，
+        // 结果就只留一份。
+        let shared = per_rule
+            .iter()
+            .map(|other| count(other, &shape))
+            .min()
+            .unwrap_or(0);
+        for _ in 0..shared {
+            out.push(shape.clone());
+        }
+    }
+    // 所有规则都读到同一个星级时才写回去。读不到一致的值就只写阶段，
+    // 不猜一个数字。这里必须逐条规则收集：只看第一条的话，
+    // 「4 星 + 5 星」会因为第一条只有 4 星而被当成一致。
+    let mut levels: Vec<Option<String>> = Vec::new();
+    for rule in per_rule {
+        for fact in rule.iter().filter(|fact| fact.target == "wantedPhase") {
+            levels.push(fact.values.get("level").cloned());
+        }
+    }
+    if let Some(Some(level)) = levels
+        .first()
+        .cloned()
+        .filter(|_| levels.iter().all(|other| *other == levels[0]))
+    {
+        for fact in out.iter_mut().filter(|fact| fact.target == "wantedPhase") {
+            fact.values.insert("level".into(), level.to_string());
+        }
+    }
+    out
 }
 
 /// Native rule hashes and names that report a suspect going down.
@@ -2648,6 +2731,47 @@ fn alert_text<'a>(value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_matches_two_rules_keeps_what_both_say() {
+        // 真实库里 3,893 条核验记录同时对上两条规则，多数是「4 星 + 5 星」这类
+        // 星级过渡：同一条声音，规则读到的星级不同。之前这种记录被整个丢掉，
+        // 卡片上什么也没有；正确的做法是留下两条都认同的部分——这里是「正在追捕」。
+        let two_levels = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Assault suspect spotted in Vice Beach, sending additional units.",
+                "grammar_expansions":[
+                    {"native_rule_name":"dispatch: transition from heat to wanted 4 stars"},
+                    {"native_rule_name":"dispatch: transition from heat to wanted 5 stars"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&two_levels), 10.0, 10.0);
+        let card = status.card(11.0).expect("two agreeing rules still say something");
+        assert_eq!(card.heading, "正在追捕", "星级读不准时不该写任何一个");
+    }
+
+    #[test]
+    fn a_level_every_rule_agrees_on_is_kept() {
+        // 两条规则读到同一个星级，那就是可靠的，要写出来。
+        let same_level = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Assault suspect spotted.",
+                "grammar_expansions":[
+                    {"native_rule_name":"dispatch: transition from heat to wanted 4 stars"},
+                    {"native_rule_name":"dispatch: transition from heat to wanted 4 star"}
+                ]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&same_level), 10.0, 10.0);
+        assert_eq!(status.card(11.0).unwrap().heading, "正在追捕 · 4 星");
+    }
 
     #[test]
     fn a_description_update_reaches_the_card_from_its_slots() {
