@@ -425,7 +425,8 @@ impl Library {
     /// The one short reply these tracks agree on, as `(track, duration, cues)`.
     ///
     /// Every candidate must carry identical text in both languages. Different
-    /// text, missing text, or an empty cue list refuses the answer.
+    /// text, missing text, or an empty cue list refuses the answer, and the
+    /// first disagreement stops the scan before the rest are read.
     pub fn consensus(&self, ids: &[i64]) -> Result<Option<(i64, f64, Vec<Cue>)>> {
         let text_key = |text: &str| -> String {
             text.chars()
@@ -433,33 +434,27 @@ impl Library {
                 .flat_map(char::to_lowercase)
                 .collect()
         };
-        let mut keys = std::collections::BTreeSet::new();
-        let mut shortest: Option<(i64, f64)> = None;
+        let mut agreed: Option<(String, String)> = None;
+        let mut shortest: Option<(i64, f64, Vec<Cue>)> = None;
         for id in ids {
             let Some(track) = self.tracks.get(id) else {
                 return Ok(None);
             };
             let cues = self.cues(*id)?;
-            if cues.is_empty() {
-                return Ok(None);
-            }
             let source: String = cues.iter().map(|cue| text_key(&cue.source)).collect();
             let translation: String = cues.iter().map(|cue| text_key(&cue.translation)).collect();
-            if source.is_empty() && translation.is_empty() {
+            if !text_agrees(&mut agreed, &source, &translation) {
                 return Ok(None);
             }
-            keys.insert((source, translation));
-            if shortest.is_none_or(|(_, duration)| track.duration < duration) {
-                shortest = Some((*id, track.duration));
+            // The shortest reading is the one the catalog would pick.
+            if shorter(
+                track.duration,
+                shortest.as_ref().map(|(_, duration, _)| *duration),
+            ) {
+                shortest = Some((*id, track.duration, cues));
             }
         }
-        if keys.len() != 1 {
-            return Ok(None);
-        }
-        let Some((id, duration)) = shortest else {
-            return Ok(None);
-        };
-        Ok(Some((id, duration, self.cues(id)?)))
+        Ok(shortest)
     }
 
     pub fn cues(&self, track: i64) -> Result<Vec<Cue>> {
@@ -610,9 +605,55 @@ fn podcast_metadata(info: &str) -> bool {
         || info["refs"].as_array().into_iter().flatten().any(|row| row["category"] == "podcast")
 }
 
+/// Whether this reading still agrees with the first one.
+///
+/// An all-empty reading is not an answer, and any difference refuses it. The
+/// first reading becomes the reference.
+fn text_agrees(agreed: &mut Option<(String, String)>, source: &str, translation: &str) -> bool {
+    if source.is_empty() && translation.is_empty() {
+        return false;
+    }
+    match agreed {
+        Some((known_source, known_translation)) => {
+            known_source == source && known_translation == translation
+        }
+        None => {
+            *agreed = Some((source.to_string(), translation.to_string()));
+            true
+        }
+    }
+}
+
+/// A strictly shorter reading wins, so an equal one keeps the earlier track.
+fn shorter(duration: f64, current: Option<f64>) -> bool {
+    current.is_none_or(|shortest| duration < shortest)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::podcast_metadata;
+    use super::{podcast_metadata, shorter, text_agrees};
+
+    #[test]
+    fn a_reply_needs_one_agreed_nonempty_text() {
+        let mut agreed = None;
+        assert!(text_agrees(&mut agreed, "好的", "ok"));
+        assert!(text_agrees(&mut agreed, "好的", "ok"));
+        let mut differing = agreed.clone();
+        assert!(!text_agrees(&mut differing, "走吧", "ok"));
+        assert!(!text_agrees(&mut differing, "好的", "let's go"));
+        let mut silent = None;
+        assert!(!text_agrees(&mut silent, "", ""));
+        // Translation-only text still counts as agreement.
+        assert!(text_agrees(&mut silent, "", "ok"));
+    }
+
+    #[test]
+    fn the_shortest_reading_wins_and_a_tie_keeps_the_first() {
+        assert!(shorter(1.8, None));
+        assert!(shorter(1.8, Some(2.4)));
+        assert!(!shorter(2.4, Some(1.8)));
+        assert!(!shorter(1.8, Some(1.8)));
+    }
 
     #[test]
     fn podcasts_use_explicit_track_metadata() {
