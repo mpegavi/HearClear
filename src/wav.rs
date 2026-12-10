@@ -65,6 +65,14 @@ impl Wav {
         Err("WAV data chunk missing".into())
     }
 
+    /// Length of the audio still unread, in seconds.
+    ///
+    /// Labels are checked against this before replaying: a region that reaches
+    /// past the end would score ticks that never arrive.
+    pub fn seconds(&self) -> f64 {
+        self.remaining as f64 / (self.channels as f64 * 2.0 * f64::from(self.rate))
+    }
+
     pub fn read(&mut self, output: &mut Vec<f32>, frames: usize) -> Result<()> {
         let width = self.channels * 2;
         let count = self.remaining.min(frames as u64 * width as u64) as usize;

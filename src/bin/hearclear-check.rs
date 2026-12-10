@@ -1,11 +1,11 @@
 use hearclear::{
-    benchmark::{score_at, Outcome, Region, RegionScore},
+    benchmark::{score_at, Labels, Outcome, RegionScore},
     hud_layout::{HudLayout, Module},
     radio::Radio,
     wav::Wav,
     Result,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
 fn run() -> Result<()> {
@@ -54,11 +54,6 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct Labels {
-    regions: Vec<Region>,
-}
-
 #[derive(Serialize)]
 struct Summary {
     audio_seconds: f64,
@@ -96,21 +91,18 @@ fn score_recording(args: &[OsString]) -> Result<()> {
     if !matches!(language.as_str(), "zh-Hans" | "zh-Hant") {
         return Err(usage.into());
     }
-    let labels: Labels = serde_json::from_str(
+    let labels = Labels::read(
         &std::fs::read_to_string(&labels_path)
             .map_err(|error| format!("{labels_path}: {error}"))?,
     )
     .map_err(|error| format!("{labels_path}: {error}"))?;
-    if labels.regions.iter().any(|region| {
-        !region.start.is_finite()
-            || !region.end.is_finite()
-            || region.end <= region.start
-            || !region.offset.is_finite()
-    }) {
-        return Err("Invalid region: need start < end and a finite offset".into());
+    // Check the labels against the recording before paying for the resource
+    // load: a file that cannot be scored is wrong whatever the resources hold.
+    let mut wav = Wav::open(Path::new(&wav_path))?;
+    if let Err(error) = labels.check_duration(wav.seconds()) {
+        return Err(format!("{wav_path}: {error}").into());
     }
     let radio = Radio::open(Path::new(&root), &language)?;
-    let mut wav = Wav::open(Path::new(&wav_path))?;
     let mut stream = radio.stream(wav.rate)?;
     let mut scores = vec![RegionScore::default(); labels.regions.len()];
     let mut samples = Vec::new();
@@ -124,11 +116,7 @@ fn score_recording(args: &[OsString]) -> Result<()> {
         cursor += samples.len() as u64;
         let time = cursor as f64 / f64::from(wav.rate);
         stream.push(&samples, time)?;
-        let Some(index) = labels
-            .regions
-            .iter()
-            .position(|region| region.start <= time && time < region.end)
-        else {
+        let Some(index) = labels.at(time) else {
             continue;
         };
         let locked = stream.locked(time);

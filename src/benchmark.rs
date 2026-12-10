@@ -40,6 +40,59 @@ impl Region {
     }
 }
 
+/// A label file: the regions plus the recording length they are checked against.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Labels {
+    pub regions: Vec<Region>,
+}
+
+/// What went wrong reading a label file.
+#[derive(Debug)]
+pub enum LabelsError {
+    Json(String),
+    Layout(LabelError),
+}
+
+impl std::fmt::Display for LabelsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Json(message) => f.write_str(message),
+            Self::Layout(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Labels {
+    /// Read a label file and refuse one that cannot be scored.
+    ///
+    /// Validation happens here rather than at each use site, because a label
+    /// file that is scored wrongly is worse than one that is rejected: the
+    /// numbers look plausible and the region carrying the mistake is the one
+    /// the change under test was meant to fix.
+    pub fn read(json: &str) -> Result<Self, LabelsError> {
+        let labels: Self = serde_json::from_str(json).map_err(|error| LabelsError::Json(error.to_string()))?;
+        validate(&labels.regions, None).map_err(LabelsError::Layout)?;
+        if labels.regions.iter().any(|region| {
+            !region.start.is_finite() || !region.end.is_finite() || !region.offset.is_finite()
+        }) {
+            return Err(LabelsError::Json("Need finite region times".into()));
+        }
+        Ok(labels)
+    }
+
+    /// Check the labels against the recording they describe.
+    pub fn check_duration(&self, duration: f64) -> Result<(), LabelError> {
+        validate(&self.regions, Some(duration))
+    }
+
+    /// The region covering `time`, if any.
+    pub fn at(&self, time: f64) -> Option<usize> {
+        self.regions
+            .iter()
+            .position(|region| region.start <= time && time < region.end)
+    }
+}
+
 /// How one region scored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RegionScore {
@@ -83,6 +136,69 @@ impl RegionScore {
         let expected = self.correct + self.wrong_id + self.wrong_timeline;
         (expected > 0).then(|| self.correct as f64 / expected as f64)
     }
+}
+
+/// Why a set of labels cannot be scored.
+///
+/// Upstream refuses a file it cannot score rather than scoring it wrongly: the
+/// regions must be ordered, must not overlap, must not reach past the recording,
+/// and an ambiguous region cannot name one recording as the only right answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LabelError {
+    /// The recording is shorter than the labels claim.
+    PastEnd { index: usize },
+    /// A region reaches its predecessor, so two labels would score one tick.
+    OutOfOrder { index: usize },
+    /// `start` is not before `end`.
+    Empty { index: usize },
+    /// An ambiguous region cannot say which recording is correct.
+    AmbiguousWithRecording { index: usize },
+    /// Nothing was labelled.
+    NoRegions,
+}
+
+impl std::fmt::Display for LabelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PastEnd { index } => write!(f, "Region {index} ends after the recording"),
+            Self::OutOfOrder { index } => {
+                write!(f, "Region {index} does not start after region {} ends", index - 1)
+            }
+            Self::Empty { index } => write!(f, "Region {index} needs start < end"),
+            Self::AmbiguousWithRecording { index } => {
+                write!(f, "An ambiguous region cannot name one recording (region {index})")
+            }
+            Self::NoRegions => write!(f, "No regions labelled"),
+        }
+    }
+}
+
+/// Check that these labels can be scored at all.
+///
+/// `duration` is the recording length in seconds, or `None` to skip the length
+/// check. Upstream allows the last region to exceed it by up to 10 ms, because
+/// a label boundary and the recording length are both rounded.
+pub fn validate(regions: &[Region], duration: Option<f64>) -> Result<(), LabelError> {
+    if regions.is_empty() {
+        return Err(LabelError::NoRegions);
+    }
+    let mut previous_end = f64::NEG_INFINITY;
+    for (index, region) in regions.iter().enumerate() {
+        if !(region.start < region.end) {
+            return Err(LabelError::Empty { index });
+        }
+        if region.start < previous_end {
+            return Err(LabelError::OutOfOrder { index });
+        }
+        if region.ambiguous && !region.audio_id.is_empty() {
+            return Err(LabelError::AmbiguousWithRecording { index });
+        }
+        if duration.is_some_and(|duration| region.end > duration + 0.01) {
+            return Err(LabelError::PastEnd { index });
+        }
+        previous_end = region.end;
+    }
+    Ok(())
 }
 
 /// The outcome of one observation.
@@ -232,6 +348,109 @@ mod tests {
         assert_eq!(score.wrong(), 3);
         // Two of the four answers that carried text were right.
         assert_eq!(score.precision(), Some(0.5));
+    }
+
+    fn spaced(regions: &[(f64, f64)]) -> Vec<Region> {
+        regions
+            .iter()
+            .map(|(start, end)| Region {
+                start: *start,
+                end: *end,
+                ..region()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn labels_are_refused_when_the_recording_ends_first() {
+        // A label past the end would score ticks that never arrive, so the
+        // region silently looks unfinished instead of wrong.
+        let regions = spaced(&[(1.0, 4.0), (5.0, 9.0)]);
+        assert_eq!(
+            validate(&regions, Some(6.0)),
+            Err(LabelError::PastEnd { index: 1 })
+        );
+        // Ten milliseconds of slack covers a rounded boundary.
+        assert_eq!(validate(&regions, Some(8.995)), Ok(()));
+    }
+
+    #[test]
+    fn labels_are_refused_when_two_regions_claim_one_tick() {
+        // Overlapping labels make the answer ambiguous: `position` finds the
+        // first match, so the second region would silently lose its ticks.
+        assert_eq!(
+            validate(&spaced(&[(1.0, 5.0), (4.0, 8.0)]), None),
+            Err(LabelError::OutOfOrder { index: 1 })
+        );
+        // The same holds when the file lists the later region first.
+        assert_eq!(
+            validate(&spaced(&[(6.0, 8.0), (1.0, 5.0)]), None),
+            Err(LabelError::OutOfOrder { index: 1 })
+        );
+        // Touching at a boundary is fine.
+        assert_eq!(validate(&spaced(&[(1.0, 5.0), (5.0, 8.0)]), None), Ok(()));
+    }
+
+    #[test]
+    fn labels_are_refused_when_a_region_is_empty() {
+        assert_eq!(
+            validate(&spaced(&[(1.0, 1.0)]), None),
+            Err(LabelError::Empty { index: 0 })
+        );
+        assert_eq!(
+            validate(&spaced(&[(3.0, 2.0)]), None),
+            Err(LabelError::Empty { index: 0 })
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_region_cannot_also_name_the_right_recording() {
+        // Ambiguous means "either answer is acceptable". Naming one
+        // contradicts that and would hide every lock on the other.
+        let mut regions = spaced(&[(1.0, 4.0)]);
+        regions[0].ambiguous = true;
+        assert_eq!(
+            validate(&regions, None),
+            Err(LabelError::AmbiguousWithRecording { index: 0 })
+        );
+    }
+
+    #[test]
+    fn a_label_file_that_cannot_be_scored_is_rejected_on_read() {
+        // The file is read where the mistake is still visible. Scoring a bad
+        // file would move its ticks onto whichever region matched first.
+        let overlapping = r#"{"regions":[
+            {"start":1.0,"end":5.0,"audio_id":"a"},
+            {"start":4.0,"end":8.0,"audio_id":"b"}]}"#;
+        assert_eq!(
+            Labels::read(overlapping).err().map(|error| error.to_string()),
+            Some("Region 1 does not start after region 0 ends".into())
+        );
+        let past_end = r#"{"regions":[{"start":1.0,"end":5.0,"audio_id":"a"}]}"#;
+        let labels = Labels::read(past_end).unwrap();
+        assert_eq!(
+            labels.check_duration(3.0),
+            Err(LabelError::PastEnd { index: 0 })
+        );
+        assert_eq!(labels.check_duration(5.0), Ok(()));
+    }
+
+    #[test]
+    fn a_good_label_file_finds_the_region_covering_a_time() {
+        let text = r#"{"regions":[
+            {"start":1.0,"end":5.0,"audio_id":"a"},
+            {"start":6.0,"end":8.0,"audio_id":"b","offset":30.0}]}"#;
+        let labels = Labels::read(text).unwrap();
+        assert_eq!(labels.at(2.0), Some(0));
+        // The end of a region is exclusive, so a gap belongs to neither.
+        assert_eq!(labels.at(5.0), None);
+        assert_eq!(labels.at(7.5), Some(1));
+        assert_eq!(labels.at(9.0), None);
+    }
+
+    #[test]
+    fn an_empty_label_file_is_refused() {
+        assert_eq!(validate(&[], None), Err(LabelError::NoRegions));
     }
 
     #[test]
