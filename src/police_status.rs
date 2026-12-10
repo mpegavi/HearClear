@@ -471,7 +471,22 @@ impl Report {
             || confirmed["utterance_en"]
                 .as_str()
                 .is_some_and(|line| line.starts_with("Visual ID on our "));
-        if confirmed_sight && !rules.iter().any(|rule| rule.starts_with("commentary: lost visual ")) {
+        // A reported loss in the same sentence still wins, so "we saw them and
+        // then lost them" is not recorded as sight.
+        let lost_sight = matches!(
+            rule,
+            "commentary: lost eyes on suspect" | "dispatch: copy unit lost visual"
+        ) || rule.starts_with("commentary: lost visual ")
+            || [
+                "dispatch_lost_visual",
+                "dispatch_lost_suspect",
+                "dispatch_lost_subject",
+                "dispatch_update_lost_suspect",
+                "dispatch_update_lost_vehicle",
+            ]
+            .iter()
+            .any(|prefix| context.starts_with(prefix));
+        if confirmed_sight && !lost_sight {
             add("visual", "set", &[("state", "visual"), ("source", "officer")]);
         }
         let state = if rule.starts_with("dispatch: transition from wanted to heat ")
@@ -489,7 +504,7 @@ impl Report {
             rule,
             "commentary: lost eyes on suspect" | "dispatch: copy unit lost visual"
         ) || rule.starts_with("commentary: lost visual ")
-            || context.starts_with("dispatch_lost_visual")
+            || lost_sight
         {
             "visual_lost"
         } else if rule.starts_with("dispatch: crime ") {
@@ -2889,6 +2904,33 @@ mod tests {
         assert!(value.contains("红色"), "{value}");
         // The old model belongs to the previous car, so it must not carry over.
         assert!(!value.contains("骏马"), "the old car stayed: {value}");
+    }
+
+    #[test]
+    fn every_lost_context_prefix_reads_as_lost() {
+        // Upstream recognises five distinct lost contexts, not just the visual
+        // one. Each must reach the same state, and none may count as sight.
+        for context in [
+            "dispatch_lost_visual",
+            "dispatch_lost_suspect",
+            "dispatch_lost_subject",
+            "dispatch_update_lost_suspect",
+            "dispatch_update_lost_vehicle",
+        ] {
+            let document = json!({
+                "category":"dispatch_central",
+                "metadata_status":"verified_speech_context",
+                "confirmed":{
+                    "speech_context_name":context,
+                    "utterance_en":"We lost them.",
+                    "grammar_expansions":[{"native_rule_name":"dispatch: officer down"}]
+                }
+            });
+            let mut status = Status::default();
+            status.apply(report_of(&document), 10.0, 10.0);
+            let card = status.card(12.0).unwrap();
+            assert_eq!(card.heading, "警方跟丢目标", "{context}");
+        }
     }
 
     #[test]
