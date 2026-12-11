@@ -113,3 +113,45 @@ fn measure_the_sqlite_sweep() {
         );
     }
 }
+
+/// The same sweep against the upstream NPC package. Run it with
+/// `HEARCLEAR_BENCH_NPC=/path/to/dir cargo test --lib bench_probe -- --nocapture`.
+#[test]
+fn measure_the_npc_pack() {
+    let Ok(root) = std::env::var("HEARCLEAR_BENCH_NPC") else {
+        eprintln!("skip: HEARCLEAR_BENCH_NPC is not set");
+        return;
+    };
+    let mut library =
+        crate::library::Library::open(std::path::Path::new(&root), "zh-Hans", Channel::Npc)
+            .expect("the npc library opens");
+    eprintln!(
+        "scope tracks: {}, tracks: {}, notice: {:?}",
+        library.npc_scope.len(),
+        library.tracks.len(),
+        library.npc_notice
+    );
+    let samples = noise(11);
+    let density = library.config.density;
+    let hashes = crate::fingerprint::shared_hashes(&samples, density);
+    let mut postings = Vec::new();
+    let started = Instant::now();
+    let mut rows = 0usize;
+    let mut hits = 0usize;
+    let mut tracks = std::collections::HashSet::new();
+    for &(_, hash) in hashes.iter() {
+        library.postings(hash, &mut postings).expect("postings");
+        rows += postings.len();
+        if !postings.is_empty() {
+            hits += 1;
+            for &(track, _) in postings.iter() {
+                tracks.insert(track);
+            }
+        }
+    }
+    eprintln!(
+        "npc sweep: {hits} hashes with rows, {rows} rows, {} distinct tracks, {:?}",
+        tracks.len(),
+        started.elapsed()
+    );
+}

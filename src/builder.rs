@@ -392,4 +392,49 @@ mod tests {
         assert_eq!(labels.regions.len(), 2);
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn an_npc_package_keeps_its_conversation_scope() -> Result<()> {
+        // The conversation catalog is the NPC text consensus and the scoped
+        // conversation groups. When a package ships one in its manifest, it has
+        // to be read for the NPC channel too, otherwise every NPC candidate is
+        // dropped for having no text to agree with.
+        let dir = scratch("npc-scope");
+        let (_, recordings, _) = synthesize(2, 2.0, 44_100);
+        build_resource(&dir, Channel::Npc, &EngineConfig::default(), &recordings).unwrap();
+        let mut clips = serde_json::Map::new();
+        for recording in &recordings {
+            clips.insert(
+                recording.audio_id.clone(),
+                json!({ "acoustic_id": recording.audio_id, "context": "ctx0" }),
+            );
+        }
+        let catalog = json!({
+            "version": 1,
+            "clips": clips,
+            "topics": [{
+                "id": "TOPIC",
+                "slots": [{ "number": 1, "role": "INITIATOR", "contexts": ["ctx0"] }]
+            }]
+        });
+        fs::write(
+            dir.join("conversations.json"),
+            format!("{}\n", serde_json::to_string_pretty(&catalog)?),
+        )?;
+        let manifest_path = dir.join("resources.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+        manifest["resources"][0]["conversations"] = json!("conversations.json");
+        fs::write(
+            &manifest_path,
+            format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+        )?;
+        let library = Library::open(&dir, "zh-Hans", Channel::Npc)?;
+        assert!(
+            !library.npc_scope.is_empty(),
+            "the NPC package lost its conversation scope"
+        );
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
 }

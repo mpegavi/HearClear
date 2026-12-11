@@ -192,6 +192,12 @@ impl Library {
                 police_metadata_path = entry.police_metadata.map(|path| root.join(path));
                 spectral_path = entry.spectral_templates.map(|path| root.join(path));
                 police_reset_path = entry.police_reset_audio.map(|path| root.join(path));
+            }
+            // The conversation catalog is what carries the NPC text consensus and
+            // the scoped conversation groups. Reading it only for the police
+            // channel left every NPC package without a scope, so every NPC
+            // candidate was dropped for having no text to agree with.
+            if matches!(channel, Channel::Police | Channel::Npc) {
                 conversations_path = entry.conversations.map(|path| root.join(path));
             }
             track_index_path = entry.track_index.map(|path| root.join(path));
