@@ -2259,6 +2259,41 @@ impl Radio {
         Ok(None)
     }
 
+    /// 首次锚定前的强确认（对齐上游 `conversation._match_quality` 的
+    /// `reference_verification`）：混音命中覆盖率不够时，用这条候选自己的参考峰
+    /// 在预测位置附近核对。命中的不同哈希数、新鲜度、位置误差三项都达标才算
+    /// 强命中，这样被音乐盖住的首次对白也能在一片参考重叠上立住，而不必等
+    /// 混音覆盖率达到普通准入的 10%。首次真实句锚定之后立刻不再走这条路。
+    fn npc_startup_verify(&mut self, samples: &[f32], track: i64, position: f64) -> bool {
+        if self.locked.is_some() {
+            return false;
+        }
+        let config = self.library.config.clone();
+        let duration = samples.len() as f64 / f64::from(config.rate);
+        let frame = HOP as f64 / f64::from(config.rate);
+        let center = ((position - duration) / frame).round() as i32;
+        let frames = 1 + samples.len() as i32 / HOP as i32;
+        let rows = match self.library.reference_rows(
+            track,
+            i64::from(center + 1),
+            i64::from(center + frames - 3),
+        ) {
+            Ok(Some(rows)) => rows,
+            _ => return false,
+        };
+        let Some((origin, count, end)) =
+            crate::overlap::verify_rows(&self.analyzer, &rows, samples, center)
+        else {
+            return false;
+        };
+        let age = (duration - f64::from(end) * frame).max(0.0);
+        let observed = f64::from(origin) * frame + duration;
+        let floor = (config.min_votes + 3).max(12);
+        count >= floor
+            && age <= 0.20_f64.min(config.fresh)
+            && (observed - position).abs() <= config.track_error
+    }
+
     fn discover(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let waveform = OnceCell::new();
@@ -2795,6 +2830,9 @@ impl Radio {
         } else {
             1
         };
+        // 首次锚定前用参考峰强确认过的候选（见 `npc_startup_verify`）。这些候选
+        // 绕开混音覆盖率与票数门槛，命中即按强命中立即锁定。
+        let mut startup_strong: HashSet<i64> = HashSet::new();
         for ((track, shift), votes) in ranked {
             if votes < config.min_votes / 2
                 || (candidates.len() == limit && votes <= candidates[limit - 1].0)
@@ -2870,7 +2908,12 @@ impl Radio {
                     },
                 };
                 if !quality.accepted() {
-                    continue;
+                    // 首次锚定前允许用参考峰强确认绕开覆盖率门槛（上游
+                    // `_match_quality` 的 reference_verification）。
+                    if !self.npc_startup_verify(samples, track, position) {
+                        continue;
+                    }
+                    startup_strong.insert(track);
                 }
             }
             // 同一 acoustic 源可能挂着多个「同音不同字」的变体：声学上认不出是哪
@@ -3112,7 +3155,10 @@ impl Radio {
         } else {
             config.min_votes
         };
-        if votes < floor_votes || (votes as f64) < config.margin * runner_up as f64 {
+        let startup_strong_hit = npc && startup_strong.contains(&track);
+        if !startup_strong_hit
+            && (votes < floor_votes || (votes as f64) < config.margin * runner_up as f64)
+        {
             if !matches!(self.channel, Channel::Radio | Channel::Npc | Channel::Police) {
                 return Ok(None);
             }
@@ -3181,7 +3227,7 @@ impl Radio {
                 position
             },
             observed_at: time,
-            waveform: false,
+            waveform: startup_strong_hit,
             alternate: false,
             continuation: false,
         }))
