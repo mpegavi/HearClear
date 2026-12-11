@@ -52,7 +52,11 @@ pub(crate) fn build_resource(
     )?;
     exec(
         &db,
-        "CREATE TABLE tracks (n INTEGER PRIMARY KEY, id TEXT NOT NULL, duration REAL NOT NULL)",
+        // `title` and `info` are read by Library::track_title / is_podcast; keep
+        // them so a fixture-built library behaves like a real one instead of
+        // failing with "no such column" the first time a caption is titled.
+        "CREATE TABLE tracks (n INTEGER PRIMARY KEY, id TEXT NOT NULL, duration REAL NOT NULL, \
+         title TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '{}')",
     )?;
     exec(
         &db,
@@ -87,10 +91,17 @@ pub(crate) fn build_resource(
         if !(duration > 0.0) {
             continue;
         }
-        let mut row = db.prepare("INSERT INTO tracks (n, id, duration) VALUES (?1, ?2, ?3)")?;
+        let mut row = db.prepare(
+            "INSERT INTO tracks (n, id, duration, title, info) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
         row.integer_arg(1, n)?;
         row.text_arg(2, &recording.audio_id)?;
         row.real_arg(3, duration)?;
+        row.text_arg(4, &recording.audio_id)?;
+        row.text_arg(
+            5,
+            &json!({ "title": recording.audio_id, "source": "synthetic" }).to_string(),
+        )?;
         row.step()?;
         for (frame, hash) in analyzer.hashes(&mono, config.density) {
             let mut row = db.prepare("INSERT INTO fp (h, n, t) VALUES (?1, ?2, ?3)")?;
@@ -264,6 +275,19 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_built_resource_reads_back_titles_and_podcast_flags() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-builder-title-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_fixture(&dir, 2, 2.0)?;
+        let library = crate::library::Library::open(&dir, "zh-Hans", Channel::Radio)?;
+        assert_eq!(library.track_title(0)?.0, "fixture-00");
+        assert!(!library.is_podcast(0)?);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 
     #[test]
