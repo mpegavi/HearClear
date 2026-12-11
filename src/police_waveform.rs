@@ -612,7 +612,7 @@ pub fn short_pair(
         }
         corrs[index] = corr;
     }
-    let max_abs = reference[hold..stop]
+    let max_abs = reference
         .iter()
         .fold(0f64, |peak, &x| peak.max((x as f64).abs()));
     let threshold = 0.02 * 1e-12f64.max(max_abs);
