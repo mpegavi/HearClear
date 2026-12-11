@@ -237,6 +237,8 @@ pub struct Radio {
     /// 最近一次命中带回来的指纹峰，帧号对着送去查询的那段音频。
     media_pairs: Vec<(u32, i32)>,
     media_queried: usize,
+    /// 上一次成功命中的独立声道视图下标与时刻（上游 `view_hint` 的粘性视图）。
+    view_hint: Option<(usize, f64)>,
 }
 
 /// A catalog-constrained reply played into the gap after a known line ends.
@@ -1018,6 +1020,7 @@ impl Radio {
             media_filter: true,
             media_pairs: Vec::new(),
             media_queried: 0,
+            view_hint: None,
         })
     }
 
@@ -1178,9 +1181,12 @@ impl Radio {
                     self.reset();
                 }
             } else if matches!(self.channel, Channel::Radio | Channel::Npc) {
-                // 静音立刻收起正在显示的句子，但锁定的录音还留着。
-                // 字幕时钟大约 1.3 秒就停，搜索锚点留到 2 秒，下一句仍能对着这一条核对。
-                self.shown = None;
+                // 音频短暂断流/欠速时保留已经上屏的那句（上游
+                // `GameSubController.cpp:414-419` 的 `keepConfirmedText()`）。
+                // 不能立刻 `shown = None`：抖动一下字幕就闪掉、恢复后重出。
+                // 这里只停掉「续接」状态（不再往后续 cue 走），让 `caption()`
+                // 按这句自己的 cue 结束时间自然收起；真正静音久了由下面的
+                // `reset()` 清空。预测出来的 bridge 不是已确认文本，照旧丢掉。
                 self.continuing = false;
                 // A predicted reply is only held while sound continues. Silence
                 // ends it; the window is spent and cannot be predicted again.
@@ -1296,31 +1302,61 @@ impl Radio {
         let has_side =
             views.len() > 1 && views[1..].iter().any(|view| channels_differ(view, input));
         let matched = if has_side {
+            let fingerprint_rate = self.library.config.rate;
+            let interval = self.library.config.interval;
+            let warmup = self.library.config.warmup;
+            let min_votes = self.library.config.min_votes;
             let mut hits = vec![primary];
+            // `view_of[i]` 记住 `hits[i]` 来自哪一路视图（0 = 混音，其余 = 声道）。
+            let mut view_of = vec![0usize];
             let mut seed: Option<Vec<f32>> = None;
-            for (index, view) in views.iter().enumerate().skip(1) {
-                let side_samples = shared_resample(view, rate, self.library.config.rate);
+            // 上一窗成功命中的那一路独立声道，若还在 1.6×interval 以内，就先只查
+            // 它：达到票数门槛就直接沿用，省掉每窗对其它视图的全量重查（上游
+            // `target_fingerprint.py:321/342` 的粘性 `view_hint`）。不达标再退回全量。
+            let hint = self.view_hint.filter(|&(index, at)| {
+                index >= 1 && index < views.len() && (0.0..=1.6 * interval).contains(&(time - at))
+            });
+            let mut hinted = false;
+            if let Some((index, _)) = hint {
+                let side_samples = shared_resample(views[index], rate, fingerprint_rate);
                 let side_hit = self.probe_channel(&side_samples, time, false)?.found();
-                let hit = ViewHit::new(
-                    side_hit,
-                    self.last_votes,
-                    std::mem::take(&mut self.media_pairs),
-                    self.media_queried,
-                    true,
-                );
-                // P2：混音这一路没认出、但某一独立声道认出了——把那个干净声道喂给
-                // discovery，让后续窗口直接在干净声道里跟踪，而不是继续在混着音乐/
-                // 环境声的混音里找（这正是「叠加场景里漏识别」的根源）。
-                if seed.is_none() && hits[0].matched.is_none() && hit.matched.is_some() {
-                    let _ = index;
-                    seed = Some(side_samples.to_vec());
+                if side_hit.is_some() && self.last_votes >= min_votes {
+                    let hit = ViewHit::new(
+                        side_hit,
+                        self.last_votes,
+                        std::mem::take(&mut self.media_pairs),
+                        self.media_queried,
+                        true,
+                    );
+                    hits.push(hit);
+                    view_of.push(index);
+                    hinted = true;
                 }
-                hits.push(hit);
             }
-            if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
-                let interval = self.library.config.interval;
-                let warmup = self.library.config.warmup;
-                discovery.submit(samples, time, interval, warmup);
+            if !hinted {
+                self.view_hint = None;
+                for (index, view) in views.iter().enumerate().skip(1) {
+                    let side_samples = shared_resample(view, rate, fingerprint_rate);
+                    let side_hit = self.probe_channel(&side_samples, time, false)?.found();
+                    let hit = ViewHit::new(
+                        side_hit,
+                        self.last_votes,
+                        std::mem::take(&mut self.media_pairs),
+                        self.media_queried,
+                        true,
+                    );
+                    // P2：混音这一路没认出、但某一独立声道认出了——把那个干净声道喂给
+                    // discovery，让后续窗口直接在干净声道里跟踪，而不是继续在混着音乐/
+                    // 环境声的混音里找（这正是「叠加场景里漏识别」的根源）。
+                    if seed.is_none() && hits[0].matched.is_none() && hit.matched.is_some() {
+                        seed = Some(side_samples.to_vec());
+                    }
+                    hits.push(hit);
+                    view_of.push(index);
+                }
+                if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
+                    discovery.submit(samples, time, interval, warmup);
+                }
             }
             // 各视图各给一个候选。旧做法是只要互不一致就整窗作废，于是「混音里是
             // 音乐、某一侧才是警频」这种最常见的叠加场景，真正的警频命中会被音乐
@@ -1332,6 +1368,21 @@ impl Radio {
                 self.library.config.margin,
             ) {
                 Some(chosen) => {
+                    // 记住这次是哪一路胜出，下一窗优先复用它（`view_hint`）。
+                    if chosen.single && chosen.matched.is_some() {
+                        if let Some(slot) = hits
+                            .iter()
+                            .enumerate()
+                            .find(|(_, hit)| {
+                                hit.single && hit.matched.is_some() && hit.votes == chosen.votes
+                            })
+                            .map(|(slot, _)| slot)
+                        {
+                            self.view_hint = Some((view_of[slot], time));
+                        }
+                    } else {
+                        self.view_hint = None;
+                    }
                     self.media_pairs = chosen.pairs;
                     self.media_queried = chosen.queried;
                     self.last_votes = chosen.votes;
@@ -3896,6 +3947,7 @@ impl Radio {
         self.media_gate.reset();
         self.media_pairs.clear();
         self.media_queried = 0;
+        self.view_hint = None;
         if let Some(discovery) = &self.discovery {
             discovery.reset();
         }
