@@ -17,6 +17,9 @@ fn run() -> Result<()> {
     if args.first().is_some_and(|arg| arg == "--score") {
         return score_recording(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "--fixture") {
+        return make_fixture(&args[1..]);
+    }
     if !(1..=3).contains(&args.len()) {
         return Err(usage.into());
     }
@@ -196,6 +199,46 @@ fn score_recording(args: &[OsString]) -> Result<()> {
     if ambiguous_ticks > 0 {
         eprintln!("HearClear: {ambiguous_ticks} ticks inside ambiguous regions were not scored");
     }
+    Ok(())
+}
+
+fn make_fixture(args: &[OsString]) -> Result<()> {
+    let usage = "Usage: hearclear-check --fixture <directory> [tracks] [seconds]";
+    let number = |value: Option<&OsString>, fallback: f64| -> Result<f64> {
+        match value {
+            None => Ok(fallback),
+            Some(value) => value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .filter(|&value: &f64| value > 0.0)
+                .ok_or_else(|| usage.into()),
+        }
+    };
+    let (dir, count, seconds) = match args {
+        [dir] => (dir, 4usize, 3.0),
+        [dir, count] => (dir, number(Some(count), 4.0)? as usize, 3.0),
+        [dir, count, seconds] => (
+            dir,
+            number(Some(count), 4.0)? as usize,
+            number(Some(seconds), 3.0)?,
+        ),
+        _ => return Err(usage.into()),
+    };
+    let dir = hearclear::builder::write_fixture(Path::new(dir), count, seconds)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "fixture": dir.display().to_string(),
+            "wav": dir.join("fixture.wav").display().to_string(),
+            "labels": dir.join("labels.json").display().to_string(),
+            "score": format!(
+                "hearclear-check --score {} {} {}",
+                dir.display(),
+                dir.join("fixture.wav").display(),
+                dir.join("labels.json").display()
+            )
+        })
+    );
     Ok(())
 }
 

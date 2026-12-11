@@ -92,3 +92,29 @@ impl Wav {
         Ok(())
     }
 }
+
+/// Write a mono, 16-bit PCM WAV. Only used to bake synthetic fixtures; the
+/// runtime never writes audio.
+pub fn write_pcm16(path: &Path, rate: u32, samples: &[f32]) -> Result<()> {
+    use std::io::Write;
+    let data_len = samples.len() * 2;
+    let mut out = std::io::BufWriter::new(File::create(path)?);
+    out.write_all(b"RIFF")?;
+    out.write_all(&(36 + data_len as u32).to_le_bytes())?;
+    out.write_all(b"WAVEfmt ")?;
+    out.write_all(&16u32.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&rate.to_le_bytes())?;
+    out.write_all(&(rate * 2).to_le_bytes())?;
+    out.write_all(&2u16.to_le_bytes())?;
+    out.write_all(&16u16.to_le_bytes())?;
+    out.write_all(b"data")?;
+    out.write_all(&(data_len as u32).to_le_bytes())?;
+    for &sample in samples {
+        let clamped = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        out.write_all(&clamped.to_le_bytes())?;
+    }
+    out.flush()?;
+    Ok(())
+}

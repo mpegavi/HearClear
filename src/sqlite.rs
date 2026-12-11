@@ -26,6 +26,7 @@ extern "C" {
     fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
     fn sqlite3_step(stmt: *mut c_void) -> c_int;
     fn sqlite3_bind_int64(stmt: *mut c_void, index: c_int, value: i64) -> c_int;
+    fn sqlite3_bind_double(stmt: *mut c_void, index: c_int, value: f64) -> c_int;
     fn sqlite3_bind_text(
         stmt: *mut c_void,
         index: c_int,
@@ -40,14 +41,28 @@ extern "C" {
     fn sqlite3_column_bytes(stmt: *mut c_void, column: c_int) -> c_int;
 }
 
+const SQLITE_OPEN_READONLY: c_int = 0x1;
+const SQLITE_OPEN_READWRITE: c_int = 0x2;
+const SQLITE_OPEN_CREATE: c_int = 0x4;
+
 pub struct Db(NonNull<c_void>);
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, SQLITE_OPEN_READONLY)
+    }
+
+    /// Open (or create) a database for writing. The resource builder uses this;
+    /// everything the matcher does stays read-only.
+    pub fn create(path: &Path) -> Result<Self> {
+        Self::open_with(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+    }
+
+    fn open_with(path: &Path, flags: c_int) -> Result<Self> {
         let utf8 = path.to_str().ok_or("SQLite path requires UTF-8")?;
         let filename = CString::new(utf8)?;
         let mut db = null_mut();
-        let status = unsafe { sqlite3_open_v2(filename.as_ptr(), &mut db, 1, null()) };
+        let status = unsafe { sqlite3_open_v2(filename.as_ptr(), &mut db, flags, null()) };
         let db = Self(NonNull::new(db).ok_or("SQLite could not allocate a connection")?);
         db.check(status)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -98,6 +113,11 @@ impl Statement<'_> {
     pub fn integer_arg(&mut self, index: c_int, value: i64) -> Result<()> {
         self.db
             .check(unsafe { sqlite3_bind_int64(self.stmt.as_ptr(), index, value) })
+    }
+
+    pub fn real_arg(&mut self, index: c_int, value: f64) -> Result<()> {
+        self.db
+            .check(unsafe { sqlite3_bind_double(self.stmt.as_ptr(), index, value) })
     }
 
     pub fn text_arg(&mut self, index: c_int, value: &str) -> Result<()> {

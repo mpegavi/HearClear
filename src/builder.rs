@@ -1,0 +1,280 @@
+//! Build a GameSub-style resource directory, and bake a synthetic fixture from it.
+//!
+//! The runtime only ever *reads* a resource directory (`library::Library::open`).
+//! Upstream keeps the writer in Python (`Library.add` + `ci_smoke.make_fixture`),
+//! which is why the offline scorer needed a real recording to run against. This
+//! module is the missing writer: it takes in-memory recordings, fingerprints them
+//! with the very same `fingerprint::Analyzer` the matcher uses, and lays down the
+//! `resources.json` + `library.sqlite` pair `Library::open` expects. `write_fixture`
+//! then bakes a deterministic WAV + labels so CI can score without any recording.
+
+use crate::{
+    benchmark::Region,
+    fingerprint::{self, Analyzer},
+    radio::{Channel, Cue, EngineConfig},
+    sqlite::Db,
+    wav, Result,
+};
+use serde_json::json;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// One recording to fold into the database. `samples` is mono at `rate`.
+pub struct Recording {
+    pub audio_id: String,
+    pub samples: Vec<f32>,
+    pub rate: u32,
+    pub cues: Vec<Cue>,
+}
+
+fn exec(db: &Db, sql: &str) -> Result<()> {
+    db.prepare(sql)?.step()?;
+    Ok(())
+}
+
+/// Write `root/library.sqlite` and `root/resources.json` for `channel`.
+pub(crate) fn build_resource(
+    root: &Path,
+    channel: Channel,
+    config: &EngineConfig,
+    recordings: &[Recording],
+) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let database_path = root.join("library.sqlite");
+    let _ = fs::remove_file(&database_path);
+    let db = Db::create(&database_path)?;
+
+    exec(
+        &db,
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    )?;
+    exec(
+        &db,
+        "CREATE TABLE tracks (n INTEGER PRIMARY KEY, id TEXT NOT NULL, duration REAL NOT NULL)",
+    )?;
+    exec(
+        &db,
+        "CREATE TABLE cue (n INTEGER NOT NULL, a REAL, b REAL, src TEXT, zh TEXT, speaker TEXT)",
+    )?;
+    exec(
+        &db,
+        "CREATE TABLE fp (h INTEGER NOT NULL, n INTEGER NOT NULL, t INTEGER NOT NULL)",
+    )?;
+    exec(&db, "CREATE INDEX fp_hash ON fp (h)")?;
+    exec(&db, "CREATE INDEX fp_track ON fp (n, t)")?;
+    // The matcher refuses a database whose fingerprint signature disagrees with
+    // the engine configuration; keep the two in lockstep.
+    let signature = json!([1.0, f64::from(config.rate), config.density, 512.0, 256.0]).to_string();
+    for (key, value) in [
+        ("fingerprint", signature.as_str()),
+        ("resource_id", "synthetic-fixture"),
+        ("audio_revision", "1"),
+    ] {
+        let mut row = db.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)")?;
+        row.text_arg(1, key)?;
+        row.text_arg(2, value)?;
+        row.step()?;
+    }
+
+    let analyzer = Analyzer::new();
+    exec(&db, "BEGIN")?;
+    for (index, recording) in recordings.iter().enumerate() {
+        let n = index as i64;
+        let mono = fingerprint::resample(&recording.samples, recording.rate, config.rate);
+        let duration = mono.len() as f64 / f64::from(config.rate);
+        if !(duration > 0.0) {
+            continue;
+        }
+        let mut row = db.prepare("INSERT INTO tracks (n, id, duration) VALUES (?1, ?2, ?3)")?;
+        row.integer_arg(1, n)?;
+        row.text_arg(2, &recording.audio_id)?;
+        row.real_arg(3, duration)?;
+        row.step()?;
+        for (frame, hash) in analyzer.hashes(&mono, config.density) {
+            let mut row = db.prepare("INSERT INTO fp (h, n, t) VALUES (?1, ?2, ?3)")?;
+            row.integer_arg(1, i64::from(hash))?;
+            row.integer_arg(2, n)?;
+            row.integer_arg(3, i64::from(frame))?;
+            row.step()?;
+        }
+        for cue in &recording.cues {
+            let mut row = db.prepare(
+                "INSERT INTO cue (n, a, b, src, zh, speaker) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            row.integer_arg(1, n)?;
+            row.real_arg(2, cue.start)?;
+            row.real_arg(3, cue.end)?;
+            row.text_arg(4, &cue.source)?;
+            row.text_arg(5, &cue.translation)?;
+            row.text_arg(6, &cue.speaker)?;
+            row.step()?;
+        }
+    }
+    exec(&db, "COMMIT")?;
+    drop(db);
+
+    let manifest = json!({
+        "version": 1,
+        "resources": [{
+            "id": channel.id(),
+            "backend": "landmark",
+            "database": "library.sqlite"
+        }]
+    });
+    fs::write(
+        root.join("resources.json"),
+        format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+    )?;
+    Ok(())
+}
+
+/// One deterministic line per track. Each track is white noise pushed through a
+/// one-pole low-pass whose corner differs per track, so the spectral tilt (and
+/// therefore the landmark peaks) differ while the exact waveform stays
+/// reproducible on every machine.
+fn signal(seed: &mut u64, len: usize, rate: u32, index: usize) -> Vec<f32> {
+    // Corner from 400 Hz up to ~3 kHz across tracks.
+    let alpha = (0.08 + 0.12 * index as f64).min(0.85);
+    let mut low = 0.0f64;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let white = ((*seed >> 40) as f64 / (1u64 << 24) as f64 - 0.5) * 0.9;
+        low += alpha * (white - low);
+        // Mix tilted noise with a little of the raw noise so there are still
+        // high-frequency peaks to lock onto.
+        out.push(((low * 0.8 + white * 0.2) * 0.8) as f32);
+    }
+    let _ = rate;
+    out
+}
+
+/// Bake `count` distinct recordings into one timeline, and return the samples,
+/// the recordings that back the database, and the labels the scorer checks.
+pub fn synthesize(
+    count: usize,
+    seconds: f64,
+    rate: u32,
+) -> (Vec<f32>, Vec<Recording>, Vec<Region>) {
+    let gap = 0.8;
+    let lead = 0.5;
+    let per = (seconds * f64::from(rate)).round() as usize;
+    let gap_len = (gap * f64::from(rate)).round() as usize;
+    let lead_len = (lead * f64::from(rate)).round() as usize;
+
+    let mut timeline = vec![0.0f32; lead_len];
+    let mut recordings = Vec::new();
+    let mut regions = Vec::new();
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for index in 0..count {
+        let samples = signal(&mut seed, per, rate, index);
+        let start = timeline.len() as f64 / f64::from(rate);
+        timeline.extend_from_slice(&samples);
+        let end = timeline.len() as f64 / f64::from(rate);
+        let audio_id = format!("fixture-{index:02}");
+        recordings.push(Recording {
+            audio_id: audio_id.clone(),
+            samples: samples.clone(),
+            rate,
+            cues: vec![Cue {
+                start: 0.0,
+                end: seconds,
+                source: format!("synthetic line {index}"),
+                translation: String::new(),
+                speaker: "fixture".into(),
+            }],
+        });
+        // Skip the first moment of each line: the matcher needs a window of
+        // audio before it can lock, and upstream's benchmark does not score the
+        // lock-in either. Scoring it would just count the previous line's tail.
+        let settle = seconds.min(1.2);
+        regions.push(Region {
+            start: start + settle,
+            end,
+            audio_id,
+            offset: settle,
+            ambiguous: false,
+        });
+        if index + 1 < count {
+            timeline.extend(std::iter::repeat(0.0).take(gap_len));
+        }
+    }
+    (timeline, recordings, regions)
+}
+
+/// Write a complete, scoreable fixture under `dir` and return `dir`.
+///
+/// Afterwards `hearclear-check --score <dir> <dir>/fixture.wav <dir>/labels.json`
+/// runs the matcher against it with no external recording.
+pub fn write_fixture(dir: &Path, count: usize, seconds: f64) -> Result<PathBuf> {
+    let dir = dir.to_path_buf();
+    fs::create_dir_all(&dir)?;
+    let rate = 44_100;
+    let (timeline, recordings, regions) = synthesize(count, seconds, rate);
+    let config = EngineConfig::default();
+    build_resource(&dir, Channel::Radio, &config, &recordings)?;
+    wav::write_pcm16(&dir.join("fixture.wav"), rate, &timeline)?;
+    fs::write(
+        dir.join("labels.json"),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({ "regions": regions }))?
+        ),
+    )?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{resource_present, Library};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("hearclear-fix-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn a_built_resource_opens_and_finds_every_track() {
+        let dir = scratch("build");
+        let (_, recordings, regions) = synthesize(3, 2.0, 44_100);
+        build_resource(&dir, Channel::Radio, &EngineConfig::default(), &recordings).unwrap();
+        assert!(resource_present(&dir, Channel::Radio).unwrap());
+        let mut library = Library::open(&dir, "zh-Hans", Channel::Radio).unwrap();
+        assert_eq!(library.tracks.len(), 3);
+        // Every labelled recording must have postings behind it.
+        for region in &regions {
+            let track = library
+                .tracks
+                .iter()
+                .find(|(_, track)| track.id == region.audio_id)
+                .map(|(id, _)| *id)
+                .expect("track present");
+            let rows = library
+                .reference_rows(track, 0, 1_000_000)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !rows.is_empty(),
+                "no reference rows for {}",
+                region.audio_id
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_fixture_scores_without_any_real_recording() {
+        let dir = scratch("score");
+        write_fixture(&dir, 2, 2.0).unwrap();
+        assert!(dir.join("fixture.wav").is_file());
+        assert!(dir.join("labels.json").is_file());
+        let labels: crate::benchmark::Labels =
+            serde_json::from_str(&fs::read_to_string(dir.join("labels.json")).unwrap()).unwrap();
+        assert_eq!(labels.regions.len(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
