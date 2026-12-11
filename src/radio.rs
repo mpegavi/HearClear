@@ -261,6 +261,12 @@ pub struct Radio {
     media_queried: usize,
     /// 上一次成功命中的独立声道视图下标与时刻（上游 `view_hint` 的粘性视图）。
     view_hint: Option<(usize, f64)>,
+    /// 上一拍查询实际花了多久。用来判断匹配线程是否跟得上采集。
+    probe_cost: std::time::Duration,
+    /// 连续几次查询都超出了本拍的间隔。
+    probe_overruns: u32,
+    /// 连续跳过的查询次数（自适应降频，见 `Stream::push_views`）。
+    probe_skips: u32,
 }
 
 /// A catalog-constrained reply played into the gap after a known line ends.
@@ -664,7 +670,14 @@ fn caption_position(raw: f64, last: Option<f64>) -> f64 {
 
 #[derive(Default)]
 struct PoliceDiagnostics {
+    /// 警频探针跑过的次数。每一窗都记，跟票数无关——之前只在够票时才记，
+    /// 结果「一次都没够票」和「根本没人探」在日志里长得一模一样。
+    windows: u64,
+    /// 够到投票门槛（verify_votes）的次数。
     queries: u64,
+    /// 一窗都没够到投票门槛的次数。
+    below_votes: u64,
+    /// 够到门槛、但候选集没法做波形复核（can_verify=false）的次数。
     below_verify: u64,
     verify_failed: u64,
     spectral_failed: u64,
@@ -677,20 +690,27 @@ struct PoliceDiagnostics {
     /// 序列里还活着的假设数，以及它这几秒给出过多少次结论。
     sequence_live: usize,
     sequence_hits: u64,
+    /// 精验阶段撞上 200 ms 上限、被提前收手的次数（上游同一口径）。
+    over_budget: u64,
+    /// 最近一次警频探针的耗时，以及这一轮里的最大值。
+    probe_micros_last: u64,
+    probe_micros_max: u64,
 }
 
 impl PoliceDiagnostics {
     fn describe(&self) -> String {
-        if self.queries == 0 {
-            return String::new();
-        }
         let text = format!(
-            " police=queries {} below_votes {} no_waveform {} no_spectrum {} matched {} best ({} without {} votes)",
+            " police=windows {} queries {} below_votes {} no_verify {} no_waveform {} no_spectrum {} matched {} over_budget {} probe_ms last {} max {} best (track {} with {} votes)",
+            self.windows,
             self.queries,
+            self.below_votes,
             self.below_verify,
             self.verify_failed,
             self.spectral_failed,
             self.matched,
+            self.over_budget,
+            self.probe_micros_last / 1000,
+            self.probe_micros_max / 1000,
             self.best_track,
             self.best_votes
         );
@@ -1106,6 +1126,9 @@ impl Radio {
             media_pairs: Vec::new(),
             media_queried: 0,
             view_hint: None,
+            probe_cost: std::time::Duration::ZERO,
+            probe_overruns: 0,
+            probe_skips: 0,
         })
     }
 
@@ -1132,6 +1155,8 @@ impl Radio {
             regular_queries: 0,
             limit: 0,
             until_query: 0,
+            push_started: None,
+            pushed_seconds: 0.0,
             radio: self,
             rate,
             views: Vec::new(),
@@ -2308,6 +2333,11 @@ const POLICE_MINIMUM_SUPPORT: f64 = 0.5;
 /// (`TargetOptions.candidate_votes = 6`, `priority_verify.py:135`). Splitting it
 /// left a band of candidates that were admitted but could never be verified.
 const POLICE_CANDIDATE_VOTES: usize = 6;
+/// How many candidates a single window may take into waveform verification
+/// (upstream `TargetOptions.candidate_limit = 3`). Each one costs a reference
+/// decode plus a correlation sweep, and the whole police probe has to fit in
+/// one 250 ms window.
+const POLICE_CANDIDATE_LIMIT: usize = 3;
 
 impl NpcQuality {
     fn accepted(&self) -> bool {
@@ -2516,7 +2546,19 @@ impl Radio {
                 return Ok(Heard::Found(Some(continued)));
             }
         }
+        let probe_started = std::time::Instant::now();
         let found = self.discover(samples, time)?;
+        if self.channel == Channel::Police {
+            // How long one police window really costs. The matcher has to stay
+            // inside real time: when it does not, the capture thread starts
+            // dropping audio and the channel goes quiet exactly when it should
+            // be busiest.
+            let elapsed = probe_started.elapsed().as_micros() as u64;
+            if let Some(police) = self.police.as_mut() {
+                police.diagnostics.probe_micros_last = elapsed;
+                police.diagnostics.probe_micros_max = police.diagnostics.probe_micros_max.max(elapsed);
+            }
+        }
         if found.is_none() {
             if let Some(continued) = self.masked(samples, time)? {
                 return Ok(Heard::Found(Some(continued)));
@@ -3513,7 +3555,13 @@ impl Radio {
                 .police
                 .as_ref()
                 .is_some_and(|police| police.bank.is_some());
-        let limit = if can_verify { 8 } else { 2 };
+        // Upstream keeps at most `TargetOptions.candidate_limit` (3) candidates
+        // per window for waveform verification (`priority_verify._rows` ->
+        // `lib._limit_candidates`). Every extra candidate costs a reference
+        // decode plus a correlation sweep, and the police probe already has to
+        // fit inside one 250 ms window: keeping eight of them was what pushed
+        // the matcher behind the capture thread, which then dropped audio.
+        let limit = if can_verify { POLICE_CANDIDATE_LIMIT } else { 2 };
         let music = self.channel == Channel::Music;
         let landmark_tail = if music { 0.12 } else { 0.28 };
         let tail = if can_verify {
@@ -3759,16 +3807,19 @@ impl Radio {
         };
         if self.channel == Channel::Police {
             if let Some(police) = self.police.as_mut() {
+                // 每一窗都记，不管票数够不够：日志要能区分「一窗都没探」和
+                // 「探了但票数永远不够」，否则两者的后缀长得一模一样。
+                police.diagnostics.windows += 1;
                 police.diagnostics.sequence_live = sequence_live;
                 if sequenced.is_some() {
                     police.diagnostics.sequence_hits += 1;
                 }
-            }
-        }
-        if votes >= verify_votes && self.channel == Channel::Police {
-            if let Some(police) = self.police.as_mut() {
-                police.diagnostics.queries += 1;
-                if !can_verify || votes < verify_votes {
+                if votes >= verify_votes {
+                    police.diagnostics.queries += 1;
+                } else {
+                    police.diagnostics.below_votes += 1;
+                }
+                if !can_verify {
                     police.diagnostics.below_verify += 1;
                 }
                 if votes > police.diagnostics.best_votes {
@@ -3802,6 +3853,7 @@ impl Radio {
                 // 用已经得到的最优结果，别让单帧无限拖长。
                 if budget_start.elapsed() > std::time::Duration::from_millis(200) {
                     police.over_budget += 1;
+                    police.diagnostics.over_budget += 1;
                     break;
                 }
                 if count < verify_votes {
@@ -5131,6 +5183,10 @@ pub struct Stream {
     regular_queries: u32,
     limit: usize,
     until_query: usize,
+    /// 第一次推入音频的墙钟时刻，与至今推入的音频时长。用来区分「实时采集」
+    /// 和「离线快放」：离线回放时音频比墙钟走得快得多，降频会拖慢基准。
+    push_started: Option<std::time::Instant>,
+    pushed_seconds: f64,
 }
 
 impl Stream {
@@ -5248,6 +5304,18 @@ impl Stream {
         if self.views.len() != views.len() {
             self.views.resize_with(views.len(), VecDeque::new);
         }
+        // 实时还是快放：累计推入的音频比墙钟走得快，就是在离线回放（或正在
+        // 追帧）。这时候降频只会拖慢基准，不该触发。
+        let pushed = len as f64 / f64::from(self.rate);
+        self.push_started.get_or_insert_with(std::time::Instant::now);
+        self.pushed_seconds += pushed;
+        let catching_up = self
+            .push_started
+            .map(|started| {
+                let wall = started.elapsed().as_secs_f64();
+                wall > 0.0 && self.pushed_seconds > wall * 1.05
+            })
+            .unwrap_or(false);
         let clean = |sample: f32| {
             if sample.is_finite() {
                 sample.clamp(-1.0, 1.0)
@@ -5271,6 +5339,23 @@ impl Stream {
             offset += take;
             self.until_query -= take;
             if self.until_query == 0 {
+                let gap = self.next_gap();
+                // 自适应降频：匹配线程跟不上采集时，宁可少查一拍，也不要把
+                // 采集队列堆满。队列一满，采集端就丢包，而丢掉的正是警频
+                // 那句的中间——于是「认不出」变成「从来没听见」。
+                // 连着两拍都超时才降频，免得偶发的一次慢查询就误判。
+                let interval = gap as f64 / f64::from(self.rate);
+                if self.radio.probe_cost.as_secs_f64() > interval {
+                    self.radio.probe_overruns += 1;
+                } else {
+                    self.radio.probe_overruns = 0;
+                }
+                if self.radio.probe_overruns >= 2 && self.radio.probe_skips < 7 && !catching_up {
+                    self.radio.probe_skips += 1;
+                    self.until_query = gap.max(1);
+                    continue;
+                }
+                self.radio.probe_skips = 0;
                 let time = end - (len - offset) as f64 / f64::from(self.rate);
                 let windows: Vec<Vec<f32>> = self
                     .views
@@ -5280,7 +5365,9 @@ impl Stream {
                 let refs: Vec<&[f32]> = windows.iter().map(Vec::as_slice).collect();
                 // 先记下这一拍是不是额外探测，分析完立刻清掉，避免失败路径把标志留住。
                 self.radio.startup_probe = self.note_startup_tick();
+                let started = std::time::Instant::now();
                 let analyzed = self.radio.analyze(&refs, self.rate, time);
+                self.radio.probe_cost = started.elapsed();
                 self.radio.startup_probe = false;
                 analyzed?;
                 self.until_query = self.next_gap();

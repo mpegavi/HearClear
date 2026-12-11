@@ -35,6 +35,37 @@ pub struct Bank {
     full_basis: Vec<f32>,
     sparse_basis: Vec<f32>,
     cache: VecDeque<(i64, Arc<[f32]>)>,
+    /// Decoded references held in the cache, in bytes.
+    cache_bytes: usize,
+}
+
+/// How much decoded audio the reference cache may keep. A reference is stored
+/// as a DCT-compressed packet, so decoding one costs real time — far more than
+/// the correlation that follows it. The cache is keyed by track, so a budget in
+/// bytes holds many short lines and a few long ones alike.
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Put one decoded reference into the cache and drop the oldest entries until
+/// the cache is back inside its byte budget.
+///
+/// The budget is in bytes rather than in entries: a count budget would let a
+/// handful of long recordings fill the cache and evict everything else, and
+/// decoding is exactly the cost the cache exists to avoid.
+fn cache_admit(
+    cache: &mut VecDeque<(i64, Arc<[f32]>)>,
+    cache_bytes: &mut usize,
+    budget: usize,
+    track: i64,
+    pcm: Arc<[f32]>,
+) {
+    *cache_bytes += pcm.len() * std::mem::size_of::<f32>();
+    cache.push_back((track, Arc::clone(&pcm)));
+    while *cache_bytes > budget {
+        let Some((_, evicted)) = cache.pop_front() else {
+            break;
+        };
+        *cache_bytes = cache_bytes.saturating_sub(evicted.len() * std::mem::size_of::<f32>());
+    }
 }
 
 impl Bank {
@@ -69,6 +100,7 @@ impl Bank {
             full_basis: basis(176),
             sparse_basis: basis(352),
             cache: VecDeque::new(),
+            cache_bytes: 0,
         })
     }
 
@@ -103,10 +135,13 @@ impl Bank {
         self.packets.read_exact(&mut packet)?;
         let maximum = ((duration + 1.0).min(60.0) * RATE as f64).ceil() as usize;
         let pcm = Arc::<[f32]>::from(self.decode(&packet, maximum)?);
-        self.cache.push_back((track, Arc::clone(&pcm)));
-        if self.cache.len() > 24 {
-            self.cache.pop_front();
-        }
+        cache_admit(
+            &mut self.cache,
+            &mut self.cache_bytes,
+            CACHE_BYTES,
+            track,
+            Arc::clone(&pcm),
+        );
         Ok(Some(pcm))
     }
 
@@ -730,7 +765,8 @@ fn normalized(a: &[f32], b: &[f32], stride: usize, shift: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{attempt, short_pair, two_sources, RATE};
+    use super::{attempt, cache_admit, short_pair, two_sources, RATE};
+    use std::{collections::VecDeque, sync::Arc};
 
     /// Broadband noise, so two seeds are uncorrelated but each is self-similar.
     fn noise(seed: u64, len: usize) -> Vec<f32> {
@@ -820,6 +856,22 @@ mod tests {
             "{}",
             tried.describe()
         );
+    }
+
+    #[test]
+    fn the_reference_cache_evicts_by_bytes_and_not_by_count() {
+        // 每条 1 MiB，预算 2.5 MiB：装到第三条时必须把最老的一条挤出去。
+        let one_mb = 1024 * 1024 / std::mem::size_of::<f32>();
+        let budget = one_mb * 5 / 2 * std::mem::size_of::<f32>();
+        let mut cache = VecDeque::new();
+        let mut bytes = 0usize;
+        for track in 0..3 {
+            let pcm: Arc<[f32]> = vec![0.0; one_mb].into();
+            cache_admit(&mut cache, &mut bytes, budget, track, pcm);
+        }
+        assert_eq!(cache.len(), 2, "the oldest reference is evicted");
+        assert_eq!(cache.front().map(|(id, _)| *id), Some(1));
+        assert!(bytes <= budget, "the cache stays inside its budget");
     }
 
     #[test]

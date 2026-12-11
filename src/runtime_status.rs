@@ -81,7 +81,15 @@ impl HudStatus {
 /// the status file can report it without threading a handle everywhere; the
 /// sentinels mean "not measured yet" rather than a real zero.
 pub static LEVEL_DB_CENTI: AtomicI32 = AtomicI32::new(i32::MIN);
-pub static PACKETS_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Per-channel packet drops. A drop means the matcher fell behind the capture
+/// thread and lost audio outright, so it has to say *which* channel lost it:
+/// one global counter made every channel look equally broken.
+pub static PACKETS_DROPPED: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 pub static MATCH_MICROS: AtomicU64 = AtomicU64::new(0);
 
 /// Record the input level (dBFS) of the most recent audio packet.
@@ -91,9 +99,35 @@ pub fn note_level(db: f32) {
     }
 }
 
-/// Count one packet the matcher queue could not accept, returning the running total.
-pub fn note_drop() -> u64 {
-    PACKETS_DROPPED.fetch_add(1, Ordering::Relaxed) + 1
+/// Count one packet the matcher queue could not accept, returning that
+/// channel's running total.
+pub fn note_drop(channel: Channel) -> u64 {
+    let index = match channel {
+        Channel::Radio => 0,
+        Channel::Music => 1,
+        Channel::Npc => 2,
+        Channel::Police => 3,
+    };
+    PACKETS_DROPPED[index].fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Every channel's drop total.
+pub fn drops_total() -> u64 {
+    PACKETS_DROPPED
+        .iter()
+        .map(|counter| counter.load(Ordering::Relaxed))
+        .sum()
+}
+
+/// One channel's drop total.
+pub fn drops_for(channel: Channel) -> u64 {
+    let index = match channel {
+        Channel::Radio => 0,
+        Channel::Music => 1,
+        Channel::Npc => 2,
+        Channel::Police => 3,
+    };
+    PACKETS_DROPPED[index].load(Ordering::Relaxed)
 }
 
 /// Record how long the last window took to match.
@@ -105,15 +139,21 @@ pub fn note_match(elapsed: std::time::Duration) {
 struct Telemetry {
     level_db: Option<f32>,
     drops: u64,
+    drops_by_channel: [u64; 4],
     match_ms: u64,
 }
 
 impl Telemetry {
     fn snapshot() -> Self {
         let centi = LEVEL_DB_CENTI.load(Ordering::Relaxed);
+        let mut drops_by_channel = [0u64; 4];
+        for (slot, counter) in drops_by_channel.iter_mut().zip(PACKETS_DROPPED.iter()) {
+            *slot = counter.load(Ordering::Relaxed);
+        }
         Self {
             level_db: (centi != i32::MIN).then(|| centi as f32 / 100.0),
-            drops: PACKETS_DROPPED.load(Ordering::Relaxed),
+            drops: drops_by_channel.iter().sum(),
+            drops_by_channel,
             match_ms: MATCH_MICROS.load(Ordering::Relaxed) / 1000,
         }
     }

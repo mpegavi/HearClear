@@ -212,7 +212,10 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     let mut senders = Vec::new();
     let mut workers = Vec::new();
     for channel in Channel::ALL {
-        let (sender, receiver) = mpsc::sync_channel(32);
+        // 32 个包只够挡一下瞬时卡顿。匹配线程一旦落后超过队列深度，采集线程
+        // 就会直接丢音频——丢掉的音频正好落在警频那句的头上，那句就再也认不出来
+        // 了。队列加深到 256，把偶发的长停顿吸收掉；内存换的是连续性。
+        let (sender, receiver) = mpsc::sync_channel(256);
         let log = log.to_path_buf();
         let root = root.clone();
         let language = settings.language.clone();
@@ -491,11 +494,14 @@ fn capture_audio(
                             // The matcher fell behind: count it instead of losing it
                             // silently, and note every 200th so the log stays quiet.
                             Err(TrySendError::Full(_)) => {
-                                let dropped = crate::runtime_status::note_drop();
+                                let dropped = crate::runtime_status::note_drop(*channel);
                                 if dropped == 1 || dropped % 200 == 0 {
                                     record(
                                         log,
-                                        &format!("dropped {dropped} audio packets (queue full)"),
+                                        &format!(
+                                            "dropped {dropped} {} audio packets (queue full)",
+                                            channel.id()
+                                        ),
                                     );
                                 }
                                 true
@@ -540,6 +546,9 @@ fn match_audio(
 ) -> Result<bool> {
     let clock = audio::Clock::new()?;
     let mut previous = None::<(u64, f64)>;
+    // 上一次收到包时的墙钟时刻。断流看的是「多久没收到包」，不是包里那个
+    // 时间戳——包迟到时戳也旧，用它判断会把每一次排队都当成断流。
+    let mut last_arrival = Instant::now();
     let mut stats = AudioStats::new(stream.attempted_windows());
     let mut last_audio_id = None;
     let mut report_at = Instant::now() + Duration::from_secs(4);
@@ -568,38 +577,39 @@ fn match_audio(
         let mut reframed = false;
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(packet) => {
+                last_arrival = Instant::now();
+                // 迟到的包也要喂给识别器。丢掉它等于把警频那句的中间挖空：
+                // 匹配线程一旦跟不上采集，最先被丢的就是识别最需要的音频。
+                // 这里只记账，不丢音频。
                 if clock.now() - packet.end > 0.25 {
-                    if previous.take().is_some() {
-                        stream.reset();
-                        stats.gaps += 1;
-                        gapped = true;
-                    }
-                } else {
-                    let mid = packet.views.first().map(Arc::as_ref).unwrap_or(&[]);
-                    let start = packet.end - mid.len() as f64 / f64::from(packet.rate);
-                    // 采集采样率以端点原生率为准。第一个包到达时按真实采样率
-                    // 重算窗口长度和查询节奏，之前按 44.1k 估的数全部作废。
-                    stream.set_capture_rate(packet.rate)?;
-                    // A full matcher queue drops packets. Continuous timestamps are
-                    // the same stream; only a real time jump starts over.
-                    if packet.discontinuity
-                        || previous.is_some_and(|(_, end)| (start - end).abs() > 0.15)
-                    {
-                        stats.gaps += 1;
-                        stream.reset();
-                        gapped = true;
-                    }
-                    stats.packet(mid);
-                    crate::runtime_status::note_level(level_db(mid));
-                    let view_refs: Vec<&[f32]> = packet.views.iter().map(Arc::as_ref).collect();
-                    let match_start = Instant::now();
-                    stream.push_views(&view_refs, packet.end)?;
-                    crate::runtime_status::note_match(match_start.elapsed());
-                    previous = Some((packet.sequence, packet.end));
+                    stats.late += 1;
                 }
+                let mid = packet.views.first().map(Arc::as_ref).unwrap_or(&[]);
+                let start = packet.end - mid.len() as f64 / f64::from(packet.rate);
+                // 采集采样率以端点原生率为准。第一个包到达时按真实采样率
+                // 重算窗口长度和查询节奏，之前按 44.1k 估的数全部作废。
+                stream.set_capture_rate(packet.rate)?;
+                // A full matcher queue drops packets. Continuous timestamps are
+                // the same stream; only a real time jump starts over.
+                if packet.discontinuity
+                    || previous.is_some_and(|(_, end)| (start - end).abs() > 0.15)
+                {
+                    stats.gaps += 1;
+                    stream.reset();
+                    gapped = true;
+                }
+                stats.packet(mid);
+                crate::runtime_status::note_level(level_db(mid));
+                let view_refs: Vec<&[f32]> = packet.views.iter().map(Arc::as_ref).collect();
+                let match_start = Instant::now();
+                stream.push_views(&view_refs, packet.end)?;
+                crate::runtime_status::note_match(match_start.elapsed());
+                previous = Some((packet.sequence, packet.end));
             }
             Err(RecvTimeoutError::Timeout) => {
-                if previous.is_some_and(|(_, end)| clock.now() - end > 0.25) {
+                // 断流看的是「多久没收到包」，不是包里那个时间戳：包迟到时，
+                // 戳仍然是旧的，用它判断会把每一次排队都当成断流。
+                if last_arrival.elapsed() > Duration::from_millis(250) {
                     stats.gaps += 1;
                     previous = None;
                     stream.reset();
@@ -609,6 +619,9 @@ fn match_audio(
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
         }
         let clock_now = clock.now();
+        // 字幕跟着音频走，不跟着墙钟走。匹配线程落后时墙钟已经跑到音频前面，
+        // 照墙钟取字幕会越过它该在的那一句；用最后喂进去的音频时刻对齐。
+        let audio_now = previous.map(|(_, end)| end).unwrap_or(clock_now);
         let offset = controls.offsets[slot].load(Ordering::Relaxed);
         let lead = offset.max(0);
         if timing.lead != lead {
@@ -625,11 +638,11 @@ fn match_audio(
         let lead_seconds = f64::from(lead) / 1000.0;
         let observed = if channel == Channel::Music {
             SubtitleFrame {
-                lyrics: stream.lyrics_with_lead(clock_now, lead_seconds),
+                lyrics: stream.lyrics_with_lead(audio_now, lead_seconds),
                 ..SubtitleFrame::default()
             }
         } else if channel == Channel::Police {
-            let (broadcast, partner) = stream.police_broadcasts(clock_now, lead_seconds);
+            let (broadcast, partner) = stream.police_broadcasts(audio_now, lead_seconds);
             SubtitleFrame {
                 broadcast,
                 partner,
@@ -637,7 +650,7 @@ fn match_audio(
             }
         } else {
             SubtitleFrame {
-                caption: stream.caption_with_lead(clock_now, lead_seconds),
+                caption: stream.caption_with_lead(audio_now, lead_seconds),
                 ..SubtitleFrame::default()
             }
         };
@@ -692,7 +705,6 @@ fn match_audio(
                         ids.push(id);
                     }
                 }
-                let audio_now = clock.now();
                 stream.note_visible_police(&ids, audio_now);
                 stream.police_card(audio_now)
             })
@@ -781,6 +793,7 @@ struct AudioStats {
     frames: usize,
     peak: f32,
     gaps: u32,
+    late: u32,
     previous_queries: u64,
     had_caption: bool,
 }
@@ -791,6 +804,7 @@ impl AudioStats {
             frames: 0,
             peak: 0.0,
             gaps: 0,
+            late: 0,
             previous_queries: queries,
             had_caption: false,
         }
@@ -808,10 +822,11 @@ impl AudioStats {
         record(
             log,
             &format!(
-                "{} diagnostics: frames={} peak={peak_db:.1} dBFS gaps={} queries={} caption={}{detail}",
+                "{} diagnostics: frames={} peak={peak_db:.1} dBFS gaps={} late={} queries={} caption={}{detail}",
                 channel.id(),
                 self.frames,
                 self.gaps,
+                self.late,
                 queries - self.previous_queries,
                 self.had_caption
             ),
