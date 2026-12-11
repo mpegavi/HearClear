@@ -246,12 +246,24 @@ fn degrade(timeline: &[f32], from: u32, to: u32) -> Vec<f32> {
 /// Afterwards `hearclear-check --score <dir> <dir>/fixture.wav <dir>/labels.json`
 /// runs the matcher against it with no external recording.
 pub fn write_fixture(dir: &Path, count: usize, seconds: f64) -> Result<PathBuf> {
+    write_channel_fixture(dir, Channel::Radio, count, seconds)
+}
+
+/// The same fixture for any channel. The police channel is the interesting one:
+/// it is the only channel that searches on its own thread, so it is the only
+/// one whose fixture exercises the hand-off between the search and the player.
+pub fn write_channel_fixture(
+    dir: &Path,
+    channel: Channel,
+    count: usize,
+    seconds: f64,
+) -> Result<PathBuf> {
     let dir = dir.to_path_buf();
     fs::create_dir_all(&dir)?;
     let rate = 44_100;
     let (timeline, recordings, regions) = synthesize(count, seconds, rate);
     let config = EngineConfig::default();
-    build_resource(&dir, Channel::Radio, &config, &recordings)?;
+    build_resource(&dir, channel, &config, &recordings)?;
     // The played side is not the stored side. Upstream renders the clip at a
     // different rate, quieter, and with noise on top (`ci_smoke.py:41-48`) so
     // the matcher is measured against something the game could actually hand

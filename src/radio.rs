@@ -841,6 +841,8 @@ struct Police {
     waveform_error_reported: bool,
     spectral_error_reported: bool,
     catalog_error_reported: bool,
+    /// 已提示过「没有任何复核源」。降级本身要可见，但只提示一次。
+    degraded_notice: bool,
 }
 
 impl Police {
@@ -944,6 +946,7 @@ impl Police {
             waveform_error_reported: false,
             spectral_error_reported: false,
             catalog_error_reported: false,
+            degraded_notice: false,
         }
     }
 
@@ -2331,7 +2334,7 @@ impl Mailbox {
     /// 发现链路的健康度：排了多少、顶掉多少、跑完几次、搜索多慢。
     /// 发现线程这十二秒干了什么。计数按增量印：累计的 `submitted` 到了几百
     /// 之后，「这一轮提了 24 次、只搜完 3 次」这种话就看不出来了。
-    fn detail(&self) -> String {
+    fn detail(&self, consume: bool) -> String {
         let mut state = self.lock();
         let delta = |now: usize, then: usize| now.saturating_sub(then);
         let text = format!(
@@ -2344,6 +2347,9 @@ impl Mailbox {
             state.search_micros_last / 1000,
             state.search_micros_max / 1000
         );
+        if !consume {
+            return text;
+        }
         state.reported = (
             state.submitted,
             state.replaced,
@@ -2412,8 +2418,8 @@ impl Discovery {
         self.mailbox.stats()
     }
 
-    fn detail(&self) -> String {
-        self.mailbox.detail()
+    fn detail(&self, consume: bool) -> String {
+        self.mailbox.detail(consume)
     }
 
     fn poll(&self, now: f64, fresh: f64) -> Polled {
@@ -2833,7 +2839,10 @@ impl Radio {
         }
         if let Some(seed) = polled.proposal {
             let started = std::time::Instant::now();
-            let directed = self.directed(samples, time, seed)?;
+            let directed = match self.directed(samples, time, seed)? {
+                Some(matched) => Some(matched),
+                None => self.landmark_only(seed, time),
+            };
             match verification_budget(started.elapsed(), directed.is_some()) {
                 Verification::Hold => return finish(self, Heard::Hold),
                 Verification::Use => {
@@ -3005,6 +3014,44 @@ impl Radio {
             discovery.submit(samples.to_vec(), time, minimum_interval, minimum_samples);
         }
         Ok(heard)
+    }
+
+    /// 警频一条复核源都没有时的降级路径。
+    ///
+    /// `directed` 只认两样东西：DCT 波形库和谱模板。两个都没加载时它对任何提案
+    /// 都返回 None，于是发现线程明明提出了候选（日志里 `queries` 在涨），主线程
+    /// 这一侧却全部拒绝，整个频道一句话都不上屏，只剩 `no_verify` 等于窗数。
+    /// 这里把它降级成纯地标结论：候选本身已经过了整库投票和领先幅度
+    /// （`probe_pass` 的门槛），和电台、音乐用的是同一套判据。降级只提示一次，
+    /// 用户能看到识别强度变了，而不是以为警频还在按波形复核。
+    fn landmark_only(&mut self, seed: Match, time: f64) -> Option<Match> {
+        if self.channel != Channel::Police {
+            return None;
+        }
+        // 只要还有一条复核源能管这条录音，就不降级。谱模板只管短句
+        // （`spectral::SHORT_SECONDS`），长录音它验不了，所以两个都要看。
+        let length = self
+            .library
+            .tracks
+            .get(&seed.track)
+            .map_or(f64::MAX, |track| track.duration);
+        let spectral_can = (0.0..crate::spectral::SHORT_SECONDS).contains(&length);
+        let police = self.police.as_mut()?;
+        if police.bank.is_some() || (police.spectral.is_some() && spectral_can) {
+            return None;
+        }
+        if !police.degraded_notice {
+            police.degraded_notice = true;
+            police.notices.push(
+                "No police waveform or spectral reference covers this line; caption falls back to landmark only"
+                    .into(),
+            );
+        }
+        Some(Match {
+            position: seed.position_at(time),
+            observed_at: time,
+            ..seed
+        })
     }
 
     fn directed(&mut self, samples: &[f32], time: f64, seed: Match) -> Result<Option<Match>> {
@@ -3672,7 +3719,6 @@ impl Radio {
     /// `density` 是这一次查询用的峰密度，平时传配置里的 `density`；
     /// 第二遍救援查询传更高的 `overlap_density`，用更密的峰去找被盖住的成分。
     /// 哈希缓存按 (样本, 密度) 配对命中，所以两种密度各自缓存、互不覆盖。
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn probe_pass(
         &mut self,
@@ -5887,7 +5933,10 @@ impl Stream {
         }
         let mut text = diagnostics.describe(self.radio.channel);
         if let Some(discovery) = &self.radio.discovery {
-            text.push_str(&discovery.detail());
+            // 只读的统计不该把「已报告到哪里」的游标推走：`diagnostics()` 每次调用
+            // 都推一次，日志里就成了「最近一次调用之后搜了一次」，而不是这一轮
+            // 真正搜了几次。
+            text.push_str(&discovery.detail(false));
         }
         text
     }
@@ -5925,7 +5974,7 @@ impl Stream {
             text.push_str(&format!(" mode {mode}"));
         }
         if let Some(discovery) = &self.radio.discovery {
-            text.push_str(&discovery.detail());
+            text.push_str(&discovery.detail(true));
         }
         self.radio.diag.probe_micros_max = 0;
         self.radio.diag.probe_micros_last = 0;
@@ -5991,6 +6040,48 @@ mod police_candidates {
     /// 所以它不负责钉住门槛的具体数值（那条在
     /// `radio::tests::police_nomination_is_stricter_than_nothing_but_looser_than_confirmation`
     /// 里）。它拦的是更粗的故障——整条路一个候选都不提。
+    /// 警频一条复核源都没有时，提案必须降级落地，而不是被静默拒绝。
+    ///
+    /// `directed` 只认波形库和谱模板；两个都没加载时它对任何提案都返回 None，
+    /// 于是搜索线程算出来的候选在主线程全部作废，整个频道一句话都不上屏。
+    #[test]
+    fn a_police_line_with_no_reference_at_all_still_lands() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-landmark-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        let before = radio.police.as_ref().expect("police").notices.len();
+        let seed = Match {
+            track: 0,
+            position: 1.0,
+            observed_at: 4.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let matched = radio.landmark_only(seed, 5.0).expect("falls back");
+        // 位置按时钟外推，不是原样照抄提案里那一刻的位置。
+        assert!((matched.position - 2.0).abs() < 1e-9, "{:?}", matched.position);
+        assert_eq!(matched.observed_at, 5.0);
+        let notices = &radio.police.as_ref().expect("police").notices;
+        assert_eq!(notices.len(), before + 1, "降级要提示，且只提示一次");
+        assert!(notices[before].contains("landmark only"), "{:?}", notices[before]);
+        assert!(radio.landmark_only(seed, 6.0).is_some());
+        assert_eq!(
+            radio.police.as_ref().expect("police").notices.len(),
+            before + 1,
+            "第二条不该再提示一遍"
+        );
+        // 别的频道没有这条路：它们的提案本来就是地标结论，不需要降级。
+        let radio_dir = dir.with_file_name(format!("hearclear-landmark-radio-{}", std::process::id()));
+        crate::builder::write_channel_fixture(&radio_dir, Channel::Radio, 2, 3.0).expect("fixture");
+        let mut radio = Radio::open(&radio_dir, "zh-Hans").expect("radio opens");
+        assert!(radio.landmark_only(seed, 5.0).is_none());
+    }
+
     #[test]
     fn a_police_window_nominates_a_candidate() {
         let dir = std::env::temp_dir().join(format!(
