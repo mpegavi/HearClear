@@ -239,6 +239,11 @@ pub struct Radio {
     search_diag: WindowDiagnostics,
     /// 上一次报告时的 `search_diag`。
     search_reported: WindowDiagnostics,
+    /// 这一窗交给序列的原料（提名 + 命中计数 + 窗长），由 `probe_pass` 填、
+    /// 随邮件回传。序列在主线程手里，而提案是在搜索线程的 `probe_pass` 里长
+    /// 出来的：不留一个出口，主线程的序列就只能看见「单拍命中」那一条，认不出
+    /// 「这一窗又看见上一句了」。只在警频、且是主视图那一遍里填。
+    exported: Option<WindowFeed>,
     /// 会话层一共提名过多少次（累计）。日志里用来区分「会话没跑」和
     /// 「会话跑了但一窗都没够票」。
     session_nominated: u64,
@@ -763,6 +768,18 @@ struct WindowDiagnostics {
     /// 序列里还活着的假设数，以及它这几秒给出过多少次结论。
     sequence_live: usize,
     sequence_hits: u64,
+    /// 喂进序列的提案数。它一直是 0，说明提案根本没从搜索线程回来（该看
+    /// `seq props`），而不是序列认不出来（那要看 `seq confirmed`）。
+    sequence_props: u64,
+    /// 序列新确认一句的次数（还要过 DCT 最终把关才算落地）。
+    sequence_confirmed: u64,
+    /// 序列说「已经确认的那一句还在放，并且有新证据」的次数。
+    sequence_continued: u64,
+    /// 序列的结论真的成了这一窗的答案的次数——与 `sequence_confirmed` 的差
+    /// 就是被最终把关否掉的量。日志里「这一窗是序列认的」看的就是它。
+    sequence_used: u64,
+    /// 最近一次序列结论的样本：`{id} pos {:.3} [seq|cont|beat]`。
+    sequence_sample: Option<String>,
     /// 精验阶段撞上 200 ms 上限、被提前收手的次数（上游同一口径）。
     over_budget: u64,
     /// 最近一次查询的耗时，以及这一轮里的最大值。
@@ -817,17 +834,25 @@ impl WindowDiagnostics {
         );
         if channel == Channel::Police {
             let police = format!(
-                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} hits {}",
+                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} props {} confirmed {} continued {} used {} hits {}",
                 self.below_verify,
                 self.verify_failed,
                 self.spectral_failed,
                 self.over_budget,
                 self.confirm_failed,
                 self.sequence_live,
+                self.sequence_props,
+                self.sequence_confirmed,
+                self.sequence_continued,
+                self.sequence_used,
                 self.sequence_hits
             );
             let police = match &self.confirm_sample {
                 Some(sample) => format!("{police} last confirm {sample}"),
+                None => police,
+            };
+            let police = match &self.sequence_sample {
+                Some(sample) => format!("{police} last seq {sample}"),
                 None => police,
             };
             return match &self.sample {
@@ -871,6 +896,11 @@ impl WindowDiagnostics {
             over_budget: delta(self.over_budget, previous.over_budget),
             trimmed: delta(self.trimmed, previous.trimmed),
             sequence_hits: delta(self.sequence_hits, previous.sequence_hits),
+            sequence_props: delta(self.sequence_props, previous.sequence_props),
+            sequence_confirmed: delta(self.sequence_confirmed, previous.sequence_confirmed),
+            sequence_continued: delta(self.sequence_continued, previous.sequence_continued),
+            sequence_used: delta(self.sequence_used, previous.sequence_used),
+            sequence_sample: self.sequence_sample.clone(),
             confirm_failed: delta(self.confirm_failed, previous.confirm_failed),
             confirm_sample: self.confirm_sample.clone(),
             npc_sample: self.npc_sample.clone(),
@@ -909,6 +939,13 @@ impl WindowDiagnostics {
         self.over_budget += other.over_budget;
         self.trimmed += other.trimmed;
         self.sequence_hits += other.sequence_hits;
+        self.sequence_props += other.sequence_props;
+        self.sequence_confirmed += other.sequence_confirmed;
+        self.sequence_continued += other.sequence_continued;
+        self.sequence_used += other.sequence_used;
+        if other.sequence_sample.is_some() {
+            self.sequence_sample = other.sequence_sample.clone();
+        }
         self.confirm_failed += other.confirm_failed;
         if other.confirm_sample.is_some() {
             self.confirm_sample = other.confirm_sample.clone();
@@ -1354,6 +1391,53 @@ fn sequence_prefers(
     sequenced.filter(|boosted| variant_of(boosted.track) != variant_of(track))
 }
 
+/// 这一窗的结论是怎么来的。日志里要能一眼分开「序列认的」与「单拍认的」。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Beat {
+    /// 序列新确认了一句。
+    Sequence,
+    /// 序列说已确认的那一句还在放（续接，不重新计确认）。
+    Continuation,
+    /// 只有单拍 `directed()` 的命中。
+    Single,
+}
+
+/// 序列的结论先落地，单拍 `directed()` 只做补充。
+///
+/// 上游警频根本不做单拍确认：`police_sequence.py:404-423` 的 `SequenceChannel`
+/// 每窗只跑 `step_many` 与 `continuations`，谁被认出来由跨窗状态机说了算；
+/// 单窗的「我听出来了」只是提案（`priority_verify.py:85-96`），不是结论。
+/// 这里把顺序写死成 `确认 > 续接 > 单拍`：序列指向另一条录音时按序列走；
+/// 指向同一条时保留单拍 DCT 复核给出的位置（它更细）。返回的 `Beat` 供日志与
+/// 「要不要再过一遍最终把关」使用。
+fn sequence_first(
+    sequenced: Sequenced,
+    beat: Option<Match>,
+    variant_of: &dyn Fn(i64) -> i64,
+) -> (Option<Match>, Option<Beat>) {
+    let same = |a: Match, b: Match| variant_of(a.track) == variant_of(b.track);
+    if let Some(confirmed) = sequenced.confirmed {
+        // 同一条录音、单拍已经过 DCT：位置用它，来源仍是序列。
+        if let Some(beat) = beat.filter(|beat| same(confirmed, *beat)) {
+            return (Some(beat), Some(Beat::Sequence));
+        }
+        return (Some(confirmed), Some(Beat::Sequence));
+    }
+    if let Some(continued) = sequenced.continued {
+        return (Some(continued), Some(Beat::Continuation));
+    }
+    (beat, beat.map(|_| Beat::Single))
+}
+
+/// 序列这一窗说了什么。
+#[derive(Default)]
+struct Sequenced {
+    /// 序列新确认的一句（还没过 DCT 最终把关）。
+    confirmed: Option<Match>,
+    /// 序列说已经确认的那一句还在放。
+    continued: Option<Match>,
+}
+
 impl Radio {
     pub fn open(root: &Path, language: &str) -> Result<Self> {
         Self::open_channel(root, language, Channel::Radio)
@@ -1402,6 +1486,7 @@ impl Radio {
             diag_reported: WindowDiagnostics::default(),
             search_diag: WindowDiagnostics::default(),
             search_reported: WindowDiagnostics::default(),
+            exported: None,
             session_nominated: 0,
             session_votes: 0,
             session_lookups: 0,
@@ -2304,7 +2389,28 @@ struct Published {
     /// A different recording that also scored well.
     partner: Option<Match>,
     diagnostics: WindowDiagnostics,
+    /// 这一窗交给序列的原料。不是只有跑出来那一条：序列认得的是「哪一句、
+    /// 从哪儿接」，单个 `matched` 说不了这件事。
+    feed: WindowFeed,
     micros: u64,
+}
+
+/// 搜索线程每一窗交给主线程序列的原料。
+///
+/// 序列是跨窗状态机（上游 `police_sequence.py:357` 的 `SequenceChannel`），它
+/// 的输入是「这一窗提名了谁、每条各有多少票、命中落在参考的哪一帧、这一窗有多
+/// 长」。这些只有搜索线程算得出来（`probe_pass` 里的 `candidates` / `hits` /
+/// `counts`），而 `Sequence` 只有一个、挂在播放线程的 `Police` 上，所以整份原料
+/// 得跟着邮件一起回去。
+#[derive(Default)]
+struct WindowFeed {
+    /// 采集这一窗的时刻（提案的 `stamp`）。
+    time: f64,
+    /// 窗长（采样数）：`nominate` 要用它把「参考位置」换算成帧号。
+    winlen: usize,
+    props: Vec<Proposal>,
+    /// 命中哈希的稀有度（`hash -> 倒排表长度`），给 `Sequence` 的权重用。
+    counts: Vec<(u32, usize)>,
 }
 
 struct DiscoveryState {
@@ -2338,6 +2444,9 @@ struct DiscoveryState {
 struct Polled {
     proposal: Option<Match>,
     partner: Option<Match>,
+    /// 搜索线程这一窗的提名与命中，按序列要的形状带回来。主线程拿它喂
+    /// `Sequence::step_many`，序列才知道「这一窗又看见谁了、接在哪儿」。
+    feed: Option<WindowFeed>,
     diagnostics: Option<WindowDiagnostics>,
 }
 
@@ -2481,6 +2590,9 @@ impl Mailbox {
         Polled {
             proposal: published.matched,
             partner: published.partner,
+            // 提案一旦过期就不再进序列：序列认的是「现在在放的那一段」，
+            // 拿一份两秒前的提名去续接，只会把刚换的那一句认成上一句。
+            feed: Some(published.feed),
             diagnostics: Some(published.diagnostics),
         }
     }
@@ -2718,6 +2830,9 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
         // 搜索线程探了多少窗、票数最高到几，只有跟着邮件一起回传，
         // 主线程的日志才看得见（它自己从不跑 `probe_pass`）。
         let diagnostics = std::mem::take(&mut searcher.diag);
+        // 这一窗提名的每一条都跟着邮件走：序列在主线程手里，提案不在搜索
+        // 线程里落地，序列就永远只看得见「单拍命中」那一条（甚至一条都没有）。
+        let feed = searcher.exported.take().unwrap_or_default();
         let stopped = mailbox.lock().stop;
         if stopped {
             break;
@@ -2728,6 +2843,11 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
             matched,
             partner,
             diagnostics,
+            feed: WindowFeed {
+                time: job.time,
+                winlen: job.samples.len(),
+                ..feed
+            },
             micros,
         });
         trim = trim_next(micros, searcher.library.config.interval);
@@ -2830,6 +2950,15 @@ const PROPOSAL_TTL: f64 = 0.75;
 /// (`TargetOptions.candidate_votes = 6`, `priority_verify.py:135`). Splitting it
 /// left a band of candidates that were admitted but could never be verified.
 const POLICE_CANDIDATE_VOTES: usize = 6;
+/// 序列提名一条候选所需的票数（上游 `Sequence._nominate` 的
+/// `candidate_votes`，`police_sequence.py:120`）。它比准入票数低一档：
+/// 序列是**跨窗**投票，单窗少两票还能靠后续窗口补，而准入只有这一窗。
+const POLICE_SEQUENCE_VOTES: usize = 5;
+/// 提案能进序列的年龄上限（秒）。上游在排队时就按同一个窗口判：
+/// `police_sequence.py:344-349` 丢掉 `end - w.end > cfg.window` 的到达。
+/// 序列的块投票是「按原点的绝对播放时钟」对齐的，收一份两秒前的到达只会
+/// 把已经翻篇的那一句重新拉回候选。
+const POLICE_SEQUENCE_ARRIVAL_TTL: f64 = 2.0;
 /// How many candidates a single window may take into waveform verification
 /// (upstream `TargetOptions.candidate_limit = 3`). Each one costs a reference
 /// decode plus a correlation sweep, and the whole police probe has to fit in
@@ -3026,6 +3155,9 @@ impl Radio {
         self.bridge_plan = None;
         self.scene = scene;
         self.job_scope = scope;
+        // 每个任务重新观测一遍，上一窗的提名不能带到下一窗：序列靠 `stamp`
+        // 判断新旧，留着旧提案会让同一窗被喂两次。
+        self.exported = None;
     }
 
     fn probe(&mut self, samples: &[f32], time: f64) -> Result<Heard> {
@@ -3112,23 +3244,113 @@ impl Radio {
                 Ok(heard)
             }
         };
-        let fresh = self.library.config.fresh;
+        // 序列是主路径（上游 `police_sequence.py:404-423` 的 `SequenceChannel._run`：
+        // 每窗 `step_many` 吃进搜索线程的提案，结论直接驱动车道）。所以先把
+        // 搜索线程算回来的那一窗原料取到手里，喂进主线程这唯一一个 `Sequence`，
+        // 再让它决定「认哪一条、延续哪一条」。
+        let proposal_ttl = self.library.config.fresh.max(PROPOSAL_TTL);
+        let mut polled = self
+            .discovery
+            .as_ref()
+            .map(|discovery| discovery.poll(time, proposal_ttl))
+            .unwrap_or_default();
+        if let Some(diagnostics) = &polled.diagnostics {
+            self.search_diag.merge(diagnostics);
+        }
+        // 提案从搜索线程回到主线程的这一程单独计数：它一直是 0，说明原料根本
+        // 没回来（`seq props`），而不是序列认不出来。
+        if let Some(feed) = polled.feed.as_ref() {
+            if time - feed.time <= POLICE_SEQUENCE_ARRIVAL_TTL {
+                self.diag.sequence_props += feed.props.len() as u64;
+            }
+        }
+        let sequenced = self.police_sequence_verdict(polled.feed.take(), samples, time);
         let seed = self
             .locked
             .or_else(|| self.pending.map(|(matched, _)| matched));
+        // 单拍 `directed()` 的命中降级成候选：认哪一条由序列裁决
+        // （`sequence_first`：确认 > 续接 > 单拍）。
+        let mut single = None;
         if let Some(seed) = seed {
             let started = std::time::Instant::now();
-            let directed = self.directed(samples, time, seed, PoliceStandard::Candidate)?;
-            match verification_budget(started.elapsed(), directed.is_some()) {
-                Verification::Hold => return finish(self, Heard::Hold),
-                Verification::Use => {
-                    // Keep the second line alive only while both still hold.
-                    if let Some(main) = directed {
-                        self.refresh_partner(samples, time, main)?;
+            single = self.directed(samples, time, seed, PoliceStandard::Candidate)?;
+            let budget = verification_budget(started.elapsed(), single.is_some());
+            // 超时又没结论：序列要是有话说仍然用它，没有就照旧收手。
+            if single.is_none()
+                && matches!(budget, Verification::Hold)
+                && sequenced.confirmed.is_none()
+                && sequenced.continued.is_none()
+            {
+                return finish(self, Heard::Hold);
+            }
+        }
+        let (winner, beat) =
+            sequence_first(sequenced, single, &|track| variant_of(&self.library, track));
+        if let Some(seed) = winner {
+            let mut main = Some(seed);
+            if beat == Some(Beat::Sequence) {
+                // 序列只说「是这一句」，声学上还要过一遍最终把关：有波形库时是
+                // DCT 波形相关（`Standard::Base`），没库时退到参考峰对齐。
+                // 两道都否决就退回单拍那条——最终把关不归序列管。
+                let started = std::time::Instant::now();
+                let checked = match self.directed(samples, time, seed, PoliceStandard::Base)? {
+                    Some(matched) => Some(matched),
+                    None => self.landmark_only(seed, time),
+                };
+                match (
+                    checked,
+                    verification_budget(started.elapsed(), checked.is_some()),
+                ) {
+                    (Some(matched), _) => main = Some(matched),
+                    (None, _) => {
+                        self.diag.confirm_failed += 1;
+                        self.diag.sequence_sample = Some(format!(
+                            "{} pos {:.3} [seq] rejected by confirm",
+                            self.library
+                                .tracks
+                                .get(&seed.track)
+                                .map_or_else(|| seed.track.to_string(), |track| track.id.clone()),
+                            seed.position
+                        ));
+                        main = single.filter(|single| single.track != seed.track);
                     }
-                    return finish(self, Heard::Found(directed));
                 }
-                Verification::Search => {}
+            }
+            if let Some(main) = main {
+                led.set(true);
+                if beat == Some(Beat::Sequence) {
+                    self.diag.sequence_used += 1;
+                    self.diag.sequence_sample = Some(format!(
+                        "{} pos {:.3} [seq]",
+                        self.library
+                            .tracks
+                            .get(&main.track)
+                            .map_or_else(|| main.track.to_string(), |track| track.id.clone()),
+                        main.position
+                    ));
+                } else if beat == Some(Beat::Continuation) {
+                    self.diag.sequence_sample = Some(format!(
+                        "{} pos {:.3} [cont]",
+                        self.library
+                            .tracks
+                            .get(&main.track)
+                            .map_or_else(|| main.track.to_string(), |track| track.id.clone()),
+                        main.position
+                    ));
+                    // Keep the second line alive only while both still hold.
+                    self.refresh_partner(samples, time, main)?;
+                } else {
+                    self.diag.sequence_sample = Some(format!(
+                        "{} pos {:.3} [beat]",
+                        self.library
+                            .tracks
+                            .get(&main.track)
+                            .map_or_else(|| main.track.to_string(), |track| track.id.clone()),
+                        main.position
+                    ));
+                    self.refresh_partner(samples, time, main)?;
+                }
+                return finish(self, Heard::Found(Some(main)));
             }
         }
         // 会话层是第三条证据流：它每几十毫秒就用新样本投一次票，不必攒够
@@ -3166,15 +3388,6 @@ impl Radio {
         // 上游给候选留的寿命是 `TargetOptions.pending_seconds = 0.75`，不是
         // 证据新鲜度 `fresh = 0.6`；按证据门卡会把「刚算完、位置还能外推」的
         // 提案整批丢掉，警频就永远等不到锁定的第一句。
-        let proposal_ttl = fresh.max(PROPOSAL_TTL);
-        let polled = self
-            .discovery
-            .as_ref()
-            .map(|discovery| discovery.poll(time, proposal_ttl))
-            .unwrap_or_default();
-        if let Some(diagnostics) = &polled.diagnostics {
-            self.search_diag.merge(diagnostics);
-        }
         if let Some(seed) = polled.proposal {
             let started = std::time::Instant::now();
             let directed = match self.channel {
@@ -4080,18 +4293,19 @@ impl Radio {
     /// 让它用多窗 block 投票 + 矛盾惩罚做统计确认。现在每一窗都调用（结果只在
     /// 单窗判不清时采用），所以它保留完整的多窗证据历史。仅当它给出 ok 假设才
     /// 返回 Some，所以只提升召回、不放松单窗精度门槛。
-    fn police_sequence_boost(
-        &mut self,
-        samples: &[f32],
-        time: f64,
+    /// 把这一窗的候选折成序列要的提名。
+    ///
+    /// 票数门用 `POLICE_CANDIDATE_VOTES`（与上游 `police_sequence.py:404` 的
+    /// `candidate_votes` 一致）：序列认的是「整库搜索已经提过一次名的句子」，
+    /// 一两条哈希的偶合不进状态机，否则每一窗都会长出一个新候选。
+    fn police_proposals(
+        &self,
         candidates: &[(usize, i64, i64, f64)],
         hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
-        counts: &HashMap<u32, usize>,
-    ) -> (Option<Match>, usize) {
-        let cap = self.library.config.max_postings;
+    ) -> Vec<Proposal> {
         let mut props = Vec::new();
         for &(count, track, shift, position) in candidates {
-            if count < 5 {
+            if count < POLICE_SEQUENCE_VOTES {
                 continue;
             }
             let Some(info) = self.library.tracks.get(&track) else {
@@ -4107,6 +4321,139 @@ impl Radio {
                 hits: hit,
             });
         }
+        props
+    }
+
+    /// 提名里用到的哈希各有多少条倒排记录（序列的稀有度权重）。
+    ///
+    /// 只带用得到的那些：整窗的 `counts` 是给 `rank_candidates` 用的全集，
+    /// 每 250 毫秒把几千条塞进邮件不值得。
+    fn police_counts(
+        &self,
+        counts: &HashMap<u32, usize>,
+        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        candidates: &[(usize, i64, i64, f64)],
+    ) -> Vec<(u32, usize)> {
+        let mut used = HashSet::<u32>::new();
+        for &(count, track, shift, _) in candidates {
+            if count < POLICE_SEQUENCE_VOTES {
+                continue;
+            }
+            if let Some(list) = hits.get(&(track, shift)) {
+                used.extend(list.iter().map(|(hash, _)| *hash));
+            }
+        }
+        used.into_iter()
+            .map(|hash| (hash, counts.get(&hash).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    /// 把发现线程这一窗的原料喂进主线程手里的序列，取回序列的结论。
+    ///
+    /// 上游把这两件事放在同一个线程里（`police_sequence.py:404` 起的
+    /// `SequenceChannel._run`：`seq=Sequence(lib,mode)` 之后每窗
+    /// `arrivals=[(ww.end, len(ww.pcm), pp) for ww,pp in packets]` +
+    /// `step_many` + `continuations`），而这里提案是在发现线程上算出来的，
+    /// 唯一的那一个 `Sequence` 却挂在播放线程的 `Police` 上。所以：原料随邮件
+    /// 回来（`Polled::feed`），序列只在播放线程里推进一步，`step_many` 的结论
+    /// 排在 `continuations` 前面（跟着上游的顺序）。
+    ///
+    /// 没有波形库时直接不喂：`nominate` 会造状态，但 `process` 连一块参考都
+    /// 取不到，喂进去只是把 `seq live` 这个数字撑大。
+    fn police_sequence_verdict(
+        &mut self,
+        feed: Option<WindowFeed>,
+        samples: &[f32],
+        time: f64,
+    ) -> Sequenced {
+        let cap = self.library.config.max_postings;
+        let Radio {
+            library, police, ..
+        } = self;
+        let Some(police) = police.as_mut() else {
+            return Sequenced::default();
+        };
+        let Police {
+            bank,
+            sequence,
+            diagnostics,
+            ..
+        } = police;
+        let (Some(bank), Some(sequence)) = (bank.as_mut(), sequence.as_mut()) else {
+            return Sequenced::default();
+        };
+        let mut counts = HashMap::new();
+        let mut arrivals = Vec::new();
+        if let Some(feed) = feed.filter(|feed| time - feed.time <= POLICE_SEQUENCE_ARRIVAL_TTL) {
+            if !feed.props.is_empty() {
+                counts.extend(feed.counts);
+                arrivals.push(Arrival {
+                    stamp: feed.time,
+                    winlen: feed.winlen,
+                    props: feed.props,
+                });
+            }
+        }
+        let mut source = PoliceSource {
+            library,
+            bank,
+            counts: &counts,
+            cap,
+        };
+        let confirmed = sequence
+            .step_many(&mut source, samples, time, &arrivals, time)
+            .into_iter()
+            .next()
+            .map(|best| Match {
+                track: best.rid,
+                position: best.position.max(0.0),
+                observed_at: time,
+                waveform: true,
+                alternate: false,
+                continuation: false,
+            });
+        diagnostics.sequence_live = sequence.live();
+        if confirmed.is_some() {
+            diagnostics.sequence_confirmed += 1;
+        }
+        // 只有没认出新的一句时才看续接：上游把 `continuations` 追加在
+        // `step_many` 之后（`police_sequence.py:422-423`），新结论落地的窗口
+        // 本来就不需要再刷新位置。
+        let continued = if confirmed.is_some() {
+            None
+        } else {
+            sequence
+                .continuations(&mut source, samples, time)
+                .into_iter()
+                .next()
+                .map(|next| Match {
+                    track: next.rid,
+                    position: next.position.max(0.0),
+                    observed_at: time,
+                    waveform: true,
+                    alternate: false,
+                    continuation: true,
+                })
+        };
+        if continued.is_some() {
+            diagnostics.sequence_continued += 1;
+        }
+        Sequenced {
+            confirmed,
+            continued,
+        }
+    }
+
+    fn police_sequence_boost(
+        &mut self,
+        samples: &[f32],
+        time: f64,
+        candidates: &[(usize, i64, i64, f64)],
+        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        counts: &HashMap<u32, usize>,
+    ) -> (Option<Match>, usize) {
+        let cap = self.library.config.max_postings;
+        let props = self.police_proposals(candidates, hits);
         if props.is_empty() {
             return (None, 0);
         }
@@ -4121,7 +4468,12 @@ impl Radio {
         let Some(police) = police.as_mut() else {
             return (None, 0);
         };
-        let Police { bank, sequence, .. } = police;
+        let Police {
+            bank,
+            sequence,
+            diagnostics,
+            ..
+        } = police;
         let (Some(bank), Some(sequence)) = (bank.as_mut(), sequence.as_mut()) else {
             return (None, 0);
         };
@@ -4131,6 +4483,7 @@ impl Radio {
             counts,
             cap,
         };
+        let fed = arrival.props.len() as u64;
         let best = sequence
             .step_many(&mut source, samples, time, &[arrival], time)
             .into_iter()
@@ -4144,6 +4497,22 @@ impl Radio {
             alternate: false,
             continuation: false,
         });
+        diagnostics.sequence_props += fed;
+        diagnostics.sequence_live = live;
+        // 这里就是主路径：没有发现线程时序列就在这条线程上，它的确认直接
+        // 走向下游，不再经过单拍 `directed()` 的择优。
+        if let Some(matched) = matched {
+            diagnostics.sequence_confirmed += 1;
+            diagnostics.sequence_used += 1;
+            diagnostics.sequence_sample = Some(format!(
+                "{} pos {:.3} [seq]",
+                self.library
+                    .tracks
+                    .get(&matched.track)
+                    .map_or_else(|| matched.track.to_string(), |track| track.id.clone()),
+                matched.position
+            ));
+        }
         (matched, live)
     }
 
@@ -4622,16 +4991,31 @@ impl Radio {
                 alternate: false,
                 continuation: false,
             });
-        // 跨窗块投票器（`police_sequence::Sequence`）每一窗都喂一遍，不再只在单窗
-        // 判不清时才问它：多窗 block 投票靠的是完整历史，只有这样它才能在需要时
-        // 立刻用上全部证据。它也是上游警频的最终裁判（mode 2 的 `SequenceChannel`
-        // 完全替代单窗确认）：两边指向不同录音时按上游走，采用跨窗投票的结论；
-        // 指向同一条录音时保留波形验证的位置（更细）。只在主视图那次 probe_pass
-        // 里喂（`samples` 与 `waveform_samples` 同一片），免得语音带/高密度这几遍
-        // 把同一窗重复记一遍。
+        // 跨窗块投票器（`police_sequence::Sequence`）的原料。它只有一个，挂在
+        // 播放线程的 `Police` 上，而提名是在这里长出来的——所以每一窗都把整份
+        // 原料（提名、命中计数、窗长）留在 `exported` 里，等搜索线程收工时随
+        // 邮件交回主线程。只在主视图那一遍留（`samples` 与 `waveform_samples`
+        // 同一片、且不是救援遍），免得语音带/高密度这几遍把同一窗重复记一遍。
+        let main_view = std::ptr::eq(samples.as_ptr(), waveform_samples.as_ptr());
+        if self.channel == Channel::Police && main_view && !enhanced {
+            let props = self.police_proposals(&candidates, &hits);
+            if props.is_empty() {
+                self.exported = None;
+            } else {
+                self.exported = Some(WindowFeed {
+                    time,
+                    winlen: samples.len(),
+                    props,
+                    counts: self.police_counts(&counts, &hits, &candidates),
+                });
+            }
+        }
+        // 主线程自己跑搜索（没有发现线程）时，序列就在这条线程上：直接喂，
+        // 省掉一趟邮件。发现线程那条路已经把原料交回去了，这里不能重复喂。
         let (sequenced, sequence_live) = if self.channel == Channel::Police
             && self.waveform_ready()
-            && std::ptr::eq(samples.as_ptr(), waveform_samples.as_ptr())
+            && main_view
+            && self.discovery.is_none()
         {
             self.police_sequence_boost(samples, time, &candidates, &hits, &counts)
         } else {
@@ -5314,6 +5698,118 @@ mod tests {
         assert!(sequence_prefers(None, 7, |id| id).is_none());
     }
 
+    /// 认哪一条由序列裁决，单拍只填空。
+    ///
+    /// 上游 `police_sequence.py:404-423` 的 `SequenceChannel._run` 里，车道由序列
+    /// 的结论驱动；单拍 `directed()` 那种「一条录音在 ±93 ms 内像样就锁」的判据
+    /// 只是没有序列结论时的兜底。
+    #[test]
+    fn the_sequence_decides_which_recording_and_the_single_beat_only_fills_in() {
+        let beat = |track: i64, position: f64| Match {
+            track,
+            position,
+            observed_at: 40.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        // 序列确认了 A 条、单拍认的是 B 条：按序列。
+        let (chosen, from) = sequence_first(
+            Sequenced {
+                confirmed: Some(beat(9, 41.0)),
+                continued: None,
+            },
+            Some(beat(7, 41.0)),
+            &|id| id,
+        );
+        assert_eq!(chosen.map(|m| m.track), Some(9));
+        assert_eq!(from, Some(Beat::Sequence));
+        // 同一条：位置留给更细的那一窗，来源仍记序列。
+        let (chosen, from) = sequence_first(
+            Sequenced {
+                confirmed: Some(beat(9, 41.0)),
+                continued: None,
+            },
+            Some(beat(9, 41.02)),
+            &|id| id,
+        );
+        assert_eq!(chosen.map(|m| m.position), Some(41.02));
+        assert_eq!(from, Some(Beat::Sequence));
+        // 序列只给出「上一句在延续」：也压过单拍的新候选。
+        let (chosen, from) = sequence_first(
+            Sequenced {
+                confirmed: None,
+                continued: Some(beat(5, 60.0)),
+            },
+            Some(beat(7, 41.0)),
+            &|id| id,
+        );
+        assert_eq!(chosen.map(|m| m.track), Some(5));
+        assert_eq!(from, Some(Beat::Continuation));
+        // 序列没话说：这一窗仍按单拍。
+        let (chosen, from) = sequence_first(Sequenced::default(), Some(beat(7, 41.0)), &|id| id);
+        assert_eq!(chosen.map(|m| m.track), Some(7));
+        assert_eq!(from, Some(Beat::Single));
+        // 都没有。
+        let (chosen, from) = sequence_first(Sequenced::default(), None, &|id| id);
+        assert!(chosen.is_none() && from.is_none());
+    }
+
+    /// 搜索线程算出的那一窗原料必须回到主线程并进入序列。
+    ///
+    /// 这条钉的是「提案有没有回来」这一程：它一直是 0 时，`seq confirmed` 当然
+    /// 也是 0，但那是没原料，不是序列认不出来。以前 `open_searcher` 造的那个
+    /// Radio 的 `police` 是 `None`，序列只活在主线程，发现线程的提案除了
+    /// `matched` 之外没有别的通路。
+    #[test]
+    fn a_window_of_proposals_from_the_search_thread_reaches_the_sequence() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-sequence-feed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 4, 3.0).expect("fixture");
+        let mut radio =
+            Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("police library opens");
+        {
+            let discovery = radio
+                .discovery
+                .as_ref()
+                .expect("the police channel searches on its own thread");
+            assert!(
+                discovery.submit(vec![0.1; 11025], 10.0, 0.0, 0.0),
+                "the search thread accepts a window"
+            );
+            let generation = discovery.mailbox.lock().generation;
+            discovery.mailbox.publish(Published {
+                generation,
+                time: 10.0,
+                matched: None,
+                partner: None,
+                diagnostics: WindowDiagnostics::default(),
+                feed: WindowFeed {
+                    time: 10.0,
+                    winlen: 2756,
+                    props: vec![Proposal {
+                        rid: 3,
+                        public: "POL3".into(),
+                        position: 1.25,
+                        count: 7,
+                        view: 0,
+                        hits: vec![(200, 12)],
+                    }],
+                    counts: vec![(200, 2)],
+                },
+                micros: 0,
+            });
+        }
+        let samples = vec![0.0f32; 11025];
+        let _ = radio.probe_with_discovery(&samples, 10.1, false);
+        assert_eq!(
+            radio.diag.sequence_props, 1,
+            "搜索线程的提案必须经这一程进到序列"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn two_equally_good_verifications_at_different_positions_are_ambiguous() {
         // 波形验证证明「像这条录音」，不证明「像在哪个位置」。
@@ -5478,6 +5974,7 @@ mod tests {
             matched,
             partner,
             diagnostics: WindowDiagnostics::default(),
+            feed: WindowFeed::default(),
             micros: 0,
         }
     }

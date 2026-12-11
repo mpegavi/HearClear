@@ -1228,6 +1228,76 @@ mod tests {
         );
     }
 
+    /// 第二段音频是同一句的后半截时，序列把它认成「上一句的延续」，而不是
+    /// 一条新的候选从头开始。
+    ///
+    /// 上游 `police_sequence.py:309` 的 `continuations`：确认过的录音留成
+    /// follower，之后每一窗只要出现新的对齐证据（`last > published_until` 且
+    /// `end - last <= .35`）就更新位置并重新发布，不会再走一遍确认——也不该
+    /// 被当成「另一句刚开始」。这条钉的就是这个语义。
+    /// 第二段音频是同一句的后半截时，序列把它认成「上一句的延续」，而不是
+    /// 一条新的候选从头开始。
+    ///
+    /// 上游 `police_sequence.py:309` 的 `continuations`：确认过的录音留成
+    /// follower，之后每一窗只要出现新的对齐证据（`last > published_until` 且
+    /// `end - last <= .35`）就更新位置并重新发布，不会再走一遍确认——也不该
+    /// 被当成「另一句刚刚开始」。这条钉的就是这个语义。
+    #[test]
+    fn a_second_stretch_of_the_same_line_continues_it_instead_of_restarting() {
+        let rate = 11025.0f64;
+        let len = 11025 * 6;
+        // 参考与查询同处滤波域（真实 `Police::reference` 就是滤波后的 PCM）。
+        let reference = police_waveform::filter(&speech(1.0, len));
+        let block = (0.12 * rate).round() as usize;
+        let mut source = Fake {
+            refs: [(
+                9,
+                (reference.clone(), len as f64 / rate, "REF9".to_string()),
+            )]
+            .into_iter()
+            .collect(),
+            rows: [(9, (0..420i32).map(|t| (t, 200u32)).collect::<Vec<_>>())]
+                .into_iter()
+                .collect(),
+            cap: 500,
+        };
+        let mut sequence = Sequence::new(rate, 2);
+
+        // 前半截已经确认成一句：句首对齐在 0，最后一个确认时刻就是窗口末尾。
+        let first = reference[..block * 12].to_vec();
+        let end = first.len() as f64 / rate;
+        let mut follower = seeded_hyp(9, "REF9", 0.0);
+        follower.aligned = Some(0.0);
+        follower.last = end;
+        follower.published_until = end;
+        sequence.followers.push(follower);
+
+        // 紧接着的后半截：同一句还在放，位置应当往前走，而且只发布一次。
+        let start = (end * rate).round() as usize;
+        let second = reference[start..start + block * 12].to_vec();
+        let next = end + second.len() as f64 / rate;
+        let matches = sequence.continuations(&mut source, &second, next);
+        assert_eq!(
+            matches.len(),
+            1,
+            "后半截应当被认成同一条的延续：{matches:?}"
+        );
+        assert_eq!(matches[0].rid, 9);
+        assert_eq!(matches[0].public, "REF9");
+        assert!(
+            matches[0].position > end,
+            "延续的位置要往前走：{} 应大于 {end}",
+            matches[0].position
+        );
+        // 同一段证据不重复发布（`published_until` 同口径）。
+        assert!(
+            sequence
+                .continuations(&mut source, &second, next)
+                .is_empty(),
+            "同一段证据不该重复发布"
+        );
+    }
+
     #[test]
     fn block_classification_separates_support_from_contrary_and_noise() {
         assert_eq!(block_class(0.5, 0.1), 0);
