@@ -127,6 +127,11 @@ impl Report {
         self.root == root && self.language == language
     }
 
+    /// 游戏实际正在使用的资源目录。
+    pub fn resource_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn running(directory: &Path) -> Option<Self> {
         let read: Self = crate::library::read_json(&directory.join(STATUS_FILE)).ok()?;
         (process_start(read.pid) == Some(read.process_start)).then_some(read)

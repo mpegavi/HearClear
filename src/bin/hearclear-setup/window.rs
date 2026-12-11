@@ -3,6 +3,7 @@ use super::{
     preferences::{self, AppearancePage, PolicePage, Preferences, StylesPage},
     release_catalog::{Catalog, LIST_FRESHNESS},
     resources::{self, Pack},
+    ui,
 };
 use hearclear::{
     database_version::{installed_version, DatabaseVersion},
@@ -26,10 +27,14 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{GetMonitorInfoW, GetStockObject, MonitorFromWindow, COLOR_WINDOW,
-            DEFAULT_GUI_FONT, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, COLOR_WINDOW, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
+        UI::{
+            Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE},
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -37,6 +42,7 @@ const CLASS: *const u16 = w!("HearClearSetup");
 const TITLE: *const u16 = w!("HearClear 设置");
 const DOWNLOAD: usize = 100;
 const CLOSE: usize = 101;
+const OPEN_RESOURCES: usize = 111;
 const SUBTITLES_TAB: usize = 102;
 const DOWNLOADS_TAB: usize = 103;
 const CHANNELS_TAB: usize = 104;
@@ -110,7 +116,7 @@ struct SetupWindow {
     media_stereo_filter: HWND,
     next_status: Instant,
     language: String,
-    download_controls: [HWND; 10],
+    download_controls: [HWND; 11],
     download_hint: HWND,
     download_selection: HWND,
     refresh_releases: HWND,
@@ -118,6 +124,7 @@ struct SetupWindow {
     catalog_lookup: Option<mpsc::Receiver<Catalog>>,
     catalog_checked: Option<Instant>,
     resource_label: HWND,
+    open_resources: HWND,
     resource_dir: PathBuf,
     download_dir: PathBuf,
     packs: [HWND; 4],
@@ -136,6 +143,7 @@ pub fn open() -> Result<()> {
         }
         return Ok(());
     }
+    ui::init();
     let exe = std::env::current_exe()?;
     let directory = exe
         .parent()
@@ -162,8 +170,8 @@ pub fn open() -> Result<()> {
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            COMPACT_WINDOW[0],
-            COMPACT_WINDOW[1],
+            ui::scale(COMPACT_WINDOW[0]),
+            ui::scale(COMPACT_WINDOW[1]),
             0,
             0,
             module,
@@ -204,6 +212,11 @@ pub fn open() -> Result<()> {
                 let recording_hotkey = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
                     && state.borrow().is_hotkey_input(message.hwnd);
                 if recording_hotkey && preferences::capture_hotkey(&message) {
+                    continue;
+                }
+                // Esc 直接关窗：IsDialogMessage 不会把 Esc 送回父窗口。
+                if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as WPARAM {
+                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
                     continue;
                 }
                 unsafe {
@@ -327,10 +340,11 @@ impl SetupWindow {
         }
         let resource_dir = settings.resource_root(&directory);
         let resource_label = text(
-            [20, 256, 521, 58],
+            [20, 250, 521, 40],
             &format!("资源安装目录：{}", resource_dir.display()),
         )?;
-        let download_selection = text([20, 317, 521, 24], "")?;
+        let open_resources = button([20, 292, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
+        let download_selection = text([153, 294, 388, 22], "")?;
         let status = text([20, 348, 521, 100], "")?;
         let apply = button([301, 492, 125, 30], preferences::SAVE, "保存设置")?;
         let download = button([301, 492, 125, 30], DOWNLOAD, "下载／更新所选")?;
@@ -389,12 +403,14 @@ impl SetupWindow {
                 packs[2],
                 packs[3],
                 resource_label,
+                open_resources,
                 download_selection,
                 status,
                 download,
                 refresh_releases,
             ],
             resource_label,
+            open_resources,
             resource_dir,
             download_dir: directory.join("HearClear-downloads"),
             packs,
@@ -491,17 +507,22 @@ impl SetupWindow {
     }
 
     fn resize_position_page(&mut self, expanded: bool) {
+        // position_window 记的是设计稿尺寸，交给系统前先换算成屏幕像素。
         let [mut width, mut height] = if expanded {
-            self.position_window
+            ui::scale_size(self.position_window)
         } else {
-            COMPACT_WINDOW
+            ui::scale_size(COMPACT_WINDOW)
         };
         let mut current: RECT = unsafe { zeroed() };
         if unsafe { GetWindowRect(self.hwnd, &mut current) } == 0 {
             return;
         }
         if !expanded {
-            self.position_window = [current.right - current.left, current.bottom - current.top];
+            // 收起时记住展开态的窗口尺寸，换回设计稿单位保存。
+            self.position_window = [
+                ui::unscale(current.right - current.left),
+                ui::unscale(current.bottom - current.top),
+            ];
         }
         let (mut x, mut y) = (current.left, current.top);
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..unsafe { zeroed() } };
@@ -535,8 +556,10 @@ impl SetupWindow {
     }
 
     fn layout_position_page(&self, expanded: bool) {
-        let move_control =
-            |hwnd: HWND, [x, y, w, h]: [i32; 4]| unsafe { MoveWindow(hwnd, x, y, w, h, 1) };
+        let move_control = |hwnd: HWND, bounds: [i32; 4]| {
+            let [x, y, w, h] = ui::scale_bounds(bounds);
+            unsafe { MoveWindow(hwnd, x, y, w, h, 1) }
+        };
         if !expanded {
             move_control(self.apply, [301, 492, 125, 30]);
             move_control(self.close, [436, 492, 105, 30]);
@@ -545,16 +568,19 @@ impl SetupWindow {
         }
         let mut client: RECT = unsafe { zeroed() };
         if unsafe { GetClientRect(self.hwnd, &mut client) } != 0 {
-            let right = (client.right - 20).max(250);
-            let canvas = [(right - 20).max(1), (client.bottom - 235).max(80)];
+            // 客户区是屏幕像素，换回设计稿单位再排版。
+            let client_width = ui::unscale(client.right);
+            let client_height = ui::unscale(client.bottom);
+            let right = (client_width - 20).max(250);
+            let canvas = [(right - 20).max(1), (client_height - 235).max(80)];
             self.preview.resize(canvas);
             let canvas_end = 106 + canvas[1];
             move_control(self.reset_positions, [20, canvas_end + 10, 133, 28]);
             move_control(self.position_readout, [169, canvas_end + 14, (right - 169).max(1), 23]);
             move_control(self.position_hint, [20, 64, canvas[0], 37]);
-            move_control(self.preferences_status, [20, client.bottom - 77, canvas[0], 29]);
-            move_control(self.apply, [right - 240, client.bottom - 46, 125, 30]);
-            move_control(self.close, [right - 105, client.bottom - 46, 105, 30]);
+            move_control(self.preferences_status, [20, client_height - 77, canvas[0], 29]);
+            move_control(self.apply, [right - 240, client_height - 46, 125, 30]);
+            move_control(self.close, [right - 105, client_height - 46, 105, 30]);
         }
     }
 
@@ -758,6 +784,17 @@ impl SetupWindow {
                         })
                     })
             })
+            .or_else(|| {
+                // 游戏在跑，但用的不是这里设的资源目录：把实际目录说出来，
+                // 否则「为什么没加载」在界面上完全看不出来。
+                live.as_ref().filter(|report| !report.matches_resources(&self.resource_dir, &self.language)).map(|report| {
+                    format!(
+                        "游戏正在用另一个资源目录：{}。这里设置的是：{}",
+                        report.resource_root().display(),
+                        self.resource_dir.display()
+                    )
+                })
+            })
             .unwrap_or_else(|| CHANNEL_HINT.to_string());
         if self.channel_note != note {
             set_text(self.channel_labels_and_hint[0], &note);
@@ -835,6 +872,23 @@ impl SetupWindow {
         };
         if selected.is_empty() {
             set_text(self.status, "请至少选择一个资源库。");
+            return;
+        }
+        // 装资源会覆盖同名目录，先问一句，别把正在用的库换掉。
+        let names = selected
+            .iter()
+            .map(|(pack, _)| pack.label())
+            .collect::<Vec<_>>()
+            .join("、");
+        if !confirm(
+            self.hwnd,
+            &format!(
+                "即将把{}安装到：\n{}\n\n这里已存在的同名资源会被覆盖，继续吗？",
+                names,
+                self.resource_dir.display()
+            ),
+        ) {
+            set_text(self.status, "已取消安装。");
             return;
         }
 
@@ -929,6 +983,22 @@ impl SetupWindow {
         set_text(self.close, if busy { "取消" } else { "关闭" });
     }
 
+    fn open_resources(&self) {
+        // 目录可能还不存在，先建出来再让资源管理器打开。
+        let _ = std::fs::create_dir_all(&self.resource_dir);
+        let path = wide(&self.resource_dir.display().to_string());
+        unsafe {
+            let _ = ShellExecuteW(
+                self.hwnd,
+                wide("explore").as_ptr(),
+                path.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
     fn close(&self, hwnd: HWND) {
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
@@ -944,10 +1014,12 @@ pub(super) fn control(
     module: HINSTANCE,
     class: *const u16,
     style: u32,
-    [x, y, width, height]: [i32; 4],
+    bounds: [i32; 4],
     id: usize,
     text: &str,
 ) -> Result<HWND> {
+    // 坐标一律按 96 DPI 的设计稿写，这里统一换算成屏幕像素。
+    let [x, y, width, height] = ui::scale_bounds(bounds);
     let caption = wide(text);
     let hwnd = unsafe {
         CreateWindowExW(
@@ -968,8 +1040,8 @@ pub(super) fn control(
     if hwnd == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-    unsafe { SendMessageW(hwnd, WM_SETFONT, font as usize, 1) };
+    ui::remember(hwnd, bounds);
+    ui::apply_font(hwnd);
     Ok(hwnd)
 }
 
@@ -985,7 +1057,7 @@ unsafe extern "system" fn window_proc(
     }
     if matches!(
         message,
-        WM_COMMAND | WM_TIMER | WM_CLOSE | WM_SIZE | WM_GETMINMAXINFO
+        WM_COMMAND | WM_TIMER | WM_CLOSE | WM_SIZE | WM_GETMINMAXINFO | WM_DPICHANGED
     ) {
         let state = unsafe {
             (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SetupWindow>).as_ref()
@@ -1033,6 +1105,7 @@ unsafe extern "system" fn window_proc(
                         }
                         (DOWNLOAD, BN_CLICKED) => state.start(),
                         (REFRESH_RELEASES, BN_CLICKED) => state.check_catalog(),
+                        (OPEN_RESOURCES, BN_CLICKED) => state.open_resources(),
                         (_, BN_CLICKED) if state.packs.contains(&lparam) => {
                             state.refresh_download_selection();
                         }
@@ -1051,6 +1124,18 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 WM_CLOSE => state.close(hwnd),
+                WM_DPICHANGED => {
+                    // 屏幕缩放变了：换字体、按新密度重排，再把窗口挪到系统建议的位置。
+                    let new_dpi = (wparam & 0xffff) as i32;
+                    ui::set_dpi(new_dpi);
+                    ui::apply_font_to_children(hwnd);
+                    ui::apply_layout(hwnd);
+                    if let Some(rect) = unsafe { (lparam as *mut RECT).as_mut() } {
+                        unsafe { SetWindowPos(hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+                    }
+                    state.layout_position_page(state.page == Page::Position);
+                    state.preview.repaint();
+                }
                 WM_SIZE if state.page == Page::Position && wparam != SIZE_MINIMIZED as usize => {
                     state.layout_position_page(true);
                 }
@@ -1082,6 +1167,18 @@ pub(super) fn set_text(hwnd: HWND, text: &str) {
 
 fn message_box(owner: HWND, text: &str) {
     unsafe { MessageBoxW(owner, wide(text).as_ptr(), TITLE, MB_OK | MB_ICONERROR) };
+}
+
+/// 询问框：用户点「是」才继续。
+fn confirm(owner: HWND, text: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            owner,
+            wide(text).as_ptr(),
+            TITLE,
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
 }
 
 pub fn show_error(error: &str) {

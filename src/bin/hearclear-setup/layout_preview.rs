@@ -1,4 +1,7 @@
-use super::window::{control, set_text};
+use super::{
+    ui,
+    window::{control, set_text},
+};
 use hearclear::{
     hud_layout::{
         footprint, scale_after_drag, wrap_after_drag, HudLayout, HudPanel, Module,
@@ -145,7 +148,8 @@ impl LayoutPreview {
 
     pub fn resize(&self, [width, height]: [i32; 2]) {
         self.state.borrow_mut().canvas = [width, height];
-        unsafe { MoveWindow(self.hwnd, 20, 106, width, height, 1) };
+        let [w, h] = ui::scale_size([width, height]);
+        unsafe { MoveWindow(self.hwnd, ui::scale(20), ui::scale(106), w, h, 1) };
     }
 
     pub fn apply_layout(&self, styles: &mut SubtitleStyles) {
@@ -158,6 +162,11 @@ impl LayoutPreview {
             block.scale = draft.scale;
             block.wrap_width = draft.wrap_width;
         }
+    }
+
+    /// DPI 变化后重画一遍（字体和映射都变了）。
+    pub fn repaint(&self) {
+        redraw(self.hwnd);
     }
 
     pub fn reset(&self) {
@@ -441,7 +450,7 @@ impl State {
             }
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, 0x00f6f4ed);
-            let font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+            let font = SelectObject(dc, ui::design_font());
             for module in self.order() {
                 let area = rect(self.bounds(module));
                 FrameRect(
@@ -515,7 +524,11 @@ fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
 }
 
 fn point(lparam: LPARAM) -> [i32; 2] {
-    [(lparam as i16).into(), ((lparam >> 16) as i16).into()]
+    // 鼠标坐标是客户区像素，换回设计稿单位再和画布比对。
+    [
+        ui::unscale((lparam as i16).into()),
+        ui::unscale(((lparam >> 16) as i16).into()),
+    ]
 }
 
 unsafe extern "system" fn window_proc(
@@ -537,13 +550,19 @@ unsafe extern "system" fn window_proc(
             let dc = unsafe { BeginPaint(hwnd, &mut painting) };
             if let Ok(mut state) = state.try_borrow_mut() {
                 let [w, h] = state.canvas;
+                // 画布是设计稿单位，位图按屏幕像素建，绘制时用各向异性映射放大，
+                // 这样文字和边框都是按目标分辨率画的，不会被位图拉伸糊掉。
+                let [dw, dh] = ui::scale_size([w, h]);
                 let buffer = unsafe { CreateCompatibleDC(dc) };
-                let bitmap = unsafe { CreateCompatibleBitmap(dc, w, h) };
+                let bitmap = unsafe { CreateCompatibleBitmap(dc, dw, dh) };
                 if buffer != 0 && bitmap != 0 {
                     unsafe {
                         let old = SelectObject(buffer, bitmap);
+                        SetMapMode(buffer, MM_ANISOTROPIC);
+                        SetWindowExtEx(buffer, w, h, std::ptr::null_mut());
+                        SetViewportExtEx(buffer, dw, dh, std::ptr::null_mut());
                         state.paint(buffer);
-                        BitBlt(dc, 0, 0, w, h, buffer, 0, 0, SRCCOPY);
+                        BitBlt(dc, 0, 0, dw, dh, buffer, 0, 0, SRCCOPY);
                         SelectObject(buffer, old);
                     }
                 } else {
