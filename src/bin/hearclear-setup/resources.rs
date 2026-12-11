@@ -38,14 +38,19 @@ const NPC_FILES: [&str; 8] = [
 ];
 
 #[cfg(windows)]
-const POLICE_PACKED: [&str; 10] = [
-    ".distribution/police/unified.postings.index.json",
-    ".distribution/police/unified.subtitles.zh-Hans.sqlite.zst",
-    ".distribution/police/unified.track-postings.delta.zlib",
-    ".distribution/police/unified.track-postings.index.json",
-    ".distribution/police/unified.track-postings.offsets.npy",
-    ".distribution/police/unified.tracks.sqlite.zst",
-    ".distribution/police/police-metadata.sqlite.zst",
+/// 上游四个前缀装的是同一份警频库，文件名只差公共前缀
+/// （`prepare_resources.PREFIXES`）。`{stem}` 在实际安装时替换成包里真正的那个。
+#[cfg(windows)]
+const POLICE_STEMS: [&str; 4] = ["unified", "dispatch", "officers", "supplement"];
+
+#[cfg(windows)]
+const POLICE_PACKED: [&str; 9] = [
+    ".distribution/police/{stem}.postings.index.json",
+    ".distribution/police/{stem}.subtitles.zh-Hans.sqlite.zst",
+    ".distribution/police/{stem}.track-postings.delta.zlib",
+    ".distribution/police/{stem}.track-postings.index.json",
+    ".distribution/police/{stem}.track-postings.offsets.npy",
+    ".distribution/police/{stem}.tracks.sqlite.zst",
     ".distribution/resources.json",
     ".distribution/recipe.json",
     "prepare-needed.txt",
@@ -53,31 +58,31 @@ const POLICE_PACKED: [&str; 10] = [
 
 #[cfg(windows)]
 const POLICE_CORE: [&str; 4] = [
-    "police/unified.dct.entries.npy",
-    "police/unified.dct.packets.bin",
-    "police/unified.dct.templates.json",
-    "police/unified.engine.json",
+    "police/{stem}.dct.entries.npy",
+    "police/{stem}.dct.packets.bin",
+    "police/{stem}.dct.templates.json",
+    "police/{stem}.engine.json",
 ];
 
 #[cfg(windows)]
 const POLICE_EXPANDED: [&str; 7] = [
-    "police/unified.tracks.sqlite",
-    "police/unified.subtitles.zh-Hans.sqlite",
+    "police/{stem}.tracks.sqlite",
+    "police/{stem}.subtitles.zh-Hans.sqlite",
     "police/police-metadata.sqlite",
-    "police/unified.postings.index.json",
-    "police/unified.postings.counts.npy",
-    "police/unified.postings.offsets.npy",
-    "police/unified.postings.packed.npy",
+    "police/{stem}.postings.index.json",
+    "police/{stem}.postings.counts.npy",
+    "police/{stem}.postings.offsets.npy",
+    "police/{stem}.postings.packed.npy",
 ];
 
 #[cfg(windows)]
 const POLICE_OPTIONAL: [&str; 7] = [
-    "police/unified.spectral.entries.npy",
-    "police/unified.spectral.packets.bin",
-    "police/unified.spectral.templates.json",
-    "police/unified.track-postings.index.json",
-    "police/unified.track-postings.offsets.npy",
-    "police/unified.track-postings.packed.npy",
+    "police/{stem}.spectral.entries.npy",
+    "police/{stem}.spectral.packets.bin",
+    "police/{stem}.spectral.templates.json",
+    "police/{stem}.track-postings.index.json",
+    "police/{stem}.track-postings.offsets.npy",
+    "police/{stem}.track-postings.packed.npy",
     "police/police-reset-audio.sqlite",
 ];
 
@@ -341,8 +346,13 @@ fn extract(
     let target = ready.join(name);
     let entry = zip.by_name(&format!("GameSub/{name}"))?;
     // Resume: a retry after a cancelled run finds the files already written.
-    // A complete file is the same size the archive declares, so it is skipped.
-    if fs::metadata(&target).is_ok_and(|info| info.len() == entry.size()) {
+    // Upstream compares size *and* sha256 before trusting an existing output
+    // (`prepare_resources.py:210-215`); a cancelled write can leave the right
+    // length, so the archive's CRC32 decides here.
+    let expected_crc = entry.crc32();
+    if fs::metadata(&target).is_ok_and(|info| info.len() == entry.size())
+        && crc32(&target)? == expected_crc
+    {
         return Ok(());
     }
     if let Some(parent) = target.parent() {
@@ -367,6 +377,8 @@ fn install_database(
         return Ok(RadioInstall::Existing);
     }
     let parent = managed_path(root, channel);
+    #[cfg(windows)]
+    reject_reparse(&parent)?;
     let stage = Stage::new(&parent, version)?;
     let ready = stage.ready();
     fs::create_dir_all(&ready)?;
@@ -458,26 +470,32 @@ fn install_police(
     cancel: &AtomicBool,
     status: &impl Fn(String),
 ) -> Result<serde_json::Value> {
+    let stem = police_stem(zip);
+    let path = |template: &str| template.replace("{stem}", stem);
     let packed = zip
         .file_names()
         .any(|name| name == "GameSub/prepare-needed.txt");
-    for name in POLICE_CORE.into_iter().chain(
-        if packed {
-            &POLICE_PACKED[..]
-        } else {
-            &POLICE_EXPANDED[..]
-        }
+    let listed = if packed {
+        &POLICE_PACKED[..]
+    } else {
+        &POLICE_EXPANDED[..]
+    };
+    let names: Vec<String> = POLICE_CORE
         .iter()
-        .copied(),
-    ) {
+        .copied()
+        .chain(listed.iter().copied())
+        .map(path)
+        .collect();
+    for name in &names {
         extract(zip, ready, name, cancel)?;
     }
-    for name in POLICE_OPTIONAL {
+    for template in POLICE_OPTIONAL {
+        let name = path(template);
         if zip
             .file_names()
-            .any(|path| path == format!("GameSub/{name}"))
+            .any(|candidate| candidate == format!("GameSub/{name}"))
         {
-            extract(zip, ready, name, cancel)?;
+            extract(zip, ready, &name, cancel)?;
         }
     }
     if packed {
@@ -490,23 +508,39 @@ fn install_police(
     let mut entry = serde_json::json!({
         "id": "police_unified",
         "backend": "police_unified",
-        "database": "police/unified.tracks.sqlite",
-        "index": "police/unified.postings.index.json",
-        "templates": "police/unified.dct.templates.json",
+        "database": path("police/{stem}.tracks.sqlite"),
+        "index": path("police/{stem}.postings.index.json"),
+        "templates": path("police/{stem}.dct.templates.json"),
         "police_metadata": "police/police-metadata.sqlite",
-        "config": "police/unified.engine.json",
-        "subtitles": {"default": "police/unified.subtitles.zh-Hans.sqlite"}
+        "config": path("police/{stem}.engine.json"),
+        "subtitles": {"default": path("police/{stem}.subtitles.zh-Hans.sqlite")}
     });
-    if ready.join("police/unified.spectral.templates.json").is_file() {
-        entry["spectral_templates"] = "police/unified.spectral.templates.json".into();
+    let spectral = path("police/{stem}.spectral.templates.json");
+    if ready.join(&spectral).is_file() {
+        entry["spectral_templates"] = spectral.into();
     }
-    if ready.join("police/unified.track-postings.index.json").is_file() {
-        entry["track_index"] = "police/unified.track-postings.index.json".into();
+    let tracks = path("police/{stem}.track-postings.index.json");
+    if ready.join(&tracks).is_file() {
+        entry["track_index"] = tracks.into();
     }
     if ready.join("police/police-reset-audio.sqlite").is_file() {
         entry["police_reset_audio"] = "police/police-reset-audio.sqlite".into();
     }
     Ok(entry)
+}
+
+/// 包里真正的警频前缀。上游四种命名装的是同一份库，先认 `unified`，都没有才退回。
+#[cfg(windows)]
+fn police_stem(zip: &mut ZipArchive<File>) -> &'static str {
+    for stem in POLICE_STEMS {
+        for suffix in [".tracks.sqlite", ".tracks.sqlite.zst", ".engine.json"] {
+            let probe = format!("GameSub/police/{stem}{suffix}");
+            if zip.file_names().any(|name| name == probe) {
+                return stem;
+            }
+        }
+    }
+    "unified"
 }
 
 #[cfg(windows)]
@@ -540,6 +574,37 @@ fn sha256(path: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> Resu
         }
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// 已有产出按内容而不是按长度确认，避免把上次取消留下的半截文件当成完整文件。
+fn crc32(path: &Path) -> Result<u32> {
+    let mut file = File::open(path)?;
+    let mut hasher = flate2::Crc::new();
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let size = file.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        hasher.update(&buffer[..size]);
+    }
+    Ok(hasher.sum())
+}
+
+/// 上游拒绝安装路径上的 symlink/junction（`prepare_resources.plain`）：
+/// 一个指向别处的目录会把资源写到玩家预期之外的位置。
+#[cfg(windows)]
+fn reject_reparse(path: &Path) -> Result<()> {
+    let mut current = Some(path);
+    while let Some(probe) = current {
+        if let Ok(meta) = fs::symlink_metadata(probe) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("资源目录是链接，拒绝写入：{}", probe.display()).into());
+            }
+        }
+        current = probe.parent();
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

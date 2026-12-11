@@ -2249,6 +2249,9 @@ struct NpcQuality {
 /// 整句被拒，表现为「有声但不出字幕」。
 const NPC_MIN_VOTES: usize = 4;
 
+/// 警频候选的支持跨度下限，与上游流式准入一致（`stream_provider.py:145`）。
+const POLICE_MINIMUM_SUPPORT: f64 = 0.5;
+
 impl NpcQuality {
     fn accepted(&self) -> bool {
         self.hashes >= 6
@@ -3525,11 +3528,21 @@ impl Radio {
                     }
                 }
             }
-            if fresh.len() < 2 || f64::from(last - first) * frame < 0.22 {
+            // Upstream's streaming gate keeps a candidate only when at least
+            // two hashes land in the freshly captured tail and the support
+            // spans half a second (`stream_provider.py:145`). A police line is
+            // short, so the shorter span would let a two-hash coincidence in
+            // 0.2 s go to the expensive DCT check, which then has to say no.
+            let span = f64::from(last - first) * frame;
+            let minimum_span = if self.channel == Channel::Police {
+                POLICE_MINIMUM_SUPPORT
+            } else {
+                0.22
+            };
+            if fresh.len() < 2 || span < minimum_span {
                 continue;
             }
             if matches!(self.channel, Channel::Radio | Channel::Music) {
-                let span = f64::from(last - first) * frame;
                 if span >= 0.5 {
                     let mid = (first + last) / 2;
                     let mut early = HashSet::new();

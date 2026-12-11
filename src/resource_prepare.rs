@@ -19,13 +19,15 @@ use std::{
 };
 
 const TRACK_BLOCK: usize = 256;
-const PREFIX: &str = "police/unified.";
-const HASH_BITS: u32 = 20;
-const SQLITES: [&str; 3] = [
-    "police/unified.tracks.sqlite",
-    "police/unified.subtitles.zh-Hans.sqlite",
-    "police/police-metadata.sqlite",
+/// 上游允许这四个前缀装同一份警频库（`prepare_resources.PREFIXES`）；文件内容
+/// 一样，只有公共前缀不同。`npc/` 由 NPC 包自己处理，这里只认警频。
+const PREFIXES: [&str; 4] = [
+    "police/unified.",
+    "police/dispatch.",
+    "police/officers.",
+    "police/supplement.",
 ];
+const HASH_BITS: u32 = 20;
 const POSTINGS: [&str; 7] = [
     "track-postings.index.json",
     "track-postings.offsets.npy",
@@ -83,23 +85,35 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
         return Err("Police preparation recipe checksum differs".into());
     }
     let recipe: Recipe = serde_json::from_slice(&raw)?;
+    // 包自己声明用哪个前缀；未知前缀直接拒绝，不猜。
+    let prefix = recipe
+        .postings
+        .keys()
+        .find(|key| PREFIXES.contains(&key.as_str()))
+        .cloned()
+        .ok_or("Police index recipe is missing")?;
     let postings = recipe
         .postings
-        .get(PREFIX)
+        .get(&prefix)
         .ok_or("Police index recipe is missing")?;
+    let sqlites = [
+        format!("{prefix}tracks.sqlite"),
+        format!("{prefix}subtitles.zh-Hans.sqlite"),
+        "police/police-metadata.sqlite".to_string(),
+    ];
+    // 同一个配方可以同时列 npc/ 之类别的库，这里只要求警频那一套齐全。
     if recipe.version != 1
         || recipe.block_tracks != TRACK_BLOCK
-        || recipe.postings.len() != 1
-        || recipe.sqlite.len() != SQLITES.len()
         || postings.files.len() != POSTINGS.len()
         || POSTINGS
             .iter()
             .any(|name| !postings.files.contains_key(*name))
+        || sqlites.iter().any(|name| !recipe.sqlite.contains_key(name))
     {
         return Err("Unsupported police distribution recipe".into());
     }
 
-    for name in SQLITES {
+    for name in &sqlites {
         status(format!(
             "正在还原警频数据库 · {}",
             name.rsplit('/').next().unwrap_or(name)
@@ -123,16 +137,16 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
 
     status("正在重建警频音频指纹索引…".into());
     for name in [POSTINGS[0], POSTINGS[1], POSTINGS[3]] {
-        let path = payload.join(format!("{PREFIX}{name}"));
+        let path = payload.join(format!("{prefix}{name}"));
         verify_file(&path, &postings.files[name], cancel)?;
-        fs::copy(path, root.join(format!("{PREFIX}{name}")))?;
+        fs::copy(path, root.join(format!("{prefix}{name}")))?;
     }
-    let blob = payload.join(format!("{PREFIX}track-postings.delta.zlib"));
+    let blob = payload.join(format!("{prefix}track-postings.delta.zlib"));
     verify_file(&blob, &postings.blob, cancel)?;
-    rebuild_indexes(root, &blob, cancel)?;
+    rebuild_indexes(root, &blob, &prefix, cancel)?;
     for name in [POSTINGS[2], POSTINGS[4], POSTINGS[5], POSTINGS[6]] {
         verify_file(
-            &root.join(format!("{PREFIX}{name}")),
+            &root.join(format!("{prefix}{name}")),
             &postings.files[name],
             cancel,
         )?;
@@ -142,9 +156,14 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
     Ok(())
 }
 
-fn rebuild_indexes(root: &Path, blob: &Path, cancel: &AtomicBool) -> Result<()> {
-    let meta: CandidateMeta = read_json(&root.join(format!("{PREFIX}{}", POSTINGS[3])))?;
-    let offsets = Npy::open(&root.join(format!("{PREFIX}{}", POSTINGS[1])), &[4])?;
+fn rebuild_indexes(
+    root: &Path,
+    blob: &Path,
+    prefix: &str,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let meta: CandidateMeta = read_json(&root.join(format!("{prefix}{}", POSTINGS[3])))?;
+    let offsets = Npy::open(&root.join(format!("{prefix}{}", POSTINGS[1])), &[4])?;
     let len = usize::try_from(offsets.len)?;
     let offsets = offsets.read_all(len)?;
     if !(1..=12).contains(&meta.frame_bits)
@@ -157,7 +176,7 @@ fn rebuild_indexes(root: &Path, blob: &Path, cancel: &AtomicBool) -> Result<()> 
     {
         return Err("Invalid police track offsets".into());
     }
-    let track_path = root.join(format!("{PREFIX}{}", POSTINGS[2]));
+    let track_path = root.join(format!("{prefix}{}", POSTINGS[2]));
     let mut track = BufWriter::new(File::create(&track_path)?);
     let track_header = write_header(&mut track, 4, meta.source_rows)?;
     let mut counts = vec![0u32; HASHES];
@@ -232,13 +251,13 @@ fn rebuild_indexes(root: &Path, blob: &Path, cancel: &AtomicBool) -> Result<()> 
         8
     };
     write_values(
-        &root.join(format!("{PREFIX}{}", POSTINGS[4])),
+        &root.join(format!("{prefix}{}", POSTINGS[4])),
         count_width,
         counts.len(),
         counts.iter().map(|&n| u64::from(n)),
     )?;
     write_values(
-        &root.join(format!("{PREFIX}{}", POSTINGS[5])),
+        &root.join(format!("{prefix}{}", POSTINGS[5])),
         offset_width,
         candidate_offsets.len(),
         candidate_offsets.iter().map(|&n| n as u64),
@@ -249,7 +268,7 @@ fn rebuild_indexes(root: &Path, blob: &Path, cancel: &AtomicBool) -> Result<()> 
         .create_new(true)
         .read(true)
         .write(true)
-        .open(root.join(format!("{PREFIX}{}", POSTINGS[6])))?;
+        .open(root.join(format!("{prefix}{}", POSTINGS[6])))?;
     let candidate_header = write_header(&mut candidate_file, 4, meta.stored_rows)?;
     let data_bytes = meta
         .stored_rows

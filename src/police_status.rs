@@ -543,7 +543,50 @@ impl Report {
                 }
             }
         }
+        report.apply_speech_refs(annotation);
         Some(report)
+    }
+
+    /// 有些台词本身就是「我们看得见他」，只是被标成纯字幕。上游按审阅引用
+    /// 逐句补目视、补「已知外貌 · 有过接触」（`police_semantics.py:108-113`）。
+    fn apply_speech_refs(&mut self, annotation: &Value) {
+        let refs: BTreeSet<&str> = annotation["review_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|reference| reference.starts_with("speech:"))
+            .collect();
+        if refs.is_empty()
+            || !matches!(
+                annotation["ui_relevance"].as_str(),
+                Some("update" | "caption_only")
+            )
+        {
+            return;
+        }
+        let within = |group: &[&str]| refs.iter().all(|reference| group.contains(reference));
+        // 同一句里明说「看不见」时，补目视会把这句话的意思反过来。
+        let lost = self.facts.iter().any(|fact| {
+            fact.target == "visual" && fact.values.get("state").map(String::as_str) == Some("lost")
+        });
+        if within(&VISIBLE_FOLLOWING) && !lost {
+            let mut values = vec![("state", "visual")];
+            if within(&PERSON_FOLLOWING) {
+                values.push(("targetKind", "person"));
+            }
+            self.facts.push(synthesized("visual", &values));
+        }
+        if within(&PERSON_CONTACT) {
+            self.facts.push(synthesized(
+                "appearance",
+                &[
+                    ("subjectId", "unattributed"),
+                    ("known", "true"),
+                    ("knowledgeKind", "person_contact"),
+                ],
+            ));
+        }
     }
 
     fn native_facts(&mut self, rules: &BTreeSet<&str>, confirmed: &Value) {
@@ -1191,6 +1234,42 @@ const NON_SUPPORT_UNITS: [&str; 4] = ["警力", "急救", "消防", "增援"];
 const MELEE_RULES: [&str; 10] = [
     "2fc5c9b8", "51c895a1", "73ec6e80", "59e083fc", "6a9e92d1", "7311ddbc", "8c5aee90", "9a388664",
     "c99bcd0c", "e76fb975",
+];
+
+/// 审阅过的台词引用：句子本身就在说「我们在跟着他」，只是被标成纯字幕。
+/// 上游按这几组引用补事实（`police_semantics.py:13-22,108-113`）。
+const PERSON_FOLLOWING: [&str; 4] = [
+    "speech:035162",
+    "speech:030177",
+    "speech:030470",
+    "speech:030807",
+];
+const VISIBLE_FOLLOWING: [&str; 5] = [
+    "speech:035162",
+    "speech:030177",
+    "speech:030470",
+    "speech:030807",
+    "speech:002158",
+];
+const PERSON_CONTACT: [&str; 18] = [
+    "speech:000459",
+    "speech:003655",
+    "speech:005031",
+    "speech:005676",
+    "speech:015124",
+    "speech:019944",
+    "speech:021104",
+    "speech:022847",
+    "speech:023591",
+    "speech:029471",
+    "speech:029476",
+    "speech:029485",
+    "speech:029490",
+    "speech:029496",
+    "speech:032841",
+    "speech:032854",
+    "speech:032860",
+    "speech:021105",
 ];
 
 /// Upstream's "suspect got into another car" commentary rule
@@ -6394,6 +6473,68 @@ mod tests {
             .map(|card| card.fields.iter().map(|field| field.value.clone()).collect())
             .unwrap_or_default();
         assert!(!text.iter().any(|line| line.contains("路障")), "{text:?}");
+    }
+
+
+    /// 「他一直在跟着我们」这类台词被标成纯字幕，但句子本身说明警员看得见他。
+    #[test]
+    fn a_following_line_marked_caption_only_still_puts_eyes_on_the_suspect() {
+        let document = json!({
+            "category": "dispatch_central",
+            "ui_annotation": {
+                "review_status": "accepted",
+                "review_policy": "single_agent",
+                "reviewers": ["reviewer"],
+                "ui_relevance": "caption_only",
+                "review_refs": ["speech:002158"],
+                "effects": []
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(11.0).expect("card");
+        assert_eq!(card.heading, "警方发现目标");
+    }
+
+    /// 「他刚才一直缠着我们」是接触，不是目击：点亮的是已知外貌。
+    #[test]
+    fn a_contact_line_lights_the_known_appearance_badge() {
+        let document = json!({
+            "category": "dispatch_central",
+            "ui_annotation": {
+                "review_status": "accepted",
+                "review_policy": "single_agent",
+                "reviewers": ["reviewer"],
+                "ui_relevance": "update",
+                "review_refs": ["speech:000459"],
+                "effects": [{"target":"location","values":{"place":"北桥"}}]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(11.0).expect("card");
+        let text: Vec<&str> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        assert!(text.iter().any(|line| line.contains("已知外貌")), "{text:?}");
+    }
+
+    /// 同一句明说「看不见」时不能再补目视，否则卡片会反过来说「发现了」。
+    #[test]
+    fn a_following_line_that_also_says_lost_is_left_alone() {
+        let document = json!({
+            "category": "dispatch_central",
+            "ui_annotation": {
+                "review_status": "accepted",
+                "review_policy": "single_agent",
+                "reviewers": ["reviewer"],
+                "ui_relevance": "update",
+                "review_refs": ["speech:002158"],
+                "effects": [{"target":"visual","values":{"state":"lost"}}]
+            }
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(11.0).expect("card");
+        assert_ne!(card.heading, "警方发现目标");
     }
 
 }
