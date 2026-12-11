@@ -260,13 +260,17 @@ impl Capture {
             return Err("Process loopback returned no audio client".into());
         }
 
+        // 32 bit 浮点（WAVE_FORMAT_IEEE_FLOAT）而不是 16 bit 整数。指纹的 whitening
+        // 对电平的细微差异敏感，16 bit 量化会把微弱的警频/远处路人抹掉；浮点省掉
+        // 这一层量化，也让「只在一侧」的语音保留完整动态范围。AUTOCONVERTPCM 由
+        // Windows 负责把游戏的混音格式转成 2ch/float32/44.1k。
         let format = WAVEFORMATEX {
-            wFormatTag: 1,
+            wFormatTag: 3,
             nChannels: 2,
             nSamplesPerSec: RATE,
-            nAvgBytesPerSec: RATE * 4,
-            nBlockAlign: 4,
-            wBitsPerSample: 16,
+            nAvgBytesPerSec: RATE * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
             cbSize: 0,
         };
         // IAudioClient methods in SDK vtable order.
@@ -382,20 +386,21 @@ impl Capture {
             right_channel.resize(frames as usize, 0.0);
         } else {
             // WASAPI owns this buffer until ReleaseBuffer on this same thread.
-            let bytes = unsafe { std::slice::from_raw_parts(data, frames as usize * 4) };
-            for frame in bytes.as_chunks::<4>().0 {
-                let left = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
-                let right = i32::from(i16::from_le_bytes([frame[2], frame[3]]));
+            // 32 bit float × 2 channels → 8 bytes per frame.
+            let bytes = unsafe { std::slice::from_raw_parts(data, frames as usize * 8) };
+            for frame in bytes.as_chunks::<8>().0 {
+                let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+                let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
                 // A voice on one side stays intact. Similar sides stay averaged.
                 //
                 // The dominant side keeps its **sign**: an earlier version took
                 // the absolute value here and flattened the waveform to a
                 // half-wave, which no longer lines up with the signed
                 // reference fingerprints and cost us most of the hits.
-                let mixed = crate::downmix::mix_stereo(left, right);
+                let mixed = crate::downmix::mix_stereo_f32(left, right);
                 samples.push(mixed);
-                left_channel.push(left as f32 / 32_768.0);
-                right_channel.push(right as f32 / 32_768.0);
+                left_channel.push(left);
+                right_channel.push(right);
             }
         }
         check(

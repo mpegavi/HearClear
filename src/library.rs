@@ -527,6 +527,15 @@ impl Library {
         Ok(row.step()? && podcast_metadata(&row.text(0)))
     }
 
+    /// Tracks that share one acoustic source with `track` (empty when there is
+    /// no conversation catalog or no alias). Used for the NPC text-consensus gate.
+    pub fn acoustic_group(&self, track: i64) -> Vec<i64> {
+        match &self.conversation {
+            Some(catalog) => catalog.acoustic_group(track),
+            None => Vec::new(),
+        }
+    }
+
     pub fn aliases(&self, audio_id: &str) -> Result<Vec<String>> {
         let mut ids = vec![audio_id.to_string()];
         if self.police_aliases {

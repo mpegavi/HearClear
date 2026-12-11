@@ -305,6 +305,8 @@ const JOINT_RESEMBLANCE: f64 = 0.8;
 const JOINT_CORRELATION: f64 = 0.28;
 const JOINT_IMPROVEMENT: f64 = 0.05;
 const JOINT_EXPLAINED: f64 = 0.3;
+/// 支持块必须落在窗口结束前的这么多秒内，否则只是「以前重叠过」。
+const JOINT_FRESH: f64 = 0.6;
 
 fn dot_product(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
@@ -368,7 +370,14 @@ pub fn two_sources(
             if det.abs() < 1e-12 {
                 return false;
             }
-            gains = Some(((zx * yy - zy * xy) / det, (zy * xx - zx * xy) / det));
+            let (g1, g2) = ((zx * yy - zy * xy) / det, (zy * xx - zx * xy) / det);
+            // 反相参考拟合出来的增益会翻号：那说明它其实是同一声源被反相，
+            // 不是独立的第二个源（上游 _joint 的 g*polarity>0 同义）。
+            if g1 * zx <= 0.0 || g2 * zy <= 0.0 {
+                gains = None;
+                continue;
+            }
+            gains = Some((g1, g2));
             last = index;
             continue;
         };
@@ -404,7 +413,9 @@ pub fn two_sources(
         }
         held += 1;
         last = index;
-        if held >= 2 {
+        let block_end = begin + (index + 1) * JOINT_BLOCK;
+        let fresh = query.len().saturating_sub(block_end) <= (RATE as f64 * JOINT_FRESH) as usize;
+        if held >= 2 && fresh {
             return true;
         }
     }

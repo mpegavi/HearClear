@@ -113,6 +113,27 @@ impl Catalog {
     ///
     /// `None` means the catalog does not name a single reply: a same-speaker
     /// follow-up, or two topics that disagree about what comes next.
+    /// Every track that shares one acoustic source with `track`.
+    ///
+    /// The catalog lets a line reuse another clip's audio with different text
+    /// (`acoustic_id`). Those variants are acoustically identical, so a matcher
+    /// cannot tell them apart — only their text can. This returns the whole
+    /// equivalence class so callers can refuse a match whose sibling variants
+    /// say something different (upstream's `consensus`).
+    pub(crate) fn acoustic_group(&self, track: i64) -> Vec<i64> {
+        let source = *self.acoustic.get(&track).unwrap_or(&track);
+        let mut group: Vec<i64> = self
+            .acoustic
+            .iter()
+            .filter(|(_, mapped)| **mapped == source)
+            .map(|(member, _)| *member)
+            .collect();
+        group.push(source);
+        group.sort_unstable();
+        group.dedup();
+        group
+    }
+
     pub(crate) fn replies(&self, track: i64) -> Option<Vec<i64>> {
         let placements = self.placements.get(&track)?;
         let mut chosen: Option<Vec<i64>> = None;
@@ -261,5 +282,22 @@ mod tests {
             &["setup", "answer-a", "answer-b"],
         );
         assert_eq!(catalog.replies(0), None);
+    }
+
+    #[test]
+    fn acoustic_group_collects_variants_that_share_one_source() {
+        let document = json!({
+            "version": 1,
+            "clips": {
+                "base": {"acoustic_id": "base", "context": "greet", "voice": "ann"},
+                "variant": {"acoustic_id": "base", "context": "greet", "voice": "ann"},
+                "other": {"acoustic_id": "other", "context": "greet", "voice": "bob"}
+            },
+            "topics": []
+        });
+        let catalog = load(document, &["base", "variant", "other"]);
+        assert_eq!(catalog.acoustic_group(0), vec![0, 1]);
+        assert_eq!(catalog.acoustic_group(1), vec![0, 1]);
+        assert_eq!(catalog.acoustic_group(2), vec![2]);
     }
 }

@@ -22,6 +22,27 @@ const DOMINANT_LEVEL: i32 = 1_000;
 /// 一侧压过另一侧多少倍才算「压过」。
 const DOMINANT_RATIO: i32 = 4;
 
+/// 32 bit 浮点采样下的同一门限（-1.0..=1.0 归一化后）。
+const DOMINANT_LEVEL_F32: f32 = DOMINANT_LEVEL as f32 / 32_768.0;
+
+/// 浮点立体声下混（采集层已经拿到 float32 时用这一条，少一次量化）。
+///
+/// 判据和 [`mix_stereo`] 完全一致，只是输入是归一化浮点：一侧明显压过另一侧
+/// 时整条取响的那一侧（保留符号），两侧接近时取平均。
+pub fn mix_stereo_f32(left: f32, right: f32) -> f32 {
+    let louder = left.abs().max(right.abs());
+    let quieter = left.abs().min(right.abs());
+    if louder > DOMINANT_LEVEL_F32 && louder > quieter * DOMINANT_RATIO as f32 {
+        if left.abs() >= right.abs() {
+            left
+        } else {
+            right
+        }
+    } else {
+        (left + right) * 0.5
+    }
+}
+
 /// 把一帧立体声样本下混成单声道。
 ///
 /// `left` / `right` 是 16 bit 采样的**有符号**整数值，返回 -1.0..=1.0 的浮点。
@@ -82,5 +103,16 @@ mod tests {
         // 幅度门限以下不拆侧，免得把量化噪声放大。
         let mixed = mix_stereo(100, 900);
         assert!((mixed - 500 as f32 / 32_768.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn float_mix_matches_the_integer_dominant_rule() {
+        // 一侧压过 4 倍：取响侧原值（含符号）。
+        assert!((mix_stereo_f32(0.003, 0.6) - 0.6).abs() < 1e-6);
+        assert!(mix_stereo_f32(0.003, -0.6) < 0.0);
+        // 两侧接近：取平均。
+        assert!((mix_stereo_f32(0.5, 0.2) - 0.35).abs() < 1e-6);
+        // 门限以下不拆侧，避免放大噪声。
+        assert!((mix_stereo_f32(0.001, 0.02) - 0.0105).abs() < 1e-6);
     }
 }

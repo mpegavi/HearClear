@@ -152,6 +152,8 @@ pub(crate) fn reading_seconds(caption: &crate::radio::Caption) -> f64 {
     let chars = text.chars().filter(|character| !character.is_whitespace()).count() as f64;
     let reading = (2.5 + chars / 4.0).clamp(4.0, 60.0);
     let voice = (caption.cue.end - caption.cue.start).max(0.0) + 2.0;
+    // 阅读估计和语音长度都封顶到 60 s：单条警频字幕最多停留一分钟，
+    // 防止异常长的 cue 把警频行卡在屏幕上。
     reading.max(voice).min(60.0)
 }
 
