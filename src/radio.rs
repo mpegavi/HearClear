@@ -373,6 +373,9 @@ const TRACK_VOTES: usize = 5;
 const POLICE_PENDING_SECONDS: f64 = 0.75;
 /// 路人还没锁定时，正常查询之间插入探测的间隔。
 const NPC_STARTUP_SECONDS: f64 = 0.125;
+/// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」的本地等价物）。
+/// 只影响未锁定的发现阶段，锁定后仍按正常间隔跟随，CPU 代价有限。
+const POLICE_RETRY_SECONDS: f64 = 0.25;
 
 /// 把测量到的位置轻轻拽向预测。差得太远就返回 `None`，调用方要把它当新的一句。
 fn follow_position(predicted: f64, measured: f64) -> Option<f64> {
@@ -419,6 +422,26 @@ fn startup_locks(votes: usize, runner_up: usize, min_votes: usize) -> bool {
 /// 第几拍是插在正常间隔中间的探测。第 0 拍和刚好走到正常间隔的那一拍都不是。
 fn startup_tick_is_extra(step: u32, startup: f64, interval: f64) -> bool {
     step > 0 && (step as f64) * startup < interval - 1e-6
+}
+
+/// 下一窗的间隔（采样数）。优先级：路人启动探测 > 警频未锁定快查 > 未锁定或待确认 > 正常。
+fn next_gap_frames(
+    npc_startup: usize,
+    police_retry: usize,
+    locked: bool,
+    pending: bool,
+    retry: usize,
+    interval: usize,
+) -> usize {
+    if npc_startup > 0 && !locked {
+        npc_startup
+    } else if police_retry > 0 && !locked {
+        police_retry
+    } else if !locked || pending {
+        retry
+    } else {
+        interval
+    }
 }
 
 /// 救援这一遍的结果，只在它通过门槛时才留下。
@@ -924,11 +947,17 @@ impl Radio {
         } else {
             0
         };
+        let police_retry = if self.channel == Channel::Police {
+            frames(POLICE_RETRY_SECONDS)
+        } else {
+            0
+        };
         Ok(Stream {
             warmup: frames(warmup),
             interval: frames(config.interval),
             retry: frames(retry),
             npc_startup,
+            police_retry,
             regular_queries: 0,
             limit: frames(config.window),
             until_query: frames(warmup),
@@ -4127,6 +4156,19 @@ mod tests {
         assert!(startup_tick_is_extra(3, startup, interval));
         assert!(!startup_tick_is_extra(4, startup, interval));
     }
+
+    #[test]
+    fn police_rechecks_faster_before_locking_and_others_do_not() {
+        // 用「每秒 1000 帧」表达采样数：250ms=250、300ms=300、500ms=500、125ms=125。
+        // 警频未锁定：用 250ms 的快查节奏。
+        assert_eq!(next_gap_frames(0, 250, false, false, 300, 500), 250);
+        // 警频锁定后：回到正常跟随节奏 500ms。
+        assert_eq!(next_gap_frames(0, 250, true, false, 300, 500), 500);
+        // 非警频未锁定：仍是 300ms，不受警频快查影响。
+        assert_eq!(next_gap_frames(0, 0, false, false, 300, 500), 300);
+        // 路人未锁定：125ms 探测优先于一切。
+        assert_eq!(next_gap_frames(125, 0, false, false, 300, 500), 125);
+    }
 }
 
 pub struct Stream {
@@ -4141,6 +4183,8 @@ pub struct Stream {
     retry: usize,
     /// 路人启动探测的采样数。不是路人频道时为 0。
     npc_startup: usize,
+    /// 警频未锁定时更快重查的采样数。不是警频频道时为 0。
+    police_retry: usize,
     /// 距上一次正常查询已经插入了多少次探测。锁定之后清零。
     regular_queries: u32,
     limit: usize,
@@ -4169,13 +4213,14 @@ impl Stream {
 
     /// 下一窗等多久。路人没锁定时用 125 毫秒，好让强命中不必干等半秒。
     fn next_gap(&self) -> usize {
-        if self.npc_startup > 0 && self.radio.locked.is_none() {
-            self.npc_startup
-        } else if self.radio.locked.is_none() || self.radio.pending.is_some() {
-            self.retry
-        } else {
-            self.interval
-        }
+        next_gap_frames(
+            self.npc_startup,
+            self.police_retry,
+            self.radio.locked.is_some(),
+            self.radio.pending.is_some(),
+            self.retry,
+            self.interval,
+        )
     }
 
     /// Push contiguous mono PCM. `end` is the time of the sample after the packet.
