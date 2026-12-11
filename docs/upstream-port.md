@@ -60,10 +60,14 @@
 
 ## 阶段计划
 
-1. **连续 PCM 流**（本轮已落）——`recognition_groups.py:ContinuousPCM` 移植成
+1. **连续 PCM 流**（模块与本轮用例已落，接入留下阶段）——`recognition_groups.py:ContinuousPCM` 移植成
    `src/pcm_stream.rs`：绝对网格上的多相重采样，块长度不影响任何一个输出样本，
    块边界不补零。四个用例钉住「整段送」与「137 样本一块地送」逐位一致、
-   常数信号的接缝不掉、`lag` 有界。
+   常数信号的接缝不掉、`lag` 有界；第五条与 `fingerprint::resample` 对照，
+   稳定段逐样本一致（< 1e-5）。
+   **接入暂缓**：把连续流直接塞进 `Radio::analyze` 之后，`tests/fixture.rs`
+   从「0 个错拍」变成「5 个错拍」——参考侧还是「按录音起点批处理重采样」，
+   查询侧换成连续网格后两侧相位口径不一致。要一并改参考准备（阶段 5）才能接。
 2. **会话层**——上游 `StreamSession` 的源码不在仓库（`gs_stream_native` 闭源），
    按其对外语义重建：`window_seconds` 滚动窗、`min_votes`、`max_candidates`、
    `max_postings`、`vote_budget`、`fresh_ends`、`support_span_seconds`、

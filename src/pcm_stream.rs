@@ -5,6 +5,12 @@
 //! 网格**上的运算：块边界既不能补零、也不能重新起相位，否则同一个字在不同拍里
 //! 会落到不同的频点、算出不同的哈希，投票就永远凑不到一起。
 //!
+//! 采集链路接入是下一阶段的事：把它直接塞进 `analyze` 会让离线基准从 0 个错拍
+//! 变成 5 个（`tests/fixture.rs`），因为参考侧仍是「按录音起点批处理重采样」，
+//! 查询侧一旦换成连续网格，两边的相位口径就不再一致。正确做法是参考准备与
+//! 查询一起换（见 `docs/upstream-port.md` 阶段 2）。
+#![allow(dead_code)]
+
 //! 两条约定（与上游逐字一致）：
 //!
 //! 1. 左侧保留足够的上下文，右侧那段还没到的 FIR 边缘推迟到样本真正到达再算；
@@ -88,6 +94,7 @@ impl ContinuousPcm {
     }
 
     /// 已经推出的目标样本总数（绝对计数，不随内部缓冲增长变化）。
+    #[cfg(test)]
     pub fn emitted(&self) -> i64 {
         self.emitted
     }
@@ -158,6 +165,25 @@ mod tests {
                 "sample {index} differs across chunk boundaries: {a} vs {b}"
             );
         }
+    }
+
+    #[test]
+    fn a_streamed_resample_agrees_with_the_batch_one() {
+        // 与 `fingerprint::resample` 对照：同一条信号，一边整段算、一边分块流式算，
+        // 稳定段里必须一模一样（边缘那几个样本允许差，因为批处理在两头补零）。
+        let input = sine(48_000, 1.0, 1000.0);
+        let batch = crate::fingerprint::resample(&input, 48_000, 11_025);
+        let mut stream = ContinuousPcm::new(48_000, 11_025);
+        let mut streamed = Vec::new();
+        for chunk in input.chunks(997) {
+            streamed.extend(stream.push(chunk));
+        }
+        assert!(streamed.len() > batch.len() - 32, "stream lost samples");
+        let mut worst = 0f32;
+        for index in 8..batch.len().min(streamed.len()) - 8 {
+            worst = worst.max((batch[index] - streamed[index]).abs());
+        }
+        assert!(worst < 1e-5, "streamed resample drifted from batch: {worst}");
     }
 
     #[test]
