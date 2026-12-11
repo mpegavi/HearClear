@@ -1090,6 +1090,102 @@ impl Radio {
         }))
     }
 
+    /// Verify a catalog reply against the audio instead of guessing it.
+    ///
+    /// Upstream `conversation_completion.py:325-341` keeps a context candidate set
+    /// for the next slots and, when the sentence actually sounds, runs a *scoped*
+    /// match over just those clips (`supported = self.scoped.match(...)`, mode
+    /// `context`). HearClear used to only predict the reply from catalog text.
+    /// Here the same audio the bridge gate looks at is verified against the few
+    /// catalog-named replies; exactly one clear hit is a real match, so a noisy
+    /// line the full search misses can still be completed, with no guessing.
+    fn context_match(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+        if self.channel != Channel::Npc {
+            return Ok(None);
+        }
+        // The reply starts where the known line ended; the candidate list is the
+        // catalog's reply set, keyed to one clip per acoustic source.
+        let Some((boundary, replies)) = ({
+            let Some(locked) = self.locked else {
+                return Ok(None);
+            };
+            let Some(catalog) = self.library.conversation.as_ref() else {
+                return Ok(None);
+            };
+            let Some(named) = catalog.replies(locked.track) else {
+                return Ok(None);
+            };
+            let Some(locked_track) = self.library.tracks.get(&locked.track) else {
+                return Ok(None);
+            };
+            let boundary = locked.observed_at - locked.position + locked_track.duration;
+            let mut seen = std::collections::HashSet::new();
+            let replies: Vec<i64> = named
+                .into_iter()
+                .filter(|reply| self.library.tracks.contains_key(reply))
+                .filter(|reply| seen.insert(catalog.acoustic(*reply)))
+                .collect();
+            Some((boundary, replies))
+        }) else {
+            return Ok(None);
+        };
+        let config = self.library.config.clone();
+        let rate = f64::from(config.rate);
+        let duration = samples.len() as f64 / rate;
+        let elapsed = time - boundary;
+        // Only just after the boundary: later, the normal search owns the reply.
+        if !(0.0..=1.0).contains(&elapsed) {
+            return Ok(None);
+        }
+        let frame = HOP as f64 / rate;
+        let center = ((elapsed - duration) / frame).round() as i32;
+        let frames = 1 + samples.len() as i32 / HOP as i32;
+        if frames <= 3 {
+            return Ok(None);
+        }
+        let mut hits = Vec::new();
+        for reply in replies {
+            let Some(rows) = self.library.reference_rows(
+                reply,
+                i64::from(center + 1),
+                i64::from(center + frames - 3),
+            )?
+            else {
+                continue;
+            };
+            let Some((origin, count, end)) =
+                crate::overlap::verify_rows(&self.analyzer, &rows, samples, center)
+            else {
+                continue;
+            };
+            let age = (duration - f64::from(end) * frame).max(0.0);
+            if age <= 0.30_f64.min(config.fresh) && count >= NPC_MIN_VOTES {
+                hits.push((reply, f64::from(origin) * frame + duration));
+            }
+        }
+        // Exactly one reply must explain the sound; two means it is unclear.
+        let [(track, observed)] = hits[..] else {
+            return Ok(None);
+        };
+        let track_duration = self
+            .library
+            .tracks
+            .get(&track)
+            .map(|track| track.duration)
+            .unwrap_or(0.0);
+        if !(0.0..=track_duration).contains(&observed) || !self.npc_text_agrees(track)? {
+            return Ok(None);
+        }
+        Ok(Some(Match {
+            track,
+            position: observed,
+            observed_at: time,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        }))
+    }
+
     /// Predict one short catalog reply in the gap after a known line ends.
     ///
     /// The catalog must name the reply without ambiguity, the known line must
@@ -1301,7 +1397,7 @@ impl Radio {
         // 逻辑处理任意路数，立体声时就是原来的「mid + 左 + 右」。
         let has_side =
             views.len() > 1 && views[1..].iter().any(|view| channels_differ(view, input));
-        let matched = if has_side {
+        let mut matched = if has_side {
             let fingerprint_rate = self.library.config.rate;
             let interval = self.library.config.interval;
             let warmup = self.library.config.warmup;
@@ -1401,7 +1497,12 @@ impl Radio {
             primary.matched
         };
         if matched.is_none() && self.channel == Channel::Npc {
-            self.predict_bridge(&samples, time)?;
+            // 先在候选集里做一次真实匹配（上游 context 模式）；认不出来才退回
+            // 按目录文本预测一句（bridge）。
+            match self.context_match(&samples, time)? {
+                Some(hit) => matched = Some(hit),
+                None => self.predict_bridge(&samples, time)?,
+            }
         }
         // 警频的待确认不能靠第二窗的地标票锁定。库里有波形时，必须用这段新音频复核。
         let matched = self.police_pending_gate(&samples, time, matched)?;
