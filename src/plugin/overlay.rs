@@ -1861,7 +1861,52 @@ struct CardRow {
     section: usize,
     /// 该行的年龄（秒）。用于按新旧做亮度渐隐，与上游 `factExpireSec` 的新旧强调一致。
     age: Option<u32>,
-    value: CardText,
+    body: CardBody,
+}
+
+/// 一行正文：普通文字行，或者一排 chip。
+enum CardBody {
+    Line(CardText),
+    Chips(Vec<CardChip>, i32),
+}
+
+impl CardBody {
+    fn height(&self) -> i32 {
+        match self {
+            Self::Line(value) => value.height,
+            Self::Chips(_, height) => *height,
+        }
+    }
+}
+
+/// 部署段的一个 chip：单位名与阶段，`已到场` 用红底红框标出来。
+///
+/// 尺寸照上游支援 chip 的比例：文字用次要字号，横向内缩半个字号、
+/// 纵向四分之一，chip 之间三分之一字号，一行最多四枚（上游同样封顶四枚，
+/// 多出来的单位留在下一行）。
+struct CardChip {
+    text: Vec<u16>,
+    arrived: bool,
+    width: i32,
+    pad_x: i32,
+    /// 与前一枚举 chip 的间隔；行首为 0。
+    gap: i32,
+}
+
+/// 部署段一行最多画几枚 chip（上游 `GtaSub.cs:4762` 的 `<= 4`）。
+const CARD_CHIP_LIMIT: usize = 4;
+
+/// chip 的紧急度：已到场 → 在途 → 其余。
+fn chip_rank(text: &str) -> u8 {
+    if text.contains("已到场") {
+        0
+    } else if text.contains("在途") {
+        1
+    } else if text.contains("部署") {
+        2
+    } else {
+        3
+    }
 }
 
 struct CardSectionLabel {
@@ -1936,6 +1981,16 @@ impl CardLayout {
             let height = surface.measure(&text, content_width, label_size, true, LEFT | WRAP);
             labels.push(CardSectionLabel { text, height });
             let page_height = page_body - if height == 0 { 0 } else { height + line_gap };
+            if section.chips {
+                rows.extend(chip_rows(
+                    surface,
+                    index,
+                    &section.lines,
+                    content_width,
+                    age_size,
+                ));
+                continue;
+            }
             for line in section.lines {
                 let fragments = CardText::measure_rows(
                     surface,
@@ -1949,7 +2004,7 @@ impl CardLayout {
                 rows.extend(fragments.into_iter().map(|value| CardRow {
                     section: index,
                     age: line.age,
-                    value,
+                    body: CardBody::Line(value),
                 }));
             }
         }
@@ -1994,7 +2049,7 @@ impl CardLayout {
             .rows
             .iter()
             .map(|row| {
-                let height = self.before_row(row.section, previous) + row.value.height;
+                let height = self.before_row(row.section, previous) + row.body.height();
                 previous = Some(row.section);
                 height
             })
@@ -2012,13 +2067,13 @@ impl CardLayout {
         let (mut start, mut used, mut previous) = (0, 0, None);
         for (index, row) in self.rows.iter().enumerate() {
             let before = self.before_row(row.section, previous);
-            let current = before + row.value.height;
+            let current = before + row.body.height();
             let keep_section_together = if previous.is_some_and(|previous| previous != row.section)
             {
                 let body_height = self.rows[index..]
                     .iter()
                     .take_while(|next| next.section == row.section)
-                    .map(|next| next.value.height + self.line_gap)
+                    .map(|next| next.body.height() + self.line_gap)
                     .sum::<i32>()
                     - self.line_gap;
                 body_height + self.before_row(row.section, None) <= capacity
@@ -2029,7 +2084,7 @@ impl CardLayout {
             if index != start && (used + current > capacity || keep_section_together) {
                 pages.push(start..index);
                 start = index;
-                used = self.before_row(row.section, None) + row.value.height;
+                used = self.before_row(row.section, None) + row.body.height();
             } else {
                 used += current;
             }
@@ -2038,6 +2093,57 @@ impl CardLayout {
         pages.push(start..self.rows.len());
         pages
     }
+}
+
+/// 把部署段排成若干排 chip，每排是一条 `CardRow`。
+fn chip_rows(
+    surface: &mut Surface,
+    section: usize,
+    lines: &[crate::police_status::CardLine],
+    content_width: i32,
+    age_size: i32,
+) -> Vec<CardRow> {
+    let size = age_size.max(1);
+    let pad_x = (size / 2).max(2);
+    let pad_y = (size / 4).max(1);
+    let gap = (size / 3).max(2);
+    let height = size + 2 * pad_y;
+    let mut rows = Vec::new();
+    let mut current: Vec<CardChip> = Vec::new();
+    let mut used = 0;
+    // 按阶段排：已到场的往前放，在途其次，其余按原序。上游同样按紧急度排序，
+    // 好处是「谁已经在现场」永远落在第一排第一枚。
+    let mut ordered: Vec<&crate::police_status::CardLine> = lines.iter().collect();
+    ordered.sort_by_key(|line| chip_rank(&line.text));
+    for line in ordered.into_iter().take(CARD_CHIP_LIMIT) {
+        let text = encode(&line.text);
+        let width = surface.text_width(&text, size, false) + 2 * pad_x;
+        if !current.is_empty() && used + gap + width > content_width {
+            rows.push(CardRow {
+                section,
+                age: None,
+                body: CardBody::Chips(std::mem::take(&mut current), height),
+            });
+            used = 0;
+        }
+        let start = if current.is_empty() { 0 } else { used + gap };
+        current.push(CardChip {
+            text,
+            arrived: line.text.contains("已到场"),
+            width,
+            pad_x,
+            gap: start - used,
+        });
+        used = start + width;
+    }
+    if !current.is_empty() {
+        rows.push(CardRow {
+            section,
+            age: None,
+            body: CardBody::Chips(current, height),
+        });
+    }
+    rows
 }
 
 fn card_height(surface: &mut Surface, style: HudPanel, card: &PoliceCard) -> i32 {
@@ -2144,7 +2250,7 @@ fn draw_card_dim(
     let mut previous = None;
     for row in &layout.rows[pages[page].clone()] {
         top += layout.before_row(row.section, previous);
-        let end = (top + row.value.height).min(limit);
+        let end = (top + row.body.height()).min(limit);
         if end <= top {
             break;
         }
@@ -2161,14 +2267,48 @@ fn draw_card_dim(
             );
         }
         let fade = row_fade(row.age);
-        row.value.draw(
-            surface,
-            [padding, top, right, end],
-            [style.font_size, style.secondary_size],
-            false,
-            [scale_alpha(body, fade), scale_alpha(meta, fade)],
-            layout.gap,
-        );
+        match &row.body {
+            CardBody::Line(value) => value.draw(
+                surface,
+                [padding, top, right, end],
+                [style.font_size, style.secondary_size],
+                false,
+                [scale_alpha(body, fade), scale_alpha(meta, fade)],
+                layout.gap,
+            ),
+            CardBody::Chips(chips, _) => {
+                let size = style.secondary_size.max(1);
+                let mut x = padding;
+                for chip in chips {
+                    x += chip.gap;
+                    let chip_right = (x + chip.width).min(right);
+                    if chip_right <= x {
+                        break;
+                    }
+                    // 已到场：红底红框；在途/部署中：白 6% 底、白 20% 框。
+                    let (fill, edge, ink) = if chip.arrived {
+                        ([18, 74, 168, 34], [60, 214, 219, 150], [118, 120, 233])
+                    } else {
+                        ([255, 255, 255, 15], [255, 255, 255, 51], [200, 200, 200])
+                    };
+                    surface.fill([x, top, chip_right, end], scale_alpha(fill, dim));
+                    let edge = scale_alpha(edge, dim);
+                    surface.fill([x, top, chip_right, top + 1], edge);
+                    surface.fill([x, end - 1, chip_right, end], edge);
+                    surface.fill([x, top, x + 1, end], edge);
+                    surface.fill([chip_right - 1, top, chip_right, end], edge);
+                    surface.text(
+                        &chip.text,
+                        [x + chip.pad_x, top, chip_right - chip.pad_x, end],
+                        size,
+                        false,
+                        LEFT | SINGLE | MIDDLE,
+                        scale_alpha([ink[0], ink[1], ink[2], 255], dim),
+                    );
+                    x = chip_right;
+                }
+            }
+        }
         previous = Some(row.section);
         top = end;
     }

@@ -132,6 +132,14 @@ enum CardSectionKind<'a> {
 pub(crate) struct CardSection<'a> {
     pub label: &'a str,
     pub lines: Vec<CardLine>,
+    /// 这一段是否该画成一排 chip 而不是普通文字行。
+    ///
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
+    /// 只有部署段是 chip：上游把在场单位画成一排带阶段色的小方块
+    /// （`PoliceChannelOverlay.qml` 的支援 chip，GtaSub `GtaSub.cs:4720` 起
+    /// 照抄），「已到场」还用红底红框标出来。普通文字行做不到这种「一眼看出
+    /// 谁在现场」，所以这一段交给渲染端按 chip 排。
+    pub chips: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -162,6 +170,7 @@ impl Card {
         groups
             .into_iter()
             .map(|(group, fields)| {
+                let chips = group == Deployments;
                 let label = match group {
                     Alert => "警情提醒",
                     Header => "警方行动",
@@ -283,7 +292,11 @@ impl Card {
                         }
                     }
                 }
-                CardSection { label, lines }
+                CardSection {
+                    label,
+                    lines,
+                    chips,
+                }
             })
             .collect()
     }
@@ -3867,6 +3880,35 @@ mod tests {
             .lines
             .iter()
             .any(|line| line.text.contains("持械")));
+    }
+
+    #[test]
+    fn only_the_deployment_section_is_drawn_as_chips() {
+        // 上游把在场单位画成一排带阶段色的小方块（`GtaSub.cs:4720` 起），
+        // 其余段落仍是「标签 + 文字行」。这一段标记让渲染端知道换画法。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
+                {"target":"deployment","values":{"unit":"地面二组","stage":"on_scene"}},
+                {"target":"deployment","values":{"unit":"空中一号","stage":"en_route"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(12.0).unwrap();
+        let sections = card.sections();
+        let chips: Vec<bool> = sections.iter().map(|section| section.chips).collect();
+        assert_eq!(chips.iter().filter(|chip| **chip).count(), 1);
+        let deployment = sections
+            .iter()
+            .find(|section| section.chips)
+            .expect("部署段应该存在");
+        assert_eq!(deployment.label, "警方部署");
+        assert_eq!(deployment.lines.len(), 2);
+        // 「已到场」是渲染端标红底判据，改文案要一起改 `chip_rank`。
+        assert!(deployment.lines.iter().any(|line| line.text.contains("已到场")));
     }
 
     #[test]
