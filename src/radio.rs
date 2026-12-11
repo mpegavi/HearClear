@@ -1998,6 +1998,18 @@ impl Radio {
                 }
             }
         }
+        // 路人是 125 ms 一拍的重查询，锁定后每个窗口都要扫一遍倒排；而「只看本轨」
+        // 也只是把票数限制在本轨，postings 仍然逐 hash 读全量。上游的顺序是先用
+        // 本轨参考行做一次局部对齐（tracker.py 的 expected + _verify_position），
+        // 对得上就按 continuation 续跟，对不上才整库搜。参考行只有这一条录音、
+        // 又是相关性判据（要过背景统计门），换人说话时自然落空，不会硬留旧轨。
+        // 电台/音乐不这么走：它们靠 media_pairs 判断左右是否单边（hides_media），
+        // 跳过 probe 就没有新的左右功率样本，单边门限一旦压下去不会恢复。
+        if self.channel == Channel::Npc && self.locked.is_some() {
+            if let Some(continued) = self.masked(samples, time)? {
+                return Ok(Heard::Found(Some(continued)));
+            }
+        }
         let found = self.discover(samples, time)?;
         if found.is_none() {
             if let Some(continued) = self.masked(samples, time)? {
@@ -2560,9 +2572,16 @@ impl Radio {
         }
         const RESIDUAL_VOTES: usize = 6;
         let frame_seconds = HOP as f64 / rate;
+        // 上游 police_residual 按 canonical_source 排除：同一段声音的其它变体
+        // 不是「第二个人」。不减掉同源变体的话，锁定位置稍有偏差时残差里会留下
+        // 同一句的平移副本，被当成第二个警员报出来（幻影第二路）。
+        let locked_variant = variant_of(&self.library, locked.track);
         let mut best: Option<(i64, usize, i64)> = None;
         for (track, (votes, shift)) in per_track {
             if votes < RESIDUAL_VOTES {
+                continue;
+            }
+            if variant_of(&self.library, track) == locked_variant {
                 continue;
             }
             let Some(info) = self.library.tracks.get(&track) else {
