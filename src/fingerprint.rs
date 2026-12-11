@@ -456,7 +456,7 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 }
 
 /// 把 `from` 降到 `to` 的分数比化成互质的上/下采样因子。
-fn ratio(from: u32, to: u32) -> (u64, u64) {
+pub(crate) fn ratio(from: u32, to: u32) -> (u64, u64) {
     let mut a = from;
     let mut b = to;
     while b != 0 {
@@ -471,7 +471,7 @@ fn ratio(from: u32, to: u32) -> (u64, u64) {
 /// 分数比时各相的抽头和并不相等（Kaiser 窗让它们差千分之几），用一个
 /// 求和区间不对的公共常数会把整段信号压掉近 `up` 倍——48k→11025 实测
 /// 幅度只剩 1/147。逐相归一既去掉这个增益错误，也顺手抹平相间纹波。
-fn filter(from: u32, to: u32) -> std::sync::Arc<Vec<(isize, Vec<f32>)>> {
+pub(crate) fn filter(from: u32, to: u32) -> std::sync::Arc<Vec<(isize, Vec<f32>)>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<Vec<(u32, u32, std::sync::Arc<Vec<(isize, Vec<f32>)>>)>>,
     > = std::sync::OnceLock::new();
