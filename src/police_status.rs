@@ -110,12 +110,21 @@ pub(crate) struct CardSubject {
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// 卡面分区的**上下顺序**就是这个枚举的声明序（`BTreeMap` 按键排序）。
+///
+/// 顺序照上游 `PoliceChannelOverlay.qml` 的卡片主体：`headerRow`（目视/搜索 +
+/// action 标题，`:1747-1810`）→ `mobilityBlock`（`:1961`）→ `locationBlock`
+/// （`:2079`）→ `appearanceBlock`（`:2170`，威胁 chip 与身份 chip 长在它的
+/// 表头里，外观/衣着在下面的 `peopleGrid`）→ 部署行 → tracker（`:1046`）。
+/// 上游没有「警情提醒」这种置顶块，`majorEvent` 是独立于卡片的横幅
+/// （`majorPresence`，`:254`），所以它仍然排在最前。
 enum CardSectionKind<'a> {
     Alert,
+    Header,
     Scene,
-    Police,
     Suspects,
     Subject(&'a CardSubject),
+    Deployments,
     Unassigned,
 }
 
@@ -135,14 +144,15 @@ pub(crate) struct CardLine {
 impl Card {
     pub(crate) fn sections(&self) -> Vec<CardSection<'_>> {
         use CardFieldKind::*;
-        use CardSectionKind::{Alert, Police, Scene, Subject, Unassigned};
+        use CardSectionKind::{Alert, Deployments, Header, Scene, Subject, Unassigned};
 
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for field in &self.fields {
             let group = match (field.kind, field.subject.as_ref()) {
                 (Event, _) | (Threat, None) => Alert,
+                (Phase | Visual | Search, _) => Header,
                 (Location | Mobility | Tracker, _) => Scene,
-                (Phase | Visual | Search | PoliceLocation | Support, _) => Police,
+                (PoliceLocation | Support, _) => Deployments,
                 (_, Some(subject)) => Subject(subject),
                 (Appearance | Clothing, None) => Unassigned,
                 _ => CardSectionKind::Suspects,
@@ -154,8 +164,9 @@ impl Card {
             .map(|(group, fields)| {
                 let label = match group {
                     Alert => "警情提醒",
+                    Header => "警方行动",
                     Scene => "现场线索",
-                    Police => "警方行动",
+                    Deployments => "警方部署",
                     CardSectionKind::Suspects => "嫌疑人",
                     // 嫌疑人姓名折进行首（`嫌疑人 A · …`），不再单占一行标题。
                     Subject(_) => "",
@@ -691,8 +702,8 @@ impl Report {
             }
             // 近战规则就是「他手上有利器」，上游据此点亮确认持械。
             let armed = self.facts.iter().any(|fact| {
-                fact.target == "threat" && fact.values.get("certainty").map(String::as_str)
-                    == Some("confirmed")
+                fact.target == "threat"
+                    && fact.values.get("certainty").map(String::as_str) == Some("confirmed")
             });
             if !armed {
                 self.facts.push(synthesized(
@@ -1213,7 +1224,10 @@ fn implies_sighting(report: &Report) -> bool {
             && fact.value("actionPhase") == "observed"
             && fact.value("timeScope") == "current"
             && fact.value("evidenceCertainty") == "asserted"
-            && !matches!(fact.value("subjectScope"), "shooter" | "unidentified_driver")
+            && !matches!(
+                fact.value("subjectScope"),
+                "shooter" | "unidentified_driver"
+            )
     })
 }
 
@@ -3124,8 +3138,7 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             // (`police_semantics.py:171-173`): the raw weapon text is not shown,
             // so a grenade launcher and a rifle read as "重武器" and "确认持械"
             // rather than as two different sentences.
-            let raw =
-                join(&["label", "weapon", "weaponLabel", "description"]).unwrap_or_default();
+            let raw = join(&["label", "weapon", "weaponLabel", "description"]).unwrap_or_default();
             if raw.is_empty() && value("armed") == Some("false") {
                 return Some("未发现武器".into());
             }
@@ -3809,28 +3822,73 @@ mod tests {
             );
         }
         let sections = card.sections();
-        // 嫌疑人姓名折进行首，人物 section 本身不再有标题。
+        // 嫌疑人姓名折进行首，人物 section 本身不再有标题。部署行在上游卡片里
+        // 排在人物之后（`PoliceChannelOverlay.qml` 的 `appearanceBlock` 之下），
+        // 所以「警方部署」在全卡最后一段。
         assert_eq!(
             sections
                 .iter()
                 .map(|section| section.label)
                 .collect::<Vec<_>>(),
-            ["现场线索", "警方行动", "嫌疑人", "", ""]
+            ["现场线索", "嫌疑人", "", "", "警方部署"]
         );
-        assert!(sections[3].lines[0].text.starts_with("嫌疑人 A · "));
-        assert!(sections[4].lines[0].text.starts_with("嫌疑人 B · "));
-        assert!(sections[3]
+        assert!(sections[2].lines[0].text.starts_with("嫌疑人 A · "));
+        assert!(sections[3].lines[0].text.starts_with("嫌疑人 B · "));
+        assert!(sections[2]
             .lines
             .iter()
             .any(|line| line.text.contains("短发")));
-        assert!(!sections[3]
+        assert!(!sections[2]
             .lines
             .iter()
             .any(|line| line.text.contains("持械")));
-        assert!(sections[4]
+        assert!(sections[3]
             .lines
             .iter()
             .any(|line| line.text.contains("持械")));
+    }
+
+    #[test]
+    fn the_card_reads_in_the_order_the_upstream_overlay_draws_it() {
+        let field = |kind: CardFieldKind, value: &str| CardField {
+            kind,
+            value: value.into(),
+            age: Some(1),
+            subject: None,
+            observed_at_us: 0,
+        };
+        // 故意打乱送入顺序：上游 `PoliceChannelOverlay.qml` 画的是
+        // header（目视/搜索/action）→ mobility → location → appearance 区
+        // （身份与威胁的 chip 长在它的表头）→ 部署行，所以卡面必须按这个
+        // 顺序读，而不是按事实到达的先后。
+        let card = Card {
+            heading: "警情动态".into(),
+            heading_age: Some(1),
+            fields: vec![
+                field(CardFieldKind::Support, "地面二组 · 在途"),
+                field(CardFieldKind::Appearance, "短发"),
+                field(CardFieldKind::Suspects, "嫌疑人已分散 · 2 人"),
+                field(CardFieldKind::Location, "疑似地点 · 北桥"),
+                field(CardFieldKind::Phase, "警方跟丢目标"),
+                field(CardFieldKind::Event, "军方支援已到场"),
+            ],
+        };
+        let labels: Vec<_> = card
+            .sections()
+            .iter()
+            .map(|section| section.label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "警情提醒",
+                "警方行动",
+                "现场线索",
+                "嫌疑人",
+                "警方部署",
+                "未归属特征"
+            ]
+        );
     }
 
     #[test]
@@ -3867,20 +3925,21 @@ mod tests {
         };
         // 目标合成一行：主位置 + 载具。
         assert_eq!(values(&sections[0]), ["疑似地点 · 东站 · 蓝色 · 轿车"]);
+        // 一人一行：姓名折进行首，外貌 + 着装并成一行。
         assert_eq!(
             values(&sections[1]),
+            ["嫌疑人 A · 约 30 岁 · 高个子 · 上装 · 灰色 · 夹克"]
+        );
+        assert_eq!(values(&sections[2]), ["嫌疑人 B · 戴眼镜 · 下装 · 长裤"]);
+        // 部署在最后一段，与上游 `appearanceBlock` 之后的部署行同序。
+        assert_eq!(
+            values(&sections[3]),
             [
                 "警方搜寻范围 · 港区 / 封路地点 · 西桥",
                 "地面二组 · 已到场",
                 "空中一号 · 在途",
             ]
         );
-        // 一人一行：姓名折进行首，外貌 + 着装并成一行。
-        assert_eq!(
-            values(&sections[2]),
-            ["嫌疑人 A · 约 30 岁 · 高个子 · 上装 · 灰色 · 夹克"]
-        );
-        assert_eq!(values(&sections[3]), ["嫌疑人 B · 戴眼镜 · 下装 · 长裤"]);
     }
 
     #[test]
@@ -5057,10 +5116,7 @@ mod tests {
             .iter()
             .map(|field| field.value.as_str())
             .collect();
-        assert!(
-            values.contains(&"特警 · 在途"),
-            "{values:?}"
-        );
+        assert!(values.contains(&"特警 · 在途"), "{values:?}");
         assert!(values.contains(&"特警 · 请求追加特警"), "{values:?}");
     }
 
@@ -5085,7 +5141,10 @@ mod tests {
             .iter()
             .map(|field| field.value.as_str())
             .collect();
-        assert!(values.iter().any(|value| value.contains("楼梯间")), "{values:?}");
+        assert!(
+            values.iter().any(|value| value.contains("楼梯间")),
+            "{values:?}"
+        );
         assert!(
             !values.iter().any(|value| value.contains("草丛")),
             "{values:?}"
@@ -5115,13 +5174,11 @@ mod tests {
         assert!(
             status.card(11.0).is_none(),
             "{:?}",
-            status
-                .card(11.0)
-                .map(|card| card
-                    .fields
-                    .iter()
-                    .map(|field| field.value.clone())
-                    .collect::<Vec<_>>())
+            status.card(11.0).map(|card| card
+                .fields
+                .iter()
+                .map(|field| field.value.clone())
+                .collect::<Vec<_>>())
         );
     }
 
@@ -5144,7 +5201,10 @@ mod tests {
             .map(|field| field.value.as_str())
             .collect();
         assert!(values.contains(&"空中单位 · 请求支援"), "{values:?}");
-        assert!(!values.iter().any(|value| value.contains("航空搜索")), "{values:?}");
+        assert!(
+            !values.iter().any(|value| value.contains("航空搜索")),
+            "{values:?}"
+        );
     }
 
     #[test]
@@ -6592,7 +6652,11 @@ mod tests {
             10.0,
         );
         let card = status.card(11.0).expect("card");
-        let text: Vec<&str> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        let text: Vec<&str> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
         assert!(text.iter().any(|line| line.contains("北桥")), "{text:?}");
         assert!(!text.iter().any(|line| line.contains("屋顶")), "{text:?}");
     }
@@ -6642,8 +6706,15 @@ mod tests {
         let mut status = Status::default();
         status.apply(report_of(&document), 10.0, 10.0);
         let card = status.card(11.0).expect("card");
-        let text: Vec<&str> = card.fields.iter().map(|field| field.value.as_str()).collect();
-        assert!(text.iter().any(|line| line.contains("确认持械")), "{text:?}");
+        let text: Vec<&str> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(
+            text.iter().any(|line| line.contains("确认持械")),
+            "{text:?}"
+        );
         assert_eq!(card.heading, "警方发现目标");
     }
 
@@ -6676,11 +6747,15 @@ mod tests {
         status.apply(report_of(&document), 14.0, 10.0);
         let text: Vec<String> = status
             .card(15.0)
-            .map(|card| card.fields.iter().map(|field| field.value.clone()).collect())
+            .map(|card| {
+                card.fields
+                    .iter()
+                    .map(|field| field.value.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         assert!(!text.iter().any(|line| line.contains("路障")), "{text:?}");
     }
-
 
     /// 「他一直在跟着我们」这类台词被标成纯字幕，但句子本身说明警员看得见他。
     #[test]
@@ -6719,8 +6794,15 @@ mod tests {
         let mut status = Status::default();
         status.apply(report_of(&document), 10.0, 10.0);
         let card = status.card(11.0).expect("card");
-        let text: Vec<&str> = card.fields.iter().map(|field| field.value.as_str()).collect();
-        assert!(text.iter().any(|line| line.contains("已知外貌")), "{text:?}");
+        let text: Vec<&str> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(
+            text.iter().any(|line| line.contains("已知外貌")),
+            "{text:?}"
+        );
     }
 
     /// 同一句明说「看不见」时不能再补目视，否则卡片会反过来说「发现了」。
@@ -6742,5 +6824,4 @@ mod tests {
         let card = status.card(11.0).expect("card");
         assert_ne!(card.heading, "警方发现目标");
     }
-
 }
