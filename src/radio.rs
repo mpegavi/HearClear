@@ -311,6 +311,23 @@ fn waveform_ambiguous(best: (usize, f32), rival: Option<(usize, f32)>, margin: f
 ///
 /// 返回的是第一块活跃样本在整个切片里的偏移，和原来的行为一致：
 /// 定位到起音的第一块，而不是第二块。
+/// Radio and music confirm a track on landmark votes alone, and a few
+/// coincidental strong hashes can be enough to look like a match.
+///
+/// Upstream cross-checks the guess against a second fingerprint family
+/// whenever its backend carries one. Neither family exists here for
+/// radio/music, so the honest substitute is a two-fold cross-validation over
+/// the same landmarks: split the window into its first and second half and
+/// require a real share of distinct hashes in each. A continuous match spreads
+/// across the window; a single spurious transient lands in one half only.
+///
+/// This does not catch a recording played back at the wrong timeline (a jingle
+/// inside a show, a repeated verse) — that audio is identical in both halves.
+/// The runner-up margin covers that case instead.
+fn both_halves_stand(early: usize, late: usize, need: usize) -> bool {
+    early >= need && late >= need
+}
+
 fn onset_at(samples: &[f32], begin: usize, step: usize, silence: f32) -> Option<usize> {
     let step = step.max(1);
     if begin >= samples.len() {
@@ -3463,6 +3480,27 @@ impl Radio {
             if fresh.len() < 2 || f64::from(last - first) * frame < 0.22 {
                 continue;
             }
+            if matches!(self.channel, Channel::Radio | Channel::Music) {
+                let span = f64::from(last - first) * frame;
+                if span >= 0.5 {
+                    let mid = (first + last) / 2;
+                    let mut early = HashSet::new();
+                    let mut late = HashSet::new();
+                    for delta in shift - 1..=shift + 1 {
+                        for &(hash, offset) in hits.get(&(track, delta)).into_iter().flatten() {
+                            if offset <= mid {
+                                early.insert(hash);
+                            } else {
+                                late.insert(hash);
+                            }
+                        }
+                    }
+                    let need = (hashes.len() / 4).max(2);
+                    if !both_halves_stand(early.len(), late.len(), need) {
+                        continue;
+                    }
+                }
+            }
             if npc {
                 let quality = NpcQuality {
                     hashes: recent_hashes.len(),
@@ -4158,6 +4196,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_witness_needs_evidence_in_both_halves_of_the_window() {
+        // A continuous match spreads across the window: both halves carry hashes.
+        assert!(both_halves_stand(6, 7, 3));
+        // A single spurious transient lands in one half only.
+        assert!(!both_halves_stand(9, 1, 3));
+        assert!(!both_halves_stand(0, 12, 3));
+    }
 
     #[test]
     fn only_a_different_recording_or_a_different_moment_is_a_rival() {
