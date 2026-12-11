@@ -1211,7 +1211,9 @@ impl Radio {
                 hits.push(hit);
             }
             if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
-                discovery.submit(samples, time);
+                let interval = self.library.config.interval;
+                let warmup = self.library.config.warmup;
+                discovery.submit(samples, time, interval, warmup);
             }
             // 各视图各给一个候选。旧做法是只要互不一致就整窗作废，于是「混音里是
             // 音乐、某一侧才是警频」这种最常见的叠加场景，真正的警频命中会被音乐
@@ -1601,6 +1603,10 @@ struct DiscoveryState {
     result: Option<(u64, f64, Option<Match>, Option<Match>)>,
     generation: u64,
     stop: bool,
+    last_submitted: Option<f64>,
+    submitted: usize,
+    replaced: usize,
+    stale: usize,
 }
 
 struct Mailbox {
@@ -1616,6 +1622,10 @@ impl Mailbox {
                 result: None,
                 generation: 0,
                 stop: false,
+                last_submitted: None,
+                submitted: 0,
+                replaced: 0,
+                stale: 0,
             }),
             wake: Condvar::new(),
         }
@@ -1625,11 +1635,35 @@ impl Mailbox {
         self.state.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn submit(&self, samples: Vec<f32>, time: f64) {
+    fn submit(&self, samples: Vec<f32>, time: f64, minimum_interval: f64, minimum_seconds: f64) -> bool {
         let mut state = self.lock();
+        if state.stop {
+            return false;
+        }
+        if minimum_seconds > 0.0 && (samples.len() as f64) < minimum_seconds {
+            return false;
+        }
+        if minimum_interval > 0.0 {
+            if let Some(last) = state.last_submitted {
+                if time - last < minimum_interval - 1e-5 {
+                    return false;
+                }
+            }
+        }
+        state.last_submitted = Some(time);
+        if state.job.is_some() {
+            state.replaced += 1;
+        }
+        state.submitted += 1;
         let generation = state.generation;
         state.job = Some(DiscoveryJob { generation, time, samples });
         self.wake.notify_one();
+        true
+    }
+
+    fn stats(&self) -> (usize, usize, usize) {
+        let state = self.lock();
+        (state.submitted, state.replaced, state.stale)
     }
 
     fn poll(&self, now: f64, fresh: f64) -> Option<(Option<Match>, Option<Match>)> {
@@ -1646,6 +1680,7 @@ impl Mailbox {
         state.generation = state.generation.wrapping_add(1);
         state.job = None;
         state.result = None;
+        state.last_submitted = None;
         self.wake.notify_one();
     }
 
@@ -1671,7 +1706,11 @@ impl Mailbox {
 
     fn publish(&self, generation: u64, time: f64, matched: Option<Match>, partner: Option<Match>) {
         let mut state = self.lock();
-        if state.stop || state.generation != generation || state.job.is_some() {
+        if state.generation != generation {
+            state.stale += 1;
+            return;
+        }
+        if state.stop || state.job.is_some() {
             return;
         }
         state.result = Some((generation, time, matched, partner));
@@ -1717,8 +1756,12 @@ impl Discovery {
         }
     }
 
-    fn submit(&self, samples: Vec<f32>, time: f64) {
-        self.mailbox.submit(samples, time);
+    fn submit(&self, samples: Vec<f32>, time: f64, minimum_interval: f64, minimum_seconds: f64) -> bool {
+        self.mailbox.submit(samples, time, minimum_interval, minimum_seconds)
+    }
+
+    fn stats(&self) -> (usize, usize, usize) {
+        self.mailbox.stats()
     }
 
     fn poll(&self, now: f64, fresh: f64) -> Option<(Option<Match>, Option<Match>)> {
@@ -2216,8 +2259,10 @@ impl Radio {
     }
 
     fn hand_off(&mut self, samples: &[f32], time: f64, heard: Heard) -> Result<Heard> {
+        let (minimum_interval, minimum_seconds) =
+            (self.library.config.interval, self.library.config.warmup);
         if let Some(discovery) = &self.discovery {
-            discovery.submit(samples.to_vec(), time);
+            discovery.submit(samples.to_vec(), time, minimum_interval, minimum_seconds);
         }
         Ok(heard)
     }
@@ -3743,8 +3788,8 @@ mod tests {
     #[test]
     fn discovery_keeps_the_latest_window_and_drops_a_reset() {
         let mailbox = Mailbox::new();
-        mailbox.submit(vec![1.0], 10.0);
-        mailbox.submit(vec![2.0], 10.5);
+        mailbox.submit(vec![1.0], 10.0, 0.0, 0.0);
+        mailbox.submit(vec![2.0], 10.5, 0.0, 0.0);
         let job = mailbox.wait_job().expect("latest window");
         assert_eq!(job.time, 10.5);
         assert!(mailbox.lock().job.is_none());
@@ -3753,7 +3798,7 @@ mod tests {
         mailbox.reset();
         mailbox.publish(job.generation, 11.0, None, None);
         assert!(mailbox.poll(11.0, 0.6).is_none());
-        mailbox.submit(vec![3.0], 12.0);
+        mailbox.submit(vec![3.0], 12.0, 0.0, 0.0);
         let again = mailbox.wait_job().expect("after reset");
         mailbox.publish(again.generation, 12.0, None, None);
         assert!(mailbox.poll(12.7, 0.6).is_none());
@@ -3762,9 +3807,28 @@ mod tests {
     }
 
     #[test]
+    fn discovery_skips_bursts_and_too_short_windows_and_counts_the_drops() {
+        // 窗口比一次整库搜索来得快时，每窗都提交只会不断替换待处理作业、
+        // 让搜索一次都跑不起来（上游 DiscoveryWorker 的 minimum_interval）。
+        // 另外不足 warmup 的短窗本来就搜不出东西。
+        let mailbox = Mailbox::new();
+        assert!(mailbox.submit(vec![0.0; 100], 10.0, 0.5, 0.0));
+        assert!(mailbox.wait_job().is_some());
+        // 间隔 0.3s：被节流，不替换。
+        assert!(!mailbox.submit(vec![0.0; 100], 10.3, 0.5, 0.0));
+        // 间隔 0.6s：放行。
+        assert!(mailbox.submit(vec![0.0; 100], 10.6, 0.5, 0.0));
+        // 待处理作业还在时又来一窗：记一次 replaced。
+        assert!(mailbox.submit(vec![0.0; 100], 11.6, 0.5, 0.0));
+        // 样本数不足 minimum_seconds：直接拒绝。
+        assert!(!mailbox.submit(vec![0.0; 10], 12.0, 0.0, 200.0));
+        assert_eq!(mailbox.stats(), (3, 1, 0));
+    }
+
+    #[test]
     fn a_second_candidate_travels_with_the_first() {
         let mailbox = Mailbox::new();
-        mailbox.submit(vec![1.0], 10.0);
+        mailbox.submit(vec![1.0], 10.0, 0.0, 0.0);
         let job = mailbox.wait_job().expect("window");
         let main = Match {
             track: 4,
