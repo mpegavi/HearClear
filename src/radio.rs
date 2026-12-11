@@ -2,6 +2,7 @@ pub use crate::police_status::Card as PoliceCard;
 use crate::{
     fingerprint::{shared_hashes, shared_resample, speech_band, Analyzer, HOP},
     library::Library,
+    police_sequence::{Arrival, Proposal, Source},
     police_status::{Catalog, Status},
     police_waveform::{self, Bank},
     Result,
@@ -572,9 +573,17 @@ fn silence_and_view<'a>(
 ) -> (bool, &'a [f32]) {
     let views: [&'a [f32]; 3] = [input, left, right];
     let quiet = every_view_silent(&views, tail_samples, block, db);
-    let loudest = views
-        .into_iter()
-        .fold(input, |loudest, view| {
+    // 左右明显不同（含反相）时，混音是两者的叠加/抵消，代表不了任何一个干净声源；
+    // 直接从左右里挑最响的，避免拿被音乐或环境声污染的混音去查询（P1-3）。
+    let candidates: &[&'a [f32]] = if channels_differ(left, right) {
+        &views[1..]
+    } else {
+        &views[..]
+    };
+    let loudest = candidates
+        .iter()
+        .copied()
+        .fold(candidates[0], |loudest, view| {
             if tail_energy(view, tail_samples) > tail_energy(loudest, tail_samples) {
                 view
             } else {
@@ -599,6 +608,9 @@ fn caption_position(raw: f64, last: Option<f64>) -> f64 {
 struct Police {
     bank: Option<Bank>,
     spectral: Option<crate::spectral::Bank>,
+    /// 跨窗块投票器：把多窗弱命中（票数不足单窗门槛）累积成统计确认的锁定，
+    /// 提高警频识别召回；自身的 block 投票 / 矛盾惩罚保证精度。
+    sequence: Option<crate::police_sequence::Sequence>,
     catalog: Option<Catalog>,
     reset_audio: Option<crate::police_reset::Detector>,
     status: Status,
@@ -688,6 +700,10 @@ impl Police {
         Self {
             bank,
             spectral,
+            sequence: Some(crate::police_sequence::Sequence::new(
+                f64::from(library.config.rate),
+                1,
+            )),
             catalog,
             reset_audio,
             status: Status::default(),
@@ -717,6 +733,96 @@ impl Police {
                 self.catalog_error_reported = true;
             }
         }
+    }
+}
+
+/// Adapter that lets the cross-window `police_sequence::Sequence` read the
+/// project's DCT waveform bank + fingerprint index. Reference PCM comes from the
+/// police bank (same filtered domain as `police_waveform::verify`), rows/durations
+/// from the library, and hash rarity from a per-window count map already built by
+/// `probe_pass` (so no extra posting scans).
+struct PoliceSource<'a> {
+    library: &'a mut Library,
+    bank: &'a mut Bank,
+    counts: &'a HashMap<u32, usize>,
+    cap: usize,
+}
+
+impl Source for PoliceSource<'_> {
+    fn reference(&mut self, rid: i64) -> Option<Arc<[f32]>> {
+        let duration = self.library.tracks.get(&rid)?.duration;
+        self.bank.reference(rid, duration).ok().flatten()
+    }
+
+    fn duration(&mut self, rid: i64) -> f64 {
+        self.library.tracks.get(&rid).map_or(0.0, |track| track.duration)
+    }
+
+    fn identity(&mut self, rid: i64) -> (String, String) {
+        (
+            self.library.tracks.get(&rid).map(|track| track.id.clone()).unwrap_or_default(),
+            String::new(),
+        )
+    }
+
+    fn rows(&mut self, rid: i64, first: i64, last: i64) -> Vec<(i32, u32)> {
+        self.library
+            .reference_rows(rid, first, last)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    fn posting_count(&self, hash: u32) -> usize {
+        self.counts.get(&hash).copied().unwrap_or(0)
+    }
+
+    fn posting_cap(&self) -> usize {
+        self.cap
+    }
+}
+
+/// A source for refreshing an already-confirmed police line.
+///
+/// `continuations` only re-aligns references the sequence already follows, so it
+/// never weighs hash rarity and needs no per-window posting counts.
+struct ContinuationSource<'a> {
+    library: &'a mut Library,
+    bank: &'a mut Bank,
+    cap: usize,
+}
+
+impl Source for ContinuationSource<'_> {
+    fn reference(&mut self, rid: i64) -> Option<Arc<[f32]>> {
+        let duration = self.library.tracks.get(&rid)?.duration;
+        self.bank.reference(rid, duration).ok().flatten()
+    }
+
+    fn duration(&mut self, rid: i64) -> f64 {
+        self.library.tracks.get(&rid).map_or(0.0, |track| track.duration)
+    }
+
+    fn identity(&mut self, rid: i64) -> (String, String) {
+        (
+            self.library.tracks.get(&rid).map(|track| track.id.clone()).unwrap_or_default(),
+            String::new(),
+        )
+    }
+
+    fn rows(&mut self, rid: i64, first: i64, last: i64) -> Vec<(i32, u32)> {
+        self.library
+            .reference_rows(rid, first, last)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    fn posting_count(&self, _hash: u32) -> usize {
+        0
+    }
+
+    fn posting_cap(&self) -> usize {
+        self.cap
     }
 }
 
@@ -997,43 +1103,83 @@ impl Radio {
                 Heard::Found(matched) => matched,
             }
         };
-        let primary_pairs = self.media_pairs.clone();
-        let primary_queried = self.media_queried;
+        let primary = ViewHit::new(
+            matched,
+            self.last_votes,
+            std::mem::take(&mut self.media_pairs),
+            self.media_queried,
+            false,
+        );
         let matched = if channels_differ(left, right) {
             let left_samples = shared_resample(left, rate, self.library.config.rate);
             let right_samples = shared_resample(right, rate, self.library.config.rate);
             let left_hit = self.probe_channel(&left_samples, time, false)?.found();
-            let left_pairs = self.media_pairs.clone();
-            let left_queried = self.media_queried;
+            let left = ViewHit::new(
+                left_hit,
+                self.last_votes,
+                std::mem::take(&mut self.media_pairs),
+                self.media_queried,
+                true,
+            );
             let right_hit = self.probe_channel(&right_samples, time, false)?.found();
-            let right_pairs = self.media_pairs.clone();
-            let right_queried = self.media_queried;
-            let track_error = self.library.config.track_error;
-            if views_conflict(&[matched, left_hit, right_hit], track_error) {
-                self.media_pairs.clear();
-                self.media_queried = 0;
-                None
-            } else if matched.is_some() {
-                self.media_pairs = primary_pairs;
-                self.media_queried = primary_queried;
-                matched
-            } else if left_hit.is_some() {
-                self.media_pairs = left_pairs;
-                self.media_queried = left_queried;
-                left_hit
-            } else {
-                self.media_pairs = right_pairs;
-                self.media_queried = right_queried;
-                right_hit
+            let right = ViewHit::new(
+                right_hit,
+                self.last_votes,
+                std::mem::take(&mut self.media_pairs),
+                self.media_queried,
+                true,
+            );
+            // P2：混音这一路没认出、但某一独立声道认出了——把那个干净声道喂给
+            // discovery，让后续窗口直接在干净声道里跟踪，而不是继续在混着音乐/
+            // 环境声的混音里找（这正是「叠加场景里漏识别」的根源）。
+            if primary.matched.is_none() {
+                let seed = if left.matched.is_some() {
+                    Some(&left_samples)
+                } else if right.matched.is_some() {
+                    Some(&right_samples)
+                } else {
+                    None
+                };
+                if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
+                    discovery.submit(samples.to_vec(), time);
+                }
+            }
+            // 三路视图（混音 + 左右声道）各给一个候选。旧做法是只要互不一致就整窗作废，
+            // 于是「混音里是音乐、某一侧才是警频」这种最常见的叠加场景，真正的警频命中
+            // 会被音乐那一票一起扔掉。改成按证据强度择优：波形库确认 > 票数；同分且是
+            // 不同录音时，偏向单声道视图——混音是所有声源的叠加，某一独立声道能单独
+            // 命中的录音更可信。精确率仍由下游的波形复核与跨窗确认兜底。
+            match resolve_views(&[primary, left, right], self.library.config.track_error) {
+                Some(chosen) => {
+                    self.media_pairs = chosen.pairs;
+                    self.media_queried = chosen.queried;
+                    self.last_votes = chosen.votes;
+                    chosen.matched
+                }
+                None => {
+                    self.media_pairs.clear();
+                    self.media_queried = 0;
+                    self.last_votes = 0;
+                    None
+                }
             }
         } else {
-            matched
+            self.media_pairs = primary.pairs;
+            self.media_queried = primary.queried;
+            primary.matched
         };
         if matched.is_none() && self.channel == Channel::Npc {
             self.predict_bridge(&samples, time)?;
         }
         // 警频的待确认不能靠第二窗的地标票锁定。库里有波形时，必须用这段新音频复核。
         let matched = self.police_pending_gate(&samples, time, matched)?;
+        // 这一窗整库没认出东西时，已确认的警频录音仍可能在继续。序列里的跟随者
+        // 只要这一窗出现新的对齐证据，就把位置校正过来，不用重新搜索、也不重计确认。
+        let matched = if matched.is_none() && self.channel == Channel::Police && self.waveform_ready() {
+            self.police_sequence_refresh(&samples, time)
+        } else {
+            matched
+        };
         // 路人快探测只有「强命中」能锁定。没到这个强度就原样返回，待确认的票数不动。
         let startup_commit = self.startup_probe
             && matched.is_some_and(|hit| {
@@ -1633,6 +1779,11 @@ fn npc_audible(samples: &[f32], rate: u32, continuing: bool) -> bool {
     longest >= 3
 }
 
+/// 左右声道是否明显不同——不同就值得单独去查每一路。
+///
+/// 门限从 0.25 降到 0.15：当一路是音乐、另一路才叠进了警频时，两路的差值常常只占
+/// 峰值的十几个百分点，旧门限根本不会去单独查那一路，警频就一直漏。压到 0.15 后
+/// 这种「一边有、一边淡」的叠加场景也会分别去查，代价是偶尔多两次查询。
 pub(crate) fn channels_differ(left: &[f32], right: &[f32]) -> bool {
     if left.len() != right.len() || left.is_empty() {
         return false;
@@ -1643,7 +1794,67 @@ pub(crate) fn channels_differ(left: &[f32], right: &[f32]) -> bool {
         difference = difference.max((left - right).abs());
         peak = peak.max(left.abs().max(right.abs()));
     }
-    difference > 0.02 && difference > peak * 0.25
+    difference > 0.02 && difference > peak * 0.15
+}
+
+/// 一个视图（混音 / 左声道 / 右声道）给出的候选命中，连同它的证据强度。
+#[derive(Clone)]
+struct ViewHit {
+    matched: Option<Match>,
+    /// 这一遍查询里最佳候选命中的不同哈希条数。
+    votes: usize,
+    /// 命中录音的指纹峰，帧号对着送去查询的那段音频；供频谱配对使用。
+    pairs: Vec<(u32, i32)>,
+    queried: usize,
+    /// 这一路是不是单声道视图（而不是混音）。
+    single: bool,
+}
+
+impl ViewHit {
+    fn new(
+        matched: Option<Match>,
+        votes: usize,
+        pairs: Vec<(u32, i32)>,
+        queried: usize,
+        single: bool,
+    ) -> Self {
+        Self { matched, votes, pairs, queried, single }
+    }
+
+    fn waveform(&self) -> bool {
+        self.matched.is_some_and(|hit| hit.waveform)
+    }
+}
+
+/// 多视图候选里选一个。
+///
+/// 排序键：波形库确认 > 票数。两者都相同时若命中不同录音，偏向单声道视图——
+/// 混音是所有声源的叠加，某一独立声道能单独命中的录音更可信。只有「所有视图都
+/// 没有命中」才返回 `None`；不再因为视图之间不一致就整窗作废，否则叠加场景里
+/// 真命中的那一路会被另一路一起扔掉。
+fn resolve_views(views: &[ViewHit], track_error: f64) -> Option<ViewHit> {
+    let mut best: Option<&ViewHit> = None;
+    for view in views.iter().filter(|view| view.matched.is_some()) {
+        let replace = match best {
+            None => true,
+            Some(current) => {
+                let (current_key, view_key) = ((current.waveform(), current.votes), (view.waveform(), view.votes));
+                if view_key > current_key {
+                    true
+                } else if view_key == current_key {
+                    views_conflict(&[current.matched, view.matched], track_error)
+                        && view.single
+                        && !current.single
+                } else {
+                    false
+                }
+            }
+        };
+        if replace {
+            best = Some(view);
+        }
+    }
+    best.cloned()
 }
 
 fn views_conflict(found: &[Option<Match>], track_error: f64) -> bool {
@@ -2154,6 +2365,94 @@ impl Radio {
         Ok(())
     }
 
+    /// 警频跨窗块投票「召回补强」：当单窗统计（min_votes/margin）判不清、
+    /// 将要放弃时，把这一窗的候选喂给 `police_sequence::Sequence`，让它用
+    /// 多窗 block 投票 + 矛盾惩罚做统计确认。仅当它给出 ok 假设才采用，
+    /// 所以只提升召回、不放松单窗精度门槛。
+    fn police_sequence_boost(
+        &mut self,
+        samples: &[f32],
+        time: f64,
+        candidates: &[(usize, i64, i64, f64)],
+        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        counts: &HashMap<u32, usize>,
+    ) -> Option<Match> {
+        let cap = self.library.config.max_postings;
+        let mut props = Vec::new();
+        for &(count, track, shift, position) in candidates {
+            if count < 6 {
+                continue;
+            }
+            let Some(info) = self.library.tracks.get(&track) else {
+                continue;
+            };
+            let hit = hits.get(&(track, shift)).cloned().unwrap_or_default();
+            props.push(Proposal {
+                rid: track,
+                public: info.id.clone(),
+                position,
+                count,
+                view: 0,
+                hits: hit,
+            });
+        }
+        if props.is_empty() {
+            return None;
+        }
+        let arrival = Arrival {
+            stamp: time,
+            winlen: samples.len(),
+            props,
+        };
+        let Radio { library, police, .. } = self;
+        let police = police.as_mut()?;
+        let Police { bank, sequence, .. } = police;
+        let bank = bank.as_mut()?;
+        let sequence = sequence.as_mut()?;
+        let mut source = PoliceSource {
+            library,
+            bank,
+            counts,
+            cap,
+        };
+        let best = sequence
+            .step_many(&mut source, samples, time, &[arrival], time)
+            .into_iter()
+            .next()?;
+        Some(Match {
+            track: best.rid,
+            position: best.position.max(0.0),
+            observed_at: time,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        })
+    }
+
+    /// 刷新一条已经确认的警频录音。
+    ///
+    /// 上游在确认之后把录音留成 follower，之后每一窗只要出现新的对齐证据就更新
+    /// 位置，不用再走一遍整库搜索。这里只在这一窗自己没认出东西、而序列里还有
+    /// 跟随者时调用：返回的命中标成延续，所以它校正时钟，但不重新计确认。
+    fn police_sequence_refresh(&mut self, samples: &[f32], time: f64) -> Option<Match> {
+        let cap = self.library.config.max_postings;
+        let Radio { library, police, .. } = self;
+        let police = police.as_mut()?;
+        let Police { bank, sequence, .. } = police;
+        let bank = bank.as_mut()?;
+        let sequence = sequence.as_mut()?;
+        let mut source = ContinuationSource { library, bank, cap };
+        let best = sequence.continuations(&mut source, samples, time).into_iter().next()?;
+        Some(Match {
+            track: best.rid,
+            position: best.position.max(0.0),
+            observed_at: time,
+            waveform: true,
+            alternate: false,
+            continuation: true,
+        })
+    }
+
     /// 一次完整查询。
     ///
     /// `density` 是这一次查询用的峰密度，平时传配置里的 `density`；
@@ -2511,6 +2810,15 @@ impl Radio {
                     alternate: false,
                     continuation: true,
                 }));
+            }
+            // 单窗判不清、也没有可延续的本地锚点：交给跨窗块投票器做最后一次
+            // 统计确认（仅警频、且有 DCT bank 时）。命中即视为确认，召回补强。
+            if self.channel == Channel::Police && self.waveform_ready() {
+                if let Some(boosted) =
+                    self.police_sequence_boost(samples, time, &candidates, &hits, &counts)
+                {
+                    return Ok(Some(boosted));
+                }
             }
             return Ok(None);
         }
@@ -3169,7 +3477,6 @@ mod tests {
         let inverted: Vec<f32> = tone.iter().map(|sample| -sample).collect();
         let mid: Vec<f32> = tone.iter().map(|_| 0.0).collect();
         let block = rate / 8;
-        let views: [&[f32]; 3] = [&mid, &tone, &inverted];
 
         // The mid view alone really is silent, which is what made the window
         // vanish before.
@@ -3242,7 +3549,7 @@ mod tests {
     }
 
     #[test]
-    fn disagreeing_channels_do_not_form_one_identity() {
+    fn disagreeing_channels_resolve_to_the_stronger_view() {
         let left = Match {
             track: 1,
             position: 1.0,
@@ -3256,6 +3563,54 @@ mod tests {
         assert!(!views_conflict(&[Some(left), Some(left), None], 0.24));
         assert!(channels_differ(&[0.0, 0.4], &[0.0, 0.0]));
         assert!(!channels_differ(&[0.2, 0.2], &[0.2, 0.21]));
+
+        // 一致的两路：直接给出这一首，不会因为「三路里有一路是空」就作废。
+        let agree = resolve_views(
+            &[
+                ViewHit::new(Some(left), 9, vec![], 0, false),
+                ViewHit::new(Some(left), 12, vec![], 0, true),
+                ViewHit::new(None, 0, vec![], 0, true),
+            ],
+            0.24,
+        )
+        .expect("consensus");
+        assert_eq!(agree.matched.unwrap().track, 1);
+        assert_eq!(agree.votes, 12);
+
+        // 不一致时不再整窗扔掉：票数高的那一路胜出。
+        let stronger = resolve_views(
+            &[
+                ViewHit::new(Some(left), 9, vec![], 0, false),
+                ViewHit::new(Some(right), 14, vec![], 0, true),
+                ViewHit::new(None, 0, vec![], 0, true),
+            ],
+            0.24,
+        )
+        .expect("stronger wins");
+        assert_eq!(stronger.matched.unwrap().track, 2);
+
+        // 同票不同曲：偏向单声道视图而不是混音。
+        let single = resolve_views(
+            &[
+                ViewHit::new(Some(left), 10, vec![], 0, false),
+                ViewHit::new(Some(right), 10, vec![], 0, true),
+            ],
+            0.24,
+        )
+        .expect("single channel breaks the tie");
+        assert_eq!(single.matched.unwrap().track, 2);
+
+        // 波形确认压倒票数。
+        let verified = Match { waveform: true, ..right };
+        let by_wave = resolve_views(
+            &[
+                ViewHit::new(Some(left), 40, vec![], 0, false),
+                ViewHit::new(Some(verified), 9, vec![], 0, true),
+            ],
+            0.24,
+        )
+        .expect("waveform wins");
+        assert_eq!(by_wave.matched.unwrap().track, 2);
     }
 
     #[test]

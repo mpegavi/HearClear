@@ -386,14 +386,13 @@ impl Capture {
             for frame in bytes.as_chunks::<4>().0 {
                 let left = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
                 let right = i32::from(i16::from_le_bytes([frame[2], frame[3]]));
-                let louder = left.abs().max(right.abs());
-                let quieter = left.abs().min(right.abs());
                 // A voice on one side stays intact. Similar sides stay averaged.
-                let mixed = if louder > 1_000 && louder > quieter.saturating_mul(4) {
-                    louder as f32 / 32_768.0
-                } else {
-                    (left + right) as f32 / 65_536.0
-                };
+                //
+                // The dominant side keeps its **sign**: an earlier version took
+                // the absolute value here and flattened the waveform to a
+                // half-wave, which no longer lines up with the signed
+                // reference fingerprints and cost us most of the hits.
+                let mixed = crate::downmix::mix_stereo(left, right);
                 samples.push(mixed);
                 left_channel.push(left as f32 / 32_768.0);
                 right_channel.push(right as f32 / 32_768.0);

@@ -1,6 +1,7 @@
 mod compact;
 mod conversation_catalog;
 pub mod benchmark;
+mod downmix;
 mod fingerprint;
 mod library;
 mod media_balance;
@@ -12,6 +13,7 @@ mod police_feed;
 mod police_reset;
 mod police_status;
 mod police_waveform;
+mod police_sequence;
 mod wanted;
 mod settings;
 mod sqlite;

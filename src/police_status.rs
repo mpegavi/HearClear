@@ -155,39 +155,119 @@ impl Card {
                     Scene => "现场线索",
                     Police => "警方行动",
                     CardSectionKind::Suspects => "嫌疑人",
-                    Subject(subject) => &subject.label,
+                    // 嫌疑人姓名折进行首（`嫌疑人 A · …`），不再单占一行标题。
+                    Subject(_) => "",
                     Unassigned => "未归属特征",
                 };
                 let mut lines: Vec<CardLine> = Vec::new();
-                let mut available = BTreeMap::<_, usize>::new();
-                for field in fields {
-                    let text = if field.kind == Tracker {
-                        format!("定位 · {}", field.value)
-                    } else {
-                        field.value.clone()
-                    };
-                    // 同一更新时间的几项并成一句，时间用这个时间。
-                    // 这里用 `get` 而不是 `remove`：一条通报可能同时给出搜寻范围、
-                    // 路障、封路三项，取走记录会让第三项找不到前面那句，另起一行。
-                    // 只认 `PoliceLocation`，别的事实各占一行。
-                    let stamp = field.observed_at_us;
-                    let joinable = field.kind == PoliceLocation;
-                    let line = if joinable {
-                        available.get(&stamp).copied()
-                    } else {
-                        None
-                    };
-                    if let Some(index) = line {
-                        lines[index].text.push_str(" / ");
-                        lines[index].text.push_str(&text);
-                    } else {
-                        if joinable {
-                            available.insert(stamp, lines.len());
+                match group {
+                    // 目标只占一行：把载具并到最新/主位置那行，其余位置各自成行，
+                    // 定位信号单列。这样「位置 + 载具」是一条完整信息，而不是碎行。
+                    Scene => {
+                        let mut mobility: Option<&CardField> = None;
+                        let mut tracker_line: Option<CardLine> = None;
+                        let mut location_lines: Vec<CardLine> = Vec::new();
+                        for field in &fields {
+                            match field.kind {
+                                Mobility if mobility.is_none() => mobility = Some(*field),
+                                Mobility => {}
+                                Location => location_lines.push(CardLine {
+                                    text: field.value.clone(),
+                                    age: field.age,
+                                }),
+                                Tracker => {
+                                    tracker_line = Some(CardLine {
+                                        text: format!("定位 · {}", field.value),
+                                        age: field.age,
+                                    });
+                                }
+                                _ => location_lines.push(CardLine {
+                                    text: field.value.clone(),
+                                    age: field.age,
+                                }),
+                            }
                         }
-                        lines.push(CardLine {
-                            text,
-                            age: field.age,
-                        });
+                        if let Some(mob) = mobility {
+                            if !mob.value.trim().is_empty() {
+                                match location_lines.first_mut() {
+                                    Some(first) if !first.text.contains(mob.value.as_str()) => {
+                                        first.text.push_str(" · ");
+                                        first.text.push_str(&mob.value);
+                                    }
+                                    Some(_) => {}
+                                    None => location_lines.push(CardLine {
+                                        text: mob.value.clone(),
+                                        age: mob.age,
+                                    }),
+                                }
+                            }
+                        }
+                        lines.extend(location_lines);
+                        if let Some(tracker) = tracker_line {
+                            lines.push(tracker);
+                        }
+                    }
+                    // 一个嫌疑人一行：外貌（姓名/年龄/身高/外观）与着装全部拼进同
+                    // 一行，多人即多行。时间取该人最新一条（最小 age），表示这份
+                    // 描述最近一次更新距今多久。
+                    Subject(subject) => {
+                        let mut text = String::new();
+                        let mut age: Option<u32> = None;
+                        for field in &fields {
+                            let part = field.value.trim();
+                            if part.is_empty() {
+                                continue;
+                            }
+                            if !text.is_empty() {
+                                text.push_str(" · ");
+                            }
+                            text.push_str(part);
+                            age = match (age, field.age) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (None, b) => b,
+                                (a, None) => a,
+                            };
+                        }
+                        // 姓名折进行首，整行即「嫌疑人 A · 约30岁 · 高个子 · 上装 · …」。
+                        let text = if text.is_empty() {
+                            subject.label.clone()
+                        } else {
+                            format!("{} · {text}", subject.label)
+                        };
+                        lines.push(CardLine { text, age });
+                    }
+                    _ => {
+                        let mut available = BTreeMap::<_, usize>::new();
+                        for field in fields {
+                            let text = if field.kind == Tracker {
+                                format!("定位 · {}", field.value)
+                            } else {
+                                field.value.clone()
+                            };
+                            // 同一更新时间的几项并成一句，时间用这个时间。
+                            // 这里用 `get` 而不是 `remove`：一条通报可能同时给出搜寻范围、
+                            // 路障、封路三项，取走记录会让第三项找不到前面那句，另起一行。
+                            // 只认 `PoliceLocation`，别的事实各占一行。
+                            let stamp = field.observed_at_us;
+                            let joinable = field.kind == PoliceLocation;
+                            let line = if joinable {
+                                available.get(&stamp).copied()
+                            } else {
+                                None
+                            };
+                            if let Some(index) = line {
+                                lines[index].text.push_str(" / ");
+                                lines[index].text.push_str(&text);
+                            } else {
+                                if joinable {
+                                    available.insert(stamp, lines.len());
+                                }
+                                lines.push(CardLine {
+                                    text,
+                                    age: field.age,
+                                });
+                            }
+                        }
                     }
                 }
                 CardSection { label, lines }
@@ -1429,6 +1509,25 @@ impl Intelligence {
         }
     }
 
+    /// 通缉星级仍显示时，卡片一直保留，不按「无更新寿命」收起。
+    ///
+    /// 「星级消失」以警频里最近一次 `wantedPhase`（正在追捕 / 跟丢目视）携带的
+    /// 星级为准：只要它还带着 1..=6 星，卡片就不因长时间没有新情报而淡出；
+    /// 直到出现 standdown / heat / clear 这类把星级撤掉或降级的情报，才恢复
+    /// 正常的无更新寿命。之所以从情报里取而不是读游戏实时星级，是因为音频线程
+    /// 不能安全调用游戏的 wanted 原生（见 `wanted::player_stars`），实时读数暂时
+    /// 拿不到，而警频广播本身就带着「N 星」。
+    fn star_hold(&self) -> bool {
+        self.fields.iter().any(|(key, field)| {
+            key.target == "wantedPhase"
+                && key.subject.is_empty()
+                && key.detail.is_empty()
+                && field.definite_current_report()
+                && matches!(field.value("state"), "pursuit" | "visual_lost")
+                && wanted_stars(&field.values).is_some()
+        })
+    }
+
     fn note_people(&mut self, report: &Report) {
         if report.facts.iter().any(|fact| {
             fact.target == "suspects" && matches!(fact.value("state"), "multiple" | "split")
@@ -1962,6 +2061,9 @@ impl Intelligence {
         hold: bool,
         support_until: &BTreeMap<String, f64>,
     ) -> Option<Card> {
+        // 星级还在（正在追捕 / 跟丢 1..=6 星）就不按无更新寿命收起，
+        // 保留到星级消失为止。
+        let hold = hold || self.star_hold();
         let age = self.updated.map_or(f64::INFINITY, |time| now - time);
         if let Some((label, time)) = self.terminal {
             if age < FOLLOWUP_LIFE {
@@ -3068,11 +3170,12 @@ mod tests {
             .iter()
             .all(|field| field.value != "空中一号 · 返航中"));
 
-        assert!(status.card(145.0).is_none());
-        status.set_wanted_stars(Some(3));
-        assert!(status.card(200.0).is_some());
+        // 星级还在（level 3）就一直保留，不按无更新寿命收起，直到星级消失。
+        assert!(status.card(145.0).is_some());
+        assert!(status.card(400.0).is_some());
+        // 星级清零（Some(0)）立即收起。
         status.set_wanted_stars(Some(0));
-        assert!(status.card(200.0).is_none());
+        assert!(status.card(400.0).is_none());
         status.set_wanted_stars(None);
         assert!(status.card(110.0).is_some());
         status.apply(
@@ -3098,6 +3201,32 @@ mod tests {
         );
         assert_eq!(status.card(160.0).unwrap().heading, "追捕已结束");
         assert!(status.card(161.0).is_none());
+    }
+
+    #[test]
+    fn a_wanted_pursuit_keeps_the_card_until_the_stars_go_away() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":4}},
+                {"target":"location","values":{"place":"旧码头"}}
+            ])),
+            100.0,
+            101.0,
+        );
+        // 星级还在：早就超过 idle 与事实保留窗，卡片也留着。
+        assert_eq!(status.card(130.0).unwrap().heading, "正在追捕 · 4 星");
+        assert!(status.card(400.0).is_some());
+        // 星级撤掉（降级为 heat）后回到普通寿命：过期就收起。
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat"}}
+            ])),
+            401.0,
+            402.0,
+        );
+        assert!(status.card(403.0).is_some());
+        assert!(status.card(440.0).is_none());
     }
 
     #[test]
@@ -3163,13 +3292,16 @@ mod tests {
             );
         }
         let sections = card.sections();
+        // 嫌疑人姓名折进行首，人物 section 本身不再有标题。
         assert_eq!(
             sections
                 .iter()
                 .map(|section| section.label)
                 .collect::<Vec<_>>(),
-            ["现场线索", "警方行动", "嫌疑人", "嫌疑人 A", "嫌疑人 B"]
+            ["现场线索", "警方行动", "嫌疑人", "", ""]
         );
+        assert!(sections[3].lines[0].text.starts_with("嫌疑人 A · "));
+        assert!(sections[4].lines[0].text.starts_with("嫌疑人 B · "));
         assert!(sections[3]
             .lines
             .iter()
@@ -3216,10 +3348,8 @@ mod tests {
                 .map(|line| line.text.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            values(&sections[0]),
-            ["疑似地点 · 东站", "蓝色 · 轿车"]
-        );
+        // 目标合成一行：主位置 + 载具。
+        assert_eq!(values(&sections[0]), ["疑似地点 · 东站 · 蓝色 · 轿车"]);
         assert_eq!(
             values(&sections[1]),
             [
@@ -3228,11 +3358,12 @@ mod tests {
                 "空中一号 · 在途",
             ]
         );
+        // 一人一行：姓名折进行首，外貌 + 着装并成一行。
         assert_eq!(
             values(&sections[2]),
-            ["约 30 岁 · 高个子", "上装 · 灰色 · 夹克"]
+            ["嫌疑人 A · 约 30 岁 · 高个子 · 上装 · 灰色 · 夹克"]
         );
-        assert_eq!(values(&sections[3]), ["戴眼镜", "下装 · 长裤"]);
+        assert_eq!(values(&sections[3]), ["嫌疑人 B · 戴眼镜 · 下装 · 长裤"]);
     }
 
     #[test]
@@ -3267,7 +3398,7 @@ mod tests {
     }
 
     #[test]
-    fn one_known_person_takes_unassigned_looks_and_keeps_each_time() {
+    fn one_known_person_takes_unassigned_looks_into_one_line() {
         let mut status = Status::default();
         status.apply(
             reviewed(json!([
@@ -3290,19 +3421,16 @@ mod tests {
         assert!(sections.iter().all(|section| section.label != "未归属特征"));
         let person = sections
             .iter()
-            .find(|section| section.label == "嫌疑人 A")
-            .unwrap();
-        let line = |text: &str| {
-            person
-                .lines
-                .iter()
-                .find(|line| line.text.contains(text))
-                .unwrap_or_else(|| panic!("{text}"))
-        };
-        assert!(line("杰森").text.contains("身份已确认"));
-        assert_eq!(line("高个子").age, Some(10));
-        assert_eq!(line("白衬衫").age, Some(10));
-        assert_eq!(line("黑帽").age, Some(5));
+            .find(|section| section.lines.len() == 1 && section.lines[0].text.starts_with("嫌疑人 A · "))
+            .expect("the named person line");
+        // 一人一行：外貌与着装并入同一行，时间取该人最新一条（5 秒前）。
+        let merged = &person.lines[0];
+        assert!(merged.text.contains("杰森"));
+        assert!(merged.text.contains("身份已确认"));
+        assert!(merged.text.contains("高个子"));
+        assert!(merged.text.contains("白衬衫"));
+        assert!(merged.text.contains("黑帽"));
+        assert_eq!(merged.age, Some(5));
     }
 
     #[test]
@@ -5026,8 +5154,8 @@ mod tests {
         );
         let person = sections
             .iter()
-            .find(|section| section.label == "嫌疑人 A")
-            .expect("named person group");
+            .find(|section| section.lines.iter().any(|line| line.text.starts_with("嫌疑人 A · ")))
+            .expect("named person line");
         assert!(person.lines.iter().any(|line| line.text.contains("杰森")));
         assert!(person.lines.iter().any(|line| line.text.contains("短发")));
         assert!(person.lines.iter().any(|line| line.text.contains("夹克")));
@@ -5057,9 +5185,14 @@ mod tests {
             .find(|(label, _)| label == "未归属特征")
             .unwrap();
         assert!(unassigned.1.iter().any(|line| line.text.contains("夹克")));
-        assert!(labels.iter().any(|(label, lines)| {
-            label == "嫌疑人 A" && lines.iter().all(|line| !line.text.contains("夹克"))
-        }));
+        // 嫌疑人 A 那一行不应吞掉属于未归属的夹克。
+        let person_a: Vec<_> = labels
+            .iter()
+            .flat_map(|(_, lines)| lines.iter())
+            .filter(|line| line.text.starts_with("嫌疑人 A · "))
+            .collect();
+        assert!(!person_a.is_empty(), "the named person line");
+        assert!(person_a.iter().all(|line| !line.text.contains("夹克")));
     }
 
     #[test]
@@ -5087,7 +5220,10 @@ mod tests {
         let card = status.card(14.0).unwrap();
         let sections = card.sections();
         assert!(sections.iter().any(|section| {
-            section.label == "嫌疑人 A" && section.lines.iter().any(|line| line.text.contains("夹克"))
+            section
+                .lines
+                .iter()
+                .any(|line| line.text.starts_with("嫌疑人 A · ") && line.text.contains("夹克"))
         }));
         assert!(sections.iter().any(|section| {
             section.label == "未归属特征"
@@ -5111,7 +5247,10 @@ mod tests {
         let sections = card.sections();
         assert!(sections.iter().all(|section| section.label != "警情提醒"));
         assert!(sections.iter().any(|section| {
-            section.label == "嫌疑人 A" && section.lines.iter().any(|line| line.text.contains("持械"))
+            section
+                .lines
+                .iter()
+                .any(|line| line.text.starts_with("嫌疑人 A · ") && line.text.contains("持械"))
         }));
     }
 
@@ -5583,7 +5722,9 @@ mod tests {
             || unreachable!(),
         )?;
         assert_eq!(status.card(23.9).unwrap().heading, "正在追捕 · 2 星");
-        assert!(status.card(24.0).is_none());
+        // 星级还在就不按 idle 收起，等 standdown 才消失。
+        assert!(status.card(24.0).is_some());
+        assert!(status.card(60.0).is_some());
 
         status.observe(None, "standdown", 28.0, 28.1, || unreachable!())?;
         status.apply(Report::standdown("各单位撤回"), 28.0, 28.1);

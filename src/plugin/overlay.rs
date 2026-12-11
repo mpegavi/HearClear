@@ -136,6 +136,8 @@ struct CaptionWindow {
     card_since: Option<Instant>,
     card_page: usize,
     card_pages: usize,
+    /// 卡片输入消失后，退出淡出动画的起始时刻。
+    card_exit_started: Option<Instant>,
     panel: Option<HudPanel>,
     visible: bool,
 }
@@ -198,6 +200,7 @@ impl CaptionWindow {
             card_since: None,
             card_page: 0,
             card_pages: 1,
+            card_exit_started: None,
             panel: None,
             visible: false,
         })
@@ -429,6 +432,50 @@ impl CaptionWindow {
         now: Instant,
         review_window: Duration,
     ) {
+        // 退出动画：卡片输入消失后不立刻藏窗口，先用上一帧快照继续显示，
+        // 整体透明度线性降到 0，再隐藏。上游 PoliceChannelOverlay 的退出也是
+        // 这么走的（保留最后一帧 + 渐隐），这里对齐它的观感。
+        // 此时调用方已经把 card_panel 置空，所以面板取上一帧记住的 self.panel。
+        if card.is_none() {
+            if let Some(previous) = self.card.clone() {
+                let started = *self.card_exit_started.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(started);
+                if elapsed < CARD_EXIT {
+                    let dim = exit_dim(elapsed);
+                    let last_panel = self.panel;
+                    let pages = self.card_pages.max(1);
+                    let page = self.card_page.min(pages - 1);
+                    self.render_content(
+                        last_panel,
+                        font_family,
+                        true,
+                        |surface, style| card_height(surface, style, &previous),
+                        |surface, style| {
+                            draw_card_dim(
+                                surface,
+                                style,
+                                &previous,
+                                elapsed_for_page(page, pages, review_window),
+                                review_window,
+                                dim,
+                            );
+                        },
+                    );
+                    return;
+                }
+                self.card_exit_started = None;
+                self.card = None;
+                self.card_pages = 1;
+                self.card_page = 0;
+                self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
+                return;
+            }
+            self.card_exit_started = None;
+            self.render_content(None, font_family, false, |_, _| 0, |_, _| {});
+            return;
+        }
+        // 又有卡片了：取消退出计时，按正常路径绘制。
+        self.card_exit_started = None;
         let content_changed = match (&self.card, &card) {
             (Some(previous), Some(next)) => !previous.same_facts(next),
             (None, None) => false,
@@ -1667,6 +1714,8 @@ mod police_card_text_tests {
 
 struct CardRow {
     section: usize,
+    /// 该行的年龄（秒）。用于按新旧做亮度渐隐，与上游 `factExpireSec` 的新旧强调一致。
+    age: Option<u32>,
     value: CardText,
 }
 
@@ -1754,6 +1803,7 @@ impl CardLayout {
                 );
                 rows.extend(fragments.into_iter().map(|value| CardRow {
                     section: index,
+                    age: line.age,
                     value,
                 }));
             }
@@ -1849,12 +1899,58 @@ fn card_height(surface: &mut Surface, style: HudPanel, card: &PoliceCard) -> i32
     CardLayout::measure(surface, style, card).height()
 }
 
+/// 行亮度系数：3 秒内满亮，3→45 秒线性压暗到下限 70，
+/// 45 秒以后保持下限。对应上游警报横幅 45 秒过期期内的新旧强调，
+/// 但保留较低底亮以适配本项目更长的保留窗（FACT_HISTORY=90s）。
+fn row_fade(age: Option<u32>) -> u8 {
+    const FADE_START: u32 = 3;
+    const FADE_END: u32 = 45;
+    const FLOOR: u32 = 70;
+    match age {
+        Some(age) if age > FADE_START => {
+            let span = FADE_END - FADE_START;
+            let t = (age - FADE_START).min(span);
+            let value = 255 - (255 - FLOOR) * t / span;
+            value as u8
+        }
+        _ => 255,
+    }
+}
+
+/// 按亮度系数缩放 BGRA 的 alpha 通道，颜色保持不变。
+fn scale_alpha(ink: [u8; 4], factor: u8) -> [u8; 4] {
+    let alpha = (u16::from(ink[3]) * u16::from(factor) / 255) as u8;
+    [ink[0], ink[1], ink[2], alpha]
+}
+
+/// 卡片退出动画时长：卡片内容消失后，保留最后一帧并整体淡出这么久。
+const CARD_EXIT: Duration = Duration::from_millis(180);
+
+/// 退出动画的亮度系数：180ms 内从满亮线性降到 0。
+fn exit_dim(elapsed: Duration) -> u8 {
+    let span = CARD_EXIT.as_millis();
+    let left = span.saturating_sub(elapsed.as_millis());
+    (255 * left / span.max(1)) as u8
+}
+
 fn draw_card(
     surface: &mut Surface,
     style: HudPanel,
     card: &PoliceCard,
     elapsed: Duration,
     review_window: Duration,
+) -> usize {
+    draw_card_dim(surface, style, card, elapsed, review_window, 255)
+}
+
+/// 画卡片；`dim` 是整体亮度上限（255 为满亮），退出动画用它整体淡出。
+fn draw_card_dim(
+    surface: &mut Surface,
+    style: HudPanel,
+    card: &PoliceCard,
+    elapsed: Duration,
+    review_window: Duration,
+    dim: u8,
 ) -> usize {
     let [width, height] = surface.size();
     let layout = CardLayout::measure(surface, style, card);
@@ -1863,15 +1959,18 @@ fn draw_card(
     let bottom = layout.height().min(height);
     let pages = layout.pages(bottom);
     let page = card_page(elapsed, pages.len(), review_window);
-    let body = style.paint.body.bgra(WHITE, 255);
-    let meta = style.paint.body.bgra(ORIGINAL, 191);
-    let title = style.paint.body.bgra(AMBER, 255);
-    let prefix = style
-        .paint
-        .prefix
-        .bgra(Module::PoliceStatus.default_inks()[0], 232);
-    let background_alpha =
-        style.paint.prefix.bgra(AMBER, 148)[3].max(style.paint.body.bgra(WHITE, 148)[3]);
+    let body = scale_alpha(style.paint.body.bgra(WHITE, 255), dim);
+    let meta = scale_alpha(style.paint.body.bgra(ORIGINAL, 191), dim);
+    let title = scale_alpha(style.paint.body.bgra(AMBER, 255), dim);
+    let prefix = scale_alpha(
+        style
+            .paint
+            .prefix
+            .bgra(Module::PoliceStatus.default_inks()[0], 232),
+        dim,
+    );
+    let background_alpha = scale_alpha(style.paint.prefix.bgra(AMBER, 148), dim)[3]
+        .max(scale_alpha(style.paint.body.bgra(WHITE, 148), dim)[3]);
     surface.fill([0, 0, width, bottom], [31, 25, 21, background_alpha]);
 
     let title_end = (padding + layout.heading.height).min(bottom);
@@ -1916,12 +2015,13 @@ fn draw_card(
                 prefix,
             );
         }
+        let fade = row_fade(row.age);
         row.value.draw(
             surface,
             [padding, top, right, end],
             [style.font_size, style.secondary_size],
             false,
-            [body, meta],
+            [scale_alpha(body, fade), scale_alpha(meta, fade)],
             layout.gap,
         );
         previous = Some(row.section);

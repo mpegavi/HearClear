@@ -7,8 +7,9 @@ use std::{
 /// 新条目入场这段时间里，读者读不到完整的一句，要额外补进停留时长。
 ///
 /// 入场动画 260 ms（`POLICE_SCROLL_DURATION`）里条目从零高度长起来，
-/// 文字还没排满。再加约 90 ms 给文字提交到画面的延迟。
-pub(crate) const REVEAL_ALLOWANCE: f64 = 0.35;
+/// 文字还没排满，再留约 90 ms 给文字提交到画面的延迟；上游取 450 ms，
+/// 这里对齐上游，比纯动画时长多留约 100 ms 的余量。
+pub(crate) const REVEAL_ALLOWANCE: f64 = 0.45;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Broadcast {

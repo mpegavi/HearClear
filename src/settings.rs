@@ -135,6 +135,8 @@ pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
 pub const MAX_POLICE_RECENT_LINES: u8 = 12;
 pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 25;
 pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
+/// 警频字幕默认前移（毫秒）。识别有半拍延迟，前移锚点把它抵消。
+pub const DEFAULT_POLICE_OFFSET_MS: i32 = 1200;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -268,7 +270,7 @@ impl BlockStyles {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubtitleStyles {
     pub radio: ChannelStyle,
@@ -287,6 +289,30 @@ pub struct SubtitleStyles {
     pub police_recent_lines: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_idle_seconds: Option<u8>,
+}
+
+impl Default for SubtitleStyles {
+    fn default() -> Self {
+        Self {
+            radio: ChannelStyle::default(),
+            music: ChannelStyle::default(),
+            npc: ChannelStyle::default(),
+            // 警频默认前移 1.2 s：识别本身有半拍延迟，把字幕锚点前移抵消它，
+            // 让警官「说的话」和屏幕上的字基本同时到。其余频道维持 0。
+            police: ChannelStyle {
+                display: None,
+                offset_ms: DEFAULT_POLICE_OFFSET_MS,
+            },
+            lyrics_position: LyricsPosition::default(),
+            lyrics_size: None,
+            lyrics_mode: None,
+            blocks: BlockStyles::default(),
+            police_display: PoliceDisplay::default(),
+            police_feed: PoliceFeedMode::default(),
+            police_recent_lines: None,
+            police_idle_seconds: None,
+        }
+    }
 }
 
 impl SubtitleStyles {

@@ -12,7 +12,7 @@
     "radio": { "offset_ms": 0 },
     "music": { "offset_ms": 0 },
     "npc": { "offset_ms": 0 },
-    "police": { "offset_ms": 0 },
+    "police": { "offset_ms": 1200 },
     "lyrics_position": "follow-layout",
     "police_display": "radio-and-card",
     "police_feed": "recent",
