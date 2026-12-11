@@ -59,6 +59,14 @@ pub struct Card {
     pub heading: String,
     pub heading_age: Option<u32>,
     pub fields: Vec<CardField>,
+    /// 当前星级（`None` = 读不到/没有悬赏）。渲染端据此给边框上色：
+    /// 上游 `PoliceChannelOverlay` 的边框随通缉等级变红，等级越高越亮。
+    pub stars: Option<u8>,
+    /// 最近一条目视事实是不是「已失去目视」。渲染端据此让边框呼吸，
+    /// 提示玩家目标跟丢了。
+    pub lost: bool,
+    /// 卡面上的事实是否全部/部分只是转述（未确认）。渲染端据此画虚线框。
+    pub reported: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,9 +93,28 @@ pub struct CardField {
     pub age: Option<u32>,
     pub(crate) subject: Option<CardSubject>,
     pub(crate) observed_at_us: i64,
+    /// 这条事实只是「转述/未确认」（`actionPhase == reported`）。
+    /// 渲染端据此把边框画成虚线，与上游「已通报但未目视确认」的虚线框一致。
+    pub(crate) reported: bool,
 }
 
 impl Card {
+    fn new(heading: impl Into<String>, heading_age: Option<u32>) -> Self {
+        Self {
+            heading: heading.into(),
+            heading_age,
+            fields: Vec::new(),
+            stars: None,
+            lost: false,
+            reported: false,
+        }
+    }
+
+    fn with_fields(mut self, fields: Vec<CardField>) -> Self {
+        self.fields = fields;
+        self
+    }
+
     /// Seconds on the clock are not a new fact. Paging stays on the same card.
     #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
     pub(crate) fn same_facts(&self, other: &Self) -> bool {
@@ -146,6 +173,49 @@ pub(crate) struct CardSection<'a> {
 pub(crate) struct CardLine {
     pub text: String,
     pub age: Option<u32>,
+    /// 需要多种颜色时按段给出；空表示整行同色，用 `text` 画。
+    ///
+    /// 目前只有「位置 + 载具」合成的那一行用得上：载具颜色词单独标红，
+    /// 与上游 `mobilityBlock` 把 `colorLabel` 画成强调色一致。分段只是
+    /// 渲染提示，`text` 始终是完整一行，渲染端画不下时可以退回单色。
+    pub spans: Vec<CardSpan>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) struct CardSpan {
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
+    pub text: String,
+    /// true = 用强调色画（渲染端的 `inks[1]`）。
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
+    pub alert: bool,
+}
+
+#[cfg(any(windows, test))]
+impl CardSpan {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            alert: false,
+        }
+    }
+}
+
+/// 把 `颜色 · 型号` 拆成两段，颜色词用强调色。
+///
+/// 单个词（只有型号或只有颜色）时不分段：分不清是颜色还是型号的内容
+/// 标红反而会误导。
+#[cfg(any(windows, test))]
+fn mobility_spans(value: &str) -> Vec<CardSpan> {
+    match value.split_once(" · ") {
+        Some((color, rest)) => vec![
+            CardSpan {
+                text: color.into(),
+                alert: true,
+            },
+            CardSpan::plain(format!(" · {rest}")),
+        ],
+        None => Vec::new(),
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -196,30 +266,44 @@ impl Card {
                                 Location => location_lines.push(CardLine {
                                     text: field.value.clone(),
                                     age: field.age,
+                                    spans: Vec::new(),
                                 }),
                                 Tracker => {
                                     tracker_line = Some(CardLine {
                                         text: format!("定位 · {}", field.value),
                                         age: field.age,
+                                        spans: Vec::new(),
                                     });
                                 }
                                 _ => location_lines.push(CardLine {
                                     text: field.value.clone(),
                                     age: field.age,
+                                    spans: Vec::new(),
                                 }),
                             }
                         }
                         if let Some(mob) = mobility {
                             if !mob.value.trim().is_empty() {
+                                let spans = mobility_spans(&mob.value);
                                 match location_lines.first_mut() {
                                     Some(first) if !first.text.contains(mob.value.as_str()) => {
+                                        // 载具并到这一行，颜色词单独一段交给渲染端标红。
+                                        let mut merged =
+                                            vec![CardSpan::plain(format!("{} · ", first.text))];
+                                        if spans.is_empty() {
+                                            merged.push(CardSpan::plain(&mob.value));
+                                        } else {
+                                            merged.extend(spans);
+                                        }
                                         first.text.push_str(" · ");
                                         first.text.push_str(&mob.value);
+                                        first.spans = merged;
                                     }
                                     Some(_) => {}
                                     None => location_lines.push(CardLine {
                                         text: mob.value.clone(),
                                         age: mob.age,
+                                        spans,
                                     }),
                                 }
                             }
@@ -256,7 +340,11 @@ impl Card {
                         } else {
                             format!("{} · {text}", subject.label)
                         };
-                        lines.push(CardLine { text, age });
+                        lines.push(CardLine {
+                            text,
+                            age,
+                            spans: Vec::new(),
+                        });
                     }
                     _ => {
                         let mut available = BTreeMap::<_, usize>::new();
@@ -287,6 +375,7 @@ impl Card {
                                 lines.push(CardLine {
                                     text,
                                     age: field.age,
+                                    spans: Vec::new(),
                                 });
                             }
                         }
@@ -1767,6 +1856,16 @@ impl Status {
     }
 
     pub fn card(&self, now: f64) -> Option<Card> {
+        let mut card = self.build_card(now)?;
+        // 边框的两种状态：通缉等级（越高越红）与「已失去目视」（呼吸）。
+        // 都是渲染提示，不参与 `same_facts`，所以不会影响分页。
+        card.stars = self.wanted_stars.filter(|level| (1..=6).contains(level));
+        card.lost = self.facts.sight_lost();
+        card.reported = !card.fields.is_empty() && card.fields.iter().all(|field| field.reported);
+        Some(card)
+    }
+
+    fn build_card(&self, now: f64) -> Option<Card> {
         // 卡片保留到下一次更新：不再按「无更新寿命」收起，也不再因为星级归零
         // 就直接消失。警情本身就是低频信息，收起之后玩家再想确认「刚才说谁」
         // 已经没地方看了；这一条跟警频字幕的 `PERSIST_LINE` 是同一个决定。
@@ -1777,9 +1876,9 @@ impl Status {
         if let Some(card) = self.facts.ending(now) {
             // 结束通告留着，除非之后又有新的警频进来——那时玩家要看的已经是
             // 「听到一句新的」，而不是几分钟前的「各单位撤回」。
-            let superseded = self.last_activity.is_some_and(|(onset, _)| {
-                self.facts.terminal.is_some_and(|(_, end)| onset > end)
-            });
+            let superseded = self
+                .last_activity
+                .is_some_and(|(onset, _)| self.facts.terminal.is_some_and(|(_, end)| onset > end));
             if !superseded {
                 return Some(card);
             }
@@ -1790,27 +1889,31 @@ impl Status {
             .or_else(|| {
                 let (onset, time) = self.last_activity?;
                 let after_end = self.facts.terminal.is_none_or(|(_, end)| onset > end);
-                (after_end && now - time < ACTIVITY_LIFE).then(|| Card {
-                    heading: "收到警频通报".into(),
-                    heading_age: None,
-                    fields: Vec::new(),
-                })
+                (after_end && now - time < ACTIVITY_LIFE).then(|| Card::new("收到警频通报", None))
             })
     }
 }
 
 impl Intelligence {
+    /// 最近一条目视事实（`visual` 的 `state`）是不是「已失去目视」。
+    ///
+    /// 再看到目标会写一条新的 `visual` 事实，这条自然翻回 false——所以它不需要
+    /// 额外的过期时间，事实表里留下的永远是最后一版。
+    fn sight_lost(&self) -> bool {
+        self.fields
+            .iter()
+            .filter(|(key, _)| key.target == "visual")
+            .max_by(|(_, left), (_, right)| left.observed_at.total_cmp(&right.observed_at))
+            .is_some_and(|(_, field)| field.value("state") == "lost")
+    }
+
     fn ending(&self, now: f64) -> Option<Card> {
         let (label, time) = self.terminal?;
         // 结束通告（追捕已结束 / 各单位撤回）同样保留到下一次更新，不再按
         // `FOLLOWUP_LIFE` 收起：收起之后卡片会空白几分钟，而这段时间里玩家
         // 最想确认的正是「刚刚是不是结束了」。新的事实进来会清掉 `terminal`
         // （`apply` 里 `self.terminal = None`），所以这里不必再拿时间兜底。
-        (true).then(|| Card {
-            heading: label.into(),
-            heading_age: Some(age_seconds(now, time)),
-            fields: Vec::new(),
-        })
+        (true).then(|| Card::new(label, Some(age_seconds(now, time))))
     }
 
     fn apply(&mut self, report: &Report, onset: f64, idle_timeout: f64, hold: bool) {
@@ -2578,11 +2681,7 @@ impl Intelligence {
         let age = self.updated.map_or(f64::INFINITY, |time| now - time);
         if let Some((label, time)) = self.terminal {
             if age < FOLLOWUP_LIFE {
-                return Some(Card {
-                    heading: label.into(),
-                    heading_age: Some(age_seconds(now, time)),
-                    fields: Vec::new(),
-                });
+                return Some(Card::new(label, Some(age_seconds(now, time))));
             }
         }
         let life = self.life(idle_timeout);
@@ -2809,6 +2908,7 @@ impl Intelligence {
                         age: Some(age_seconds(now, field.observed_at)),
                         subject,
                         observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
+                        reported: field.value("actionPhase") == "reported",
                     },
                     priority,
                 ))
@@ -2817,20 +2917,21 @@ impl Intelligence {
         fields.sort_by_key(|(field, priority)| (field.kind as u8, *priority, field.age));
         let fields: Vec<_> = fields.into_iter().map(|(field, _)| field).collect();
         if let Some(heading) = search_heading {
-            return Some(Card {
-                heading: heading.text,
-                heading_age: Some(age_seconds(now, heading.observed_at)),
-                fields,
-            });
+            return Some(
+                Card::new(heading.text, Some(age_seconds(now, heading.observed_at)))
+                    .with_fields(fields),
+            );
         }
         if phase.is_none() && fields.is_empty() {
             return None;
         }
-        Some(Card {
-            heading: phase.map_or_else(|| "警情动态".into(), |(_, _, text)| text.clone()),
-            heading_age: phase.map(|(_, field, _)| age_seconds(now, field.observed_at)),
-            fields,
-        })
+        Some(
+            Card::new(
+                phase.map_or_else(|| "警情动态".into(), |(_, _, text)| text.clone()),
+                phase.map(|(_, field, _)| age_seconds(now, field.observed_at)),
+            )
+            .with_fields(fields),
+        )
     }
 }
 
@@ -3651,12 +3752,16 @@ mod tests {
         let mut current = Card {
             heading: "正在追捕".into(),
             heading_age: Some(3),
+            stars: None,
+            lost: false,
+            reported: false,
             fields: vec![CardField {
                 kind: CardFieldKind::Location,
                 value: "旧码头".into(),
                 age: Some(3),
                 subject: None,
                 observed_at_us: 1_000_000,
+                reported: false,
             }],
         };
         let mut later = current.clone();
@@ -3883,6 +3988,62 @@ mod tests {
     }
 
     #[test]
+    fn the_card_carries_the_wanted_tone_and_a_lost_sight() {
+        // 渲染端靠这两个字段决定边框颜色与呼吸：星级越高越红，跟丢目标时呼吸。
+        // 它们不进 `same_facts`，所以星级变化不会把分页重置。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"visual","values":{"state":"lost","observerId":"ground_1"}},
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.set_wanted_stars(Some(3));
+        let card = status.card(12.0).unwrap();
+        assert_eq!(card.stars, Some(3));
+        assert!(card.lost);
+        // 再看到目标：新的一条 `visual` 覆盖同一条事实，越界呼吸随之停。
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","observerId":"ground_1"}}
+            ])),
+            13.0,
+            13.0,
+        );
+        let card = status.card(14.0).unwrap();
+        assert!(!card.lost);
+        // 星级归零就不再上色（边框回到面板本色）。
+        status.set_wanted_stars(Some(0));
+        assert_eq!(status.card(14.0).unwrap().stars, None);
+    }
+
+    #[test]
+    fn a_card_of_nothing_but_reported_facts_gets_the_dashed_frame() {
+        // 整卡都是「转述/未确认」时边框画虚线；混进一条直接观察的事实就不再是
+        // 全是转述，边框回到实线。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"旧码头","actionPhase":"reported"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert!(status.card(11.0).unwrap().reported);
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"description":"戴眼镜","subjectId":"first"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        assert!(!status.card(13.0).unwrap().reported);
+    }
+
+    #[test]
     fn only_the_deployment_section_is_drawn_as_chips() {
         // 上游把在场单位画成一排带阶段色的小方块（`GtaSub.cs:4720` 起），
         // 其余段落仍是「标签 + 文字行」。这一段标记让渲染端知道换画法。
@@ -3908,7 +4069,10 @@ mod tests {
         assert_eq!(deployment.label, "警方部署");
         assert_eq!(deployment.lines.len(), 2);
         // 「已到场」是渲染端标红底判据，改文案要一起改 `chip_rank`。
-        assert!(deployment.lines.iter().any(|line| line.text.contains("已到场")));
+        assert!(deployment
+            .lines
+            .iter()
+            .any(|line| line.text.contains("已到场")));
     }
 
     #[test]
@@ -3919,6 +4083,7 @@ mod tests {
             age: Some(1),
             subject: None,
             observed_at_us: 0,
+            reported: false,
         };
         // 故意打乱送入顺序：上游 `PoliceChannelOverlay.qml` 画的是
         // header（目视/搜索/action）→ mobility → location → appearance 区
@@ -3927,6 +4092,9 @@ mod tests {
         let card = Card {
             heading: "警情动态".into(),
             heading_age: Some(1),
+            stars: None,
+            lost: false,
+            reported: false,
             fields: vec![
                 field(CardFieldKind::Support, "地面二组 · 在途"),
                 field(CardFieldKind::Appearance, "短发"),
@@ -3988,6 +4156,18 @@ mod tests {
         };
         // 目标合成一行：主位置 + 载具。
         assert_eq!(values(&sections[0]), ["疑似地点 · 东站 · 蓝色 · 轿车"]);
+        // 载具颜色单独一段，渲染端才好标红；拼起来必须还是整行文字。
+        let spans = &sections[0].lines[0].spans;
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "疑似地点 · 东站 · 蓝色 · 轿车"
+        );
+        assert_eq!(spans.len(), 3);
+        assert!(spans[1].alert && spans[1].text == "蓝色");
+        assert!(!spans[0].alert && !spans[2].alert);
         // 一人一行：姓名折进行首，外貌 + 着装并成一行。
         assert_eq!(
             values(&sections[1]),
@@ -6699,6 +6879,7 @@ mod tests {
                 age: Some(0),
                 subject: None,
                 observed_at_us: 2_000_000,
+                reported: false,
             }]
         );
     }

@@ -492,6 +492,7 @@ impl CaptionWindow {
                                 elapsed_for_page(page, pages, review_window),
                                 review_window,
                                 dim,
+                                1.0,
                             );
                         },
                     );
@@ -527,7 +528,16 @@ impl CaptionWindow {
         };
         let mut pages = self.card_pages;
         let page = card_page(elapsed, pages, review_window);
-        let changed = card != self.card || page != self.card_page;
+        // 目标跟丢时边框呼吸：1.6 秒一个来回，让「已失去目视」在余光里也能被看见。
+        let lost = card.as_ref().is_some_and(|card| card.lost);
+        let pulse = if lost {
+            let phase = elapsed.as_secs_f32() * std::f32::consts::TAU / 1.6;
+            phase.sin() * 0.5 + 0.5
+        } else {
+            1.0
+        };
+        // 呼吸是逐帧变化的，面板没变也得重画。
+        let changed = card != self.card || page != self.card_page || lost;
         self.render_content(
             panel.filter(|_| card.is_some()),
             font_family,
@@ -538,7 +548,7 @@ impl CaptionWindow {
             },
             |surface, style| {
                 if let Some(card) = &card {
-                    pages = draw_card(surface, style, card, elapsed, review_window);
+                    pages = draw_card(surface, style, card, elapsed, review_window, pulse);
                 }
             },
         );
@@ -861,6 +871,8 @@ impl Window {
                     heading: field.value.clone(),
                     heading_age: None,
                     fields: Vec::new(),
+                    stars: None,
+                    lost: false,
                 }),
                 notice_panel,
                 police_font,
@@ -1649,6 +1661,15 @@ struct CardText {
     text_height: i32,
     height: i32,
     age_column: i32,
+    /// 需要多种颜色时的分段；空表示整行用 `text` 单色画。
+    runs: Vec<CardRun>,
+}
+
+/// 一行里的一段文字。`alert` 为真时用强调色（`inks[1]`）画。
+struct CardRun {
+    text: Vec<u16>,
+    alert: bool,
+    width: i32,
 }
 
 impl CardText {
@@ -1679,7 +1700,60 @@ impl CardText {
             text_height,
             height,
             age_column,
+            runs: Vec::new(),
         }
+    }
+
+    /// 带颜色的行：整行放得下才算成立。
+    ///
+    /// 放不下就返回 `None`，让调用方退回单色分行——多色还要按段折行，而卡面
+    /// 里唯一需要两种颜色的就是「位置 + 载具」那一行，长到要换行时把颜色丢给
+    /// 整行反而更清楚。
+    fn measure_spans(
+        surface: &mut Surface,
+        spans: &[crate::police_status::CardSpan],
+        age: Option<u32>,
+        width: i32,
+        sizes: [i32; 2],
+        age_column: i32,
+    ) -> Option<Self> {
+        let [font, age_size] = sizes;
+        let age = age.map_or_else(Vec::new, |value| encode(&age_label(value)));
+        let age_column = if age.is_empty() { 0 } else { age_column };
+        let text_width = (width - age_column).max(1);
+        let mut runs = Vec::new();
+        let mut joined = String::new();
+        let mut total = 0;
+        for span in spans {
+            let text = encode(&span.text);
+            let span_width = surface.text_width(&text, font, false);
+            total += span_width;
+            joined.push_str(&span.text);
+            runs.push(CardRun {
+                text,
+                alert: span.alert,
+                width: span_width,
+            });
+        }
+        if runs.is_empty() || total > text_width {
+            return None;
+        }
+        let text = encode(&joined);
+        let text_height = surface.measure(&text, text_width, font, false, LEFT | SINGLE);
+        let age_height = surface.measure(&age, width, age_size, false, LEFT | SINGLE);
+        let height = if age_column == 0 {
+            text_height + age_height
+        } else {
+            text_height.max(age_height)
+        };
+        Some(Self {
+            text,
+            age,
+            text_height,
+            height,
+            age_column,
+            runs,
+        })
     }
 
     fn measure_rows(
@@ -1771,14 +1845,30 @@ impl CardText {
     ) {
         let text_right = right - self.age_column;
         let text_bottom = bottom.min(top + self.text_height);
-        surface.text(
-            &self.text,
-            [left, top, text_right, text_bottom],
-            font,
-            bold,
-            LEFT | WRAP,
-            text_ink,
-        );
+        if self.runs.is_empty() {
+            surface.text(
+                &self.text,
+                [left, top, text_right, text_bottom],
+                font,
+                bold,
+                LEFT | WRAP,
+                text_ink,
+            );
+        } else {
+            // 分段逐段画：每段的宽度在度量时已经算好，这里只累加横坐标。
+            let mut x = left;
+            for run in &self.runs {
+                surface.text(
+                    &run.text,
+                    [x, top, (x + run.width + 2).min(text_right), text_bottom],
+                    font,
+                    bold,
+                    LEFT | SINGLE,
+                    if run.alert { age_ink } else { text_ink },
+                );
+                x += run.width;
+            }
+        }
         let age_bounds = if self.age_column == 0 {
             [left, text_bottom, right, bottom]
         } else {
@@ -1992,6 +2082,23 @@ impl CardLayout {
                 continue;
             }
             for line in section.lines {
+                if !line.spans.is_empty() {
+                    if let Some(value) = CardText::measure_spans(
+                        surface,
+                        &line.spans,
+                        line.age,
+                        content_width,
+                        [font, age_size],
+                        age_column(font * 6),
+                    ) {
+                        rows.push(CardRow {
+                            section: index,
+                            age: line.age,
+                            body: CardBody::Line(value),
+                        });
+                        continue;
+                    }
+                }
                 let fragments = CardText::measure_rows(
                     surface,
                     &line.text,
@@ -2190,8 +2297,9 @@ fn draw_card(
     card: &PoliceCard,
     elapsed: Duration,
     review_window: Duration,
+    pulse: f32,
 ) -> usize {
-    draw_card_dim(surface, style, card, elapsed, review_window, 255)
+    draw_card_dim(surface, style, card, elapsed, review_window, 255, pulse)
 }
 
 /// 画卡片；`dim` 是整体亮度上限（255 为满亮），退出动画用它整体淡出。
@@ -2202,6 +2310,7 @@ fn draw_card_dim(
     elapsed: Duration,
     review_window: Duration,
     dim: u8,
+    pulse: f32,
 ) -> usize {
     let [width, height] = surface.size();
     let layout = CardLayout::measure(surface, style, card);
@@ -2322,7 +2431,65 @@ fn draw_card_dim(
             meta,
         );
     }
+    draw_tone_border(surface, card, width, bottom, dim, pulse);
     pages.len()
+}
+
+/// 边框跟着通缉等级变红，跟丢目标时呼吸；事实只是转述时画虚线。
+///
+/// 上游 `PoliceChannelOverlay` 的外框按星星数加红、`lost` 时整圈呼吸、
+/// `reported` 用虚线框表示「已通报但没有目视确认」。面板底图是四个频道共用
+/// 的 `HudPanel`，所以在卡面内侧再画一圈 2 px 的色调边框，只影响警情卡。
+fn draw_tone_border(
+    surface: &mut Surface,
+    card: &PoliceCard,
+    width: i32,
+    bottom: i32,
+    dim: u8,
+    pulse: f32,
+) {
+    if width < 4 || bottom < 4 {
+        return;
+    }
+    let colour = match card.stars.filter(|level| *level > 0) {
+        // 1 星 ~94，6 星 ~214；跟丢目标时在 0.55..1 之间呼吸。
+        Some(stars) => {
+            let level = f32::from(stars.min(6));
+            let alpha = (70.0 + 24.0 * level) * (0.55 + 0.45 * pulse);
+            Some(scale_alpha(
+                [40, 40, 190, alpha.clamp(0.0, 255.0) as u8],
+                dim,
+            ))
+        }
+        // 没有悬赏、只是有人通报过：琥珀色虚线，别把边框画得比事实还响。
+        None if card.reported => Some(scale_alpha([40, 150, 190, 110], dim)),
+        None => None,
+    };
+    let Some(colour) = colour else {
+        return;
+    };
+    if card.reported {
+        let (dash, step) = (6, 11);
+        let mut x = 0;
+        while x < width {
+            let end = (x + dash).min(width);
+            surface.fill([x, 0, end, 2], colour);
+            surface.fill([x, bottom - 2, end, bottom], colour);
+            x += step;
+        }
+        let mut y = 0;
+        while y < bottom {
+            let end = (y + dash).min(bottom);
+            surface.fill([0, y, 2, end], colour);
+            surface.fill([width - 2, y, width, end], colour);
+            y += step;
+        }
+    } else {
+        surface.fill([0, 0, width, 2], colour);
+        surface.fill([0, bottom - 2, width, bottom], colour);
+        surface.fill([0, 0, 2, bottom], colour);
+        surface.fill([width - 2, 0, width, bottom], colour);
+    }
 }
 
 /// Renders the layout editor's sample content with the same painter as the HUD.
@@ -2500,6 +2667,8 @@ fn draw_sample(
                         observed_at_us: i64::from(30 - age) * 1_000_000,
                     })
                     .collect(),
+                stars: Some(3),
+                lost: true,
             };
             draw_card(
                 surface,
@@ -2507,6 +2676,7 @@ fn draw_sample(
                 &card,
                 Duration::ZERO,
                 card_review_window(settings.subtitle_styles.police_idle_seconds()),
+                1.0,
             );
         }
         Module::Lyrics => {
