@@ -105,6 +105,12 @@ struct Hyp {
     fit_corr: f64,
     last: f64,
     polarity: f64,
+    /// 最近一次参考峰（overlap）复核命中的不同哈希数与它对应的音频时刻。
+    /// 每窗最多用一次、只取最强的一次，绝不把多窗累加（上游 `_process` 的
+    /// `spectral` / `spectrum_stamp` / `spectrum_offsets` 同口径）。
+    spectral: usize,
+    spectrum_stamp: f64,
+    spectrum_offsets: HashSet<i64>,
     consumed_until: f64,
     published_until: f64,
 }
@@ -127,6 +133,9 @@ impl Hyp {
             fit_corr: 0.0,
             last: stamp,
             polarity: 1.0,
+            spectral: 0,
+            spectrum_stamp: f64::NEG_INFINITY,
+            spectrum_offsets: HashSet::new(),
             consumed_until: f64::NEG_INFINITY,
             published_until: f64::NEG_INFINITY,
         }
@@ -268,6 +277,8 @@ fn process(
     h: &mut Hyp,
     counters: &mut Counters,
     query: &[f32],
+    raw: &[f32],
+    analyzer: &crate::fingerprint::Analyzer,
     end: f64,
     reference: &[f32],
     by: &HashMap<u32, Vec<i32>>,
@@ -421,17 +432,66 @@ fn process(
     };
     let _ = by;
 
+    // 参考峰（overlap）复核：mode 2 时，若最近 0.45 秒内做过一次强的参考行
+    // 对齐命中（>=12 个不同哈希、位置落在查询窗内），这段证据可以和声学块一起
+    // 佐证同一句。每窗最多做一次、只取最强的一次，绝不把多窗累加——同一段 PCM
+    // 不能反复加证据（上游 `_process` 的 `spectral` / `spectrum_stamp` /
+    // `spectrum_offsets`）。用未滤波的 `raw` 做频谱，与 `overlap::verify_rows`
+    // 的输入口径一致。
+    if p.mode == 2 && nh >= 4 && age < 0.45 {
+        let center = ((start - aligned) * sr / HOP as f64).round() as i32;
+        let frames = 1 + raw.len() / HOP;
+        let last_frame = center + frames as i32 - 3;
+        let key = (end * sr).round() as i64;
+        if !h.spectrum_offsets.contains(&key) {
+            h.spectrum_offsets.insert(key);
+            let rr: Vec<(i32, u32)> = pairs
+                .iter()
+                .copied()
+                .filter(|(t, _)| *t >= center + 1 && *t <= last_frame)
+                .collect();
+            if let Some((origin, count, lastq)) =
+                crate::overlap::verify_rows(analyzer, &rr, raw, center)
+            {
+                if (origin - center).abs() <= 2 && count >= 12 {
+                    let acoustic_stamp = start + f64::from(lastq) * HOP as f64 / sr;
+                    if end - acoustic_stamp <= 0.30 {
+                        h.spectral = count;
+                        h.spectrum_stamp = acoustic_stamp;
+                    }
+                }
+            }
+        }
+    }
+    let spec = if end - h.spectrum_stamp <= 0.45 {
+        h.spectral
+    } else {
+        0
+    };
+
     let strong = best.len() >= 2 && best.iter().take(2).map(|x| x.1).sum::<f64>() >= 0.50;
-    // The spectral "combined" path stays on the project's own spectral verify at
-    // integration time; without it only the strong acoustic path can confirm.
-    let combined = false;
-    let _ = (rarity, recall);
+    // 次强的确认路径（上游 mode 2 的 `combined`）：参考峰复核给出 >=12 个哈希、
+    // 至少一个正块够强，且观测到的参考事件足够多时也确认。只有声学强块不成时
+    // 才会用到，精度由参考行对齐本身与下游波形复核兜底。
+    let best_max = best.iter().map(|x| x.1).fold(f64::MIN, f64::max);
+    let combined = p.mode == 2
+        && spec >= 12
+        && !best.is_empty()
+        && best_max >= 0.20
+        && events.len() >= 4
+        && rarity >= 5.0
+        && recall >= 0.025;
     // 门槛整体放宽了一档：短促的警频（2～3 秒）很难凑够 6 个不同的哈希，
     // 尾块也可能落在 0.75 秒以外，旧门限会把整句判成未确认。精度改由下游的
     // 波形复核与「必须跨窗再确认」来保证，这里先让边缘命中活下来。
     let ok = (strong || combined) && nh >= 4 && negative < 2 && end - h.last < 1.20;
     let mut score = best.iter().take(3).map(|x| x.1).sum::<f64>().min(1.0)
         + 0.25 * h.fit_corr
+        + if p.mode == 2 {
+            0.15 * (spec as f64 / 24.0).min(1.0) + 0.15 * (recall / 0.15).min(1.0)
+        } else {
+            0.0
+        }
         - 0.22 * (negative.min(2) as f64);
 
     let independent_ok = ok;
@@ -447,7 +507,7 @@ fn process(
         contrary: negative,
         hashes: nh,
         recall,
-        spectrum: 0,
+        spectrum: spec,
         age,
         independent_ok,
         competitive_contradictions: 0,
@@ -463,6 +523,8 @@ fn process(
 
 pub struct Sequence {
     params: Params,
+    /// 参考峰（overlap）复核用的分析器；只用于 mode 2 的 `combined` 路径。
+    analyzer: crate::fingerprint::Analyzer,
     pub states: Vec<Hyp>,
     pub followers: Vec<Hyp>,
     emitted: Vec<(String, f64)>,
@@ -485,6 +547,7 @@ impl Sequence {
                 // 提名门从 6 降到 5：短句的前几窗票数往往只到 5，卡在 6 就永远进不了序列。
                 candidate_votes: 5,
             },
+            analyzer: crate::fingerprint::Analyzer::new(),
             states: Vec::new(),
             followers: Vec::new(),
             emitted: Vec::new(),
@@ -627,6 +690,7 @@ impl Sequence {
             return Vec::new();
         }
 
+        let analyzer = &self.analyzer;
         let mut rows: Vec<Row> = Vec::new();
         for k in 0..self.states.len() {
             let rid = self.states[k].rid;
@@ -641,6 +705,8 @@ impl Sequence {
                 &mut self.states[k],
                 &mut self.counters,
                 &query,
+                raw_query,
+                analyzer,
                 end,
                 &reference,
                 &by,
@@ -663,6 +729,8 @@ impl Sequence {
                 &mut self.followers[k],
                 &mut self.counters,
                 &query,
+                raw_query,
+                analyzer,
                 end,
                 &reference,
                 &by,
@@ -829,6 +897,8 @@ impl Sequence {
                         h.intervals.clear();
                         h.fit = (0.0, 0.0);
                         h.aligned = None;
+                        h.spectral = 0;
+                        h.spectrum_stamp = f64::NEG_INFINITY;
                     }
                 }
             }
@@ -881,6 +951,7 @@ impl Sequence {
     /// it has arrived, so its next cues appear without waiting for a new window.
     pub fn continuations<S: Source>(&mut self, source: &mut S, raw_query: &[f32], end: f64) -> Vec<SeqMatch> {
         let query = source.filter(raw_query);
+        let analyzer = &self.analyzer;
         let mut matches = Vec::new();
         for k in 0..self.followers.len() {
             let rid = self.followers[k].rid;
@@ -897,6 +968,8 @@ impl Sequence {
                 &mut self.followers[k],
                 &mut self.counters,
                 &query,
+                raw_query,
+                analyzer,
                 end,
                 &reference,
                 &by,
@@ -1015,6 +1088,8 @@ mod tests {
             &mut h,
             &mut counters,
             &source.filter(&window),
+            &window,
+            &sequence.analyzer,
             end,
             &reference_pcm,
             &by,
@@ -1059,6 +1134,8 @@ mod tests {
             &mut h,
             &mut counters,
             &source.filter(&window),
+            &window,
+            &sequence.analyzer,
             end,
             &reference_pcm,
             &by,

@@ -726,7 +726,9 @@ impl Police {
             spectral,
             sequence: Some(crate::police_sequence::Sequence::new(
                 f64::from(library.config.rate),
-                1,
+                // mode 2：与上游默认 `GAMESUB_POLICE_SEQUENCE=2` 一致，启用
+                // 参考峰复核的 `combined` 第二条确认路径。
+                2,
             )),
             catalog,
             reset_audio,
