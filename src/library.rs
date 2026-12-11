@@ -108,9 +108,19 @@ fn resource_root(root: &Path, channel: Channel) -> Result<PathBuf> {
     if let Some((_, path)) = crate::database_version::managed_database(root, channel)? {
         return Ok(path);
     }
-    let installed = root.join(channel.install_dir());
-    if channel != Channel::Radio && installed.join("resources.json").try_exists()? {
-        return Ok(installed);
+    if channel != Channel::Radio {
+        // A pack may sit under its own name (`police-db/`), not only under the
+        // versioned directory the manager writes. Ask the manifests.
+        if let Some(pack) = crate::database_version::unmanaged_pack(root, channel)? {
+            return Ok(pack);
+        }
+        if let Some(pack) = crate::database_version::sealed_pack(root)? {
+            return Err(format!(
+                "{} is still sealed: unpack it from HearClear-Setup before loading",
+                pack.display()
+            )
+            .into());
+        }
     }
     Ok(root.to_path_buf())
 }
