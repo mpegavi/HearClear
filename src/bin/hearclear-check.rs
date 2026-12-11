@@ -66,6 +66,13 @@ struct Summary {
     false_positive: u64,
     missed: u64,
     precision: Option<f64>,
+    /// Wall-clock seconds spent in the replay loop (audio_seconds/wall_seconds = speedup).
+    wall_seconds: f64,
+    attempted_windows: u64,
+    over_budget_windows: u64,
+    discovery_submitted: usize,
+    discovery_replaced: usize,
+    discovery_stale: usize,
     /// Per-region results, in the order they were labelled.
     detail: Vec<RegionScore>,
 }
@@ -76,7 +83,8 @@ struct Summary {
 /// before and after a change shows whether wrong answers went down, rather
 /// than whether a single example happened to look better.
 fn score_recording(args: &[OsString]) -> Result<()> {
-    let usage = "Usage: hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]";
+    let usage =
+        "Usage: hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]";
     if !(3..=4).contains(&args.len()) {
         return Err(usage.into());
     }
@@ -104,6 +112,7 @@ fn score_recording(args: &[OsString]) -> Result<()> {
     }
     let radio = Radio::open(Path::new(&root), &language)?;
     let mut stream = radio.stream(wav.rate)?;
+    let replay_started = std::time::Instant::now();
     let mut scores = vec![RegionScore::default(); labels.regions.len()];
     let mut samples = Vec::new();
     let mut cursor = 0u64;
@@ -129,6 +138,7 @@ fn score_recording(args: &[OsString]) -> Result<()> {
         }
         scores[index].record(outcome);
     }
+    let wall_seconds = replay_started.elapsed().as_secs_f64();
     let detail: Vec<RegionScore> = scores;
     let mut total = RegionScore::default();
     for score in &detail {
@@ -150,6 +160,12 @@ fn score_recording(args: &[OsString]) -> Result<()> {
         false_positive: total.false_positive,
         missed: total.missed,
         precision: total.precision(),
+        wall_seconds,
+        attempted_windows: stream.attempted_windows(),
+        over_budget_windows: stream.over_budget_windows(),
+        discovery_submitted: stream.discovery_stats().0,
+        discovery_replaced: stream.discovery_stats().1,
+        discovery_stale: stream.discovery_stats().2,
         detail,
     };
     println!("{}", serde_json::to_string_pretty(&summary)?);

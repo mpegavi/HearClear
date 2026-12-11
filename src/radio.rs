@@ -5077,6 +5077,22 @@ impl Stream {
         self.radio.attempted_windows
     }
 
+    /// Windows where the police extra verification ran past its 200 ms budget.
+    pub fn over_budget_windows(&self) -> u64 {
+        self.radio
+            .police
+            .as_ref()
+            .map_or(0, |police| police.over_budget)
+    }
+
+    /// Discovery mailbox tallies: (submitted, replaced, stale).
+    pub fn discovery_stats(&self) -> (usize, usize, usize) {
+        self.radio
+            .discovery
+            .as_ref()
+            .map_or((0, 0, 0), |discovery| discovery.stats())
+    }
+
     /// 采集流断开之后重新开始。
     ///
     /// 断开意味着之后的音频没法再归给断开前屏幕上那几句播报，
