@@ -1317,14 +1317,37 @@ impl crate::stream_session::Lookup for Radio {
         // 索引还没建好（波形库缺失或建失败）时退回 postings——坐标对不上，
         // 投票会是空的，但至少不会 panic，也不会把「没索引」当成「没这句话」。
         self.session_lookups += 1;
-        if let Some(index) = self.police.as_ref().and_then(|police| police.index.as_ref()) {
-            index.lookup(hash, output);
+        let found = match self.session_index() {
+            Some(index) => {
+                index.lookup(hash, output);
+                true
+            }
+            None => false,
+        };
+        if found {
             self.session_rows += output.len() as u64;
             return;
         }
         // 查不到（或这条哈希的 postings 超过上限被整条丢掉）就当没有证据：
         // 会话不该因为一个坏哈希停摆。
         let _ = self.library.postings(hash, output);
+    }
+}
+
+impl Radio {
+    /// 会话层可用的参考索引。警频优先用波形库现建的那份（老包只有波形库），
+    /// 其次用包里带的——音乐/电台/路人的索引是打包时用真 PCM 建出来的。
+    fn session_index(&self) -> Option<&crate::stream_index::StreamIndex> {
+        if self.channel == Channel::Police {
+            if let Some(index) = self
+                .police
+                .as_ref()
+                .and_then(|police| police.index.as_ref())
+            {
+                return Some(index);
+            }
+        }
+        self.library.stream_index()
     }
 }
 
@@ -2375,14 +2398,7 @@ impl Mailbox {
         minimum_interval: f64,
         minimum_samples: f64,
     ) -> bool {
-        self.submit_scoped(
-            samples,
-            time,
-            minimum_interval,
-            minimum_samples,
-            None,
-            None,
-        )
+        self.submit_scoped(samples, time, minimum_interval, minimum_samples, None, None)
     }
 
     fn submit_scoped(
@@ -3628,12 +3644,21 @@ impl Radio {
             .or(self.locked)
             .filter(|_| self.channel != Channel::Police)
             .map(|matched| matched.track);
+        // 音乐默认走全库：换歌过渡时旧轨还有票，只看本轨就会继续判旧歌延续。
+        // 唯一例外是会话层已经**明显**站在旧轨一边——`stream_session` 数的是
+        // 跨窗证据（上游 `broadcast_stream.py:33` 的 `lead` 门也是这么比的），
+        // 这时本轨复核的结论和全库一致，整库扫描只是把同一句话再算一遍。
+        let confident = self.channel == Channel::Music
+            && self.session_hits.first().is_some_and(|(votes, track, _)| {
+                let lead = *votes as f64;
+                let rival = self
+                    .session_hits
+                    .get(1)
+                    .map_or(0.0, |(next, _, _)| *next as f64);
+                Some(*track) == locked && lead >= config.min_votes as f64 && lead >= 2.0 * rival
+            });
         if let Some(track) = locked {
-            // 音乐不做「只核本轨、命中即返回」：换歌过渡时旧轨还有票，若只看本轨
-            // 就会继续判旧歌延续，新歌要等旧歌票数跌破门槛才被发现（换歌慢 1~2 窗、
-            // 期间歌词停在旧歌）。上游 _probe 是带 expected 的一次全库查询，新歌占优
-            // 即时切换。这里对音乐同样走全库，其它频道保留本轨快速路径。
-            if self.channel != Channel::Music {
+            if self.channel != Channel::Music || confident {
                 if let Some(found) = self.probe_pass(
                     samples,
                     samples,
@@ -6255,25 +6280,40 @@ impl Stream {
             }
             // 会话层只吃新样本：采集率 → 11025 的连续重采样，跨块相位守恒，
             // 所以「这一块」与「整段」算出来的指纹逐条相同（见 `pcm_stream`）。
-            if self.radio.channel == Channel::Police {
+            // 会话层是「只吃新样本」的增量通道，上游音乐/电台也走它
+            // （`broadcast_stream.py:170`：1.5 s 窗、半票门、最多 4 个候选）。
+            // 前提是包里带同一套分帧的参考索引，没有就退回整窗重算。
+            let indexed = self.radio.session_index().is_some();
+            if indexed {
                 let rate = self.rate;
-                let window = self.radio.library.config.window;
+                let channel = self.radio.channel;
+                let window = if channel == Channel::Police {
+                    self.radio.library.config.window
+                } else {
+                    1.5
+                };
                 let fresh = self.radio.library.config.fresh;
                 let chunk = if !aligned {
                     *first
                 } else {
                     views.first().copied().unwrap_or(*first)
                 };
-                let converter = self
-                    .session_pcm
-                    .get_or_insert_with(|| crate::pcm_stream::ContinuousPcm::new(rate, crate::stream_extract::RATE));
+                let converter = self.session_pcm.get_or_insert_with(|| {
+                    crate::pcm_stream::ContinuousPcm::new(rate, crate::stream_extract::RATE)
+                });
                 let resampled = converter.push(&chunk[offset..offset + take]);
                 let session = self.session.get_or_insert_with(|| {
                     crate::stream_session::StreamSession::new(window, fresh, 2_000_000)
                 });
                 session.push(&resampled, &mut self.radio);
-                let floor = nomination_votes(Channel::Police, &self.radio.library.config) as u32;
-                self.session_hits = session.query(floor, POLICE_CANDIDATE_LIMIT)
+                let floor = nomination_votes(channel, &self.radio.library.config).max(2) as u32;
+                let limit = if channel == Channel::Police {
+                    POLICE_CANDIDATE_LIMIT
+                } else {
+                    4
+                };
+                self.session_hits = session
+                    .query(floor, limit)
                     .into_iter()
                     .map(|rank| {
                         let played = (rank.offset_frames + session.frame()) as f64
@@ -6789,10 +6829,8 @@ mod police_candidates {
     /// 增量前端，投票跨块累积，`probe_pass` 拿到的候选应当已经存在。
     #[test]
     fn the_session_lane_nominates_without_rehashing_the_window() {
-        let dir = std::env::temp_dir().join(format!(
-            "hearclear-police-session-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-police-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = EngineConfig::default();
         let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
@@ -6825,5 +6863,35 @@ mod police_candidates {
             stream.radio.session_rows > 0,
             "会话层的哈希在参考索引里一行都没查到：两侧坐标口径不一致"
         );
+    }
+
+    #[test]
+    fn music_reads_its_session_index_out_of_the_pack() {
+        // 音乐没有波形库，索引只能来自包里那份（`builder::build_resource`
+        // 用同一份 PCM 写 `stream-index.bin`）。这条用例盯的是「装好就能用」：
+        // 不手工挂任何东西，`Library::open` 自己把索引读上来。
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-music-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
+        let index = radio.library.stream_index();
+        let loaded = index
+            .map(crate::stream_index::StreamIndex::tracks)
+            .unwrap_or(0);
+        assert_eq!(loaded, 4, "包里那四条的索引没读上来");
+        let mut stream = radio.stream(48_000).unwrap();
+        let played = crate::fingerprint::resample(&timeline, 44_100, 48_000);
+        for (index, chunk) in played.chunks(4_800).enumerate() {
+            let end = (index + 1) as f64 * 0.1;
+            stream.push_views(&[chunk], end).unwrap();
+        }
+        let nominated = stream.radio.session_nominated;
+        let rows = stream.radio.session_rows;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(rows > 0, "音乐的会话哈希在包里那索引查不到：两侧坐标不一致");
+        assert!(nominated > 0, "音乐会话层没出过任何候选");
     }
 }

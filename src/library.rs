@@ -38,6 +38,9 @@ pub struct Library {
     pub npc_notice: Option<String>,
     pub npc_scope: HashMap<i64, std::collections::HashSet<i64>>,
     pub conversation: Option<crate::conversation_catalog::Catalog>,
+    /// 会话层要用的参考索引（`stream_index`）：与 `stream_extract` 同一套
+    /// 512/256 分帧，所以只能按这份索引投票，不能拿 `fp` 表的窗口指纹凑。
+    stream: Option<crate::stream_index::StreamIndex>,
     police_aliases: bool,
     preferred_subtitle: bool,
 }
@@ -350,7 +353,10 @@ impl Library {
             // back to per-hash sqlite lookups the packer did not intend.
             (Postings::Sqlite, Some(_)) => (
                 References::Sqlite,
-                Some("Track index ignored: the sqlite backend has no compact candidate postings".into()),
+                Some(
+                    "Track index ignored: the sqlite backend has no compact candidate postings"
+                        .into(),
+                ),
             ),
             (Postings::Sqlite, None) => (References::Sqlite, None),
             _ => (References::None, None),
@@ -382,6 +388,11 @@ impl Library {
                 }
             },
         };
+        // 会话索引由打包阶段用真 PCM 建好（`builder::build_resource`），键在
+        // library.sqlite 的戳上：换包即失效，不会拿旧坐标投票。
+        let stream = crate::stream_index::Stamp::of(&database_path).and_then(|stamp| {
+            crate::stream_index::StreamIndex::load(&root.join("stream-index.bin"), stamp)
+        });
         Ok(Self {
             database,
             subtitles,
@@ -397,9 +408,15 @@ impl Library {
             npc_notice,
             npc_scope,
             conversation,
+            stream,
             police_aliases,
             preferred_subtitle,
         })
+    }
+
+    /// 会话层的参考索引；没有就退回整窗重算（线上老包没有这一份）。
+    pub fn stream_index(&self) -> Option<&crate::stream_index::StreamIndex> {
+        self.stream.as_ref()
     }
 
     /// Reference hashes for one known recording. `None` means this library has no per-track index.

@@ -83,6 +83,7 @@ pub(crate) fn build_resource(
     }
 
     let analyzer = Analyzer::new();
+    let mut stream = crate::stream_index::StreamIndex::new();
     exec(&db, "BEGIN")?;
     for (index, recording) in recordings.iter().enumerate() {
         let n = index as i64;
@@ -110,6 +111,14 @@ pub(crate) fn build_resource(
             row.integer_arg(3, i64::from(frame))?;
             row.step()?;
         }
+        // 会话层索引与 `fp` 表用同一份 PCM，但分帧不同（512/256、每帧两峰）。
+        // 打包时就建好，运行期只读——上游也是把 `stream_index` 当资源条目发的。
+        let played = fingerprint::resample(
+            &recording.samples,
+            recording.rate,
+            crate::stream_extract::RATE,
+        );
+        stream.add(n, &played);
         for cue in &recording.cues {
             // Drop malformed windows on import the way upstream does
             // (subtitles.py:36-39): a non-finite or inverted range would
@@ -133,6 +142,12 @@ pub(crate) fn build_resource(
     }
     exec(&db, "COMMIT")?;
     drop(db);
+    // 索引用 library.sqlite 的戳：重建库就重建索引，不会出现「库换了、坐标还是旧的」。
+    if let Some(stamp) = crate::stream_index::Stamp::of(&database_path) {
+        if let Err(error) = stream.save(&root.join("stream-index.bin"), stamp) {
+            return Err(format!("Could not write the stream index: {error}").into());
+        }
+    }
 
     let manifest = json!({
         "version": 1,
