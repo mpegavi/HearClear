@@ -111,6 +111,14 @@ pub(crate) fn build_resource(
             row.step()?;
         }
         for cue in &recording.cues {
+            // Drop malformed windows on import the way upstream does
+            // (subtitles.py:36-39): a non-finite or inverted range would
+            // poison every later seek and lyric window.
+            if !(cue.start.is_finite() && cue.end.is_finite())
+                || !(0.0..cue.end).contains(&cue.start)
+            {
+                continue;
+            }
             let mut row = db.prepare(
                 "INSERT INTO cue (n, a, b, src, zh, speaker) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
@@ -286,6 +294,39 @@ mod tests {
         let library = crate::library::Library::open(&dir, "zh-Hans", Channel::Radio)?;
         assert_eq!(library.track_title(0)?.0, "fixture-00");
         assert!(!library.is_podcast(0)?);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_cue_windows_are_dropped_on_build() -> Result<()> {
+        let dir = scratch("cues");
+        let recording = Recording {
+            audio_id: "bad".into(),
+            samples: vec![0.0; 4_410],
+            rate: 44_100,
+            cues: vec![
+                Cue {
+                    start: 1.0,
+                    end: 0.5,
+                    source: "inverted".into(),
+                    translation: String::new(),
+                    speaker: String::new(),
+                },
+                Cue {
+                    start: 0.5,
+                    end: 1.0,
+                    source: "good".into(),
+                    translation: String::new(),
+                    speaker: String::new(),
+                },
+            ],
+        };
+        build_resource(&dir, Channel::Radio, &EngineConfig::default(), &[recording])?;
+        let library = Library::open(&dir, "zh-Hans", Channel::Radio)?;
+        let cues = library.cues(0)?;
+        assert_eq!(cues.len(), 1, "{:?}", cues.len());
+        assert_eq!(cues[0].source, "good");
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

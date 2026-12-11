@@ -3993,6 +3993,29 @@ impl Radio {
         }
     }
 
+    fn has_lyric_text(cue: &Cue) -> bool {
+        !cue.source.is_empty() || !cue.translation.is_empty()
+    }
+
+    /// Which lyric row is centered, and whether it is actually sounding.
+    ///
+    /// Mirrors upstream `music.py:67-78`: `active` is true only while the playhead
+    /// sits inside a cue that has text; otherwise the *upcoming* line is centered
+    /// (so it is visible) but nothing is highlighted. A finished line is never
+    /// reported as current just because it was the last one.
+    fn lyric_window(cues: &[Cue], position: f64) -> (bool, usize) {
+        let split = cues.partition_point(|cue| cue.start <= position);
+        let previous = cues[..split].iter().rposition(Self::has_lyric_text);
+        let upcoming = (split..cues.len()).find(|&index| Self::has_lyric_text(&cues[index]));
+        let active = previous.is_some_and(|index| position < cues[index].end);
+        let index = if active {
+            previous.unwrap_or(0)
+        } else {
+            upcoming.or(previous).unwrap_or(0)
+        };
+        (active, index)
+    }
+
     fn lyrics(&mut self, now: f64, lead: f64) -> Option<Lyrics> {
         let locked = self.locked?;
         if now - locked.observed_at > self.music_coast() {
@@ -4007,26 +4030,19 @@ impl Radio {
         }
         self.last_music_position = Some(position);
         let position = position + lead;
-        let split = song.cues.partition_point(|cue| cue.start <= position);
-        // 器乐段跳过空白 cue：当前行取「已开始且有词」的最后一条，下一行取
-        // 「尚未开始且有词」的第一条（对齐上游 music.py 的 instrumental 处理）。
-        fn has_text(cue: &Cue) -> bool {
-            !cue.source.is_empty() || !cue.translation.is_empty()
-        }
-        let previous = song.cues[..split].iter().rposition(has_text);
-        let upcoming_index = (split..song.cues.len()).find(|&index| has_text(&song.cues[index]));
-        let cue = previous.map(|index| &song.cues[index]);
-        let upcoming = upcoming_index.map(|index| &song.cues[index]);
-        let progress = cue.filter(|cue| position < cue.end).map(|cue| {
+        let (active, index) = Self::lyric_window(&song.cues, position);
+        // Upstream (music.py:67-78) never blanks the lyrics pane between lines:
+        // while a line is sounding one neighbour on each side stays visible, and
+        // in an instrumental the two surrounding lines are kept with *neither*
+        // marked current. Only a track with no lyric text at all shows nothing.
+        let show_neighbors = song.cues.iter().any(Self::has_lyric_text);
+        let progress = active.then(|| {
+            let cue = &song.cues[index];
             (((position - cue.start) / (cue.end - cue.start)) * 100.0).clamp(0.0, 100.0) as u8
         });
-        let active = progress.is_some();
-        let show_neighbors = active
-            || upcoming.is_some_and(|cue| cue.start - position <= 4.0)
-            || cue.is_some_and(|cue| position - cue.end <= 1.25);
         (!self.hides_media()).then(|| Lyrics {
             song: Arc::clone(song),
-            index: previous.or(upcoming_index).unwrap_or(0),
+            index,
             active,
             show_neighbors,
             progress,
@@ -4111,6 +4127,36 @@ fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cu
 
 #[cfg(test)]
 mod tests {
+    fn lyric(start: f64, end: f64, text: &str) -> Cue {
+        Cue {
+            start,
+            end,
+            source: text.into(),
+            translation: String::new(),
+            speaker: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_instrumental_centers_the_next_line_without_calling_anything_current() {
+        // Two sung lines with a gap between them. In the gap upstream keeps both
+        // neighbours on screen but marks neither as current, so the just-finished
+        // line never stays highlighted.
+        let cues = [lyric(0.0, 2.0, "first"), lyric(6.0, 8.0, "second")];
+        assert_eq!(Radio::lyric_window(&cues, 1.0), (true, 0));
+        assert_eq!(Radio::lyric_window(&cues, 4.0), (false, 1));
+        assert_eq!(Radio::lyric_window(&cues, 7.0), (true, 1));
+        // After the last line the previous line is centered but not active.
+        assert_eq!(Radio::lyric_window(&cues, 9.0), (false, 1));
+        // Blank cues in the gap are skipped when choosing the neighbour.
+        let with_gap = [
+            lyric(0.0, 2.0, "first"),
+            lyric(2.0, 5.0, ""),
+            lyric(5.0, 7.0, "second"),
+        ];
+        assert_eq!(Radio::lyric_window(&with_gap, 3.0), (false, 2));
+    }
+
     use super::*;
 
     #[test]

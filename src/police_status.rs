@@ -1064,6 +1064,31 @@ fn person_fact(target: &str) -> bool {
     matches!(target, "appearance" | "clothing" | "threat")
 }
 
+/// Whether the report puts eyes on a person (as opposed to a vehicle):
+/// a visual whose target is a person, or a visual together with on-foot
+/// movement in the same report (upstream `police_ui_metadata.py:524-527`).
+fn report_observes_person(report: &Report) -> bool {
+    let mut visual = false;
+    let mut person = false;
+    let mut on_foot = false;
+    for fact in &report.facts {
+        match fact.target.as_str() {
+            "visual" => {
+                visual = true;
+                person |= matches!(
+                    fact.value("targetKind"),
+                    "person" | "suspect" | "individual"
+                );
+            }
+            "mobility" => {
+                on_foot |= matches!(fact.value("mode"), "foot" | "on_foot");
+            }
+            _ => {}
+        }
+    }
+    person || (visual && on_foot)
+}
+
 fn sighting(detail: &str) -> bool {
     matches!(detail, "known" | "possible" | "historical" | "incident")
 }
@@ -1521,6 +1546,42 @@ impl Intelligence {
                 self.updated = Some(onset);
             }
         }
+        // Seeing the person (a visual of a person, or a visual plus on-foot in
+        // the same report) is what makes the appearance "known" upstream
+        // (`police_ui_metadata.py:524-527`), which lights the heat card's
+        // "known appearance" badge. Without this the `known` branch never fires.
+        if report_observes_person(report) {
+            self.mark_appearance_known(onset);
+        }
+    }
+
+    fn mark_appearance_known(&mut self, onset: f64) {
+        let mut marked = false;
+        for (key, field) in &mut self.fields {
+            if key.target != "appearance" || field.value("evidenceCertainty") == "possible" {
+                continue;
+            }
+            field.values.insert("known".into(), "true".into());
+            marked = true;
+        }
+        if marked {
+            return;
+        }
+        let key = FieldKey {
+            target: "appearance".into(),
+            subject: self.sole_person.clone().unwrap_or_default(),
+            detail: String::new(),
+        };
+        let mut values = BTreeMap::new();
+        values.insert("known".into(), "true".into());
+        self.fields.insert(
+            key,
+            KnownField {
+                values,
+                observed_at: onset,
+                source: String::new(),
+            },
+        );
     }
 
     fn life(&self, idle_timeout: f64) -> f64 {
@@ -1642,6 +1703,16 @@ impl Intelligence {
             return false;
         };
         self.bind_subject(&mut key);
+        // An unowned tracker effect must not be pinned on a random person when
+        // several are on scene: upstream drops it rather than showing an
+        // anonymous trace row (`police_ui_metadata.py:395-403`).
+        if key.target == "tracker"
+            && key.subject.is_empty()
+            && matches!(fact.value("trackedObject"), "person" | "suspect")
+            && self.several_people
+        {
+            return false;
+        }
         if key.target == "deployment" {
             if let Some(previous) = self.fields.get(&key) {
                 let old = previous.values.get("stage").map(String::as_str);
@@ -4496,6 +4567,74 @@ mod tests {
                     .collect::<Vec<_>>())
             );
         }
+    }
+
+    #[test]
+    fn seeing_the_person_marks_the_appearance_known() {
+        // Upstream flips `_appearanceKnowledge.known` once officers put eyes on
+        // a person; that alone lights the heat card's "known appearance" badge
+        // even before anyone describes hair or build.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"visual","values":{"state":"visual","targetKind":"person"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(11.0).unwrap();
+        assert!(
+            card.fields
+                .iter()
+                .any(|field| field.kind == CardFieldKind::Appearance && field.value == "已知外貌"),
+            "{:?}",
+            card.fields
+                .iter()
+                .map(|f| f.value.clone())
+                .collect::<Vec<_>>()
+        );
+        // A vehicle sighting must not claim the person's look is known.
+        let mut vehicle = Status::default();
+        vehicle.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"visual","values":{"state":"visual","targetKind":"vehicle"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert!(!vehicle
+            .card(11.0)
+            .is_some_and(|card| card.fields.iter().any(|field| field.value == "已知外貌")));
+    }
+
+    #[test]
+    fn an_unowned_person_tracker_is_dropped_when_several_are_on_scene() {
+        // A tracker effect with no subject must not be hung on one of two
+        // unknown suspects; upstream leaves it off the card entirely.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"suspects","values":{"state":"split","count":2}},
+                {"target":"tracker","values":{"state":"active","active":true,"trackedObject":"person"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(12.0).unwrap();
+        assert!(
+            !card
+                .fields
+                .iter()
+                .any(|field| field.kind == CardFieldKind::Tracker),
+            "{:?}",
+            card.fields
+                .iter()
+                .map(|f| f.value.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
