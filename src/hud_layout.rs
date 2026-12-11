@@ -124,7 +124,7 @@ impl HudPanel {
         let viewport_scale = height_scale.min(f64::from(width) / DESIGN_WIDTH);
 
         let font_size = match (block.text_size, imported) {
-            (Some(size), _) => f64::from(size) * height_scale,
+            (Some(size), _) => f64::from(size) * viewport_scale,
             (None, Some(target)) => {
                 let size = match module {
                     Module::PoliceStatus => 22,
@@ -139,7 +139,7 @@ impl HudPanel {
                     Module::PoliceStatus => settings.text_size * 4 / 5,
                     _ => settings.text_size,
                 };
-                f64::from(size) * height_scale
+                f64::from(size) * viewport_scale
             }
         };
         let min_font = if is_lyrics || imported.is_some() {
@@ -157,12 +157,12 @@ impl HudPanel {
                     Module::PoliceStatus => font_size * 3 / 4,
                     _ => font_size * 4 / 5,
                 },
-                |size| (f64::from(size) * height_scale).round() as i32,
+                |size| (f64::from(size) * viewport_scale).round() as i32,
             )
             .clamp(8, 220);
         let secondary_size = block
             .secondary_text_size
-            .map(|size| (f64::from(size) * height_scale).round() as i32)
+            .map(|size| (f64::from(size) * viewport_scale).round() as i32)
             .unwrap_or_else(|| match module {
                 Module::PoliceStatus => font_size * 2 / 3,
                 Module::PoliceRadio => font_size * 3 / 4,
@@ -172,7 +172,7 @@ impl HudPanel {
         let [mut x, mut y, mut panel_width, mut panel_height] = if let Some(target) = imported {
             [target.x, target.y, target.width, target.height].map(|value| value.round() as i32)
         } else {
-            let base_font = (f64::from(settings.text_size) * height_scale).round() as i32;
+            let base_font = (f64::from(settings.text_size) * viewport_scale).round() as i32;
             let caption_height = (font_size * 5).min(height / 2);
             let base_height = (base_font.clamp(16, 96) * 5).min(height / 2);
             let margin = (f64::from(height) * settings.bottom_margin).round() as i32;
@@ -377,6 +377,33 @@ mod tests {
         assert!(top.bounds[1] < below.bounds[1] && above.bounds[1] < below.bounds[1]);
     }
 
+    #[test]
+    fn font_size_follows_the_smaller_of_the_two_viewport_ratios() {
+        // 16:9 stays exactly as before; a tall frame shrinks the type to the
+        // width ratio instead of blowing it up with the height ratio.
+        let wide = HudPanel::place(Module::Dialogue, [1920, 1080], &Settings::default(), None);
+        let tall = HudPanel::place(Module::Dialogue, [1080, 1920], &Settings::default(), None);
+        let text = Settings::default().text_size;
+        let expected = ((f64::from(text) * (1080.0 / 1920.0)).round() as i32).clamp(13, 144);
+        assert_eq!(tall.font_size, expected);
+        assert!(
+            tall.font_size < wide.font_size,
+            "{} {}",
+            tall.font_size,
+            wide.font_size
+        );
+    }
+
+    #[test]
+    fn a_layout_round_trips_through_the_editor_json() {
+        let original = layout();
+        let (x, y, scale, width) = original.anchor(Module::Npc);
+        let json = original.to_json().unwrap();
+        let reparsed = HudLayout::parse(json.as_bytes()).unwrap();
+        assert_eq!(reparsed.anchor(Module::Npc), (x, y, scale, width));
+        assert!(json.contains("policeStatus") && json.contains("policeRadio"));
+    }
+
     fn layout() -> HudLayout {
         HudLayout::parse(
             br#"{"version":1,"modules":{
@@ -456,13 +483,13 @@ pub struct Placement {
     pub scale: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct HudLayout {
     version: f64,
     modules: Modules,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Modules {
     dialogue: ModuleConfig,
@@ -472,7 +499,7 @@ struct Modules {
     police_radio: ModuleConfig,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct ModuleConfig {
     x: f64,
     y: f64,
@@ -502,6 +529,12 @@ impl HudLayout {
         file.take((MAX_FILE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
         Self::parse(&bytes).map(Some)
+    }
+
+    /// The same JSON the Veyra editor writes, so a layout can be shared or
+    /// dropped into `GameSub/ui/hud-layout.json`.
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
     }
 
     pub fn place(&self, module: Module, viewport_width: u32, viewport_height: u32) -> Placement {
