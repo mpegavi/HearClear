@@ -181,6 +181,17 @@ impl Drop for PacketEvent {
     }
 }
 
+/// 端点没报 `dwChannelMask` 时按声道数补一个标准布局掩码。
+/// 5.1 = FL|FR|FC|LFE|BL|BR = 0x3F，7.1 再加两侧 = 0x63F；其余保持 0
+/// （照旧等权平均），免得在非常规布局上猜错顺序。
+fn standard_mask(channels: usize) -> u32 {
+    match channels {
+        6 => 0x3f,
+        8 => 0x63f,
+        _ => 0,
+    }
+}
+
 /// WASAPI 的声道上限（常见 8 路）。采集侧只留这么多路，逐帧解析用固定缓冲。
 const MAX_CAPTURE_CHANNELS: usize = 8;
 
@@ -299,7 +310,12 @@ impl Capture {
                 } else if channels == 2 {
                     0x1 | 0x2
                 } else {
-                    0
+                    // 非 EXTENSIBLE 的端点不给掩码。多声道时补一个标准布局：
+                    // 没有掩码只能所有声道等权平均，中置（对白最干、混响最少）
+                    // 被稀释成 1/6，环绕里的湿声反而原样进来。上游 `mono()`
+                    // 在有掩码时给中置 0.625、左右 0.1875，这里就是把那份权重
+                    // 找回来。
+                    standard_mask(channels)
                 };
                 // 只接受常见的原生率。端点报出奇怪的值就退回 44.1k，
                 // 免得后面按采集率算出来的节奏全错。
