@@ -46,6 +46,8 @@ const POSITION_TAB: usize = 107;
 const RESET_POSITIONS: usize = 108;
 const APPEARANCE_TAB: usize = 109;
 const POLICE_TAB: usize = 110;
+/// 资源库复选框的控件 ID 起点。必须避开 100–119（标签页、关闭、下载等）。
+const PACK_BASE: usize = 120;
 const CHECKED: usize = 1;
 const COMPACT_WINDOW: [i32; 2] = [580, 580];
 const POSITION_WINDOW: [i32; 2] = [880, 725];
@@ -316,7 +318,10 @@ impl SetupWindow {
                 w!("BUTTON"),
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 [20, 112 + 31 * index as i32, 521, 26],
-                110 + index,
+                // 从 120 起编号：110 已经是 POLICE_TAB，若资源库复选框也用 110，
+                // 在「资源下载」页点第一个复选框会命中 `(POLICE_TAB, BN_CLICKED)`
+                // 而跳到「警频与警情」页。
+                PACK_BASE + index,
                 pack.label(),
             )?;
         }
