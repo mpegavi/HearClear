@@ -5,6 +5,7 @@ use crate::{
     police_sequence::{Arrival, Proposal, Source},
     police_status::{Catalog, Status},
     police_waveform::{self, Bank},
+    settings::NpcMode,
     Result,
 };
 use serde::{Deserialize, Serialize};
@@ -234,6 +235,8 @@ pub struct Radio {
     media_gate: crate::media_balance::MediaStereoGate,
     /// 用户关掉过滤时仍继续记账，再次打开沿用刚才的隐藏状态。
     media_filter: bool,
+    /// 路人/电话是否允许按目录补全下一句（见 `settings::NpcMode`）。
+    npc_mode: NpcMode,
     /// 最近一次命中带回来的指纹峰，帧号对着送去查询的那段音频。
     media_pairs: Vec<(u32, i32)>,
     media_queried: usize,
@@ -1018,6 +1021,7 @@ impl Radio {
             partner_cached: None,
             media_gate: crate::media_balance::MediaStereoGate::default(),
             media_filter: true,
+            npc_mode: NpcMode::default(),
             media_pairs: Vec::new(),
             media_queried: 0,
             view_hint: None,
@@ -1317,7 +1321,10 @@ impl Radio {
             let coast = config.coast;
             // A quiet reply still bridges if the catalog names it and real sound
             // starts after the boundary; predict_bridge applies its own gate.
-            self.predict_bridge(&samples, time)?;
+            // Precision mode never predicts, so it skips the bridge entirely.
+            if self.npc_mode == NpcMode::Completion {
+                self.predict_bridge(&samples, time)?;
+            }
             self.continuing = self
                 .locked
                 .is_some_and(|locked| time - locked.observed_at <= coast);
@@ -1499,10 +1506,15 @@ impl Radio {
         };
         if matched.is_none() && self.channel == Channel::Npc {
             // 先在候选集里做一次真实匹配（上游 context 模式）；认不出来才退回
-            // 按目录文本预测一句（bridge）。
+            // 按目录文本预测一句（bridge）。`precision` 模式只保留前者：它要用
+            // 音频真的对上目录里的回复，不会凭空多出一句；后者只是「有声音响起
+            // 就假定是目录里的下一句」，属于补全。
             match self.context_match(&samples, time)? {
                 Some(hit) => matched = Some(hit),
-                None => self.predict_bridge(&samples, time)?,
+                None if self.npc_mode == NpcMode::Completion => {
+                    self.predict_bridge(&samples, time)?;
+                }
+                None => {}
             }
         }
         // 警频的待确认不能靠第二窗的地标票锁定。库里有波形时，必须用这段新音频复核。
@@ -5060,6 +5072,11 @@ impl Stream {
 
     pub fn set_media_stereo_filter(&mut self, enabled: bool) {
         self.radio.media_filter = enabled;
+    }
+
+    /// Switch the NPC channel between catalog completion and match-only display.
+    pub fn set_npc_mode(&mut self, mode: NpcMode) {
+        self.radio.npc_mode = mode;
     }
 
     #[cfg(windows)]

@@ -20,6 +20,21 @@ pub enum Display {
     Bilingual,
 }
 
+/// How far the NPC channel (passers-by and phone calls) may go beyond what it
+/// can actually recognise.
+///
+/// `Completion` keeps the upstream behaviour: when a window is unrecognised but
+/// sound starts right after a known line, the catalog's reply is shown as a
+/// prediction. `Precision` drops that guess and shows only lines backed by a
+/// real match, so a conversation can leave gaps instead of inventing a reply.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NpcMode {
+    #[default]
+    Completion,
+    Precision,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Channels {
@@ -380,6 +395,10 @@ pub struct Settings {
     pub steady_lyrics: bool,
     /// 左右声道差超过 8 dB 时隐藏电台、播客和歌词。关掉后识别进度不变，只是不再藏。
     pub media_stereo_filter: bool,
+    /// 路人/电话字幕：`completion` 允许按对话目录补全下一句，`precision` 只显示
+    /// 有音频依据的句子（可能漏句，但不会凭空多出一句）。
+    #[serde(default)]
+    pub npc_mode: NpcMode,
     pub settings_hotkey: Option<Hotkey>,
     pub toggle_hotkey: Option<Hotkey>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -402,6 +421,7 @@ impl Default for Settings {
             subtitle_styles: SubtitleStyles::default(),
             steady_lyrics: false,
             media_stereo_filter: true,
+            npc_mode: NpcMode::default(),
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
             channel_hotkeys: None,
@@ -604,6 +624,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn npc_mode_accepts_both_names_and_rejects_a_typo() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("gamesub-npc-mode-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, r#"{"npc_mode":"precision"}"#)?;
+        assert_eq!(Settings::read(&file)?.npc_mode, NpcMode::Precision);
+        fs::write(&file, r#"{"npc_mode":"completion"}"#)?;
+        assert_eq!(Settings::read(&file)?.npc_mode, NpcMode::Completion);
+        fs::write(&file, r#"{"npc_mode":"precise"}"#)?;
+        assert!(
+            Settings::read(&file).is_err(),
+            "unknown mode must be rejected"
+        );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
     fn legacy_config_and_graphical_preferences_round_trip() -> Result<()> {
         let root =
             std::env::temp_dir().join(format!("gamesub-preferences-test-{}", std::process::id()));
@@ -618,6 +656,7 @@ mod tests {
             assert_eq!(before.subtitle_styles.blocks.dialogue.letter_spacing, 0);
             assert!(before.use_custom_layout && before.show_subtitles);
             assert!(before.media_stereo_filter);
+            assert_eq!(before.npc_mode, NpcMode::Completion);
             assert_eq!(before.settings_hotkey, Some(OPEN_SETTINGS));
             assert_eq!(before.toggle_hotkey, Some(TOGGLE_SUBTITLES));
             assert_eq!(before.resource_root(&root), root.join("字幕库"));

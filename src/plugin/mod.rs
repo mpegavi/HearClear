@@ -11,7 +11,7 @@ use crate::{
     police_feed::{self, Broadcast},
     radio::{Caption, Channel, Lyrics, PoliceCard, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
-    settings::{Display, Settings, MAX_SUBTITLE_OFFSET_MS},
+    settings::{Display, NpcMode, Settings, MAX_SUBTITLE_OFFSET_MS},
     Result,
 };
 use std::{
@@ -119,11 +119,29 @@ struct Hud {
     loaded: [String; 4],
 }
 
+/// Settings travel through the mixer thread as an `AtomicU8`; keep the mapping
+/// in one place so a new mode cannot silently map to the wrong branch.
+fn npc_mode_code(mode: NpcMode) -> u8 {
+    match mode {
+        NpcMode::Completion => 0,
+        NpcMode::Precision => 1,
+    }
+}
+
+fn npc_mode_from(code: u8) -> NpcMode {
+    if code == 1 {
+        NpcMode::Precision
+    } else {
+        NpcMode::Completion
+    }
+}
+
 struct LiveControls {
     enabled: AtomicU8,
     offsets: [AtomicI32; 4],
     police_idle_seconds: AtomicU8,
     media_stereo_filter: AtomicBool,
+    npc_mode: AtomicU8,
 }
 
 impl LiveControls {
@@ -134,6 +152,7 @@ impl LiveControls {
                 .map(|channel| AtomicI32::new(settings.subtitle_styles.channel(channel).offset_ms)),
             police_idle_seconds: AtomicU8::new(settings.subtitle_styles.police_idle_seconds()),
             media_stereo_filter: AtomicBool::new(settings.media_stereo_filter),
+            npc_mode: AtomicU8::new(npc_mode_code(settings.npc_mode)),
         }
     }
 
@@ -152,6 +171,8 @@ impl LiveControls {
         );
         self.media_stereo_filter
             .store(settings.media_stereo_filter, Ordering::Relaxed);
+        self.npc_mode
+            .store(npc_mode_code(settings.npc_mode), Ordering::Relaxed);
     }
 
     fn enable_channel(&self, channel: Channel) {
@@ -444,6 +465,8 @@ fn match_audio(
             stream.set_police_idle_seconds(controls.police_idle_seconds.load(Ordering::Relaxed));
         } else if matches!(channel, Channel::Radio | Channel::Music) {
             stream.set_media_stereo_filter(controls.media_stereo_filter.load(Ordering::Relaxed));
+        } else if channel == Channel::Npc {
+            stream.set_npc_mode(npc_mode_from(controls.npc_mode.load(Ordering::Relaxed)));
         }
         // A gap means the audio after it cannot be attributed to the lines that
         // were on screen, so their reading deadlines stop counting from there.
