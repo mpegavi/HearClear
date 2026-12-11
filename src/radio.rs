@@ -751,6 +751,11 @@ struct WindowDiagnostics {
     /// 这些哈希在库里落到的（录音, 偏移）锚点数。为零就是「查询和索引不在
     /// 同一个哈希空间」，不是「票数不够」。
     anchors: u64,
+    /// 候选因为「新鲜尾部端点不足 2 个」被拒的窗数。混响把端点糊开时这条会涨。
+    rejected_fresh: u64,
+    /// 候选因为支撑跨度不够（警频 0.5 s、其余 0.22 s）被拒的窗数。混响下票
+    /// 攒得起来但落在同一小段里，这条会涨；票数够却 `no_candidate` 就是它。
+    rejected_span: u64,
     top_track: i64,
     /// 最近一次窗口里票数最高的那条候选，没过复核时的中间量。一个都不认时，
     /// 「票够但相关度不够」和「窗口太短凑不满重叠」是两种完全不同的故障。
@@ -797,8 +802,14 @@ impl WindowDiagnostics {
             self.best_votes
         );
         let common = format!(
-            "{common} top {} votes (track {}) query {} anchors {} led {}",
-            self.top_votes, self.top_track, self.query_hashes, self.anchors, self.led
+            "{common} top {} votes (track {}) query {} anchors {} led {} rej_fresh {} rej_span {}",
+            self.top_votes,
+            self.top_track,
+            self.query_hashes,
+            self.anchors,
+            self.led,
+            self.rejected_fresh,
+            self.rejected_span
         );
         if channel == Channel::Police {
             let police = format!(
@@ -861,6 +872,8 @@ impl WindowDiagnostics {
             top_votes: self.top_votes,
             query_hashes: delta(self.query_hashes, previous.query_hashes),
             anchors: delta(self.anchors, previous.anchors),
+            rejected_fresh: delta(self.rejected_fresh, previous.rejected_fresh),
+            rejected_span: delta(self.rejected_span, previous.rejected_span),
             led: delta(self.led, previous.led),
             top_track: self.top_track,
             sample: self.sample.clone(),
@@ -899,6 +912,8 @@ impl WindowDiagnostics {
         }
         self.query_hashes += other.query_hashes;
         self.anchors += other.anchors;
+        self.rejected_fresh += other.rejected_fresh;
+        self.rejected_span += other.rejected_span;
         self.led += other.led;
         if other.top_votes > self.top_votes {
             self.top_votes = other.top_votes;
@@ -4423,8 +4438,20 @@ impl Radio {
             } else {
                 0.22
             };
-            if fresh.len() < 2 || span < minimum_span {
+            if fresh.len() < 2 {
+                self.diag.rejected_fresh += 1;
                 continue;
+            }
+            // 混响会把哈希糊在同一小段里：票攒得起来，支撑跨度却拼不足。这类
+            // 候选不直接丢，先放进复核——票数远超准入（三倍）且裁决落后时不掉。
+            // 复核本身很硬（波形相关 + 诱饵倍数），多放进去几条只是多几毫秒，
+            // 丢掉却是整句没有。
+            let strong = votes >= floor_votes.saturating_mul(3);
+            if span < minimum_span {
+                if !(strong && span >= minimum_span * 0.6) {
+                    self.diag.rejected_span += 1;
+                    continue;
+                }
             }
             // 上游 radio/music 没有这道门。它的防误锁是五件套：`min_votes`(9)、
             // `margin`(1.55) 的亚军压制、`span ≥ 0.22 s`、fresh 尾部端点 ≥ 2
