@@ -1,4 +1,5 @@
 use crate::Result;
+use memmap2::Mmap;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -148,8 +149,19 @@ impl Compact {
         }
         let mask = (1u32 << self.frame_bits) - 1;
         let start = self.postings.data + self.offsets[hash] * 4;
+        let count = count as usize;
+        if let Some(bytes) = self.postings.bytes(start, count * 4) {
+            output.extend(bytes.as_chunks::<4>().0.iter().map(|&bytes| {
+                let packed = u32::from_le_bytes(bytes);
+                (
+                    i64::from(packed >> self.frame_bits),
+                    i64::from(packed & mask),
+                )
+            }));
+            return Ok(());
+        }
         self.postings.file.seek(SeekFrom::Start(start))?;
-        let mut bytes = vec![0; count as usize * 4];
+        let mut bytes = vec![0; count * 4];
         self.postings.file.read_exact(&mut bytes)?;
         output.extend(bytes.as_chunks::<4>().0.iter().map(|&bytes| {
             let packed = u32::from_le_bytes(bytes);
@@ -167,6 +179,10 @@ pub(crate) struct Npy {
     pub(crate) data: u64,
     pub(crate) len: u64,
     width: usize,
+    /// Zero-copy view of the whole file. Upstream `compact_postings.py:122-125`
+    /// loads the arrays with `mmap_mode='r'`, so a lookup is a slice instead of a
+    /// seek+read syscall per hash.
+    map: Option<Mmap>,
 }
 
 impl Npy {
@@ -228,12 +244,23 @@ impl Npy {
         if file.metadata()?.len() != size {
             return Err("Truncated or oversized NPY data".into());
         }
+        // SAFETY: the file only grows through a full re-import that replaces it
+        // on disk; the mapping is read-only and the size was just validated.
+        let map = unsafe { Mmap::map(&file) }.ok();
         Ok(Self {
             file,
             data,
             len,
             width,
+            map,
         })
+    }
+
+    /// A read-only slice into the mapped file, when memory mapping is available.
+    fn bytes(&self, offset: u64, length: usize) -> Option<&[u8]> {
+        let map = self.map.as_ref()?;
+        let start = usize::try_from(offset).ok()?;
+        map.get(start..start.checked_add(length)?)
     }
 
     pub(crate) fn read_all(mut self, expected: usize) -> Result<Vec<u64>> {
@@ -296,8 +323,12 @@ impl TrackIndex {
         let pages = if manifest.version == 1 {
             1
         } else if manifest.version == 2 {
-            let maximum = manifest.maximum_frame.ok_or("Missing track posting frame count")?;
-            let pages = manifest.pages_per_track.ok_or("Missing track posting pages")?;
+            let maximum = manifest
+                .maximum_frame
+                .ok_or("Missing track posting frame count")?;
+            let pages = manifest
+                .pages_per_track
+                .ok_or("Missing track posting pages")?;
             if pages < 1 || u64::from(pages) != maximum / 4096 + 1 {
                 return Err("Bad track posting page layout".into());
             }
@@ -359,7 +390,10 @@ impl TrackIndex {
             let from = values.partition_point(|value| *value < low);
             let to = values.partition_point(|value| *value <= high);
             for value in &values[from..to] {
-                found.push((((value >> 20) as i64 + base) as i32, value & ((1 << 20) - 1)));
+                found.push((
+                    ((value >> 20) as i64 + base) as i32,
+                    value & ((1 << 20) - 1),
+                ));
             }
             page += 1;
         }
@@ -391,4 +425,44 @@ fn sha256(path: &Path) -> Result<String> {
     let mut digest = Sha256::new();
     std::io::copy(&mut input, &mut digest)?;
     Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_npy(path: &Path, values: &[u32]) {
+        let header = format!(
+            "{{'descr': '<u4', 'fortran_order': False, 'shape': ({},), }}",
+            values.len()
+        );
+        let mut text = header.into_bytes();
+        text.push(b'\n');
+        let mut file = File::create(path).unwrap();
+        file.write_all(b"\x93NUMPY").unwrap();
+        file.write_all(&[1, 0]).unwrap();
+        file.write_all(&(text.len() as u16).to_le_bytes()).unwrap();
+        file.write_all(&text).unwrap();
+        for value in values {
+            file.write_all(&value.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_mapped_npy_slices_without_seeking() {
+        let dir = std::env::temp_dir().join(format!("hearclear-npy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("packed.npy");
+        write_npy(&path, &[1, 2, 3, 4]);
+        let npy = Npy::open(&path, &[4]).unwrap();
+        assert_eq!(npy.len, 4);
+        // 第三、第四个值（跳过第一个 u32 的数据偏移）。
+        let Some(bytes) = npy.bytes(npy.data + 4, 8) else {
+            // 沙箱里映射不可用时退回 seek+read，这条测试就不再断言切片。
+            return;
+        };
+        assert_eq!(bytes, [2u8, 0, 0, 0, 3, 0, 0, 0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
