@@ -223,6 +223,24 @@ pub fn synthesize(
     (timeline, recordings, regions)
 }
 
+/// The rate the fixture is played back at, deliberately not the library's.
+pub const PLAYED_RATE: u32 = 48_000;
+
+/// Play the timeline back the way the game would: another sample grid, a
+/// quieter mix, and a noise floor under it.
+fn degrade(timeline: &[f32], from: u32, to: u32) -> Vec<f32> {
+    let resampled = fingerprint::resample(timeline, from, to);
+    let mut seed = 0x0f0f_0f0f_dead_beefu64;
+    resampled
+        .into_iter()
+        .map(|sample| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let noise = ((seed >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.004;
+            sample * 0.72 + noise
+        })
+        .collect()
+}
+
 /// Write a complete, scoreable fixture under `dir` and return `dir`.
 ///
 /// Afterwards `hearclear-check --score <dir> <dir>/fixture.wav <dir>/labels.json`
@@ -234,7 +252,12 @@ pub fn write_fixture(dir: &Path, count: usize, seconds: f64) -> Result<PathBuf> 
     let (timeline, recordings, regions) = synthesize(count, seconds, rate);
     let config = EngineConfig::default();
     build_resource(&dir, Channel::Radio, &config, &recordings)?;
-    wav::write_pcm16(&dir.join("fixture.wav"), rate, &timeline)?;
+    // The played side is not the stored side. Upstream renders the clip at a
+    // different rate, quieter, and with noise on top (`ci_smoke.py:41-48`) so
+    // the matcher is measured against something the game could actually hand
+    // it, not against the exact samples the library was built from.
+    let played = degrade(&timeline, rate, PLAYED_RATE);
+    wav::write_pcm16(&dir.join("fixture.wav"), PLAYED_RATE, &played)?;
     fs::write(
         dir.join("labels.json"),
         format!(

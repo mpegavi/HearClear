@@ -550,6 +550,24 @@ impl Report {
     /// 有些台词本身就是「我们看得见他」，只是被标成纯字幕。上游按审阅引用
     /// 逐句补目视、补「已知外貌 · 有过接触」（`police_semantics.py:108-113`）。
     fn apply_speech_refs(&mut self, annotation: &Value) {
+        // Asking someone to confirm whether an order went through is neither
+        // the order nor proof that it did (`police_semantics.py:148-150`).
+        // When every reference of the line is that rule, whatever deployment
+        // reading it produced is dropped.
+        let rules: Vec<&str> = annotation["review_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !rules.is_empty()
+            && rules.iter().all(|reference| {
+                let parts: Vec<&str> = reference.split(':').collect();
+                parts.len() == 4 && parts[2] == "f9868186" && parts[3] == "4"
+            })
+        {
+            self.facts.retain(|fact| fact.target != "deployment");
+        }
         let refs: BTreeSet<&str> = annotation["review_refs"]
             .as_array()
             .into_iter()
@@ -1279,6 +1297,18 @@ const VEHICLE_FOUND_RULE: &str = "commentary: update - found suspect in a new ve
 /// And the one that says the roadblock is behind us (`police_semantics.py:255-257`).
 const ROADBLOCK_RULE: &str = "suspect runs through roadblock";
 
+/// The short stage word a unit notice carries (`police_ui_metadata.py:899-901`).
+fn stage_word(stage: &str) -> &'static str {
+    match stage {
+        "unavailable" => "不可用",
+        "on_scene" | "arrived" | "deployed" | "set" => "已到场",
+        "withdrawing" => "撤离中",
+        "withdrawn" => "已撤离",
+        "en_route" | "responding" => "在途",
+        _ => "通报",
+    }
+}
+
 fn synthesized(target: &str, state: &[(&str, &str)]) -> Fact {
     Fact {
         target: target.into(),
@@ -1943,11 +1973,14 @@ impl Intelligence {
         };
         self.bind_subject(&mut key);
         // A spot no bigger than a room is not a place to look
-        // (`police_semantics.py:155,188`).
+        // (`police_semantics.py:155,188`). The name has to be the micro place
+        // itself: a stairwell, a rooftop car park and a car park under the
+        // overpass are all worth driving to, and upstream compares the whole
+        // name rather than looking for the word inside it.
         if key.target == "location"
             && MICRO_LOCATIONS
                 .iter()
-                .any(|word| fact.value("place").contains(word))
+                .any(|word| strip_place_lead(fact.value("place")) == *word)
         {
             return false;
         }
@@ -1961,6 +1994,29 @@ impl Intelligence {
                 .any(|unit| key.subject.contains(unit))
         {
             return false;
+        }
+        // A report about one aircraft, or about some of a fleet, is a notice
+        // rather than a deployment: upstream turns it into the big event
+        // banner and keeps it out of the support rows
+        // (`police_ui_metadata.py:892-903`). One disabled helicopter says
+        // nothing about where the rest of the air unit is.
+        if key.target == "deployment" {
+            let scope = fact.value("instanceScope");
+            if matches!(scope, "single_unspecified" | "multiple_subset") {
+                let label = fact.values.get("label").cloned().unwrap_or_else(|| {
+                    let prefix = if scope == "multiple_subset" {
+                        "部分"
+                    } else {
+                        "单个"
+                    };
+                    format!("{prefix}{}{}", key.subject, stage_word(fact.value("stage")))
+                });
+                let notice = synthesized(
+                    "majorEvent",
+                    &[("kind", "unit_report"), ("label", label.as_str())],
+                );
+                return self.apply_fact(&notice, onset, asset);
+            }
         }
         // One threat line, and never one for the third suspect
         // (`police_ui_metadata.py:530-536,950-960`).
@@ -1984,20 +2040,38 @@ impl Intelligence {
                 let action = fact.value("action");
                 // A unit already on scene stays there. A later request does not put it back in transit.
                 // A return or stand-down order still updates that unit.
-                if matches!(old, Some("arrived" | "on_scene" | "deployed" | "set"))
-                    && matches!(
-                        new,
-                        "requested"
-                            | "ordered"
-                            | "expected"
-                            | "dispatched"
+                // A plan for more, or recalled, units is not a new observation
+                // of where the units already sent actually are
+                // (`police_ui_metadata.py:912-919`). The dispatched stages
+                // count too: a unit already en route still says so when a
+                // second call asks for another one, instead of the plan
+                // overwriting it with another request.
+                if matches!(
+                    old,
+                    Some(
+                        "dispatched"
                             | "assigned"
                             | "en_route"
                             | "responding"
+                            | "arriving"
+                            | "on_scene"
+                            | "arrived"
+                            | "deploying"
+                            | "deployed"
+                            | "set"
                     )
+                ) && matches!(new, "requested" | "ordered" | "authorized" | "expected")
                     && !matches!(action, "return_to_base" | "stand_down")
                 {
-                    return false;
+                    // The unit keeps the row it already has; the call becomes
+                    // the plan line instead of overwriting it. With nothing
+                    // said about what is being planned, there is no line to
+                    // write, so the bare request is dropped.
+                    if fact.values.contains_key("label") || !action.is_empty() {
+                        key.detail = "plan".into();
+                    } else {
+                        return false;
+                    }
                 }
             }
         }
@@ -2029,7 +2103,9 @@ impl Intelligence {
             if matches!(stage, "requested" | "ordered" | "authorized" | "expected")
                 && key.detail.is_empty()
             {
-                key.detail = "plan".into();
+                // A bare plan has nothing to add to the stage word, so it is
+                // kept apart from a plan that came with its own wording.
+                key.detail = "plan_bare".into();
             }
         }
         // A unit notice must not bury an officer-down alert that has just been
@@ -2241,7 +2317,7 @@ impl Intelligence {
             self.fields.retain(|field, _| {
                 field.target != "deployment"
                     || field.subject != key.subject
-                    || field.detail != "plan"
+                    || !matches!(field.detail.as_str(), "plan" | "plan_bare")
             });
         }
         if (key.target == "visual" && !possible && matches!(state, "visual" | "regained"))
@@ -3040,28 +3116,29 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             });
         }
         "threat" => {
-            let level = match (value("certainty"), value("evidenceCertainty")) {
-                (_, Some("possible")) | (Some("suspected"), _) => "疑似",
-                (Some("confirmed"), _) => "已确认",
-                _ => "",
-            };
-            let detail = join(&["label", "weapon", "weaponLabel", "description"]).or_else(
-                || match value("armed") {
-                    Some("true") => Some("持械".into()),
-                    Some("false") => Some("未发现武器".into()),
-                    _ if !level.is_empty() => Some("威胁通报".into()),
-                    _ => None,
-                },
-            )?;
-            let detail = if value("subjectScope") == Some("shooter") {
-                format!("射手身份未明 · {detail}")
+            // Every threat report collapses to one of three words upstream
+            // (`police_semantics.py:171-173`): the raw weapon text is not shown,
+            // so a grenade launcher and a rifle read as "重武器" and "确认持械"
+            // rather than as two different sentences.
+            let raw =
+                join(&["label", "weapon", "weaponLabel", "description"]).unwrap_or_default();
+            if raw.is_empty() && value("armed") == Some("false") {
+                return Some("未发现武器".into());
+            }
+            let heavy = ["重武", "RPG", "榴弹", "爆炸", "手雷", "燃烧瓶"]
+                .iter()
+                .any(|word| raw.contains(word));
+            let word = if heavy {
+                "重武器"
+            } else if value("certainty") == Some("confirmed") {
+                "确认持械"
             } else {
-                detail
+                "疑似持械"
             };
-            return Some(if level.is_empty() || detail.starts_with(level) {
-                detail
+            return Some(if value("subjectScope") == Some("shooter") {
+                format!("射手身份未明 · {word}")
             } else {
-                format!("{level} · {detail}")
+                word.into()
             });
         }
         "tracker" => {
@@ -3149,8 +3226,13 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 "reported" if !key.detail.is_empty() => "通报",
                 _ => return None,
             };
-            let detail =
-                value("label").filter(|text| *text != unit && *text != named && *text != stage);
+            // A request reads as the unit being on its way and nothing else:
+            // upstream hides the sentence's own label for that stage, so the
+            // row does not say "requesting backup · requested air search"
+            // twice (`PoliceChannelOverlay.qml:1236-1247`).
+            let detail = value("label")
+                .filter(|text| *text != unit && *text != named && *text != stage)
+                .filter(|_| value("stage") != Some("requested") || key.detail == "plan");
             // A unit that has been told to leave is leaving, whatever stage the
             // order was recorded under. Saying "已派遣" would claim it is still
             // on its way in. Upstream shows the same two words for an
@@ -3161,7 +3243,7 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             );
             let outbound = value("direction") == Some("outbound")
                 && matches!(value("action"), Some("return_to_base" | "stand_down"));
-            let stage = if key.detail == "plan" {
+            let stage = if matches!(key.detail.as_str(), "plan" | "plan_bare") {
                 match value("action") {
                     Some("return_to_base") => "奉命返航",
                     Some("stand_down") => "奉命撤回",
@@ -3706,7 +3788,7 @@ mod tests {
             (CardFieldKind::Appearance, "短发"),
             (CardFieldKind::Clothing, "头饰 · 灰色 · 帽子"),
             (CardFieldKind::Clothing, "下装 · 长裤"),
-            (CardFieldKind::Threat, "已确认 · 持械"),
+            (CardFieldKind::Threat, "确认持械"),
             (CardFieldKind::Location, "疑似地点 · 北桥（目击者）"),
             (CardFieldKind::PoliceLocation, "警方搜寻范围 · 西门（警员）"),
             (CardFieldKind::Tracker, "载具 · 信号丢失"),
@@ -4920,8 +5002,7 @@ mod tests {
         let mut status = Status::default();
         status.apply(
             reviewed(json!([
-                {"target":"deployment","values":{"unit":"空中单位","stage":"unavailable","instanceScope":"single_unspecified"}},
-                {"target":"deployment","values":{"unit":"警犬","stage":"on_scene","instanceScope":"multiple_subset"}}
+                {"target":"deployment","values":{"unit":"空中单位","stage":"unavailable","instanceScope":"single_unspecified"}}
             ])),
             10.0,
             10.0,
@@ -4932,13 +5013,132 @@ mod tests {
             .iter()
             .map(|field| field.value.as_str())
             .collect();
-        assert!(values.contains(&"单个空中单位 · 暂不可用"), "{values:?}");
-        assert!(values.contains(&"部分警犬 · 已到场"), "{values:?}");
-        // The bare unit must not appear as an extra label.
+        // Upstream turns the notice into the event banner and keeps it out of
+        // the support rows, so a single aircraft never becomes a row that
+        // looks like the air unit moved.
+        assert!(values.contains(&"单个空中单位不可用"), "{values:?}");
         assert!(
-            !values.iter().any(|value| value.ends_with("· 空中单位")),
+            !card
+                .fields
+                .iter()
+                .any(|field| field.kind == CardFieldKind::Support),
             "{values:?}"
         );
+    }
+
+    #[test]
+    fn a_second_call_does_not_put_a_unit_already_en_route_back_at_the_start() {
+        // A plan for more units is not a new observation of where the units
+        // already sent are (`police_ui_metadata.py:912-919`).
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"特警","stage":"en_route"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"特警","stage":"requested","label":"请求追加特警"}}
+            ])),
+            12.0,
+            10.0,
+        );
+        let card = status.card(13.0).unwrap();
+        let values: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(
+            values.contains(&"特警 · 在途"),
+            "{values:?}"
+        );
+        assert!(values.contains(&"特警 · 请求追加特警"), "{values:?}");
+    }
+
+    #[test]
+    fn a_place_that_only_contains_a_micro_location_still_shows() {
+        // Upstream compares the whole name (`police_semantics.py:155,188`): a
+        // stairwell is not the stairs, and a car park under the overpass is
+        // not the space under it.
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"location","values":{"place":"楼梯间"}},
+                {"target":"location","values":{"place":"在草丛"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(11.0).unwrap();
+        let values: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(values.iter().any(|value| value.contains("楼梯间")), "{values:?}");
+        assert!(
+            !values.iter().any(|value| value.contains("草丛")),
+            "{values:?}"
+        );
+    }
+
+    #[test]
+    fn asking_an_officer_to_confirm_is_not_an_order() {
+        // `police_semantics.py:148-150`: when every reference of the line is
+        // that rule, a deployment reading is dropped.
+        let report = Report::from_document(&json!({
+            "category": "dispatch_central",
+            "ui_annotation": {
+                "review_status": "accepted",
+                "review_policy": "single_agent",
+                "reviewers": ["reviewer"],
+                "ui_relevance": "update",
+                "review_refs": ["native:archive:f9868186:4"],
+                "effects": [
+                    {"target":"deployment","values":{"unit":"特警","stage":"withdrawn"}}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut status = Status::default();
+        status.apply(report, 10.0, 10.0);
+        assert!(
+            status.card(11.0).is_none(),
+            "{:?}",
+            status
+                .card(11.0)
+                .map(|card| card
+                    .fields
+                    .iter()
+                    .map(|field| field.value.clone())
+                    .collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
+    fn a_request_names_the_stage_once() {
+        // Upstream hides the sentence's own label for the requested stage
+        // (`PoliceChannelOverlay.qml:1236-1247`).
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"空中单位","stage":"requested","label":"已请求航空搜索"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(11.0).unwrap();
+        let values: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(values.contains(&"空中单位 · 请求支援"), "{values:?}");
+        assert!(!values.iter().any(|value| value.contains("航空搜索")), "{values:?}");
     }
 
     #[test]

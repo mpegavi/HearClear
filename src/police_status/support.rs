@@ -68,7 +68,7 @@ const ROADBLOCK_KINDS: [(&str, &str); 6] = [
 /// aircraft is speaking, and folding it into `空中单位` loses that. Rappelling
 /// and sniping stay separate from tactical for the same reason: they are
 /// different teams, even though upstream folds them together.
-const UNIT_ALIASES: [(&str, &str); 10] = [
+const UNIT_ALIASES: [(&str, &str); 13] = [
     ("空中支援", "空中单位"),
     ("警犬单位", "警犬"),
     ("警犬小队", "警犬"),
@@ -77,6 +77,9 @@ const UNIT_ALIASES: [(&str, &str); 10] = [
     ("水上单位", "水警"),
     ("坦克支援", "坦克"),
     ("军方", "军方支援"),
+    ("军方增援", "军方支援"),
+    ("狙击单位", "战术小队"),
+    ("绳降单位", "战术小队"),
     ("医疗", "急救"),
     ("消防队", "消防"),
 ];
