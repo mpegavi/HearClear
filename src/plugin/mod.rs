@@ -337,6 +337,8 @@ struct AudioPacket {
     end: f64,
     discontinuity: bool,
     sequence: u64,
+    /// 这一包的采样率。端点原生率，识别线程按它换算窗口长度和节奏。
+    rate: u32,
 }
 
 fn capture_audio(
@@ -355,8 +357,9 @@ fn capture_audio(
             record(
                 log,
                 &format!(
-                    "WASAPI process loopback ready (PID {pid}, {} Hz)",
-                    audio::RATE
+                    "WASAPI process loopback ready (PID {pid}, {} Hz, {} ch)",
+                    capture.rate(),
+                    capture.channels(),
                 ),
             );
             while !senders.is_empty() {
@@ -374,6 +377,7 @@ fn capture_audio(
                         end: packet.end,
                         discontinuity: packet.discontinuity,
                         sequence,
+                        rate: packet.rate,
                     };
                     senders.retain(|(channel, sender)| {
                         !is_enabled(enabled, *channel)
@@ -440,7 +444,10 @@ fn match_audio(
                     }
                 } else {
                     let mid = packet.views.first().map(Arc::as_ref).unwrap_or(&[]);
-                    let start = packet.end - mid.len() as f64 / f64::from(audio::RATE);
+                    let start = packet.end - mid.len() as f64 / f64::from(packet.rate);
+                    // 采集采样率以端点原生率为准。第一个包到达时按真实采样率
+                    // 重算窗口长度和查询节奏，之前按 44.1k 估的数全部作废。
+                    stream.set_capture_rate(packet.rate)?;
                     // A full matcher queue drops packets. Continuous timestamps are
                     // the same stream; only a real time jump starts over.
                     if packet.discontinuity

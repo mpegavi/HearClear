@@ -224,39 +224,8 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to {
         return input.to_vec();
     }
-    let cutoff = f64::from(to.min(from)) / f64::from(from);
-    let radius = 10.0 / cutoff;
-    let window_scale = bessel(5.0);
-    let kernel = |distance: f64| {
-        let phase = distance * cutoff * std::f64::consts::PI;
-        let sinc = if phase == 0.0 {
-            1.0
-        } else {
-            phase.sin() / phase
-        };
-        let window = bessel(5.0 * (1.0 - (distance / radius).powi(2)).max(0.0).sqrt());
-        cutoff * sinc * window / window_scale
-    };
-    let mut a = from;
-    let mut b = to;
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    let (up, down) = (u64::from(to / a), u64::from(from / a));
-    let normalization: f64 = (-(10 * up.max(down) as i64)..=(10 * up.max(down) as i64))
-        .map(|step| kernel(step as f64 / up as f64))
-        .sum();
-    let taps: Vec<_> = (0..up)
-        .map(|phase| {
-            let fraction = phase as f64 / up as f64;
-            let first = (fraction - radius).ceil() as isize;
-            let last = (fraction + radius).floor() as isize;
-            let weights: Vec<_> = (first..=last)
-                .map(|tap| (kernel(tap as f64 - fraction) / normalization) as f32)
-                .collect();
-            (first, weights)
-        })
-        .collect();
+    let taps = filter(from, to);
+    let (up, down) = ratio(from, to);
     (0..(input.len() as u64 * up).div_ceil(down))
         .map(|index| {
             let time = index * down;
@@ -270,6 +239,77 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
                     input.get(source as usize).copied().unwrap_or(0.0) * weight
                 })
                 .sum()
+        })
+        .collect()
+}
+
+/// 把 `from` 降到 `to` 的分数比化成互质的上/下采样因子。
+fn ratio(from: u32, to: u32) -> (u64, u64) {
+    let mut a = from;
+    let mut b = to;
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (u64::from(to / a), u64::from(from / a))
+}
+
+/// 分数比的 polyphase 系数，按 (from, to) 缓存。
+///
+/// 每一相单独归一到直流增益 1。整数倍降采样时那只相当于一次公共缩放；
+/// 分数比时各相的抽头和并不相等（Kaiser 窗让它们差千分之几），用一个
+/// 求和区间不对的公共常数会把整段信号压掉近 `up` 倍——48k→11025 实测
+/// 幅度只剩 1/147。逐相归一既去掉这个增益错误，也顺手抹平相间纹波。
+fn filter(from: u32, to: u32) -> std::sync::Arc<Vec<(isize, Vec<f32>)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(u32, u32, std::sync::Arc<Vec<(isize, Vec<f32>)>>)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Some((_, _, taps)) = cache
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .find(|(a, b, _)| *a == from && *b == to)
+    {
+        return std::sync::Arc::clone(taps);
+    }
+    let taps: std::sync::Arc<Vec<(isize, Vec<f32>)>> = design(from, to).into();
+    let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((from, to, std::sync::Arc::clone(&taps)));
+    taps
+}
+
+fn design(from: u32, to: u32) -> Vec<(isize, Vec<f32>)> {
+    let cutoff = f64::from(to.min(from)) / f64::from(from);
+    let radius = 10.0 / cutoff;
+    let window_scale = bessel(5.0);
+    let kernel = |distance: f64| {
+        let phase = distance * cutoff * std::f64::consts::PI;
+        let sinc = if phase == 0.0 {
+            1.0
+        } else {
+            phase.sin() / phase
+        };
+        let window = bessel(5.0 * (1.0 - (distance / radius).powi(2)).max(0.0).sqrt());
+        cutoff * sinc * window / window_scale
+    };
+    let (up, _down) = ratio(from, to);
+    (0..up)
+        .map(|phase| {
+            let fraction = phase as f64 / up as f64;
+            let first = (fraction - radius).ceil() as isize;
+            let last = (fraction + radius).floor() as isize;
+            let mut weights: Vec<f32> = (first..=last)
+                .map(|tap| kernel(tap as f64 - fraction) as f32)
+                .collect();
+            let sum: f32 = weights.iter().sum();
+            if sum.abs() > f32::EPSILON {
+                for weight in &mut weights {
+                    *weight /= sum;
+                }
+            }
+            (first, weights)
         })
         .collect()
 }
@@ -346,4 +386,51 @@ fn bessel(x: f64) -> f64 {
         total += term;
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(rate: u32, seconds: f64, frequency: f64) -> Vec<f32> {
+        let count = (f64::from(rate) * seconds).round() as usize;
+        (0..count)
+            .map(|index| {
+                let time = index as f64 / f64::from(rate);
+                (2.0 * std::f64::consts::PI * frequency * time).sin() as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_fractional_resample_keeps_the_same_signal_as_the_integer_one() {
+        // 端点原生率多半是 48k：从 48k 降到 11025 是 147/640 的分数比，而
+        // 44.1k 是整 4 倍。两条路必须得到同一段信号，否则换采集率就等于换了
+        // 一副指纹，同一段录音在两种机器上认不出来。
+        let target = 11_025;
+        let integer = resample(&sine(44_100, 1.0, 1000.0), 44_100, target);
+        let fractional = resample(&sine(48_000, 1.0, 1000.0), 48_000, target);
+        assert!((integer.len() as i64 - fractional.len() as i64).abs() <= 2);
+        // 两边都还是同一段 1 kHz 正弦：能量对得上。
+        let energy = |samples: &[f32]| -> f64 {
+            let sum: f64 = samples
+                .iter()
+                .map(|value| f64::from(*value) * f64::from(*value))
+                .sum();
+            sum / samples.len() as f64
+        };
+        let expected = 0.5;
+        assert!((energy(&integer) - expected).abs() < 0.02);
+        assert!((energy(&fractional) - expected).abs() < 0.02);
+        // 逐点差别很小（跳过两端：滤波器在边界处本来就是截断的）。
+        let edge = integer.len() / 10;
+        let mut worst = 0.0f32;
+        for (left, right) in integer[edge..integer.len() - edge]
+            .iter()
+            .zip(fractional[edge..fractional.len() - edge].iter())
+        {
+            worst = worst.max((left - right).abs());
+        }
+        assert!(worst < 0.05, "worst sample difference {worst}");
+    }
 }

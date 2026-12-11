@@ -26,6 +26,7 @@ use windows_sys::{
     },
 };
 
+/// 读不到设备混音格式时的兜底采样率。正常情况下用的是端点原生率。
 pub const RATE: u32 = 44_100;
 const IID_CLIENT: GUID = GUID::from_u128(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
 const IID_CAPTURE: GUID = GUID::from_u128(0xc8adbd64_e71e_48a0_a4de_185c395cd317);
@@ -190,6 +191,9 @@ pub struct Capture {
     /// 每个原始声道另存一份视图，好让警频/对白能逐个声道查一遍。
     channels: usize,
     mask: u32,
+    /// 实际采集的采样率。请求的就是端点原生率（AUTOCONVERTPCM 只做格式转换，
+    /// 不做重采样），所以这里等于设备混音格式的采样率。
+    rate: u32,
 }
 
 pub struct Packet {
@@ -198,6 +202,8 @@ pub struct Packet {
     /// 采集窗口的各路视图：`views[0]` 是下混 mid，其余是原始声道。上游在
     /// protocol 2 下保留原生声道布局、逐视图查询，这里也一样。
     pub views: Vec<Vec<f32>>,
+    /// 这一包用的采样率。
+    pub rate: u32,
 }
 
 pub struct Clock(i64);
@@ -265,18 +271,20 @@ impl Capture {
             return Err("Process loopback returned no audio client".into());
         }
 
-        // 先读设备原生混音格式，只借它的声道数和声道掩码；采样率由
-        // AUTOCONVERTPCM 统一到 44.1k、采样格式统一到 float32。这样能直接拿到
-        // 真实的中置/环绕声道（上游 protocol 2 正是保留原生布局），而不是让
-        // Windows 先把 6 声道 downmix 成 2 声道——那一步会把经常只落在中置的
-        // 警频和对白压掉。任一步失败就退回 2 声道。
+        // 先读设备原生混音格式：声道数、声道掩码、采样率全部照抄。上游
+        // protocol 2 正是保留原生布局、用宿主原生率再 resample 到指纹目标率；
+        // 这里同样只向 Windows 要格式转换（float32），不要它做重采样——重采样
+        // 由我们自己那套 Kaiser 多相滤波做，参数和上游的 resample_poly 一致。
+        // 旧做法是让 AUTOCONVERTPCM 统一到 44.1k，等于先让 Windows 换算一遍
+        // 再自己 4:1 抽头，多一次分数比重采样。任一步失败就退回 2 声道 44.1k。
         let get_mix_format: unsafe extern "system" fn(Raw, *mut *mut WAVEFORMATEX) -> HRESULT =
             unsafe { client.method(8) };
         let mut mix = null_mut::<WAVEFORMATEX>();
         // WAVEFORMATEXTENSIBLE 里 dwChannelMask 固定在 WAVEFORMATEX(18 字节) +
         // 2 字节 union 之后，也就是偏移 20。
         const CHANNEL_MASK_OFFSET: usize = 20;
-        let (channels, mask) = if unsafe { get_mix_format(client.0, &mut mix) } == 0 && !mix.is_null()
+        let (channels, mask, rate) = if unsafe { get_mix_format(client.0, &mut mix) } == 0
+            && !mix.is_null()
         {
             let wave = unsafe { &*mix };
             let channels = wave.nChannels.clamp(1, 8);
@@ -287,9 +295,16 @@ impl Capture {
             } else {
                 0
             };
-            (usize::from(channels), mask)
+            // 只接受常见的原生率。端点报出奇怪的值就退回 44.1k，
+            // 免得后面按采集率算出来的节奏全错。
+            let rate = match wave.nSamplesPerSec {
+                8_000 | 11_025 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000
+                | 88_200 | 96_000 | 176_400 | 192_000 => wave.nSamplesPerSec,
+                _ => RATE,
+            };
+            (usize::from(channels), mask, rate)
         } else {
-            (2usize, 0x1 | 0x2)
+            (2usize, 0x1 | 0x2, RATE)
         };
         if !mix.is_null() {
             unsafe { CoTaskMemFree(mix.cast()) };
@@ -301,8 +316,8 @@ impl Capture {
         let format = WAVEFORMATEX {
             wFormatTag: 3,
             nChannels: channels as u16,
-            nSamplesPerSec: RATE,
-            nAvgBytesPerSec: RATE * u32::from(block_align),
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * u32::from(block_align),
             nBlockAlign: block_align,
             wBitsPerSample: 32,
             cbSize: 0,
@@ -363,7 +378,18 @@ impl Capture {
             clock,
             channels,
             mask,
+            rate,
         })
+    }
+
+    /// 实际采集的采样率（等于请求的端点原生率）。
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// 采集的声道数：1 是 mid 之外还有几路原始声道。
+    pub fn channels(&self) -> usize {
+        self.channels
     }
 
     /// Wait for the process-loopback stream's packet signal. The timeout also
@@ -451,12 +477,13 @@ impl Capture {
         let end = if qpc == 0 || flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR as u32 != 0 {
             self.clock.now()
         } else {
-            qpc as f64 / 10_000_000.0 + f64::from(frames) / f64::from(RATE)
+            qpc as f64 / 10_000_000.0 + f64::from(frames) / f64::from(self.rate)
         };
         Ok(Some(Packet {
             end,
             discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY as u32 != 0,
             views,
+            rate: self.rate,
         }))
     }
 }

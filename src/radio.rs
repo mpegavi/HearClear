@@ -946,38 +946,21 @@ impl Radio {
         if !(6000..=192000).contains(&rate) {
             return Err("Unsupported input sample rate".into());
         }
-        let config = &self.library.config;
-        let frames = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
-        let (warmup, retry) = if self.channel == Channel::Music {
-            (music_warmup(config.warmup, config.interval), config.interval)
-        } else {
-            (config.warmup.min(0.85), config.interval.min(0.30))
-        };
-        // 路人还没锁定时，正常的半秒查询之间每 125 毫秒再探一次。
-        // 其它频道保持原来的节奏。
-        let npc_startup = if self.channel == Channel::Npc {
-            frames(NPC_STARTUP_SECONDS)
-        } else {
-            0
-        };
-        let police_retry = if self.channel == Channel::Police {
-            frames(POLICE_RETRY_SECONDS)
-        } else {
-            0
-        };
-        Ok(Stream {
-            warmup: frames(warmup),
-            interval: frames(config.interval),
-            retry: frames(retry),
-            npc_startup,
-            police_retry,
+        let mut stream = Stream {
+            warmup: 0,
+            interval: 0,
+            retry: 0,
+            npc_startup: 0,
+            police_retry: 0,
             regular_queries: 0,
-            limit: frames(config.window),
-            until_query: frames(warmup),
+            limit: 0,
+            until_query: 0,
             radio: self,
             rate,
             views: Vec::new(),
-        })
+        };
+        stream.apply_rate(rate);
+        Ok(stream)
     }
 
     fn catalog_reply(&self, track: i64) -> Result<Option<Plan>> {
@@ -4245,6 +4228,52 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// 采集采样率变了（端点原生率和我们请求的不一致）时，重算所有以采样数
+    /// 表达的节奏，并丢掉已经攒下的音频。
+    pub fn set_capture_rate(&mut self, rate: u32) -> Result<()> {
+        if !(6000..=192000).contains(&rate) {
+            return Err("Unsupported input sample rate".into());
+        }
+        if rate == self.rate {
+            return Ok(());
+        }
+        self.apply_rate(rate);
+        Ok(())
+    }
+
+    /// 把秒数换算成采集采样数。窗口长度、查询节奏、预热全都按采集率算，
+    /// 换成端点原生率后这些数都要跟着变。
+    fn apply_rate(&mut self, rate: u32) {
+        let config = &self.radio.library.config;
+        let frames = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
+        let (warmup, retry) = if self.radio.channel == Channel::Music {
+            (music_warmup(config.warmup, config.interval), config.interval)
+        } else {
+            (config.warmup.min(0.85), config.interval.min(0.30))
+        };
+        // 路人还没锁定时，正常的半秒查询之间每 125 毫秒再探一次。
+        // 其它频道保持原来的节奏。
+        let npc_startup = if self.radio.channel == Channel::Npc {
+            frames(NPC_STARTUP_SECONDS)
+        } else {
+            0
+        };
+        let police_retry = if self.radio.channel == Channel::Police {
+            frames(POLICE_RETRY_SECONDS)
+        } else {
+            0
+        };
+        self.warmup = frames(warmup);
+        self.interval = frames(config.interval);
+        self.retry = frames(retry);
+        self.npc_startup = npc_startup;
+        self.police_retry = police_retry;
+        self.regular_queries = 0;
+        self.limit = frames(config.window);
+        self.until_query = frames(warmup);
+        self.rate = rate;
+        self.views.clear();
+    }
     /// 这一拍是不是插在正常查询中间的路人探测。
     ///
     /// 还没锁定时，第 0 拍是正常查询，后面每 125 毫秒一拍，直到凑满正常间隔再回到第 0 拍。
