@@ -777,6 +777,10 @@ struct WindowDiagnostics {
     confirm_failed: u64,
     /// 最近一次被这道门拒掉的中间量（`stage=… corr=…/…`）。
     confirm_sample: Option<String>,
+    /// 最近一次路人候选被准入门拒掉的中间量（上游 `conversation.py:103-117`
+    /// 那套：新鲜哈希数、覆盖率、跨度、年龄）。路人不出声时，这一行直接说明
+    /// 是哪一项没够，而不是只看到一个 `no_candidate`。
+    npc_sample: Option<String>,
     /// 广播（音乐/电台）走「会话提名 → 本轨确认」而没有整库重查的窗数。
     /// 上游 `broadcast_stream` 的常态就是这个形态；这个数掉到零，说明会话
     /// 没有明显领先，整库扫描又成了每拍的常态。
@@ -835,6 +839,9 @@ impl WindowDiagnostics {
             " {common} weak {} consensus {} witness {} confirmed {}",
             self.weak, self.consensus, self.witness, self.confirmed
         );
+        if let Some(sample) = &self.npc_sample {
+            text.push_str(&format!(" last npc {sample}"));
+        }
         if let Some(sample) = &self.sample {
             text.push_str(&format!(" last {sample}"));
         }
@@ -866,6 +873,7 @@ impl WindowDiagnostics {
             sequence_hits: delta(self.sequence_hits, previous.sequence_hits),
             confirm_failed: delta(self.confirm_failed, previous.confirm_failed),
             confirm_sample: self.confirm_sample.clone(),
+            npc_sample: self.npc_sample.clone(),
             sequence_live: self.sequence_live,
             best_votes: self.best_votes,
             best_track: self.best_track,
@@ -904,6 +912,9 @@ impl WindowDiagnostics {
         self.confirm_failed += other.confirm_failed;
         if other.confirm_sample.is_some() {
             self.confirm_sample = other.confirm_sample.clone();
+        }
+        if other.npc_sample.is_some() {
+            self.npc_sample = other.npc_sample.clone();
         }
         self.sequence_live = self.sequence_live.max(other.sequence_live);
         if other.best_votes > self.best_votes {
@@ -4507,6 +4518,15 @@ impl Radio {
                         startup_strong.insert(track);
                     } else {
                         self.diag.weak += 1;
+                        self.diag.npc_sample = Some(format!(
+                            "track {} hashes {} ends {} coverage {:.2} span {:.2} age {:.2}",
+                            track,
+                            quality.hashes,
+                            quality.ends,
+                            quality.coverage,
+                            quality.span,
+                            quality.age
+                        ));
                         weak = true;
                     }
                 }
