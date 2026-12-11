@@ -142,6 +142,8 @@ struct LiveControls {
     police_idle_seconds: AtomicU8,
     media_stereo_filter: AtomicBool,
     npc_mode: AtomicU8,
+    /// Set when the DLL is being torn down so every loop can leave promptly.
+    stop: AtomicBool,
 }
 
 impl LiveControls {
@@ -153,6 +155,7 @@ impl LiveControls {
             police_idle_seconds: AtomicU8::new(settings.subtitle_styles.police_idle_seconds()),
             media_stereo_filter: AtomicBool::new(settings.media_stereo_filter),
             npc_mode: AtomicU8::new(npc_mode_code(settings.npc_mode)),
+            stop: AtomicBool::new(false),
         }
     }
 
@@ -179,6 +182,15 @@ impl LiveControls {
         self.enabled
             .fetch_or(1 << channel as usize, Ordering::Relaxed);
     }
+
+    /// Ask every worker and the capture loop to unwind so `run` can join them.
+    fn stop_all(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
 }
 
 fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
@@ -198,6 +210,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         let _ = report.write(directory);
     }
     let mut senders = Vec::new();
+    let mut workers = Vec::new();
     for channel in Channel::ALL {
         let (sender, receiver) = mpsc::sync_channel(32);
         let log = log.to_path_buf();
@@ -205,26 +218,56 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         let language = settings.language.clone();
         let state = Arc::clone(&shared);
         let controls = Arc::clone(&controls);
-        thread::Builder::new()
-            .name(format!("GameSub {}", channel.id()))
-            .spawn(move || {
-                let runner = ChannelWorker {
-                    channel,
-                    root,
-                    language,
-                    state: &state,
-                    controls: &controls,
-                    log: &log,
-                };
-                runner.run(receiver);
-            })?;
+        let panic_state = Arc::clone(&shared);
+        let panic_log = log.clone();
+        workers.push(
+            thread::Builder::new()
+                .name(format!("GameSub {}", channel.id()))
+                .spawn(move || {
+                    // A panic inside one channel must not leave its status stuck on
+                    // "Ready" while it silently stops consuming audio. Catch it,
+                    // publish the failure, and let the thread end.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let runner = ChannelWorker {
+                            channel,
+                            root,
+                            language,
+                            state: &state,
+                            controls: &controls,
+                            log: &log,
+                        };
+                        runner.run(receiver);
+                    }));
+                    if result.is_err() {
+                        if let Ok(mut hud) = panic_state.lock() {
+                            hud.status[channel as usize] = ChannelStatus::Failed;
+                            hud.detail[channel as usize] = "通道线程崩溃（内部错误）".into();
+                            hud.captions[channel as usize] = None;
+                            hud.companions[channel as usize] = None;
+                        }
+                        record(
+                            &panic_log,
+                            &format!("{} worker panicked; channel marked failed", channel.id()),
+                        );
+                    }
+                })?,
+        );
         senders.push((channel, sender));
     }
     let audio_log = log.to_path_buf();
     let capture_controls = Arc::clone(&controls);
-    thread::Builder::new()
+    let audio_stop = Arc::clone(&controls);
+    let audio = thread::Builder::new()
         .name("HearClear audio capture".into())
-        .spawn(move || capture_audio(pid, senders, &capture_controls.enabled, &audio_log))?;
+        .spawn(move || {
+            capture_audio(
+                pid,
+                senders,
+                &capture_controls.enabled,
+                &audio_stop,
+                &audio_log,
+            )
+        })?;
     overlay.run(
         pid,
         &shared,
@@ -234,6 +277,14 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         directory,
         log,
     );
+    // Tear down in order: stop the capture loop first (it owns the senders, so
+    // its exit disconnects every worker), then join the workers. Leaving them
+    // detached let a reload stack a second set of threads on the old ones.
+    controls.stop_all();
+    let _ = audio.join();
+    for worker in workers {
+        let _ = worker.join();
+    }
     Ok(())
 }
 
@@ -276,11 +327,17 @@ impl ChannelWorker<'_> {
             if !is_enabled(&self.controls.enabled, self.channel) {
                 self.publish(ChannelStatus::Disabled, "", "");
                 while !is_enabled(&self.controls.enabled, self.channel) {
+                    if self.controls.stopping() {
+                        return;
+                    }
                     match receiver.recv_timeout(Duration::from_millis(150)) {
                         Err(RecvTimeoutError::Disconnected) => return,
                         _ => {}
                     }
                 }
+            }
+            if self.controls.stopping() {
+                return;
             }
             self.publish(ChannelStatus::Loading, "", "");
             let presence = ChannelStatus::inspect(&self.root, self.channel);
@@ -323,6 +380,9 @@ impl ChannelWorker<'_> {
                 }
             }
             while is_enabled(&self.controls.enabled, self.channel) {
+                if self.controls.stopping() {
+                    return;
+                }
                 match receiver.recv_timeout(Duration::from_millis(250)) {
                     Err(RecvTimeoutError::Disconnected) => return,
                     _ => {}
@@ -330,6 +390,15 @@ impl ChannelWorker<'_> {
             }
         }
     }
+}
+
+/// RMS level of a packet in dBFS, floored so silence is a real number.
+fn level_db(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return -100.0;
+    }
+    let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+    10.0 * power.max(1e-10).log10()
 }
 
 fn brief_error(error: &str) -> String {
@@ -368,6 +437,7 @@ fn capture_audio(
     pid: u32,
     mut senders: Vec<(Channel, SyncSender<AudioPacket>)>,
     enabled: &AtomicU8,
+    controls: &LiveControls,
     log: &Path,
 ) {
     let mut samples = Vec::new();
@@ -389,8 +459,14 @@ fn capture_audio(
                     capture.channels(),
                 ),
             );
-            while !senders.is_empty() {
+            'capture: while !senders.is_empty() {
+                if controls.stopping() {
+                    break 'capture;
+                }
                 while let Some(packet) = capture.read(&mut samples)? {
+                    if controls.stopping() {
+                        break 'capture;
+                    }
                     sequence = sequence.wrapping_add(1);
                     if enabled.load(Ordering::Relaxed) == 0 {
                         continue;
@@ -407,11 +483,25 @@ fn capture_audio(
                         rate: packet.rate,
                     };
                     senders.retain(|(channel, sender)| {
-                        !is_enabled(enabled, *channel)
-                            || !matches!(
-                                sender.try_send(packet.clone()),
-                                Err(TrySendError::Disconnected(_))
-                            )
+                        if !is_enabled(enabled, *channel) {
+                            return true;
+                        }
+                        match sender.try_send(packet.clone()) {
+                            Ok(()) => true,
+                            // The matcher fell behind: count it instead of losing it
+                            // silently, and note every 200th so the log stays quiet.
+                            Err(TrySendError::Full(_)) => {
+                                let dropped = crate::runtime_status::note_drop();
+                                if dropped == 1 || dropped % 200 == 0 {
+                                    record(
+                                        log,
+                                        &format!("dropped {dropped} audio packets (queue full)"),
+                                    );
+                                }
+                                true
+                            }
+                            Err(TrySendError::Disconnected(_)) => false,
+                        }
                     });
                 }
                 capture.wait()?;
@@ -455,12 +545,15 @@ fn match_audio(
     let mut report_at = Instant::now() + Duration::from_secs(4);
     let slot = channel as usize;
     let mut card_at = Instant::now();
-    for notice in stream.take_notices() {
-        record(log, &notice);
-    }
     let mut stable = StableCaption::default();
     let mut timing = SubtitleTiming::default();
     while is_enabled(&controls.enabled, channel) {
+        // Notices are one-shot facts about the stream (bank unavailable, reset
+        // stingers ready, ...). Drain them every tick, not just once at open, or
+        // the non-police channels never log the ones raised after startup.
+        for notice in stream.take_notices() {
+            record(log, &notice);
+        }
         if channel == Channel::Police {
             stream.set_police_idle_seconds(controls.police_idle_seconds.load(Ordering::Relaxed));
         } else if matches!(channel, Channel::Radio | Channel::Music) {
@@ -497,8 +590,11 @@ fn match_audio(
                         gapped = true;
                     }
                     stats.packet(mid);
+                    crate::runtime_status::note_level(level_db(mid));
                     let view_refs: Vec<&[f32]> = packet.views.iter().map(Arc::as_ref).collect();
+                    let match_start = Instant::now();
                     stream.push_views(&view_refs, packet.end)?;
+                    crate::runtime_status::note_match(match_start.elapsed());
                     previous = Some((packet.sequence, packet.end));
                 }
             }
@@ -578,9 +674,6 @@ fn match_audio(
         let now = Instant::now();
         let card = if channel == Channel::Police && now >= card_at {
             card_at = now + Duration::from_millis(100);
-            for notice in stream.take_notices() {
-                record(log, &notice);
-            }
             Some({
                 stream.set_wanted_stars(crate::wanted::player_stars());
                 let mut ids = shared

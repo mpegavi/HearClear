@@ -5,6 +5,7 @@ use crate::{
     Channels, Result,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -76,6 +77,55 @@ impl HudStatus {
     }
 }
 
+/// Live telemetry scraped from the capture/match threads. Kept in atomics so
+/// the status file can report it without threading a handle everywhere; the
+/// sentinels mean "not measured yet" rather than a real zero.
+pub static LEVEL_DB_CENTI: AtomicI32 = AtomicI32::new(i32::MIN);
+pub static PACKETS_DROPPED: AtomicU64 = AtomicU64::new(0);
+pub static MATCH_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// Record the input level (dBFS) of the most recent audio packet.
+pub fn note_level(db: f32) {
+    if db.is_finite() {
+        LEVEL_DB_CENTI.store((db * 100.0) as i32, Ordering::Relaxed);
+    }
+}
+
+/// Count one packet the matcher queue could not accept, returning the running total.
+pub fn note_drop() -> u64 {
+    PACKETS_DROPPED.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Record how long the last window took to match.
+pub fn note_match(elapsed: std::time::Duration) {
+    MATCH_MICROS.store(elapsed.as_micros() as u64, Ordering::Relaxed);
+}
+
+#[derive(Serialize)]
+struct Telemetry {
+    level_db: Option<f32>,
+    drops: u64,
+    match_ms: u64,
+}
+
+impl Telemetry {
+    fn snapshot() -> Self {
+        let centi = LEVEL_DB_CENTI.load(Ordering::Relaxed);
+        Self {
+            level_db: (centi != i32::MIN).then(|| centi as f32 / 100.0),
+            drops: PACKETS_DROPPED.load(Ordering::Relaxed),
+            match_ms: MATCH_MICROS.load(Ordering::Relaxed) / 1000,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Written<'a> {
+    #[serde(flatten)]
+    report: &'a Report,
+    telemetry: Telemetry,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Report {
     pid: u32,
@@ -113,7 +163,11 @@ impl Report {
     pub fn write(&self, directory: &Path) -> Result<()> {
         let temporary = directory.join(format!("hearclear-status.{}.tmp", self.pid));
         let result = (|| {
-            fs::write(&temporary, serde_json::to_vec(self)?)?;
+            let written = Written {
+                report: self,
+                telemetry: Telemetry::snapshot(),
+            };
+            fs::write(&temporary, serde_json::to_vec(&written)?)?;
             fs::rename(&temporary, directory.join(STATUS_FILE))?;
             Ok(())
         })();
