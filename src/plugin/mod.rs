@@ -733,12 +733,8 @@ fn match_audio(
             }
         }
         if now >= report_at {
-            stats.report(
-                log,
-                channel,
-                stream.attempted_windows(),
-                &stream.police_diagnostics(),
-            );
+            let detail = stream.take_diagnostics();
+            stats.report(log, channel, stream.attempted_windows(), &detail);
             report_at = now + Duration::from_secs(12);
         }
     }

@@ -227,9 +227,11 @@ pub struct Radio {
     quiet_since: Option<f64>,
     attempted_windows: u64,
     police: Option<Police>,
-    /// 警频窗口计数。放在 `Radio` 上而不是 `Police` 上：发现线程里 `police` 是
-    /// `None`（它只做地标搜索），计数挂在 `Police` 上就永远是 0。
-    police_diag: PoliceDiagnostics,
+    /// 每个频道自己的窗口计数。放在 `Radio` 上而不是 `Police` 上：发现线程里
+    /// `police` 是 `None`（它只做地标搜索），计数挂在 `Police` 上就永远是 0。
+    diag: WindowDiagnostics,
+    /// 上一次周期报告时的计数，用来把日志印成增量。
+    diag_reported: WindowDiagnostics,
     discovery: Option<Discovery>,
     /// One short reply predicted from the conversation catalog after a known line.
     bridge: Option<Bridge>,
@@ -672,22 +674,32 @@ fn caption_position(raw: f64, last: Option<f64>) -> f64 {
 }
 
 #[derive(Clone, Default)]
-struct PoliceDiagnostics {
-    /// 警频探针跑过的次数。每一窗都记，跟票数无关——之前只在够票时才记，
+struct WindowDiagnostics {
+    /// 整库查询跑过的次数。每一窗都记，跟票数无关——之前只在够票时才记，
     /// 结果「一次都没够票」和「根本没人探」在日志里长得一模一样。
     windows: u64,
-    /// 够到投票门槛（verify_votes）的次数。
+    /// 够到准入票数（`nomination_votes`）的窗数。
     queries: u64,
-    /// 一窗都没够到投票门槛的次数。
+    /// 有候选、但一张都没到准入票数的窗数。
     below_votes: u64,
+    /// 整库查询跑完，候选列表是空的次数。与 `below_votes` 分开记：一个是
+    /// 「票数不够」，一个是「一个候选都没成形」（视图裁决、半窗复核、
+    /// NPC 质量门都会在这里把候选清掉）。
+    no_candidate: u64,
     /// 够到门槛、但候选集没法做波形复核（can_verify=false）的次数。
     below_verify: u64,
     verify_failed: u64,
     spectral_failed: u64,
     matched: u64,
+    /// NPC 质量门（`NpcQuality::accepted`）没过的次数，与文字共识否决分开记：
+    /// 前者是「声音不够干净」，后者是「同音异字的另一句」。
+    weak: u64,
+    consensus: u64,
+    /// A7 半窗交叉复核没过的次数（电台/音乐）。
+    witness: u64,
     best_votes: usize,
     best_track: i64,
-    /// 最近一次窗口里票数最高的那条候选，没过波形时的中间量。警频一个都不认时，
+    /// 最近一次窗口里票数最高的那条候选，没过复核时的中间量。一个都不认时，
     /// 「票够但相关度不够」和「窗口太短凑不满重叠」是两种完全不同的故障。
     sample: Option<String>,
     /// 序列里还活着的假设数，以及它这几秒给出过多少次结论。
@@ -695,35 +707,80 @@ struct PoliceDiagnostics {
     sequence_hits: u64,
     /// 精验阶段撞上 200 ms 上限、被提前收手的次数（上游同一口径）。
     over_budget: u64,
-    /// 最近一次警频探针的耗时，以及这一轮里的最大值。
+    /// 最近一次查询的耗时，以及这一轮里的最大值。
     probe_micros_last: u64,
     probe_micros_max: u64,
 }
 
-impl PoliceDiagnostics {
-    fn describe(&self) -> String {
-        let text = format!(
-            " police=windows {} queries {} below_votes {} no_verify {} no_waveform {} no_spectrum {} matched {} over_budget {} probe_ms last {} max {} best (track {} with {} votes)",
+impl WindowDiagnostics {
+    /// 警频的后缀最全（它多一道波形复核，也有跨窗序列）；其它频道只报
+    /// 「探了多少窗、几张票、卡在哪一道门」——这几项对所有频道都成立，
+    /// 也正是判断「是没在探、还是探了没过门」所必需的。
+    fn describe(&self, channel: Channel) -> String {
+        let common = format!(
+            "windows {} queries {} below_votes {} no_candidate {} matched {} probe_ms last {} max {} best (track {} with {} votes)",
             self.windows,
             self.queries,
             self.below_votes,
-            self.below_verify,
-            self.verify_failed,
-            self.spectral_failed,
+            self.no_candidate,
             self.matched,
-            self.over_budget,
             self.probe_micros_last / 1000,
             self.probe_micros_max / 1000,
             self.best_track,
             self.best_votes
         );
-        let text = format!(
-            "{text} seq live {} hits {}",
-            self.sequence_live, self.sequence_hits
+        if channel == Channel::Police {
+            let police = format!(
+                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} seq live {} hits {}",
+                self.below_verify,
+                self.verify_failed,
+                self.spectral_failed,
+                self.over_budget,
+                self.sequence_live,
+                self.sequence_hits
+            );
+            return match &self.sample {
+                Some(sample) => format!("{police} last {sample}"),
+                None => police,
+            };
+        }
+        let mut text = format!(
+            " {common} weak {} consensus {} witness {}",
+            self.weak, self.consensus, self.witness
         );
-        match &self.sample {
-            Some(sample) => format!("{text} last {sample}"),
-            None => text,
+        if let Some(sample) = &self.sample {
+            text.push_str(&format!(" last {sample}"));
+        }
+        text
+    }
+
+    /// 与上一次报告之间的增量。
+    ///
+    /// 周期性日志里印累计值没有意义：「48 窗里 matched 3」比「开机以来 matched
+    /// 137」有用得多。`best`/`sequence_live`/耗时是当前值，不是累计量，原样带过去
+    /// ——「这 12 秒里最好也只拿到 4 票」正是判断门槛是否合适的那句话。
+    fn since(&self, previous: &Self) -> Self {
+        let delta = |now: u64, then: u64| now.saturating_sub(then);
+        Self {
+            windows: delta(self.windows, previous.windows),
+            queries: delta(self.queries, previous.queries),
+            below_votes: delta(self.below_votes, previous.below_votes),
+            no_candidate: delta(self.no_candidate, previous.no_candidate),
+            below_verify: delta(self.below_verify, previous.below_verify),
+            verify_failed: delta(self.verify_failed, previous.verify_failed),
+            spectral_failed: delta(self.spectral_failed, previous.spectral_failed),
+            matched: delta(self.matched, previous.matched),
+            weak: delta(self.weak, previous.weak),
+            consensus: delta(self.consensus, previous.consensus),
+            witness: delta(self.witness, previous.witness),
+            over_budget: delta(self.over_budget, previous.over_budget),
+            sequence_hits: delta(self.sequence_hits, previous.sequence_hits),
+            sequence_live: self.sequence_live,
+            best_votes: self.best_votes,
+            best_track: self.best_track,
+            sample: self.sample.clone(),
+            probe_micros_last: self.probe_micros_last,
+            probe_micros_max: self.probe_micros_max,
         }
     }
 
@@ -734,10 +791,14 @@ impl PoliceDiagnostics {
         self.windows += other.windows;
         self.queries += other.queries;
         self.below_votes += other.below_votes;
+        self.no_candidate += other.no_candidate;
         self.below_verify += other.below_verify;
         self.verify_failed += other.verify_failed;
         self.spectral_failed += other.spectral_failed;
         self.matched += other.matched;
+        self.weak += other.weak;
+        self.consensus += other.consensus;
+        self.witness += other.witness;
         self.over_budget += other.over_budget;
         self.sequence_hits += other.sequence_hits;
         self.sequence_live = self.sequence_live.max(other.sequence_live);
@@ -776,7 +837,7 @@ struct Police {
     over_budget: u64,
     /// 每 12 秒写进日志的失败分布：到底是没凑够票、票够但波形不对，还是
     /// 根本没人来问。没有这几个计数，「警频老是不认」只能靠猜。
-    diagnostics: PoliceDiagnostics,
+    diagnostics: WindowDiagnostics,
     waveform_error_reported: bool,
     spectral_error_reported: bool,
     catalog_error_reported: bool,
@@ -879,7 +940,7 @@ impl Police {
             notices,
             early: Vec::new(),
             over_budget: 0,
-            diagnostics: PoliceDiagnostics::default(),
+            diagnostics: WindowDiagnostics::default(),
             waveform_error_reported: false,
             spectral_error_reported: false,
             catalog_error_reported: false,
@@ -1152,7 +1213,8 @@ impl Radio {
             quiet_since: None,
             attempted_windows: 0,
             police,
-            police_diag: PoliceDiagnostics::default(),
+            diag: WindowDiagnostics::default(),
+            diag_reported: WindowDiagnostics::default(),
             discovery,
             bridge: None,
             bridged: false,
@@ -2050,7 +2112,7 @@ struct Published {
     matched: Option<Match>,
     /// A different recording that also scored well.
     partner: Option<Match>,
-    diagnostics: PoliceDiagnostics,
+    diagnostics: WindowDiagnostics,
     micros: u64,
 }
 
@@ -2069,6 +2131,8 @@ struct DiscoveryState {
     search_micros_last: u64,
     search_micros_max: u64,
     stale: usize,
+    /// 上一次报告时的 (submitted, replaced, superseded, searched, stale)。
+    reported: (usize, usize, usize, usize, usize),
     /// A discovery run that failed outright and why. Upstream refuses to
     /// degrade silently when its backend cannot answer, and an index that
     /// starts failing otherwise looks exactly like "nothing is playing".
@@ -2081,7 +2145,7 @@ struct DiscoveryState {
 struct Polled {
     proposal: Option<Match>,
     partner: Option<Match>,
-    diagnostics: Option<PoliceDiagnostics>,
+    diagnostics: Option<WindowDiagnostics>,
 }
 
 struct Mailbox {
@@ -2105,6 +2169,7 @@ impl Mailbox {
                 search_micros_last: 0,
                 search_micros_max: 0,
                 stale: 0,
+                reported: (0, 0, 0, 0, 0),
                 failure: None,
             }),
             wake: Condvar::new(),
@@ -2264,17 +2329,29 @@ impl Mailbox {
     }
 
     /// 发现链路的健康度：排了多少、顶掉多少、跑完几次、搜索多慢。
+    /// 发现线程这十二秒干了什么。计数按增量印：累计的 `submitted` 到了几百
+    /// 之后，「这一轮提了 24 次、只搜完 3 次」这种话就看不出来了。
     fn detail(&self) -> String {
-        let state = self.lock();
-        format!(
-            " discovery submitted {} replaced {} superseded {} searched {} search_ms last {} max {}",
+        let mut state = self.lock();
+        let delta = |now: usize, then: usize| now.saturating_sub(then);
+        let text = format!(
+            " discovery submitted {} replaced {} superseded {} searched {} stale {} search_ms last {} max {}",
+            delta(state.submitted, state.reported.0),
+            delta(state.replaced, state.reported.1),
+            delta(state.superseded, state.reported.2),
+            delta(state.searched, state.reported.3),
+            delta(state.stale, state.reported.4),
+            state.search_micros_last / 1000,
+            state.search_micros_max / 1000
+        );
+        state.reported = (
             state.submitted,
             state.replaced,
             state.superseded,
             state.searched,
-            state.search_micros_last / 1000,
-            state.search_micros_max / 1000
-        )
+            state.stale,
+        );
+        text
     }
 }
 
@@ -2379,7 +2456,7 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
         let partner = searcher.runner_up.take();
         // 搜索线程探了多少窗、票数最高到几，只有跟着邮件一起回传，
         // 主线程的日志才看得见（它自己从不跑 `probe_pass`）。
-        let diagnostics = std::mem::take(&mut searcher.police_diag);
+        let diagnostics = std::mem::take(&mut searcher.diag);
         let stopped = mailbox.lock().stop;
         if stopped {
             break;
@@ -2704,19 +2781,7 @@ impl Radio {
                 return Ok(Heard::Found(Some(continued)));
             }
         }
-        let probe_started = std::time::Instant::now();
         let found = self.discover(samples, time)?;
-        if self.channel == Channel::Police {
-            // How long one police window really costs. The matcher has to stay
-            // inside real time: when it does not, the capture thread starts
-            // dropping audio and the channel goes quiet exactly when it should
-            // be busiest.
-            let elapsed = probe_started.elapsed().as_micros() as u64;
-            if let Some(police) = self.police.as_mut() {
-                police.diagnostics.probe_micros_last = elapsed;
-                police.diagnostics.probe_micros_max = police.diagnostics.probe_micros_max.max(elapsed);
-            }
-        }
         if found.is_none() {
             if let Some(continued) = self.masked(samples, time)? {
                 return Ok(Heard::Found(Some(continued)));
@@ -2764,7 +2829,7 @@ impl Radio {
             .map(|discovery| discovery.poll(time, proposal_ttl))
             .unwrap_or_default();
         if let Some(diagnostics) = &polled.diagnostics {
-            self.police_diag.merge(diagnostics);
+            self.diag.merge(diagnostics);
         }
         if let Some(seed) = polled.proposal {
             let started = std::time::Instant::now();
@@ -3872,6 +3937,7 @@ impl Radio {
                     }
                     let need = (hashes.len() / 4).max(2);
                     if !both_halves_stand(early.len(), late.len(), need) {
+                        self.diag.witness += 1;
                         continue;
                     }
                 }
@@ -3899,6 +3965,7 @@ impl Radio {
                     if self.npc_startup_verify(samples, track, position) {
                         startup_strong.insert(track);
                     } else {
+                        self.diag.weak += 1;
                         weak = true;
                     }
                 }
@@ -3923,6 +3990,7 @@ impl Radio {
             // 一句，只能靠文字共识。整个同源组的台词文本必须一致，否则这一窗不认
             // 这条候选（对齐上游 `consensus`）。
             if npc && !self.npc_text_agrees(track)? {
+                self.diag.consensus += 1;
                 continue;
             }
             candidates.push((hashes.len(), track, shift, position));
@@ -3930,6 +3998,28 @@ impl Radio {
                 (std::cmp::Reverse(votes), track, shift)
             });
             candidates.truncate(limit);
+        }
+        // 每一窗都记，不管票数够不够：日志要能区分「一窗都没探」和
+        // 「探了但票数永远不够」，否则两者的后缀长得一模一样。
+        self.diag.windows += 1;
+        // `queries` 数的是「够到准入票数」的窗，不是「够到确认票数」的窗：
+        // 没有波形库的频道根本没有确认环节（`verify_votes` 只用来给警频的
+        // 精验挑候选），拿它当分母会让别的频道每窗都算「票数不够」。
+        match candidates.first() {
+            None => self.diag.no_candidate += 1,
+            Some(&(votes, ..)) if votes >= nomination_votes(self.channel, &config) => {
+                self.diag.queries += 1;
+            }
+            Some(_) => self.diag.below_votes += 1,
+        }
+        if self.channel == Channel::Police && !can_verify {
+            self.diag.below_verify += 1;
+        }
+        if let Some(&(votes, track, ..)) = candidates.first() {
+            if votes > self.diag.best_votes {
+                self.diag.best_votes = votes;
+                self.diag.best_track = track;
+            }
         }
         let Some(&(votes, track, shift, position)) = candidates.first() else {
             self.runner_up = None;
@@ -3986,27 +4076,9 @@ impl Radio {
             (None, 0)
         };
         if self.channel == Channel::Police {
-            // 每一窗都记，不管票数够不够：日志要能区分「一窗都没探」和
-            // 「探了但票数永远不够」，否则两者的后缀长得一模一样。
-            self.police_diag.windows += 1;
-            self.police_diag.sequence_live = sequence_live;
+            self.diag.sequence_live = sequence_live;
             if sequenced.is_some() {
-                self.police_diag.sequence_hits += 1;
-            }
-            if votes >= verify_votes {
-                self.police_diag.queries += 1;
-            } else {
-                self.police_diag.below_votes += 1;
-            }
-            if !can_verify {
-                self.police_diag.below_verify += 1;
-            }
-            if votes > self.police_diag.best_votes {
-                self.police_diag.best_votes = votes;
-                self.police_diag.best_track = candidates
-                    .first()
-                    .map(|&(_, track, _, _)| track)
-                    .unwrap_or(-1);
+                self.diag.sequence_hits += 1;
             }
         }
         if can_verify && votes >= verify_votes {
@@ -4153,10 +4225,8 @@ impl Radio {
                     if let Some(boosted) =
                         sequence_prefers(sequenced, *track, |id| variant_of(&self.library, id))
                     {
-                        police.diagnostics.matched += 1;
                         return Ok(Some(boosted));
                     }
-                    police.diagnostics.matched += 1;
                     return Ok(Some(Match {
                         track: *track,
                         position: best.position.max(0.0),
@@ -4834,7 +4904,7 @@ mod tests {
             time,
             matched,
             partner,
-            diagnostics: PoliceDiagnostics::default(),
+            diagnostics: WindowDiagnostics::default(),
             micros: 0,
         }
     }
@@ -4901,6 +4971,40 @@ mod tests {
             "还没到点，先留着"
         );
         assert!(mailbox.poll(20.0, 0.6).diagnostics.is_some(), "到点了还在");
+    }
+
+    #[test]
+    fn a_channel_reports_the_windows_it_ran_and_the_doors_it_failed() {
+        // 非警频频道原来只有 `queries` 和 `caption`，看不出「票数不够」
+        // 「一个候选都没成形」「被 NPC 共识拦下」到底哪一个在发生。
+        let diagnostics = WindowDiagnostics {
+            windows: 3,
+            queries: 1,
+            below_votes: 1,
+            no_candidate: 1,
+            matched: 2,
+            weak: 1,
+            consensus: 1,
+            witness: 1,
+            best_votes: 5,
+            best_track: 7,
+            probe_micros_last: 4_000,
+            probe_micros_max: 12_000,
+            ..WindowDiagnostics::default()
+        };
+        let radio = diagnostics.describe(Channel::Radio);
+        assert!(radio.contains("windows 3"), "{radio}");
+        assert!(radio.contains("no_candidate 1"), "{radio}");
+        assert!(radio.contains("best (track 7 with 5 votes)"), "{radio}");
+        assert!(radio.contains("probe_ms last 4 max 12"), "{radio}");
+        assert!(radio.contains("weak 1 consensus 1 witness 1"), "{radio}");
+        // 波形复核是警频专有的，别的频道不该印一串恒 0 的字段。
+        assert!(!radio.contains("no_waveform"), "{radio}");
+        assert!(!radio.contains("police="), "{radio}");
+        let police = diagnostics.describe(Channel::Police);
+        assert!(police.starts_with(" police=windows 3"), "{police}");
+        assert!(police.contains("no_waveform 0"), "{police}");
+        assert!(police.contains("no_candidate 1"), "{police}");
     }
 
     #[test]
@@ -5639,7 +5743,23 @@ impl Stream {
                 self.radio.startup_probe = self.note_startup_tick();
                 let started = std::time::Instant::now();
                 let analyzed = self.radio.analyze(&refs, self.rate, time);
-                self.radio.probe_cost = started.elapsed();
+                let elapsed = started.elapsed();
+                self.radio.probe_cost = elapsed;
+                // 每拍的分析耗时：所有频道同一个口径，能直接和这一拍应有的
+                // 间隔（`gap`）比。匹配线程跟不上采集时，这个数会先于丢包
+                // 出现在日志里。
+                let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+                self.radio.diag.probe_micros_last = micros;
+                self.radio.diag.probe_micros_max = self.radio.diag.probe_micros_max.max(micros);
+                // 「这一拍真的抓到了一句话」——不是「这一拍跑了几遍查询」。
+                // 锁定的观测时刻被刷新，说明这一拍的证据足够新。
+                if self
+                    .radio
+                    .locked
+                    .is_some_and(|locked| locked.observed_at >= time)
+                {
+                    self.radio.diag.matched += 1;
+                }
                 self.radio.startup_probe = false;
                 analyzed?;
                 self.until_query = self.next_gap();
@@ -5754,23 +5874,66 @@ impl Stream {
         self.radio.attempted_windows
     }
 
-    /// Where police windows are going: how many were asked, how many never
-    /// reached the waveform check, how many failed it, and how many landed.
-    /// Printed with the periodic diagnostics so a machine that recognises
-    /// nothing says why instead of just staying quiet.
-    pub fn police_diagnostics(&self) -> String {
-        if self.radio.channel != Channel::Police {
-            return String::new();
-        }
+    /// Where recognition went for this channel: how many whole-library windows
+    /// ran, how many fell below the vote floor, how many produced no candidate
+    /// at all, and how many landed. Printed with the periodic diagnostics so a
+    /// channel that recognises nothing says why instead of just staying quiet.
+    pub fn diagnostics(&self) -> String {
         // 主线程那份（窗口计数）与 `police` 里那份（精验阶段的中间量）合并；
-        // 发现线程的计数在 `poll()` 收到提案时并进 `police_diag`。
-        let mut diagnostics = self.radio.police_diag.clone();
+        // 发现线程的计数在 `poll()` 收到提案时并进 `diag`。
+        let mut diagnostics = self.radio.diag.clone();
         if let Some(police) = &self.radio.police {
             diagnostics.merge(&police.diagnostics);
         }
-        let mut text = diagnostics.describe();
+        let mut text = diagnostics.describe(self.radio.channel);
         if let Some(discovery) = &self.radio.discovery {
             text.push_str(&discovery.detail());
+        }
+        text
+    }
+
+    /// Same text as [`Stream::diagnostics`], but clears the per-window maxima so
+    /// the periodic log line reports what happened in the last twelve seconds
+    /// instead of everything since the stream opened. `best` is cumulative on
+    /// purpose: a window that peaked once and then never again is exactly the
+    /// signal that the peak is not repeatable.
+    pub fn take_diagnostics(&mut self) -> String {
+        let mut current = self.radio.diag.clone();
+        if let Some(police) = &self.radio.police {
+            current.merge(&police.diagnostics);
+        }
+        let delta = current.since(&self.radio.diag_reported);
+        self.radio.diag_reported = current;
+        let mut text = delta.describe(self.radio.channel);
+        // 音乐频道不上字幕，`caption=` 记的是「有歌词在唱」。可这首歌是纯器乐、
+        // 还是这个库根本没带歌词，两者对排查完全不是一回事。
+        if self.radio.channel == Channel::Music {
+            let state = match self.radio.cached.as_ref().and_then(|data| data.song.as_ref()) {
+                None => "missing",
+                Some(song) if !song.cues.iter().any(Radio::has_lyric_text) => "instrumental",
+                Some(_) => "lyrics",
+            };
+            text.push_str(&format!(" song {state}"));
+        }
+        // NPC 的 `caption=false` 在 precision 模式下是设计如此（不预测下一句），
+        // 在 completion 模式下才是故障。日志里带上模式，免得看错。
+        if self.radio.channel == Channel::Npc {
+            let mode = match self.radio.npc_mode {
+                NpcMode::Precision => "precision",
+                NpcMode::Completion => "completion",
+            };
+            text.push_str(&format!(" mode {mode}"));
+        }
+        if let Some(discovery) = &self.radio.discovery {
+            text.push_str(&discovery.detail());
+        }
+        self.radio.diag.probe_micros_max = 0;
+        self.radio.diag.probe_micros_last = 0;
+        self.radio.diag.sample = None;
+        if let Some(police) = self.radio.police.as_mut() {
+            police.diagnostics.probe_micros_max = 0;
+            police.diagnostics.probe_micros_last = 0;
+            police.diagnostics.sample = None;
         }
         text
     }
