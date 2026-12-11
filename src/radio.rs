@@ -823,6 +823,12 @@ impl Source for ContinuationSource<'_> {
     }
 }
 
+/// 同一 acoustic 源（同源变体）落在同一位置附近只算一次命中：位置差小于
+/// 0.16 s 即视为同一处（对齐上游 `police_sequence` 的同源 origin 去重口径，
+/// 那里统一用 `<.16`；而 `unified_fingerprint._verify` 的组内去重用的是
+/// `track_error`，两者在此统一到更严格的 0.16）。
+const VARIANT_POSITION_TOLERANCE: f64 = 0.16;
+
 /// 同一 acoustic 源的变体组用同一个代表 id 表示：它们是「同一段声音、不同文本」，
 /// 声学上属于同一个候选，不能当作两路独立证据（对齐上游 unified 的「候选上限按
 /// 独立源计、不按变体计」）。没有目录/没有变体时退化为它自己。
@@ -2996,7 +3002,7 @@ impl Radio {
                 let variant = variant_of(&self.library, entry.1);
                 if deduped.iter().any(|&(_, n, ref other)| {
                     variant_of(&self.library, n) == variant
-                        && (other.position - entry.2.position).abs() <= config.track_error
+                        && (other.position - entry.2.position).abs() <= VARIANT_POSITION_TOLERANCE
                 }) {
                     continue;
                 }
