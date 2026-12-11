@@ -6,7 +6,7 @@ use crate::{
     library::Library,
     police_sequence::{Arrival, Proposal, Source},
     police_status::{Catalog, Status},
-    police_waveform::{self, Bank},
+    police_waveform::{self, Bank, Standard as PoliceStandard},
     settings::NpcMode,
     Result,
 };
@@ -742,6 +742,13 @@ struct WindowDiagnostics {
     probe_micros_max: u64,
     /// 这一轮里因为上一次查询比窗口还长、只跑了便宜那几条道的窗数。
     trimmed: u64,
+    /// 播放线程用 `Standard::Candidate` 复核提案、被拒的次数。上游对提案用
+    /// 更硬的一套数（`.55 / 4.0`），比检索那套（`.16 / 2.5`）严得多——
+    /// 一旦「字变少」是被这道门拦的，日志里必须能直接看出来，否则会误以为是
+    /// 检索没找到。
+    confirm_failed: u64,
+    /// 最近一次被这道门拒掉的中间量（`stage=… corr=…/…`）。
+    confirm_sample: Option<String>,
 }
 
 impl WindowDiagnostics {
@@ -764,14 +771,19 @@ impl WindowDiagnostics {
         );
         if channel == Channel::Police {
             let police = format!(
-                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} seq live {} hits {}",
+                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} hits {}",
                 self.below_verify,
                 self.verify_failed,
                 self.spectral_failed,
                 self.over_budget,
+                self.confirm_failed,
                 self.sequence_live,
                 self.sequence_hits
             );
+            let police = match &self.confirm_sample {
+                Some(sample) => format!("{police} last confirm {sample}"),
+                None => police,
+            };
             return match &self.sample {
                 Some(sample) => format!("{police} last {sample}"),
                 None => police,
@@ -810,6 +822,8 @@ impl WindowDiagnostics {
             over_budget: delta(self.over_budget, previous.over_budget),
             trimmed: delta(self.trimmed, previous.trimmed),
             sequence_hits: delta(self.sequence_hits, previous.sequence_hits),
+            confirm_failed: delta(self.confirm_failed, previous.confirm_failed),
+            confirm_sample: self.confirm_sample.clone(),
             sequence_live: self.sequence_live,
             best_votes: self.best_votes,
             best_track: self.best_track,
@@ -838,6 +852,10 @@ impl WindowDiagnostics {
         self.over_budget += other.over_budget;
         self.trimmed += other.trimmed;
         self.sequence_hits += other.sequence_hits;
+        self.confirm_failed += other.confirm_failed;
+        if other.confirm_sample.is_some() {
+            self.confirm_sample = other.confirm_sample.clone();
+        }
         self.sequence_live = self.sequence_live.max(other.sequence_live);
         if other.best_votes > self.best_votes {
             self.best_votes = other.best_votes;
@@ -1815,7 +1833,7 @@ impl Radio {
                         self.library.config.jump,
                         self.library.config.slew,
                     )
-                        .map(|position| (old, position))
+                    .map(|position| (old, position))
                 });
             if let Some((old, position)) = followed {
                 matched.position = position;
@@ -1837,8 +1855,7 @@ impl Radio {
                     pending_aligned(
                         old.position_at(matched.observed_at) - matched.position,
                         self.library.config.jump,
-                    )
-                        && old.track == matched.track
+                    ) && old.track == matched.track
                         && (self.channel == Channel::Music
                             || time - old.observed_at <= config.interval * 2.1)
                 })
@@ -1942,7 +1959,9 @@ impl Radio {
                 config.interval * 2.1
             };
             if self.channel == Channel::Music
-                || self.pending.is_some_and(|(old, _)| time - old.observed_at > span)
+                || self
+                    .pending
+                    .is_some_and(|(old, _)| time - old.observed_at > span)
             {
                 self.pending = None;
             }
@@ -1986,8 +2005,14 @@ impl Radio {
         let track = fresh.map(|hit| hit.track);
         let origin = fresh.map(|hit| hit.observed_at - hit.position);
         let interval = self.library.config.interval;
-        self.media_gate
-            .update(track, origin, time, difference, interval, self.library.config.jump);
+        self.media_gate.update(
+            track,
+            origin,
+            time,
+            difference,
+            interval,
+            self.library.config.jump,
+        );
     }
 
     fn hides_media(&self) -> bool {
@@ -3077,7 +3102,12 @@ impl Radio {
         if startup {
             let tail = (NPC_STARTUP_WINDOW * rate).round() as usize;
             let from = samples.len().saturating_sub(tail);
-            discovery.submit(samples[from..].to_vec(), time, minimum_interval, minimum_samples);
+            discovery.submit(
+                samples[from..].to_vec(),
+                time,
+                minimum_interval,
+                minimum_samples,
+            );
         } else {
             discovery.submit(samples.to_vec(), time, minimum_interval, minimum_samples);
         }
@@ -3152,8 +3182,30 @@ impl Radio {
                 .reference(seed.track, duration);
             match looked_up {
                 Ok(Some(reference)) => {
-                    if let Some(verified) = police_waveform::verify(&query, &reference, position) {
-                        return Ok(Some(confirmed(seed.track, verified.position, time)));
+                    // 上游对提案用更硬的一套数（`candidate_verifier`）复核；
+                    // 拒掉的那一次要留数字，否则「字少了」看起来跟「没搜到」
+                    // 一模一样。
+                    match police_waveform::attempt(
+                        &query,
+                        &reference,
+                        position,
+                        PoliceStandard::Candidate,
+                    ) {
+                        Some(tried) if tried.accepted && tried.can_confirm => {
+                            return Ok(Some(confirmed(seed.track, position - tried.lag, time)));
+                        }
+                        Some(tried) => {
+                            police.diagnostics.confirm_failed += 1;
+                            police.diagnostics.confirm_sample = Some(format!(
+                                "{} {}",
+                                self.library
+                                    .tracks
+                                    .get(&seed.track)
+                                    .map_or(seed.track.to_string(), |info| info.id.clone()),
+                                tried.describe()
+                            ));
+                        }
+                        None => {}
                     }
                 }
                 Err(error) if !police.waveform_error_reported => {
@@ -3951,7 +4003,11 @@ impl Radio {
         // decode plus a correlation sweep, and the police probe already has to
         // fit inside one 250 ms window: keeping eight of them was what pushed
         // the matcher behind the capture thread, which then dropped audio.
-        let limit = if can_verify { POLICE_CANDIDATE_LIMIT } else { 2 };
+        let limit = if can_verify {
+            POLICE_CANDIDATE_LIMIT
+        } else {
+            2
+        };
         let music = self.channel == Channel::Music;
         let landmark_tail = if music { 0.12 } else { 0.28 };
         let tail = if can_verify {
@@ -4251,7 +4307,12 @@ impl Radio {
                 let info = &self.library.tracks[&candidate];
                 match bank.reference(candidate, info.duration) {
                     Ok(Some(reference)) => {
-                        let outcome = police_waveform::attempt(query, &reference, position);
+                        let outcome = police_waveform::attempt(
+                            query,
+                            &reference,
+                            position,
+                            PoliceStandard::Base,
+                        );
                         // 只留票数最高的那条：它才是这一窗真正的解释对象。
                         if sample.is_none() {
                             if let Some(tried) = &outcome {
@@ -5262,7 +5323,12 @@ mod tests {
             continuation: false,
         };
         let partner = Match { track: 9, ..main };
-        mailbox.publish(published(job.generation, job.time, Some(main), Some(partner)));
+        mailbox.publish(published(
+            job.generation,
+            job.time,
+            Some(main),
+            Some(partner),
+        ));
         let polled = mailbox.poll(10.0, 0.6);
         assert_eq!(polled.proposal.map(|matched| matched.track), Some(4));
         assert_eq!(polled.partner.map(|matched| matched.track), Some(9));
@@ -5868,7 +5934,8 @@ impl Stream {
         // 实时还是快放：累计推入的音频比墙钟走得快，就是在离线回放（或正在
         // 追帧）。这时候降频只会拖慢基准，不该触发。
         let pushed = len as f64 / f64::from(self.rate);
-        self.push_started.get_or_insert_with(std::time::Instant::now);
+        self.push_started
+            .get_or_insert_with(std::time::Instant::now);
         self.pushed_seconds += pushed;
         let catching_up = self
             .push_started
@@ -6097,7 +6164,12 @@ impl Stream {
         // 音乐频道不上字幕，`caption=` 记的是「有歌词在唱」。可这首歌是纯器乐、
         // 还是这个库根本没带歌词，两者对排查完全不是一回事。
         if self.radio.channel == Channel::Music {
-            let state = match self.radio.cached.as_ref().and_then(|data| data.song.as_ref()) {
+            let state = match self
+                .radio
+                .cached
+                .as_ref()
+                .and_then(|data| data.song.as_ref())
+            {
                 None => "missing",
                 Some(song) if !song.cues.iter().any(Radio::has_lyric_text) => "instrumental",
                 Some(_) => "lyrics",
@@ -6205,7 +6277,9 @@ mod npc_startup {
         let mut radio = seeded_radio("npc-startup-handoff", Channel::Npc);
         assert!(radio.discovery.is_some(), "路人要有一条自己的发现线程");
         let samples = vec![0.05_f32; (radio.library.config.rate as f64 * 1.2) as usize];
-        radio.hand_off(&samples, 1.0, Heard::Found(None)).expect("hands off");
+        radio
+            .hand_off(&samples, 1.0, Heard::Found(None))
+            .expect("hands off");
         let (submitted, _, _) = radio.discovery.as_ref().expect("discovery").stats();
         assert_eq!(submitted, 1, "未锚定的拍必须交给扫描线程");
     }
@@ -6217,7 +6291,9 @@ mod npc_startup {
         let mut radio = seeded_radio("npc-startup-anchored", Channel::Npc);
         let rate = radio.library.config.rate;
         let samples = vec![0.05_f32; (f64::from(rate) * 1.2) as usize];
-        radio.hand_off(&samples, 1.0, Heard::Found(None)).expect("hands off");
+        radio
+            .hand_off(&samples, 1.0, Heard::Found(None))
+            .expect("hands off");
         let discovery = radio.discovery.as_ref().expect("discovery");
         let (before, _, _) = discovery.stats();
         radio.locked = Some(Match {
@@ -6228,7 +6304,9 @@ mod npc_startup {
             alternate: false,
             continuation: false,
         });
-        radio.hand_off(&samples, 1.5, Heard::Found(None)).expect("hands off");
+        radio
+            .hand_off(&samples, 1.5, Heard::Found(None))
+            .expect("hands off");
         let (after, _, _) = radio.discovery.as_ref().expect("discovery").stats();
         assert_eq!(after, before, "锚定后不该再提交整库查询");
     }
@@ -6278,10 +6356,8 @@ mod police_candidates {
     /// 于是搜索线程算出来的候选在主线程全部作废，整个频道一句话都不上屏。
     #[test]
     fn a_police_line_with_no_reference_at_all_still_lands() {
-        let dir = std::env::temp_dir().join(format!(
-            "hearclear-landmark-only-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-landmark-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 3.0).expect("fixture");
         let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
@@ -6296,11 +6372,19 @@ mod police_candidates {
         };
         let matched = radio.landmark_only(seed, 5.0).expect("falls back");
         // 位置按时钟外推，不是原样照抄提案里那一刻的位置。
-        assert!((matched.position - 2.0).abs() < 1e-9, "{:?}", matched.position);
+        assert!(
+            (matched.position - 2.0).abs() < 1e-9,
+            "{:?}",
+            matched.position
+        );
         assert_eq!(matched.observed_at, 5.0);
         let notices = &radio.police.as_ref().expect("police").notices;
         assert_eq!(notices.len(), before + 1, "降级要提示，且只提示一次");
-        assert!(notices[before].contains("landmark only"), "{:?}", notices[before]);
+        assert!(
+            notices[before].contains("landmark only"),
+            "{:?}",
+            notices[before]
+        );
         assert!(radio.landmark_only(seed, 6.0).is_some());
         assert_eq!(
             radio.police.as_ref().expect("police").notices.len(),
@@ -6308,7 +6392,8 @@ mod police_candidates {
             "第二条不该再提示一遍"
         );
         // 别的频道没有这条路：它们的提案本来就是地标结论，不需要降级。
-        let radio_dir = dir.with_file_name(format!("hearclear-landmark-radio-{}", std::process::id()));
+        let radio_dir =
+            dir.with_file_name(format!("hearclear-landmark-radio-{}", std::process::id()));
         crate::builder::write_channel_fixture(&radio_dir, Channel::Radio, 2, 3.0).expect("fixture");
         let mut radio = Radio::open(&radio_dir, "zh-Hans").expect("radio opens");
         assert!(radio.landmark_only(seed, 5.0).is_none());

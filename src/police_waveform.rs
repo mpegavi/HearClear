@@ -530,81 +530,258 @@ impl Attempt {
     }
 }
 
-pub fn attempt(query: &[f32], reference: &[f32], position: f64) -> Option<Attempt> {
-    let nominal_start = query.len() as isize - (position * RATE as f64).round() as isize;
-    let r = RADIUS as isize;
-    let first = (r - nominal_start).max(0) as usize;
-    let last = (query.len() as isize - r - nominal_start).max(0) as usize;
-    let last = last.min(reference.len());
-    let span = last.checked_sub(first)?;
-    // 判定「短参考」的口径照搬上游 TargetOptions：不足 (minimum_overlap +
-    // 2*tolerance) 秒即为短参考（上游 minimum_overlap=1.25、tolerance=0.075，
-    // 即 1.40 秒）。此前用固定的 2 秒，会把一批本可以走普通重叠的片段误当短参考。
-    let seconds = reference.len() as f64 / RATE as f64;
-    let short = reference.len() < ((1.25 + 2.0 * 0.075) * RATE as f64).round() as usize;
-    // 短参考撑不起 1.25 秒的固定重叠，放宽到 min(1.25, max(0.30, 0.55*时长))。
+/// Upstream keeps two verification standards.
+///
+/// The retrieval path verifies with `TargetOptions` as shipped (`correlation=.16`,
+/// `decoy_ratio=2.5`). Confirming a retrieved proposal uses the stricter copy
+/// (`correlation=max(.55,.16)`, `decoy_ratio=max(4.,2.5)`) — a proposal is shown
+/// once, so a wrong confirmation costs more than a missed one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Standard {
+    Base,
+    Candidate,
+}
+
+fn thresholds(standard: Standard, short: bool) -> (f64, f64) {
+    match (standard, short) {
+        (Standard::Base, false) => (0.16, 2.5),
+        (Standard::Base, true) => (0.55, 4.0),
+        (Standard::Candidate, _) => (0.55, 4.0),
+    }
+}
+
+/// In-place radix-2 FFT; `values.len()` must be a power of two.
+fn transform(values: &mut [(f64, f64)]) {
+    let size = values.len();
+    let mut reversed = 0usize;
+    for index in 1..size {
+        let mut bit = size >> 1;
+        while reversed & bit != 0 {
+            reversed ^= bit;
+            bit >>= 1;
+        }
+        reversed |= bit;
+        if index < reversed {
+            values.swap(index, reversed);
+        }
+    }
+    let mut width = 2;
+    while width <= size {
+        let angle = -2.0 * std::f64::consts::PI / width as f64;
+        let (sin, cos) = angle.sin_cos();
+        let mut base = 0;
+        while base < size {
+            let mut rotation = (1.0f64, 0.0f64);
+            for step in 0..width / 2 {
+                let (a, b) = (values[base + step], values[base + step + width / 2]);
+                let product = (
+                    rotation.0 * b.0 - rotation.1 * b.1,
+                    rotation.0 * b.1 + rotation.1 * b.0,
+                );
+                values[base + step] = (a.0 + product.0, a.1 + product.1);
+                values[base + step + width / 2] = (a.0 - product.0, a.1 - product.1);
+                rotation = (
+                    rotation.0 * cos - rotation.1 * sin,
+                    rotation.0 * sin + rotation.1 * cos,
+                );
+            }
+            base += width;
+        }
+        width <<= 1;
+    }
+}
+
+/// Inverse of [`transform`], scaled by `1/n`.
+fn inverse(values: &mut [(f64, f64)]) {
+    for value in values.iter_mut() {
+        value.1 = -value.1;
+    }
+    transform(values);
+    let scale = 1.0 / values.len() as f64;
+    for value in values.iter_mut() {
+        *value = (value.0 * scale, -value.1 * scale);
+    }
+}
+
+/// `Σ_i test[i + lag] * reference[i]` for every lag that keeps the window inside
+/// `test` — upstream's `signal.correlate(test, ref, mode='valid')`.
+fn correlate(test: &[f64], reference: &[f64]) -> Vec<f64> {
+    if reference.is_empty() || test.len() < reference.len() {
+        return Vec::new();
+    }
+    let size = (test.len() + reference.len() - 1).next_power_of_two();
+    let mut left = vec![(0.0f64, 0.0f64); size];
+    let mut right = vec![(0.0f64, 0.0f64); size];
+    for (slot, &value) in test.iter().enumerate() {
+        left[slot].0 = value;
+    }
+    for (slot, &value) in reference.iter().rev().enumerate() {
+        right[slot].0 = value;
+    }
+    transform(&mut left);
+    transform(&mut right);
+    for index in 0..size {
+        let (a, b) = (left[index], right[index]);
+        left[index] = (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    }
+    inverse(&mut left);
+    // conv(test, reverse(reference))[reference.len() - 1 + lag]
+    //   = Σ_i test[i + lag] * reference[i]
+    (0..=test.len() - reference.len())
+        .map(|lag| left[reference.len() - 1 + lag].0)
+        .collect()
+}
+
+/// `Σ test[i + lag .. i + lag + window]²` for every lag [`correlate`] covers.
+fn window_energy(test: &[f64], window: usize) -> Vec<f64> {
+    let mut prefix = Vec::with_capacity(test.len() + 1);
+    prefix.push(0.0);
+    for &value in test {
+        let last = prefix.last().copied().unwrap_or(0.0);
+        prefix.push(last + value * value);
+    }
+    (0..=test.len().saturating_sub(window))
+        .map(|lag| (prefix[lag + window] - prefix[lag]).max(1e-20))
+        .collect()
+}
+
+/// Median of four decoys, exactly as `np.median` averages the middle pair.
+fn median4(values: [f64; 4]) -> f64 {
+    let mut sorted = values;
+    sorted.sort_by(f64::total_cmp);
+    (sorted[1] + sorted[2]) * 0.5
+}
+
+/// `dot(a, np.roll(b, shift))`: `np.roll` wraps, so this is a circular shift.
+fn rolled_dot(a: &[f64], b: &[f64], shift: usize) -> f64 {
+    if b.is_empty() {
+        return 0.0;
+    }
+    let shift = shift % b.len();
+    a.iter()
+        .enumerate()
+        .map(|(index, &value)| value * b[(index + b.len() - shift) % b.len()])
+        .sum()
+}
+
+/// One waveform attempt, in the shape upstream's `WaveformVerifier` uses.
+///
+/// `query` and `reference` must already have been through [`filter`]: the bank
+/// stores its references filtered, and the caller filters the window once.
+/// Every lag inside the tolerance radius is scored — the search is exact, not
+/// subsampled, because a 75 ms radius is only 827 samples wide.
+pub fn attempt(
+    query: &[f32],
+    reference: &[f32],
+    position: f64,
+    standard: Standard,
+) -> Option<Attempt> {
+    let rate = RATE as f64;
+    let radius = RADIUS as isize;
+    // Where reference sample 0 would sit in the query; negative when the
+    // reference starts before the window does.
+    let origin = (position * rate).round() as isize - query.len() as isize;
+    let seconds = reference.len() as f64 / rate;
+    // `(minimum_overlap + 2*tolerance)` — upstream marks anything shorter short.
+    let short = reference.len() < ((1.25 + 2.0 * 0.075) * rate).round() as usize;
+    // A short reference cannot satisfy a fixed 1.25 s overlap; a partial view may
+    // nominate it, but confirmation needs whole coverage and harder numbers.
     let minimum = if short {
         1.25f64.min(0.30f64.max(0.55 * seconds))
     } else {
         1.25
     };
-    let correlation = if short { 0.55 } else { 0.16 };
-    let decoy_ratio = if short { 4.0 } else { 2.5 };
-    let overlap = span as f64 / RATE as f64;
-    let coverage = span as f64 / reference.len() as f64;
-    let rejected = |score: f32, decoy_floor: f32, lag: f64| Attempt {
+    let (correlation, decoy_ratio) = thresholds(standard, short);
+    // Keep a tolerance radius of slack free at both ends of the overlap so the
+    // search never reads past either array.
+    let first = (-origin).max(0) + radius;
+    let last = (query.len() as isize).min(reference.len() as isize - origin) - radius;
+    let span = (last - first).max(0);
+    let overlap = span as f64 / rate;
+    let coverage = span as f64 / reference.len().max(1) as f64;
+    let rejected = |score: f32, floor: f32, lag: f64| Attempt {
         overlap,
         minimum,
         score,
-        correlation,
-        decoy_floor,
-        decoy_ratio,
+        correlation: correlation as f32,
+        decoy_floor: floor,
+        decoy_ratio: decoy_ratio as f32,
         coverage,
         lag,
         short,
         accepted: false,
         can_confirm: false,
     };
-    if span < (minimum * RATE as f64).round() as usize {
+    if span < (minimum * rate).round() as isize {
         return Some(rejected(0.0, 0.0, 0.0));
     }
-    let start = (nominal_start + first as isize) as usize;
-    let segment = &reference[first..last];
-    let compare = |lag: isize, stride| {
-        let begin = (start as isize + lag) as usize;
-        normalized(&query[begin..begin + span], segment, stride, 0)
-    };
-    let (best, _) = (-r..=r)
-        .step_by(2)
-        .map(|lag| (lag, compare(lag, 6)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let (lag, score) = ((best - 2).max(-r)..=(best + 2).min(r))
-        .map(|lag| (lag, compare(lag, 2)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let begin = (start as isize + lag) as usize;
-    let aligned = &query[begin..begin + span];
-    let mut decoys = [0.23, 0.41, 0.67, 0.89].map(|seconds| {
-        let shift = ((RATE as f64 * seconds).round() as usize) % span;
-        normalized(aligned, segment, 2, shift)
+    let reference_segment: Vec<f64> = reference
+        [(origin + first) as usize..(origin + last) as usize]
+        .iter()
+        .map(|&value| f64::from(value))
+        .collect();
+    let test: Vec<f64> = query[(first - radius) as usize..(last + radius) as usize]
+        .iter()
+        .map(|&value| f64::from(value))
+        .collect();
+    let numerators = correlate(&test, &reference_segment);
+    if numerators.is_empty() {
+        return Some(rejected(0.0, 0.0, 0.0));
+    }
+    let energy = window_energy(&test, reference_segment.len());
+    let power = reference_segment
+        .iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        .max(1e-20);
+    let mut best = 0usize;
+    let mut score = 0.0f64;
+    for (lag, numerator) in numerators.iter().enumerate() {
+        let denominator = (energy[lag] * power).max(1e-20).sqrt();
+        if (numerator / denominator).abs() > score {
+            score = (numerator / denominator).abs();
+            best = lag;
+        }
+    }
+    let lag = best as isize - radius;
+    let aligned: Vec<f64> = query[(first + lag) as usize..(last + lag) as usize]
+        .iter()
+        .map(|&value| f64::from(value))
+        .collect();
+    let norm = (aligned.iter().map(|v| v * v).sum::<f64>() * power)
+        .max(1e-20)
+        .sqrt();
+    // Same source, wrong time: circular shifts of the reference are decoys.
+    let decoys = [0.23f64, 0.41, 0.67, 0.89].map(|seconds| {
+        (rolled_dot(
+            &aligned,
+            &reference_segment,
+            (rate * seconds).round() as usize,
+        ) / norm)
+            .abs()
     });
-    decoys.sort_by(f32::total_cmp);
-    let floor = ((decoys[1] + decoys[2]) * 0.5).max(0.015);
-    let lag_seconds = lag as f64 / RATE as f64;
-    let accepted = score >= correlation && score >= floor * decoy_ratio;
-    // 上游对短参考另要 PCM 覆盖率才能确认；不够的短片段可以提名，不能确认。
+    let floor = median4(decoys).max(0.015);
+    let accepted = score >= correlation && score >= decoy_ratio * floor;
     let can_confirm = !short || coverage >= 0.75;
     Some(Attempt {
         accepted,
         can_confirm,
-        score,
-        decoy_floor: floor,
-        lag: lag_seconds,
-        ..rejected(score, floor, lag_seconds)
+        score: score as f32,
+        decoy_floor: floor as f32,
+        lag: lag as f64 / rate,
+        ..rejected(score as f32, floor as f32, lag as f64 / rate)
     })
 }
 
-pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verification> {
-    let attempt = attempt(query, reference, position)?;
+/// 「过没过」的简短形式。调用方要数字时用 [`attempt`]。
+#[cfg_attr(not(test), allow(dead_code))] // 测试与诊断以外的调用方只需要结论
+pub fn verify(
+    query: &[f32],
+    reference: &[f32],
+    position: f64,
+    standard: Standard,
+) -> Option<Verification> {
+    let attempt = attempt(query, reference, position, standard)?;
     (attempt.accepted && attempt.can_confirm).then_some(Verification {
         position: position - attempt.lag,
         score: attempt.score,
@@ -645,8 +822,9 @@ pub fn short_pair(
     new_seconds: Option<f64>,
 ) -> Option<ShortPair> {
     let sr = RATE as f64;
-    let q = filter(query);
-    let reference = filter(reference);
+    // `query` and `reference` arrive already filtered, exactly like [`attempt`];
+    // filtering twice would apply the band and the emphasis twice.
+    let q = query;
     let n = reference.len();
     if n < 8 || q.len() <= n {
         return None;
@@ -762,7 +940,7 @@ fn normalized(a: &[f32], b: &[f32], stride: usize, shift: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{attempt, cache_admit, short_pair, two_sources, RATE};
+    use super::{attempt, cache_admit, filter, short_pair, two_sources, Standard, RATE};
     use std::{collections::VecDeque, sync::Arc};
 
     /// Broadband noise, so two seeds are uncorrelated but each is self-similar.
@@ -796,12 +974,15 @@ mod tests {
         };
         let reference: Vec<f32> = (0..(RATE * 12 / 10)).map(|_| noise() * 0.4).collect();
         let mut query = vec![0.0; RATE * 4];
-        for (index, sample) in reference[..RATE * 70 / 100].iter().enumerate() {
-            let at = RATE as usize * 35574 / 11025 + index;
-            query[at] = *sample;
-        }
-        let position = (query.len() as f64 - (RATE as f64 * 35574.0 / 11025.0)) / RATE as f64;
-        let attempt = attempt(&query, &reference, position).expect("the window overlaps");
+        // The reference starts inside the window and runs past its end, so the
+        // window holds only part of it. Its first 827 samples fall outside the
+        // tolerance radius and are trimmed, exactly as upstream trims them.
+        let start = RATE as usize * 315 / 100;
+        let placed = (query.len() - start).min(reference.len());
+        query[start..start + placed].copy_from_slice(&reference[..placed]);
+        let position = (query.len() - start) as f64 / RATE as f64;
+        let attempt =
+            attempt(&query, &reference, position, Standard::Base).expect("the window overlaps");
         assert!(attempt.short, "a 1.2 s reference is a short one");
         assert!(attempt.coverage < 0.75);
         assert!(attempt.accepted, "the audio itself lines up");
@@ -811,7 +992,7 @@ mod tests {
             Some("stage=coverage")
         );
         assert!(
-            super::verify(&query, &reference, position).is_none(),
+            super::verify(&query, &reference, position, Standard::Base).is_none(),
             "confirmation still needs the whole short reference in view"
         );
     }
@@ -823,7 +1004,8 @@ mod tests {
         // and the only one a longer window can fix.
         let reference = noise(7, 2 * RATE as usize);
         let query = noise(7, RATE as usize / 2);
-        let tried = attempt(&query, &reference, 0.0).expect("the geometry is valid");
+        let tried =
+            attempt(&query, &reference, 0.0, Standard::Base).expect("the geometry is valid");
         assert!(!tried.accepted);
         assert!(
             tried.describe().contains("stage=overlap"),
@@ -846,12 +1028,59 @@ mod tests {
                 *target = *sample;
             }
         }
-        let tried = attempt(&query, &reference, 2.0).expect("the geometry is valid");
+        let tried =
+            attempt(&query, &reference, 2.0, Standard::Base).expect("the geometry is valid");
         assert!(tried.accepted, "{}", tried.describe());
         assert!(
             tried.describe().contains("stage=accepted"),
             "{}",
             tried.describe()
+        );
+    }
+
+    #[test]
+    fn the_search_finds_a_reference_offset_inside_the_tolerance_radius() {
+        let reference = noise(31, RATE as usize * 3 / 2);
+        let mut query = noise(9, 4 * RATE as usize);
+        let start = 2 * RATE as usize;
+        let shift = 300usize;
+        query[start + shift..start + shift + reference.len()].copy_from_slice(&reference);
+        // The retrieval believed the recording started 300 samples earlier.
+        let tried =
+            attempt(&query, &reference, 2.0, Standard::Base).expect("the geometry is valid");
+        assert!(tried.accepted, "{}", tried.describe());
+        assert!(
+            (tried.lag - shift as f64 / RATE as f64).abs() < 2.0 / RATE as f64,
+            "lag {} should be the {} samples the audio really moved",
+            tried.lag,
+            shift
+        );
+    }
+
+    #[test]
+    fn the_candidate_standard_asks_for_more_than_the_search_does() {
+        // Half the energy is the reference and half is unrelated: enough for the
+        // retrieval standard, not enough for a confirmation that goes on screen.
+        let reference = noise(17, 2 * RATE as usize);
+        let mut query = noise(5, 4 * RATE as usize);
+        let start = 2 * RATE as usize;
+        let mixed = mix(&reference, &noise(23, reference.len()), 0.5, 1.0);
+        query[start..start + reference.len()].copy_from_slice(&mixed);
+        let position = (query.len() - start) as f64 / RATE as f64;
+        let base =
+            attempt(&query, &reference, position, Standard::Base).expect("the geometry is valid");
+        let candidate = attempt(&query, &reference, position, Standard::Candidate)
+            .expect("the geometry is valid");
+        assert!(
+            (0.3..0.6).contains(&base.score),
+            "the mixed window should land in the gap: {}",
+            base.describe()
+        );
+        assert!(base.accepted, "{}", base.describe());
+        assert!(!candidate.accepted, "{}", candidate.describe());
+        assert_eq!(
+            candidate.describe().split_whitespace().next(),
+            Some("stage=correlation")
         );
     }
 
@@ -904,8 +1133,14 @@ mod tests {
         let mut query = noise(3, 8000);
         query[start..start + n].copy_from_slice(&reference);
         let position = (8000 - start) as f64 / RATE as f64;
-        let pair = short_pair(&query, &reference, position, position, None)
-            .expect("an aligned short reference should confirm");
+        let pair = short_pair(
+            &filter(&query),
+            &filter(&reference),
+            position,
+            position,
+            None,
+        )
+        .expect("an aligned short reference should confirm");
         assert!(pair.held_corr > 0.9, "held {}", pair.held_corr);
         assert!(pair.evidence_age >= 0.0);
         assert!((pair.position - position).abs() < 0.03);
@@ -915,6 +1150,6 @@ mod tests {
     fn short_pair_rejects_an_unrelated_query() {
         let reference = noise(7, 6000);
         let other = noise(99, 8000);
-        assert!(short_pair(&other, &reference, 0.63, 0.63, None).is_none());
+        assert!(short_pair(&filter(&other), &filter(&reference), 0.63, 0.63, None).is_none());
     }
 }
