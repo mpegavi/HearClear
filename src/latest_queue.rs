@@ -127,17 +127,23 @@ impl<T> LatestQueue<T> {
     }
 
     /// 现在排队里有多少包。
+    ///
+    /// 只有测试用它核对「丢最旧、留最新」的语义；运行时没有人读队列长度，
+    /// 所以别在发布构建里留成 API（否则就是一条 dead_code）。
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.lock().items.len()
     }
 
-    /// 队列是否已空。
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State<T>> {
-        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 

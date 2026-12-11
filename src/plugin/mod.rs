@@ -563,6 +563,9 @@ fn match_audio(
     let mut report_at = Instant::now() + Duration::from_secs(4);
     let slot = channel as usize;
     let mut card_at = Instant::now();
+    // 队列溢出（丢最旧、留最新）的累计数；每 12 秒报一次增量，
+    // 这样「采集跟不上」和「识别跟不上」在日志里能分开看。
+    let mut dropped_reported = 0u64;
     let mut stable = StableCaption::default();
     let mut timing = SubtitleTiming::default();
     while is_enabled(&controls.enabled, channel) {
@@ -743,6 +746,11 @@ fn match_audio(
         }
         if now >= report_at {
             let mut detail = stream.take_diagnostics();
+            let dropped = queue.dropped();
+            if dropped != dropped_reported {
+                detail.push_str(&format!(" queue_dropped {}", dropped - dropped_reported));
+                dropped_reported = dropped;
+            }
             if channel == Channel::Police {
                 // 计数只能说明「探了多少」，说不清「屏幕上写的是什么」。
                 // 用户报「卡片内容不对 / 条数漏」时，唯一能核对的就是卡片本身：
