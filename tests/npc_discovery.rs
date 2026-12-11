@@ -65,7 +65,10 @@ fn a_finished_npc_search_reaches_the_player() {
         "the npc search never reached the player in {PATIENCE:.0}s of audio; {detail}"
     );
     // 扫描必须在 worker 上跑：本线程自己扫出来的锚点说明 125 ms 拍又回去干重活了。
-    assert!(detail.contains("discovery"), "search thread missing: {detail}");
+    assert!(
+        detail.contains("discovery"),
+        "search thread missing: {detail}"
+    );
     // 整库查询得真的投出票来（`anchors 0` 是哈希空间对不上，不是票不够）。
     let count = |field: &str| {
         detail
@@ -80,5 +83,17 @@ fn a_finished_npc_search_reaches_the_player() {
     assert!(
         count("confirmed ") > 0,
         "the worker never handed back a candidate the channel thread confirmed: {detail}"
+    );
+    // 锚定之后会话层接手：它领先时本轨直接确认，不再整库扫（`led` 计数）。
+    let after = stream.diagnostics();
+    let led = after
+        .split("led ")
+        .nth(1)
+        .and_then(|tail| tail.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(
+        led > 0,
+        "the session never took over after the anchor: {after}"
     );
 }

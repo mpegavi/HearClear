@@ -3090,8 +3090,12 @@ impl Radio {
     }
 
     fn probe_with_discovery(&mut self, samples: &[f32], time: f64, submit: bool) -> Result<Heard> {
+        // 会话层已经用 DCT 复核确认过这一句时，就不用再往发现线程派整库搜索了：
+        // 搜索的产物是「提名」，而这里提名已经有了。`led` 只在 `directed`
+        // 真的给出结论时置位，其它路径照旧派活。
+        let led = std::cell::Cell::new(false);
         let finish = |radio: &mut Self, heard| {
-            if submit {
+            if submit && !led.get() {
                 radio.hand_off(samples, time, heard)
             } else {
                 Ok(heard)
@@ -3135,6 +3139,7 @@ impl Radio {
             };
             if directed.is_some() {
                 self.session_nominated += 1;
+                led.set(true);
             }
             if votes > 0 {
                 self.session_votes = self.session_votes.max(votes as u64);
@@ -3650,12 +3655,13 @@ impl Radio {
             .or(self.locked)
             .filter(|_| self.channel != Channel::Police)
             .map(|matched| matched.track);
-        // 广播（音乐/电台）在会话模式下由会话层提名、本轨只做确认：上游
+        // 广播（音乐/电台）与锁定的路人在会话模式下由会话层提名、本轨只做
+        // 确认：上游
         // `broadcast_stream.py` 的每一拍就是 `sess.query()` 出候选、front 再
         // 复核，整库重查只在候选丢了或票数打架时发生。这里给同一件事：
         // 会话第一名的票数领先亚军两倍（或压根没有亚军）时，直接对那一条
         // 跑 scoped `probe_pass`，省掉整库扫描与救援遍。
-        let broadcast = matches!(self.channel, Channel::Music | Channel::Radio);
+        let broadcast = matches!(self.channel, Channel::Music | Channel::Radio | Channel::Npc);
         let lead = if broadcast {
             self.session_hits.first().and_then(|&(votes, track, _)| {
                 let rival = self.session_hits.get(1).map_or(0, |&(next, _, _)| next);
@@ -6880,7 +6886,18 @@ mod police_candidates {
             stream.push_views(&[chunk], end).unwrap();
         }
         let nominated = stream.radio.session_nominated;
+        // 会话确认过的拍不再往发现线程派活：搜索的产物是提名，这里提名已有。
+        let submitted = stream
+            .radio
+            .discovery
+            .as_ref()
+            .map(|discovery| discovery.stats().0)
+            .unwrap_or(0);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            (submitted as u64) < nominated,
+            "会话确认了 {nominated} 拍，却还是往搜索线程派了 {submitted} 次"
+        );
         assert!(nominated > 0, "会话层一窗都没提名：增量前端或投票没接上");
         assert!(
             stream.radio.session_rows > 0,
