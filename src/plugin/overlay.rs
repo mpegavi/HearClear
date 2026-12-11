@@ -873,6 +873,7 @@ impl Window {
                     fields: Vec::new(),
                     stars: None,
                     lost: false,
+                    reported: false,
                 }),
                 notice_panel,
                 police_font,
@@ -2665,10 +2666,12 @@ fn draw_sample(
                         age: Some(age),
                         subject: subject.cloned(),
                         observed_at_us: i64::from(30 - age) * 1_000_000,
+                        reported: false,
                     })
                     .collect(),
                 stars: Some(3),
                 lost: true,
+                reported: false,
             };
             draw_card(
                 surface,
