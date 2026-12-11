@@ -20,7 +20,9 @@ use crate::stream_extract::{Extractor, Fingerprint, HOP};
 /// 参考索引的最小接口：给定一个哈希，吐出它出现在哪些（轨道, 参考锚点）。
 /// `Library` 的 postings 就是它的实现；测试里用内存表。
 pub trait Lookup {
-    fn postings(&self, hash: u32, submit: &mut dyn FnMut(u32, i64));
+    /// 给定一个哈希，把 `(轨道, 参考锚点)` 追加进 `output`。实现负责先清空。
+    /// `output` 由调用方复用，避免每条指纹都分配一次。
+    fn lookup(&mut self, hash: u32, output: &mut Vec<(i64, i64)>);
 }
 
 /// 一条音频视图的流式会话。
@@ -60,14 +62,17 @@ impl StreamSession {
     }
 
     /// 喂新样本：每条新定稿的指纹立刻进投票器（只查这一条哈希的 postings）。
-    pub fn push<L: Lookup>(&mut self, samples: &[f32], library: &L) {
+    pub fn push<L: Lookup>(&mut self, samples: &[f32], library: &mut L) {
         let mut stamps: Vec<Fingerprint> = Vec::new();
         self.extractor.push(samples, |print| stamps.push(print));
+        let mut rows: Vec<(i64, i64)> = Vec::new();
         for print in stamps {
             let (anchor, end) = (print.anchor, print.end);
-            library.postings(print.hash, &mut |track, reference| {
+            library.lookup(print.hash, &mut rows);
+            for &(track, reference) in &rows {
+                let track = u32::try_from(track).unwrap_or(u32::MAX);
                 self.votes.add(track, reference, anchor, end, print.hash);
-            });
+            }
         }
         self.frame = self.extractor.seen() / HOP as i64;
         self.votes.advance(self.frame);
@@ -105,9 +110,10 @@ mod tests {
     struct Table(HashMap<u32, Vec<(u32, i64)>>);
 
     impl Lookup for Table {
-        fn postings(&self, hash: u32, submit: &mut dyn FnMut(u32, i64)) {
+        fn lookup(&mut self, hash: u32, output: &mut Vec<(i64, i64)>) {
+            output.clear();
             for (track, anchor) in self.0.get(&hash).into_iter().flatten() {
-                submit(*track, *anchor);
+                output.push((i64::from(*track), *anchor));
             }
         }
     }
@@ -126,7 +132,7 @@ mod tests {
     /// 会话必须自己把「新样本」变成投票，不需要外部再算一遍窗口。
     #[test]
     fn a_session_accumulates_votes_from_the_samples_it_is_given() {
-        let table = catalog();
+        let mut table = catalog();
         let mut session = StreamSession::new(2.35, 0.6, 1_000_000);
         // 喂假指纹：直接构造等价于「轨道 0 在 0..8 帧各命中一条不同哈希」的输入。
         for anchor in 0..8i64 {
@@ -139,13 +145,13 @@ mod tests {
         assert_eq!(top[0].track, 0);
         assert!(top[0].distinct_hashes >= 4, "不同哈希数要到门");
         assert!(top[0].fresh_ends >= 2, "新鲜证据端点要够");
-        let _ = table;
+        let _ = &mut table;
     }
 
     /// 真实音频走一遍：前端出指纹、索引查 postings、投票出候选，端到端通。
     #[test]
     fn audio_flows_through_extractor_and_index() {
-        let table = catalog();
+        let mut table = catalog();
         let rate = crate::stream_extract::RATE;
         let seconds = 1.2;
         let count = (f64::from(rate) * seconds) as usize;
@@ -156,7 +162,7 @@ mod tests {
             })
             .collect();
         let mut session = StreamSession::new(2.35, 0.6, 1_000_000);
-        session.push(&samples, &table);
+        session.push(&samples, &mut table);
         assert!(session.frame() > 0, "帧号要随样本前进");
         // 假索引里的哈希是 1000..1040，真实音频算出来的哈希对不上，所以这里只验证
         // 「不 panic 且帧号推进」；命中路径由上面的合成用例覆盖。

@@ -239,6 +239,13 @@ pub struct Radio {
     search_diag: WindowDiagnostics,
     /// 上一次报告时的 `search_diag`。
     search_reported: WindowDiagnostics,
+    /// 会话层一共提名过多少次（累计）。日志里用来区分「会话没跑」和
+    /// 「会话跑了但一窗都没够票」。
+    session_nominated: u64,
+    /// 会话层（`stream_session`）交上来的候选：`(不同哈希数, 轨道, 位置秒)`。
+    /// 每拍由 `Stream::push_views` 填一次，`probe_pass` 在候选集里与整窗重算的
+    /// 结果一起排序——它带的是**跨窗累积**的证据，整窗重算永远看不到那部分。
+    session_hits: Vec<(usize, i64, f64)>,
     discovery: Option<Discovery>,
     /// 搜索线程从任务里带回来的「当时锁着谁」（播放线程恒为 None）。
     scene: Option<Match>,
@@ -1237,6 +1244,15 @@ fn variant_of(library: &crate::library::Library, track: i64) -> i64 {
 /// 候选准入票数。警频用它的是**提名**，不是确认：两部分数字必须分开，
 /// 否则 4~5 票的窗口会被准入挡住、连波形复核的机会都没有（见
 /// `POLICE_NOMINATION_VOTES`）。这里用一个函数收口，好让那条不变式能被测到。
+impl crate::stream_session::Lookup for Library {
+    fn lookup(&mut self, hash: u32, output: &mut Vec<(i64, i64)>) {
+        output.clear();
+        // 查不到（或这条哈希的 postings 超过上限被整条丢掉）就当没有证据：
+        // 会话不该因为一个坏哈希停摆。
+        let _ = self.postings(hash, output);
+    }
+}
+
 fn nomination_votes(channel: Channel, config: &EngineConfig) -> usize {
     if channel == Channel::Police {
         POLICE_NOMINATION_VOTES.min(config.min_votes.max(1))
@@ -1304,6 +1320,8 @@ impl Radio {
             diag_reported: WindowDiagnostics::default(),
             search_diag: WindowDiagnostics::default(),
             search_reported: WindowDiagnostics::default(),
+            session_nominated: 0,
+            session_hits: Vec::new(),
             discovery,
             scene: None,
             job_scope: None,
@@ -1357,6 +1375,9 @@ impl Radio {
             radio: self,
             rate,
             views: Vec::new(),
+            session: None,
+            session_pcm: None,
+            session_hits: Vec::new(),
         };
         stream.apply_rate(rate);
         Ok(stream)
@@ -4333,6 +4354,20 @@ impl Radio {
             });
             candidates.truncate(limit);
         }
+        // 会话层的候选：跨窗累积的证据，直接给出「这一窗结束时这段音频在哪」。
+        // 与整窗重算的候选并在一起按票数排，谁票多谁先被复核。
+        if !self.session_hits.is_empty() {
+            self.session_nominated += self.session_hits.len() as u64;
+            candidates.extend(
+                self.session_hits
+                    .iter()
+                    .map(|&(votes, track, position)| (votes, track, 0, position)),
+            );
+            candidates.sort_unstable_by_key(|&(votes, track, shift, _)| {
+                (std::cmp::Reverse(votes), track, shift)
+            });
+            candidates.truncate(limit);
+        }
         // 每一窗都记，不管票数够不够：日志要能区分「一窗都没探」和
         // 「探了但票数永远不够」，否则两者的后缀长得一模一样。
         self.diag.windows += 1;
@@ -5951,6 +5986,12 @@ pub struct Stream {
     regular_queries: u32,
     limit: usize,
     until_query: usize,
+    /// 警频的流式会话：增量前端 + 滚动投票。`None` = 这个频道不走会话。
+    session: Option<crate::stream_session::StreamSession>,
+    /// 会话的连续重采样器：采集率 → 11025，跨块相位守恒。
+    session_pcm: Option<crate::pcm_stream::ContinuousPcm>,
+    /// 会话刚算出的候选，交给 `Radio::session_hits`。
+    session_hits: Vec<(usize, i64, f64)>,
     /// 第一次推入音频的墙钟时刻，与至今推入的音频时长。用来区分「实时采集」
     /// 和「离线快放」：离线回放时音频比墙钟走得快得多，降频会拖慢基准。
     push_started: Option<std::time::Instant>,
@@ -6105,6 +6146,37 @@ impl Stream {
                 };
                 deque.extend(source[offset..offset + take].iter().copied().map(clean));
             }
+            // 会话层只吃新样本：采集率 → 11025 的连续重采样，跨块相位守恒，
+            // 所以「这一块」与「整段」算出来的指纹逐条相同（见 `pcm_stream`）。
+            if self.radio.channel == Channel::Police {
+                let rate = self.rate;
+                let window = self.radio.library.config.window;
+                let fresh = self.radio.library.config.fresh;
+                let chunk = if !aligned {
+                    *first
+                } else {
+                    views.first().copied().unwrap_or(*first)
+                };
+                let converter = self
+                    .session_pcm
+                    .get_or_insert_with(|| crate::pcm_stream::ContinuousPcm::new(rate, crate::stream_extract::RATE));
+                let resampled = converter.push(&chunk[offset..offset + take]);
+                let session = self.session.get_or_insert_with(|| {
+                    crate::stream_session::StreamSession::new(window, fresh, 2_000_000)
+                });
+                session.push(&resampled, &mut self.radio.library);
+                let floor = nomination_votes(Channel::Police, &self.radio.library.config) as u32;
+                self.session_hits = session
+                    .query(floor, POLICE_CANDIDATE_LIMIT)
+                    .into_iter()
+                    .map(|rank| {
+                        let played = (rank.offset_frames + session.frame()) as f64
+                            * crate::stream_extract::HOP as f64
+                            / f64::from(crate::stream_extract::RATE);
+                        (rank.distinct_hashes as usize, i64::from(rank.track), played)
+                    })
+                    .collect();
+            }
             offset += take;
             self.until_query -= take;
             if self.until_query == 0 {
@@ -6134,6 +6206,7 @@ impl Stream {
                 let refs: Vec<&[f32]> = windows.iter().map(Vec::as_slice).collect();
                 // 先记下这一拍是不是额外探测，分析完立刻清掉，避免失败路径把标志留住。
                 self.radio.startup_probe = self.note_startup_tick();
+                self.radio.session_hits = std::mem::take(&mut self.session_hits);
                 let started = std::time::Instant::now();
                 let analyzed = self.radio.analyze(&refs, self.rate, time);
                 let elapsed = started.elapsed();
@@ -6325,6 +6398,9 @@ impl Stream {
                 NpcMode::Completion => "completion",
             };
             text.push_str(&format!(" mode {mode}"));
+        }
+        if self.radio.channel == Channel::Police {
+            text.push_str(&format!(" | session nominated {}", self.radio.session_nominated));
         }
         if self.radio.discovery.is_some() {
             // 搜索线程那一半单独印：它探的窗数和播放线程的失败率是两件事，
