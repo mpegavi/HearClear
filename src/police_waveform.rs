@@ -542,11 +542,23 @@ pub enum Standard {
     Candidate,
 }
 
+/// `(相关度下限, 诱饵倍数下限)`。
+///
+/// 两个数的分工不同：相关度是绝对量，会跟着参考音频的响度、压缩、混音版本
+/// 一起漂；诱饵倍数是相对量，拿同一条参考循环平移出来的假时间当分母，只问
+/// 「这一个位置比这条音频自己的其它位置强多少」，不随上述任何一项漂移。
+///
+/// 上游用 `.55 / 4.0` 那把尺子，是因为它手上的参考就是游戏里的原始语音文件；
+/// 我们手上的参考来自资源包，与游戏实际混出来的那一路不是同一份录音。现场
+/// 日志里那些**肉眼看着正确**的行稳定停在 `corr=0.44~0.49`，`decoy=0.015`
+/// （也就是诱饵的 30 倍以上）——绝对量被系统性地压低了一截，相对量完全健康。
+/// 所以 `Candidate` 这把尺子把绝对量降到 0.35，诱饵倍数**不降**：换错人比
+/// 换掉一条更糟，而诱饵检测正是「同一句话不在这个位置」的判据。
 fn thresholds(standard: Standard, short: bool) -> (f64, f64) {
     match (standard, short) {
         (Standard::Base, false) => (0.16, 2.5),
         (Standard::Base, true) => (0.55, 4.0),
-        (Standard::Candidate, _) => (0.55, 4.0),
+        (Standard::Candidate, _) => (0.35, 4.0),
     }
 }
 
@@ -1064,7 +1076,8 @@ mod tests {
         let reference = noise(17, 2 * RATE as usize);
         let mut query = noise(5, 4 * RATE as usize);
         let start = 2 * RATE as usize;
-        let mixed = mix(&reference, &noise(23, reference.len()), 0.5, 1.0);
+        // 三成参考 + 一成噪声：相关度落在 Base（0.16）与 Candidate（0.35）之间。
+        let mixed = mix(&reference, &noise(23, reference.len()), 0.3, 1.0);
         query[start..start + reference.len()].copy_from_slice(&mixed);
         let position = (query.len() - start) as f64 / RATE as f64;
         let base =
@@ -1072,7 +1085,7 @@ mod tests {
         let candidate = attempt(&query, &reference, position, Standard::Candidate)
             .expect("the geometry is valid");
         assert!(
-            (0.3..0.6).contains(&base.score),
+            (0.16..0.35).contains(&base.score),
             "the mixed window should land in the gap: {}",
             base.describe()
         );

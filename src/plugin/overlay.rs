@@ -880,18 +880,11 @@ impl Window {
                 now,
                 review_window,
             );
-            if self.police_alert.visible {
-                if let (Some(card), Some(field)) = (hud.police.as_mut(), alert_field.as_ref()) {
-                    card.fields.retain(|entry| entry != field);
-                }
-                if hud
-                    .police
-                    .as_ref()
-                    .is_some_and(|card| card.fields.is_empty() && card.heading == "警情动态")
-                {
-                    hud.police = None;
-                }
-            }
+            // 上面的弹窗是**同一份事实的第二个视图**，不是把事实搬走。
+            // 以前这里会把那行 `Event` 从卡片里 `retain` 掉，卡片于是只剩年龄和
+            // 种族两行（现场日志：`card 0s | 警情动态 | 30多岁 | 白人男性`）；
+            // 弹窗把那行摘走之后卡片若变空还会被置 `None`，于是「卡片没常驻」。
+            // 现在两边都显示同一行，卡片只由 `Stream::reset`（换频道、断流）清掉。
             self.police_card
                 .card(hud.police, card_panel, police_font, now, review_window);
             let view = &mut self.lyrics;

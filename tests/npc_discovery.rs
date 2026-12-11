@@ -1,9 +1,9 @@
-//! The NPC lane searches on its own thread too, like upstream: the 125 ms
-//! startup tick hands its window to a worker that scans the whole library, and
-//! the player thread only re-checks what comes back against a reference. This
-//! drives a real search thread through a real library and expects the line to
-//! anchor — the path that used to stand still because the tick only re-checked
-//! a seed it never had.
+//! The NPC lane searches on its own channel thread. Upstream hands those
+//! 125 ms startup ticks to a worker, but our vote is single-window: on a worker
+//! there is no lock and therefore no `npc_scope`, so the votes spread over the
+//! whole library and nothing reaches the floor (two releases' worth of field
+//! logs: 288 windows, 288 `no_candidate`). This drives the channel thread
+//! through a real library and expects the line to anchor.
 
 use hearclear::{
     benchmark::Labels,
@@ -62,19 +62,20 @@ fn a_finished_npc_search_reaches_the_player() {
         !found.is_empty(),
         "the npc search never reached the player in {PATIENCE:.0}s of audio; {detail}"
     );
-    // The scan has to have run on the search thread: a line anchor produced
-    // locally would mean the 125 ms tick is back to searching by itself.
-    assert!(detail.contains("discovery"), "search thread missing: {detail}");
-    // And the confirmation path has to have been exercised: the worker nominates,
-    // the player thread re-checks the reference and only then anchors.
-    let confirmed = detail
-        .split("confirmed ")
+    // 别再把检索搬回发现线程：那边没有锁定范围，票数摊平，一窗都过不了门槛。
+    assert!(
+        !detail.contains("discovery"),
+        "the npc lane grew a search thread again: {detail}"
+    );
+    // 整库查询必须真的在投票：查出来的哈希要落到锚点上，而不是「一票都没凑到」。
+    let anchors = detail
+        .split("anchors ")
         .nth(1)
         .and_then(|tail| tail.split_whitespace().next())
         .and_then(|count| count.parse::<u64>().ok())
         .unwrap_or(0);
     assert!(
-        confirmed > 0,
-        "the worker never handed back a candidate the player thread confirmed: {detail}"
+        anchors > 0,
+        "the npc query produced no anchors at all: {detail}"
     );
 }

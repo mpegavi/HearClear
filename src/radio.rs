@@ -726,6 +726,11 @@ struct WindowDiagnostics {
     /// 过门之后才更新，所以「一票都没凑出来」和「差一票」在日志里长得一样，
     /// 上一轮只能靠猜。有这一个数，下份日志直接告诉我们门槛是高了还是数据不对。
     top_votes: usize,
+    /// 这一窗查询侧产出的哈希数（每窗累加）。
+    query_hashes: u64,
+    /// 这些哈希在库里落到的（录音, 偏移）锚点数。为零就是「查询和索引不在
+    /// 同一个哈希空间」，不是「票数不够」。
+    anchors: u64,
     top_track: i64,
     /// 最近一次窗口里票数最高的那条候选，没过复核时的中间量。一个都不认时，
     /// 「票够但相关度不够」和「窗口太短凑不满重叠」是两种完全不同的故障。
@@ -768,8 +773,8 @@ impl WindowDiagnostics {
             self.best_votes
         );
         let common = format!(
-            "{common} top {} votes (track {})",
-            self.top_votes, self.top_track
+            "{common} top {} votes (track {}) query {} anchors {}",
+            self.top_votes, self.top_track, self.query_hashes, self.anchors
         );
         if channel == Channel::Police {
             let police = format!(
@@ -830,6 +835,8 @@ impl WindowDiagnostics {
             best_votes: self.best_votes,
             best_track: self.best_track,
             top_votes: self.top_votes,
+            query_hashes: delta(self.query_hashes, previous.query_hashes),
+            anchors: delta(self.anchors, previous.anchors),
             top_track: self.top_track,
             sample: self.sample.clone(),
             probe_micros_last: self.probe_micros_last,
@@ -865,6 +872,8 @@ impl WindowDiagnostics {
             self.best_votes = other.best_votes;
             self.best_track = other.best_track;
         }
+        self.query_hashes += other.query_hashes;
+        self.anchors += other.anchors;
         if other.top_votes > self.top_votes {
             self.top_votes = other.top_votes;
             self.top_track = other.top_track;
@@ -1263,7 +1272,12 @@ impl Radio {
         // 警频和路人各有一条发现线程：上游把整库扫描交给独立 worker
         // （`multi.py` 的 channel mailbox、`npc_startup.py:23-35` 的 `engine`），
         // 播放线程只留复核与上屏，免得一次全库查询就把采集吃掉。
-        let discovery = if discover && matches!(channel, Channel::Police | Channel::Npc) {
+        // 只有警频把检索放在发现线程上。路人曾经也这么做过（v2.2.6），但
+        // 搜索实例里永远没有 `locked`，也就没有 `npc_scope`：一次查询要在整库
+        // 上千条录音里攒票，票数被摊平，两版下来一窗都过不了准入。上游的
+        // `npc_startup.py` 能把这件事放下，是因为它的 tracker 是跨窗累积证据的；
+        // 我们的投票是单窗的，只有在本频道线程上带着 `locked`/`npc_scope` 才成立。
+        let discovery = if discover && channel == Channel::Police {
             Some(Discovery::spawn(root, language, channel)?)
         } else {
             None
@@ -2193,9 +2207,6 @@ struct DiscoveryState {
     reported: (usize, usize, usize, usize, usize),
     /// 上一次交出去的窗有多长（采样数）。只给测试用：v2.2.6 把路人的提交窗
     /// 截成了 0.6 s，票数永远过不了门槛，而日志里只看得出「没候选」，看不出
-    /// 「窗有多短」。
-    #[cfg_attr(not(test), allow(dead_code))]
-    queued: Option<usize>,
     /// A discovery run that failed outright and why. Upstream refuses to
     /// degrade silently when its backend cannot answer, and an index that
     /// starts failing otherwise looks exactly like "nothing is playing".
@@ -2233,7 +2244,6 @@ impl Mailbox {
                 search_micros_max: 0,
                 stale: 0,
                 reported: (0, 0, 0, 0, 0),
-                queued: None,
                 failure: None,
             }),
             wake: Condvar::new(),
@@ -2275,7 +2285,6 @@ impl Mailbox {
         }
         state.submitted += 1;
         let generation = state.generation;
-        state.queued = Some(samples.len());
         state.job = Some(DiscoveryJob {
             generation,
             time,
@@ -2288,12 +2297,6 @@ impl Mailbox {
     fn stats(&self) -> (usize, usize, usize) {
         let state = self.lock();
         (state.submitted, state.replaced, state.stale)
-    }
-
-    /// 上一次交出去的窗长（采样数），只给回归测试用。
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn queued_samples(&self) -> Option<usize> {
-        self.lock().queued
     }
 
     fn fail(&self, message: String) {
@@ -2493,12 +2496,6 @@ impl Discovery {
 
     fn stats(&self) -> (usize, usize, usize) {
         self.mailbox.stats()
-    }
-
-    /// 上一次交出去的窗长，回归测试用它钉住「交整个缓冲」这件事。
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn queued_samples(&self) -> Option<usize> {
-        self.mailbox.queued_samples()
     }
 
     fn detail(&self, consume: bool) -> String {
@@ -3344,6 +3341,10 @@ impl Radio {
         }
         let position = seed.position_at(time);
         if !self.npc_startup_verify(samples, seed.track, position) {
+            // 提案到了、参考峰对不上：和 `probe_pass` 里那条弱候选门是同一件事，
+            // 记在同一个计数上，否则「提案根本没来」和「来了全被这道门拒掉」
+            // 在日志里都表现成 `confirmed 0`。
+            self.diag.weak += 1;
             return None;
         }
         self.diag.confirmed += 1;
@@ -3941,6 +3942,7 @@ impl Radio {
             }
         }
 
+        self.diag.query_hashes += query.len() as u64;
         let mut postings = Vec::new();
         let mut upper = HashMap::<(i64, i64), usize>::new();
         let scope = if self.channel == Channel::Npc && only_track.is_none() {
@@ -3974,6 +3976,7 @@ impl Radio {
             cached.insert(*hash, postings.clone());
             count_hit(&mut upper, &postings, times);
         }
+        self.diag.anchors += upper.len() as u64;
         let floor = config.min_votes / 2;
         let mut keep = HashSet::<(i64, i64)>::new();
         for (&(track, shift), &votes) in &upper {
@@ -6223,13 +6226,18 @@ impl Stream {
             let delta = search.since(&self.radio.search_reported);
             self.radio.search_reported = search;
             text.push_str(&format!(
-                " | search windows {} queries {} below_votes {} no_candidate {} matched {} trimmed {}",
+                " | search windows {} queries {} below_votes {} no_candidate {} matched {} trimmed {} weak {} consensus {} top {} votes query {} anchors {}",
                 delta.windows,
                 delta.queries,
                 delta.below_votes,
                 delta.no_candidate,
                 delta.matched,
-                delta.trimmed
+                delta.trimmed,
+                delta.weak,
+                delta.consensus,
+                delta.top_votes,
+                delta.query_hashes,
+                delta.anchors
             ));
         }
         if let Some(discovery) = &self.radio.discovery {
@@ -6295,7 +6303,7 @@ impl Stream {
 
 #[cfg(test)]
 mod npc_startup {
-    use super::{Channel, Heard, Match, Radio};
+    use super::{Channel, Match, Radio};
 
     fn seeded_radio(tag: &str, channel: Channel) -> Radio {
         let dir = std::env::temp_dir().join(format!("hearclear-{tag}-{}", std::process::id()));
@@ -6304,67 +6312,25 @@ mod npc_startup {
         Radio::open_channel(&dir, "zh-Hans", channel).expect("opens")
     }
 
-    /// 路人的第一句靠发现线程扫出来，所以两件事必须成立：扫描线程存在，
-    /// 而且未锚定时那一拍真的把窗交出去了（上游 `npc_startup.py:23-35`）。
-    #[test]
-    fn an_unanchored_npc_tick_hands_its_window_to_the_search_thread() {
-        let mut radio = seeded_radio("npc-startup-handoff", Channel::Npc);
-        assert!(radio.discovery.is_some(), "路人要有一条自己的发现线程");
-        let samples = vec![0.05_f32; (radio.library.config.rate as f64 * 2.0) as usize];
-        radio
-            .hand_off(&samples, 1.0, Heard::Found(None))
-            .expect("hands off");
-        let (submitted, _, _) = radio.discovery.as_ref().expect("discovery").stats();
-        assert_eq!(submitted, 1, "未锚定的拍必须交给扫描线程");
-    }
-
-    /// 交出去的是整个缓冲，不是缓冲尾巴。
+    /// 路人不走发现线程。
     ///
-    /// v2.2.6 给路人截了最后 0.6 s（想贴上游 `npc_startup.py` 的 125 ms 采集窗），
-    /// 但投票要在同一窗里凑够 0.5 s 支撑和 4 票，0.6 s 的尾巴永远凑不出来：
-    /// 现场日志里搜索线程每 12 秒探 288 窗、`no_candidate 288`，一句都没上屏。
-    /// 上游的 125 ms 是配参考峰扫描的，不是配地标投票的。
+    /// v2.2.6 把路人搬上去过两版，两版都一窗不算：搜索实例里永远没有
+    /// `locked`，也就没有 `npc_scope`，一次全库查询要在上千条录音里攒票，
+    /// 票数被摊平到没有一条过得了准入（现场日志：每十二秒 288 窗、
+    /// `no_candidate 288`）。上游能这么干，是因为它的 tracker 跨窗累积证据；
+    /// 我们的投票是单窗的，只有在本频道线程上带着锁定范围才成立。
     #[test]
-    fn an_npc_search_gets_the_whole_buffer_not_its_tail() {
-        let mut radio = seeded_radio("npc-startup-window", Channel::Npc);
-        let rate = radio.library.config.rate;
-        let samples = vec![0.05_f32; (f64::from(rate) * 2.0) as usize];
-        radio
-            .hand_off(&samples, 1.0, Heard::Found(None))
-            .expect("hands off");
-        let discovery = radio.discovery.as_ref().expect("discovery");
-        assert_eq!(
-            discovery.queued_samples(),
-            Some(samples.len()),
-            "搜索窗必须是整个缓冲，而不是它的尾巴"
+    fn the_npc_lane_keeps_its_own_thread() {
+        let radio = seeded_radio("npc-startup-handoff", Channel::Npc);
+        assert!(
+            radio.discovery.is_none(),
+            "路人的检索留在本频道线程：发现线程里没有锁定范围，票数会被摊平"
         );
-    }
-
-    /// 锚定之后停止扫描：上游 `startup_searching()` 在首句落地后为假，续跟改由
-    /// 本线程用参考谱复核。一直扫会把整库查询堆在已经听得清的段落上。
-    #[test]
-    fn an_anchored_npc_stops_asking_the_search_thread() {
-        let mut radio = seeded_radio("npc-startup-anchored", Channel::Npc);
-        let rate = radio.library.config.rate;
-        let samples = vec![0.05_f32; (f64::from(rate) * 2.0) as usize];
-        radio
-            .hand_off(&samples, 1.0, Heard::Found(None))
-            .expect("hands off");
-        let discovery = radio.discovery.as_ref().expect("discovery");
-        let (before, _, _) = discovery.stats();
-        radio.locked = Some(Match {
-            track: 0,
-            position: 0.5,
-            observed_at: 1.0,
-            waveform: true,
-            alternate: false,
-            continuation: false,
-        });
-        radio
-            .hand_off(&samples, 1.5, Heard::Found(None))
-            .expect("hands off");
-        let (after, _, _) = radio.discovery.as_ref().expect("discovery").stats();
-        assert_eq!(after, before, "锚定后不该再提交整库查询");
+        let police = seeded_radio("npc-startup-police", Channel::Police);
+        assert!(
+            police.discovery.is_some(),
+            "警频仍然走发现线程（它靠波形复核落地，不靠单窗票数）"
+        );
     }
 
     /// 没有波形库也没有谱模板，路人只能靠参考峰确认：这条路必须能把候选变成
