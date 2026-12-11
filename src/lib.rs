@@ -1,6 +1,8 @@
 mod compact;
 mod conversation_catalog;
 pub mod benchmark;
+// 采集层只在 Windows 编译，非 Windows 构建时这里的下混函数只在测试里用到。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod downmix;
 mod fingerprint;
 mod library;

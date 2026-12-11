@@ -16,7 +16,7 @@ use windows_sys::{
         Media::Audio::*,
         System::{
             Com::{
-                CoInitializeEx, CoUninitialize, StructuredStorage::PROPVARIANT, BLOB,
+                CoInitializeEx, CoTaskMemFree, CoUninitialize, StructuredStorage::PROPVARIANT, BLOB,
                 COINIT_MULTITHREADED,
             },
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
@@ -186,13 +186,18 @@ pub struct Capture {
     event: PacketEvent,
     _com: Com,
     clock: Clock,
+    /// 设备原生混音格式的声道数与声道掩码。mid 用掩码做中置加权下混；
+    /// 每个原始声道另存一份视图，好让警频/对白能逐个声道查一遍。
+    channels: usize,
+    mask: u32,
 }
 
 pub struct Packet {
     pub end: f64,
     pub discontinuity: bool,
-    pub left: Vec<f32>,
-    pub right: Vec<f32>,
+    /// 采集窗口的各路视图：`views[0]` 是下混 mid，其余是原始声道。上游在
+    /// protocol 2 下保留原生声道布局、逐视图查询，这里也一样。
+    pub views: Vec<Vec<f32>>,
 }
 
 pub struct Clock(i64);
@@ -260,16 +265,45 @@ impl Capture {
             return Err("Process loopback returned no audio client".into());
         }
 
+        // 先读设备原生混音格式，只借它的声道数和声道掩码；采样率由
+        // AUTOCONVERTPCM 统一到 44.1k、采样格式统一到 float32。这样能直接拿到
+        // 真实的中置/环绕声道（上游 protocol 2 正是保留原生布局），而不是让
+        // Windows 先把 6 声道 downmix 成 2 声道——那一步会把经常只落在中置的
+        // 警频和对白压掉。任一步失败就退回 2 声道。
+        let get_mix_format: unsafe extern "system" fn(Raw, *mut *mut WAVEFORMATEX) -> HRESULT =
+            unsafe { client.method(8) };
+        let mut mix = null_mut::<WAVEFORMATEX>();
+        // WAVEFORMATEXTENSIBLE 里 dwChannelMask 固定在 WAVEFORMATEX(18 字节) +
+        // 2 字节 union 之后，也就是偏移 20。
+        const CHANNEL_MASK_OFFSET: usize = 20;
+        let (channels, mask) = if unsafe { get_mix_format(client.0, &mut mix) } == 0 && !mix.is_null()
+        {
+            let wave = unsafe { &*mix };
+            let channels = wave.nChannels.clamp(1, 8);
+            let mask = if wave.cbSize >= 22 {
+                unsafe { std::ptr::read_unaligned((mix as *const u8).add(CHANNEL_MASK_OFFSET) as *const u32) }
+            } else if channels == 2 {
+                0x1 | 0x2
+            } else {
+                0
+            };
+            (usize::from(channels), mask)
+        } else {
+            (2usize, 0x1 | 0x2)
+        };
+        if !mix.is_null() {
+            unsafe { CoTaskMemFree(mix.cast()) };
+        }
+        let channels = channels.clamp(1, 8);
+        let block_align = (channels * 4) as u16;
         // 32 bit 浮点（WAVE_FORMAT_IEEE_FLOAT）而不是 16 bit 整数。指纹的 whitening
-        // 对电平的细微差异敏感，16 bit 量化会把微弱的警频/远处路人抹掉；浮点省掉
-        // 这一层量化，也让「只在一侧」的语音保留完整动态范围。AUTOCONVERTPCM 由
-        // Windows 负责把游戏的混音格式转成 2ch/float32/44.1k。
+        // 对电平的细微差异敏感，16 bit 量化会把微弱的警频/远处路人抹掉。
         let format = WAVEFORMATEX {
             wFormatTag: 3,
-            nChannels: 2,
+            nChannels: channels as u16,
             nSamplesPerSec: RATE,
-            nAvgBytesPerSec: RATE * 8,
-            nBlockAlign: 8,
+            nAvgBytesPerSec: RATE * u32::from(block_align),
+            nBlockAlign: block_align,
             wBitsPerSample: 32,
             cbSize: 0,
         };
@@ -327,6 +361,8 @@ impl Capture {
             event,
             _com: com,
             clock,
+            channels,
+            mask,
         })
     }
 
@@ -378,31 +414,36 @@ impl Capture {
             return Ok(None);
         }
         samples.clear();
-        let mut left_channel = Vec::with_capacity(frames as usize);
-        let mut right_channel = Vec::with_capacity(frames as usize);
+        let channels = self.channels;
+        // views[0] 是 mid，views[1..] 是每个原始声道。
+        let mut views: Vec<Vec<f32>> = (0..=channels)
+            .map(|_| Vec::with_capacity(frames as usize))
+            .collect();
         if flags & AUDCLNT_BUFFERFLAGS_SILENT as u32 != 0 || data.is_null() {
-            samples.resize(frames as usize, 0.0);
-            left_channel.resize(frames as usize, 0.0);
-            right_channel.resize(frames as usize, 0.0);
+            for view in views.iter_mut() {
+                view.resize(frames as usize, 0.0);
+            }
         } else {
             // WASAPI owns this buffer until ReleaseBuffer on this same thread.
-            // 32 bit float × 2 channels → 8 bytes per frame.
-            let bytes = unsafe { std::slice::from_raw_parts(data, frames as usize * 8) };
-            for frame in bytes.as_chunks::<8>().0 {
-                let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-                let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-                // A voice on one side stays intact. Similar sides stay averaged.
-                //
-                // The dominant side keeps its **sign**: an earlier version took
-                // the absolute value here and flattened the waveform to a
-                // half-wave, which no longer lines up with the signed
-                // reference fingerprints and cost us most of the hits.
-                let mixed = crate::downmix::mix_stereo_f32(left, right);
-                samples.push(mixed);
-                left_channel.push(left);
-                right_channel.push(right);
+            // 32 bit float × channels → channels * 4 bytes per frame.
+            let frame_bytes = channels * 4;
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data, frames as usize * frame_bytes) };
+            for chunk in bytes.chunks_exact(frame_bytes) {
+                let mut frame = Vec::with_capacity(channels);
+                for channel in 0..channels {
+                    let b = &chunk[channel * 4..channel * 4 + 4];
+                    frame.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                }
+                // mid 用声道掩码做中置加权下混（和上游 mono() 一致）。每个原始声道
+                // 原样留存，供逐视图查询；中置常承载警频/对白，单独留一路很关键。
+                views[0].push(crate::downmix::mix_channels(&frame, self.mask));
+                for (index, sample) in frame.iter().enumerate() {
+                    views[index + 1].push(*sample);
+                }
             }
         }
+        samples.extend_from_slice(&views[0]);
         check(
             unsafe { release(self.capture.0, frames) },
             "IAudioCaptureClient::ReleaseBuffer",
@@ -415,8 +456,7 @@ impl Capture {
         Ok(Some(Packet {
             end,
             discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY as u32 != 0,
-            left: left_channel,
-            right: right_channel,
+            views,
         }))
     }
 }

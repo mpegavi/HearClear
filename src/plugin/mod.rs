@@ -332,9 +332,8 @@ fn record(path: &Path, message: &str) {
 
 #[derive(Clone)]
 struct AudioPacket {
-    samples: Arc<[f32]>,
-    left: Arc<[f32]>,
-    right: Arc<[f32]>,
+    /// `views[0]` 是下混 mid，其余是原始声道（上游 protocol 2 保留原生布局）。
+    views: Vec<Arc<[f32]>>,
     end: f64,
     discontinuity: bool,
     sequence: u64,
@@ -367,9 +366,11 @@ fn capture_audio(
                         continue;
                     }
                     let packet = AudioPacket {
-                        samples: Arc::from(samples.as_slice()),
-                        left: Arc::from(packet.left.as_slice()),
-                        right: Arc::from(packet.right.as_slice()),
+                        views: packet
+                            .views
+                            .iter()
+                            .map(|view| Arc::from(view.as_slice()))
+                            .collect(),
                         end: packet.end,
                         discontinuity: packet.discontinuity,
                         sequence,
@@ -438,7 +439,8 @@ fn match_audio(
                         gapped = true;
                     }
                 } else {
-                    let start = packet.end - packet.samples.len() as f64 / f64::from(audio::RATE);
+                    let mid = packet.views.first().map(Arc::as_ref).unwrap_or(&[]);
+                    let start = packet.end - mid.len() as f64 / f64::from(audio::RATE);
                     // A full matcher queue drops packets. Continuous timestamps are
                     // the same stream; only a real time jump starts over.
                     if packet.discontinuity
@@ -448,8 +450,9 @@ fn match_audio(
                         stream.reset();
                         gapped = true;
                     }
-                    stats.packet(&packet.samples);
-                    stream.push_channels(&packet.samples, &packet.left, &packet.right, packet.end)?;
+                    stats.packet(mid);
+                    let view_refs: Vec<&[f32]> = packet.views.iter().map(Arc::as_ref).collect();
+                    stream.push_views(&view_refs, packet.end)?;
                     previous = Some((packet.sequence, packet.end));
                 }
             }

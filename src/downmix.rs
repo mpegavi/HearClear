@@ -1,9 +1,9 @@
-//! 立体声到单声道的下混。
+//! 立体声/多声道到单声道的下混。
 //!
-//! 采集层拿到的永远是两声道，识别器要的却是一条单声道时间线。直接取
-//! `(L+R)/2` 会把「只有一侧在响」的声音对折六个分贝，命中数直接往下掉。
-//! 所以这里给出一个有符号的下混：一侧明显压过另一侧时整条取响的那一侧，
-//! 两侧接近时取平均。
+//! 识别器要的是一条单声道时间线。直接取 `(L+R)/2` 会把「只有一侧在响」的声音
+//! 对折六个分贝，命中数直接往下掉。所以这里给出一个有符号的下混：一侧明显压过
+//! 另一侧时整条取响的那一侧，两侧接近时取平均；多声道时用中置加权（见
+//! `mix_channels`，与上游 `fingerprint.mono()` 一致）。
 //!
 //! ## 关键点：必须保留符号
 //!
@@ -65,6 +65,48 @@ pub fn mix_stereo(left: i32, right: i32) -> f32 {
     }
 }
 
+/// 多声道（WAVEFORMATEXTENSIBLE）到单声道的中置加权下混，沿用上游
+/// `fingerprint.mono()` 的权重：中置 0.625，左右 0.1875（有中置时）/0.5（无中置时），
+/// 其余环绕/低音权重 0——和上游参考指纹用同一套变换，命中才对得上。
+///
+/// `mask` 是 `dwChannelMask`；`frame` 按掩码的扬声器位升序排列。掩码缺失或与声道数
+/// 不一致时退化成所有声道的算术平均（等价旧的两声道 `(L+R)/2`）。
+pub fn mix_channels(frame: &[f32], mask: u32) -> f32 {
+    let channels = frame.len();
+    if channels == 0 {
+        return 0.0;
+    }
+    if channels == 1 {
+        return frame[0];
+    }
+    const FL: u32 = 0x1;
+    const FR: u32 = 0x2;
+    const FC: u32 = 0x4;
+    let speakers = mask.count_ones() as usize;
+    if mask == 0 || speakers != channels {
+        // 没有可信的声道掩码：平均，和两声道时的旧行为一致。
+        return frame.iter().copied().sum::<f32>() / channels as f32;
+    }
+    let has_center = mask & FC != 0;
+    let mut sum = 0.0f32;
+    for (index, &sample) in frame.iter().enumerate() {
+        let bit = 1u32 << index;
+        let weight = if bit & FC != 0 {
+            0.625
+        } else if bit & FL != 0 || bit & FR != 0 {
+            if has_center {
+                0.1875
+            } else {
+                0.5
+            }
+        } else {
+            0.0
+        };
+        sum += weight * sample;
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +156,21 @@ mod tests {
         assert!((mix_stereo_f32(0.5, 0.2) - 0.35).abs() < 1e-6);
         // 门限以下不拆侧，避免放大噪声。
         assert!((mix_stereo_f32(0.001, 0.02) - 0.0105).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_center_channel_dominates_the_downmix_like_upstream() {
+        // 5.1：FL FR FC LFE BL BR，掩码 0x3F。中置 0.625、左右各 0.1875。
+        let frame = [0.1, 0.1, 0.8, 0.9, 0.2, 0.2];
+        let mixed = mix_channels(&frame, 0x3F);
+        let expect = 0.625 * 0.8 + 0.1875 * 0.1 + 0.1875 * 0.1;
+        assert!((mixed - expect).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_missing_mask_falls_back_to_a_plain_average() {
+        assert!((mix_channels(&[0.2, 0.4], 0) - 0.3).abs() < 1e-6);
+        // 只有一个声道时原样返回。
+        assert!((mix_channels(&[0.7], 0) - 0.7).abs() < 1e-6);
     }
 }

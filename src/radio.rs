@@ -564,32 +564,29 @@ fn every_view_silent(views: &[&[f32]], tail_samples: usize, block: usize, db: f6
 /// 返回值里第二个是**最响的视图**，可能是左声道、右声道，也可能是混音。
 /// 正常立体声时通常还是混音（它能量最大），只有一侧被压低或两路反相时才会切到单声道。
 fn silence_and_view<'a>(
-    input: &'a [f32],
-    left: &'a [f32],
-    right: &'a [f32],
+    views: &[&'a [f32]],
     tail_samples: usize,
     block: usize,
     db: f64,
 ) -> (bool, &'a [f32]) {
-    let views: [&'a [f32]; 3] = [input, left, right];
-    let quiet = every_view_silent(&views, tail_samples, block, db);
-    // 左右明显不同（含反相）时，混音是两者的叠加/抵消，代表不了任何一个干净声源；
-    // 直接从左右里挑最响的，避免拿被音乐或环境声污染的混音去查询（P1-3）。
-    let candidates: &[&'a [f32]] = if channels_differ(left, right) {
-        &views[1..]
-    } else {
-        &views[..]
-    };
-    let loudest = candidates
-        .iter()
-        .copied()
-        .fold(candidates[0], |loudest, view| {
-            if tail_energy(view, tail_samples) > tail_energy(loudest, tail_samples) {
-                view
-            } else {
-                loudest
-            }
-        });
+    let quiet = every_view_silent(views, tail_samples, block, db);
+    // 左右（或任意两路独立声道）明显不同、含反相时，混音代表不了任何一个干净
+    // 声源，直接从声道里挑最响的；否则连 mid 一起比。
+    let candidates: &[&'a [f32]] =
+        if views.len() > 2 && channels_differ(views[1], views[2]) {
+            &views[1..]
+        } else {
+            views
+        };
+    let mut channels = candidates.iter().copied();
+    let first = channels.next().unwrap_or(views[0]);
+    let loudest = channels.fold(first, |loudest, view| {
+        if tail_energy(view, tail_samples) > tail_energy(loudest, tail_samples) {
+            view
+        } else {
+            loudest
+        }
+    });
     (quiet, loudest)
 }
 
@@ -917,9 +914,7 @@ impl Radio {
             until_query: frames(warmup),
             radio: self,
             rate,
-            samples: VecDeque::new(),
-            left: VecDeque::new(),
-            right: VecDeque::new(),
+            views: Vec::new(),
         })
     }
 
@@ -1002,10 +997,14 @@ impl Radio {
         Ok(())
     }
 
-    fn analyze(&mut self, input: &[f32], left: &[f32], right: &[f32], rate: u32, time: f64) -> Result<()> {
+    fn analyze(&mut self, views: &[&[f32]], rate: u32, time: f64) -> Result<()> {
         // 上一窗的峰不能拿来解释这一窗。查询若没命中，就当这一窗测不出来。
         self.media_pairs.clear();
         self.media_queried = 0;
+        let input = views[0];
+        // 单声道时 left/right 退化成 mid；立体声时是 views[1]/[2]。
+        let left = views.get(1).copied().unwrap_or(input);
+        let right = views.get(2).copied().unwrap_or(input);
         let config = &self.library.config;
         let block = rate as usize / 8;
         let tail_samples = if self.channel == Channel::Police {
@@ -1018,7 +1017,7 @@ impl Radio {
         // 而两个声道各自都响得很清楚。返回的 input 是最响的那一路，
         // 后面的识别全都基于它，而不是原来的混音。
         let (quiet, input) =
-            silence_and_view(input, left, right, tail_samples, block, config.silence_db);
+            silence_and_view(views, tail_samples, block, config.silence_db);
         if quiet {
             let since = *self.quiet_since.get_or_insert(time);
             self.pending = None;
@@ -1110,46 +1109,44 @@ impl Radio {
             self.media_queried,
             false,
         );
-        let matched = if channels_differ(left, right) {
-            let left_samples = shared_resample(left, rate, self.library.config.rate);
-            let right_samples = shared_resample(right, rate, self.library.config.rate);
-            let left_hit = self.probe_channel(&left_samples, time, false)?.found();
-            let left = ViewHit::new(
-                left_hit,
-                self.last_votes,
-                std::mem::take(&mut self.media_pairs),
-                self.media_queried,
-                true,
-            );
-            let right_hit = self.probe_channel(&right_samples, time, false)?.found();
-            let right = ViewHit::new(
-                right_hit,
-                self.last_votes,
-                std::mem::take(&mut self.media_pairs),
-                self.media_queried,
-                true,
-            );
-            // P2：混音这一路没认出、但某一独立声道认出了——把那个干净声道喂给
-            // discovery，让后续窗口直接在干净声道里跟踪，而不是继续在混着音乐/
-            // 环境声的混音里找（这正是「叠加场景里漏识别」的根源）。
-            if primary.matched.is_none() {
-                let seed = if left.matched.is_some() {
-                    Some(&left_samples)
-                } else if right.matched.is_some() {
-                    Some(&right_samples)
-                } else {
-                    None
-                };
-                if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
-                    discovery.submit(samples.to_vec(), time);
+        // 只要还有独立的声道视图（views[1..]）和 mid 不一样，就逐声道各查一遍。
+        // 上游 protocol 2 保留原生多声道、对对话/警频逐视图查询；这里用同一套
+        // 逻辑处理任意路数，立体声时就是原来的「mid + 左 + 右」。
+        let has_side = views.len() > 1 && views[1..].iter().any(|view| channels_differ(view, input));
+        let matched = if has_side {
+            let mut hits = vec![primary];
+            let mut seed: Option<Vec<f32>> = None;
+            for (index, view) in views.iter().enumerate().skip(1) {
+                let side_samples = shared_resample(view, rate, self.library.config.rate);
+                let side_hit = self.probe_channel(&side_samples, time, false)?.found();
+                let hit = ViewHit::new(
+                    side_hit,
+                    self.last_votes,
+                    std::mem::take(&mut self.media_pairs),
+                    self.media_queried,
+                    true,
+                );
+                // P2：混音这一路没认出、但某一独立声道认出了——把那个干净声道喂给
+                // discovery，让后续窗口直接在干净声道里跟踪，而不是继续在混着音乐/
+                // 环境声的混音里找（这正是「叠加场景里漏识别」的根源）。
+                if seed.is_none() && hits[0].matched.is_none() && hit.matched.is_some() {
+                    let _ = index;
+                    seed = Some(side_samples.to_vec());
                 }
+                hits.push(hit);
             }
-            // 三路视图（混音 + 左右声道）各给一个候选。旧做法是只要互不一致就整窗作废，
-            // 于是「混音里是音乐、某一侧才是警频」这种最常见的叠加场景，真正的警频命中
-            // 会被音乐那一票一起扔掉。改成按证据强度择优：波形库确认 > 票数；同分且是
-            // 不同录音时，偏向单声道视图——混音是所有声源的叠加，某一独立声道能单独
-            // 命中的录音更可信。精确率仍由下游的波形复核与跨窗确认兜底。
-            match resolve_views(&[primary, left, right], self.library.config.track_error, self.library.config.margin) {
+            if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
+                discovery.submit(samples, time);
+            }
+            // 各视图各给一个候选。旧做法是只要互不一致就整窗作废，于是「混音里是
+            // 音乐、某一侧才是警频」这种最常见的叠加场景，真正的警频命中会被音乐
+            // 那一票一起扔掉。改成按证据强度择优：波形库确认 > 票数；同分且是不同
+            // 录音时，偏向单声道视图。精确率仍由下游波形复核与跨窗确认兜底。
+            match resolve_views(
+                &hits,
+                self.library.config.track_error,
+                self.library.config.margin,
+            ) {
                 Some(chosen) => {
                     self.media_pairs = chosen.pairs;
                     self.media_queried = chosen.queried;
@@ -3761,7 +3758,8 @@ mod tests {
 
         // The decision the caller makes: audible, and queried on a channel that
         // actually carries the sound rather than on the cancelled mid mix.
-        let (quiet, view) = silence_and_view(&mid, &tone, &inverted, rate, block, -65.0);
+        let (quiet, view) =
+            silence_and_view(&[&mid, &tone, &inverted], rate, block, -65.0);
         assert!(!quiet, "opposite-phase channels are audible");
         assert!(
             view == tone || view == inverted,
@@ -3972,9 +3970,10 @@ mod tests {
 pub struct Stream {
     radio: Radio,
     rate: u32,
-    samples: VecDeque<f32>,
-    left: VecDeque<f32>,
-    right: VecDeque<f32>,
+    /// 采集窗口的各条视图：`[0]` 是下混 mid，其余是原始声道（左/右/环绕…）。
+    /// 上游在 protocol 2 下保留原生声道布局，警频/对话逐声道各查一遍；这里用
+    /// 同一个环形缓冲存每一路，查询时一起交给 `analyze`。
+    views: Vec<VecDeque<f32>>,
     warmup: usize,
     interval: usize,
     retry: usize,
@@ -4019,53 +4018,65 @@ impl Stream {
 
     /// Push contiguous mono PCM. `end` is the time of the sample after the packet.
     pub fn push(&mut self, packet: &[f32], end: f64) -> Result<()> {
-        self.push_channels(packet, packet, packet, end)
+        self.push_views(&[packet], end)
     }
 
-    /// Push one capture window. Left and right are queried separately when they differ.
+    /// Push one capture window with stereo side views.
     pub fn push_channels(&mut self, mid: &[f32], left: &[f32], right: &[f32], end: f64) -> Result<()> {
-        let (left, right) = if left.len() == mid.len() && right.len() == mid.len() {
-            (left, right)
-        } else {
-            (mid, mid)
+        self.push_views(&[mid, left, right], end)
+    }
+
+    /// Push one capture window with any number of channel views.
+    ///
+    /// `views[0]` is the downmixed mid; `views[1..]` are the raw channels. Every
+    /// channel is queried separately (upstream keeps the native layout and asks
+    /// each view); the caller may pass only mid when it has no channel split.
+    pub fn push_views(&mut self, views: &[&[f32]], end: f64) -> Result<()> {
+        let Some(first) = views.first() else {
+            return Ok(());
         };
-        let mut mid = mid;
-        let mut left = left;
-        let mut right = right;
-        while !mid.is_empty() {
-            let take = mid.len().min(self.until_query);
-            let excess = (self.samples.len() + take).saturating_sub(self.limit);
-            self.samples.drain(..excess);
-            self.left.drain(..excess.min(self.left.len()));
-            self.right.drain(..excess.min(self.right.len()));
-            let clean = |sample: f32| {
-                if sample.is_finite() {
-                    sample.clamp(-1.0, 1.0)
+        let len = first.len();
+        if len == 0 {
+            return Ok(());
+        }
+        // 每一路长度必须和 mid 一致；不一致就退化成只用 mid（安全的默认）。
+        let aligned = views.iter().all(|view| view.len() == len);
+        if self.views.len() != views.len() {
+            self.views.resize_with(views.len(), VecDeque::new);
+        }
+        let clean = |sample: f32| {
+            if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let mut offset = 0usize;
+        while offset < len {
+            let take = (len - offset).min(self.until_query);
+            let excess = (self.views[0].len() + take).saturating_sub(self.limit);
+            for (index, deque) in self.views.iter_mut().enumerate() {
+                deque.drain(..excess.min(deque.len()));
+                let source = if !aligned {
+                    *first
                 } else {
-                    0.0
-                }
-            };
-            self.samples.extend(mid[..take].iter().copied().map(clean));
-            self.left.extend(left[..take].iter().copied().map(clean));
-            self.right.extend(right[..take].iter().copied().map(clean));
-            mid = &mid[take..];
-            left = &left[take..];
-            right = &right[take..];
+                    views.get(index).copied().unwrap_or(*first)
+                };
+                deque.extend(source[offset..offset + take].iter().copied().map(clean));
+            }
+            offset += take;
             self.until_query -= take;
             if self.until_query == 0 {
-                let time = end - mid.len() as f64 / f64::from(self.rate);
-                let center = self.samples.make_contiguous().to_vec();
-                let left_window = self.left.make_contiguous().to_vec();
-                let right_window = self.right.make_contiguous().to_vec();
+                let time = end - (len - offset) as f64 / f64::from(self.rate);
+                let windows: Vec<Vec<f32>> = self
+                    .views
+                    .iter()
+                    .map(|deque| deque.iter().copied().collect())
+                    .collect();
+                let refs: Vec<&[f32]> = windows.iter().map(Vec::as_slice).collect();
                 // 先记下这一拍是不是额外探测，分析完立刻清掉，避免失败路径把标志留住。
                 self.radio.startup_probe = self.note_startup_tick();
-                let analyzed = self.radio.analyze(
-                    &center,
-                    &left_window,
-                    &right_window,
-                    self.rate,
-                    time,
-                );
+                let analyzed = self.radio.analyze(&refs, self.rate, time);
                 self.radio.startup_probe = false;
                 analyzed?;
                 self.until_query = self.next_gap();
@@ -4177,9 +4188,9 @@ impl Stream {
     /// `status.forget()` 只清事实、不清设置，用户设的「多少秒无更新收起」
     /// 会保留下来。
     pub fn reset(&mut self) {
-        self.samples.clear();
-        self.left.clear();
-        self.right.clear();
+        for view in &mut self.views {
+            view.clear();
+        }
         self.until_query = self.warmup;
         self.regular_queries = 0;
         self.radio.reset();
