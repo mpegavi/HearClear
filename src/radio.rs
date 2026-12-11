@@ -441,6 +441,10 @@ const NPC_STARTUP_SECONDS: f64 = 0.125;
 /// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」的本地等价物）。
 /// 只影响未锁定的发现阶段，锁定后仍按正常间隔跟随，CPU 代价有限。
 const POLICE_RETRY_SECONDS: f64 = 0.25;
+/// 发现线程打开资源库的期限。上游给警频发现进程留 30 s
+/// （`police_discovery_process.py` 的超时）；我们宽一倍，但必须有，否则库
+/// 打不开时打开频道会一起卡死。
+const DISCOVERY_START: std::time::Duration = std::time::Duration::from_secs(60);
 /// Query-side extractor for the police lane, upstream's `TargetOptions`
 /// default. Only the query changes; reference hashes stay plain.
 const POLICE_EXTRACTION: Extraction = Extraction::Combined;
@@ -2618,7 +2622,7 @@ impl Discovery {
                 discovery_loop(searcher, worker);
             })
             .map_err(|error| format!("{} discovery thread did not start: {error}", channel.id()))?;
-        match started_rx.recv() {
+        match started_rx.recv_timeout(DISCOVERY_START) {
             Ok(Ok(())) => Ok(Self {
                 mailbox,
                 thread: Some(thread),
@@ -2627,7 +2631,19 @@ impl Discovery {
                 let _ = thread.join();
                 Err(error.into())
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // 打不开库时线程会一直卡在 I/O 上；没有这道门，打开频道这一步
+                // 会跟着一起卡死，界面上表现为「按了没反应」。上游给警频发现
+                // 进程留的是 30 s（`police_discovery_process.py`），我们宽一倍。
+                let _ = thread.join();
+                Err(format!(
+                    "{} discovery thread did not open the library within {} s",
+                    channel.id(),
+                    DISCOVERY_START.as_secs()
+                )
+                .into())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
                 Err(format!(
                     "{} discovery thread stopped before it opened the library",
@@ -3078,6 +3094,27 @@ impl Radio {
         if self.channel == Channel::Npc && self.locked.is_some() {
             if let Some(continued) = self.masked(samples, time)? {
                 return Ok(Heard::Found(Some(continued)));
+            }
+        }
+        // 已锁定、会话又点名同一条在先：先试续跟。上游广播就是这么续的
+        // （`broadcast_stream.py` 的 tracker `confirm` 连数两窗），会话只负责
+        // 提名；`masked` 过了就不必再 probe——postings 查找与参考行对齐全省。
+        if matches!(self.channel, Channel::Music | Channel::Radio) {
+            if let Some(locked) = self.locked {
+                let lead = self.session_hits.first().is_some_and(|&(votes, track, _)| {
+                    track == locked.track
+                        && votes > 0
+                        && self
+                            .session_hits
+                            .get(1)
+                            .is_none_or(|&(next, _, _)| votes >= 2 * next)
+                });
+                if lead {
+                    if let Some(continued) = self.masked(samples, time)? {
+                        self.diag.led += 1;
+                        return Ok(Heard::Found(Some(continued)));
+                    }
+                }
             }
         }
         let found = self.discover(samples, time)?;
@@ -5148,6 +5185,8 @@ impl Radio {
         self.media_pairs.clear();
         self.media_queried = 0;
         self.view_hint = None;
+        // 采集重开＝新的音频段：上一段的查询特征与参考侧缓存都不该继续命中。
+        crate::fingerprint::forget_shared();
         if let Some(discovery) = &self.discovery {
             discovery.reset();
         }

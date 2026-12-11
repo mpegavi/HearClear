@@ -542,6 +542,12 @@ struct SharedFeatures {
     extractions: std::collections::VecDeque<(u64, u64, Extraction, std::sync::Arc<[(i32, u32)]>)>,
 }
 
+/// 上游 `SharedFrontend(limit=96)`：同一份 PCM 的谱与哈希在几个频道之间共用，
+/// 最多留 96 份。我们按内容寻址（上游按窗口键），容量对齐到同一个数——四个
+/// 频道各自的近窗加上两个位移，8 份在只有一条频道跑时够用，四条一起跑就会互相
+/// 顶掉，等于每次都重算。
+const SHARED_LIMIT: usize = 96;
+
 fn shared() -> &'static std::sync::Mutex<SharedFeatures> {
     static SHARED: std::sync::OnceLock<std::sync::Mutex<SharedFeatures>> =
         std::sync::OnceLock::new();
@@ -552,6 +558,15 @@ fn shared() -> &'static std::sync::Mutex<SharedFeatures> {
             extractions: std::collections::VecDeque::new(),
         })
     })
+}
+
+/// 丢掉全部特征缓存。上游 `SharedFrontend.reset()` 换一个新的 `_Features`：
+/// 换频道、换资源、采集重开之后，上一段的在飞特征不能给新会话播种。
+pub fn forget_shared() {
+    let mut cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
+    cache.resampled.clear();
+    cache.hashes.clear();
+    cache.extractions.clear();
 }
 
 /// Reuse a resample when another channel just converted the same audio.
@@ -571,7 +586,7 @@ pub fn shared_resample(input: &[f32], from: u32, to: u32) -> std::sync::Arc<[f32
     cache
         .resampled
         .push_front((key, from, to, std::sync::Arc::clone(&audio)));
-    cache.resampled.truncate(8);
+    cache.resampled.truncate(SHARED_LIMIT);
     audio
 }
 
@@ -594,7 +609,7 @@ pub fn shared_hashes(samples: &[f32], density: f64) -> std::sync::Arc<[(i32, u32
     cache
         .hashes
         .push_front((key, density_key, std::sync::Arc::clone(&hashes)));
-    cache.hashes.truncate(8);
+    cache.hashes.truncate(SHARED_LIMIT);
     hashes
 }
 
@@ -624,7 +639,7 @@ pub fn shared_extraction(
     cache
         .extractions
         .push_front((key, density_key, mode, std::sync::Arc::clone(&hashes)));
-    cache.extractions.truncate(8);
+    cache.extractions.truncate(SHARED_LIMIT);
     hashes
 }
 

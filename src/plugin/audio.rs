@@ -181,6 +181,9 @@ impl Drop for PacketEvent {
     }
 }
 
+/// WASAPI 的声道上限（常见 8 路）。采集侧只留这么多路，逐帧解析用固定缓冲。
+const MAX_CAPTURE_CHANNELS: usize = 8;
+
 pub struct Capture {
     capture: Interface,
     client: Interface,
@@ -445,7 +448,7 @@ impl Capture {
         samples.clear();
         let channels = self.channels;
         // views[0] 是 mid，views[1..] 是每个原始声道。
-        let mut views: Vec<Vec<f32>> = (0..=channels)
+        let mut views: Vec<Vec<f32>> = (0..=channels.min(MAX_CAPTURE_CHANNELS))
             .map(|_| Vec::with_capacity(frames as usize))
             .collect();
         if flags & AUDCLNT_BUFFERFLAGS_SILENT as u32 != 0 || data.is_null() {
@@ -457,15 +460,19 @@ impl Capture {
             // 32 bit float × channels → channels * 4 bytes per frame.
             let frame_bytes = channels * 4;
             let bytes = unsafe { std::slice::from_raw_parts(data, frames as usize * frame_bytes) };
+            // 逐帧现开 `Vec` 是每秒几百次分配，而这段跑在采集线程、和 WASAPI
+            // 的回调同一条时间线上。8 路以内的声道用一个栈上缓冲就够，超出的
+            // 只留前 8 路（WASAPI 的常见上限就是 8）。
+            let mut frame = [0.0_f32; MAX_CAPTURE_CHANNELS];
             for chunk in bytes.chunks_exact(frame_bytes) {
-                let mut frame = Vec::with_capacity(channels);
-                for channel in 0..channels {
+                for channel in 0..channels.min(MAX_CAPTURE_CHANNELS) {
                     let b = &chunk[channel * 4..channel * 4 + 4];
-                    frame.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    frame[channel] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                 }
+                let frame = &frame[..channels.min(MAX_CAPTURE_CHANNELS)];
                 // mid 用声道掩码做中置加权下混（和上游 mono() 一致）。每个原始声道
                 // 原样留存，供逐视图查询；中置常承载警频/对白，单独留一路很关键。
-                views[0].push(crate::downmix::mix_channels(&frame, self.mask));
+                views[0].push(crate::downmix::mix_channels(frame, self.mask));
                 for (index, sample) in frame.iter().enumerate() {
                     views[index + 1].push(*sample);
                 }
