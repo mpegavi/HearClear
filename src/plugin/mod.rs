@@ -721,7 +721,12 @@ fn match_audio(
             }
         }
         if now >= report_at {
-            stats.report(log, channel, stream.attempted_windows());
+            stats.report(
+                log,
+                channel,
+                stream.attempted_windows(),
+                &stream.police_diagnostics(),
+            );
             report_at = now + Duration::from_secs(12);
         }
     }
@@ -798,12 +803,12 @@ impl AudioStats {
             .fold(self.peak, |peak, &sample| peak.max(sample.abs()));
     }
 
-    fn report(&mut self, log: &Path, channel: Channel, queries: u64) {
+    fn report(&mut self, log: &Path, channel: Channel, queries: u64, detail: &str) {
         let peak_db = 20.0 * self.peak.max(1e-8).log10();
         record(
             log,
             &format!(
-                "{} diagnostics: frames={} peak={peak_db:.1} dBFS gaps={} queries={} caption={}",
+                "{} diagnostics: frames={} peak={peak_db:.1} dBFS gaps={} queries={} caption={}{detail}",
                 channel.id(),
                 self.frames,
                 self.gaps,

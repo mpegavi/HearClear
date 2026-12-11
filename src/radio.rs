@@ -657,6 +657,35 @@ fn caption_position(raw: f64, last: Option<f64>) -> f64 {
     }
 }
 
+#[derive(Default)]
+struct PoliceDiagnostics {
+    queries: u64,
+    below_verify: u64,
+    verify_failed: u64,
+    spectral_failed: u64,
+    matched: u64,
+    best_votes: usize,
+    best_track: i64,
+}
+
+impl PoliceDiagnostics {
+    fn describe(&self) -> String {
+        if self.queries == 0 {
+            return String::new();
+        }
+        format!(
+            " police=queries {} below_votes {} no_waveform {} no_spectrum {} matched {} best ({} without {} votes)",
+            self.queries,
+            self.below_verify,
+            self.verify_failed,
+            self.spectral_failed,
+            self.matched,
+            self.best_track,
+            self.best_votes
+        )
+    }
+}
+
 struct Police {
     bank: Option<Bank>,
     spectral: Option<crate::spectral::Bank>,
@@ -674,6 +703,9 @@ struct Police {
     early: Vec<EarlyRetry>,
     /// 精验这一窗累计耗时超过 200ms 而提前收手的次数（上游 `over_budget_windows`）。
     over_budget: u64,
+    /// 每 12 秒写进日志的失败分布：到底是没凑够票、票够但波形不对，还是
+    /// 根本没人来问。没有这几个计数，「警频老是不认」只能靠猜。
+    diagnostics: PoliceDiagnostics,
     waveform_error_reported: bool,
     spectral_error_reported: bool,
     catalog_error_reported: bool,
@@ -776,6 +808,7 @@ impl Police {
             notices,
             early: Vec::new(),
             over_budget: 0,
+            diagnostics: PoliceDiagnostics::default(),
             waveform_error_reported: false,
             spectral_error_reported: false,
             catalog_error_reported: false,
@@ -2251,6 +2284,11 @@ const NPC_MIN_VOTES: usize = 4;
 
 /// 警频候选的支持跨度下限，与上游流式准入一致（`stream_provider.py:145`）。
 const POLICE_MINIMUM_SUPPORT: f64 = 0.5;
+/// Police candidates need this many distinct hashes to be admitted, and the
+/// same number to be worth verifying: upstream keeps one knob for both
+/// (`TargetOptions.candidate_votes = 6`, `priority_verify.py:135`). Splitting it
+/// left a band of candidates that were admitted but could never be verified.
+const POLICE_CANDIDATE_VOTES: usize = 6;
 
 impl NpcQuality {
     fn accepted(&self) -> bool {
@@ -3444,10 +3482,14 @@ impl Radio {
         } else {
             landmark_tail
         };
-        let verify_votes = config
-            .min_votes
-            .saturating_sub(2)
-            .max(config.min_votes.min(6));
+        let verify_votes = if self.channel == Channel::Police {
+            POLICE_CANDIDATE_VOTES
+        } else {
+            config
+                .min_votes
+                .saturating_sub(2)
+                .max(config.min_votes.min(6))
+        };
         // Upstream's NPC admission measures coverage against the query's own
         // recent pairs, so count them once instead of per candidate.
         let npc = self.channel == Channel::Npc;
@@ -3470,8 +3512,13 @@ impl Radio {
         // 首次锚定前用参考峰强确认过的候选（见 `npc_startup_verify`）。这些候选
         // 绕开混音覆盖率与票数门槛，命中即按强命中立即锁定。
         let mut startup_strong: HashSet<i64> = HashSet::new();
+        let floor_votes = if self.channel == Channel::Police {
+            POLICE_CANDIDATE_VOTES
+        } else {
+            config.min_votes / 2
+        };
         for ((track, shift), votes) in ranked {
-            if votes < config.min_votes / 2
+            if votes < floor_votes
                 || (candidates.len() == limit && votes <= candidates[limit - 1].0)
             {
                 break;
@@ -3671,6 +3718,21 @@ impl Radio {
         } else {
             None
         };
+        if votes >= verify_votes && self.channel == Channel::Police {
+            if let Some(police) = self.police.as_mut() {
+                police.diagnostics.queries += 1;
+                if !can_verify || votes < verify_votes {
+                    police.diagnostics.below_verify += 1;
+                }
+                if votes > police.diagnostics.best_votes {
+                    police.diagnostics.best_votes = votes;
+                    police.diagnostics.best_track = candidates
+                        .first()
+                        .map(|&(_, track, _, _)| track)
+                        .unwrap_or(-1);
+                }
+            }
+        }
         if can_verify && votes >= verify_votes {
             let police = self
                 .police
@@ -3793,8 +3855,10 @@ impl Radio {
                     if let Some(boosted) =
                         sequence_prefers(sequenced, *track, |id| variant_of(&self.library, id))
                     {
+                        police.diagnostics.matched += 1;
                         return Ok(Some(boosted));
                     }
+                    police.diagnostics.matched += 1;
                     return Ok(Some(Match {
                         track: *track,
                         position: best.position.max(0.0),
@@ -3809,6 +3873,9 @@ impl Radio {
                     return Ok(Some(boosted));
                 }
                 return Ok(None);
+            }
+            if self.channel == Channel::Police {
+                police.diagnostics.verify_failed += 1;
             }
             // 短录音（<2 s）波形凑不满 1 s 的重叠，`police_waveform::verify` 必然失败，
             // 整个 2–3 秒的短警句会被丢掉。这里补一条谱域复核路径：候选票数够格、
@@ -5258,6 +5325,18 @@ impl Stream {
     /// Recognition attempts on non-silent audio since opening the stream.
     pub fn attempted_windows(&self) -> u64 {
         self.radio.attempted_windows
+    }
+
+    /// Where police windows are going: how many were asked, how many never
+    /// reached the waveform check, how many failed it, and how many landed.
+    /// Printed with the periodic diagnostics so a machine that recognises
+    /// nothing says why instead of just staying quiet.
+    pub fn police_diagnostics(&self) -> String {
+        self.radio
+            .police
+            .as_ref()
+            .map(|police| police.diagnostics.describe())
+            .unwrap_or_default()
     }
 
     /// Windows where the police extra verification ran past its 200 ms budget.
