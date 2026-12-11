@@ -222,6 +222,10 @@ pub struct Radio {
     last_runner_up_votes: usize,
     /// 这一窗是插在正常间隔中间的路人探测。弱命中不能改待确认。
     startup_probe: bool,
+    /// 路人未锁定时，上一次整库查询里「票够但覆盖不足」的最佳候选。接下来的
+    /// 125ms 额外探测只拿它做参考峰复核，不再整库重扫（上游 `StartupProvider`
+    /// 的独立线程在这里用「独立线程 + 便宜复核」达到同样效果）。
+    startup_seed: Option<Match>,
     /// A second police line whose own reference shows it is sounding too.
     partner: Option<Match>,
     /// Cues for the partner line, loaded when it is first adopted.
@@ -882,6 +886,7 @@ impl Radio {
             last_votes: 0,
             last_runner_up_votes: 0,
             startup_probe: false,
+            startup_seed: None,
             partner: None,
             partner_cached: None,
             media_gate: crate::media_balance::MediaStereoGate::default(),
@@ -1020,7 +1025,9 @@ impl Radio {
         // 单声道时 left/right 退化成 mid；立体声时是 views[1]/[2]。
         let left = views.get(1).copied().unwrap_or(input);
         let right = views.get(2).copied().unwrap_or(input);
-        let config = &self.library.config;
+        // 拷一份，避免后面 `npc_startup_verify(&mut self)` 与这里对库配置的
+        // 不可变借用冲突（配置只是小结构，拷一份可以忽略）。
+        let config = self.library.config.clone();
         let block = rate as usize / 8;
         let tail_samples = if self.channel == Channel::Police {
             ((self.police_tail() + 0.25) * f64::from(rate)).ceil() as usize
@@ -1083,6 +1090,32 @@ impl Radio {
                 .is_some_and(|locked| time - locked.observed_at <= coast);
             return Ok(());
         }
+        // 路人启动阶段的额外探测（每 125ms 一拍）只做便宜事：拿上一窗留下的
+        // 候选做参考峰复核，绝不再整库重扫——否则未锁定时会以 8× 频率重跑全库
+        // 搜索，正撞在场景加载最吃 CPU 的时刻。强命中即锁定，否则这一拍作废。
+        let mut startup_hit: Option<Match> = None;
+        if self.startup_probe && self.channel == Channel::Npc && self.locked.is_none() {
+            if let Some(seed) = self.startup_seed {
+                let predicted = seed.position_at(time);
+                if self.npc_startup_verify(&samples, seed.track, predicted) {
+                    startup_hit = Some(Match {
+                        track: seed.track,
+                        position: predicted,
+                        observed_at: time,
+                        waveform: true,
+                        alternate: false,
+                        continuation: false,
+                    });
+                    self.startup_seed = None;
+                }
+            }
+            if startup_hit.is_none() {
+                self.observe_media(time, None, left, right, rate);
+                return Ok(());
+            }
+            // 强命中按普通路径提交，避开 startup_locks 的票数门。
+            self.startup_probe = false;
+        }
         if self.channel == Channel::Police {
             let rate = config.rate;
             if let Some(police) = self.police.as_mut() {
@@ -1096,7 +1129,9 @@ impl Radio {
                 }
             }
         }
-        let matched = if self.channel == Channel::Music {
+        let matched = if let Some(hit) = startup_hit {
+            Some(hit)
+        } else if self.channel == Channel::Music {
             let tail = (1.5 * f64::from(config.rate)).round() as usize;
             let quick = if samples.len() > tail {
                 self.probe(&samples[samples.len() - tail..], time)?.found()
@@ -2723,6 +2758,10 @@ impl Radio {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
         let frame = HOP as f64 / f64::from(config.rate);
+        // 每次整库查询都重新评估启动种子；125ms 的额外探测只读它。
+        if self.channel == Channel::Npc && !self.startup_probe {
+            self.startup_seed = None;
+        }
         let mut query = BTreeMap::<u32, BTreeSet<i32>>::new();
         for shift in shifts {
             if *shift >= samples.len() {
@@ -2907,13 +2946,31 @@ impl Radio {
                         (duration - f64::from(recent_span.1) * frame).max(0.0)
                     },
                 };
+                let mut weak = false;
                 if !quality.accepted() {
                     // 首次锚定前允许用参考峰强确认绕开覆盖率门槛（上游
                     // `_match_quality` 的 reference_verification）。
-                    if !self.npc_startup_verify(samples, track, position) {
-                        continue;
+                    if self.npc_startup_verify(samples, track, position) {
+                        startup_strong.insert(track);
+                    } else {
+                        weak = true;
                     }
-                    startup_strong.insert(track);
+                }
+                if weak {
+                    // 票够、覆盖不足的候选留作「启动种子」，后面的 125ms 额外
+                    // 探测只对它做参考峰复核，不再整库重扫。文字共识不通过的
+                    // 变体不留（那是同音异字的错句）。
+                    if self.startup_seed.is_none() && self.npc_text_agrees(track)? {
+                        self.startup_seed = Some(Match {
+                            track,
+                            position,
+                            observed_at: time,
+                            waveform: false,
+                            alternate: false,
+                            continuation: false,
+                        });
+                    }
+                    continue;
                 }
             }
             // 同一 acoustic 源可能挂着多个「同音不同字」的变体：声学上认不出是哪
@@ -3400,6 +3457,7 @@ impl Radio {
 
     fn reset(&mut self) {
         self.startup_probe = false;
+        self.startup_seed = None;
         self.pending = None;
         self.locked = None;
         self.last_music_position = None;
