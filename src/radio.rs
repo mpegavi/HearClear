@@ -232,6 +232,13 @@ pub struct Radio {
     diag: WindowDiagnostics,
     /// 上一次周期报告时的计数，用来把日志印成增量。
     diag_reported: WindowDiagnostics,
+    /// 发现线程自己那一份计数。它跑在另一个 `Radio` 上，探了多少窗、票数最高
+    /// 到几只能随邮件回来；单独存一份，日志才能把「播放线程探了几窗」与
+    /// 「搜索线程探了几窗」分开印——混在一起时，搜索线程的 `windows` 会把
+    /// 播放线程的失败率盖掉，看上去像「一直在探、就是不出字」。
+    search_diag: WindowDiagnostics,
+    /// 上一次报告时的 `search_diag`。
+    search_reported: WindowDiagnostics,
     discovery: Option<Discovery>,
     /// One short reply predicted from the conversation catalog after a known line.
     bridge: Option<Bridge>,
@@ -272,6 +279,10 @@ pub struct Radio {
     probe_overruns: u32,
     /// 连续跳过的查询次数（自适应降频，见 `Stream::push_views`）。
     probe_skips: u32,
+    /// 这一窗只跑最便宜的那几条查询道。发现线程在「上一次全库查询比窗口还长」
+    /// 时打开它：宁可少开两道救援遍，也要让搜索频率跟得上采集。判据（票数门、
+    /// 波形复核）不变，变的只是这一窗花多少钱。
+    trim: bool,
 }
 
 /// A catalog-constrained reply played into the gap after a known line ends.
@@ -514,6 +525,15 @@ fn may_run_rescue(found: bool, locked: bool, overlap_density: f64, density: f64)
     !found && !locked && overlap_density > density
 }
 
+/// 上一次全库查询比窗口本身还长时，下一窗只跑便宜的那几条道。
+///
+/// 现场日志：一次查询 1.3–2.5 秒、窗口 250 毫秒，48 次提交里 41 次被更新的
+/// 窗口顶掉，7 次跑完又全部算超时。搜索频率掉到两秒一次时，靠「把每一窗挖到
+/// 底」补不回来——先把频率拉回窗口节奏，救援遍留给没超时的那些窗。
+fn trim_next(micros: u64, interval: f64) -> bool {
+    interval > 0.0 && micros as f64 / 1e6 > interval
+}
+
 /// 第二遍高密度查询能否顶掉第一遍的结果。
 ///
 /// 被更强的声音盖住时，第一遍按常规峰密度可能一条都对不上。第二遍把峰取得更密，
@@ -710,6 +730,8 @@ struct WindowDiagnostics {
     /// 最近一次查询的耗时，以及这一轮里的最大值。
     probe_micros_last: u64,
     probe_micros_max: u64,
+    /// 这一轮里因为上一次查询比窗口还长、只跑了便宜那几条道的窗数。
+    trimmed: u64,
 }
 
 impl WindowDiagnostics {
@@ -718,7 +740,7 @@ impl WindowDiagnostics {
     /// 也正是判断「是没在探、还是探了没过门」所必需的。
     fn describe(&self, channel: Channel) -> String {
         let common = format!(
-            "windows {} queries {} below_votes {} no_candidate {} matched {} probe_ms last {} max {} best (track {} with {} votes)",
+            "windows {} queries {} below_votes {} no_candidate {} matched {} probe_ms last {} max {} trimmed {} best (track {} with {} votes)",
             self.windows,
             self.queries,
             self.below_votes,
@@ -726,6 +748,7 @@ impl WindowDiagnostics {
             self.matched,
             self.probe_micros_last / 1000,
             self.probe_micros_max / 1000,
+            self.trimmed,
             self.best_track,
             self.best_votes
         );
@@ -774,6 +797,7 @@ impl WindowDiagnostics {
             consensus: delta(self.consensus, previous.consensus),
             witness: delta(self.witness, previous.witness),
             over_budget: delta(self.over_budget, previous.over_budget),
+            trimmed: delta(self.trimmed, previous.trimmed),
             sequence_hits: delta(self.sequence_hits, previous.sequence_hits),
             sequence_live: self.sequence_live,
             best_votes: self.best_votes,
@@ -800,6 +824,7 @@ impl WindowDiagnostics {
         self.consensus += other.consensus;
         self.witness += other.witness;
         self.over_budget += other.over_budget;
+        self.trimmed += other.trimmed;
         self.sequence_hits += other.sequence_hits;
         self.sequence_live = self.sequence_live.max(other.sequence_live);
         if other.best_votes > self.best_votes {
@@ -1218,6 +1243,8 @@ impl Radio {
             police,
             diag: WindowDiagnostics::default(),
             diag_reported: WindowDiagnostics::default(),
+            search_diag: WindowDiagnostics::default(),
+            search_reported: WindowDiagnostics::default(),
             discovery,
             bridge: None,
             bridged: false,
@@ -1238,6 +1265,7 @@ impl Radio {
             probe_cost: std::time::Duration::ZERO,
             probe_overruns: 0,
             probe_skips: 0,
+            trim: false,
         })
     }
 
@@ -1757,9 +1785,6 @@ impl Radio {
             self.observe_media(time, None, left, right, rate);
             return Ok(());
         }
-        // 有波形库时，警频候选的寿命由 0.75 秒的复核窗口决定。
-        // 不能再套用「两倍间隔没再中一次就丢掉」，那会把还在复核期内的候选清掉。
-        let police_holds = self.channel == Channel::Police && self.waveform_ready();
         let config = &self.library.config;
         let coast = if self.channel == Channel::Music {
             self.music_coast()
@@ -1917,13 +1942,23 @@ impl Radio {
                 return Ok(());
             }
             self.pending = Some((matched, count));
-        } else if !police_holds
-            && (self.channel == Channel::Music
-                || self
-                    .pending
-                    .is_some_and(|(old, _)| time - old.observed_at > config.interval * 2.1))
-        {
-            self.pending = None;
+        } else {
+            // 待确认的候选必须自己过期，跟有没有波形库无关。这一支原来只看
+            // 「没有波形库」，警频一装上 DCT 库就整段跳过，候选只能靠
+            // `police_pending_gate` 清；而那道门只在这一窗**跑完整库查询之后**
+            // 才走得到——预算 Hold、搜索还没回来、`masked` 早退时都绕过它。
+            // 现场日志里就是整窗 `windows 0` 一刻钟：每一拍都先去核一条早已
+            // 过期的录音，`probe_pass` 一次都没跑，屏幕上什么都不出。
+            let span = if self.channel == Channel::Police {
+                POLICE_PENDING_SECONDS
+            } else {
+                config.interval * 2.1
+            };
+            if self.channel == Channel::Music
+                || self.pending.is_some_and(|(old, _)| time - old.observed_at > span)
+            {
+                self.pending = None;
+            }
         }
         self.continuing = self.channel != Channel::Music
             && self
@@ -2260,7 +2295,12 @@ impl Mailbox {
         if now < published.time {
             return Polled::default();
         }
-        let expired = now - published.time > fresh;
+        // 结论的寿命必须把搜索自己花掉的时间算进去。这个库上一次全库查询要
+        // 1.3–2.5 秒，而窗口只有 250 毫秒：按「证据新鲜度」卡的话，每一份
+        // 结果落地时都已经过期。现场日志正是这样——48 次提交、7 次跑完、
+        // 7 次全部算超时，提案一次都到不了播放线程。慢是我们自己慢，不是
+        // 那段声音已经走了，所以允许的延迟＝证据寿命＋这次搜索的耗时。
+        let expired = now - published.time > fresh + published.micros as f64 / 1e6;
         let published = state.result.take().expect("结果刚看过");
         if expired {
             state.stale += 1;
@@ -2445,7 +2485,13 @@ impl Drop for Discovery {
 }
 
 fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
+    // 上一份搜索是否超了窗口。第一份总是全量跑：还没有观测，不能先假设慢。
+    let mut trim = false;
     while let Some(job) = mailbox.wait_job() {
+        searcher.trim = trim;
+        if trim {
+            searcher.diag.trimmed += 1;
+        }
         let started = std::time::Instant::now();
         let found = searcher.discover(&job.samples, job.time);
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -2475,6 +2521,7 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
             diagnostics,
             micros,
         });
+        trim = trim_next(micros, searcher.library.config.interval);
     }
 }
 
@@ -2835,7 +2882,7 @@ impl Radio {
             .map(|discovery| discovery.poll(time, proposal_ttl))
             .unwrap_or_default();
         if let Some(diagnostics) = &polled.diagnostics {
-            self.diag.merge(diagnostics);
+            self.search_diag.merge(diagnostics);
         }
         if let Some(seed) = polled.proposal {
             let started = std::time::Instant::now();
@@ -3296,7 +3343,10 @@ impl Radio {
         // 上游的救援顺序：原始道落空之后，才补「另外两个相位 + 增强抽取」这一遍
         // （`target_fingerprint.py:640` `_mono_evidence`）。这一遍是警频唯一会带上
         // 增强查询道的地方，常见路径因此只付原始道的钱。
-        if self.channel == Channel::Police && raw.is_none() {
+        // 上一次全库查询比窗口还长时，这一窗不再开这一遍。另外两个相位加上
+        // 增强抽取是整窗里最贵的一半，而「跟上采集频率」比「把这一窗挖到底」
+        // 更要紧：挖不完的窗永远停在原地，票数一样长不出来。
+        if self.channel == Channel::Police && raw.is_none() && !self.trim {
             let extra = [HOP / 4, HOP * 3 / 4];
             if let Some(found) = self.probe_pass(
                 samples,
@@ -3348,12 +3398,14 @@ impl Radio {
         // 把峰取密一档再查一次。
         // `found.is_some()` 在这里恒为假（上面已经返回过了），
         // 仍然照实传进去，让闸门的四个条件都写在同一处、可以单独测。
-        if !may_run_rescue(
-            found.is_some(),
-            self.locked.is_some(),
-            config.overlap_density,
-            config.density,
-        ) {
+        if self.trim
+            || !may_run_rescue(
+                found.is_some(),
+                self.locked.is_some(),
+                config.overlap_density,
+                config.density,
+            )
+        {
             return Ok(found);
         }
         let rescue = self.probe_pass(
@@ -5094,6 +5146,50 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_search_keeps_its_result_alive_for_exactly_its_own_duration() {
+        // 现场日志：一次全库查询 1.3–2.5 秒、窗口 250 毫秒，48 次提交里 7 次
+        // 跑完，7 份结论全部被算超时——提案一次都没到播放线程。
+        // 慢的是搜索自己，不是那段声音已经走了，所以允许的延迟必须把搜索
+        // 耗时加进去；否则越慢越丢，越丢越不出字。这里把两种耗时放在一起比。
+        let hit = Match {
+            track: 7,
+            position: 1.5,
+            observed_at: 10.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let mailbox = Mailbox::new();
+        mailbox.submit(vec![1.0], 10.0, 0.0, 0.0);
+        let job = mailbox.wait_job().expect("window");
+        let mut slow = published(job.generation, 10.0, Some(hit), None);
+        slow.micros = 2_000_000;
+        mailbox.publish(slow);
+        let polled = mailbox.poll(12.0, PROPOSAL_TTL);
+        assert!(polled.proposal.is_some(), "算了两秒的结论不该被当成过期");
+        assert_eq!(mailbox.lock().stale, 0);
+
+        // 同样的延迟，但这次搜索只花了几十毫秒：结论是真的过期了。
+        let mailbox = Mailbox::new();
+        mailbox.submit(vec![1.0], 10.0, 0.0, 0.0);
+        let job = mailbox.wait_job().expect("window");
+        mailbox.publish(published(job.generation, 10.0, Some(hit), None));
+        let polled = mailbox.poll(12.0, PROPOSAL_TTL);
+        assert!(polled.proposal.is_none());
+        assert_eq!(mailbox.lock().stale, 1);
+    }
+
+    #[test]
+    fn a_search_slower_than_the_window_trims_the_next_one() {
+        // 窗口 250 毫秒、搜索 2 秒时，下一窗只跑便宜的那几条道。
+        assert!(trim_next(2_000_000, 0.25));
+        // 跟得上就不收：救援遍正是「整窗落空」时要用的那一条。
+        assert!(!trim_next(40_000, 0.25));
+        // 间隔没配好时不参与判断，避免除零式的误判。
+        assert!(!trim_next(2_000_000, 0.0));
+    }
+
+    #[test]
     fn discovery_skips_bursts_and_too_short_windows_and_counts_the_drops() {
         // 窗口比一次整库搜索来得快时，每窗都提交只会不断替换待处理作业、
         // 让搜索一次都跑不起来（上游 DiscoveryWorker 的 minimum_interval）。
@@ -5979,12 +6075,32 @@ impl Stream {
             };
             text.push_str(&format!(" mode {mode}"));
         }
+        if self.radio.discovery.is_some() {
+            // 搜索线程那一半单独印：它探的窗数和播放线程的失败率是两件事，
+            // 混在一行里会把「主线程一个候选都没收到」读成「一直在探、就是
+            // 不出字」。只留能判断瓶颈的几项，不印整份。
+            let search = self.radio.search_diag.clone();
+            let delta = search.since(&self.radio.search_reported);
+            self.radio.search_reported = search;
+            text.push_str(&format!(
+                " | search windows {} queries {} below_votes {} no_candidate {} matched {} trimmed {}",
+                delta.windows,
+                delta.queries,
+                delta.below_votes,
+                delta.no_candidate,
+                delta.matched,
+                delta.trimmed
+            ));
+        }
         if let Some(discovery) = &self.radio.discovery {
             text.push_str(&discovery.detail(true));
         }
         self.radio.diag.probe_micros_max = 0;
         self.radio.diag.probe_micros_last = 0;
         self.radio.diag.sample = None;
+        self.radio.search_diag.probe_micros_max = 0;
+        self.radio.search_diag.probe_micros_last = 0;
+        self.radio.search_diag.sample = None;
         if let Some(police) = self.radio.police.as_mut() {
             police.diagnostics.probe_micros_max = 0;
             police.diagnostics.probe_micros_last = 0;

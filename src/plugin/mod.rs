@@ -733,12 +733,37 @@ fn match_audio(
             }
         }
         if now >= report_at {
-            let detail = stream.take_diagnostics();
+            let mut detail = stream.take_diagnostics();
+            if channel == Channel::Police {
+                // 计数只能说明「探了多少」，说不清「屏幕上写的是什么」。
+                // 用户报「卡片内容不对 / 条数漏」时，唯一能核对的就是卡片本身：
+                // 把它按行打进同一行日志，事后可以和音频里真正说过的话对齐。
+                let card = shared.lock().ok().and_then(|hud| hud.police.clone());
+                detail.push_str(&card_summary(card.as_ref()));
+            }
             stats.report(log, channel, stream.attempted_windows(), &detail);
             report_at = now + Duration::from_secs(12);
         }
     }
     Ok(true)
+}
+
+/// 警情卡这一刻写着什么：标题加每一行的正文。
+///
+/// 只为排查「卡片内容不对」而存在，进日志不进界面，所以只取文本、不带样式与
+/// 条目种类。空卡片写成 `card none`，这样日志里能分清「卡没出」和「卡是空的」。
+fn card_summary(card: Option<&PoliceCard>) -> String {
+    let Some(card) = card else {
+        return " card none".to_string();
+    };
+    let mut text = format!(" card {}s", card.heading_age.unwrap_or(0));
+    text.push_str(" | ");
+    text.push_str(&card.heading);
+    for field in &card.fields {
+        text.push_str(" | ");
+        text.push_str(field.value.trim());
+    }
+    text
 }
 
 #[derive(Clone, Default, PartialEq)]
