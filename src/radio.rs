@@ -641,6 +641,9 @@ struct Police {
     #[cfg(windows)]
     feed_onset: f64,
     notices: Vec<String>,
+    /// 上游 `tracker.early`：参考偏短的警句第一次出现时窗口 PCM 还不够对齐，
+    /// 先记一笔，等够长的窗口到了再复核一次。
+    early: Vec<EarlyRetry>,
     waveform_error_reported: bool,
     spectral_error_reported: bool,
     catalog_error_reported: bool,
@@ -736,6 +739,7 @@ impl Police {
             #[cfg(windows)]
             feed_onset: 0.0,
             notices,
+            early: Vec::new(),
             waveform_error_reported: false,
             spectral_error_reported: false,
             catalog_error_reported: false,
@@ -767,6 +771,71 @@ impl Police {
 /// police bank (same filtered domain as `police_waveform::verify`), rows/durations
 /// from the library, and hash rarity from a per-window count map already built by
 /// `probe_pass` (so no extra posting scans).
+/// 上游 `tracker.early` 的一条：near-short 参考、位置偏前、待够长的窗口复核。
+struct EarlyRetry {
+    track: i64,
+    position: f64,
+    stamp: f64,
+    due: f64,
+    expires: f64,
+    votes: usize,
+}
+
+const EARLY_TTL: f64 = 0.75;
+const EARLY_LIMIT: usize = 24;
+
+/// 对齐至少需要的参考秒数 = 上游 `minimum_overlap(1.25) + 2*tolerance(0.075)`。
+fn early_minimum_overlap() -> f64 {
+    1.25 + 2.0 * 0.075
+}
+
+/// 取出这一窗到期（`due <= time`）的复核项，位置按经过的时间推进；顺手丢掉过期的。
+fn early_due(early: &mut Vec<EarlyRetry>, time: f64) -> Vec<(usize, i64, f64)> {
+    early.retain(|entry| entry.expires >= time);
+    let mut due = Vec::new();
+    early.retain(|entry| {
+        if entry.due <= time {
+            due.push((entry.votes, entry.track, entry.position + (time - entry.stamp)));
+            false
+        } else {
+            true
+        }
+    });
+    due
+}
+
+/// 记一笔待复核项。位置已经 >= `early_minimum_overlap()`（够长）或要等超过 ttl 的不记；
+/// 同一条录音、位置相差在 `track_error` 内的只留一条。
+fn early_queue(
+    early: &mut Vec<EarlyRetry>,
+    track: i64,
+    position: f64,
+    votes: usize,
+    time: f64,
+    track_error: f64,
+) {
+    let wait = early_minimum_overlap() - position;
+    if !(wait > 0.0 && wait <= EARLY_TTL) {
+        return;
+    }
+    if early
+        .iter()
+        .any(|entry| entry.track == track && (entry.position - position).abs() < track_error)
+    {
+        return;
+    }
+    early.push(EarlyRetry {
+        track,
+        position,
+        stamp: time,
+        due: time + wait,
+        expires: time + EARLY_TTL,
+        votes,
+    });
+    early.sort_by(|a, b| b.votes.cmp(&a.votes));
+    early.truncate(EARLY_LIMIT);
+}
+
 struct PoliceSource<'a> {
     library: &'a mut Library,
     bank: &'a mut Bank,
@@ -1005,7 +1074,11 @@ impl Radio {
             return Ok(());
         };
         let boundary = locked.observed_at - locked.position + track.duration;
-        if time < boundary || time - boundary > 3.4 || time - locked.observed_at > 2.6 {
+        // 与上游 `conversation_completion.py:137` 的桥接门对齐：
+        //   `now < boundary or now - boundary > 4 or now - anchor > coast + .6`
+        // 其中 coast = 2.0 → 2.6 s。上一句结束后 4 s 内、且距上一次观测不超过
+        // 2.6 s，才允许把下一句作为「补全」接上。
+        if time < boundary || time - boundary > 4.0 || time - locked.observed_at > 2.6 {
             return Ok(());
         }
         if self
@@ -2588,7 +2661,18 @@ impl Radio {
             return None;
         }
         let density = self.library.config.density;
-        let hashes = self.analyzer.hashes(&residual, density);
+        // 上游 `police_residual._add(residual, lib.raw, (0, HOP//2))`：残差用两个
+        // 相位各提一次峰，相位差半跳能补回另一组时频点（与 `probe_pass` 对查询窗
+        // 做的两相位一致），共同去重后当候选来源。
+        let mut union: std::collections::HashSet<(i32, u32)> =
+            self.analyzer.hashes(&residual, density).into_iter().collect();
+        if residual.len() > crate::fingerprint::HOP {
+            union.extend(
+                self.analyzer
+                    .hashes(&residual[crate::fingerprint::HOP / 2..], density),
+            );
+        }
+        let hashes: Vec<(i32, u32)> = union.into_iter().collect();
         if hashes.is_empty() {
             return None;
         }
@@ -3141,9 +3225,18 @@ impl Radio {
             let bank = police.bank.as_mut().expect("Waveform bank is present");
             let query = waveform.get_or_init(|| police_waveform::filter(waveform_samples));
             let mut verified = Vec::new();
-            for &(count, candidate, _, position) in &candidates {
+            // A：把这一窗到期的「二次复核」候选并进候选池（上游 tracker.early）。
+            let mut pool: Vec<(usize, i64, f64)> = candidates
+                .iter()
+                .map(|&(count, track, _, position)| (count, track, position))
+                .collect();
+            pool.extend(early_due(&mut police.early, time));
+            let earliest = early_minimum_overlap();
+            for (count, candidate, position) in pool {
                 if count < verify_votes {
-                    break;
+                    // 候选按票数降序，后面的都不够票；但 pool 末尾还可能有复核项，
+                    // 所以跳过而不是 break。
+                    continue;
                 }
                 let info = &self.library.tracks[&candidate];
                 match bank.reference(candidate, info.duration) {
@@ -3173,6 +3266,20 @@ impl Radio {
                                 }
                             }
                             verified.push((count, candidate, chosen));
+                        } else if police_waveform::short_reference(reference.len()) {
+                            // 参考偏短、这一窗取到的 PCM 还不足以做整段对齐：记一笔，
+                            // 等够长的窗口按推进后的位置再复核一次（上游 tracker.early）。
+                            let seconds = reference.len() as f64 / police_waveform::RATE as f64;
+                            if seconds >= earliest && seconds <= 2.0 {
+                                early_queue(
+                                    &mut police.early,
+                                    candidate,
+                                    position,
+                                    count,
+                                    time,
+                                    config.track_error,
+                                );
+                            }
                         }
                     }
                     Err(error) if !police.waveform_error_reported => {
@@ -3588,6 +3695,7 @@ impl Radio {
             if let Some(detector) = &mut police.reset_audio {
                 detector.reset();
             }
+            police.early.clear();
         }
     }
 }
@@ -3739,6 +3847,34 @@ mod tests {
         assert_eq!(music_warmup(1.5, 2.0), 2.0);
         // A pack that already warms up sooner keeps its own value.
         assert_eq!(music_warmup(0.8, 0.5), 0.8);
+    }
+
+    #[test]
+    fn an_early_retry_waits_for_enough_audio_then_advances_its_position() {
+        let mut early = Vec::new();
+        // 位置 1.0s 首次出现，对齐至少需要 1.4s 参考 → 0.4s 后再复核。
+        early_queue(&mut early, 7, 1.0, 8, 100.0, 0.24);
+        assert_eq!(early.len(), 1);
+        assert!((early[0].due - 100.4).abs() < 1e-9);
+        // 还没到点：没有 due，条目留着。
+        assert!(early_due(&mut early, 100.2).is_empty());
+        assert_eq!(early.len(), 1);
+        // 到点了：位置按经过的时间推进（1.0 + 0.4 = 1.4），条目取出后清空。
+        let due = early_due(&mut early, 100.4);
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].0, due[0].1), (8, 7));
+        assert!((due[0].2 - 1.4).abs() < 1e-9);
+        assert!(early.is_empty());
+        // 位置已经够长（>= 1.4s）：不排队。
+        early_queue(&mut early, 8, 1.5, 8, 100.0, 0.24);
+        assert!(early.is_empty());
+        // 要等超过 ttl（0.9s > 0.75s）：不排队。
+        early_queue(&mut early, 9, 0.5, 8, 100.0, 0.24);
+        assert!(early.is_empty());
+        // 同轨、位置在 track_error 内：只留一条。
+        early_queue(&mut early, 7, 1.0, 8, 100.0, 0.24);
+        early_queue(&mut early, 7, 1.05, 8, 100.1, 0.24);
+        assert_eq!(early.len(), 1);
     }
 
     #[test]
