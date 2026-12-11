@@ -52,7 +52,10 @@ struct Complex {
 }
 
 impl Complex {
-    const ZERO: Self = Self { real: 0.0, imaginary: 0.0 };
+    const ZERO: Self = Self {
+        real: 0.0,
+        imaginary: 0.0,
+    };
 
     fn new(real: f64, imaginary: f64) -> Self {
         Self { real, imaginary }
@@ -138,7 +141,13 @@ impl Extractor {
         let hann = std::array::from_fn(|index| {
             0.5 - 0.5 * (2.0 * PI * (index + 1) as f64 / (FFT + 1) as f64).cos()
         });
-        Self { pcm: [0.0; FFT], hann, frames: VecDeque::new(), seen: 0, next: 0 }
+        Self {
+            pcm: [0.0; FFT],
+            hann,
+            frames: VecDeque::new(),
+            seen: 0,
+            next: 0,
+        }
     }
 
     /// 已经吃进去多少样本。会话用它换算「当前位置」。
@@ -187,13 +196,22 @@ impl Extractor {
         let mut choices: Vec<Peak> = Vec::new();
         if largest > 1e-14 {
             for bin in 9..185 {
-                if power[bin] >= power[bin - 1] && power[bin] > power[bin + 1] && power[bin] >= largest * 0.015 {
-                    choices.push(Peak { frequency: bin as u16, power: power[bin] });
+                if power[bin] >= power[bin - 1]
+                    && power[bin] > power[bin + 1]
+                    && power[bin] >= largest * 0.015
+                {
+                    choices.push(Peak {
+                        frequency: bin as u16,
+                        power: power[bin],
+                    });
                 }
             }
         }
         choices.sort_by(|a, b| {
-            b.power.partial_cmp(&a.power).unwrap_or(std::cmp::Ordering::Equal).then(a.frequency.cmp(&b.frequency))
+            b.power
+                .partial_cmp(&a.power)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.frequency.cmp(&b.frequency))
         });
         let mut peaks: Vec<Peak> = Vec::new();
         for peak in choices {
@@ -207,7 +225,10 @@ impl Extractor {
                 break;
             }
         }
-        Frame { number: self.next / HOP as i64, peaks }
+        Frame {
+            number: self.next / HOP as i64,
+            peaks,
+        }
     }
 
     fn emit<F: FnMut(Fingerprint)>(&mut self, sink: &mut F) {
@@ -217,7 +238,10 @@ impl Extractor {
             }
             let start = self.frames.len() - high - 1;
             let first = self.frames[start].clone();
-            let mut best = Peak { frequency: 0, power: 0.0 };
+            let mut best = Peak {
+                frequency: 0,
+                power: 0.0,
+            };
             let mut target: i64 = -1;
             for delta in low..=high {
                 for peak in &self.frames[start + delta].peaks {
@@ -239,7 +263,11 @@ impl Extractor {
                 let hash = (u32::from(peak.frequency) << 16)
                     | (u32::from(best.frequency) << 8)
                     | u32::try_from(target - first.number).unwrap_or(0);
-                sink(Fingerprint { hash, anchor: first.number, end: target });
+                sink(Fingerprint {
+                    hash,
+                    anchor: first.number,
+                    end: target,
+                });
             }
         }
         if self.frames.len() > MAX_PAIR {
@@ -257,7 +285,10 @@ mod tests {
         (0..count)
             .map(|index| {
                 let time = index as f64 / f64::from(rate);
-                let value: f64 = frequencies.iter().map(|hz| (2.0 * PI * hz * time).sin()).sum();
+                let value: f64 = frequencies
+                    .iter()
+                    .map(|hz| (2.0 * PI * hz * time).sin())
+                    .sum();
                 (value / frequencies.len() as f64 * 0.5) as f32
             })
             .collect()
@@ -270,8 +301,18 @@ mod tests {
         let mut prints = Vec::new();
         extractor.push(&samples, |print| prints.push(print));
         assert!(!prints.is_empty(), "稳定音调必须有指纹");
-        assert!(prints.iter().all(|print| print.anchor >= 0 && print.end >= print.anchor), "锚点与终点必须单调");
-        assert!(prints.iter().all(|print| print.end - print.anchor <= MAX_PAIR as i64), "配对不跨过窗口");
+        assert!(
+            prints
+                .iter()
+                .all(|print| print.anchor >= 0 && print.end >= print.anchor),
+            "锚点与终点必须单调"
+        );
+        assert!(
+            prints
+                .iter()
+                .all(|print| print.end - print.anchor <= MAX_PAIR as i64),
+            "配对不跨过窗口"
+        );
         // 两条带各自按锚点前进，但第二带要等 `frames.len() > MAX_PAIR` 才开张，
         // 所以整体序列是交错的；能保证的是「每个锚点第一次出现的顺序不倒退」。
         let mut seen = std::collections::BTreeSet::new();
@@ -280,7 +321,10 @@ mod tests {
             .map(|print| print.anchor)
             .filter(|anchor| seen.insert(*anchor))
             .collect();
-        assert!(firsts.windows(2).all(|pair| pair[0] <= pair[1]), "锚点首次出现必须递增");
+        assert!(
+            firsts.windows(2).all(|pair| pair[0] <= pair[1]),
+            "锚点首次出现必须递增"
+        );
         assert!(extractor.seen() as usize >= samples.len(), "样本全部吃过");
     }
 
@@ -330,7 +374,9 @@ mod oracle {
     /// `hash anchor` 两份文本，交给外部脚本与上游 dylib 的索引逐行 diff。
     #[test]
     fn dump_for_oracle() {
-        let Ok(path) = std::env::var("ORACLE_PCM") else { return };
+        let Ok(path) = std::env::var("ORACLE_PCM") else {
+            return;
+        };
         let bytes = std::fs::read(&path).expect("pcm");
         let samples: Vec<f32> = bytes
             .chunks_exact(4)
@@ -338,8 +384,13 @@ mod oracle {
             .collect();
         let mut extractor = Extractor::new();
         let mut lines = Vec::new();
-        extractor.push(&samples, |print| lines.push(format!("{} {}", print.hash, print.anchor)));
-        std::fs::write(std::env::var("ORACLE_OUT").unwrap_or_else(|_| "/tmp/ours.txt".into()), lines.join("\n") + "\n")
-            .expect("write");
+        extractor.push(&samples, |print| {
+            lines.push(format!("{} {}", print.hash, print.anchor))
+        });
+        std::fs::write(
+            std::env::var("ORACLE_OUT").unwrap_or_else(|_| "/tmp/ours.txt".into()),
+            lines.join("\n") + "\n",
+        )
+        .expect("write");
     }
 }

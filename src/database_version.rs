@@ -155,7 +155,9 @@ pub fn unmanaged_pack(root: &Path, channel: Channel) -> Result<Option<PathBuf>> 
             .into_iter()
             .flatten()
             .any(|row| {
-                row["id"].as_str().is_some_and(|id| carries_channel(id, channel))
+                row["id"]
+                    .as_str()
+                    .is_some_and(|id| carries_channel(id, channel))
                     && row["enabled"].as_bool().unwrap_or(true)
                     && row["database"]
                         .as_str()
@@ -203,7 +205,8 @@ mod tests {
     use super::*;
 
     fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("hearclear-pack-{name}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("hearclear-pack-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
@@ -215,9 +218,7 @@ mod tests {
         fs::write(pack.join(database), b"sqlite").unwrap();
         fs::write(
             pack.join("resources.json"),
-            format!(
-                r#"{{"version":1,"resources":[{{"id":"{id}","database":"{database}"}}]}}"#
-            ),
+            format!(r#"{{"version":1,"resources":[{{"id":"{id}","database":"{database}"}}]}}"#),
         )
         .unwrap();
     }
@@ -228,7 +229,10 @@ mod tests {
         write_pack(&root, "police_unified", "police/unified.tracks.sqlite");
         let found = unmanaged_pack(&root, Channel::Police).unwrap();
         assert_eq!(found, Some(root.join("police-db")));
-        assert_eq!(installed_version(&root, Channel::Police).unwrap(), Some(BUNDLED_VERSION));
+        assert_eq!(
+            installed_version(&root, Channel::Police).unwrap(),
+            Some(BUNDLED_VERSION)
+        );
         // A pack that carries police is not a pack that carries NPC lines.
         assert!(unmanaged_pack(&root, Channel::Npc).unwrap().is_none());
         let _ = fs::remove_dir_all(root);

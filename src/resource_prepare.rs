@@ -156,12 +156,7 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
     Ok(())
 }
 
-fn rebuild_indexes(
-    root: &Path,
-    blob: &Path,
-    prefix: &str,
-    cancel: &AtomicBool,
-) -> Result<()> {
+fn rebuild_indexes(root: &Path, blob: &Path, prefix: &str, cancel: &AtomicBool) -> Result<()> {
     let meta: CandidateMeta = read_json(&root.join(format!("{prefix}{}", POSTINGS[3])))?;
     let offsets = Npy::open(&root.join(format!("{prefix}{}", POSTINGS[1])), &[4])?;
     let len = usize::try_from(offsets.len)?;

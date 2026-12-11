@@ -121,10 +121,14 @@ mod tests {
     fn catalog() -> Table {
         let mut map: HashMap<u32, Vec<(u32, i64)>> = HashMap::new();
         for anchor in 0..40i64 {
-            map.entry(1000 + anchor as u32).or_default().push((0, anchor));
+            map.entry(1000 + anchor as u32)
+                .or_default()
+                .push((0, anchor));
         }
         for anchor in 100..140i64 {
-            map.entry(2000 + (anchor - 100) as u32).or_default().push((1, anchor));
+            map.entry(2000 + (anchor - 100) as u32)
+                .or_default()
+                .push((1, anchor));
         }
         Table(map)
     }
@@ -136,7 +140,9 @@ mod tests {
         let mut session = StreamSession::new(2.35, 0.6, 1_000_000);
         // 喂假指纹：直接构造等价于「轨道 0 在 0..8 帧各命中一条不同哈希」的输入。
         for anchor in 0..8i64 {
-            session.votes.add(0, anchor, anchor, anchor, 1000 + anchor as u32);
+            session
+                .votes
+                .add(0, anchor, anchor, anchor, 1000 + anchor as u32);
         }
         session.frame = 8;
         session.votes.advance(8);
@@ -174,7 +180,9 @@ mod tests {
     fn the_same_evidence_is_not_nominated_twice() {
         let mut session = StreamSession::new(2.35, 0.6, 1_000_000);
         for anchor in 0..8i64 {
-            session.votes.add(0, anchor, anchor, anchor, 1000 + anchor as u32);
+            session
+                .votes
+                .add(0, anchor, anchor, anchor, 1000 + anchor as u32);
         }
         session.frame = 8;
         session.votes.advance(8);

@@ -148,6 +148,13 @@ impl HudPanel {
             13
         };
         let font_size = (font_size.round() as i32).clamp(min_font, 144);
+        // 警情卡整张卡片的尺寸都从 `font_size` 派生（标题、标签、行距、内边距、
+        // 边框），所以「正文字号」只需要在这里乘一个比例，其余会一起跟着变。
+        let font_size = if module == Module::PoliceStatus {
+            (font_size * i32::from(styles.police_card_scale()) / 100).clamp(min_font, 220)
+        } else {
+            font_size
+        };
         let prefix_size = block
             .paint
             .prefix_size
@@ -256,8 +263,10 @@ impl HudPanel {
         } else if module == Module::PoliceRadio && recent_police {
             panel_width = panel_width.max(font_size * 12);
             let rows = i32::from(styles.recent_police_lines()).max(2);
+            // 每行实际占 `4/3 font_size`，再加上下留白；上限给到 52% 屏幕，
+            // 否则「设置 6 条」会被屏幕高度提前截断（窗口自己也会按内容量体）。
             panel_height =
-                panel_height.max((font_size * (3 * rows / 2 + 2)).min(height * 38 / 100));
+                panel_height.max((font_size * (3 * rows / 2 + 2)).min(height * 52 / 100));
         } else if module == Module::PoliceStatus {
             panel_width = panel_width.max(font_size * 8);
         } else if block.text_size.is_some() {

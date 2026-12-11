@@ -63,7 +63,10 @@ pub struct RollingVotes {
 impl RollingVotes {
     /// `window_frames` 与 `fresh_frames` 都以 hop 帧为单位（hop = 256 样本）。
     pub fn new(window_frames: i64, fresh_frames: i64, budget: usize) -> Self {
-        assert!(window_frames > 0 && fresh_frames >= 0 && budget > 0, "invalid rolling window or capacity");
+        assert!(
+            window_frames > 0 && fresh_frames >= 0 && budget > 0,
+            "invalid rolling window or capacity"
+        );
         Self {
             cells: HashMap::new(),
             by_anchor: BTreeMap::new(),
@@ -99,7 +102,10 @@ impl RollingVotes {
 
     /// 时钟只能前进；倒退说明音频断流，必须先 `reset`。
     pub fn advance(&mut self, now_frame: i64) {
-        assert!(now_frame >= self.now && now_frame <= MAX_FRAME, "discontinuous rolling clock; reset required");
+        assert!(
+            now_frame >= self.now && now_frame <= MAX_FRAME,
+            "discontinuous rolling clock; reset required"
+        );
         self.now = now_frame;
         let horizon = now_frame - self.window;
         while let Some((&anchor, _)) = self.by_anchor.iter().next() {
@@ -123,8 +129,19 @@ impl RollingVotes {
 
     /// 记一条匹配。`reference_anchor` 是参考侧帧号（相对该录音起点），
     /// `query_anchor` 是查询侧帧号（相对会话起点），`offset = reference - query`。
-    pub fn add(&mut self, track: u32, reference_anchor: i64, query_anchor: i64, query_end: i64, hash: u32) {
-        if reference_anchor < 0 || query_anchor < 0 || query_end < query_anchor || query_end > MAX_FRAME {
+    pub fn add(
+        &mut self,
+        track: u32,
+        reference_anchor: i64,
+        query_anchor: i64,
+        query_end: i64,
+        hash: u32,
+    ) {
+        if reference_anchor < 0
+            || query_anchor < 0
+            || query_end < query_anchor
+            || query_end > MAX_FRAME
+        {
             return;
         }
         if query_anchor < self.now - self.window {
@@ -134,10 +151,20 @@ impl RollingVotes {
             self.dropped_anchor = self.dropped_anchor.max(query_anchor);
             return;
         }
-        let key = Key { track, offset: reference_anchor - query_anchor };
-        let landmark = Landmark { hash, anchor: query_anchor, end: query_end };
+        let key = Key {
+            track,
+            offset: reference_anchor - query_anchor,
+        };
+        let landmark = Landmark {
+            hash,
+            anchor: query_anchor,
+            end: query_end,
+        };
         self.cells.entry(key).or_default().push(landmark);
-        self.by_anchor.entry(query_anchor).or_default().push((key, landmark));
+        self.by_anchor
+            .entry(query_anchor)
+            .or_default()
+            .push((key, landmark));
         self.size += 1;
     }
 
@@ -146,11 +173,20 @@ impl RollingVotes {
     }
 
     /// `valid(track, offset_frames)` 用来按库/范围预筛（上游 `top_if`）。
-    pub fn top_if<F>(&self, now_frame: i64, min_votes: u32, max_candidates: usize, valid: F) -> Vec<Rank>
+    pub fn top_if<F>(
+        &self,
+        now_frame: i64,
+        min_votes: u32,
+        max_candidates: usize,
+        valid: F,
+    ) -> Vec<Rank>
     where
         F: Fn(u32, i64) -> bool,
     {
-        assert!(now_frame == self.now && min_votes > 0, "advance to query time before ranking");
+        assert!(
+            now_frame == self.now && min_votes > 0,
+            "advance to query time before ranking"
+        );
         if !self.complete() || max_candidates == 0 {
             return Vec::new();
         }
@@ -163,13 +199,22 @@ impl RollingVotes {
         };
         for &key in self.cells.keys() {
             let Key { track, offset } = key;
-            let left = Key { track, offset: offset - 1 };
-            let right = Key { track, offset: offset + 1 };
+            let left = Key {
+                track,
+                offset: offset - 1,
+            };
+            let right = Key {
+                track,
+                offset: offset + 1,
+            };
             let upper = count(left) as u64 + count(key) as u64 + count(right) as u64;
             submit(key, [Some(left), Some(key), Some(right)], upper);
             // 只有中心右侧为空时才需要用 d+2 撑一个以 d+1 为中心的三连。
             if !self.cells.contains_key(&right) {
-                let far = Key { track, offset: offset + 2 };
+                let far = Key {
+                    track,
+                    offset: offset + 2,
+                };
                 if self.cells.contains_key(&far) {
                     let upper = count(key) as u64 + count(far) as u64;
                     submit(right, [Some(key), None, Some(far)], upper);
@@ -185,7 +230,9 @@ impl RollingVotes {
         let mut leaders: BTreeSet<(u32, u32)> = BTreeSet::new();
 
         for (key, bins, upper) in centers {
-            if leaders.len() == max_candidates && upper < u64::from(leaders.iter().next().map_or(0, |&(n, _)| n)) {
+            if leaders.len() == max_candidates
+                && upper < u64::from(leaders.iter().next().map_or(0, |&(n, _)| n))
+            {
                 break;
             }
             landmarks.clear();
@@ -252,9 +299,9 @@ impl RollingVotes {
         // 同轨 4 帧内的邻近 offset 是同一个声源的抖动，只留最强的那个。
         let mut result: Vec<Rank> = Vec::new();
         for rank in good {
-            let duplicate = result
-                .iter()
-                .any(|old| old.track == rank.track && (old.offset_frames - rank.offset_frames).abs() <= 4);
+            let duplicate = result.iter().any(|old| {
+                old.track == rank.track && (old.offset_frames - rank.offset_frames).abs() <= 4
+            });
             if !duplicate {
                 result.push(rank);
             }
@@ -298,10 +345,22 @@ mod tests {
                 let track = next(4) as i64;
                 let offset = next(20) as i64;
                 let hash = next(9) as i32;
-                history.push(Hit { track, offset, anchor, end: now, hash });
+                history.push(Hit {
+                    track,
+                    offset,
+                    anchor,
+                    end: now,
+                    hash,
+                });
                 rolling.add(track as u32, anchor + offset, anchor, now, hash as u32);
                 if i % 3 == 0 {
-                    history.push(Hit { track, offset, anchor, end: now, hash });
+                    history.push(Hit {
+                        track,
+                        offset,
+                        anchor,
+                        end: now,
+                        hash,
+                    });
                     rolling.add(track as u32, anchor + offset, anchor, now, hash as u32);
                 }
             }
@@ -319,7 +378,10 @@ mod tests {
                     let mut last = -1i64;
                     let mut newest = -1i64;
                     for hit in &history {
-                        if hit.track == track && hit.anchor >= now - 16 && (hit.offset - offset).abs() <= 1 {
+                        if hit.track == track
+                            && hit.anchor >= now - 16
+                            && (hit.offset - offset).abs() <= 1
+                        {
                             closed.insert(hit.offset);
                             hashes.insert(hit.hash);
                             votes.insert((hit.hash, hit.anchor, hit.end));
@@ -331,7 +393,10 @@ mod tests {
                             newest = newest.max(hit.end);
                         }
                     }
-                    if (!closed.contains(&offset) && closed.len() < 2) || hashes.len() < 3 || ends.is_empty() {
+                    if (!closed.contains(&offset) && closed.len() < 2)
+                        || hashes.len() < 3
+                        || ends.is_empty()
+                    {
                         continue;
                     }
                     expected.push((
@@ -359,7 +424,11 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(actual.len(), selected.len(), "window {now}: candidate count");
+            assert_eq!(
+                actual.len(),
+                selected.len(),
+                "window {now}: candidate count"
+            );
             for (rank, row) in actual.iter().zip(selected.iter()) {
                 assert_eq!(
                     row,

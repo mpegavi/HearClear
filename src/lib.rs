@@ -14,19 +14,19 @@ pub mod lyric_text;
 mod media_balance;
 mod overlap;
 mod pcm_stream;
-mod rolling_votes;
-mod stream_extract;
-mod stream_index;
-mod stream_session;
 #[cfg(any(windows, test))]
 mod police_feed;
 mod police_reset;
 mod police_sequence;
 mod police_status;
 mod police_waveform;
+mod rolling_votes;
 mod settings;
 mod spectral;
 mod sqlite;
+mod stream_extract;
+mod stream_index;
+mod stream_session;
 mod wanted;
 
 pub mod database_version;
@@ -42,9 +42,9 @@ pub use settings::{
     configured_resource_directory, BlockPaint, BlockStyle, BlockStyles, ChannelStyle, Channels,
     Display, HudPosition, HudSize, InkStyle, LyricsMode, LyricsPosition, NpcMode, PoliceDisplay,
     PoliceFeedMode, Settings, SubtitlePosition, SubtitleStyles, AUTO_FONT_FAMILY,
-    DEFAULT_FONT_FAMILY, DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES,
-    LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
-    POLICE_IDLE_SECONDS_RANGE,
+    DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_SCALE, DEFAULT_POLICE_IDLE_SECONDS,
+    DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES,
+    MAX_SUBTITLE_OFFSET_MS, POLICE_CARD_SCALE_RANGE, POLICE_IDLE_SECONDS_RANGE,
 };
 
 #[cfg(windows)]

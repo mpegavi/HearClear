@@ -78,8 +78,7 @@ impl ContinuousPcm {
         let output = local[started..].to_vec();
         self.emitted = stop;
         // 尾部只留还在用的上下文；长度是 down 的整数倍，相位因此守恒。
-        let keep = (stop * self.down as i64 / self.up as i64 - self.guard)
-            .max(0)
+        let keep = (stop * self.down as i64 / self.up as i64 - self.guard).max(0)
             / self.down as i64
             * self.down as i64;
         self.tail = buffer[(keep - self.base) as usize..].to_vec();
@@ -132,9 +131,7 @@ mod tests {
     fn sine(rate: u32, seconds: f64, hz: f64) -> Vec<f32> {
         let count = (f64::from(rate) * seconds) as usize;
         (0..count)
-            .map(|index| {
-                (std::f64::consts::TAU * hz * index as f64 / f64::from(rate)).sin() as f32
-            })
+            .map(|index| (std::f64::consts::TAU * hz * index as f64 / f64::from(rate)).sin() as f32)
             .collect()
     }
 
@@ -183,7 +180,10 @@ mod tests {
         for index in 8..batch.len().min(streamed.len()) - 8 {
             worst = worst.max((batch[index] - streamed[index]).abs());
         }
-        assert!(worst < 1e-5, "streamed resample drifted from batch: {worst}");
+        assert!(
+            worst < 1e-5,
+            "streamed resample drifted from batch: {worst}"
+        );
     }
 
     #[test]
@@ -197,7 +197,10 @@ mod tests {
         assert!(stream.lag() > 0.0, "no lookahead was held back");
         // 前几个样本还在滤波器建立阶段，之后必须稳稳是 1。
         for sample in &output[8..] {
-            assert!((sample - 1.0).abs() < 2e-3, "a seam leaked into the stream: {sample}");
+            assert!(
+                (sample - 1.0).abs() < 2e-3,
+                "a seam leaked into the stream: {sample}"
+            );
         }
     }
 

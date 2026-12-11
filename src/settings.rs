@@ -164,6 +164,9 @@ pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
 pub const MAX_POLICE_RECENT_LINES: u8 = 12;
 pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 25;
 pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
+/// 警情卡正文字号的百分比。卡片的所有尺寸都从字号派生，所以一个比例就够。
+pub const DEFAULT_POLICE_CARD_SCALE: u8 = 100;
+pub const POLICE_CARD_SCALE_RANGE: std::ops::RangeInclusive<u8> = 80..=180;
 /// 警频字幕默认前移（毫秒）。识别有半拍延迟，前移锚点把它抵消。
 pub const DEFAULT_POLICE_OFFSET_MS: i32 = 1200;
 
@@ -320,6 +323,9 @@ pub struct SubtitleStyles {
     pub police_recent_lines: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_idle_seconds: Option<u8>,
+    /// 警情卡正文字号百分比（80–180）。`None` 表示跟随对白字号。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub police_card_scale: Option<u8>,
 }
 
 impl Default for SubtitleStyles {
@@ -343,6 +349,7 @@ impl Default for SubtitleStyles {
             police_feed: PoliceFeedMode::default(),
             police_recent_lines: None,
             police_idle_seconds: None,
+            police_card_scale: None,
         }
     }
 }
@@ -356,6 +363,11 @@ impl SubtitleStyles {
     pub fn police_idle_seconds(&self) -> u8 {
         self.police_idle_seconds
             .unwrap_or(DEFAULT_POLICE_IDLE_SECONDS)
+    }
+
+    /// 警情卡正文字号百分比，`100` 表示和现在一样大。
+    pub fn police_card_scale(&self) -> u8 {
+        self.police_card_scale.unwrap_or(DEFAULT_POLICE_CARD_SCALE)
     }
 
     pub fn channel(&self, channel: Channel) -> ChannelStyle {
@@ -579,6 +591,9 @@ impl Settings {
         if !POLICE_IDLE_SECONDS_RANGE.contains(&self.subtitle_styles.police_idle_seconds()) {
             return Err("警情卡无更新收起时间请输入 10 到 90 秒。".into());
         }
+        if !POLICE_CARD_SCALE_RANGE.contains(&self.subtitle_styles.police_card_scale()) {
+            return Err("警情卡正文字号请输入 80 到 180（百分比）。".into());
+        }
         if Channel::ALL.into_iter().any(|channel| {
             let offset = self.subtitle_styles.channel(channel).offset_ms;
             !(-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(&offset)
@@ -622,6 +637,24 @@ pub fn configured_resource_directory(directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_card_scale_defaults_to_one_hundred_and_stays_in_range() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("gamesub-card-scale-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, "{}")?;
+        assert_eq!(Settings::read(&file)?.subtitle_styles.police_card_scale(), 100);
+        fs::write(&file, r#"{"subtitle_styles":{"police_card_scale":140}}"#)?;
+        assert_eq!(Settings::read(&file)?.subtitle_styles.police_card_scale(), 140);
+        fs::write(&file, r#"{"subtitle_styles":{"police_card_scale":181}}"#)?;
+        assert!(
+            Settings::read(&file).is_err(),
+            "out-of-range scale must be rejected"
+        );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
 
     #[test]
     fn npc_mode_accepts_both_names_and_rejects_a_typo() -> Result<()> {

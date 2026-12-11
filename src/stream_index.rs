@@ -179,7 +179,8 @@ mod tests {
 
     #[test]
     fn a_saved_index_round_trips_and_misses_a_foreign_bank() {
-        let dir = std::env::temp_dir().join(format!("hearclear-stream-index-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-stream-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bank = dir.join("bank.packets.bin");

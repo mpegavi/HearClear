@@ -4,8 +4,10 @@ use hearclear::{
     hud_layout::{HudLayout, HudPanel, Module},
     radio::Channel,
     BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
-    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES,
-    LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, POLICE_IDLE_SECONDS_RANGE,
+    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_SCALE,
+    DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE,
+    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, POLICE_CARD_SCALE_RANGE,
+    POLICE_IDLE_SECONDS_RANGE,
 };
 use std::{
     collections::BTreeMap,
@@ -124,7 +126,10 @@ impl Preferences {
         let settings_hotkey = form.hotkey([164, 386, 134, 24], settings.settings_hotkey)?;
         form.label([319, 390, 75, 22], "切换字幕")?;
         let toggle_hotkey = form.hotkey([400, 386, 126, 24], settings.toggle_hotkey)?;
-        form.label([35, 422, 490, 22], "点击输入框后按组合键。退格或 Delete 清空。")?;
+        form.label(
+            [35, 422, 490, 22],
+            "点击输入框后按组合键。退格或 Delete 清空。",
+        )?;
 
         let page = Self {
             controls: form.controls,
@@ -240,10 +245,7 @@ impl Preferences {
                 }
             }
         } else {
-            set_text(
-                self.layout_hint,
-                "位置可以在「位置预览」中调整。",
-            );
+            set_text(self.layout_hint, "位置可以在「位置预览」中调整。");
             false
         };
         unsafe {
@@ -264,7 +266,8 @@ impl Preferences {
                 settings.text_size = size;
             }
         }
-        let layout = settings.use_custom_layout
+        let layout = settings
+            .use_custom_layout
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
         (settings, layout)
@@ -327,7 +330,10 @@ fn installed_fonts(window: HWND, directory: &Path) -> Vec<String> {
         target: LPARAM,
     ) -> i32 {
         let face = &(*font).lfFaceName;
-        let end = face.iter().position(|&code| code == 0).unwrap_or(face.len());
+        let end = face
+            .iter()
+            .position(|&code| code == 0)
+            .unwrap_or(face.len());
         if end != 0 && face[0] != u16::from(b'@') {
             let name = String::from_utf16_lossy(&face[..end]);
             let fonts = &mut *(target as *mut BTreeMap<String, String>);
@@ -342,7 +348,13 @@ fn installed_fonts(window: HWND, directory: &Path) -> Vec<String> {
         if dc != 0 {
             let mut filter: LOGFONTW = zeroed();
             filter.lfCharSet = DEFAULT_CHARSET;
-            EnumFontFamiliesExW(dc, &filter, Some(collect), &mut fonts as *mut _ as LPARAM, 0);
+            EnumFontFamiliesExW(
+                dc,
+                &filter,
+                Some(collect),
+                &mut fonts as *mut _ as LPARAM,
+                0,
+            );
             ReleaseDC(window, dc);
         }
     }
@@ -375,14 +387,20 @@ pub(super) struct StylesPage {
 }
 
 impl StylesPage {
-    pub fn create(parent: HWND, module: HINSTANCE, settings: &Settings, directory: &Path) -> Result<Self> {
+    pub fn create(
+        parent: HWND,
+        module: HINSTANCE,
+        settings: &Settings,
+        directory: &Path,
+    ) -> Result<Self> {
         let mut form = Form {
             parent,
             module,
             controls: Vec::new(),
         };
         let styles = &settings.subtitle_styles;
-        let layout = settings.use_custom_layout
+        let layout = settings
+            .use_custom_layout
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
         form.group([14, 54, 534, 281], "分频道字体与语言")?;
@@ -404,8 +422,11 @@ impl StylesPage {
             let style = styles.blocks.get(block);
             let y = 106 + i as i32 * 33;
             form.label([20, y + 4, 98, 24], names[i])?;
-            fonts[i] =
-                form.font_combo([120, y, 148, 235], style.font_family.as_deref(), &font_names)?;
+            fonts[i] = form.font_combo(
+                [120, y, 148, 235],
+                style.font_family.as_deref(),
+                &font_names,
+            )?;
             spacing[i] = form.edit([278, y, 56, 24], &style.letter_spacing.to_string())?;
             if let Some(&channel) = Channel::ALL.get(i) {
                 let style = styles.channel(channel);
@@ -465,7 +486,8 @@ impl StylesPage {
             let block = styles.blocks.get_mut(module);
             let name = entered(self.fonts[i]);
             let name = name.trim();
-            block.font_family = if name.is_empty() || name == AUTO_FONT_FAMILY || name == "默认字体" {
+            block.font_family = if name.is_empty() || name == AUTO_FONT_FAMILY || name == "默认字体"
+            {
                 None
             } else {
                 Some(name.into())
@@ -494,13 +516,24 @@ impl StylesPage {
                 .trim()
                 .parse::<i32>()
                 .ok()
-                .filter(|offset| (-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(offset))
+                .filter(|offset| {
+                    (-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(offset)
+                })
                 .ok_or_else(|| {
-                    format!("{}的时间微调请输入 -5000 到 5000 之间的整数。", CHANNEL_NAMES[i])
+                    format!(
+                        "{}的时间微调请输入 -5000 到 5000 之间的整数。",
+                        CHANNEL_NAMES[i]
+                    )
                 })?;
         }
         let [radio, music, npc, police] = blocks;
-        Ok(SubtitleStyles { radio, music, npc, police, ..styles })
+        Ok(SubtitleStyles {
+            radio,
+            music,
+            npc,
+            police,
+            ..styles
+        })
     }
 
     pub fn refresh_defaults(&self, display: Display) {
@@ -537,6 +570,7 @@ pub(super) struct PolicePage {
     display: HWND,
     feed: HWND,
     recent_lines: HWND,
+    card_scale: HWND,
     idle_seconds: HWND,
 }
 
@@ -584,16 +618,16 @@ impl PolicePage {
             &styles.police_idle_seconds().to_string(),
         )?;
         form.label([245, 340, 250, 22], "秒（10–90）")?;
-        form.label(
-            [35, 374, 486, 44],
-            "追捕有新情报时重新计时。明确的结束通报会提前收起卡片。",
-        )?;
+        form.label([35, 374, 122, 22], "正文字号")?;
+        let card_scale = form.edit([164, 370, 66, 24], &styles.police_card_scale().to_string())?;
+        form.label([245, 374, 250, 22], "％（80–180，100 为默认）")?;
         Ok(Self {
             controls: form.controls,
             display,
             feed,
             recent_lines,
             idle_seconds,
+            card_scale,
         })
     }
 
@@ -630,6 +664,13 @@ impl PolicePage {
             DEFAULT_POLICE_IDLE_SECONDS,
             "警情卡无更新收起时间请输入 10 到 90 秒。",
         )?;
+        let card_scale = number(
+            self.card_scale,
+            POLICE_CARD_SCALE_RANGE,
+            DEFAULT_POLICE_CARD_SCALE,
+            "警情卡正文字号请输入 80 到 180（百分比）。",
+        )?;
+        styles.police_card_scale = card_scale;
         styles.police_recent_lines = recent_lines;
         styles.police_idle_seconds = idle_seconds;
         styles.police_feed = if current(self.feed) == 1 {
@@ -648,6 +689,7 @@ impl PolicePage {
     pub fn fill_defaults(&self, styles: &SubtitleStyles) {
         set_text(self.recent_lines, &styles.recent_police_lines().to_string());
         set_text(self.idle_seconds, &styles.police_idle_seconds().to_string());
+        set_text(self.card_scale, &styles.police_card_scale().to_string());
     }
 }
 
@@ -726,7 +768,10 @@ impl AppearancePage {
         }
         form.label([28, 344, 113, 22], "警频原文字号")?;
         form.label([247, 344, 130, 22], "警情卡计时字号")?;
-        let secondary = [form.edit([142, 340, 66, 24], "")?, form.edit([397, 340, 68, 24], "")?];
+        let secondary = [
+            form.edit([142, 340, 66, 24], "")?,
+            form.edit([397, 340, 68, 24], "")?,
+        ];
         form.label(
             [20, 390, 521, 23],
             "警情卡标题自动排版。点「…」选色，也可输入 #RRGGBB。",
@@ -765,7 +810,10 @@ impl AppearancePage {
                     .is_none()
                     .then_some(panel.prefix_size),
                 body_size: block.text_size.is_none().then_some(panel.font_size),
-                secondary_size: block.secondary_text_size.is_none().then_some(panel.secondary_size),
+                secondary_size: block
+                    .secondary_text_size
+                    .is_none()
+                    .then_some(panel.secondary_size),
             };
             let values = [
                 format_color(prefix_color),
@@ -778,7 +826,10 @@ impl AppearancePage {
             for (control, value) in self.rows[i].into_iter().zip(values) {
                 set_text(control, &value);
             }
-            if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus].iter().position(|&module| module == area) {
+            if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus]
+                .iter()
+                .position(|&module| module == area)
+            {
                 set_text(self.secondary[index], &panel.secondary_size.to_string());
             }
         }
@@ -848,9 +899,15 @@ impl AppearancePage {
                 prefix_size: parse_size(&prefix_size, 10, 120, inherited.prefix_size)?,
             };
             style.text_size = parse_size(&body_size, 16, 72, inherited.body_size)?;
-            if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus].iter().position(|&module| module == area) {
+            if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus]
+                .iter()
+                .position(|&module| module == area)
+            {
                 style.secondary_text_size = parse_size(
-                    &entered(self.secondary[index]), 10, 72, inherited.secondary_size,
+                    &entered(self.secondary[index]),
+                    10,
+                    72,
+                    inherited.secondary_size,
                 )?;
             }
             if area == Module::Lyrics && (style.text_size.is_some() || body_size.trim().is_empty())
@@ -1218,7 +1275,10 @@ mod tests {
             if parent == 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            let initial = Settings { bottom_margin: 0.125, ..Settings::default() };
+            let initial = Settings {
+                bottom_margin: 0.125,
+                ..Settings::default()
+            };
             let form = Preferences::create(parent, module, &initial, &directory)?;
             let styles = StylesPage::create(parent, module, &initial, &directory)?;
             let police = PolicePage::create(parent, module, &initial.subtitle_styles)?;
@@ -1235,7 +1295,10 @@ mod tests {
             set_text(police.recent_lines, "6");
             set_text(police.idle_seconds, "91");
             assert!(police.apply(&mut police_styles).is_err());
-            assert!(styles.spacing.into_iter().all(|input| entered(input) == "0"));
+            assert!(styles
+                .spacing
+                .into_iter()
+                .all(|input| entered(input) == "0"));
             set_text(styles.spacing[0], "4");
             assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 4);
             assert_eq!(styles.values()?.blocks.lyrics.letter_spacing, 0);
@@ -1256,7 +1319,10 @@ mod tests {
             let mut draft = initial.subtitle_styles.clone();
             appearance.apply(&mut draft)?;
             assert_eq!(draft.blocks, initial.subtitle_styles.blocks);
-            assert!(appearance.secondary.into_iter().all(|input| !entered(input).is_empty()));
+            assert!(appearance
+                .secondary
+                .into_iter()
+                .all(|input| !entered(input).is_empty()));
             set_text(appearance.secondary[0], "25");
             set_text(appearance.secondary[1], "18");
             appearance.apply(&mut draft)?;

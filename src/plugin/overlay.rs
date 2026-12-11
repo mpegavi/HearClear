@@ -429,10 +429,20 @@ impl CaptionWindow {
         let advance = paginated && pages != self.broadcast_pages;
         let mut drawn_heights = Vec::new();
         let mut drawn_parts = Vec::new();
-        self.render(
+        self.render_content(
             panel.filter(|_| !broadcasts.is_empty()),
             font_family,
             changed || modified || was_animating || self.broadcast_slide.is_some() || advance,
+            // 面板高度是布局给的定额，能显示几行由它说了算——于是「设置 6 条」
+            // 常常只画得出 4 条。这里按内容量体，窗口跟着行数长高（行数调用侧
+            // 已按设置截断）。
+            |surface, style| {
+                let rows: Vec<&Caption> = broadcasts
+                    .iter()
+                    .map(|entry| &entry.broadcast.caption)
+                    .collect();
+                style.bounds[3].max(broadcast_stack_height(surface, style, &rows, display))
+            },
             |surface, style| {
                 let lines = broadcasts
                     .iter()
@@ -1302,6 +1312,25 @@ impl DialogueRows {
 fn removed_broadcast(previous: &[FeedEntry], next: &[FeedEntry]) -> Option<usize> {
     let index = previous.iter().position(|old| !next.contains(old))?;
     (index < next.len()).then_some(index)
+}
+
+/// 多条模式需要的总高度：各行量体之和加间隔与上下留白。
+fn broadcast_stack_height(
+    surface: &mut Surface,
+    style: HudPanel,
+    rows: &[&Caption],
+    display: Display,
+) -> i32 {
+    if rows.is_empty() {
+        return 0;
+    }
+    let gap = (style.font_size / 3).max(4);
+    let top = style.top_inset.unwrap_or(gap).max(3);
+    let lines: i32 = rows
+        .iter()
+        .map(|caption| BroadcastRow::measure(surface, caption, display, style).height())
+        .sum();
+    lines + gap * (rows.len() as i32 - 1).max(0) + top + gap
 }
 
 fn draw_broadcasts<'a>(
