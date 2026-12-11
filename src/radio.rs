@@ -921,7 +921,6 @@ struct Police {
     /// 会话层专用的参考索引：`stream_extract` 的坐标口径，由波形库里的参考
     /// PCM 现建（或从旁边读缓存）。没有它，`RollingVotes` 拿到的哈希在
     /// postings 索引里一个都对不上——两套前端的分帧几何不同。
-    index: Option<crate::stream_index::StreamIndex>,
     spectral: Option<crate::spectral::Bank>,
     /// 跨窗块投票器：把多窗弱命中（票数不足单窗门槛）累积成统计确认的锁定，
     /// 提高警频识别召回；自身的 block 投票 / 矛盾惩罚保证精度。
@@ -947,63 +946,10 @@ struct Police {
     degraded_notice: bool,
 }
 
-/// Build (or load) the coordinate map the rolling session votes against.
-///
-/// Decoding every reference is the expensive part, so the result is cached in a
-/// file beside the waveform bank and keyed by the bank's size and mtime: a new
-/// pack invalidates it, the same pack loads instantly.
-fn stream_index(
-    library: &Library,
-    bank: &mut Bank,
-    notices: &mut Vec<String>,
-) -> crate::stream_index::StreamIndex {
-    let Some(path) = library.waveform_path.as_ref() else {
-        return crate::stream_index::StreamIndex::new();
-    };
-    let stem = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("police");
-    let cache = path.with_file_name(format!("{stem}.stream-index.bin"));
-    let stamp = crate::stream_index::Stamp::of(path);
-    if let Some(stamp) = stamp {
-        if let Some(index) = crate::stream_index::StreamIndex::load(&cache, stamp) {
-            notices.push(format!(
-                "Police stream index ready ({} tracks, cached)",
-                index.tracks()
-            ));
-            return index;
-        }
-    }
-    let started = std::time::Instant::now();
-    let mut index = crate::stream_index::StreamIndex::new();
-    let mut tracks: Vec<(i64, f64)> = library
-        .tracks
-        .iter()
-        .map(|(&track, info)| (track, info.duration))
-        .collect();
-    tracks.sort_unstable_by_key(|&(track, _)| track);
-    for (track, duration) in tracks {
-        let Ok(Some(pcm)) = bank.reference(track, duration) else {
-            continue;
-        };
-        index.add(track, &pcm);
-    }
-    if let Some(stamp) = stamp {
-        let _ = index.save(&cache, stamp);
-    }
-    notices.push(format!(
-        "Police stream index ready ({} tracks in {} ms)",
-        index.tracks(),
-        started.elapsed().as_millis()
-    ));
-    index
-}
-
 impl Police {
     fn open(library: &Library) -> Self {
         let mut notices = Vec::new();
-        let mut bank = match (|| {
+        let bank = match (|| {
             let path = library
                 .waveform_path
                 .as_ref()
@@ -1080,12 +1026,22 @@ impl Police {
                 None
             }
         };
-        let index = bank
-            .as_mut()
-            .map(|bank| stream_index(library, bank, &mut notices));
+        // 会话索引只从文件读（打包产物），运行期绝不构建：从波形库逐条解码
+        // 再走增量前端在真实包上是分钟级的工作，挂在打开路径上会把频道线程
+        // 卡死——采集队列一路溢出（`dropped 7800 police_unified audio packets`）、
+        // 警频一句都上不了屏，CPU 占满还带得游戏掉帧。
+        match library.stream_index() {
+            Some(index) => notices.push(format!(
+                "Police stream index ready ({} tracks)",
+                index.tracks()
+            )),
+            None => notices.push(
+                "Police stream index missing: rolling votes stay off until the pack is rebuilt"
+                    .into(),
+            ),
+        }
         Self {
             bank,
-            index,
             spectral,
             sequence: Some(crate::police_sequence::Sequence::new(
                 f64::from(library.config.rate),
@@ -1348,15 +1304,7 @@ impl Radio {
     /// 会话层可用的参考索引。警频优先用波形库现建的那份（老包只有波形库），
     /// 其次用包里带的——音乐/电台/路人的索引是打包时用真 PCM 建出来的。
     fn session_index(&self) -> Option<&crate::stream_index::StreamIndex> {
-        if self.channel == Channel::Police {
-            if let Some(index) = self
-                .police
-                .as_ref()
-                .and_then(|police| police.index.as_ref())
-            {
-                return Some(index);
-            }
-        }
+        // 警频与其它频道同源：只用包里带的索引，不在运行期构建。
         self.library.stream_index()
     }
 }
@@ -6903,21 +6851,14 @@ mod police_candidates {
         let config = EngineConfig::default();
         let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Police, &config, &recordings).unwrap();
-        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Police, true).unwrap();
-        // 测试包不带 DCT 波形库，参考索引只能从合成录音现建；线上是从波形库
-        // 解码出 PCM 再走同一个 `StreamIndex::add`，坐标口径一致。
-        let mut index = crate::stream_index::StreamIndex::new();
-        let mut ids: Vec<i64> = radio.library.tracks.keys().copied().collect();
-        ids.sort_unstable();
-        for (id, recording) in ids.iter().zip(recordings.iter()) {
-            let pcm = crate::fingerprint::resample(
-                &recording.samples,
-                recording.rate,
-                crate::stream_extract::RATE,
-            );
-            index.add(*id, &pcm);
-        }
-        radio.police.as_mut().unwrap().index = Some(index);
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Police, true).unwrap();
+        // 索引是打包产物：`build_resource` 用同一份 PCM 建好
+        // `stream-index.bin`，`Library::open` 自己读上来。运行期不再从波形库
+        // 现建——那是分钟级的工作，挂在打开路径上会把频道线程卡死。
+        assert!(
+            radio.library.stream_index().is_some(),
+            "打包没写会话索引，警频的滚动投票就无从谈起"
+        );
         let mut stream = radio.stream(48_000).unwrap();
         let played = crate::fingerprint::resample(&timeline, 44_100, 48_000);
         for (index, chunk) in played.chunks(4_800).enumerate() {
@@ -6941,6 +6882,45 @@ mod police_candidates {
         assert!(
             stream.radio.session_rows > 0,
             "会话层的哈希在参考索引里一行都没查到：两侧坐标口径不一致"
+        );
+    }
+
+    /// 没有会话索引的包必须照常打开频道，而且把「为什么没有滚动投票」写清楚。
+    ///
+    /// 这条盯的是 v2.2.8 的现场事故：索引原本在打开路径上现建，真实警频包上是
+    /// 分钟级的工作，频道线程卡在 `open` 里，采集队列一路溢出（`dropped 7800
+    /// police_unified audio packets`），警频与警情卡全空，CPU 占满带得游戏掉帧。
+    #[test]
+    fn a_pack_without_a_stream_index_still_opens_the_police_lane() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-police-noindex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(3, 2.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Police, &config, &recordings).unwrap();
+        // 模拟老包：索引文件不在。
+        let _ = std::fs::remove_file(dir.join("stream-index.bin"));
+        let started = std::time::Instant::now();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Police, true).unwrap();
+        let elapsed = started.elapsed();
+        let notices = radio
+            .police
+            .as_ref()
+            .map(|police| police.notices.join(" | "))
+            .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            radio.library.stream_index().is_none(),
+            "索引文件删掉了，不该还读到一份"
+        );
+        assert!(
+            notices.contains("stream index missing"),
+            "缺少索引必须在提示里说清楚，实际是：{notices}"
+        );
+        // 现建索引要解码整库；只要还在打开路径上做，这个时间就会失控。
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "打开警频用了 {elapsed:?}：索引又回到打开路径上现建了"
         );
     }
 
