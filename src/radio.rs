@@ -768,6 +768,10 @@ struct WindowDiagnostics {
     confirm_failed: u64,
     /// 最近一次被这道门拒掉的中间量（`stage=… corr=…/…`）。
     confirm_sample: Option<String>,
+    /// 广播（音乐/电台）走「会话提名 → 本轨确认」而没有整库重查的窗数。
+    /// 上游 `broadcast_stream` 的常态就是这个形态；这个数掉到零，说明会话
+    /// 没有明显领先，整库扫描又成了每拍的常态。
+    led: u64,
 }
 
 impl WindowDiagnostics {
@@ -789,8 +793,8 @@ impl WindowDiagnostics {
             self.best_votes
         );
         let common = format!(
-            "{common} top {} votes (track {}) query {} anchors {}",
-            self.top_votes, self.top_track, self.query_hashes, self.anchors
+            "{common} top {} votes (track {}) query {} anchors {} led {}",
+            self.top_votes, self.top_track, self.query_hashes, self.anchors, self.led
         );
         if channel == Channel::Police {
             let police = format!(
@@ -853,6 +857,7 @@ impl WindowDiagnostics {
             top_votes: self.top_votes,
             query_hashes: delta(self.query_hashes, previous.query_hashes),
             anchors: delta(self.anchors, previous.anchors),
+            led: delta(self.led, previous.led),
             top_track: self.top_track,
             sample: self.sample.clone(),
             probe_micros_last: self.probe_micros_last,
@@ -890,6 +895,7 @@ impl WindowDiagnostics {
         }
         self.query_hashes += other.query_hashes;
         self.anchors += other.anchors;
+        self.led += other.led;
         if other.top_votes > self.top_votes {
             self.top_votes = other.top_votes;
             self.top_track = other.top_track;
@@ -3644,21 +3650,38 @@ impl Radio {
             .or(self.locked)
             .filter(|_| self.channel != Channel::Police)
             .map(|matched| matched.track);
-        // 音乐默认走全库：换歌过渡时旧轨还有票，只看本轨就会继续判旧歌延续。
-        // 唯一例外是会话层已经**明显**站在旧轨一边——`stream_session` 数的是
-        // 跨窗证据（上游 `broadcast_stream.py:33` 的 `lead` 门也是这么比的），
-        // 这时本轨复核的结论和全库一致，整库扫描只是把同一句话再算一遍。
-        let confident = self.channel == Channel::Music
-            && self.session_hits.first().is_some_and(|(votes, track, _)| {
-                let lead = *votes as f64;
-                let rival = self
-                    .session_hits
-                    .get(1)
-                    .map_or(0.0, |(next, _, _)| *next as f64);
-                Some(*track) == locked && lead >= config.min_votes as f64 && lead >= 2.0 * rival
-            });
+        // 广播（音乐/电台）在会话模式下由会话层提名、本轨只做确认：上游
+        // `broadcast_stream.py` 的每一拍就是 `sess.query()` 出候选、front 再
+        // 复核，整库重查只在候选丢了或票数打架时发生。这里给同一件事：
+        // 会话第一名的票数领先亚军两倍（或压根没有亚军）时，直接对那一条
+        // 跑 scoped `probe_pass`，省掉整库扫描与救援遍。
+        let broadcast = matches!(self.channel, Channel::Music | Channel::Radio);
+        let lead = if broadcast {
+            self.session_hits.first().and_then(|&(votes, track, _)| {
+                let rival = self.session_hits.get(1).map_or(0, |&(next, _, _)| next);
+                (votes > 0 && (rival == 0 || votes >= 2 * rival)).then_some(track)
+            })
+        } else {
+            None
+        };
+        if let Some(track) = lead {
+            self.diag.led += 1;
+            if let Some(found) = self.probe_pass(
+                samples,
+                samples,
+                &waveform,
+                time,
+                false,
+                &shifts,
+                Some(track),
+                config.density,
+                false,
+            )? {
+                return Ok(Some(found));
+            }
+        }
         if let Some(track) = locked {
-            if self.channel != Channel::Music || confident {
+            if self.channel != Channel::Music {
                 if let Some(found) = self.probe_pass(
                     samples,
                     samples,
@@ -6893,5 +6916,15 @@ mod police_candidates {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(rows > 0, "音乐的会话哈希在包里那索引查不到：两侧坐标不一致");
         assert!(nominated > 0, "音乐会话层没出过任何候选");
+        let led = stream.radio.diag.led;
+        let windows = stream.radio.diag.windows;
+        assert!(
+            led > 0,
+            "会话领先时也没有走本轨确认：整库扫描还是每拍的常态"
+        );
+        assert!(
+            led * 2 >= windows,
+            "只有 {led}/{windows} 窗走会话直通，会话没有真正接成主路径"
+        );
     }
 }
