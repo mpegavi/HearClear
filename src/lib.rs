@@ -1,5 +1,7 @@
 pub mod benchmark;
 pub mod builder;
+#[cfg(test)]
+mod bench_probe;
 mod compact;
 mod conversation_catalog;
 // 采集层只在 Windows 编译，非 Windows 构建时这里的下混函数只在测试里用到。

@@ -263,7 +263,8 @@ impl Library {
         };
         config.validate()?;
         let database = Db::open(&database_path)?;
-        database.prepare("PRAGMA cache_size=-8192")?.step()?;
+        database.prepare("PRAGMA cache_size=-131072")?.step()?;
+        database.prepare("PRAGMA mmap_size=1073741824")?.step()?;
         let signature =
             metadata(&database, "fingerprint")?.ok_or("Missing fingerprint signature")?;
         let expected = [1.0, f64::from(config.rate), config.density, 512.0, 256.0];
@@ -274,15 +275,18 @@ impl Library {
         }
 
         let mut postings = if let Some(path) = index {
-            Postings::Compact(Compact::open(
+            let compact = Compact::open(
                 &path,
                 &database_path,
                 &database,
                 &signature,
                 config.max_postings,
-            )?)
+            )?;
+            warm_index(&path);
+            Postings::Compact(compact)
         } else {
             database.prepare("SELECT n,t FROM fp WHERE h=?1 LIMIT ?2")?;
+            warm_file(&database_path, 256 << 20);
             Postings::Sqlite
         };
         let subtitles = if let Some(path) = subtitles_path {
@@ -460,6 +464,25 @@ impl Library {
                 }
             }
         }
+    }
+
+    /// Tune the page cache and memory-mapped I/O at runtime.
+    ///
+    /// The sqlite backend is what a pack built by us uses. A music-sized
+    /// postings table is 600 MB, and the 8 MB default cache turns every hash
+    /// lookup into a disk seek: the whole-library sweep then costs seconds
+    /// instead of milliseconds. The compact backend the upstream packer writes
+    /// does not have this problem, which is why the two paths felt so
+    /// different in the field logs.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn tune_storage(&mut self, cache_kib: i64, mmap_bytes: i64) -> Result<()> {
+        self.database
+            .prepare(&format!("PRAGMA cache_size={cache_kib}"))?
+            .step()?;
+        self.database
+            .prepare(&format!("PRAGMA mmap_size={mmap_bytes}"))?
+            .step()?;
+        Ok(())
     }
 
     pub fn postings(&mut self, hash: u32, output: &mut Vec<(i64, i64)>) -> Result<()> {
@@ -827,4 +850,52 @@ pub fn metadata(db: &Db, key: &str) -> Result<Option<String>> {
 
 pub fn signature_values(signature: &str) -> Result<[f64; 5]> {
     Ok(serde_json::from_str(signature)?)
+}
+
+/// Pull the postings files into the page cache on a background thread.
+///
+/// The index is memory mapped, but its pages still have to come off the disk
+/// the first time they are touched. That first touch is the whole-library
+/// sweep of a fresh session, which is why the field logs show a one-second
+/// query right after start-up and small ones afterwards. Reading the index
+/// files while the player is still loading moves that cost off the beat.
+fn warm_index(path: &Path) {
+    let directory = if path.is_dir() {
+        Some(path.to_path_buf())
+    } else {
+        path.parent().map(Path::to_path_buf)
+    };
+    let Some(directory) = directory else { return };
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".npy") {
+            warm_file(&entry.path(), u64::MAX);
+        }
+    }
+}
+
+/// Read a file into the page cache without keeping it around.
+fn warm_file(path: &Path, limit: u64) {
+    use std::io::Read;
+    let path = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("HearClear index warm".into())
+        .spawn(move || {
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                return;
+            };
+            let mut buffer = vec![0u8; 1 << 20];
+            let mut read = 0u64;
+            while read < limit {
+                match file.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => read += count as u64,
+                }
+            }
+        })
+        .ok();
 }
