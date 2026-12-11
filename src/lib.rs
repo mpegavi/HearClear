@@ -14,6 +14,7 @@ pub mod lyric_text;
 mod media_balance;
 mod overlap;
 mod pcm_stream;
+mod rolling_votes;
 #[cfg(any(windows, test))]
 mod police_feed;
 mod police_reset;
