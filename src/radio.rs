@@ -867,6 +867,17 @@ fn variant_of(library: &crate::library::Library, track: i64) -> i64 {
     group.into_iter().next().unwrap_or(track)
 }
 
+/// 上游警频以跨窗块投票为准（mode 2 的 `SequenceChannel` 完全替代单窗确认）。
+/// 投票指向另一条录音时采用投票的结论：波形/谱域验证只说明「这一段听着像」，
+/// 跨窗投票还排除了同一时刻的其它录音——库里有大量听感相近的短警句。
+fn sequence_prefers(
+    sequenced: Option<Match>,
+    track: i64,
+    variant_of: impl Fn(i64) -> i64,
+) -> Option<Match> {
+    sequenced.filter(|boosted| variant_of(boosted.track) != variant_of(track))
+}
+
 impl Radio {
     pub fn open(root: &Path, language: &str) -> Result<Self> {
         Self::open_channel(root, language, Channel::Radio)
@@ -3062,10 +3073,11 @@ impl Radio {
             });
         // 跨窗块投票器（`police_sequence::Sequence`）每一窗都喂一遍，不再只在单窗
         // 判不清时才问它：多窗 block 投票靠的是完整历史，只有这样它才能在需要时
-        // 立刻用上全部证据。单窗已经够快够准时，它的结论先不采用（见下方
-        // `sequenced`），失败那一窗才拿它兜底。
-        // 只在主视图那次 probe_pass 里喂（`samples` 与 `waveform_samples` 同一片），
-        // 免得语音带/高密度这几遍把同一窗重复记一遍。
+        // 立刻用上全部证据。它也是上游警频的最终裁判（mode 2 的 `SequenceChannel`
+        // 完全替代单窗确认）：两边指向不同录音时按上游走，采用跨窗投票的结论；
+        // 指向同一条录音时保留波形验证的位置（更细）。只在主视图那次 probe_pass
+        // 里喂（`samples` 与 `waveform_samples` 同一片），免得语音带/高密度这几遍
+        // 把同一窗重复记一遍。
         let sequenced = if self.channel == Channel::Police
             && self.waveform_ready()
             && std::ptr::eq(samples.as_ptr(), waveform_samples.as_ptr())
@@ -3158,17 +3170,30 @@ impl Radio {
                         )
                     })
                     .map(|(other_votes, _, other)| (*other_votes, other.score));
-                if waveform_ambiguous((*count, best.score), rival, config.margin) {
-                    return Ok(None);
+                if !waveform_ambiguous((*count, best.score), rival, config.margin) {
+                    // 上游警频以跨窗块投票为准。两边指向不同录音时采用投票的结论：
+                    // 波形验证只能说明「这一段听着像」，跨窗投票还排除了同一时刻
+                    // 的其它录音（库里有大量听感相近的短警句）。指向同一条录音时
+                    // 保留波形验证的位置，它比地标帧更细。
+                    if let Some(boosted) =
+                        sequence_prefers(sequenced, *track, |id| variant_of(&self.library, id))
+                    {
+                        return Ok(Some(boosted));
+                    }
+                    return Ok(Some(Match {
+                        track: *track,
+                        position: best.position.max(0.0),
+                        observed_at: time,
+                        waveform: true,
+                        alternate: false,
+                        continuation: false,
+                    }));
                 }
-                return Ok(Some(Match {
-                    track: *track,
-                    position: best.position.max(0.0),
-                    observed_at: time,
-                    waveform: true,
-                    alternate: false,
-                    continuation: false,
-                }));
+                // 单窗判不清时，跨窗投票的结论优先于这一窗直接放弃。
+                if let Some(boosted) = sequenced {
+                    return Ok(Some(boosted));
+                }
+                return Ok(None);
             }
             // 短录音（<2 s）波形凑不满 1 s 的重叠，`police_waveform::verify` 必然失败，
             // 整个 2–3 秒的短警句会被丢掉。这里补一条谱域复核路径：候选票数够格、
@@ -3199,6 +3224,11 @@ impl Radio {
                         position,
                         0.0,
                     ) {
+                        if let Some(boosted) = sequence_prefers(sequenced, candidate, |id| {
+                            variant_of(&self.library, id)
+                        }) {
+                            return Ok(Some(boosted));
+                        }
                         return Ok(Some(Match {
                             track: candidate,
                             position: hit.position.max(0.0),
@@ -3564,6 +3594,27 @@ mod tests {
         assert!(a_separate_explanation((7, 100.0), (7, 100.9), track_error));
         // 换了一条录音：不管位置都是另一种解释。
         assert!(a_separate_explanation((7, 100.0), (9, 100.0), track_error));
+    }
+
+    #[test]
+    fn the_cross_window_vote_decides_when_it_points_at_another_recording() {
+        // 上游警频以跨窗块投票为准（mode 2 的 SequenceChannel 完全替代单窗确认）。
+        // 波形验证只能证明「像这条录音」，跨窗投票还排除了同一时刻的其它录音——
+        // 库里有大量听感相近的短警句。两边指向不同录音时按上游采用投票的结论。
+        let vote = Match {
+            track: 9,
+            position: 4.0,
+            observed_at: 12.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        let chosen = sequence_prefers(Some(vote), 7, |id| id).expect("the vote wins");
+        assert_eq!(chosen.track, 9);
+        // 投票指向同一条录音：保留这一窗的波形结果，它的位置比地标帧更细。
+        assert!(sequence_prefers(Some(vote), 9, |id| id).is_none());
+        // 这一窗没有投票结论：不动这一窗的结果。
+        assert!(sequence_prefers(None, 7, |id| id).is_none());
     }
 
     #[test]
