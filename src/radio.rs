@@ -1451,7 +1451,8 @@ impl Radio {
                     view_of.push(index);
                 }
                 if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
-                    discovery.submit(samples, time, interval, warmup);
+                    let warmup_samples = warmup * f64::from(fingerprint_rate);
+                    discovery.submit(samples, time, interval, warmup_samples);
                 }
             }
             // 各视图各给一个候选。旧做法是只要互不一致就整窗作废，于是「混音里是
@@ -1912,13 +1913,15 @@ impl Mailbox {
         samples: Vec<f32>,
         time: f64,
         minimum_interval: f64,
-        minimum_seconds: f64,
+        minimum_samples: f64,
     ) -> bool {
         let mut state = self.lock();
-        if state.stop {
+        if state.stop || samples.is_empty() {
             return false;
         }
-        if minimum_seconds > 0.0 && (samples.len() as f64) < minimum_seconds {
+        // `minimum_samples` 是样本数（调用方把 warmup 秒数乘上采样率），
+        // 直接和 len() 比，别再拿秒数当样本数用。
+        if minimum_samples > 0.0 && (samples.len() as f64) < minimum_samples {
             return false;
         }
         if minimum_interval > 0.0 {
@@ -2049,10 +2052,10 @@ impl Discovery {
         samples: Vec<f32>,
         time: f64,
         minimum_interval: f64,
-        minimum_seconds: f64,
+        minimum_samples: f64,
     ) -> bool {
         self.mailbox
-            .submit(samples, time, minimum_interval, minimum_seconds)
+            .submit(samples, time, minimum_interval, minimum_samples)
     }
 
     fn stats(&self) -> (usize, usize, usize) {
@@ -2586,10 +2589,10 @@ impl Radio {
     }
 
     fn hand_off(&mut self, samples: &[f32], time: f64, heard: Heard) -> Result<Heard> {
-        let (minimum_interval, minimum_seconds) =
-            (self.library.config.interval, self.library.config.warmup);
+        let minimum_interval = self.library.config.interval;
+        let minimum_samples = self.library.config.warmup * f64::from(self.library.config.rate);
         if let Some(discovery) = &self.discovery {
-            discovery.submit(samples.to_vec(), time, minimum_interval, minimum_seconds);
+            discovery.submit(samples.to_vec(), time, minimum_interval, minimum_samples);
         }
         Ok(heard)
     }
@@ -4324,8 +4327,10 @@ mod tests {
         assert!(mailbox.submit(vec![0.0; 100], 10.6, 0.5, 0.0));
         // 待处理作业还在时又来一窗：记一次 replaced。
         assert!(mailbox.submit(vec![0.0; 100], 11.6, 0.5, 0.0));
-        // 样本数不足 minimum_seconds：直接拒绝。
+        // 样本数低于最低样本数：直接拒绝。
         assert!(!mailbox.submit(vec![0.0; 10], 12.0, 0.0, 200.0));
+        // 空样本永远不该进队列（否则会占住 job 让整库搜索跑空）。
+        assert!(!mailbox.submit(Vec::new(), 20.0, 0.0, 0.0));
         assert_eq!(mailbox.stats(), (3, 1, 0));
     }
 

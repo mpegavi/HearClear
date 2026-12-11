@@ -352,10 +352,14 @@ fn capture_audio(
     let mut samples = Vec::new();
     let mut sequence = 0u64;
     let mut last_error = String::new();
+    // Consecutive failed (re)starts. Reset as soon as a capture comes up, so
+    // only a flapping device backs off; a one-off glitch still retries fast.
+    let mut attempt: u32 = 0;
     loop {
         let result: Result<()> = (|| {
             let capture = audio::Capture::start(pid)?;
             last_error.clear();
+            attempt = 0;
             record(
                 log,
                 &format!(
@@ -401,7 +405,17 @@ fn capture_audio(
         }
         // Make a restarted capture distinguishable from the previous stream.
         sequence = sequence.wrapping_add(1);
-        thread::sleep(Duration::from_secs(3));
+        // Back off 1s,2s,3s,4s, then hold at 5s while the device keeps failing,
+        // the same ramp WASAPI's own reconnect uses. Without it a device that
+        // disappears (unplugged headset, driver reset) spins a full open attempt
+        // every three seconds forever.
+        attempt = attempt.saturating_add(1).min(5);
+        let wait = Duration::from_secs(u64::from(attempt));
+        record(
+            log,
+            &format!("WASAPI capture restart {attempt} in {}s", wait.as_secs()),
+        );
+        thread::sleep(wait);
     }
 }
 

@@ -168,6 +168,15 @@ mod tests {
     }
 
     #[test]
+    fn a_mask_that_does_not_match_the_channel_count_falls_back_to_the_average() {
+        // 6 个采样但掩码只声明 FL|FR（2 位）：不能信这个掩码，退回算术平均。
+        let frame = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let masked_wrong = mix_channels(&frame, 0x1 | 0x2);
+        let average = frame.iter().sum::<f32>() / frame.len() as f32;
+        assert!((masked_wrong - average).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_missing_mask_falls_back_to_a_plain_average() {
         assert!((mix_channels(&[0.2, 0.4], 0) - 0.3).abs() < 1e-6);
         // 只有一个声道时原样返回。

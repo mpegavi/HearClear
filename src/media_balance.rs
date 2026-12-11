@@ -200,6 +200,20 @@ mod tests {
     }
 
     #[test]
+    fn a_timestamp_that_does_not_advance_is_not_a_new_observation() {
+        let mut gate = MediaStereoGate::default();
+        assert!(gate.update(Some(1), Some(0.0), 2.0, Some(10.0), 0.5, 0.65));
+        // 时间回退或原地不动：既不解锁，也不把平衡样本记进去。
+        assert!(gate.update(Some(1), Some(0.0), 1.5, Some(1.0), 0.5, 0.65));
+        assert!(gate.update(Some(1), Some(0.0), 2.0, Some(1.0), 0.5, 0.65));
+        // 真正往前走了才开始累计。
+        for end in [2.5, 3.0, 3.5, 4.0] {
+            gate.update(Some(1), Some(0.0), end, Some(1.0), 0.5, 0.65);
+        }
+        assert!(!gate.blocked());
+    }
+
+    #[test]
     fn matched_peaks_report_the_channel_gain() {
         let rate = 11_025;
         let mut noise = 1u32;

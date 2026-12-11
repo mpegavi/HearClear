@@ -673,7 +673,46 @@ fn shorter(duration: f64, current: Option<f64>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{podcast_metadata, shorter, text_agrees};
+    use super::{podcast_metadata, resource_present, shorter, text_agrees};
+    use crate::radio::Channel;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("hearclear-res-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn resource_manifest(root: &Path, version: u32) {
+        fs::write(
+            root.join("resources.json"),
+            format!("{{\"version\":{version},\"resources\":[]}}"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_missing_manifest_reports_absent_instead_of_failing() {
+        let root = scratch("absent");
+        assert!(!resource_present(&root, Channel::Npc).unwrap());
+        // 电台有旧式裸库也认。
+        fs::write(root.join("library.sqlite"), b"x").unwrap();
+        assert!(resource_present(&root, Channel::Radio).unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unknown_manifest_version_is_rejected() {
+        let root = scratch("version");
+        resource_manifest(&root, 2);
+        let error = resource_present(&root, Channel::Npc)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Unsupported resource manifest"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_reply_needs_one_agreed_nonempty_text() {
