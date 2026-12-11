@@ -402,9 +402,13 @@ pub fn two_sources(
         // Partial correlation removes the other reference before asking whether
         // this source explains any independent detail.
         let c1 = (zx - zy * xy / yy)
-            / ((xx - xy * xy / yy) * (zz - zy * zy / yy)).max(1e-20).sqrt();
+            / ((xx - xy * xy / yy) * (zz - zy * zy / yy))
+                .max(1e-20)
+                .sqrt();
         let c2 = (zy - zx * xy / xx)
-            / ((yy - xy * xy / xx) * (zz - zx * zx / xx)).max(1e-20).sqrt();
+            / ((yy - xy * xy / xx) * (zz - zx * zx / xx))
+                .max(1e-20)
+                .sqrt();
         if c1.min(c2) < JOINT_CORRELATION
             || improvement_first.min(improvement_second) < JOINT_IMPROVEMENT
             || 1.0 - residual / zz < JOINT_EXPLAINED
@@ -491,7 +495,10 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
     if short && coverage < 0.75 {
         return None;
     }
-    Some(Verification { position: position - lag as f64 / RATE as f64, score })
+    Some(Verification {
+        position: position - lag as f64 / RATE as f64,
+        score,
+    })
 }
 
 /// 短参考的「前半拟合、后半独立打分」二次确认（照搬上游
@@ -619,9 +626,9 @@ pub fn short_pair(
     let last_active = (hold..stop)
         .rev()
         .find(|&index| (reference[index] as f64).abs() >= threshold)?;
-    let evidence_age = (((q.len() as isize - origin - hold as isize - last_active as isize - 1) as f64)
-        / sr)
-        .max(0.0);
+    let evidence_age =
+        (((q.len() as isize - origin - hold as isize - last_active as isize - 1) as f64) / sr)
+            .max(0.0);
     Some(ShortPair {
         first_corr: corrs[0] as f32,
         held_corr: corrs[1] as f32,

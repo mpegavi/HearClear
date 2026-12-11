@@ -7,6 +7,8 @@ use flate2::read::ZlibDecoder;
 #[cfg(test)]
 use flate2::{write::ZlibEncoder, Compression};
 use serde::Deserialize;
+#[cfg(test)]
+use std::io::Write;
 use std::{
     collections::VecDeque,
     fs::File,
@@ -14,8 +16,6 @@ use std::{
     path::Path,
     sync::{Arc, OnceLock},
 };
-#[cfg(test)]
-use std::io::Write;
 
 pub const RATE: usize = 11025;
 pub const SHORT_SECONDS: f64 = 2.0;
@@ -162,19 +162,29 @@ fn pack_bits(bits: &[bool]) -> Vec<u8> {
 
 fn unpack_bits(bytes: &[u8], count: usize) -> Vec<bool> {
     (0..count)
-        .map(|index| bytes.get(index / 8).is_some_and(|byte| byte & (1 << (index % 8)) != 0))
+        .map(|index| {
+            bytes
+                .get(index / 8)
+                .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+        })
         .collect()
 }
 
 /// 把一段短样本收成测试用的频谱包。安装包里的模板是现成的，运行时只解码。
 #[cfg(test)]
 pub fn encode(samples: &[f32]) -> Result<Vec<u8>> {
-    if samples.is_empty() || samples.len() > 3 * RATE || samples.iter().any(|sample| !sample.is_finite()) {
+    if samples.is_empty()
+        || samples.len() > 3 * RATE
+        || samples.iter().any(|sample| !sample.is_finite())
+    {
         return Err("Invalid source for short spectral template".into());
     }
     let (levels, energy) = frames(&Analyzer::new(), samples, HOP);
     let loudest = energy.iter().copied().fold(0.0, f64::max).max(1e-19);
-    let active: Vec<bool> = energy.iter().map(|value| *value >= 1e-4 * loudest).collect();
+    let active: Vec<bool> = energy
+        .iter()
+        .map(|value| *value >= 1e-4 * loudest)
+        .collect();
     let shape = difference(&levels);
     let motion = temporal(&shape, 1);
     let mut payload = pack_bits(&active);
@@ -228,9 +238,15 @@ pub fn decode(packet: &[u8]) -> Result<Spectrum> {
     for frame in 0..frames {
         let bytes = &payload[mask + frame * 4..mask + (frame + 1) * 4];
         let bits = unpack_bits(bytes, 32);
-        shape.push(std::array::from_fn(|band| if bits[band] { 1.0 } else { -1.0 }));
+        shape.push(std::array::from_fn(
+            |band| if bits[band] { 1.0 } else { -1.0 },
+        ));
         motion.push(std::array::from_fn(|band| {
-            if bits[16 + band] { 1.0 } else { -1.0 }
+            if bits[16 + band] {
+                1.0
+            } else {
+                -1.0
+            }
         }));
     }
     Ok(Spectrum {
@@ -246,7 +262,11 @@ fn rounded(value: f64) -> i64 {
     let fraction = value - down;
     if (fraction - 0.5).abs() <= 1e-9 {
         let base = down as i64;
-        if base.rem_euclid(2) == 0 { base } else { base + 1 }
+        if base.rem_euclid(2) == 0 {
+            base
+        } else {
+            base + 1
+        }
     } else if fraction > 0.5 {
         down as i64 + 1
     } else {
@@ -326,7 +346,8 @@ pub fn verify(
     let first = origin.max(0) + radius;
     let last = (n + origin).min(reference.samples as i64) - radius;
     let span = last - first;
-    let short = (reference.samples as i64) < rounded((MINIMUM_OVERLAP + 2.0 * TOLERANCE) * RATE as f64);
+    let short =
+        (reference.samples as i64) < rounded((MINIMUM_OVERLAP + 2.0 * TOLERANCE) * RATE as f64);
     let minimum = if short {
         MINIMUM_OVERLAP.min((0.55 * reference.samples as f64 / RATE as f64).max(0.3))
     } else {
@@ -375,7 +396,12 @@ pub fn verify(
             .all(|&index| index >= 0 && (index as usize) < shape.len())
         {
             shifts.push(shift);
-            indexes.push(row_index.into_iter().map(|index| index as usize).collect::<Vec<_>>());
+            indexes.push(
+                row_index
+                    .into_iter()
+                    .map(|index| index as usize)
+                    .collect::<Vec<_>>(),
+            );
         }
     }
     if shifts.is_empty() {
@@ -410,9 +436,7 @@ pub fn verify(
         .collect();
     let pool: Vec<usize> = (0..frame_count)
         .filter(|&row| {
-            eligible(row)
-                && all_index[row] >= 0
-                && (all_index[row] as usize) < shape.len()
+            eligible(row) && all_index[row] >= 0 && (all_index[row] as usize) < shape.len()
         })
         .collect();
     if pool.is_empty() {
@@ -463,11 +487,13 @@ pub fn verify(
         })
         .collect();
     let fresh_index: Vec<usize> = fresh.iter().map(|&row| all_index[row] as usize).collect();
-    let overlap = n.min(reference.samples as i64 + shift * GRID as i64)
-        - boundary.max(shift * GRID as i64);
+    let overlap =
+        n.min(reference.samples as i64 + shift * GRID as i64) - boundary.max(shift * GRID as i64);
     if overlap < rounded(0.08 * RATE as f64)
         || fresh.len() < 3
-        || !fresh_index.iter().any(|&index| power.get(index).is_some_and(|value| *value > 1e-15))
+        || !fresh_index
+            .iter()
+            .any(|&index| power.get(index).is_some_and(|value| *value > 1e-15))
     {
         return None;
     }
@@ -504,7 +530,10 @@ pub fn verify(
     let mut floors = Vec::new();
     for seconds in [-0.81, -0.51, -0.25, -0.13, 0.13, 0.25, 0.51, 0.81] {
         let delta = rounded(seconds * RATE as f64 / HOP as f64) as isize;
-        let shifted: Vec<usize> = fresh.iter().map(|&row| row.wrapping_add_signed(delta)).collect();
+        let shifted: Vec<usize> = fresh
+            .iter()
+            .map(|&row| row.wrapping_add_signed(delta))
+            .collect();
         if shifted.first().is_some_and(|row| *row < frame_count)
             && shifted.last().is_some_and(|row| *row < frame_count)
             && shifted.iter().all(|&row| reference.active[row])
@@ -559,7 +588,10 @@ impl Bank {
             .and_then(|name| name.strip_suffix("templates.json"))
             .filter(|prefix| prefix.ends_with('.'))
             .ok_or("Expected a *.templates.json spectral bank")?;
-        let entries = read_entries(&path.with_file_name(format!("{stem}entries.npy")), short_tracks)?;
+        let entries = read_entries(
+            &path.with_file_name(format!("{stem}entries.npy")),
+            short_tracks,
+        )?;
         let packets = File::open(path.with_file_name(format!("{stem}packets.bin")))?;
         if packets.metadata()?.len() != manifest.packet_bytes {
             return Err("Incomplete spectral packets".into());
@@ -605,7 +637,8 @@ impl Bank {
         let mut packet = vec![0; bytes as usize];
         self.packets.seek(SeekFrom::Start(u64::from(offset)))?;
         self.packets.read_exact(&mut packet)?;
-        let spectrum = Arc::new(decode(&packet).map_err(|error| format!("track {track}: {error}"))?);
+        let spectrum =
+            Arc::new(decode(&packet).map_err(|error| format!("track {track}: {error}"))?);
         self.cache.push_back((track, Arc::clone(&spectrum)));
         if self.cache.len() > 32 {
             self.cache.pop_front();
@@ -672,7 +705,11 @@ fn read_entries(path: &Path, tracks: &[u32]) -> Result<Vec<(u32, u32, u32)>> {
             )
         })
         .collect();
-    if entries.iter().map(|entry| entry.0).ne(tracks.iter().copied()) {
+    if entries
+        .iter()
+        .map(|entry| entry.0)
+        .ne(tracks.iter().copied())
+    {
         return Err("Spectral template tracks differ from the short recordings".into());
     }
     Ok(entries)
@@ -689,8 +726,9 @@ mod tests {
                 let sweep = 380.0 * time + 700.0 * time * time;
                 let gate = if (index / 900) % 2 == 0 { 1.0 } else { 0.35 };
                 (gate * (std::f64::consts::TAU * sweep).sin()
-                    + 0.2 * (std::f64::consts::TAU * (900.0 * time + 40.0 * (time * 7.0).sin())).sin())
-                    as f32
+                    + 0.2
+                        * (std::f64::consts::TAU * (900.0 * time + 40.0 * (time * 7.0).sin()))
+                            .sin()) as f32
             })
             .collect()
     }

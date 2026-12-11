@@ -64,7 +64,10 @@ mod tests {
     #[test]
     fn a_period_before_a_closer_still_goes() {
         assert_eq!(display_line("他说“回家。”"), "他说“回家”");
-        assert_eq!(display_line("She said \"go home.\""), "She said \"go home\"");
+        assert_eq!(
+            display_line("She said \"go home.\""),
+            "She said \"go home\""
+        );
         assert_eq!(display_line("(Go home.)"), "(Go home)");
     }
 
@@ -99,7 +102,10 @@ mod tests {
 
     #[test]
     fn each_line_is_cleaned_and_joined_in_order() {
-        assert_eq!(display_text("第一行。\nSecond line.  "), "第一行\nSecond line");
+        assert_eq!(
+            display_text("第一行。\nSecond line.  "),
+            "第一行\nSecond line"
+        );
         assert_eq!(display_text("A.\n\nB."), "A\n\nB");
     }
 }

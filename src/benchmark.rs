@@ -31,12 +31,8 @@ pub struct Region {
 impl Region {
     /// What a correct answer at `now` looks like.
     fn expected(&self, now: f64) -> Option<(&str, f64)> {
-        (!self.audio_id.is_empty()).then(|| {
-            (
-                self.audio_id.as_str(),
-                self.offset + (now - self.start),
-            )
-        })
+        (!self.audio_id.is_empty())
+            .then(|| (self.audio_id.as_str(), self.offset + (now - self.start)))
     }
 }
 
@@ -70,7 +66,8 @@ impl Labels {
     /// numbers look plausible and the region carrying the mistake is the one
     /// the change under test was meant to fix.
     pub fn read(json: &str) -> Result<Self, LabelsError> {
-        let labels: Self = serde_json::from_str(json).map_err(|error| LabelsError::Json(error.to_string()))?;
+        let labels: Self =
+            serde_json::from_str(json).map_err(|error| LabelsError::Json(error.to_string()))?;
         validate(&labels.regions, None).map_err(LabelsError::Layout)?;
         if labels.regions.iter().any(|region| {
             !region.start.is_finite() || !region.end.is_finite() || !region.offset.is_finite()
@@ -162,11 +159,18 @@ impl std::fmt::Display for LabelError {
         match self {
             Self::PastEnd { index } => write!(f, "Region {index} ends after the recording"),
             Self::OutOfOrder { index } => {
-                write!(f, "Region {index} does not start after region {} ends", index - 1)
+                write!(
+                    f,
+                    "Region {index} does not start after region {} ends",
+                    index - 1
+                )
             }
             Self::Empty { index } => write!(f, "Region {index} needs start < end"),
             Self::AmbiguousWithRecording { index } => {
-                write!(f, "An ambiguous region cannot name one recording (region {index})")
+                write!(
+                    f,
+                    "An ambiguous region cannot name one recording (region {index})"
+                )
             }
             Self::NoRegions => write!(f, "No regions labelled"),
         }
@@ -423,7 +427,9 @@ mod tests {
             {"start":1.0,"end":5.0,"audio_id":"a"},
             {"start":4.0,"end":8.0,"audio_id":"b"}]}"#;
         assert_eq!(
-            Labels::read(overlapping).err().map(|error| error.to_string()),
+            Labels::read(overlapping)
+                .err()
+                .map(|error| error.to_string()),
             Some("Region 1 does not start after region 0 ends".into())
         );
         let past_end = r#"{"regions":[{"start":1.0,"end":5.0,"audio_id":"a"}]}"#;

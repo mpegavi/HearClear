@@ -98,7 +98,9 @@ pub(crate) fn observe(feed: &mut Feed, broadcast: Option<Broadcast>, now: Instan
         // 同一句仍在屏幕上：保留原来的停留期限，也保留它按音频顺序的位置。
         // 两条可以同时在屏上，把旧的一条挪到最前会让它们每次刷新都交换位置。
         let entry = feed.visible.remove(index).expect("police line");
-        let at = feed.visible.partition_point(|other| other.broadcast.started_at >= entry.broadcast.started_at);
+        let at = feed
+            .visible
+            .partition_point(|other| other.broadcast.started_at >= entry.broadcast.started_at);
         feed.visible.insert(at, entry);
         return;
     }
@@ -149,7 +151,10 @@ pub(crate) fn reading_seconds(caption: &crate::radio::Caption) -> f64 {
     } else {
         caption.cue.translation.as_str()
     };
-    let chars = text.chars().filter(|character| !character.is_whitespace()).count() as f64;
+    let chars = text
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .count() as f64;
     let reading = (2.5 + chars / 4.0).clamp(4.0, 60.0);
     let voice = (caption.cue.end - caption.cue.start).max(0.0) + 2.0;
     // 阅读估计和语音长度都封顶到 60 s：单条警频字幕最多停留一分钟，
@@ -234,7 +239,11 @@ mod tests {
         hud_like.reset();
         assert!(hud_like.is_empty());
         // 重置之后同一句可以重新进来，说明退场表确实被清了。
-        observe(&mut hud_like, Some(broadcast("a", 1.0)), now + Duration::from_secs(1));
+        observe(
+            &mut hud_like,
+            Some(broadcast("a", 1.0)),
+            now + Duration::from_secs(1),
+        );
         assert_eq!(hud_like.len(), 1);
     }
 
@@ -269,7 +278,9 @@ mod tests {
             );
         }
         assert!(
-            !feed.iter().any(|entry| entry.broadcast.caption.audio_id == "long"),
+            !feed
+                .iter()
+                .any(|entry| entry.broadcast.caption.audio_id == "long"),
             "长播报应该已经被挤掉"
         );
         // 短播报都过期了，但长播报自己的期限还没到。
@@ -278,7 +289,9 @@ mod tests {
         observe(&mut feed, Some(broadcast("fresh", 20.0)), later);
         observe(&mut feed, Some(long), later);
         assert!(
-            !feed.iter().any(|entry| entry.broadcast.caption.audio_id == "long"),
+            !feed
+                .iter()
+                .any(|entry| entry.broadcast.caption.audio_id == "long"),
             "被挤掉的长播报重新出现了"
         );
     }
@@ -292,18 +305,30 @@ mod tests {
         let start = Instant::now();
         let cap = usize::from(MAX_POLICE_RECENT_LINES);
         for index in 0..=cap {
-            observe(&mut feed, Some(broadcast(&format!("line{index}"), 1.0 + index as f64)), start);
+            observe(
+                &mut feed,
+                Some(broadcast(&format!("line{index}"), 1.0 + index as f64)),
+                start,
+            );
         }
         // 队列已满，最早那句被挤掉了。
         assert_eq!(feed.len(), cap);
         assert!(
-            !feed.iter().any(|entry| entry.broadcast.caption.audio_id == "line0"),
+            !feed
+                .iter()
+                .any(|entry| entry.broadcast.caption.audio_id == "line0"),
             "line0 应该已经被挤掉"
         );
         // 它又被报了回来：不能重新出现。
-        observe(&mut feed, Some(broadcast("line0", 1.0)), start + Duration::from_millis(500));
+        observe(
+            &mut feed,
+            Some(broadcast("line0", 1.0)),
+            start + Duration::from_millis(500),
+        );
         assert!(
-            !feed.iter().any(|entry| entry.broadcast.caption.audio_id == "line0"),
+            !feed
+                .iter()
+                .any(|entry| entry.broadcast.caption.audio_id == "line0"),
             "被挤掉的句子重新出现了"
         );
     }

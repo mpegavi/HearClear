@@ -16,8 +16,8 @@ use windows_sys::{
         Media::Audio::*,
         System::{
             Com::{
-                CoInitializeEx, CoTaskMemFree, CoUninitialize, StructuredStorage::PROPVARIANT, BLOB,
-                COINIT_MULTITHREADED,
+                CoInitializeEx, CoTaskMemFree, CoUninitialize, StructuredStorage::PROPVARIANT,
+                BLOB, COINIT_MULTITHREADED,
             },
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Threading::{CreateEventW, WaitForSingleObject},
@@ -283,29 +283,32 @@ impl Capture {
         // WAVEFORMATEXTENSIBLE 里 dwChannelMask 固定在 WAVEFORMATEX(18 字节) +
         // 2 字节 union 之后，也就是偏移 20。
         const CHANNEL_MASK_OFFSET: usize = 20;
-        let (channels, mask, rate) = if unsafe { get_mix_format(client.0, &mut mix) } == 0
-            && !mix.is_null()
-        {
-            let wave = unsafe { &*mix };
-            let channels = wave.nChannels.clamp(1, 8);
-            let mask = if wave.cbSize >= 22 {
-                unsafe { std::ptr::read_unaligned((mix as *const u8).add(CHANNEL_MASK_OFFSET) as *const u32) }
-            } else if channels == 2 {
-                0x1 | 0x2
+        let (channels, mask, rate) =
+            if unsafe { get_mix_format(client.0, &mut mix) } == 0 && !mix.is_null() {
+                let wave = unsafe { &*mix };
+                let channels = wave.nChannels.clamp(1, 8);
+                let mask = if wave.cbSize >= 22 {
+                    unsafe {
+                        std::ptr::read_unaligned(
+                            (mix as *const u8).add(CHANNEL_MASK_OFFSET) as *const u32
+                        )
+                    }
+                } else if channels == 2 {
+                    0x1 | 0x2
+                } else {
+                    0
+                };
+                // 只接受常见的原生率。端点报出奇怪的值就退回 44.1k，
+                // 免得后面按采集率算出来的节奏全错。
+                let rate = match wave.nSamplesPerSec {
+                    8_000 | 11_025 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000
+                    | 88_200 | 96_000 | 176_400 | 192_000 => wave.nSamplesPerSec,
+                    _ => RATE,
+                };
+                (usize::from(channels), mask, rate)
             } else {
-                0
+                (2usize, 0x1 | 0x2, RATE)
             };
-            // 只接受常见的原生率。端点报出奇怪的值就退回 44.1k，
-            // 免得后面按采集率算出来的节奏全错。
-            let rate = match wave.nSamplesPerSec {
-                8_000 | 11_025 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000
-                | 88_200 | 96_000 | 176_400 | 192_000 => wave.nSamplesPerSec,
-                _ => RATE,
-            };
-            (usize::from(channels), mask, rate)
-        } else {
-            (2usize, 0x1 | 0x2, RATE)
-        };
         if !mix.is_null() {
             unsafe { CoTaskMemFree(mix.cast()) };
         }
@@ -453,8 +456,7 @@ impl Capture {
             // WASAPI owns this buffer until ReleaseBuffer on this same thread.
             // 32 bit float × channels → channels * 4 bytes per frame.
             let frame_bytes = channels * 4;
-            let bytes =
-                unsafe { std::slice::from_raw_parts(data, frames as usize * frame_bytes) };
+            let bytes = unsafe { std::slice::from_raw_parts(data, frames as usize * frame_bytes) };
             for chunk in bytes.chunks_exact(frame_bytes) {
                 let mut frame = Vec::with_capacity(channels);
                 for channel in 0..channels {

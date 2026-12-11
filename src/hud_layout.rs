@@ -1,6 +1,8 @@
 //! The JSON layout exported by Veyra-LocalizationPlus's offline HUD editor.
 
-use crate::{BlockPaint, LyricsMode, LyricsPosition, PoliceFeedMode, Result, Settings};
+use crate::{
+    BlockPaint, LyricsMode, LyricsPosition, PoliceFeedMode, Result, Settings, SubtitlePosition,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -70,21 +72,35 @@ impl HudPanel {
         let [_, top, _, viewport_height] = viewport;
         let bottom = top + viewport_height;
         let gap = (viewport_height / 100).max(4);
-        let blockers: Vec<_> = obstacles.iter().filter(|&&[left, _, span, _]| {
-            x < left + span && left < x + width
-        }).map(|&[_, y, _, h]| (y - gap, y + h + gap)).collect();
-        let candidates = std::iter::once(old_y).chain(blockers.iter().flat_map(|&(a, b)| [a - height, b]));
-        let y = candidates.filter(|&y| {
-            y >= top && y + height <= bottom
-                && blockers.iter().all(|&(a, b)| y >= b || y + height <= a)
-        }).min_by_key(|&y| (y.abs_diff(old_y), y))?;
+        let blockers: Vec<_> = obstacles
+            .iter()
+            .filter(|&&[left, _, span, _]| x < left + span && left < x + width)
+            .map(|&[_, y, _, h]| (y - gap, y + h + gap))
+            .collect();
+        let candidates =
+            std::iter::once(old_y).chain(blockers.iter().flat_map(|&(a, b)| [a - height, b]));
+        let y = candidates
+            .filter(|&y| {
+                y >= top
+                    && y + height <= bottom
+                    && blockers.iter().all(|&(a, b)| y >= b || y + height <= a)
+            })
+            .min_by_key(|&y| (y.abs_diff(old_y), y))?;
         self.bounds[1] = y;
         let available = if self.top_inset.is_some() {
-            blockers.iter().filter_map(|&(a, _)| (a >= y + height).then_some(a))
-                .min().unwrap_or(bottom) - y
+            blockers
+                .iter()
+                .filter_map(|&(a, _)| (a >= y + height).then_some(a))
+                .min()
+                .unwrap_or(bottom)
+                - y
         } else {
-            y + height - blockers.iter().filter_map(|&(_, b)| (b <= y).then_some(b))
-                .max().unwrap_or(top)
+            y + height
+                - blockers
+                    .iter()
+                    .filter_map(|&(_, b)| (b <= y).then_some(b))
+                    .max()
+                    .unwrap_or(top)
         };
         self.max_height = self.max_height.min(available).max(height);
         Some(self)
@@ -126,7 +142,11 @@ impl HudPanel {
                 f64::from(size) * height_scale
             }
         };
-        let min_font = if is_lyrics || imported.is_some() { 10 } else { 13 };
+        let min_font = if is_lyrics || imported.is_some() {
+            10
+        } else {
+            13
+        };
         let font_size = (font_size.round() as i32).clamp(min_font, 144);
         let prefix_size = block
             .paint
@@ -140,7 +160,8 @@ impl HudPanel {
                 |size| (f64::from(size) * height_scale).round() as i32,
             )
             .clamp(8, 220);
-        let secondary_size = block.secondary_text_size
+        let secondary_size = block
+            .secondary_text_size
             .map(|size| (f64::from(size) * height_scale).round() as i32)
             .unwrap_or_else(|| match module {
                 Module::PoliceStatus => font_size * 2 / 3,
@@ -160,16 +181,28 @@ impl HudPanel {
             let center = (width - caption_width) / 2;
             match module {
                 Module::Dialogue => [center, dialogue_top, caption_width, caption_height],
-                Module::Npc => [center, dialogue_top - base_height, caption_width, caption_height],
+                Module::Npc => [
+                    center,
+                    dialogue_top - base_height,
+                    caption_width,
+                    caption_height,
+                ],
                 Module::PoliceRadio => [width * 3 / 100, height / 8, width / 3, caption_height],
                 Module::PoliceStatus => {
                     let top = if recent_police && styles.blocks.police_radio.position.is_none() {
-                        let [_, top, _, rows] = Self::place(Module::PoliceRadio, [width, height], settings, layout).bounds;
+                        let [_, top, _, rows] =
+                            Self::place(Module::PoliceRadio, [width, height], settings, layout)
+                                .bounds;
                         top + rows + 8
                     } else {
                         height / 8 + base_height + 8
                     };
-                    [width * 3 / 100, top, width * 23 / 100, (height - top).min(font_size * 22)]
+                    [
+                        width * 3 / 100,
+                        top,
+                        width * 23 / 100,
+                        (height - top).min(font_size * 22),
+                    ]
                 }
                 Module::Lyrics if styles.lyrics_position.compact() => {
                     let edge = height / 20;
@@ -191,6 +224,24 @@ impl HudPanel {
                 }
             }
         };
+        // 对白字幕的三档锚点：Top 贴顶、AboveOfficial 顶到官方字幕带上方、
+        // Below 维持原来的固定槽位（默认，行为不变）。
+        if imported.is_none() && module == Module::Dialogue {
+            let margin = (f64::from(height) * settings.bottom_margin).round() as i32;
+            let top_limit = height / 12;
+            let bottom_limit = height - margin - panel_height;
+            match styles.subtitle_position {
+                SubtitlePosition::Below => {}
+                SubtitlePosition::Top => y = top_limit,
+                SubtitlePosition::AboveOfficial => {
+                    // 官方字幕带在 76% 处；再留 2% 高度做呼吸间距。
+                    let band_top = height * 76 / 100;
+                    let gap = (height / 50).max(4);
+                    y = band_top - gap - panel_height;
+                }
+            }
+            y = y.clamp(top_limit, bottom_limit.max(top_limit));
+        }
         if is_lyrics {
             match lyrics_mode {
                 LyricsMode::Scroll => {
@@ -205,7 +256,8 @@ impl HudPanel {
         } else if module == Module::PoliceRadio && recent_police {
             panel_width = panel_width.max(font_size * 12);
             let rows = i32::from(styles.recent_police_lines()).max(2);
-            panel_height = panel_height.max((font_size * (3 * rows / 2 + 2)).min(height * 38 / 100));
+            panel_height =
+                panel_height.max((font_size * (3 * rows / 2 + 2)).min(height * 38 / 100));
         } else if module == Module::PoliceStatus {
             panel_width = panel_width.max(font_size * 8);
         } else if block.text_size.is_some() {
@@ -297,11 +349,32 @@ mod tests {
         panel.bounds[1] += 100;
         let [x, _, width, height] = panel.bounds;
         let native_top = 100 + 1080 * 76 / 100;
-        let repositioned = panel.avoid_vertical(
-            [200, 100, 1920, 1080],
-            &[[392, native_top, 1536, 108]],
-        ).unwrap();
-        assert_eq!(repositioned.bounds, [x, native_top - 10 - height, width, height]);
+        let repositioned = panel
+            .avoid_vertical([200, 100, 1920, 1080], &[[392, native_top, 1536, 108]])
+            .unwrap();
+        assert_eq!(
+            repositioned.bounds,
+            [x, native_top - 10 - height, width, height]
+        );
+    }
+
+    #[test]
+    fn subtitle_position_anchors_above_or_below_the_official_band() {
+        let below = HudPanel::place(Module::Dialogue, [1920, 1080], &Settings::default(), None);
+
+        let mut settings = Settings::default();
+        settings.subtitle_styles.subtitle_position = SubtitlePosition::Top;
+        let top = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, None);
+        assert_eq!(top.bounds[1], 1080 / 12);
+        assert_eq!(top.bounds[3], below.bounds[3]);
+
+        settings.subtitle_styles.subtitle_position = SubtitlePosition::AboveOfficial;
+        let above = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, None);
+        let expected = 1080 * 76 / 100 - (1080 / 50).max(4) - above.bounds[3];
+        assert_eq!(above.bounds[1], expected);
+        assert!(above.bounds[1] + above.bounds[3] <= 1080);
+        // Top and AboveOfficial both sit above the default below-the-band slot.
+        assert!(top.bounds[1] < below.bounds[1] && above.bounds[1] < below.bounds[1]);
     }
 
     fn layout() -> HudLayout {
@@ -337,7 +410,10 @@ mod tests {
         // 0.53 按 5% 一档收成 0.55，高度不动。
         settings.subtitle_styles.blocks.dialogue.wrap_width = Some(0.53);
         let wrapped = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, Some(&layout));
-        assert_eq!(wrapped.bounds[2], (plain.bounds[2] as f64 * 0.55).round() as i32);
+        assert_eq!(
+            wrapped.bounds[2],
+            (plain.bounds[2] as f64 * 0.55).round() as i32
+        );
         assert_eq!(wrapped.bounds[3], plain.bounds[3]);
     }
 

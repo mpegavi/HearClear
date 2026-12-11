@@ -1,26 +1,26 @@
+pub mod benchmark;
 mod compact;
 mod conversation_catalog;
-pub mod benchmark;
 // 采集层只在 Windows 编译，非 Windows 构建时这里的下混函数只在测试里用到。
+#[cfg(any(windows, test))]
+mod caption_timing;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod downmix;
 mod fingerprint;
 mod library;
-mod media_balance;
 pub mod lyric_text;
+mod media_balance;
 mod overlap;
-mod spectral;
 #[cfg(any(windows, test))]
 mod police_feed;
 mod police_reset;
+mod police_sequence;
 mod police_status;
 mod police_waveform;
-mod police_sequence;
-mod wanted;
 mod settings;
+mod spectral;
 mod sqlite;
-#[cfg(any(windows, test))]
-mod caption_timing;
+mod wanted;
 
 pub mod database_version;
 pub mod hotkey;
@@ -34,9 +34,10 @@ pub mod wav;
 pub use settings::{
     configured_resource_directory, BlockPaint, BlockStyle, BlockStyles, ChannelStyle, Channels,
     Display, HudPosition, HudSize, InkStyle, LyricsMode, LyricsPosition, PoliceDisplay,
-    PoliceFeedMode, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
-    DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE,
-    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, POLICE_IDLE_SECONDS_RANGE,
+    PoliceFeedMode, Settings, SubtitlePosition, SubtitleStyles, AUTO_FONT_FAMILY,
+    DEFAULT_FONT_FAMILY, DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES,
+    LETTER_SPACING_RANGE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
+    POLICE_IDLE_SECONDS_RANGE,
 };
 
 #[cfg(windows)]

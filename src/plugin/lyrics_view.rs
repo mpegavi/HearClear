@@ -471,7 +471,11 @@ impl LyricRow {
     ) -> Self {
         let (primary, original) = lyric_text(cue, mode);
         let main = encode(&primary);
-        let detail = if strong { encode(&original) } else { Vec::new() };
+        let detail = if strong {
+            encode(&original)
+        } else {
+            Vec::new()
+        };
         let detail_size = (size * 7 / 10).max(9);
         let note = if note_size > 0 && !main.is_empty() {
             let width_note = surface.music_note_width(note_size);

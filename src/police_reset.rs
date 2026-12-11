@@ -13,14 +13,56 @@ const MIN_CORRELATION: f64 = 0.74;
 const MIN_HALF: f64 = 0.72;
 const MIN_CONFIRM: f64 = 0.60;
 const LOW: [[f64; 6]; 3] = [
-    [0.8670554977128987, -1.697267501510117, 0.8670554977128987, 1.0, -1.9269752429481688, 0.949115414948155],
-    [1.0, -1.9575073406340593, 1.0, 1.0, -1.832223552862223, 0.9077086167399073],
-    [1.0, -1.9575073406340593, 1.0, 1.0, -1.8212640785230279, 0.8607992324903357],
+    [
+        0.8670554977128987,
+        -1.697267501510117,
+        0.8670554977128987,
+        1.0,
+        -1.9269752429481688,
+        0.949115414948155,
+    ],
+    [
+        1.0,
+        -1.9575073406340593,
+        1.0,
+        1.0,
+        -1.832223552862223,
+        0.9077086167399073,
+    ],
+    [
+        1.0,
+        -1.9575073406340593,
+        1.0,
+        1.0,
+        -1.8212640785230279,
+        0.8607992324903357,
+    ],
 ];
 const HIGH: [[f64; 6]; 3] = [
-    [0.7925981468563088, -1.491500995857124, 0.7925981468563088, 1.0, -1.8558024371057134, 0.9182456654249106],
-    [1.0, -1.8817871348461779, 1.0, 1.0, -1.6621825769923493, 0.8595832421227569],
-    [1.0, -1.8817871348461779, 1.0, 1.0, -1.681023044111656, 0.7866240160570204],
+    [
+        0.7925981468563088,
+        -1.491500995857124,
+        0.7925981468563088,
+        1.0,
+        -1.8558024371057134,
+        0.9182456654249106,
+    ],
+    [
+        1.0,
+        -1.8817871348461779,
+        1.0,
+        1.0,
+        -1.6621825769923493,
+        0.8595832421227569,
+    ],
+    [
+        1.0,
+        -1.8817871348461779,
+        1.0,
+        1.0,
+        -1.681023044111656,
+        0.7866240160570204,
+    ],
 ];
 
 struct Template {
@@ -68,7 +110,10 @@ impl Detector {
                 .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four pcm bytes")))
                 .collect();
             if samples.iter().any(|sample| !sample.is_finite())
-                || samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs())) > 1.0
+                || samples
+                    .iter()
+                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+                    > 1.0
             {
                 return Err(format!("Invalid police reset PCM {name}").into());
             }
@@ -94,7 +139,11 @@ impl Detector {
         } else {
             resample(tail, rate, RATE)
         };
-        let shortest = self.templates.iter().map(|template| template.low.len()).min()?;
+        let shortest = self
+            .templates
+            .iter()
+            .map(|template| template.low.len())
+            .min()?;
         if query.len() < shortest {
             return None;
         }
@@ -280,6 +329,8 @@ mod tests {
         assert!(detector.observe(&extended, RATE, 3.25).is_none());
         detector.reset();
         assert!(detector.observe(&clip, RATE, 3.0).is_some());
-        assert!(detector.observe(&noise(3, 2 * RATE as usize, 0.1), RATE, 6.0).is_none());
+        assert!(detector
+            .observe(&noise(3, 2 * RATE as usize, 0.1), RATE, 6.0)
+            .is_none());
     }
 }

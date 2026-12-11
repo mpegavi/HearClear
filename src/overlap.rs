@@ -110,7 +110,7 @@ pub fn verify_rows(
     let mut accepted_bins = std::collections::HashSet::new();
     let mut accepted_hashes = std::collections::HashSet::new();
     let mut ends = std::collections::BTreeSet::new();
-    for (row, &( _, end, first, _, hash, recent)) in hit.iter().zip(&kept) {
+    for (row, &(_, end, first, _, hash, recent)) in hit.iter().zip(&kept) {
         if !row[best] {
             continue;
         }
@@ -152,7 +152,7 @@ fn spectrogram(analyzer: &Analyzer, samples: &[f32]) -> Vec<[f64; 256]> {
     spec
 }
 
-fn peak_mask(spec: &[ [f64; 256] ]) -> Vec<[bool; 256]> {
+fn peak_mask(spec: &[[f64; 256]]) -> Vec<[bool; 256]> {
     let frames = spec.len();
     let mut contrast = vec![[0.0; 256]; frames];
     for (frame, row) in spec.iter().enumerate() {
@@ -237,9 +237,11 @@ mod tests {
             let bend = (unit() - 0.5) * 900.0;
             for index in 0..len.min(sound.len() - start) {
                 let time = index as f64 / rate as f64;
-                let window = 0.5 - 0.5 * (std::f64::consts::TAU * index as f64 / len.max(1) as f64).cos();
-                sound[start + index] +=
-                    (window * (std::f64::consts::TAU * (freq * time + bend * time * time)).sin()) as f32;
+                let window =
+                    0.5 - 0.5 * (std::f64::consts::TAU * index as f64 / len.max(1) as f64).cos();
+                sound[start + index] += (window
+                    * (std::f64::consts::TAU * (freq * time + bend * time * time)).sin())
+                    as f32;
             }
         }
         sound

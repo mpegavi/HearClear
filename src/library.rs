@@ -324,10 +324,15 @@ impl Library {
             return Err(format!("Empty GameSub {id} database").into());
         }
         let (references, reference_notice) = match (&mut postings, track_index_path) {
-            (Postings::Compact(compact), Some(path)) => match crate::compact::TrackIndex::open(&path, compact) {
-                Ok(index) => (References::Track(index), None),
-                Err(error) => (References::None, Some(format!("Track index unavailable: {error}"))),
-            },
+            (Postings::Compact(compact), Some(path)) => {
+                match crate::compact::TrackIndex::open(&path, compact) {
+                    Ok(index) => (References::Track(index), None),
+                    Err(error) => (
+                        References::None,
+                        Some(format!("Track index unavailable: {error}")),
+                    ),
+                }
+            }
             (Postings::Sqlite, _) => (References::Sqlite, None),
             _ => (References::None, None),
         };
@@ -362,15 +367,20 @@ impl Library {
     }
 
     /// Reference hashes for one known recording. `None` means this library has no per-track index.
-    pub fn reference_rows(&mut self, track: i64, first: i64, last: i64) -> Result<Option<Vec<(i32, u32)>>> {
+    pub fn reference_rows(
+        &mut self,
+        track: i64,
+        first: i64,
+        last: i64,
+    ) -> Result<Option<Vec<(i32, u32)>>> {
         match &mut self.references {
             References::None => Ok(None),
             References::Track(index) => index.rows(track, first, last).map(Some),
             References::Sqlite => {
                 let read = (|| -> Result<Vec<(i32, u32)>> {
-                    let mut rows = self.database.prepare(
-                        "SELECT t,h FROM fp WHERE n=?1 AND t>=?2 AND t<=?3 LIMIT 8001",
-                    )?;
+                    let mut rows = self
+                        .database
+                        .prepare("SELECT t,h FROM fp WHERE n=?1 AND t>=?2 AND t<=?3 LIMIT 8001")?;
                     rows.integer_arg(1, track)?;
                     rows.integer_arg(2, first)?;
                     rows.integer_arg(3, last)?;
@@ -378,7 +388,9 @@ impl Library {
                     while rows.step()? {
                         let time = rows.integer(0);
                         let hash = rows.integer(1);
-                        if !(0..=i64::from(i32::MAX)).contains(&time) || !(0..=i64::from(u32::MAX)).contains(&hash) {
+                        if !(0..=i64::from(i32::MAX)).contains(&time)
+                            || !(0..=i64::from(u32::MAX)).contains(&hash)
+                        {
                             return Err("Invalid reference fingerprint".into());
                         }
                         found.push((time as i32, hash as u32));
@@ -522,7 +534,9 @@ impl Library {
     }
 
     pub fn is_podcast(&self, track: i64) -> Result<bool> {
-        let mut row = self.database.prepare("SELECT info FROM tracks WHERE n=?1")?;
+        let mut row = self
+            .database
+            .prepare("SELECT info FROM tracks WHERE n=?1")?;
         row.integer_arg(1, track)?;
         Ok(row.step()? && podcast_metadata(&row.text(0)))
     }
@@ -577,10 +591,16 @@ fn load_npc_scope(
         by_id.insert(info.id.as_str(), *track);
     }
     let mut contexts = HashMap::<&str, Vec<i64>>::new();
-    let clips = document["clips"].as_object().ok_or("NPC catalog has no clips")?;
+    let clips = document["clips"]
+        .as_object()
+        .ok_or("NPC catalog has no clips")?;
     for (audio_id, clip) in clips {
         let acoustic = clip["acoustic_id"].as_str().unwrap_or(audio_id);
-        let Some(track) = by_id.get(acoustic).or_else(|| by_id.get(audio_id.as_str())).copied() else {
+        let Some(track) = by_id
+            .get(acoustic)
+            .or_else(|| by_id.get(audio_id.as_str()))
+            .copied()
+        else {
             continue;
         };
         if let Some(context) = clip["context"].as_str() {
@@ -588,7 +608,9 @@ fn load_npc_scope(
         }
     }
     let mut scope: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
-    let topics = document["topics"].as_array().ok_or("NPC catalog has no topics")?;
+    let topics = document["topics"]
+        .as_array()
+        .ok_or("NPC catalog has no topics")?;
     for topic in topics {
         let mut members = std::collections::HashSet::new();
         for slot in topic["slots"].as_array().into_iter().flatten() {
@@ -601,7 +623,10 @@ fn load_npc_scope(
             }
         }
         for track in &members {
-            scope.entry(*track).or_default().extend(members.iter().copied());
+            scope
+                .entry(*track)
+                .or_default()
+                .extend(members.iter().copied());
         }
     }
     Ok(scope)
@@ -610,8 +635,16 @@ fn load_npc_scope(
 fn podcast_metadata(info: &str) -> bool {
     let info: serde_json::Value = serde_json::from_str(info).unwrap_or_default();
     info["source_kind"] == "podcast"
-        || info["categories"].as_array().into_iter().flatten().any(|name| name == "podcast")
-        || info["refs"].as_array().into_iter().flatten().any(|row| row["category"] == "podcast")
+        || info["categories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|name| name == "podcast")
+        || info["refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|row| row["category"] == "podcast")
 }
 
 /// Whether this reading still agrees with the first one.
@@ -669,7 +702,9 @@ mod tests {
         assert!(podcast_metadata(r#"{"categories":["speech","podcast"]}"#));
         assert!(podcast_metadata(r#"{"refs":[{"category":"podcast"}]}"#));
         assert!(podcast_metadata(r#"{"source_kind":"podcast"}"#));
-        assert!(!podcast_metadata(r#"{"title":"Podcast Hour","categories":["talk"]}"#));
+        assert!(!podcast_metadata(
+            r#"{"title":"Podcast Hour","categories":["talk"]}"#
+        ));
         assert!(!podcast_metadata(""));
     }
 }

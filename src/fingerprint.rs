@@ -11,11 +11,14 @@ pub fn speech_band(samples: &[f32], rate: u32) -> Vec<f32> {
     let remove_bass = smoothing(280.0);
     let remove_treble = smoothing(3500.0f32.min(rate as f32 * 0.45));
     let (mut bass, mut voice) = (0.0, 0.0);
-    samples.iter().map(|&sample| {
-        bass += remove_bass * (sample - bass);
-        voice += remove_treble * (sample - bass - voice);
-        voice
-    }).collect()
+    samples
+        .iter()
+        .map(|&sample| {
+            bass += remove_bass * (sample - bass);
+            voice += remove_treble * (sample - bass - voice);
+            voice
+        })
+        .collect()
 }
 
 pub struct Analyzer {
@@ -260,8 +263,9 @@ fn ratio(from: u32, to: u32) -> (u64, u64) {
 /// 求和区间不对的公共常数会把整段信号压掉近 `up` 倍——48k→11025 实测
 /// 幅度只剩 1/147。逐相归一既去掉这个增益错误，也顺手抹平相间纹波。
 fn filter(from: u32, to: u32) -> std::sync::Arc<Vec<(isize, Vec<f32>)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(u32, u32, std::sync::Arc<Vec<(isize, Vec<f32>)>>)>>> =
-        std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(u32, u32, std::sync::Arc<Vec<(isize, Vec<f32>)>>)>>,
+    > = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     if let Some((_, _, taps)) = cache
         .lock()
@@ -329,7 +333,8 @@ struct SharedFeatures {
 }
 
 fn shared() -> &'static std::sync::Mutex<SharedFeatures> {
-    static SHARED: std::sync::OnceLock<std::sync::Mutex<SharedFeatures>> = std::sync::OnceLock::new();
+    static SHARED: std::sync::OnceLock<std::sync::Mutex<SharedFeatures>> =
+        std::sync::OnceLock::new();
     SHARED.get_or_init(|| {
         std::sync::Mutex::new(SharedFeatures {
             resampled: std::collections::VecDeque::new(),
@@ -352,7 +357,9 @@ pub fn shared_resample(input: &[f32], from: u32, to: u32) -> std::sync::Arc<[f32
     drop(cache);
     let audio: std::sync::Arc<[f32]> = resample(input, from, to).into();
     let mut cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
-    cache.resampled.push_front((key, from, to, std::sync::Arc::clone(&audio)));
+    cache
+        .resampled
+        .push_front((key, from, to, std::sync::Arc::clone(&audio)));
     cache.resampled.truncate(8);
     audio
 }
@@ -373,7 +380,9 @@ pub fn shared_hashes(samples: &[f32], density: f64) -> std::sync::Arc<[(i32, u32
     let analyzer = Analyzer::new();
     let hashes: std::sync::Arc<[(i32, u32)]> = analyzer.hashes(samples, density).into();
     let mut cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
-    cache.hashes.push_front((key, density_key, std::sync::Arc::clone(&hashes)));
+    cache
+        .hashes
+        .push_front((key, density_key, std::sync::Arc::clone(&hashes)));
     cache.hashes.truncate(8);
     hashes
 }

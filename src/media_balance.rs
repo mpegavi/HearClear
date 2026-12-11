@@ -56,8 +56,7 @@ impl MediaStereoGate {
         if self.last_capture.is_some_and(|last| end <= last) {
             return self.blocked;
         }
-        if self.track != Some(track) || self.origin.is_none_or(|old| (origin - old).abs() >= jump)
-        {
+        if self.track != Some(track) || self.origin.is_none_or(|old| (origin - old).abs() >= jump) {
             self.reset();
             self.track = Some(track);
             self.origin = Some(origin);
@@ -134,9 +133,7 @@ pub fn matched_stereo_difference(
         }
         if left_power.is_finite() && right_power.is_finite() && left_power.max(right_power) > 1e-20
         {
-            ratios.push(
-                10.0 * (left_power.max(1e-20) / right_power.max(1e-20)).log10(),
-            );
+            ratios.push(10.0 * (left_power.max(1e-20) / right_power.max(1e-20)).log10());
         }
     }
     if ratios.len() < 4 {
@@ -221,10 +218,7 @@ mod tests {
         ];
         // 最近 0.5 秒大约从第 21 帧开始，峰要落在这段里。
         let frames = [24i32, 26];
-        let pairs = [
-            (pairs[0], frames[0]),
-            (pairs[1], frames[1]),
-        ];
+        let pairs = [(pairs[0], frames[0]), (pairs[1], frames[1])];
         let difference =
             matched_stereo_difference(&Analyzer::new(), &left, &right, rate, &pairs).unwrap();
         assert!((difference - 10.0).abs() < 0.05, "{difference}");

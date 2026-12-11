@@ -116,7 +116,14 @@ struct Hyp {
 }
 
 impl Hyp {
-    fn new(rid: i64, public: String, variant: String, view: usize, origin: f64, stamp: f64) -> Self {
+    fn new(
+        rid: i64,
+        public: String,
+        variant: String,
+        view: usize,
+        origin: f64,
+        stamp: f64,
+    ) -> Self {
         Self {
             rid,
             public,
@@ -188,7 +195,10 @@ fn window_energy(y: &[f32], block: usize) -> Vec<f64> {
     if y.len() < block {
         return out;
     }
-    let mut acc: f64 = y[..block].iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
+    let mut acc: f64 = y[..block]
+        .iter()
+        .map(|x| f64::from(*x) * f64::from(*x))
+        .sum();
     out.push(acc);
     for i in block..y.len() {
         let add = f64::from(y[i]) * f64::from(y[i]);
@@ -382,15 +392,20 @@ fn process(
         }
     }
     let negative = h.blocks.values().filter(|(cls, _, _)| *cls == 1).count();
-    let nh = h.hashes.iter().map(|(_, k)| *k).collect::<HashSet<_>>().len();
+    let nh = h
+        .hashes
+        .iter()
+        .map(|(_, k)| *k)
+        .collect::<HashSet<_>>()
+        .len();
 
     // Observed reference events: union the intervals actually covered by the query
     // so a missing gap is not credited as recall.
     let dur = reference.len() as f64 / sr;
     let age = end - aligned - dur;
     let li = (((start - aligned) * sr / HOP as f64).ceil()).max(0.0) as i64;
-    let ui = (((dur * sr / HOP as f64).floor())
-        .min(((end - aligned) * sr / HOP as f64).floor())) as i64;
+    let ui =
+        (((dur * sr / HOP as f64).floor()).min(((end - aligned) * sr / HOP as f64).floor())) as i64;
     if li < ui {
         let mut merged = h.intervals.clone();
         merged.push((li, ui));
@@ -586,7 +601,13 @@ impl Sequence {
         1.0 + (0.0f64).max(((cap + 1) as f64 / (1 + count) as f64).ln()) / (cap as f64 + 1.0).ln()
     }
 
-    fn nominate<S: Source>(&mut self, source: &mut S, stamp: f64, props: &[Proposal], winlen: usize) {
+    fn nominate<S: Source>(
+        &mut self,
+        source: &mut S,
+        stamp: f64,
+        props: &[Proposal],
+        winlen: usize,
+    ) {
         let dur = winlen as f64 / self.params.sr;
         for prop in props {
             if prop.count < self.params.candidate_votes {
@@ -610,7 +631,11 @@ impl Sequence {
                     let (public, variant) = source.identity(prop.rid);
                     self.states.push(Hyp::new(
                         prop.rid,
-                        if public.is_empty() { prop.public.clone() } else { public },
+                        if public.is_empty() {
+                            prop.public.clone()
+                        } else {
+                            public
+                        },
                         variant,
                         prop.view,
                         origin,
@@ -634,7 +659,8 @@ impl Sequence {
                     continue;
                 };
                 if (nearest - pos).abs() <= 1
-                    && hyp.origin + f64::from(nearest + (key & 63) as i32) * HOP as f64 / self.params.sr
+                    && hyp.origin
+                        + f64::from(nearest + (key & 63) as i32) * HOP as f64 / self.params.sr
                         > hyp.consumed_until
                 {
                     hyp.hashes.insert((nearest, key));
@@ -671,7 +697,11 @@ impl Sequence {
         // Prune dead hypotheses.
         let mut keep = Vec::new();
         for k in 0..self.states.len() {
-            let (rid, last, origin) = (self.states[k].rid, self.states[k].last, self.states[k].origin);
+            let (rid, last, origin) = (
+                self.states[k].rid,
+                self.states[k].last,
+                self.states[k].origin,
+            );
             let d = Self::duration(source, rid);
             keep.push((end - last <= 1.5) && (end - origin <= d + 0.75));
         }
@@ -679,7 +709,12 @@ impl Sequence {
         self.states.retain(|_| iter.next().unwrap_or(false));
         let mut keep = Vec::new();
         for k in 0..self.followers.len() {
-            let (rid, aligned) = (self.followers[k].rid, self.followers[k].aligned.unwrap_or(self.followers[k].origin));
+            let (rid, aligned) = (
+                self.followers[k].rid,
+                self.followers[k]
+                    .aligned
+                    .unwrap_or(self.followers[k].origin),
+            );
             let d = Self::duration(source, rid);
             keep.push(end - aligned <= d + self.params.fresh);
         }
@@ -698,8 +733,10 @@ impl Sequence {
                 continue;
             };
             let hs = self.states[k].hashes.clone();
-            let weights: HashMap<u32, f64> =
-                hs.iter().map(|(_, key)| (*key, Self::weight(source, *key))).collect();
+            let weights: HashMap<u32, f64> = hs
+                .iter()
+                .map(|(_, key)| (*key, Self::weight(source, *key)))
+                .collect();
             if let Some(row) = process(
                 &self.params,
                 &mut self.states[k],
@@ -722,8 +759,10 @@ impl Sequence {
                 continue;
             };
             let hs = self.followers[k].hashes.clone();
-            let weights: HashMap<u32, f64> =
-                hs.iter().map(|(_, key)| (*key, Self::weight(source, *key))).collect();
+            let weights: HashMap<u32, f64> = hs
+                .iter()
+                .map(|(_, key)| (*key, Self::weight(source, *key)))
+                .collect();
             if let Some(row) = process(
                 &self.params,
                 &mut self.followers[k],
@@ -756,7 +795,9 @@ impl Sequence {
                 if a == b || rows[b].view != rows[a].view {
                     continue;
                 }
-                if rows[b].public == rows[a].public && (rows[b].origin - rows[a].origin).abs() < 0.16 {
+                if rows[b].public == rows[a].public
+                    && (rows[b].origin - rows[a].origin).abs() < 0.16
+                {
                     continue;
                 }
                 let Some(ref_b) = source.reference(rows[b].rid) else {
@@ -778,7 +819,8 @@ impl Sequence {
                     {
                         continue;
                     }
-                    let pos = ((tm - rows[a].aligned) * self.params.sr - self.params.block as f64 / 2.0)
+                    let pos = ((tm - rows[a].aligned) * self.params.sr
+                        - self.params.block as f64 / 2.0)
                         .round() as isize;
                     let n = (pos / self.params.block as isize) as i32;
                     let Some(block) = rows[a].block_map.get(&n) else {
@@ -794,7 +836,8 @@ impl Sequence {
                         continue;
                     }
                     let x = &ref_a[pos as usize..pos as usize + self.params.block];
-                    let y = &ref_b[j as usize * self.params.block..(j as usize + 1) * self.params.block];
+                    let y = &ref_b
+                        [j as usize * self.params.block..(j as usize + 1) * self.params.block];
                     let (px, py) = (dot(x, x), dot(y, y));
                     if px < 1e-8
                         || py < 1e-8
@@ -886,7 +929,10 @@ impl Sequence {
                 if alt.competitive_contradictions == 0 || alt.public == row.public {
                     continue;
                 }
-                if selected.iter().any(|s| s.rid == alt.rid && s.origin == alt.origin) {
+                if selected
+                    .iter()
+                    .any(|s| s.rid == alt.rid && s.origin == alt.origin)
+                {
                     continue;
                 }
                 for h in self.states.iter_mut() {
@@ -909,8 +955,8 @@ impl Sequence {
             let duration = Self::duration(source, row.rid);
             // 只有「录音刚结束不久」才放行。0.35 秒太紧——识别晚半拍就直接把整句丢掉，
             // 表现为漏识别。放宽到 1.2 秒，宁可晚一点显示，也别整句消失。
-            let visible =
-                wall - row.origin - duration <= 1.20 && (row.origin >= self.last_origin - 0.18 || row.joint);
+            let visible = wall - row.origin - duration <= 1.20
+                && (row.origin >= self.last_origin - 0.18 || row.joint);
             if !visible {
                 self.counters.late += 1;
                 continue;
@@ -949,7 +995,12 @@ impl Sequence {
 
     /// Re-publish a confirmed long recording only when *new* aligned evidence for
     /// it has arrived, so its next cues appear without waiting for a new window.
-    pub fn continuations<S: Source>(&mut self, source: &mut S, raw_query: &[f32], end: f64) -> Vec<SeqMatch> {
+    pub fn continuations<S: Source>(
+        &mut self,
+        source: &mut S,
+        raw_query: &[f32],
+        end: f64,
+    ) -> Vec<SeqMatch> {
         let query = source.filter(raw_query);
         let analyzer = &self.analyzer;
         let mut matches = Vec::new();
@@ -959,8 +1010,10 @@ impl Sequence {
                 continue;
             };
             let hs = self.followers[k].hashes.clone();
-            let weights: HashMap<u32, f64> =
-                hs.iter().map(|(_, key)| (*key, Self::weight(source, *key))).collect();
+            let weights: HashMap<u32, f64> = hs
+                .iter()
+                .map(|(_, key)| (*key, Self::weight(source, *key)))
+                .collect();
             let before = self.followers[k].last;
             let published = self.followers[k].published_until;
             if let Some(_row) = process(
@@ -1005,7 +1058,9 @@ mod tests {
 
     impl Source for Fake {
         fn reference(&mut self, rid: i64) -> Option<Arc<[f32]>> {
-            self.refs.get(&rid).map(|(pcm, _, _)| Arc::from(pcm.as_slice()))
+            self.refs
+                .get(&rid)
+                .map(|(pcm, _, _)| Arc::from(pcm.as_slice()))
         }
         fn duration(&mut self, rid: i64) -> f64 {
             self.refs.get(&rid).map(|(_, d, _)| *d).unwrap_or(0.0)
@@ -1063,15 +1118,15 @@ mod tests {
         let end = window.len() as f64 / 11025.0;
 
         let mut source = Fake {
-            refs: [(9, (reference.clone(), len as f64 / 11025.0, "REF9".to_string()))]
-                .into_iter()
-                .collect(),
-            rows: [(
+            refs: [(
                 9,
-                (0..420i32).map(|t| (t, 200u32)).collect::<Vec<_>>(),
+                (reference.clone(), len as f64 / 11025.0, "REF9".to_string()),
             )]
             .into_iter()
             .collect(),
+            rows: [(9, (0..420i32).map(|t| (t, 200u32)).collect::<Vec<_>>())]
+                .into_iter()
+                .collect(),
             cap: 500,
         };
         let mut sequence = Sequence::new(11025.0, 2);
@@ -1098,7 +1153,10 @@ mod tests {
         )
         .expect("a matching window should align and measure");
         assert!(row.ok, "matching window must confirm: {row:?}");
-        assert!(row.blocks >= 2, "needs at least two separated positive blocks");
+        assert!(
+            row.blocks >= 2,
+            "needs at least two separated positive blocks"
+        );
         assert!(row.hashes >= 6);
     }
 
@@ -1112,9 +1170,12 @@ mod tests {
         let end = window.len() as f64 / 11025.0;
 
         let mut source = Fake {
-            refs: [(9, (reference.clone(), len as f64 / 11025.0, "REF9".to_string()))]
-                .into_iter()
-                .collect(),
+            refs: [(
+                9,
+                (reference.clone(), len as f64 / 11025.0, "REF9".to_string()),
+            )]
+            .into_iter()
+            .collect(),
             rows: [(9, (0..420i32).map(|t| (t, 200u32)).collect::<Vec<_>>())]
                 .into_iter()
                 .collect(),
@@ -1142,7 +1203,10 @@ mod tests {
             &pairs,
             &weights,
         );
-        assert!(row.is_none_or(|r| !r.ok), "an unrelated voice must not confirm");
+        assert!(
+            row.is_none_or(|r| !r.ok),
+            "an unrelated voice must not confirm"
+        );
     }
 
     #[test]

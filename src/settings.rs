@@ -104,6 +104,20 @@ impl LyricsPosition {
     }
 }
 
+/// Where the game's own subtitle band is assumed to sit, so HearClear's dialogue
+/// can be anchored relative to it (upstream `GameSubLayout.h` `GameSubPosition`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitlePosition {
+    /// Below the reserved band (HearClear's original fixed slot).
+    #[default]
+    Below,
+    /// Near the top of the frame, above everything (`first = y + .08h`).
+    Top,
+    /// Just above the reserved official band.
+    AboveOfficial,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PoliceDisplay {
@@ -278,6 +292,8 @@ pub struct SubtitleStyles {
     pub npc: ChannelStyle,
     pub police: ChannelStyle,
     pub lyrics_position: LyricsPosition,
+    /// 对白字幕相对官方字幕带的位置（Top / 官方上方 / 官方下方）。
+    pub subtitle_position: SubtitlePosition,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyrics_size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -304,6 +320,7 @@ impl Default for SubtitleStyles {
                 offset_ms: DEFAULT_POLICE_OFFSET_MS,
             },
             lyrics_position: LyricsPosition::default(),
+            subtitle_position: SubtitlePosition::default(),
             lyrics_size: None,
             lyrics_mode: None,
             blocks: BlockStyles::default(),
@@ -317,11 +334,13 @@ impl Default for SubtitleStyles {
 
 impl SubtitleStyles {
     pub fn recent_police_lines(&self) -> u8 {
-        self.police_recent_lines.unwrap_or(DEFAULT_POLICE_RECENT_LINES)
+        self.police_recent_lines
+            .unwrap_or(DEFAULT_POLICE_RECENT_LINES)
     }
 
     pub fn police_idle_seconds(&self) -> u8 {
-        self.police_idle_seconds.unwrap_or(DEFAULT_POLICE_IDLE_SECONDS)
+        self.police_idle_seconds
+            .unwrap_or(DEFAULT_POLICE_IDLE_SECONDS)
     }
 
     pub fn channel(&self, channel: Channel) -> ChannelStyle {
@@ -338,7 +357,11 @@ impl SubtitleStyles {
             let compact = self.lyrics_position.compact()
                 || (self.lyrics_position == LyricsPosition::FollowLayout
                     && layout.is_some_and(HudLayout::compact_lyrics));
-            if compact { LyricsMode::SingleLine } else { LyricsMode::Scroll }
+            if compact {
+                LyricsMode::SingleLine
+            } else {
+                LyricsMode::Scroll
+            }
         })
     }
 }
@@ -489,13 +512,19 @@ impl Settings {
         }
         for module in Module::ALL {
             let style = self.subtitle_styles.blocks.get(module);
-            if style.text_size.is_some_and(|size| !(16..=72).contains(&size)) {
+            if style
+                .text_size
+                .is_some_and(|size| !(16..=72).contains(&size))
+            {
                 return Err("各区域字号请输入 16 到 72 之间的整数。".into());
             }
             if !LETTER_SPACING_RANGE.contains(&style.letter_spacing) {
                 return Err("字间距请输入 -2 到 12 之间的整数。".into());
             }
-            if style.secondary_text_size.is_some_and(|size| !(10..=72).contains(&size)) {
+            if style
+                .secondary_text_size
+                .is_some_and(|size| !(10..=72).contains(&size))
+            {
                 return Err("副文字号请输入 10 到 72 之间的整数。".into());
             }
             if style
@@ -605,8 +634,16 @@ mod tests {
             after.subtitle_styles.police_display = PoliceDisplay::CardOnly;
             after.subtitle_styles.police_recent_lines = Some(9);
             after.subtitle_styles.police_idle_seconds = Some(32);
-            after.subtitle_styles.blocks.police_radio.secondary_text_size = Some(20);
-            after.subtitle_styles.blocks.police_status.secondary_text_size = Some(17);
+            after
+                .subtitle_styles
+                .blocks
+                .police_radio
+                .secondary_text_size = Some(20);
+            after
+                .subtitle_styles
+                .blocks
+                .police_status
+                .secondary_text_size = Some(17);
             assert!(after.subtitle_styles.police_display.shows_card());
             assert!(!after.subtitle_styles.police_display.shows_radio());
             after.save(&file)?;

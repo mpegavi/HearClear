@@ -3,8 +3,8 @@ mod audio;
 mod font_render;
 mod lyrics_view;
 mod overlay;
-pub use overlay::PreviewPainter;
 pub use font_render::initialize_hud_fonts;
+pub use overlay::PreviewPainter;
 
 use crate::{
     caption_timing::StableCaption,
@@ -155,7 +155,8 @@ impl LiveControls {
     }
 
     fn enable_channel(&self, channel: Channel) {
-        self.enabled.fetch_or(1 << channel as usize, Ordering::Relaxed);
+        self.enabled
+            .fetch_or(1 << channel as usize, Ordering::Relaxed);
     }
 }
 
@@ -268,11 +269,12 @@ impl ChannelWorker<'_> {
                 match (|| {
                     let stream = Radio::open_channel(&self.root, &self.language, self.channel)?
                         .stream(audio::RATE)?;
-                    let loaded = crate::database_version::installed_version(&self.root, self.channel)
-                        .ok()
-                        .flatten()
-                        .map(|version| version.to_string())
-                        .unwrap_or_default();
+                    let loaded =
+                        crate::database_version::installed_version(&self.root, self.channel)
+                            .ok()
+                            .flatten()
+                            .map(|version| version.to_string())
+                            .unwrap_or_default();
                     self.publish(ChannelStatus::Ready, "", &loaded);
                     record(
                         self.log,
@@ -512,7 +514,8 @@ fn match_audio(
             partner,
             lyrics,
         } = timing.display(clock_now, offset, observed);
-        let recognized = recognized.or_else(|| broadcast.as_ref().map(|entry| entry.caption.clone()));
+        let recognized =
+            recognized.or_else(|| broadcast.as_ref().map(|entry| entry.caption.clone()));
         let current = if channel == Channel::Music {
             None
         } else {

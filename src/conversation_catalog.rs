@@ -52,10 +52,7 @@ impl Catalog {
                 acoustic.insert(track, source);
             }
             if let Some(context) = clip["context"].as_str() {
-                contexts
-                    .entry(context.to_string())
-                    .or_default()
-                    .push(track);
+                contexts.entry(context.to_string()).or_default().push(track);
             }
             if let Some(voice) = clip["voice"].as_str() {
                 voices.insert(track, voice.to_string());
@@ -91,10 +88,7 @@ impl Catalog {
             for (index, slot) in slots.iter().enumerate() {
                 for context in &slot.contexts {
                     for track in contexts.get(context).into_iter().flatten() {
-                        placements
-                            .entry(*track)
-                            .or_default()
-                            .push((topic, index));
+                        placements.entry(*track).or_default().push((topic, index));
                     }
                 }
             }
