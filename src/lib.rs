@@ -8,6 +8,7 @@ mod caption_timing;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod downmix;
 mod fingerprint;
+mod latest_queue;
 mod library;
 pub mod lyric_text;
 mod media_balance;

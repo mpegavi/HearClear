@@ -717,6 +717,15 @@ struct WindowDiagnostics {
     consensus: u64,
     /// A7 半窗交叉复核没过的次数（电台/音乐）。
     witness: u64,
+    /// 路人启动期的 125 ms 拍：有种子、只做了参考峰复核的次数。
+    seeded: u64,
+    /// 路人启动期的 125 ms 拍：没有种子、这一拍什么也没查的次数。
+    ///
+    /// 上游这一拍是**整库重扫**（`conversation.py:294 lib.evidence`，跑在独立
+    /// 发现线程上），我们只在常规拍扫库。所以一旦常规拍被质量门挡掉、
+    /// `startup_seed` 又是空的，这一拍就永远是空转——`seedless` 一直涨、
+    /// `queries` 一直是 0，就是那个自锁的形状。
+    seedless: u64,
     best_votes: usize,
     best_track: i64,
     /// 最近一次窗口里票数最高的那条候选，没过复核时的中间量。一个都不认时，
@@ -768,8 +777,8 @@ impl WindowDiagnostics {
             };
         }
         let mut text = format!(
-            " {common} weak {} consensus {} witness {}",
-            self.weak, self.consensus, self.witness
+            " {common} weak {} consensus {} witness {} seeded {} seedless {}",
+            self.weak, self.consensus, self.witness, self.seeded, self.seedless
         );
         if let Some(sample) = &self.sample {
             text.push_str(&format!(" last {sample}"));
@@ -796,6 +805,8 @@ impl WindowDiagnostics {
             weak: delta(self.weak, previous.weak),
             consensus: delta(self.consensus, previous.consensus),
             witness: delta(self.witness, previous.witness),
+            seeded: delta(self.seeded, previous.seeded),
+            seedless: delta(self.seedless, previous.seedless),
             over_budget: delta(self.over_budget, previous.over_budget),
             trimmed: delta(self.trimmed, previous.trimmed),
             sequence_hits: delta(self.sequence_hits, previous.sequence_hits),
@@ -823,6 +834,8 @@ impl WindowDiagnostics {
         self.weak += other.weak;
         self.consensus += other.consensus;
         self.witness += other.witness;
+        self.seeded += other.seeded;
+        self.seedless += other.seedless;
         self.over_budget += other.over_budget;
         self.trimmed += other.trimmed;
         self.sequence_hits += other.sequence_hits;
@@ -1578,6 +1591,11 @@ impl Radio {
         // 搜索，正撞在场景加载最吃 CPU 的时刻。强命中即锁定，否则这一拍作废。
         let mut startup_hit: Option<Match> = None;
         if self.startup_probe && self.channel == Channel::Npc && self.locked.is_none() {
+            if self.startup_seed.is_some() {
+                self.diag.seeded += 1;
+            } else {
+                self.diag.seedless += 1;
+            }
             if let Some(seed) = self.startup_seed {
                 let predicted = seed.position_at(time);
                 if self.npc_startup_verify(&samples, seed.track, predicted) {
@@ -4019,6 +4037,16 @@ impl Radio {
             if fresh.len() < 2 || span < minimum_span {
                 continue;
             }
+            // 上游 radio/music 没有这道门。它的防误锁是五件套：`min_votes`(9)、
+            // `margin`(1.55) 的亚军压制、`span ≥ 0.22 s`、fresh 尾部端点 ≥ 2
+            // 且年龄 ≤ `fresh`、以及 tracker 的连续两窗确认（`confirm=2`）——
+            // 我们这五件都有（见 `probe_pass` 的 fresh/span 门与
+            // `radio.rs` 里的 margin 与 `count >= confirmations`）。
+            //
+            // 这道「窗口前后两半都要有哈希」是我们自研的额外收紧，代价很实：
+            // 换歌时新歌刚进窗口，几秒的证据几乎全落在后半段，前半段空着，
+            // 于是候选被判不成立。现场 173 窗里拦掉 62 窗，全是白丢的召回。
+            // 现在只当观测项计数，不再当拒绝条件。
             if matches!(self.channel, Channel::Radio | Channel::Music) {
                 if span >= 0.5 {
                     let mid = (first + last) / 2;
@@ -4036,7 +4064,6 @@ impl Radio {
                     let need = (hashes.len() / 4).max(2);
                     if !both_halves_stand(early.len(), late.len(), need) {
                         self.diag.witness += 1;
-                        continue;
                     }
                 }
             }

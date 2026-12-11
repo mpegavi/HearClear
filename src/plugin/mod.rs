@@ -8,6 +8,7 @@ pub use overlay::PreviewPainter;
 
 use crate::{
     caption_timing::StableCaption,
+    latest_queue::{LatestQueue, Popped, Pushed},
     police_feed::{self, Broadcast},
     radio::{Caption, Channel, Lyrics, PoliceCard, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
@@ -23,7 +24,6 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
     thread,
@@ -209,13 +209,16 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     if let Some(report) = &report {
         let _ = report.write(directory);
     }
-    let mut senders = Vec::new();
+    let mut queues = Vec::new();
     let mut workers = Vec::new();
     for channel in Channel::ALL {
-        // 32 个包只够挡一下瞬时卡顿。匹配线程一旦落后超过队列深度，采集线程
-        // 就会直接丢音频——丢掉的音频正好落在警频那句的头上，那句就再也认不出来
-        // 了。队列加深到 256，把偶发的长停顿吸收掉；内存换的是连续性。
-        let (sender, receiver) = mpsc::sync_channel(256);
+        // 队列满了丢**最旧**的一包、留最新的（上游只识别最新的窗：新窗覆盖旧窗，
+        // 溢出后重建并标 gap）。原来用 `mpsc::sync_channel(256)` 是反过来的：
+        // 满了丢最新、留着最旧的 256 包，于是匹配线程永远在补历史，日志里的
+        // `late` 只会越涨越大，而真正新采集的那句被丢掉了。
+        let queue = Arc::new(LatestQueue::new(256));
+        let worker_queue = Arc::clone(&queue);
+        let ended_queue = Arc::clone(&queue);
         let log = log.to_path_buf();
         let root = root.clone();
         let language = settings.language.clone();
@@ -239,8 +242,10 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
                             controls: &controls,
                             log: &log,
                         };
-                        runner.run(receiver);
+                        runner.run(worker_queue);
                     }));
+                    // 这个通道的线程结束了，采集线程不必再往里塞。
+                    ended_queue.close();
                     if result.is_err() {
                         if let Ok(mut hud) = panic_state.lock() {
                             hud.status[channel as usize] = ChannelStatus::Failed;
@@ -255,7 +260,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
                     }
                 })?,
         );
-        senders.push((channel, sender));
+        queues.push((channel, queue));
     }
     let audio_log = log.to_path_buf();
     let capture_controls = Arc::clone(&controls);
@@ -265,7 +270,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         .spawn(move || {
             capture_audio(
                 pid,
-                senders,
+                queues,
                 &capture_controls.enabled,
                 &audio_stop,
                 &audio_log,
@@ -280,9 +285,9 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         directory,
         log,
     );
-    // Tear down in order: stop the capture loop first (it owns the senders, so
-    // its exit disconnects every worker), then join the workers. Leaving them
-    // detached let a reload stack a second set of threads on the old ones.
+    // Tear down in order: stop the capture loop first (it is the only producer,
+    // so its exit ends the audio), then join the workers. Leaving them detached
+    // let a reload stack a second set of threads on the old ones.
     controls.stop_all();
     let _ = audio.join();
     for worker in workers {
@@ -325,7 +330,7 @@ impl ChannelWorker<'_> {
         }
     }
 
-    fn run(&self, receiver: Receiver<AudioPacket>) {
+    fn run(&self, queue: Arc<LatestQueue<AudioPacket>>) {
         loop {
             if !is_enabled(&self.controls.enabled, self.channel) {
                 self.publish(ChannelStatus::Disabled, "", "");
@@ -333,8 +338,8 @@ impl ChannelWorker<'_> {
                     if self.controls.stopping() {
                         return;
                     }
-                    match receiver.recv_timeout(Duration::from_millis(150)) {
-                        Err(RecvTimeoutError::Disconnected) => return,
+                    match queue.pop_timeout(Duration::from_millis(150)) {
+                        Popped::Closed => return,
                         _ => {}
                     }
                 }
@@ -364,7 +369,7 @@ impl ChannelWorker<'_> {
                     match_audio(
                         stream,
                         self.channel,
-                        &receiver,
+                        &queue,
                         self.state,
                         self.controls,
                         self.log,
@@ -386,8 +391,8 @@ impl ChannelWorker<'_> {
                 if self.controls.stopping() {
                     return;
                 }
-                match receiver.recv_timeout(Duration::from_millis(250)) {
-                    Err(RecvTimeoutError::Disconnected) => return,
+                match queue.pop_timeout(Duration::from_millis(250)) {
+                    Popped::Closed => return,
                     _ => {}
                 }
             }
@@ -438,7 +443,7 @@ struct AudioPacket {
 
 fn capture_audio(
     pid: u32,
-    mut senders: Vec<(Channel, SyncSender<AudioPacket>)>,
+    mut queues: Vec<(Channel, Arc<LatestQueue<AudioPacket>>)>,
     enabled: &AtomicU8,
     controls: &LiveControls,
     log: &Path,
@@ -462,7 +467,7 @@ fn capture_audio(
                     capture.channels(),
                 ),
             );
-            'capture: while !senders.is_empty() {
+            'capture: while !queues.is_empty() {
                 if controls.stopping() {
                     break 'capture;
                 }
@@ -485,28 +490,32 @@ fn capture_audio(
                         sequence,
                         rate: packet.rate,
                     };
-                    senders.retain(|(channel, sender)| {
+                    queues.retain(|(channel, queue)| {
                         if !is_enabled(enabled, *channel) {
                             return true;
                         }
-                        match sender.try_send(packet.clone()) {
-                            Ok(()) => true,
-                            // The matcher fell behind: count it instead of losing it
-                            // silently, and note every 200th so the log stays quiet.
-                            Err(TrySendError::Full(_)) => {
+                        // 通道线程已经结束了（关闭或崩溃），没人再取音频。
+                        if queue.is_closed() {
+                            return false;
+                        }
+                        match queue.push(packet.clone()) {
+                            Pushed::Kept => true,
+                            // 匹配线程落后了：丢的是**最旧**的一包，最新的留下来。
+                            // 上游也是这个语义（只识别最新的窗），否则识别永远在
+                            // 补历史，越补越晚。记账，每 200 包写一行日志。
+                            Pushed::DroppedOldest => {
                                 let dropped = crate::runtime_status::note_drop(*channel);
                                 if dropped == 1 || dropped % 200 == 0 {
                                     record(
                                         log,
                                         &format!(
-                                            "dropped {dropped} {} audio packets (queue full)",
+                                            "dropped {dropped} {} audio packets (keeping the newest)",
                                             channel.id()
                                         ),
                                     );
                                 }
                                 true
                             }
-                            Err(TrySendError::Disconnected(_)) => false,
                         }
                     });
                 }
@@ -539,7 +548,7 @@ fn capture_audio(
 fn match_audio(
     mut stream: Stream,
     channel: Channel,
-    receiver: &Receiver<AudioPacket>,
+    queue: &LatestQueue<AudioPacket>,
     shared: &Mutex<Hud>,
     controls: &LiveControls,
     log: &Path,
@@ -575,8 +584,8 @@ fn match_audio(
         let mut gapped = false;
         // The offset changed this tick, so anything on screen is stale.
         let mut reframed = false;
-        match receiver.recv_timeout(Duration::from_millis(25)) {
-            Ok(packet) => {
+        match queue.pop_timeout(Duration::from_millis(25)) {
+            Popped::Item(packet) => {
                 last_arrival = Instant::now();
                 // 迟到的包也要喂给识别器。丢掉它等于把警频那句的中间挖空：
                 // 匹配线程一旦跟不上采集，最先被丢的就是识别最需要的音频。
@@ -606,7 +615,7 @@ fn match_audio(
                 crate::runtime_status::note_match(match_start.elapsed());
                 previous = Some((packet.sequence, packet.end));
             }
-            Err(RecvTimeoutError::Timeout) => {
+            Popped::Timeout => {
                 // 断流看的是「多久没收到包」，不是包里那个时间戳：包迟到时，
                 // 戳仍然是旧的，用它判断会把每一次排队都当成断流。
                 if last_arrival.elapsed() > Duration::from_millis(250) {
@@ -616,7 +625,7 @@ fn match_audio(
                     gapped = true;
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => return Ok(false),
+            Popped::Closed => return Ok(false),
         }
         let clock_now = clock.now();
         // 字幕跟着音频走，不跟着墙钟走。匹配线程落后时墙钟已经跑到音频前面，
