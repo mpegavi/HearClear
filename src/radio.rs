@@ -240,6 +240,10 @@ pub struct Radio {
     /// 上一次报告时的 `search_diag`。
     search_reported: WindowDiagnostics,
     discovery: Option<Discovery>,
+    /// 搜索线程从任务里带回来的「当时锁着谁」（播放线程恒为 None）。
+    scene: Option<Match>,
+    /// 任务带来的候选集（`npc_scope`），搜索线程用它替代 `locked` 的作用域。
+    job_scope: Option<Arc<HashSet<i64>>>,
     /// One short reply predicted from the conversation catalog after a known line.
     bridge: Option<Bridge>,
     /// The current lock has already used its single catalog bridge.
@@ -1277,7 +1281,7 @@ impl Radio {
         // 上千条录音里攒票，票数被摊平，两版下来一窗都过不了准入。上游的
         // `npc_startup.py` 能把这件事放下，是因为它的 tracker 是跨窗累积证据的；
         // 我们的投票是单窗的，只有在本频道线程上带着 `locked`/`npc_scope` 才成立。
-        let discovery = if discover && channel == Channel::Police {
+        let discovery = if discover && matches!(channel, Channel::Police | Channel::Npc) {
             Some(Discovery::spawn(root, language, channel)?)
         } else {
             None
@@ -1301,6 +1305,8 @@ impl Radio {
             search_diag: WindowDiagnostics::default(),
             search_reported: WindowDiagnostics::default(),
             discovery,
+            scene: None,
+            job_scope: None,
             bridge: None,
             bridged: false,
             bridge_plan: None,
@@ -2173,6 +2179,13 @@ struct DiscoveryJob {
     generation: u64,
     time: f64,
     samples: Vec<f32>,
+    /// 采集这一窗时本频道锁着谁（上游 `window` 带的 `channel_mask` 与
+    /// tracker 的场景）。搜索线程自己长活，`locked` 永远是 None，于是路人的
+    /// `only_track`/`npc_scope` 都没了，票数摊平到一条都过不了准入；把场景
+    /// 随任务带过去，搜索线程才等于「当时那个频道」。
+    scene: Option<Match>,
+    /// `library.npc_scope` 里这条录音的同场候选集。
+    scope: Option<Arc<HashSet<i64>>>,
 }
 
 /// 一次搜索完成后的邮件。除了候选，还带上发现线程自己的计数和搜索耗时：
@@ -2263,6 +2276,25 @@ impl Mailbox {
         minimum_interval: f64,
         minimum_samples: f64,
     ) -> bool {
+        self.submit_scoped(
+            samples,
+            time,
+            minimum_interval,
+            minimum_samples,
+            None,
+            None,
+        )
+    }
+
+    fn submit_scoped(
+        &self,
+        samples: Vec<f32>,
+        time: f64,
+        minimum_interval: f64,
+        minimum_samples: f64,
+        scene: Option<Match>,
+        scope: Option<Arc<HashSet<i64>>>,
+    ) -> bool {
         let mut state = self.lock();
         if state.stop || samples.is_empty() {
             return false;
@@ -2289,6 +2321,8 @@ impl Mailbox {
             generation,
             time,
             samples,
+            scene,
+            scope,
         });
         self.wake.notify_one();
         true
@@ -2494,6 +2528,25 @@ impl Discovery {
             .submit(samples, time, minimum_interval, minimum_samples)
     }
 
+    fn submit_scoped(
+        &self,
+        samples: Vec<f32>,
+        time: f64,
+        minimum_interval: f64,
+        minimum_samples: f64,
+        scene: Option<Match>,
+        scope: Option<Arc<HashSet<i64>>>,
+    ) -> bool {
+        self.mailbox.submit_scoped(
+            samples,
+            time,
+            minimum_interval,
+            minimum_samples,
+            scene,
+            scope,
+        )
+    }
+
     fn stats(&self) -> (usize, usize, usize) {
         self.mailbox.stats()
     }
@@ -2528,6 +2581,11 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
     // 上一份搜索是否超了窗口。第一份总是全量跑：还没有观测，不能先假设慢。
     let mut trim = false;
     while let Some(job) = mailbox.wait_job() {
+        // 上游 `npc_startup.py:propose` 每个任务先 `engine.reset()`：「每次查询
+        // 都是一次独立的整库强观测，不允许补充 tracker 或场景累积弱证据」。
+        // 这里把上一窗的粘性状态清掉，再把这一窗采集时的场景与候选集装上——
+        // 少了后者，路人整库查询的票数会被摊平（现场 252 窗全 `no_candidate`）。
+        searcher.begin_job(job.scene, job.scope.clone());
         searcher.trim = trim;
         if trim {
             searcher.diag.trimmed += 1;
@@ -2840,12 +2898,39 @@ fn confirmed(track: i64, position: f64, time: f64) -> Match {
 }
 
 impl Radio {
+    /// 一次发现任务开始前的复位（上游 `engine.reset()` 的等价物）：不留上一窗的
+    /// 锁定、待定、缓存与续跟，只把这一窗的场景与本频道的候选集装上。
+    fn begin_job(&mut self, scene: Option<Match>, scope: Option<Arc<HashSet<i64>>>) {
+        self.locked = None;
+        self.pending = None;
+        self.cached = None;
+        self.shown = None;
+        self.continuing = false;
+        self.quiet_since = None;
+        self.partner = None;
+        self.partner_cached = None;
+        self.runner_up = None;
+        self.bridge = None;
+        self.bridged = false;
+        self.bridge_plan = None;
+        self.scene = scene;
+        self.job_scope = scope;
+    }
+
     fn probe(&mut self, samples: &[f32], time: f64) -> Result<Heard> {
         self.probe_channel(samples, time, true)
     }
 
     fn probe_channel(&mut self, samples: &[f32], time: f64, submit: bool) -> Result<Heard> {
-        if self.discovery.is_some() {
+        // 路人的扫描线程只服务「还没听见第一句」那一段，上游同样如此：
+        // `multi.py:271-273` 里 `npc_startup` 跟着 `engine.startup_searching()`
+        // 走，一旦锚定就退回本频道。以前这里只判 `discovery.is_some()`，锁定
+        // 之后每一步还在问一条永远不会回话的邮箱，等于把续跟彻底掐了。
+        let searching = self.channel == Channel::Police
+            || (self.channel == Channel::Npc
+                && self.npc_mode == NpcMode::Precision
+                && self.locked.is_none());
+        if self.discovery.is_some() && searching {
             return self.probe_with_discovery(samples, time, submit);
         }
         if self.channel == Channel::Police {
@@ -3108,6 +3193,13 @@ impl Radio {
         if self.channel == Channel::Npc && self.locked.is_some() {
             return Ok(heard);
         }
+        // 上游的补充扫描只在 precision 模式里存在（`multi.py:107/221`：
+        // `npc_startup = npc_probe_capable and npc_mode == 'precision'`），
+        // completion 模式根本不派任务；现场日志里 `mode completion` 却照样
+        // 每 125 ms 派一次整库扫描，白白占着 worker。
+        if self.channel == Channel::Npc && self.npc_mode != NpcMode::Precision {
+            return Ok(heard);
+        }
         // 路人还没锚定那一段，上游的采集窗就是 125 ms（`resources.py:199-206`），
         // 每一窗都交给发现线程做整库扫描——提交节奏也就是 125 ms，而不是常规
         // 拍之间的 0.5 s。
@@ -3129,7 +3221,18 @@ impl Radio {
         // 凑不出来——v2.2.6 把路人搬上发现线程时顺手把提交窗也切成了 0.6 s，
         // 于是每窗都是 `no_candidate`、一句都上不了屏。节奏留在 125 ms，窗口
         // 交整个缓冲（识别的证据在缓冲里，不在最后 0.6 s）。
-        discovery.submit(samples.to_vec(), time, minimum_interval, minimum_samples);
+        let scene = self.locked;
+        let scope = scene
+            .and_then(|matched| self.library.npc_scope.get(&matched.track).cloned())
+            .map(Arc::new);
+        discovery.submit_scoped(
+            samples.to_vec(),
+            time,
+            minimum_interval,
+            minimum_samples,
+            scene,
+            scope,
+        );
         Ok(heard)
     }
 
@@ -3393,7 +3496,8 @@ impl Radio {
         let waveform = OnceCell::new();
         let shifts = [0, HOP / 2];
         let locked = self
-            .locked
+            .scene
+            .or(self.locked)
             .filter(|_| self.channel != Channel::Police)
             .map(|matched| matched.track);
         if let Some(track) = locked {
@@ -3946,8 +4050,12 @@ impl Radio {
         let mut postings = Vec::new();
         let mut upper = HashMap::<(i64, i64), usize>::new();
         let scope = if self.channel == Channel::Npc && only_track.is_none() {
-            self.locked
-                .and_then(|matched| self.library.npc_scope.get(&matched.track).cloned())
+            self.job_scope.clone().or_else(|| {
+                self.scene
+                    .or(self.locked)
+                    .and_then(|matched| self.library.npc_scope.get(&matched.track).cloned())
+                    .map(Arc::new)
+            })
         } else {
             None
         };
@@ -6312,25 +6420,50 @@ mod npc_startup {
         Radio::open_channel(&dir, "zh-Hans", channel).expect("opens")
     }
 
-    /// 路人不走发现线程。
+    /// 两条辅助车道各有一条 worker，路人只在「还没听见第一句」时用它。
     ///
-    /// v2.2.6 把路人搬上去过两版，两版都一窗不算：搜索实例里永远没有
-    /// `locked`，也就没有 `npc_scope`，一次全库查询要在上千条录音里攒票，
-    /// 票数被摊平到没有一条过得了准入（现场日志：每十二秒 288 窗、
-    /// `no_candidate 288`）。上游能这么干，是因为它的 tracker 跨窗累积证据；
-    /// 我们的投票是单窗的，只有在本频道线程上带着锁定范围才成立。
+    /// 上游 `npc_startup.py` 的 `StartupProvider` 就是这个形状：独立 provider、
+    /// `minimum_interval = .125`、每个任务前 `engine.reset()`。以前我们只搬了
+    /// 线程没搬配套，搜索实例里既没有 `locked` 也没有场景，票数摊平到一窗都过
+    /// 不了准入（现场：252 窗全是 `no_candidate`）。现在场景随任务走。
     #[test]
-    fn the_npc_lane_keeps_its_own_thread() {
-        let radio = seeded_radio("npc-startup-handoff", Channel::Npc);
-        assert!(
-            radio.discovery.is_none(),
-            "路人的检索留在本频道线程：发现线程里没有锁定范围，票数会被摊平"
-        );
+    fn both_support_lanes_own_a_worker() {
+        let npc = seeded_radio("npc-startup-handoff", Channel::Npc);
+        assert!(npc.discovery.is_some(), "路人要把整库扫描交给 worker");
         let police = seeded_radio("npc-startup-police", Channel::Police);
+        assert!(police.discovery.is_some(), "警频一直走发现线程");
+        let music = seeded_radio("npc-startup-music", Channel::Music);
         assert!(
-            police.discovery.is_some(),
-            "警频仍然走发现线程（它靠波形复核落地，不靠单窗票数）"
+            music.discovery.is_none(),
+            "电台/音乐没有 worker：它们的查询本来就在本频道线程上跑"
         );
+    }
+
+    /// 一个任务从它被采集时的场景开始：上一窗的粘性状态必须清掉。
+    #[test]
+    fn a_job_starts_from_the_scene_it_was_captured_in() {
+        let mut radio = seeded_radio("job-scene", Channel::Npc);
+        let scene = Match {
+            track: 7,
+            position: 1.5,
+            observed_at: 10.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        radio.locked = Some(scene);
+        radio.shown = None;
+        radio.continuing = true;
+        radio.begin_job(Some(scene), None);
+        assert_eq!(radio.scene.map(|matched| matched.track), Some(7));
+        assert!(radio.job_scope.is_none());
+        assert!(radio.locked.is_none(), "上一窗的锁定不能带进新任务");
+        assert!(radio.pending.is_none());
+        assert!(radio.shown.is_none());
+        assert!(!radio.continuing);
+        // 场景本身还在：`probe_pass` 用它决定只核一条还是全库扫。
+        radio.begin_job(None, None);
+        assert!(radio.scene.is_none());
     }
 
     /// 没有波形库也没有谱模板，路人只能靠参考峰确认：这条路必须能把候选变成

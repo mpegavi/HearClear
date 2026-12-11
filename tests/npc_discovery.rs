@@ -1,9 +1,9 @@
-//! The NPC lane searches on its own channel thread. Upstream hands those
-//! 125 ms startup ticks to a worker, but our vote is single-window: on a worker
-//! there is no lock and therefore no `npc_scope`, so the votes spread over the
-//! whole library and nothing reaches the floor (two releases' worth of field
-//! logs: 288 windows, 288 `no_candidate`). This drives the channel thread
-//! through a real library and expects the line to anchor.
+//! The NPC lane searches on its own thread, like upstream: the 125 ms startup
+//! tick hands its window to a worker that scans the whole library, and the
+//! channel thread only re-checks what comes back against a reference. This
+//! drives a real search thread through a real library and expects the line to
+//! anchor — and that the job carries the scene it was captured in, without
+//! which the votes spread and no window reaches the floor.
 
 use hearclear::{
     benchmark::Labels,
@@ -27,6 +27,8 @@ fn a_finished_npc_search_reaches_the_player() {
     let radio = Radio::open_channel(&dir, "zh-Hans", Channel::Npc).expect("npc library opens");
     let mut wav = Wav::open(&dir.join("fixture.wav")).expect("wav opens");
     let mut stream = radio.stream(wav.rate).expect("stream opens");
+    // 上游的补充扫描只在 precision 模式里存在（`multi.py:107/221`）。
+    stream.set_npc_mode(hearclear::NpcMode::Precision);
 
     // 250 ms at a time, the way the capture thread hands audio over.
     let step = (wav.rate / 4).max(1) as usize;
@@ -62,20 +64,21 @@ fn a_finished_npc_search_reaches_the_player() {
         !found.is_empty(),
         "the npc search never reached the player in {PATIENCE:.0}s of audio; {detail}"
     );
-    // 别再把检索搬回发现线程：那边没有锁定范围，票数摊平，一窗都过不了门槛。
+    // 扫描必须在 worker 上跑：本线程自己扫出来的锚点说明 125 ms 拍又回去干重活了。
+    assert!(detail.contains("discovery"), "search thread missing: {detail}");
+    // 整库查询得真的投出票来（`anchors 0` 是哈希空间对不上，不是票不够）。
+    let count = |field: &str| {
+        detail
+            .split(field)
+            .nth(1)
+            .and_then(|tail| tail.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    assert!(count("anchors ") > 0, "no anchors at all: {detail}");
+    // 而且 worker 的候选要被本线程用参考峰认下来，才算走到屏幕上。
     assert!(
-        !detail.contains("discovery"),
-        "the npc lane grew a search thread again: {detail}"
-    );
-    // 整库查询必须真的在投票：查出来的哈希要落到锚点上，而不是「一票都没凑到」。
-    let anchors = detail
-        .split("anchors ")
-        .nth(1)
-        .and_then(|tail| tail.split_whitespace().next())
-        .and_then(|count| count.parse::<u64>().ok())
-        .unwrap_or(0);
-    assert!(
-        anchors > 0,
-        "the npc query produced no anchors at all: {detail}"
+        count("confirmed ") > 0,
+        "the worker never handed back a candidate the channel thread confirmed: {detail}"
     );
 }
