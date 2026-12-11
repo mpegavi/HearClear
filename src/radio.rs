@@ -257,7 +257,6 @@ pub struct Radio {
     /// 路人未锁定时，上一次整库查询里「票够但覆盖不足」的最佳候选。接下来的
     /// 125ms 额外探测只拿它做参考峰复核，不再整库重扫（上游 `StartupProvider`
     /// 的独立线程在这里用「独立线程 + 便宜复核」达到同样效果）。
-    startup_seed: Option<Match>,
     /// A second police line whose own reference shows it is sounding too.
     partner: Option<Match>,
     /// Cues for the partner line, loaded when it is first adopted.
@@ -422,6 +421,14 @@ const SLEW_GAIN: f64 = 0.45;
 const POLICE_PENDING_SECONDS: f64 = 0.75;
 /// 路人还没锁定时，正常查询之间插入探测的间隔。
 const NPC_STARTUP_SECONDS: f64 = 0.125;
+
+/// 路人启动阶段交给发现线程的窗口长度。
+///
+/// 上游交的是那一窗 125 ms 本身（`npc_startup.py:23-35`），代价小但要靠
+/// tracker 跨窗累积证据；我们的候选准入要求证据跨度 ≥ 0.22 s
+/// （`support_span`），125 ms 单独的窗永远过不了那道门。折中：交缓冲区最新
+/// 的 0.6 s —— 跨度够、又比整个 2.35 s 缓冲便宜三倍，相邻两窗重叠也仍然很大。
+const NPC_STARTUP_WINDOW: f64 = 0.6;
 /// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」的本地等价物）。
 /// 只影响未锁定的发现阶段，锁定后仍按正常间隔跟随，CPU 代价有限。
 const POLICE_RETRY_SECONDS: f64 = 0.25;
@@ -717,15 +724,9 @@ struct WindowDiagnostics {
     consensus: u64,
     /// A7 半窗交叉复核没过的次数（电台/音乐）。
     witness: u64,
-    /// 路人启动期的 125 ms 拍：有种子、只做了参考峰复核的次数。
-    seeded: u64,
-    /// 路人启动期的 125 ms 拍：没有种子、这一拍什么也没查的次数。
-    ///
-    /// 上游这一拍是**整库重扫**（`conversation.py:294 lib.evidence`，跑在独立
-    /// 发现线程上），我们只在常规拍扫库。所以一旦常规拍被质量门挡掉、
-    /// `startup_seed` 又是空的，这一拍就永远是空转——`seedless` 一直涨、
-    /// `queries` 一直是 0，就是那个自锁的形状。
-    seedless: u64,
+    /// 路人发现线程提上来、又被参考峰强确认落地的候选数。整库扫描搬走之后，
+    /// 这是「扫描→确认」这条链真的走通的唯一直接证据。
+    confirmed: u64,
     best_votes: usize,
     best_track: i64,
     /// 最近一次窗口里票数最高的那条候选，没过复核时的中间量。一个都不认时，
@@ -777,8 +778,8 @@ impl WindowDiagnostics {
             };
         }
         let mut text = format!(
-            " {common} weak {} consensus {} witness {} seeded {} seedless {}",
-            self.weak, self.consensus, self.witness, self.seeded, self.seedless
+            " {common} weak {} consensus {} witness {} confirmed {}",
+            self.weak, self.consensus, self.witness, self.confirmed
         );
         if let Some(sample) = &self.sample {
             text.push_str(&format!(" last {sample}"));
@@ -805,8 +806,7 @@ impl WindowDiagnostics {
             weak: delta(self.weak, previous.weak),
             consensus: delta(self.consensus, previous.consensus),
             witness: delta(self.witness, previous.witness),
-            seeded: delta(self.seeded, previous.seeded),
-            seedless: delta(self.seedless, previous.seedless),
+            confirmed: delta(self.confirmed, previous.confirmed),
             over_budget: delta(self.over_budget, previous.over_budget),
             trimmed: delta(self.trimmed, previous.trimmed),
             sequence_hits: delta(self.sequence_hits, previous.sequence_hits),
@@ -834,8 +834,7 @@ impl WindowDiagnostics {
         self.weak += other.weak;
         self.consensus += other.consensus;
         self.witness += other.witness;
-        self.seeded += other.seeded;
-        self.seedless += other.seedless;
+        self.confirmed += other.confirmed;
         self.over_budget += other.over_budget;
         self.trimmed += other.trimmed;
         self.sequence_hits += other.sequence_hits;
@@ -1228,15 +1227,18 @@ impl Radio {
     }
 
     /// Landmark search only. The player thread keeps the waveform banks and confirms proposals.
-    fn open_searcher(root: &Path, language: &str) -> Result<Self> {
-        Self::open_with(root, language, Channel::Police, false)
+    fn open_searcher(root: &Path, language: &str, channel: Channel) -> Result<Self> {
+        Self::open_with(root, language, channel, false)
     }
 
     fn open_with(root: &Path, language: &str, channel: Channel, discover: bool) -> Result<Self> {
         let library = Library::open(root, language, channel)?;
         let police = (discover && channel == Channel::Police).then(|| Police::open(&library));
-        let discovery = if discover && channel == Channel::Police {
-            Some(Discovery::spawn(root, language)?)
+        // 警频和路人各有一条发现线程：上游把整库扫描交给独立 worker
+        // （`multi.py` 的 channel mailbox、`npc_startup.py:23-35` 的 `engine`），
+        // 播放线程只留复核与上屏，免得一次全库查询就把采集吃掉。
+        let discovery = if discover && matches!(channel, Channel::Police | Channel::Npc) {
+            Some(Discovery::spawn(root, language, channel)?)
         } else {
             None
         };
@@ -1266,7 +1268,6 @@ impl Radio {
             last_votes: 0,
             last_runner_up_votes: 0,
             startup_probe: false,
-            startup_seed: None,
             partner: None,
             partner_cached: None,
             media_gate: crate::media_balance::MediaStereoGate::default(),
@@ -1586,37 +1587,6 @@ impl Radio {
                 .is_some_and(|locked| time - locked.observed_at <= coast);
             return Ok(());
         }
-        // 路人启动阶段的额外探测（每 125ms 一拍）只做便宜事：拿上一窗留下的
-        // 候选做参考峰复核，绝不再整库重扫——否则未锁定时会以 8× 频率重跑全库
-        // 搜索，正撞在场景加载最吃 CPU 的时刻。强命中即锁定，否则这一拍作废。
-        let mut startup_hit: Option<Match> = None;
-        if self.startup_probe && self.channel == Channel::Npc && self.locked.is_none() {
-            if self.startup_seed.is_some() {
-                self.diag.seeded += 1;
-            } else {
-                self.diag.seedless += 1;
-            }
-            if let Some(seed) = self.startup_seed {
-                let predicted = seed.position_at(time);
-                if self.npc_startup_verify(&samples, seed.track, predicted) {
-                    startup_hit = Some(Match {
-                        track: seed.track,
-                        position: predicted,
-                        observed_at: time,
-                        waveform: true,
-                        alternate: false,
-                        continuation: false,
-                    });
-                    self.startup_seed = None;
-                }
-            }
-            if startup_hit.is_none() {
-                self.observe_media(time, None, left, right, rate);
-                return Ok(());
-            }
-            // 强命中按普通路径提交，避开 startup_locks 的票数门。
-            self.startup_probe = false;
-        }
         if self.channel == Channel::Police {
             let rate = config.rate;
             if let Some(police) = self.police.as_mut() {
@@ -1630,9 +1600,7 @@ impl Radio {
                 }
             }
         }
-        let matched = if let Some(hit) = startup_hit {
-            Some(hit)
-        } else if self.channel == Channel::Music {
+        let matched = if self.channel == Channel::Music {
             let tail = (1.5 * f64::from(config.rate)).round() as usize;
             let quick = if samples.len() > tail {
                 self.probe(&samples[samples.len() - tail..], time)?.found()
@@ -1793,11 +1761,12 @@ impl Radio {
             && matched.is_some_and(|hit| {
                 !hit.continuation
                     && !hit.alternate
-                    && startup_locks(
-                        self.last_votes,
-                        self.last_runner_up_votes,
-                        self.library.config.min_votes,
-                    )
+                    && (hit.waveform
+                        || startup_locks(
+                            self.last_votes,
+                            self.last_runner_up_votes,
+                            self.library.config.min_votes,
+                        ))
             });
         if self.startup_probe && !startup_commit {
             self.observe_media(time, None, left, right, rate);
@@ -2425,16 +2394,16 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn spawn(root: &Path, language: &str) -> Result<Self> {
+    fn spawn(root: &Path, language: &str, channel: Channel) -> Result<Self> {
         let root = root.to_path_buf();
         let language = language.to_string();
         let mailbox = Arc::new(Mailbox::new());
         let worker = Arc::clone(&mailbox);
         let (started, started_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
-            .name("HearClear police discovery".into())
+            .name(format!("HearClear {} discovery", channel.id()))
             .spawn(move || {
-                let searcher = match Radio::open_searcher(&root, &language) {
+                let searcher = match Radio::open_searcher(&root, &language, channel) {
                     Ok(radio) => radio,
                     Err(error) => {
                         let _ = started.send(Err(error.to_string()));
@@ -2444,7 +2413,7 @@ impl Discovery {
                 let _ = started.send(Ok(()));
                 discovery_loop(searcher, worker);
             })
-            .map_err(|error| format!("Police discovery thread did not start: {error}"))?;
+            .map_err(|error| format!("{} discovery thread did not start: {error}", channel.id()))?;
         match started_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 mailbox,
@@ -2456,7 +2425,11 @@ impl Discovery {
             }
             Err(_) => {
                 let _ = thread.join();
-                Err("Police discovery thread stopped before it opened the library".into())
+                Err(format!(
+                    "{} discovery thread stopped before it opened the library",
+                    channel.id()
+                )
+                .into())
             }
         }
     }
@@ -2904,9 +2877,15 @@ impl Radio {
         }
         if let Some(seed) = polled.proposal {
             let started = std::time::Instant::now();
-            let directed = match self.directed(samples, time, seed)? {
-                Some(matched) => Some(matched),
-                None => self.landmark_only(seed, time),
+            let directed = match self.channel {
+                // 路人没有波形库，也没有谱模板：上游落地这道门是「拿库里的
+                // 参考谱在这一窗上做峰对齐」（`conversation.py:234-268`），
+                // 也就是 `npc_startup_verify`，与警频的 DCT 复核是两套东西。
+                Channel::Npc => self.npc_confirm(seed, samples, time),
+                _ => match self.directed(samples, time, seed)? {
+                    Some(matched) => Some(matched),
+                    None => self.landmark_only(seed, time),
+                },
             };
             match verification_budget(started.elapsed(), directed.is_some()) {
                 Verification::Hold => return finish(self, Heard::Hold),
@@ -3073,9 +3052,33 @@ impl Radio {
     }
 
     fn hand_off(&mut self, samples: &[f32], time: f64, heard: Heard) -> Result<Heard> {
-        let minimum_interval = self.library.config.interval;
-        let minimum_samples = self.library.config.warmup * f64::from(self.library.config.rate);
-        if let Some(discovery) = &self.discovery {
+        let rate = f64::from(self.library.config.rate);
+        // 路人锚定之后停止扫描：上游 `startup_searching()` 在首句落地后为假
+        // （`npc_startup.py:23-35`），续跟改由本线程用参考谱复核。扫描线程只
+        // 服务「还没听见第一句」那一段。
+        if self.channel == Channel::Npc && self.locked.is_some() {
+            return Ok(heard);
+        }
+        // 路人还没锚定那一段，上游的采集窗就是 125 ms（`resources.py:199-206`），
+        // 每一窗都交给发现线程做整库扫描——提交节奏也就是 125 ms，而不是常规
+        // 拍之间的 0.5 s。
+        let startup = self.channel == Channel::Npc;
+        let (minimum_interval, minimum_samples) = if startup {
+            (NPC_STARTUP_SECONDS, NPC_STARTUP_SECONDS * rate)
+        } else {
+            (
+                self.library.config.interval,
+                self.library.config.warmup * rate,
+            )
+        };
+        let Some(discovery) = &self.discovery else {
+            return Ok(heard);
+        };
+        if startup {
+            let tail = (NPC_STARTUP_WINDOW * rate).round() as usize;
+            let from = samples.len().saturating_sub(tail);
+            discovery.submit(samples[from..].to_vec(), time, minimum_interval, minimum_samples);
+        } else {
             discovery.submit(samples.to_vec(), time, minimum_interval, minimum_samples);
         }
         Ok(heard)
@@ -3248,11 +3251,37 @@ impl Radio {
         Ok(None)
     }
 
+    /// 路人发现线程提上来的候选，回到播放线程用参考峰强确认落地。
+    ///
+    /// 上游就是这么分工的：扫描在独立 worker，确认留在原线程
+    /// （`conversation.py:234-268`），所以扫描线程永远不用碰音频播放状态。
+    /// 候选已经过了整库投票与领先幅度（`probe_pass` 的门槛），这里只剩最后
+    /// 一道——库里的参考谱能不能在这一窗上对齐出足够的峰。通过就按强命中
+    /// 返回，`waveform: true` 让它跳过待确认票数直接锁定。
     /// 首次锚定前的强确认（对齐上游 `conversation._match_quality` 的
     /// `reference_verification`）：混音命中覆盖率不够时，用这条候选自己的参考峰
     /// 在预测位置附近核对。命中的不同哈希数、新鲜度、位置误差三项都达标才算
     /// 强命中，这样被音乐盖住的首次对白也能在一片参考重叠上立住，而不必等
     /// 混音覆盖率达到普通准入的 10%。首次真实句锚定之后立刻不再走这条路。
+    fn npc_confirm(&mut self, seed: Match, samples: &[f32], time: f64) -> Option<Match> {
+        if self.channel != Channel::Npc || self.locked.is_some() {
+            return None;
+        }
+        let position = seed.position_at(time);
+        if !self.npc_startup_verify(samples, seed.track, position) {
+            return None;
+        }
+        self.diag.confirmed += 1;
+        Some(Match {
+            track: seed.track,
+            position,
+            observed_at: time,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        })
+    }
+
     fn npc_startup_verify(&mut self, samples: &[f32], track: i64, position: f64) -> bool {
         if self.locked.is_some() {
             return false;
@@ -3805,10 +3834,6 @@ impl Radio {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
         let frame = HOP as f64 / f64::from(config.rate);
-        // 每次整库查询都重新评估启动种子；125ms 的额外探测只读它。
-        if self.channel == Channel::Npc && !self.startup_probe {
-            self.startup_seed = None;
-        }
         let mut query = BTreeMap::<u32, BTreeSet<i32>>::new();
         for shift in shifts {
             if *shift >= samples.len() {
@@ -4095,19 +4120,6 @@ impl Radio {
                     }
                 }
                 if weak {
-                    // 票够、覆盖不足的候选留作「启动种子」，后面的 125ms 额外
-                    // 探测只对它做参考峰复核，不再整库重扫。文字共识不通过的
-                    // 变体不留（那是同音异字的错句）。
-                    if self.startup_seed.is_none() && self.npc_text_agrees(track)? {
-                        self.startup_seed = Some(Match {
-                            track,
-                            position,
-                            observed_at: time,
-                            waveform: false,
-                            alternate: false,
-                            continuation: false,
-                        });
-                    }
                     continue;
                 }
             }
@@ -4722,7 +4734,6 @@ impl Radio {
 
     fn reset(&mut self) {
         self.startup_probe = false;
-        self.startup_seed = None;
         self.pending = None;
         self.locked = None;
         self.last_music_position = None;
@@ -6173,6 +6184,78 @@ impl Stream {
         if let Some(police) = self.radio.police.as_mut() {
             police.status.forget();
         }
+    }
+}
+
+#[cfg(test)]
+mod npc_startup {
+    use super::{Channel, Heard, Match, Radio};
+
+    fn seeded_radio(tag: &str, channel: Channel) -> Radio {
+        let dir = std::env::temp_dir().join(format!("hearclear-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, channel, 2, 3.0).expect("fixture");
+        Radio::open_channel(&dir, "zh-Hans", channel).expect("opens")
+    }
+
+    /// 路人的第一句靠发现线程扫出来，所以两件事必须成立：扫描线程存在，
+    /// 而且未锚定时那一拍真的把窗交出去了（上游 `npc_startup.py:23-35`）。
+    #[test]
+    fn an_unanchored_npc_tick_hands_its_window_to_the_search_thread() {
+        let mut radio = seeded_radio("npc-startup-handoff", Channel::Npc);
+        assert!(radio.discovery.is_some(), "路人要有一条自己的发现线程");
+        let samples = vec![0.05_f32; (radio.library.config.rate as f64 * 1.2) as usize];
+        radio.hand_off(&samples, 1.0, Heard::Found(None)).expect("hands off");
+        let (submitted, _, _) = radio.discovery.as_ref().expect("discovery").stats();
+        assert_eq!(submitted, 1, "未锚定的拍必须交给扫描线程");
+    }
+
+    /// 锚定之后停止扫描：上游 `startup_searching()` 在首句落地后为假，续跟改由
+    /// 本线程用参考谱复核。一直扫会把整库查询堆在已经听得清的段落上。
+    #[test]
+    fn an_anchored_npc_stops_asking_the_search_thread() {
+        let mut radio = seeded_radio("npc-startup-anchored", Channel::Npc);
+        let rate = radio.library.config.rate;
+        let samples = vec![0.05_f32; (f64::from(rate) * 1.2) as usize];
+        radio.hand_off(&samples, 1.0, Heard::Found(None)).expect("hands off");
+        let discovery = radio.discovery.as_ref().expect("discovery");
+        let (before, _, _) = discovery.stats();
+        radio.locked = Some(Match {
+            track: 0,
+            position: 0.5,
+            observed_at: 1.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        });
+        radio.hand_off(&samples, 1.5, Heard::Found(None)).expect("hands off");
+        let (after, _, _) = radio.discovery.as_ref().expect("discovery").stats();
+        assert_eq!(after, before, "锚定后不该再提交整库查询");
+    }
+
+    /// 没有波形库也没有谱模板，路人只能靠参考峰确认：这条路必须能把候选变成
+    /// 强命中（`waveform: true` 才能跳过待确认票数直接锁定）。用一个与库无关的
+    /// 候选验证它确实会拒绝——确认不是「有提案就认」。
+    #[test]
+    fn a_candidate_the_reference_cannot_align_is_not_confirmed() {
+        let mut radio = seeded_radio("npc-confirm", Channel::Npc);
+        let rate = radio.library.config.rate;
+        let noise: Vec<f32> = (0..(f64::from(rate) * 1.2) as usize)
+            .map(|index| if index % 7 == 0 { 0.4 } else { -0.4 })
+            .collect();
+        let seed = Match {
+            track: 0,
+            position: 1.0,
+            observed_at: 1.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        assert!(radio.npc_confirm(seed, &noise, 1.0).is_none());
+        assert_eq!(radio.diag.confirmed, 0);
+        // 锚定之后不再走确认：续跟由 `masked` 负责。
+        radio.locked = Some(seed);
+        assert!(radio.npc_confirm(seed, &noise, 1.0).is_none());
     }
 }
 
