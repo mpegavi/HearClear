@@ -434,11 +434,16 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
     let last = (query.len() as isize - r - nominal_start).max(0) as usize;
     let last = last.min(reference.len());
     let span = last.checked_sub(first)?;
-    let short = reference.len() < 2 * RATE;
+    // 判定「短参考」的口径照搬上游 TargetOptions：不足 (minimum_overlap +
+    // 2*tolerance) 秒即为短参考（上游 minimum_overlap=1.25、tolerance=0.075，
+    // 即 1.40 秒）。此前用固定的 2 秒，会把一批本可以走普通重叠的片段误当短参考。
+    let seconds = reference.len() as f64 / RATE as f64;
+    let short = reference.len() < ((1.25 + 2.0 * 0.075) * RATE as f64).round() as usize;
+    // 短参考撑不起 1.25 秒的固定重叠，放宽到 min(1.25, max(0.30, 0.55*时长))。
     let minimum = if short {
-        0.30f64.max(0.68 * reference.len() as f64 / RATE as f64)
+        1.25f64.min(0.30f64.max(0.55 * seconds))
     } else {
-        1.0
+        1.25
     };
     if span < (minimum * RATE as f64).round() as usize {
         return None;
@@ -456,7 +461,9 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
     let (lag, score) = ((best - 2).max(-r)..=(best + 2).min(r))
         .map(|lag| (lag, compare(lag, 2)))
         .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    if score < if short { 0.25 } else { 0.17 } {
+    // 相关度门槛照搬上游 TargetOptions：长参考 correlation=.16，短参考抬到 .55。
+    let correlation = if short { 0.55 } else { 0.16 };
+    if score < correlation {
         return None;
     }
     let begin = (start as isize + lag) as usize;
@@ -467,22 +474,15 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
     });
     decoys.sort_by(f32::total_cmp);
     let floor = ((decoys[1] + decoys[2]) * 0.5).max(0.015);
-    if score < floor * if short { 4.0 } else { 3.0 } {
+    // 诱饵比照搬上游：长参考 decoy_ratio=2.5，短参考抬到 4.0。
+    if score < floor * if short { 4.0 } else { 2.5 } {
         return None;
     }
-    if score < if short { 0.55 } else { 0.23 } {
-        // Loud competing sounds can dominate the full-window score. Require
-        // the same alignment in several separate stretches of the transmission.
-        let span = RATE * 125 / 1000;
-        let required = if short { 3 } else { 4 };
-        let threshold = (floor * 4.0).max(if short { 0.36 } else { 0.25 });
-        let matching = aligned.chunks_exact(span).zip(segment.chunks_exact(span))
-            .filter(|(a, b)| normalized(a, b, 2, 0) >= threshold)
-            .take(required)
-            .count();
-        if matching < required {
-            return None;
-        }
+    // 上游对短参考还要求 PCM 覆盖率（can_confirm = 非短参考 或 coverage>=.75）。
+    // 覆盖率不够的短片段只能提名、不能确认，这里直接判为不成立。
+    let coverage = span as f64 / reference.len() as f64;
+    if short && coverage < 0.75 {
+        return None;
     }
     Some(Verification { position: position - lag as f64 / RATE as f64, score })
 }
