@@ -240,6 +240,19 @@ pub fn score_at(region: &Region, now: f64, observed: Option<(&str, f64)>) -> Out
     }
 }
 
+/// Absolute position error, in seconds, when the right recording is locked.
+///
+/// `score_at` folds this into Correct / WrongTimeline; this keeps the raw
+/// number so a run can report median / p95 / max offset like upstream.
+pub fn offset_error(region: &Region, now: f64, observed: Option<(&str, f64)>) -> Option<f64> {
+    if region.ambiguous {
+        return None;
+    }
+    let (id, expected) = region.expected(now)?;
+    let (found, position) = observed?;
+    (found == id).then(|| (position - expected).abs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +265,15 @@ mod tests {
             offset: 100.0,
             ambiguous: false,
         }
+    }
+
+    #[test]
+    fn offset_error_reports_the_position_gap_only_for_the_right_recording() {
+        let region = region();
+        let error = offset_error(&region, 11.0, Some(("song-a", 101.2))).unwrap();
+        assert!((error - 0.2).abs() < 1e-9, "{error}");
+        assert_eq!(offset_error(&region, 11.0, Some(("song-b", 101.0))), None);
+        assert_eq!(offset_error(&region, 11.0, None), None);
     }
 
     #[test]

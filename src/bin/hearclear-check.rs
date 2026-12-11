@@ -73,6 +73,10 @@ struct Summary {
     discovery_submitted: usize,
     discovery_replaced: usize,
     discovery_stale: usize,
+    /// Position error in seconds over ticks that locked the right recording.
+    offset_median_seconds: Option<f64>,
+    offset_p95_seconds: Option<f64>,
+    offset_max_seconds: Option<f64>,
     /// Per-region results, in the order they were labelled.
     detail: Vec<RegionScore>,
 }
@@ -113,6 +117,7 @@ fn score_recording(args: &[OsString]) -> Result<()> {
     let radio = Radio::open(Path::new(&root), &language)?;
     let mut stream = radio.stream(wav.rate)?;
     let replay_started = std::time::Instant::now();
+    let mut offset_errors: Vec<f64> = Vec::new();
     let mut scores = vec![RegionScore::default(); labels.regions.len()];
     let mut samples = Vec::new();
     let mut cursor = 0u64;
@@ -133,12 +138,28 @@ fn score_recording(args: &[OsString]) -> Result<()> {
             .as_ref()
             .map(|(id, position)| (id.as_str(), *position));
         let outcome = score_at(&labels.regions[index], time, observed);
+        if let Some(error) =
+            hearclear::benchmark::offset_error(&labels.regions[index], time, observed)
+        {
+            offset_errors.push(error);
+        }
         if outcome == Outcome::Unlabelled && labels.regions[index].ambiguous {
             ambiguous_ticks += 1;
         }
         scores[index].record(outcome);
     }
     let wall_seconds = replay_started.elapsed().as_secs_f64();
+    offset_errors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let percentile = |q: f64| {
+        if offset_errors.is_empty() {
+            return None;
+        }
+        let rank = ((offset_errors.len() - 1) as f64 * q).round() as usize;
+        offset_errors.get(rank).copied()
+    };
+    let offset_median_seconds = percentile(0.5);
+    let offset_p95_seconds = percentile(0.95);
+    let offset_max_seconds = offset_errors.last().copied();
     let detail: Vec<RegionScore> = scores;
     let mut total = RegionScore::default();
     for score in &detail {
@@ -166,6 +187,9 @@ fn score_recording(args: &[OsString]) -> Result<()> {
         discovery_submitted: stream.discovery_stats().0,
         discovery_replaced: stream.discovery_stats().1,
         discovery_stale: stream.discovery_stats().2,
+        offset_median_seconds,
+        offset_p95_seconds,
+        offset_max_seconds,
         detail,
     };
     println!("{}", serde_json::to_string_pretty(&summary)?);
