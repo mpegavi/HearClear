@@ -227,6 +227,9 @@ pub struct Radio {
     quiet_since: Option<f64>,
     attempted_windows: u64,
     police: Option<Police>,
+    /// 警频窗口计数。放在 `Radio` 上而不是 `Police` 上：发现线程里 `police` 是
+    /// `None`（它只做地标搜索），计数挂在 `Police` 上就永远是 0。
+    police_diag: PoliceDiagnostics,
     discovery: Option<Discovery>,
     /// One short reply predicted from the conversation catalog after a known line.
     bridge: Option<Bridge>,
@@ -668,7 +671,7 @@ fn caption_position(raw: f64, last: Option<f64>) -> f64 {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PoliceDiagnostics {
     /// 警频探针跑过的次数。每一窗都记，跟票数无关——之前只在够票时才记，
     /// 结果「一次都没够票」和「根本没人探」在日志里长得一模一样。
@@ -721,6 +724,35 @@ impl PoliceDiagnostics {
         match &self.sample {
             Some(sample) => format!("{text} last {sample}"),
             None => text,
+        }
+    }
+
+    /// 把另一份计数并进来。发现线程（`Radio::open_searcher`）里没有 `police`
+    /// 资源，它自己那份计数只在每窗结束时随邮件回传一次，主线程收到后并进这里，
+    /// 日志才是「搜索线程真正探了多少窗」而不是恒 0。
+    fn merge(&mut self, other: &Self) {
+        self.windows += other.windows;
+        self.queries += other.queries;
+        self.below_votes += other.below_votes;
+        self.below_verify += other.below_verify;
+        self.verify_failed += other.verify_failed;
+        self.spectral_failed += other.spectral_failed;
+        self.matched += other.matched;
+        self.over_budget += other.over_budget;
+        self.sequence_hits += other.sequence_hits;
+        self.sequence_live = self.sequence_live.max(other.sequence_live);
+        if other.best_votes > self.best_votes {
+            self.best_votes = other.best_votes;
+            self.best_track = other.best_track;
+        }
+        if other.probe_micros_max > self.probe_micros_max {
+            self.probe_micros_max = other.probe_micros_max;
+        }
+        if other.probe_micros_last > 0 {
+            self.probe_micros_last = other.probe_micros_last;
+        }
+        if other.sample.is_some() {
+            self.sample = other.sample.clone();
         }
     }
 }
@@ -1062,6 +1094,17 @@ fn variant_of(library: &crate::library::Library, track: i64) -> i64 {
     group.into_iter().next().unwrap_or(track)
 }
 
+/// 候选准入票数。警频用它的是**提名**，不是确认：两部分数字必须分开，
+/// 否则 4~5 票的窗口会被准入挡住、连波形复核的机会都没有（见
+/// `POLICE_NOMINATION_VOTES`）。这里用一个函数收口，好让那条不变式能被测到。
+fn nomination_votes(channel: Channel, config: &EngineConfig) -> usize {
+    if channel == Channel::Police {
+        POLICE_NOMINATION_VOTES.min(config.min_votes.max(1))
+    } else {
+        config.min_votes / 2
+    }
+}
+
 /// 上游警频以跨窗块投票为准（mode 2 的 `SequenceChannel` 完全替代单窗确认）。
 /// 投票指向另一条录音时采用投票的结论：波形/谱域验证只说明「这一段听着像」，
 /// 跨窗投票还排除了同一时刻的其它录音——库里有大量听感相近的短警句。
@@ -1109,6 +1152,7 @@ impl Radio {
             quiet_since: None,
             attempted_windows: 0,
             police,
+            police_diag: PoliceDiagnostics::default(),
             discovery,
             bridge: None,
             bridged: false,
@@ -1997,20 +2041,47 @@ struct DiscoveryJob {
     samples: Vec<f32>,
 }
 
+/// 一次搜索完成后的邮件。除了候选，还带上发现线程自己的计数和搜索耗时：
+/// 搜索线程里没有 `police` 资源，它探了多少窗、票数最高到几，只有在邮件里
+/// 才能传回主线程，否则日志里那两个数字永远是 0。
+struct Published {
+    generation: u64,
+    time: f64,
+    matched: Option<Match>,
+    /// A different recording that also scored well.
+    partner: Option<Match>,
+    diagnostics: PoliceDiagnostics,
+    micros: u64,
+}
+
 struct DiscoveryState {
     job: Option<DiscoveryJob>,
-    /// Main candidate and a different recording that also scored well.
-    result: Option<(u64, f64, Option<Match>, Option<Match>)>,
+    result: Option<Published>,
     generation: u64,
     stop: bool,
     last_submitted: Option<f64>,
     submitted: usize,
     replaced: usize,
+    /// 一份已经算完、还没被取走的结论被更新的结论顶掉的次数。
+    superseded: usize,
+    /// 搜索真正跑完的次数，以及耗时。
+    searched: usize,
+    search_micros_last: u64,
+    search_micros_max: u64,
     stale: usize,
     /// A discovery run that failed outright and why. Upstream refuses to
     /// degrade silently when its backend cannot answer, and an index that
     /// starts failing otherwise looks exactly like "nothing is playing".
     failure: Option<String>,
+}
+
+/// 一次 `poll()` 的结果：可能什么都没回来，也可能只带回发现线程的计数
+/// （结论超时被丢掉时）。
+#[derive(Default)]
+struct Polled {
+    proposal: Option<Match>,
+    partner: Option<Match>,
+    diagnostics: Option<PoliceDiagnostics>,
 }
 
 struct Mailbox {
@@ -2029,6 +2100,10 @@ impl Mailbox {
                 last_submitted: None,
                 submitted: 0,
                 replaced: 0,
+                superseded: 0,
+                searched: 0,
+                search_micros_last: 0,
+                search_micros_max: 0,
                 stale: 0,
                 failure: None,
             }),
@@ -2094,13 +2169,43 @@ impl Mailbox {
         self.lock().failure.take()
     }
 
-    fn poll(&self, now: f64, fresh: f64) -> Option<(Option<Match>, Option<Match>)> {
+    /// 取走一份结论。超时的那份要**主动丢掉并计数**，但没过期、只是还没到
+    /// 对应时刻的那份要留着——以前是先 `take()` 再判断，取出来发现不可用就直接
+    /// 消失了，慢一点的一次搜索等于白跑。
+    ///
+    /// 结论被丢掉时计数照样交回去：搜索线程探了多少窗、票数最高到几，与这份
+    /// 结论最终有没有被采用无关。要是只在采纳时才回传，一旦搜索慢到常数超时，
+    /// 日志里「一窗都没探」和「探了但全超时」又会长得一模一样。
+    fn poll(&self, now: f64, fresh: f64) -> Polled {
         let mut state = self.lock();
-        let (generation, time, matched, partner) = state.result.take()?;
-        if generation != state.generation || now < time || now - time > fresh {
-            return None;
+        let Some(published) = state.result.as_ref() else {
+            return Polled::default();
+        };
+        if published.generation != state.generation {
+            let published = state.result.take().expect("结果刚看过");
+            state.stale += 1;
+            return Polled {
+                diagnostics: Some(published.diagnostics),
+                ..Polled::default()
+            };
         }
-        Some((matched, partner))
+        if now < published.time {
+            return Polled::default();
+        }
+        let expired = now - published.time > fresh;
+        let published = state.result.take().expect("结果刚看过");
+        if expired {
+            state.stale += 1;
+            return Polled {
+                diagnostics: Some(published.diagnostics),
+                ..Polled::default()
+            };
+        }
+        Polled {
+            proposal: published.matched,
+            partner: published.partner,
+            diagnostics: Some(published.diagnostics),
+        }
     }
 
     fn reset(&self) {
@@ -2135,16 +2240,41 @@ impl Mailbox {
         }
     }
 
-    fn publish(&self, generation: u64, time: f64, matched: Option<Match>, partner: Option<Match>) {
+    fn publish(&self, published: Published) {
         let mut state = self.lock();
-        if state.generation != generation {
+        if state.generation != published.generation {
             state.stale += 1;
             return;
         }
-        if state.stop || state.job.is_some() {
+        if state.stop {
             return;
         }
-        state.result = Some((generation, time, matched, partner));
+        state.searched += 1;
+        state.search_micros_last = published.micros;
+        state.search_micros_max = state.search_micros_max.max(published.micros);
+        // 以前这里有一句 `state.job.is_some() → return`：只要下一次搜索已经排队，
+        // 这一次算完的结论就被扔掉。提交节流是 0.5 s、搜索本身常常超过这个间隔，
+        // 于是「每份结果都被下一份顶掉」，主线程一条提案也收不到，表现就是警频
+        // 一句话都不上屏。结论是按窗口算出来的，晚一点仍然可用（`position_at`
+        // 会按时钟外推位置），所以这里保留最新的一份，只把被顶掉的记一笔。
+        if state.result.is_some() {
+            state.superseded += 1;
+        }
+        state.result = Some(published);
+    }
+
+    /// 发现链路的健康度：排了多少、顶掉多少、跑完几次、搜索多慢。
+    fn detail(&self) -> String {
+        let state = self.lock();
+        format!(
+            " discovery submitted {} replaced {} superseded {} searched {} search_ms last {} max {}",
+            state.submitted,
+            state.replaced,
+            state.superseded,
+            state.searched,
+            state.search_micros_last / 1000,
+            state.search_micros_max / 1000
+        )
     }
 }
 
@@ -2205,7 +2335,11 @@ impl Discovery {
         self.mailbox.stats()
     }
 
-    fn poll(&self, now: f64, fresh: f64) -> Option<(Option<Match>, Option<Match>)> {
+    fn detail(&self) -> String {
+        self.mailbox.detail()
+    }
+
+    fn poll(&self, now: f64, fresh: f64) -> Polled {
         self.mailbox.poll(now, fresh)
     }
 
@@ -2229,7 +2363,10 @@ impl Drop for Discovery {
 
 fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
     while let Some(job) = mailbox.wait_job() {
-        let matched = match searcher.discover(&job.samples, job.time) {
+        let started = std::time::Instant::now();
+        let found = searcher.discover(&job.samples, job.time);
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let matched = match found {
             Ok(found) => found,
             Err(error) => {
                 // Keep the reason: a broken index otherwise reads as silence.
@@ -2240,11 +2377,21 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
         // A different recording can explain the same window. It is only a
         // nomination; the player thread owns the DCT bank that confirms it.
         let partner = searcher.runner_up.take();
+        // 搜索线程探了多少窗、票数最高到几，只有跟着邮件一起回传，
+        // 主线程的日志才看得见（它自己从不跑 `probe_pass`）。
+        let diagnostics = std::mem::take(&mut searcher.police_diag);
         let stopped = mailbox.lock().stop;
         if stopped {
             break;
         }
-        mailbox.publish(job.generation, job.time, matched, partner);
+        mailbox.publish(Published {
+            generation: job.generation,
+            time: job.time,
+            matched,
+            partner,
+            diagnostics,
+            micros,
+        });
     }
 }
 
@@ -2328,6 +2475,17 @@ const NPC_MIN_VOTES: usize = 4;
 
 /// 警频候选的支持跨度下限，与上游流式准入一致（`stream_provider.py:145`）。
 const POLICE_MINIMUM_SUPPORT: f64 = 0.5;
+/// 警频**准入**票数。和 `POLICE_CANDIDATE_VOTES = 6` 不是一回事：
+/// 6 票是「这一窗的证据够格做波形确认」，只有拿得到波形库的线程才用得上；
+/// 警频的地标搜索跑在发现线程里（`Radio::open_searcher`，没有 `police` 资源），
+/// 它只提名，真正的判据是主线程的 DCT 复核（`directed`）。把确认门槛套到
+/// 提名环节，结果就是 4~5 票的窗口在门口消失、连复核机会都没有——v2.2.1
+/// 把这一个数字改到 6 之后，警频整段录不进任何字幕，原因就在这里。
+const POLICE_NOMINATION_VOTES: usize = 4;
+/// 发现线程交回来的提案能放多久，对齐上游 `TargetOptions.pending_seconds`。
+/// 证据新鲜度（`config.fresh`，0.6 s）是给「刚拿到这段音频」用的；提案还要
+/// 加上一趟线程往返和一次整库查询的时间，用同一个数字卡会把慢查询全判死。
+const PROPOSAL_TTL: f64 = 0.75;
 /// Police candidates need this many distinct hashes to be admitted, and the
 /// same number to be worth verifying: upstream keeps one knob for both
 /// (`TargetOptions.candidate_votes = 6`, `priority_verify.py:135`). Splitting it
@@ -2594,25 +2752,33 @@ impl Radio {
                 Verification::Search => {}
             }
         }
-        if let Some((proposal, partner_seed)) = self
+        // 搜索结果从发现线程回来时，通常已经比它对应的那一窗晚了几百毫秒：
+        // 提交节流 0.5 s、搜索本身还要时间，主线程下一次问的时间已经是下一窗。
+        // 上游给候选留的寿命是 `TargetOptions.pending_seconds = 0.75`，不是
+        // 证据新鲜度 `fresh = 0.6`；按证据门卡会把「刚算完、位置还能外推」的
+        // 提案整批丢掉，警频就永远等不到锁定的第一句。
+        let proposal_ttl = fresh.max(PROPOSAL_TTL);
+        let polled = self
             .discovery
             .as_ref()
-            .and_then(|discovery| discovery.poll(time, fresh))
-        {
-            if let Some(seed) = proposal {
-                let started = std::time::Instant::now();
-                let directed = self.directed(samples, time, seed)?;
-                match verification_budget(started.elapsed(), directed.is_some()) {
-                    Verification::Hold => return finish(self, Heard::Hold),
-                    Verification::Use => {
-                        if let (Some(main), Some(partner)) = (directed, partner_seed) {
-                            self.check_partner(samples, time, main, partner)?;
-                            self.adopt_partner(time);
-                        }
-                        return finish(self, Heard::Found(directed));
+            .map(|discovery| discovery.poll(time, proposal_ttl))
+            .unwrap_or_default();
+        if let Some(diagnostics) = &polled.diagnostics {
+            self.police_diag.merge(diagnostics);
+        }
+        if let Some(seed) = polled.proposal {
+            let started = std::time::Instant::now();
+            let directed = self.directed(samples, time, seed)?;
+            match verification_budget(started.elapsed(), directed.is_some()) {
+                Verification::Hold => return finish(self, Heard::Hold),
+                Verification::Use => {
+                    if let (Some(main), Some(partner)) = (directed, polled.partner) {
+                        self.check_partner(samples, time, main, partner)?;
+                        self.adopt_partner(time);
                     }
-                    Verification::Search => {}
+                    return finish(self, Heard::Found(directed));
                 }
+                Verification::Search => {}
             }
         }
         let continued = self.masked(samples, time)?;
@@ -2963,6 +3129,7 @@ impl Radio {
                     &shifts,
                     Some(track),
                     config.density,
+                    false,
                 )? {
                     return Ok(Some(found));
                 }
@@ -2977,6 +3144,7 @@ impl Radio {
             &shifts,
             None,
             config.density,
+            false,
         )?;
         // 警频：命中一条、但没提出第二路时，做一次残差提名（上游 police_residual）。
         // 两名警员同时讲话、第二条被第一条掩蔽时，它只能靠残差被发现。
@@ -3008,10 +3176,14 @@ impl Radio {
                 &shifts,
                 None,
                 config.density,
+                false,
             )? {
                 return Ok(Some(verified));
             }
         }
+        // 上游的救援顺序：原始道落空之后，才补「另外两个相位 + 增强抽取」这一遍
+        // （`target_fingerprint.py:640` `_mono_evidence`）。这一遍是警频唯一会带上
+        // 增强查询道的地方，常见路径因此只付原始道的钱。
         if self.channel == Channel::Police && raw.is_none() {
             let extra = [HOP / 4, HOP * 3 / 4];
             if let Some(found) = self.probe_pass(
@@ -3023,6 +3195,7 @@ impl Radio {
                 &extra,
                 None,
                 config.density,
+                true,
             )? {
                 return Ok(Some(found));
             }
@@ -3044,6 +3217,7 @@ impl Radio {
                 &shifts,
                 None,
                 config.density,
+                false,
             )?;
             speech
                 .filter(|matched| !matched.continuation)
@@ -3079,6 +3253,7 @@ impl Radio {
             &shifts,
             None,
             config.overlap_density,
+            false,
         )?;
         // 判断用的是**救援这一遍自己**的票数和领先幅度。走到这里第一遍已经落空，
         // 它的票数是 0；拿它来判门槛，救援永远不可能成立。
@@ -3433,6 +3608,7 @@ impl Radio {
     /// 第二遍救援查询传更高的 `overlap_density`，用更密的峰去找被盖住的成分。
     /// 哈希缓存按 (样本, 密度) 配对命中，所以两种密度各自缓存、互不覆盖。
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn probe_pass(
         &mut self,
         samples: &[f32],
@@ -3443,6 +3619,7 @@ impl Radio {
         shifts: &[usize],
         only_track: Option<i64>,
         density: f64,
+        enhanced: bool,
     ) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
@@ -3464,7 +3641,14 @@ impl Radio {
         // one built from the enhanced spectrogram, both against the same
         // reference hashes. The enhanced lane keeps the hashes that engine hum
         // or a lossy codec buried under a stationary floor.
-        if self.channel == Channel::Police && POLICE_EXTRACTION != Extraction::Raw {
+        //
+        // 但上游只在**第一遍落空之后**才补这一道（`target_fingerprint.py:640`
+        // `_mono_evidence`：`if found is None and (extra_phases or extraction != 'raw')`）。
+        // 无条件带上它会让每次查询都多算一遍 512 点 FFT + 峰值收敛，等于把整条
+        // 警频查询链的耗时间接翻倍；查询链跑在发现线程里，慢到超过提交间隔时，
+        // 结果会因为「已经排了新任务」被丢掉（见 `Mailbox::publish`），表现为
+        // 警频一句话都不上屏。所以这里只在救援那一遍打开（`enhanced = true`）。
+        if enhanced && self.channel == Channel::Police && POLICE_EXTRACTION != Extraction::Raw {
             for shift in shifts {
                 if *shift >= samples.len() {
                     continue;
@@ -3599,11 +3783,7 @@ impl Radio {
         // 首次锚定前用参考峰强确认过的候选（见 `npc_startup_verify`）。这些候选
         // 绕开混音覆盖率与票数门槛，命中即按强命中立即锁定。
         let mut startup_strong: HashSet<i64> = HashSet::new();
-        let floor_votes = if self.channel == Channel::Police {
-            POLICE_CANDIDATE_VOTES
-        } else {
-            config.min_votes / 2
-        };
+        let floor_votes = nomination_votes(self.channel, &config);
         for ((track, shift), votes) in ranked {
             if votes < floor_votes
                 || (candidates.len() == limit && votes <= candidates[limit - 1].0)
@@ -3806,29 +3986,27 @@ impl Radio {
             (None, 0)
         };
         if self.channel == Channel::Police {
-            if let Some(police) = self.police.as_mut() {
-                // 每一窗都记，不管票数够不够：日志要能区分「一窗都没探」和
-                // 「探了但票数永远不够」，否则两者的后缀长得一模一样。
-                police.diagnostics.windows += 1;
-                police.diagnostics.sequence_live = sequence_live;
-                if sequenced.is_some() {
-                    police.diagnostics.sequence_hits += 1;
-                }
-                if votes >= verify_votes {
-                    police.diagnostics.queries += 1;
-                } else {
-                    police.diagnostics.below_votes += 1;
-                }
-                if !can_verify {
-                    police.diagnostics.below_verify += 1;
-                }
-                if votes > police.diagnostics.best_votes {
-                    police.diagnostics.best_votes = votes;
-                    police.diagnostics.best_track = candidates
-                        .first()
-                        .map(|&(_, track, _, _)| track)
-                        .unwrap_or(-1);
-                }
+            // 每一窗都记，不管票数够不够：日志要能区分「一窗都没探」和
+            // 「探了但票数永远不够」，否则两者的后缀长得一模一样。
+            self.police_diag.windows += 1;
+            self.police_diag.sequence_live = sequence_live;
+            if sequenced.is_some() {
+                self.police_diag.sequence_hits += 1;
+            }
+            if votes >= verify_votes {
+                self.police_diag.queries += 1;
+            } else {
+                self.police_diag.below_votes += 1;
+            }
+            if !can_verify {
+                self.police_diag.below_verify += 1;
+            }
+            if votes > self.police_diag.best_votes {
+                self.police_diag.best_votes = votes;
+                self.police_diag.best_track = candidates
+                    .first()
+                    .map(|&(_, track, _, _)| track)
+                    .unwrap_or(-1);
             }
         }
         if can_verify && votes >= verify_votes {
@@ -4645,6 +4823,22 @@ mod tests {
         ));
     }
 
+    fn published(
+        generation: u64,
+        time: f64,
+        matched: Option<Match>,
+        partner: Option<Match>,
+    ) -> Published {
+        Published {
+            generation,
+            time,
+            matched,
+            partner,
+            diagnostics: PoliceDiagnostics::default(),
+            micros: 0,
+        }
+    }
+
     #[test]
     fn discovery_keeps_the_latest_window_and_drops_a_reset() {
         let mailbox = Mailbox::new();
@@ -4653,17 +4847,95 @@ mod tests {
         let job = mailbox.wait_job().expect("latest window");
         assert_eq!(job.time, 10.5);
         assert!(mailbox.lock().job.is_none());
-        mailbox.publish(job.generation, job.time, None, None);
-        assert!(mailbox.poll(10.5, 0.6).unwrap().0.is_none());
+        mailbox.publish(published(job.generation, job.time, None, None));
+        assert!(mailbox.poll(10.5, 0.6).proposal.is_none());
+        assert!(mailbox.poll(10.5, 0.6).diagnostics.is_none());
         mailbox.reset();
-        mailbox.publish(job.generation, 11.0, None, None);
-        assert!(mailbox.poll(11.0, 0.6).is_none());
+        mailbox.publish(published(job.generation, 11.0, None, None));
+        assert!(mailbox.poll(11.0, 0.6).proposal.is_none());
         mailbox.submit(vec![3.0], 12.0, 0.0, 0.0);
         let again = mailbox.wait_job().expect("after reset");
-        mailbox.publish(again.generation, 12.0, None, None);
-        assert!(mailbox.poll(12.7, 0.6).is_none());
-        mailbox.publish(again.generation, 12.0, None, None);
-        assert!(mailbox.poll(12.4, 0.6).is_some());
+        mailbox.publish(published(again.generation, 12.0, None, None));
+        assert!(mailbox.poll(12.7, 0.6).proposal.is_none());
+        mailbox.publish(published(again.generation, 12.0, None, None));
+        assert!(mailbox.poll(12.4, 0.6).proposal.is_none());
+    }
+
+    #[test]
+    fn a_finished_search_is_not_thrown_away_because_the_next_window_is_queued() {
+        // 提交节流是半个窗口、搜索比它慢的时候，一次搜索跑完时队列里几乎总有
+        // 下一份作业。以前这里直接 `return`，于是「每份结论都被下一份顶掉」，
+        // 主线程一条提案也收不到，警频一句话都不上屏。
+        let mailbox = Mailbox::new();
+        mailbox.submit(vec![1.0], 10.0, 0.0, 0.0);
+        let job = mailbox.wait_job().expect("window");
+        mailbox.submit(vec![2.0], 10.5, 0.0, 0.0);
+        assert!(mailbox.lock().job.is_some(), "下一窗已经排队");
+        let main = Match {
+            track: 7,
+            position: 1.0,
+            observed_at: 10.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        mailbox.publish(published(job.generation, job.time, Some(main), None));
+        let polled = mailbox.poll(10.5, 0.75);
+        assert_eq!(
+            polled.proposal.map(|matched| matched.track),
+            Some(7),
+            "结论保留下来了"
+        );
+    }
+
+    #[test]
+    fn a_proposal_that_is_not_due_yet_is_not_consumed() {
+        // 结果比主线程的时钟还早（乱序到达）时，不能先取走再判断：
+        // 取出来发现不可用就直接消失了，下一次问就永远拿不到。
+        let mailbox = Mailbox::new();
+        mailbox.submit(vec![1.0], 20.0, 0.0, 0.0);
+        let job = mailbox.wait_job().expect("window");
+        mailbox.publish(published(job.generation, 20.0, None, None));
+        assert!(
+            mailbox.poll(19.5, 0.6).diagnostics.is_none(),
+            "还没到点，先留着"
+        );
+        assert!(mailbox.poll(20.0, 0.6).diagnostics.is_some(), "到点了还在");
+    }
+
+    #[test]
+    fn police_nomination_is_stricter_than_nothing_but_looser_than_confirmation() {
+        // 警频「准入」和「确认」是两个数字，且必须保持 准入 < 确认：
+        // - 确认门槛（`POLICE_CANDIDATE_VOTES = 6`，上游 `candidate_votes`）只
+        //   约束拿得到波形库的那个线程；
+        // - 准入门槛约束的是发现线程，它没有波形库、只提名。
+        // 两者相等时，4~5 票的窗口被挡在门口、永远走不到复核；v2.2.1 就是这么
+        // 把警频整段录成空白的。低于 1 就没有意义了。
+        let config = EngineConfig::default();
+        let nomination = nomination_votes(Channel::Police, &config);
+        assert!(nomination >= 1, "警频准入门不能是 0");
+        assert!(
+            nomination < POLICE_CANDIDATE_VOTES,
+            "警频准入 {nomination} 票不该碰到确认门槛 {POLICE_CANDIDATE_VOTES} 票"
+        );
+        // 其它频道照旧按配置折半。
+        assert_eq!(
+            nomination_votes(Channel::Radio, &config),
+            config.min_votes / 2
+        );
+    }
+
+    #[test]
+    fn a_result_replaced_before_it_is_collected_is_counted() {
+        let mailbox = Mailbox::new();
+        mailbox.submit(vec![1.0], 10.0, 0.0, 0.0);
+        let job = mailbox.wait_job().expect("window");
+        mailbox.publish(published(job.generation, 10.0, None, None));
+        mailbox.submit(vec![2.0], 10.6, 0.0, 0.0);
+        let next = mailbox.wait_job().expect("next window");
+        mailbox.publish(published(next.generation, 10.6, None, None));
+        assert_eq!(mailbox.lock().superseded, 1);
+        assert_eq!(mailbox.lock().searched, 2);
     }
 
     #[test]
@@ -4701,12 +4973,12 @@ mod tests {
             continuation: false,
         };
         let partner = Match { track: 9, ..main };
-        mailbox.publish(job.generation, job.time, Some(main), Some(partner));
-        let (found, second) = mailbox.poll(10.0, 0.6).expect("published");
-        assert_eq!(found.map(|matched| matched.track), Some(4));
-        assert_eq!(second.map(|matched| matched.track), Some(9));
+        mailbox.publish(published(job.generation, job.time, Some(main), Some(partner)));
+        let polled = mailbox.poll(10.0, 0.6);
+        assert_eq!(polled.proposal.map(|matched| matched.track), Some(4));
+        assert_eq!(polled.partner.map(|matched| matched.track), Some(9));
         // The result is consumed once.
-        assert!(mailbox.poll(10.0, 0.6).is_none());
+        assert!(mailbox.poll(10.0, 0.6).diagnostics.is_none());
     }
 
     #[test]
@@ -5487,11 +5759,20 @@ impl Stream {
     /// Printed with the periodic diagnostics so a machine that recognises
     /// nothing says why instead of just staying quiet.
     pub fn police_diagnostics(&self) -> String {
-        self.radio
-            .police
-            .as_ref()
-            .map(|police| police.diagnostics.describe())
-            .unwrap_or_default()
+        if self.radio.channel != Channel::Police {
+            return String::new();
+        }
+        // 主线程那份（窗口计数）与 `police` 里那份（精验阶段的中间量）合并；
+        // 发现线程的计数在 `poll()` 收到提案时并进 `police_diag`。
+        let mut diagnostics = self.radio.police_diag.clone();
+        if let Some(police) = &self.radio.police {
+            diagnostics.merge(&police.diagnostics);
+        }
+        let mut text = diagnostics.describe();
+        if let Some(discovery) = &self.radio.discovery {
+            text.push_str(&discovery.detail());
+        }
+        text
     }
 
     /// Windows where the police extra verification ran past its 200 ms budget.
@@ -5531,5 +5812,61 @@ impl Stream {
         if let Some(police) = self.radio.police.as_mut() {
             police.status.forget();
         }
+    }
+}
+
+#[cfg(test)]
+mod police_candidates {
+    use super::*;
+
+    /// 警频的**提名**环节必须真的能提出候选。
+    ///
+    /// 合成语料按游戏里的样子回放：换一条采样网格、压低电平、加噪声地板，
+    /// 再叠上另一段合成语音当干扰。1.2 s 的窗口应当有窗口提出候选。
+    ///
+    /// 这条只保证「提名链路是通的」：语料干净时票数很高，抬门槛也照样能过，
+    /// 所以它不负责钉住门槛的具体数值（那条在
+    /// `radio::tests::police_nomination_is_stricter_than_nothing_but_looser_than_confirmation`
+    /// 里）。它拦的是更粗的故障——整条路一个候选都不提。
+    #[test]
+    fn a_police_window_nominates_a_candidate() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-police-candidates-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Police, &config, &recordings).unwrap();
+        let mut searcher = Radio::open_with(&dir, "zh-Hans", Channel::Police, false).unwrap();
+        let rate = searcher.library.config.rate;
+        let (other, _, _) = crate::builder::synthesize(4, 3.0, 44_100);
+        let played = crate::fingerprint::resample(&timeline, 44_100, 48_000);
+        let other = crate::fingerprint::resample(&other, 44_100, 48_000);
+        let mut seed = 0x0f0f_0f0f_dead_beefu64;
+        let played: Vec<f32> = played
+            .iter()
+            .enumerate()
+            .map(|(index, sample)| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let noise = ((seed >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.004;
+                let interference = other[index % other.len()];
+                sample * 0.72 + noise + interference * 0.5
+            })
+            .collect();
+        let samples = crate::fingerprint::resample(&played, 48_000, rate);
+        let window = (rate as usize * 12) / 10;
+        let mut nominated = 0;
+        for (index, chunk) in samples.chunks(window).enumerate() {
+            let time = (index * window) as f64 / f64::from(rate);
+            if searcher.discover(chunk, time).unwrap().is_some() {
+                nominated += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            nominated > 0,
+            "1.2 s 的警频窗口一个候选都没提出：提名票数门槛把整段音频拦在门口了"
+        );
     }
 }
