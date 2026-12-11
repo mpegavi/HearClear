@@ -559,7 +559,10 @@ impl Report {
         }
         // Movement and vehicle detail are one row: they share a field key, so
         // writing them as two facts would let the second replace the first.
-        let movement = support::mobility_rule(rules, confirmed["utterance_en"].as_str().unwrap_or_default());
+        let movement = support::mobility_rule(
+            rules,
+            confirmed["utterance_en"].as_str().unwrap_or_default(),
+        );
         let detail = metadata::native_vehicle(confirmed, rules);
         let mut moved = movement;
         if let Some(detail) = detail {
@@ -612,13 +615,21 @@ impl Report {
         // police seeing the suspect themselves. These rules carry that source in
         // the rule name, so the line can say where it came from.
         if rules.contains("dispatch: suspect spotted via cctv tapes") {
-            add("visual", "set", &[("state", "reported"), ("source", "cctv")]);
+            add(
+                "visual",
+                "set",
+                &[("state", "reported"), ("source", "cctv")],
+            );
         }
         if rules
             .iter()
             .any(|rule| rule.starts_with("dispatch: possible suspect"))
         {
-            add("visual", "set", &[("state", "suspected"), ("source", "witness")]);
+            add(
+                "visual",
+                "set",
+                &[("state", "suspected"), ("source", "witness")],
+            );
         }
         if rules.contains("dispatch: search around suspect vehicle") {
             add("search", "set", &[("state", "ordered")]);
@@ -651,12 +662,17 @@ impl Report {
             .iter()
             .any(|prefix| context.starts_with(prefix));
         if confirmed_sight && !lost_sight {
-            add("visual", "set", &[("state", "visual"), ("source", "officer")]);
+            add(
+                "visual",
+                "set",
+                &[("state", "visual"), ("source", "officer")],
+            );
         }
         let state = if rule.starts_with("dispatch: transition from wanted to heat ")
             || matches!(
                 rule,
-                "commentary: lack of activity heat" | "dispatch: heat reminder suspect last seen driving"
+                "commentary: lack of activity heat"
+                    | "dispatch: heat reminder suspect last seen driving"
             ) {
             "heat"
         } else if rule.starts_with("dispatch: transition from heat to wanted ")
@@ -770,7 +786,10 @@ fn facts_common_to_all(per_rule: &[Vec<Fact>]) -> Vec<Fact> {
         fact
     };
     let count = |facts: &[Fact], wanted: &Fact| {
-        facts.iter().filter(|fact| comparable(fact) == *wanted).count()
+        facts
+            .iter()
+            .filter(|fact| comparable(fact) == *wanted)
+            .count()
     };
     let mut out: Vec<Fact> = Vec::new();
     let mut handled: Vec<Fact> = Vec::new();
@@ -814,10 +833,8 @@ fn facts_common_to_all(per_rule: &[Vec<Fact>]) -> Vec<Fact> {
 
 /// Native rule hashes and names that report a suspect going down.
 const SUSPECT_DOWN_HASHES: [&str; 2] = ["42f6722a", "6ff3ab17"];
-const SUSPECT_DOWN_NAMES: [&str; 2] = [
-    "dispatch: one suspect down",
-    "dispatch: final suspect down",
-];
+const SUSPECT_DOWN_NAMES: [&str; 2] =
+    ["dispatch: one suspect down", "dispatch: final suspect down"];
 
 pub(super) fn verified_status(doc: &Value) -> bool {
     matches!(
@@ -827,7 +844,8 @@ pub(super) fn verified_status(doc: &Value) -> bool {
 }
 
 /// An accepted review, with as many distinct reviewers as its policy requires.
-fn annotation_accepted(annotation: &Value) -> bool {    annotation["review_status"] == "accepted"
+fn annotation_accepted(annotation: &Value) -> bool {
+    annotation["review_status"] == "accepted"
         && annotation["reviewers"].as_array().is_some_and(|rows| {
             rows.iter()
                 .filter_map(Value::as_str)
@@ -902,7 +920,11 @@ fn suspect_down(doc: &Value) -> bool {
             .filter_map(Value::as_str)
             .map(|reference| reference.split(':').collect())
             .collect();
-        if refs.is_empty() || refs.iter().any(|parts| parts.len() != 4 || parts[0] != "native") {
+        if refs.is_empty()
+            || refs
+                .iter()
+                .any(|parts| parts.len() != 4 || parts[0] != "native")
+        {
             return false;
         }
         hashes.extend(refs.iter().map(|parts| rule_hash(parts[2])));
@@ -1440,14 +1462,14 @@ impl Status {
         self.facts
             .card(now, self.idle_timeout(), hold, &self.support_until)
             .or_else(|| {
-            let (onset, time) = self.last_activity?;
-            let after_end = self.facts.terminal.is_none_or(|(_, end)| onset > end);
-            (after_end && now - time < ACTIVITY_LIFE).then(|| Card {
-                heading: "收到警频通报".into(),
-                heading_age: None,
-                fields: Vec::new(),
+                let (onset, time) = self.last_activity?;
+                let after_end = self.facts.terminal.is_none_or(|(_, end)| onset > end);
+                (after_end && now - time < ACTIVITY_LIFE).then(|| Card {
+                    heading: "收到警频通报".into(),
+                    heading_age: None,
+                    fields: Vec::new(),
+                })
             })
-        })
     }
 }
 
@@ -1552,8 +1574,8 @@ impl Intelligence {
         if named.len() > 1 {
             self.several_people = true;
         }
-        self.sole_person = (!self.several_people && named.len() == 1)
-            .then(|| named.into_iter().next().unwrap());
+        self.sole_person =
+            (!self.several_people && named.len() == 1).then(|| named.into_iter().next().unwrap());
     }
 
     /// Anonymous appearance, clothing, and threat follow the only named person. Each stored fact keeps its own time.
@@ -1681,8 +1703,10 @@ impl Intelligence {
         if key.target == "majorEvent" && fact.value("kind") == "unit_report" {
             if let Some(old) = self.fields.get(&key) {
                 let kind = old.values.get("kind").map(String::as_str);
-                if matches!(kind, Some("officer_down" | "officer_injured" | "officer_killed"))
-                    && onset - old.observed_at < OFFICER_ALERT_PRIORITY
+                if matches!(
+                    kind,
+                    Some("officer_down" | "officer_injured" | "officer_killed")
+                ) && onset - old.observed_at < OFFICER_ALERT_PRIORITY
                 {
                     return false;
                 }
@@ -1692,7 +1716,10 @@ impl Intelligence {
         // the time it first appeared, so repeating the same call does not
         // restart its own clock.
         let alert_at = match self.fields.get(&key) {
-            Some(old) if key.target == "majorEvent" && old.values.get("kind") == fact.values.get("kind") => {
+            Some(old)
+                if key.target == "majorEvent"
+                    && old.values.get("kind") == fact.values.get("kind") =>
+            {
                 old.observed_at
             }
             _ => onset,
@@ -1724,7 +1751,16 @@ impl Intelligence {
                 || matches!(fact.value("mode"), "foot" | "on_foot")
                 || previous.is_some_and(|old| {
                     old.observed_at < onset && {
-                        ["modelKey", "model", "mode"].into_iter().any(|name| {
+                        [
+                            "modelKey",
+                            "model",
+                            "vehicleClassKey",
+                            "vehicleClass",
+                            "colorKey",
+                            "mode",
+                        ]
+                        .into_iter()
+                        .any(|name| {
                             let new = fact.value(name);
                             !new.is_empty()
                                 && new != "vehicle"
@@ -1769,9 +1805,7 @@ impl Intelligence {
             };
             for name in marked {
                 let hedgeable = values.get(*name).is_some_and(|text| {
-                    !text.is_empty()
-                        && !text.starts_with("可能")
-                        && !text.starts_with("疑似")
+                    !text.is_empty() && !text.starts_with("可能") && !text.starts_with("疑似")
                 });
                 if hedgeable {
                     let text = format!("可能：{}", values[*name]);
@@ -1882,7 +1916,10 @@ impl Intelligence {
                 && sighting(&field.detail)
                 && stored.observed_at < onset
                 && stored.values.get("place") == fact.values.get("place")
-                && fact.values.get("place").is_some_and(|place| !place.is_empty())
+                && fact
+                    .values
+                    .get("place")
+                    .is_some_and(|place| !place.is_empty())
         }) {
             Some((_, stored)) if time == "historical" => stored.observed_at,
             _ => onset,
@@ -1927,7 +1964,9 @@ impl Intelligence {
     fn clear_fact(&mut self, fact: &Fact) -> bool {
         let renamed = canonical_fact(fact);
         let fact = renamed.as_ref().unwrap_or(fact);
-        let Some(mut key) = fact.key() else { return false };
+        let Some(mut key) = fact.key() else {
+            return false;
+        };
         self.bind_subject(&mut key);
         let scopes = fact.value("scope");
         if fact.value("reference").starts_with("speaker_") {
@@ -2141,8 +2180,7 @@ impl Intelligence {
             .filter(|(key, field, _)| {
                 key.target == "location"
                     && sighting(&key.detail)
-                    && field.values.get("evidenceCertainty").map(String::as_str)
-                        != Some("possible")
+                    && field.values.get("evidenceCertainty").map(String::as_str) != Some("possible")
             })
             .map(|(_, field, _)| field.observed_at)
             .reduce(f64::max);
@@ -2166,8 +2204,7 @@ impl Intelligence {
                         field.values.get("state").map(String::as_str),
                         Some("visual" | "regained")
                     )
-                    && field.values.get("evidenceCertainty").map(String::as_str)
-                        != Some("possible")
+                    && field.values.get("evidenceCertainty").map(String::as_str) != Some("possible")
             })
             .map(|(_, field, _)| field.observed_at)
             .reduce(f64::max);
@@ -2218,6 +2255,13 @@ impl Intelligence {
                     _ => return None,
                 };
                 if direct_visual && kind == CardFieldKind::Location {
+                    return None;
+                }
+                // 上游 `police_metadata.py:604-608`：`suspect_c` 是六星通缉那一栏，
+                // 不是人物描述，从外观/衣着里剔除，免得渲染出「嫌疑人 C」占位行。
+                if matches!(kind, CardFieldKind::Appearance | CardFieldKind::Clothing)
+                    && key.subject == "suspect_c"
+                {
                     return None;
                 }
                 if kind == CardFieldKind::Location
@@ -2406,7 +2450,10 @@ fn mobility_clock(values: &BTreeMap<String, String>, fallback: f64) -> f64 {
 /// does not look freshly confirmed. This matches it, so a restatement cannot
 /// make an old description look new.
 fn garment_clock(values: &BTreeMap<String, String>, onset: f64) -> f64 {
-    if values.get("colorKey").is_some_and(|value| !value.is_empty()) {
+    if values
+        .get("colorKey")
+        .is_some_and(|value| !value.is_empty())
+    {
         if let Some(time) = values
             .get("colorKeyUpdatedAt")
             .and_then(|value| value.parse::<f64>().ok())
@@ -2477,8 +2524,8 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             let place = place.filter(|text| !text.trim().is_empty())?;
             let place = place.as_str();
             let direction = value("direction").filter(|direction| *direction != place);
-            let heading = value("heading")
-                .filter(|heading| *heading != place && Some(*heading) != direction);
+            let heading =
+                value("heading").filter(|heading| *heading != place && Some(*heading) != direction);
             let location = [Some(place), direction, heading]
                 .into_iter()
                 .flatten()
@@ -2535,33 +2582,40 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             });
         }
         "mobility" => {
+            // 对齐上游 `police_metadata.py:42-53`：限定词在前、名称在最后；
+            // `movementDetail`（逃逸中/横穿之类）参与描述；`era` 只在有 model 时加。
+            let mode_word = |mode: &str| match mode {
+                "foot" | "on_foot" => Some("徒步"),
+                "vehicle" | "car" => Some("乘车"),
+                "motorcycle" => Some("摩托车"),
+                "bicycle" => Some("自行车"),
+                "boat" => Some("船只"),
+                "aircraft" | "airborne" => Some("空中"),
+                "swimming" => Some("游泳"),
+                "parachute" | "parachuting" => Some("跳伞"),
+                "train" => Some("列车"),
+                _ => None,
+            };
+            let color = value("colorLabel").or_else(|| value("colorKey"));
+            let name = value("model")
+                .or_else(|| value("vehicleClass"))
+                .or_else(|| value("mode").and_then(mode_word))
+                .or_else(|| value("description"));
             let mut described = Vec::new();
-            for text in value("colorLabel")
-                .or_else(|| value("colorKey"))
+            for text in value("movementDetail")
                 .into_iter()
-                .chain(["model", "vehicleClass", "description", "modifier", "era"].into_iter().filter_map(value))
+                .chain(value("modifier"))
+                .chain(color)
+                .chain(value("model").and(value("era")))
+                .chain(name)
             {
                 if !described.contains(&text) {
                     described.push(text);
                 }
             }
-            return (!described.is_empty()).then(|| described.join(" · ")).or_else(|| {
-                Some(
-                    match value("mode")? {
-                        "foot" | "on_foot" => "徒步",
-                        "vehicle" | "car" => "乘车",
-                        "motorcycle" => "摩托车",
-                        "bicycle" => "自行车",
-                        "boat" => "船只",
-                        "aircraft" | "airborne" => "空中",
-                        "swimming" => "游泳",
-                        "parachute" | "parachuting" => "跳伞",
-                        "train" => "列车",
-                        _ => return None,
-                    }
-                    .into(),
-                )
-            })
+            return (!described.is_empty())
+                .then(|| described.join(" · "))
+                .or_else(|| Some(value("mode").and_then(mode_word)?.into()));
         }
         "appearance" => {
             let mut appearance = join(&[
@@ -2610,7 +2664,11 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             for piece in value("colorLabel")
                 .or_else(|| value("colorKey"))
                 .into_iter()
-                .chain(["type", "description", "pattern", "label"].into_iter().filter_map(value))
+                .chain(
+                    ["type", "description", "pattern", "label"]
+                        .into_iter()
+                        .filter_map(value),
+                )
             {
                 // 真实库里 `description` 常常就是把颜色和类型拼好的整串
                 // （`橙色 · 束身衣`），直接加会写成「橙色 · 束身衣 · 橙色 · 束身衣」。
@@ -2744,12 +2802,16 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 "reported" if !key.detail.is_empty() => "通报",
                 _ => return None,
             };
-            let detail = value("label").filter(|text| *text != unit && *text != named && *text != stage);
+            let detail =
+                value("label").filter(|text| *text != unit && *text != named && *text != stage);
             // A unit that has been told to leave is leaving, whatever stage the
             // order was recorded under. Saying "已派遣" would claim it is still
             // on its way in. Upstream shows the same two words for an
             // outbound order: a ground unit withdraws, air support returns.
-            let leaving = matches!(value("stage"), Some("returning" | "withdrawing" | "withdrawn"));
+            let leaving = matches!(
+                value("stage"),
+                Some("returning" | "withdrawing" | "withdrawn")
+            );
             let outbound = value("direction") == Some("outbound")
                 && matches!(value("action"), Some("return_to_base" | "stand_down"));
             let stage = if key.detail == "plan" {
@@ -2859,7 +2921,8 @@ pub(crate) fn speaker_kind(speaker: &str) -> SpeakerKind {
         SpeakerKind::AirUnit
     } else if role.contains("heli") || role.contains("air") || speaker.contains("空中") {
         SpeakerKind::AirSupport
-    } else if role.contains("dispatch") || speaker.contains("调度") || speaker.contains("調度") {
+    } else if role.contains("dispatch") || speaker.contains("调度") || speaker.contains("調度")
+    {
         SpeakerKind::Dispatch
     } else if role.contains("unit")
         || role.contains("officer")
@@ -2933,12 +2996,22 @@ mod tests {
         });
         let mut status = Status::default();
         status.apply(report_of(&two_levels), 10.0, 10.0);
-        let card = status.card(11.0).expect("two agreeing rules still say something");
+        let card = status
+            .card(11.0)
+            .expect("two agreeing rules still say something");
         // 从戒严转追捕同时是一次目视，所以标题是「发现目标」；
         // 两条规则的阶段一致，星级读不准，所以正文只写阶段、不写星级。
         assert_eq!(card.heading, "警方发现目标");
-        assert_eq!(card.fields.len(), 1, "{:?}", card.fields.iter().map(|f| &f.value).collect::<Vec<_>>());
-        assert_eq!(card.fields[0].value, "正在追捕", "星级读不准时不该写任何一个");
+        assert_eq!(
+            card.fields.len(),
+            1,
+            "{:?}",
+            card.fields.iter().map(|f| &f.value).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            card.fields[0].value, "正在追捕",
+            "星级读不准时不该写任何一个"
+        );
     }
 
     #[test]
@@ -2999,9 +3072,15 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("背心")), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("长裤")), "{rows:?}");
         // 颜色只跟着它紧挨着的那件，不会串到长裤上。
-        let top = rows.iter().find(|row| row.contains("背心")).expect("the top");
+        let top = rows
+            .iter()
+            .find(|row| row.contains("背心"))
+            .expect("the top");
         assert!(top.contains("条纹的"), "{top}");
-        let bottom = rows.iter().find(|row| row.contains("长裤")).expect("the bottom");
+        let bottom = rows
+            .iter()
+            .find(|row| row.contains("长裤"))
+            .expect("the bottom");
         assert!(!bottom.contains("条纹的"), "{bottom}");
     }
 
@@ -3160,9 +3239,12 @@ mod tests {
             120.0,
             121.0,
         );
-        assert!(status.card(139.0).unwrap().fields.iter().any(|field| {
-            field.value == "空中一号 · 返航中"
-        }));
+        assert!(status
+            .card(139.0)
+            .unwrap()
+            .fields
+            .iter()
+            .any(|field| { field.value == "空中一号 · 返航中" }));
         let card = status.card(144.0).unwrap();
         assert!(card.fields.iter().any(|field| field.value == "北桥"));
         assert!(card
@@ -3421,7 +3503,9 @@ mod tests {
         assert!(sections.iter().all(|section| section.label != "未归属特征"));
         let person = sections
             .iter()
-            .find(|section| section.lines.len() == 1 && section.lines[0].text.starts_with("嫌疑人 A · "))
+            .find(|section| {
+                section.lines.len() == 1 && section.lines[0].text.starts_with("嫌疑人 A · ")
+            })
             .expect("the named person line");
         // 一人一行：外貌与着装并入同一行，时间取该人最新一条（5 秒前）。
         let merged = &person.lines[0];
@@ -3596,7 +3680,10 @@ mod tests {
         );
         assert!(status.card(11.0).is_some(), "the card is up before the gap");
         status.forget();
-        assert!(status.card(11.0).is_none(), "the card is gone after the gap");
+        assert!(
+            status.card(11.0).is_none(),
+            "the card is gone after the gap"
+        );
         // A later report starts a fresh card, and the idle setting still holds.
         status.apply(
             reviewed(json!([{"target":"location","values":{"role":"last_seen","place":"东站"}}])),
@@ -3604,10 +3691,23 @@ mod tests {
             12.0,
         );
         let card = status.card(13.0).unwrap();
-        let places: Vec<_> = card.fields.iter().map(|field| field.value.as_str()).collect();
-        assert!(places.iter().any(|place| place.contains("东站")), "{places:?}");
-        assert!(!places.iter().any(|place| place.contains("旧码头")), "{places:?}");
-        assert!(!places.iter().any(|place| place.contains("轿跑")), "{places:?}");
+        let places: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(
+            places.iter().any(|place| place.contains("东站")),
+            "{places:?}"
+        );
+        assert!(
+            !places.iter().any(|place| place.contains("旧码头")),
+            "{places:?}"
+        );
+        assert!(
+            !places.iter().any(|place| place.contains("轿跑")),
+            "{places:?}"
+        );
         // The idle timeout is a setting, not intelligence: it must survive.
         assert_eq!(status.idle_seconds, Some(40), "idle setting kept");
     }
@@ -3645,12 +3745,7 @@ mod tests {
         status.apply(report_of(&document), 10.0, 10.0);
         let values: Vec<_> = status
             .card(11.0)
-            .map(|card| {
-                card.fields
-                    .into_iter()
-                    .map(|field| field.value)
-                    .collect()
-            })
+            .map(|card| card.fields.into_iter().map(|field| field.value).collect())
             .unwrap_or_default();
         assert!(
             !values.iter().any(|value| value.contains("身份已确认")),
@@ -3720,14 +3815,8 @@ mod tests {
             .iter()
             .map(|field| field.value.as_str())
             .collect();
-        assert!(
-            !rows.iter().any(|row| row.contains("跟丢")),
-            "{rows:?}"
-        );
-        assert!(
-            !rows.iter().any(|row| row.contains("搜寻")),
-            "{rows:?}"
-        );
+        assert!(!rows.iter().any(|row| row.contains("跟丢")), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("搜寻")), "{rows:?}");
     }
 
     #[test]
@@ -3747,13 +3836,19 @@ mod tests {
             10.0,
         );
         let card = status.card(11.0).expect("the card");
-        let text: Vec<_> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        let text: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
         assert!(
-            text.iter().any(|line| line.contains("短发") && line.contains("可能")),
+            text.iter()
+                .any(|line| line.contains("短发") && line.contains("可能")),
             "{text:?}"
         );
         assert!(
-            text.iter().any(|line| line.contains("夹克") && line.contains("可能")),
+            text.iter()
+                .any(|line| line.contains("夹克") && line.contains("可能")),
             "{text:?}"
         );
     }
@@ -3972,7 +4067,10 @@ mod tests {
             places.iter().any(|place| place.contains("旧码头")),
             "{places:?}"
         );
-        assert!(places.iter().any(|place| place.contains("东站")), "{places:?}");
+        assert!(
+            places.iter().any(|place| place.contains("东站")),
+            "{places:?}"
+        );
     }
 
     #[test]
@@ -4306,7 +4404,10 @@ mod tests {
         let with_word = Fact {
             values: [
                 ("place".to_string(), "西风群岛".to_string()),
-                ("placeLabelEn".to_string(), "in the Windward Islands".to_string()),
+                (
+                    "placeLabelEn".to_string(),
+                    "in the Windward Islands".to_string(),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -4343,9 +4444,19 @@ mod tests {
                 10.0,
             );
             let card = status.card(11.0).unwrap();
-            let text: Vec<_> = card.fields.iter().map(|field| field.value.as_str()).collect();
-            assert!(text.iter().any(|value| value.contains(short)), "{full}: {text:?}");
-            assert!(!text.iter().any(|value| value.contains(surname)), "{full}: {text:?}");
+            let text: Vec<_> = card
+                .fields
+                .iter()
+                .map(|field| field.value.as_str())
+                .collect();
+            assert!(
+                text.iter().any(|value| value.contains(short)),
+                "{full}: {text:?}"
+            );
+            assert!(
+                !text.iter().any(|value| value.contains(surname)),
+                "{full}: {text:?}"
+            );
         }
     }
 
@@ -4401,11 +4512,18 @@ mod tests {
             10.0,
         );
         let card = status.card(12.0).unwrap();
-        let values: Vec<_> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        let values: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| field.value.as_str())
+            .collect();
         assert!(values.contains(&"单个空中单位 · 暂不可用"), "{values:?}");
         assert!(values.contains(&"部分警犬 · 已到场"), "{values:?}");
         // The bare unit must not appear as an extra label.
-        assert!(!values.iter().any(|value| value.ends_with("· 空中单位")), "{values:?}");
+        assert!(
+            !values.iter().any(|value| value.ends_with("· 空中单位")),
+            "{values:?}"
+        );
     }
 
     #[test]
@@ -4523,12 +4641,14 @@ mod tests {
         status.apply(report_of(&document), 10.0, 10.0);
         let card = status.card(12.0).unwrap();
         assert!(
+            card.fields.iter().any(
+                |field| field.kind == CardFieldKind::Appearance && field.value.contains("杰森")
+            ),
+            "{:?}",
             card.fields
                 .iter()
-                .any(|field| field.kind == CardFieldKind::Appearance
-                    && field.value.contains("杰森")),
-            "{:?}",
-            card.fields.iter().map(|field| &field.value).collect::<Vec<_>>()
+                .map(|field| &field.value)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -4564,7 +4684,10 @@ mod tests {
         assert!(looks[0].contains("三十多岁"), "{looks:?}");
         assert!(looks[0].contains("高个"), "{looks:?}");
         // A description never names a person.
-        assert!(looks.iter().all(|value| !value.contains("身份已确认")), "{looks:?}");
+        assert!(
+            looks.iter().all(|value| !value.contains("身份已确认")),
+            "{looks:?}"
+        );
     }
 
     #[test]
@@ -4760,9 +4883,11 @@ mod tests {
                 .iter()
                 .all(|field| field.kind != CardFieldKind::Location)),
             "{:?}",
-            status
-                .card(12.0)
-                .map(|card| card.fields.iter().map(|field| field.value.clone()).collect::<Vec<_>>())
+            status.card(12.0).map(|card| card
+                .fields
+                .iter()
+                .map(|field| field.value.clone())
+                .collect::<Vec<_>>())
         );
     }
 
@@ -4826,11 +4951,7 @@ mod tests {
         let mut status = Status::default();
         status.apply(report_of(&document), 10.0, 10.0);
         let card = status.card(12.0).unwrap();
-        assert!(
-            card.heading.contains("发现目标"),
-            "{}",
-            card.heading
-        );
+        assert!(card.heading.contains("发现目标"), "{}", card.heading);
     }
 
     #[test]
@@ -4999,6 +5120,63 @@ mod tests {
     }
 
     #[test]
+    fn a_mobility_line_puts_the_name_last_and_keeps_the_movement_detail() {
+        let key = FieldKey {
+            target: "mobility".into(),
+            subject: String::new(),
+            detail: String::new(),
+        };
+        let values: BTreeMap<String, String> = [
+            ("movementDetail", "逃逸中"),
+            ("colorLabel", "黑色"),
+            ("era", "2020 款"),
+            ("model", "骏马"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        assert_eq!(
+            field_text(&key, &values).as_deref(),
+            Some("逃逸中 · 黑色 · 2020 款 · 骏马")
+        );
+        // `era` 只在有 model 时才出现（上游 `if model: qualifiers.append(era)`）。
+        let values: BTreeMap<String, String> = [("movementDetail", "逃逸中"), ("era", "2020 款")]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        assert_eq!(field_text(&key, &values).as_deref(), Some("逃逸中"));
+    }
+
+    #[test]
+    fn suspect_c_appearance_and_clothing_rows_are_dropped() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"third","description":"戴帽子"}},
+                {"target":"clothing","values":{"subjectId":"third","parts":{"top":{"type":"夹克"}}}},
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(12.0).unwrap();
+        let rows: Vec<_> = card
+            .fields
+            .iter()
+            .filter(|field| {
+                matches!(
+                    field.kind,
+                    CardFieldKind::Appearance | CardFieldKind::Clothing
+                )
+            })
+            .map(|field| field.value.as_str())
+            .collect();
+        assert!(rows.iter().all(|row| !row.contains("戴帽子")), "{rows:?}");
+        assert!(rows.iter().all(|row| !row.contains("夹克")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("短发")), "{rows:?}");
+    }
+
+    #[test]
     fn a_reported_sighting_says_who_saw_it() {
         // The camera or a caller saw the suspect, not the police themselves.
         let mut status = Status::default();
@@ -5025,7 +5203,10 @@ mod tests {
                 .iter()
                 .any(|field| field.value == "收到目击报告"),
             "{:?}",
-            card.fields.iter().map(|field| &field.value).collect::<Vec<_>>()
+            card.fields
+                .iter()
+                .map(|field| &field.value)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -5043,11 +5224,7 @@ mod tests {
         status.apply(report_of(&possible), 10.0, 10.0);
         // A lone sighting line becomes the heading, as with heat.
         let card = status.card(11.0).unwrap();
-        assert!(
-            card.heading.contains("疑似发现"),
-            "{:?}",
-            card.heading
-        );
+        assert!(card.heading.contains("疑似发现"), "{:?}", card.heading);
 
         let search = json!({
             "category":"dispatch_central",
@@ -5154,7 +5331,12 @@ mod tests {
         );
         let person = sections
             .iter()
-            .find(|section| section.lines.iter().any(|line| line.text.starts_with("嫌疑人 A · ")))
+            .find(|section| {
+                section
+                    .lines
+                    .iter()
+                    .any(|line| line.text.starts_with("嫌疑人 A · "))
+            })
             .expect("named person line");
         assert!(person.lines.iter().any(|line| line.text.contains("杰森")));
         assert!(person.lines.iter().any(|line| line.text.contains("短发")));
@@ -5206,9 +5388,12 @@ mod tests {
             10.0,
             10.0,
         );
-        assert!(status.card(11.0).unwrap().sections().iter().all(|section| {
-            section.label != "未归属特征"
-        }));
+        assert!(status
+            .card(11.0)
+            .unwrap()
+            .sections()
+            .iter()
+            .all(|section| { section.label != "未归属特征" }));
         status.apply(
             reviewed(json!([
                 {"target":"suspects","values":{"state":"split"}},
@@ -5274,9 +5459,9 @@ mod tests {
             12.0,
         );
         let shows = |status: &Status, now: f64, text: &str| {
-            status.card(now).is_some_and(|card| {
-                card.fields.iter().any(|field| field.value.contains(text))
-            })
+            status
+                .card(now)
+                .is_some_and(|card| card.fields.iter().any(|field| field.value.contains(text)))
         };
         assert!(shows(&status, 29.0, "空中一号"));
         assert!(shows(&status, 29.0, "夹克"));
@@ -5581,11 +5766,9 @@ mod tests {
         let mut status = Status::default();
         status.apply(report_of(&document), 4.0, 4.0);
         let card = status.card(5.0).unwrap();
-        assert!(card
-            .fields
-            .iter()
-            .any(|field| field.kind == CardFieldKind::Support
-                && field.value == "空中单位 · 返航中"));
+        assert!(card.fields.iter().any(
+            |field| field.kind == CardFieldKind::Support && field.value == "空中单位 · 返航中"
+        ));
     }
 
     #[test]
@@ -5600,12 +5783,10 @@ mod tests {
         });
         let mut status = Status::default();
         status.apply(report_of(&document), 4.0, 4.0);
-        assert!(status
-            .card(5.0)
-            .is_none_or(|card| card
-                .fields
-                .iter()
-                .all(|field| field.kind != CardFieldKind::Support)));
+        assert!(status.card(5.0).is_none_or(|card| card
+            .fields
+            .iter()
+            .all(|field| field.kind != CardFieldKind::Support)));
     }
 
     #[test]
@@ -5623,12 +5804,10 @@ mod tests {
         });
         let mut status = Status::default();
         status.apply(report_of(&document), 4.0, 4.0);
-        assert!(status
-            .card(5.0)
-            .is_none_or(|card| card
-                .fields
-                .iter()
-                .all(|field| field.kind != CardFieldKind::Support)));
+        assert!(status.card(5.0).is_none_or(|card| card
+            .fields
+            .iter()
+            .all(|field| field.kind != CardFieldKind::Support)));
     }
 
     #[test]

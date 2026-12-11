@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// unit it is rather than repeating the rule title's wording.
 const DISPATCH_UNITS: [(&str, &str); 24] = [
     ("any available units to location", "巡逻警力"),
-    ("any available units to location - major incident", "巡逻警力"),
+    (
+        "any available units to location - major incident",
+        "巡逻警力",
+    ),
     ("unit to location", "巡逻警力"),
     ("swat units to location", "特警"),
     ("tactical units to location", "战术小队"),
@@ -128,8 +131,7 @@ fn preceded(tokens: &[&str], lead: &str, stem: &str) -> bool {
 }
 
 fn stage(tokens: &[&str]) -> &'static str {
-    if any_word(tokens, &["should", "expected", "expect"])
-        && any_word(tokens, &["soon", "shortly"])
+    if any_word(tokens, &["should", "expected", "expect"]) && any_word(tokens, &["soon", "shortly"])
     {
         "expected"
     } else if any_phrase(
@@ -317,7 +319,9 @@ pub(super) fn support_update(rules: &BTreeSet<&str>, line: &str) -> Option<Fact>
         .map(|rule| rule.strip_prefix("dispatch: ").unwrap_or(rule))
         .collect();
 
-    if native.iter().any(|rule| rule.starts_with("roadblock on street"))
+    if native
+        .iter()
+        .any(|rule| rule.starts_with("roadblock on street"))
         || native.contains(&"six star reinforcements - armed vehicle roadblocks")
     {
         // A roadblock is set at once unless the line says it is still being placed.
@@ -456,7 +460,9 @@ mod tests {
         let rained: BTreeSet<&str> = ["dispatch: rappeling reinforcements"].into_iter().collect();
         let team = support_update(&rained, "Rappelling units are on scene.").unwrap();
         assert_eq!(team.values["unit"], "索降小队");
-        let cops: BTreeSet<&str> = ["dispatch: additional cop units arriving"].into_iter().collect();
+        let cops: BTreeSet<&str> = ["dispatch: additional cop units arriving"]
+            .into_iter()
+            .collect();
         let patrol = support_update(&cops, "Additional officers are on scene.").unwrap();
         assert_eq!(patrol.values["unit"], "巡逻警力");
         let army: BTreeSet<&str> = ["dispatch: military sending reinforcements"]
@@ -487,8 +493,9 @@ mod tests {
 
     #[test]
     fn a_vehicle_description_names_a_car_and_marks_a_new_one() {
-        let rules: BTreeSet<&str> =
-            ["commentary: update - found suspect in a new vehicle"].into_iter().collect();
+        let rules: BTreeSet<&str> = ["commentary: update - found suspect in a new vehicle"]
+            .into_iter()
+            .collect();
         let fact = mobility_rule(&rules, "Suspect is in a blue sedan.").unwrap();
         assert_eq!(fact.values["mode"], "car");
         assert_eq!(fact.values["newVehicle"], "true");

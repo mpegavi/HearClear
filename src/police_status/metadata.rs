@@ -11,9 +11,15 @@ const GARMENTS: [(&str, &[&str]); 4] = [
 
 const NATIVE_NAMED_IDENTITIES: [(&str, &str); 4] = [
     ("dispatch: suspect known - jason duval", "jason_duval"),
-    ("dispatch: suspect known with priors - jason duval", "jason_duval"),
+    (
+        "dispatch: suspect known with priors - jason duval",
+        "jason_duval",
+    ),
     ("dispatch: suspect known - lucia caminos", "lucia_caminos"),
-    ("dispatch: suspect known with priors - lucia caminos", "lucia_caminos"),
+    (
+        "dispatch: suspect known with priors - lucia caminos",
+        "lucia_caminos",
+    ),
 ];
 
 /// A complete "suspect known" event names the person by itself.
@@ -55,7 +61,9 @@ fn named_identity<'a>(doc: &'a Value, annotation: &'a Value) -> Option<&'a Value
                 && item["operation"].as_str().unwrap_or("set") == "set"
                 && item["values"]["subjectId"] == subject
                 && item["values"]["identityConfirmed"] == true
-                && item["values"]["name"].as_str().is_some_and(|name| !name.trim().is_empty())
+                && item["values"]["name"]
+                    .as_str()
+                    .is_some_and(|name| !name.trim().is_empty())
                 && item["qualifiers"]["time_scope"] == "current"
                 && item["qualifiers"]["certainty"] == "asserted"
         })
@@ -83,7 +91,10 @@ pub(super) fn reviewed_facts(doc: &Value, annotation: &Value) -> Vec<Fact> {
     );
     // A named-identity event confirms its own subject even when the annotation
     // carries other effects and no refs to point at the rule.
-    if annotation["review_refs"].as_array().is_none_or(Vec::is_empty) {
+    if annotation["review_refs"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+    {
         if let Some(identity) = named_identity(doc, annotation) {
             if !items.contains(&identity) {
                 items.push(identity);
@@ -230,9 +241,7 @@ pub(super) fn vehicle_name(text: &str) -> String {
         let Some(rest) = rest.strip_prefix('一') else {
             continue;
         };
-        if let Some(rest) = rest
-            .strip_prefix(['辆', '架', '艘', '台'])
-        {
+        if let Some(rest) = rest.strip_prefix(['辆', '架', '艘', '台']) {
             name = rest;
             break;
         }
@@ -597,15 +606,16 @@ pub(super) fn native_place(confirmed: &Value, rules: &BTreeSet<&str>) -> Option<
             || rule.starts_with("commentary: lost visual ")
             || rule.starts_with("commentary: regained visual ")
     });
-    let incident = rules
-        .iter()
-        .any(|rule| rule.starts_with("dispatch: crime ") || rule.starts_with("dispatch: reports of "));
+    let incident = rules.iter().any(|rule| {
+        rule.starts_with("dispatch: crime ") || rule.starts_with("dispatch: reports of ")
+    });
     if !suspect && !incident {
         return None;
     }
-    let source = if rules.iter().any(|rule| {
-        rule.contains("tracker") || *rule == "commentary: tracking location update"
-    }) {
+    let source = if rules
+        .iter()
+        .any(|rule| rule.contains("tracker") || *rule == "commentary: tracking location update")
+    {
         "tracker"
     } else if rules.contains("dispatch: suspect spotted via cctv tapes") {
         "cctv"
@@ -616,7 +626,10 @@ pub(super) fn native_place(confirmed: &Value, rules: &BTreeSet<&str>) -> Option<
     };
     let role = if incident {
         "incident"
-    } else if rules.iter().any(|rule| rule.contains("heading to location")) {
+    } else if rules
+        .iter()
+        .any(|rule| rule.contains("heading to location"))
+    {
         "destination"
     } else {
         "reported"
