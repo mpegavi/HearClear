@@ -242,6 +242,11 @@ pub struct Radio {
     /// 会话层一共提名过多少次（累计）。日志里用来区分「会话没跑」和
     /// 「会话跑了但一窗都没够票」。
     session_nominated: u64,
+    /// 会话层这一轮见过的最高票数。日志里用它判断「会话在投票但没有一句够格」。
+    session_votes: u64,
+    /// 会话层查过多少次哈希、命中多少行（排查「索引空」与「坐标对不上」用）。
+    session_lookups: u64,
+    session_rows: u64,
     /// 会话层（`stream_session`）交上来的候选：`(不同哈希数, 轨道, 位置秒)`。
     /// 每拍由 `Stream::push_views` 填一次，`probe_pass` 在候选集里与整窗重算的
     /// 结果一起排序——它带的是**跨窗累积**的证据，整窗重算永远看不到那部分。
@@ -903,6 +908,10 @@ impl WindowDiagnostics {
 
 struct Police {
     bank: Option<Bank>,
+    /// 会话层专用的参考索引：`stream_extract` 的坐标口径，由波形库里的参考
+    /// PCM 现建（或从旁边读缓存）。没有它，`RollingVotes` 拿到的哈希在
+    /// postings 索引里一个都对不上——两套前端的分帧几何不同。
+    index: Option<crate::stream_index::StreamIndex>,
     spectral: Option<crate::spectral::Bank>,
     /// 跨窗块投票器：把多窗弱命中（票数不足单窗门槛）累积成统计确认的锁定，
     /// 提高警频识别召回；自身的 block 投票 / 矛盾惩罚保证精度。
@@ -928,10 +937,63 @@ struct Police {
     degraded_notice: bool,
 }
 
+/// Build (or load) the coordinate map the rolling session votes against.
+///
+/// Decoding every reference is the expensive part, so the result is cached in a
+/// file beside the waveform bank and keyed by the bank's size and mtime: a new
+/// pack invalidates it, the same pack loads instantly.
+fn stream_index(
+    library: &Library,
+    bank: &mut Bank,
+    notices: &mut Vec<String>,
+) -> crate::stream_index::StreamIndex {
+    let Some(path) = library.waveform_path.as_ref() else {
+        return crate::stream_index::StreamIndex::new();
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("police");
+    let cache = path.with_file_name(format!("{stem}.stream-index.bin"));
+    let stamp = crate::stream_index::Stamp::of(path);
+    if let Some(stamp) = stamp {
+        if let Some(index) = crate::stream_index::StreamIndex::load(&cache, stamp) {
+            notices.push(format!(
+                "Police stream index ready ({} tracks, cached)",
+                index.tracks()
+            ));
+            return index;
+        }
+    }
+    let started = std::time::Instant::now();
+    let mut index = crate::stream_index::StreamIndex::new();
+    let mut tracks: Vec<(i64, f64)> = library
+        .tracks
+        .iter()
+        .map(|(&track, info)| (track, info.duration))
+        .collect();
+    tracks.sort_unstable_by_key(|&(track, _)| track);
+    for (track, duration) in tracks {
+        let Ok(Some(pcm)) = bank.reference(track, duration) else {
+            continue;
+        };
+        index.add(track, &pcm);
+    }
+    if let Some(stamp) = stamp {
+        let _ = index.save(&cache, stamp);
+    }
+    notices.push(format!(
+        "Police stream index ready ({} tracks in {} ms)",
+        index.tracks(),
+        started.elapsed().as_millis()
+    ));
+    index
+}
+
 impl Police {
     fn open(library: &Library) -> Self {
         let mut notices = Vec::new();
-        let bank = match (|| {
+        let mut bank = match (|| {
             let path = library
                 .waveform_path
                 .as_ref()
@@ -1008,8 +1070,12 @@ impl Police {
                 None
             }
         };
+        let index = bank
+            .as_mut()
+            .map(|bank| stream_index(library, bank, &mut notices));
         Self {
             bank,
+            index,
             spectral,
             sequence: Some(crate::police_sequence::Sequence::new(
                 f64::from(library.config.rate),
@@ -1244,12 +1310,21 @@ fn variant_of(library: &crate::library::Library, track: i64) -> i64 {
 /// 候选准入票数。警频用它的是**提名**，不是确认：两部分数字必须分开，
 /// 否则 4~5 票的窗口会被准入挡住、连波形复核的机会都没有（见
 /// `POLICE_NOMINATION_VOTES`）。这里用一个函数收口，好让那条不变式能被测到。
-impl crate::stream_session::Lookup for Library {
+impl crate::stream_session::Lookup for Radio {
     fn lookup(&mut self, hash: u32, output: &mut Vec<(i64, i64)>) {
         output.clear();
+        // 会话层的哈希来自 `stream_extract`，只有同口径建出来的索引才认得。
+        // 索引还没建好（波形库缺失或建失败）时退回 postings——坐标对不上，
+        // 投票会是空的，但至少不会 panic，也不会把「没索引」当成「没这句话」。
+        self.session_lookups += 1;
+        if let Some(index) = self.police.as_ref().and_then(|police| police.index.as_ref()) {
+            index.lookup(hash, output);
+            self.session_rows += output.len() as u64;
+            return;
+        }
         // 查不到（或这条哈希的 postings 超过上限被整条丢掉）就当没有证据：
         // 会话不该因为一个坏哈希停摆。
-        let _ = self.postings(hash, output);
+        let _ = self.library.postings(hash, output);
     }
 }
 
@@ -1321,6 +1396,9 @@ impl Radio {
             search_diag: WindowDiagnostics::default(),
             search_reported: WindowDiagnostics::default(),
             session_nominated: 0,
+            session_votes: 0,
+            session_lookups: 0,
+            session_rows: 0,
             session_hits: Vec::new(),
             discovery,
             scene: None,
@@ -3016,7 +3094,36 @@ impl Radio {
                 Verification::Search => {}
             }
         }
-        // 搜索结果从发现线程回来时，通常已经比它对应的那一窗晚了几百毫秒：
+        // 会话层是第三条证据流：它每几十毫秒就用新样本投一次票，不必攒够
+        // 一整窗再查。命中就地复核；复核不出结果就照常往下走，不占用发现
+        // 线程的提案，也不影响 `masked` 的续跟。
+        if let Some((votes, track, position)) = self.session_hits.first().copied() {
+            let seed = Match {
+                track,
+                position,
+                observed_at: time,
+                waveform: false,
+                alternate: false,
+                continuation: false,
+            };
+            let started = std::time::Instant::now();
+            let directed = match self.directed(samples, time, seed, PoliceStandard::Base)? {
+                Some(matched) => Some(matched),
+                None => self.landmark_only(seed, time),
+            };
+            if directed.is_some() {
+                self.session_nominated += 1;
+            }
+            if votes > 0 {
+                self.session_votes = self.session_votes.max(votes as u64);
+            }
+            match verification_budget(started.elapsed(), directed.is_some()) {
+                Verification::Hold => return finish(self, Heard::Hold),
+                Verification::Use => return finish(self, Heard::Found(directed)),
+                Verification::Search => {}
+            }
+        }
+        // 搜索结果从发现线程回来时，通常已经比它对应的那一窗迟了几百毫秒：
         // 提交节流 0.5 s、搜索本身还要时间，主线程下一次问的时间已经是下一窗。
         // 上游给候选留的寿命是 `TargetOptions.pending_seconds = 0.75`，不是
         // 证据新鲜度 `fresh = 0.6`；按证据门卡会把「刚算完、位置还能外推」的
@@ -6164,10 +6271,9 @@ impl Stream {
                 let session = self.session.get_or_insert_with(|| {
                     crate::stream_session::StreamSession::new(window, fresh, 2_000_000)
                 });
-                session.push(&resampled, &mut self.radio.library);
+                session.push(&resampled, &mut self.radio);
                 let floor = nomination_votes(Channel::Police, &self.radio.library.config) as u32;
-                self.session_hits = session
-                    .query(floor, POLICE_CANDIDATE_LIMIT)
+                self.session_hits = session.query(floor, POLICE_CANDIDATE_LIMIT)
                     .into_iter()
                     .map(|rank| {
                         let played = (rank.offset_frames + session.frame()) as f64
@@ -6400,7 +6506,12 @@ impl Stream {
             text.push_str(&format!(" mode {mode}"));
         }
         if self.radio.channel == Channel::Police {
-            text.push_str(&format!(" | session nominated {}", self.radio.session_nominated));
+            text.push_str(&format!(
+                " | session nominated {} votes {}",
+                self.radio.session_nominated, self.radio.session_votes
+            ));
+            self.radio.session_nominated = 0;
+            self.radio.session_votes = 0;
         }
         if self.radio.discovery.is_some() {
             // 搜索线程那一半单独印：它探的窗数和播放线程的失败率是两件事，
@@ -6669,6 +6780,50 @@ mod police_candidates {
         assert!(
             nominated > 0,
             "1.2 s 的警频窗口一个候选都没提出：提名票数门槛把整段音频拦在门口了"
+        );
+    }
+
+    /// 会话层必须自己把「新样本」变成候选——不重算窗口、不额外喂整段。
+    ///
+    /// 这是接入 `StreamSession` 之后的主路径：`push_views` 只把这一块的样本交给
+    /// 增量前端，投票跨块累积，`probe_pass` 拿到的候选应当已经存在。
+    #[test]
+    fn the_session_lane_nominates_without_rehashing_the_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-police-session-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Police, &config, &recordings).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Police, true).unwrap();
+        // 测试包不带 DCT 波形库，参考索引只能从合成录音现建；线上是从波形库
+        // 解码出 PCM 再走同一个 `StreamIndex::add`，坐标口径一致。
+        let mut index = crate::stream_index::StreamIndex::new();
+        let mut ids: Vec<i64> = radio.library.tracks.keys().copied().collect();
+        ids.sort_unstable();
+        for (id, recording) in ids.iter().zip(recordings.iter()) {
+            let pcm = crate::fingerprint::resample(
+                &recording.samples,
+                recording.rate,
+                crate::stream_extract::RATE,
+            );
+            index.add(*id, &pcm);
+        }
+        radio.police.as_mut().unwrap().index = Some(index);
+        let mut stream = radio.stream(48_000).unwrap();
+        let played = crate::fingerprint::resample(&timeline, 44_100, 48_000);
+        for (index, chunk) in played.chunks(4_800).enumerate() {
+            let end = (index + 1) as f64 * 0.1;
+            stream.push_views(&[chunk], end).unwrap();
+        }
+        let nominated = stream.radio.session_nominated;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(nominated > 0, "会话层一窗都没提名：增量前端或投票没接上");
+        assert!(
+            stream.radio.session_rows > 0,
+            "会话层的哈希在参考索引里一行都没查到：两侧坐标口径不一致"
         );
     }
 }

@@ -16,6 +16,7 @@ mod overlap;
 mod pcm_stream;
 mod rolling_votes;
 mod stream_extract;
+mod stream_index;
 mod stream_session;
 #[cfg(any(windows, test))]
 mod police_feed;
