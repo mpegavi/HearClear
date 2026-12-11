@@ -315,7 +315,7 @@ impl Capture {
                     // 被稀释成 1/6，环绕里的湿声反而原样进来。上游 `mono()`
                     // 在有掩码时给中置 0.625、左右 0.1875，这里就是把那份权重
                     // 找回来。
-                    standard_mask(channels)
+                    standard_mask(usize::from(channels))
                 };
                 // 只接受常见的原生率。端点报出奇怪的值就退回 44.1k，
                 // 免得后面按采集率算出来的节奏全错。
