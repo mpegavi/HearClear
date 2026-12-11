@@ -666,6 +666,12 @@ struct PoliceDiagnostics {
     matched: u64,
     best_votes: usize,
     best_track: i64,
+    /// 最近一次窗口里票数最高的那条候选，没过波形时的中间量。警频一个都不认时，
+    /// 「票够但相关度不够」和「窗口太短凑不满重叠」是两种完全不同的故障。
+    sample: Option<String>,
+    /// 序列里还活着的假设数，以及它这几秒给出过多少次结论。
+    sequence_live: usize,
+    sequence_hits: u64,
 }
 
 impl PoliceDiagnostics {
@@ -673,7 +679,7 @@ impl PoliceDiagnostics {
         if self.queries == 0 {
             return String::new();
         }
-        format!(
+        let text = format!(
             " police=queries {} below_votes {} no_waveform {} no_spectrum {} matched {} best ({} without {} votes)",
             self.queries,
             self.below_verify,
@@ -682,7 +688,15 @@ impl PoliceDiagnostics {
             self.matched,
             self.best_track,
             self.best_votes
-        )
+        );
+        let text = format!(
+            "{text} seq live {} hits {}",
+            self.sequence_live, self.sequence_hits
+        );
+        match &self.sample {
+            Some(sample) => format!("{text} last {sample}"),
+            None => text,
+        }
     }
 }
 
@@ -3267,7 +3281,7 @@ impl Radio {
         candidates: &[(usize, i64, i64, f64)],
         hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
         counts: &HashMap<u32, usize>,
-    ) -> Option<Match> {
+    ) -> (Option<Match>, usize) {
         let cap = self.library.config.max_postings;
         let mut props = Vec::new();
         for &(count, track, shift, position) in candidates {
@@ -3288,7 +3302,7 @@ impl Radio {
             });
         }
         if props.is_empty() {
-            return None;
+            return (None, 0);
         }
         let arrival = Arrival {
             stamp: time,
@@ -3298,10 +3312,13 @@ impl Radio {
         let Radio {
             library, police, ..
         } = self;
-        let police = police.as_mut()?;
+        let Some(police) = police.as_mut() else {
+            return (None, 0);
+        };
         let Police { bank, sequence, .. } = police;
-        let bank = bank.as_mut()?;
-        let sequence = sequence.as_mut()?;
+        let (Some(bank), Some(sequence)) = (bank.as_mut(), sequence.as_mut()) else {
+            return (None, 0);
+        };
         let mut source = PoliceSource {
             library,
             bank,
@@ -3311,15 +3328,17 @@ impl Radio {
         let best = sequence
             .step_many(&mut source, samples, time, &[arrival], time)
             .into_iter()
-            .next()?;
-        Some(Match {
+            .next();
+        let live = sequence.live();
+        let matched = best.map(|best| Match {
             track: best.rid,
             position: best.position.max(0.0),
             observed_at: time,
             waveform: true,
             alternate: false,
             continuation: false,
-        })
+        });
+        (matched, live)
     }
 
     /// NPC 文字共识：同一 acoustic 源的多个「同音不同字」变体，其台词文本必须
@@ -3710,14 +3729,22 @@ impl Radio {
         // 指向同一条录音时保留波形验证的位置（更细）。只在主视图那次 probe_pass
         // 里喂（`samples` 与 `waveform_samples` 同一片），免得语音带/高密度这几遍
         // 把同一窗重复记一遍。
-        let sequenced = if self.channel == Channel::Police
+        let (sequenced, sequence_live) = if self.channel == Channel::Police
             && self.waveform_ready()
             && std::ptr::eq(samples.as_ptr(), waveform_samples.as_ptr())
         {
             self.police_sequence_boost(samples, time, &candidates, &hits, &counts)
         } else {
-            None
+            (None, 0)
         };
+        if self.channel == Channel::Police {
+            if let Some(police) = self.police.as_mut() {
+                police.diagnostics.sequence_live = sequence_live;
+                if sequenced.is_some() {
+                    police.diagnostics.sequence_hits += 1;
+                }
+            }
+        }
         if votes >= verify_votes && self.channel == Channel::Police {
             if let Some(police) = self.police.as_mut() {
                 police.diagnostics.queries += 1;
@@ -3749,6 +3776,7 @@ impl Radio {
             pool.extend(early_due(&mut police.early, time));
             let earliest = early_minimum_overlap();
             let budget_start = std::time::Instant::now();
+            let mut sample: Option<String> = None;
             for (count, candidate, position) in pool {
                 // 上游 `multi.py:184-239`：精验这一窗累计耗时超过 200ms 就收手，
                 // 用已经得到的最优结果，别让单帧无限拖长。
@@ -3764,9 +3792,22 @@ impl Radio {
                 let info = &self.library.tracks[&candidate];
                 match bank.reference(candidate, info.duration) {
                     Ok(Some(reference)) => {
-                        if let Some(verification) =
-                            police_waveform::verify(query, &reference, position)
-                        {
+                        let outcome = police_waveform::attempt(query, &reference, position);
+                        // 只留票数最高的那条：它才是这一窗真正的解释对象。
+                        if sample.is_none() {
+                            if let Some(tried) = &outcome {
+                                sample = Some(format!(
+                                    "top={} votes={count} {}",
+                                    info.id,
+                                    tried.describe()
+                                ));
+                            }
+                        }
+                        if let Some(tried) = outcome.filter(|tried| tried.accepted) {
+                            let verification = police_waveform::Verification {
+                                position: position - tried.lag,
+                                score: tried.score,
+                            };
                             // 短参考再做一次「前半拟合、后半独立打分」的二次确认
                             // （上游 short_pair）：两段独立 PCM 都过就采用更精确的
                             // 对齐位置；拿不到二次确认时保留原波形结果，不额外收紧，
@@ -3813,6 +3854,9 @@ impl Radio {
                     }
                     _ => {}
                 }
+            }
+            if let Some(sample) = sample.take() {
+                police.diagnostics.sample = Some(sample);
             }
             verified.sort_by(|a, b| b.2.score.total_cmp(&a.2.score).then_with(|| b.0.cmp(&a.0)));
             // 同源变体只保留一条完整命中，绝不跨版本叠加证据（对齐上游 unified

@@ -673,6 +673,13 @@ impl Sequence {
         source.duration(rid)
     }
 
+    /// How many candidate blocks are still alive. Diagnostics only: a sequence
+    /// that never keeps a state cannot confirm anything, which looks the same as
+    /// "no proposals arrived" from the outside.
+    pub fn live(&self) -> usize {
+        self.states.len()
+    }
+
     /// Feed one filtered query window and its proposals; return confirmed matches.
     pub fn step_many<S: Source>(
         &mut self,

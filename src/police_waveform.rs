@@ -438,7 +438,60 @@ pub fn short_reference(len: usize) -> bool {
     len < ((1.25 + 2.0 * 0.075) * RATE as f64).round() as usize
 }
 
-pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verification> {
+/// 一次波形尝试的全部中间量，成功与否都带着数字。
+///
+/// 只问「过没过」的时候，一个被拒的窗口和另一个被拒的窗口长得一样；本文件里
+/// 每个门槛都可能单独拦住一个本该命中的句子（重叠不够、相关度太低、诱饵太平、
+/// 短参考覆盖不足），把数字交出去才能知道是哪一道。
+#[derive(Clone, Copy, Debug)]
+pub struct Attempt {
+    /// 参考落在这一窗里的重叠时长（秒），与它对应的门槛。
+    pub overlap: f64,
+    pub minimum: f64,
+    /// 最佳对齐上的归一化相关度，与它对应的门槛。
+    pub score: f32,
+    pub correlation: f32,
+    /// 背景（诱饵）均值与最终采用的诱饵比。
+    pub decoy_floor: f32,
+    pub decoy_ratio: f32,
+    /// 参考被这一窗覆盖到的比例。
+    pub coverage: f64,
+    /// 对齐后把位置往前挪的那一点（秒）。
+    pub lag: f64,
+    pub short: bool,
+    pub accepted: bool,
+}
+
+impl Attempt {
+    /// 一句话说清这条候选败在哪一步，给日志用。
+    pub fn describe(&self) -> String {
+        let stage = if self.overlap < self.minimum {
+            "overlap"
+        } else if self.score < self.correlation {
+            "correlation"
+        } else if self.decoy_floor > 0.0 && self.score < self.decoy_floor * self.decoy_ratio {
+            "decoy"
+        } else if self.short && self.coverage < 0.75 {
+            "coverage"
+        } else {
+            "accepted"
+        };
+        format!(
+            "stage={stage} overlap={:.2}/{:.2}s corr={:.3}/{:.3} decoy={:.3}x{:.1}={:.3} cover={:.2} short={}",
+            self.overlap,
+            self.minimum,
+            self.score,
+            self.correlation,
+            self.decoy_floor,
+            self.decoy_ratio,
+            self.decoy_floor * self.decoy_ratio,
+            self.coverage,
+            self.short
+        )
+    }
+}
+
+pub fn attempt(query: &[f32], reference: &[f32], position: f64) -> Option<Attempt> {
     let nominal_start = query.len() as isize - (position * RATE as f64).round() as isize;
     let r = RADIUS as isize;
     let first = (r - nominal_start).max(0) as usize;
@@ -456,8 +509,24 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
     } else {
         1.25
     };
+    let correlation = if short { 0.55 } else { 0.16 };
+    let decoy_ratio = if short { 4.0 } else { 2.5 };
+    let overlap = span as f64 / RATE as f64;
+    let coverage = span as f64 / reference.len() as f64;
+    let rejected = |score: f32, decoy_floor: f32, lag: f64| Attempt {
+        overlap,
+        minimum,
+        score,
+        correlation,
+        decoy_floor,
+        decoy_ratio,
+        coverage,
+        lag,
+        short,
+        accepted: false,
+    };
     if span < (minimum * RATE as f64).round() as usize {
-        return None;
+        return Some(rejected(0.0, 0.0, 0.0));
     }
     let start = (nominal_start + first as isize) as usize;
     let segment = &reference[first..last];
@@ -472,11 +541,6 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
     let (lag, score) = ((best - 2).max(-r)..=(best + 2).min(r))
         .map(|lag| (lag, compare(lag, 2)))
         .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    // 相关度门槛照搬上游 TargetOptions：长参考 correlation=.16，短参考抬到 .55。
-    let correlation = if short { 0.55 } else { 0.16 };
-    if score < correlation {
-        return None;
-    }
     let begin = (start as isize + lag) as usize;
     let aligned = &query[begin..begin + span];
     let mut decoys = [0.23, 0.41, 0.67, 0.89].map(|seconds| {
@@ -485,19 +549,26 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
     });
     decoys.sort_by(f32::total_cmp);
     let floor = ((decoys[1] + decoys[2]) * 0.5).max(0.015);
-    // 诱饵比照搬上游：长参考 decoy_ratio=2.5，短参考抬到 4.0。
-    if score < floor * if short { 4.0 } else { 2.5 } {
-        return None;
-    }
-    // 上游对短参考还要求 PCM 覆盖率（can_confirm = 非短参考 或 coverage>=.75）。
-    // 覆盖率不够的短片段只能提名、不能确认，这里直接判为不成立。
-    let coverage = span as f64 / reference.len() as f64;
-    if short && coverage < 0.75 {
-        return None;
-    }
-    Some(Verification {
-        position: position - lag as f64 / RATE as f64,
+    let lag_seconds = lag as f64 / RATE as f64;
+    let accepted = score >= correlation
+        && score >= floor * decoy_ratio
+        // 上游对短参考还要求 PCM 覆盖率（can_confirm = 非短参考 或 coverage>=.75）。
+        // 覆盖率不够的短片段只能提名、不能确认，这里直接判为不成立。
+        && !(short && coverage < 0.75);
+    Some(Attempt {
+        accepted,
         score,
+        decoy_floor: floor,
+        lag: lag_seconds,
+        ..rejected(score, floor, lag_seconds)
+    })
+}
+
+pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verification> {
+    let attempt = attempt(query, reference, position)?;
+    attempt.accepted.then_some(Verification {
+        position: position - attempt.lag,
+        score: attempt.score,
     })
 }
 
@@ -655,7 +726,7 @@ fn normalized(a: &[f32], b: &[f32], stride: usize, shift: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{short_pair, two_sources, RATE};
+    use super::{attempt, short_pair, two_sources, RATE};
 
     /// Broadband noise, so two seeds are uncorrelated but each is self-similar.
     fn noise(seed: u64, len: usize) -> Vec<f32> {
@@ -676,6 +747,37 @@ mod tests {
             .zip(second)
             .map(|(x, y)| a * x + b * y)
             .collect()
+    }
+
+    #[test]
+    fn a_short_window_reports_the_overlap_it_could_not_reach() {
+        // Two seconds of reference, half a second of query: the numbers have to
+        // say "overlap", because that is a different failure from a poor match
+        // and the only one a longer window can fix.
+        let reference = noise(7, 2 * RATE as usize);
+        let query = noise(7, RATE as usize / 2);
+        let tried = attempt(&query, &reference, 0.0).expect("the geometry is valid");
+        assert!(!tried.accepted);
+        assert!(tried.describe().contains("stage=overlap"), "{}", tried.describe());
+        assert!(tried.minimum > tried.overlap);
+    }
+
+    #[test]
+    fn a_reference_sitting_in_the_window_is_accepted_with_its_numbers() {
+        // `position` is how far into the recording the window ends, so the
+        // recording's start lands at `len - position*rate`. Two seconds of
+        // reference ending at the window's end puts it at 2.0.
+        let reference = noise(13, 2 * RATE as usize);
+        let mut query = noise(3, 4 * RATE as usize);
+        let start = 2 * RATE as usize;
+        for (slot, sample) in reference.iter().enumerate() {
+            if let Some(target) = query.get_mut(start + slot) {
+                *target = *sample;
+            }
+        }
+        let tried = attempt(&query, &reference, 2.0).expect("the geometry is valid");
+        assert!(tried.accepted, "{}", tried.describe());
+        assert!(tried.describe().contains("stage=accepted"), "{}", tried.describe());
     }
 
     #[test]
