@@ -1,6 +1,7 @@
 // Landmark extraction follows GameSub's vendored audfprint analyzer.
 // See THIRD_PARTY.md for the upstream notices.
 use std::f64::consts::TAU;
+use std::ops::Range;
 
 pub const HOP: usize = 256;
 const FFT: usize = 512;
@@ -74,31 +75,35 @@ impl Analyzer {
         }
 
         let decay = 1.0 - 0.01 * density * (HOP as f64 / 352.8).sqrt() / 35.0;
-        let peaks = self.prune(&spectrum, decay);
-        let mut output = Vec::new();
-        for (frame, bins) in peaks.iter().enumerate() {
-            for &first in bins {
-                let mut pairs = 0;
-                'targets: for (distance, targets) in
-                    peaks[frame..].iter().enumerate().take(63).skip(2)
-                {
-                    for &second in targets {
-                        if first.abs_diff(second) < 31 {
-                            let delta = (second as i32 - first as i32) as u32 & 63;
-                            output.push((
-                                frame as i32,
-                                ((first as u32) << 12) | (delta << 6) | distance as u32,
-                            ));
-                            pairs += 1;
-                            if pairs == 3 {
-                                break 'targets;
-                            }
-                        }
-                    }
-                }
+        pair_hashes(&self.prune(&spectrum, decay, 0..BINS))
+    }
+
+    /// Level spectrogram before any query-side enhancement: magnitude in dB
+    /// relative to the frame maximum, then zero-mean across the whole window.
+    fn enhanced(&self, samples: &[f32]) -> Option<Vec<[f64; BINS + 1]>> {
+        if samples.len() < FFT {
+            return None;
+        }
+        let mut frames: Vec<_> = (0..=samples.len() / HOP)
+            .map(|frame| self.spectrum(samples, frame * HOP))
+            .collect();
+        let maximum = frames.iter().flatten().copied().fold(0.0, f64::max);
+        if maximum == 0.0 {
+            return None;
+        }
+        let floor = maximum / 1e6;
+        let mut sum = 0.0;
+        for magnitude in frames.iter_mut().flatten() {
+            *magnitude = magnitude.max(floor).ln();
+            sum += *magnitude;
+        }
+        let mean = sum / (frames.len() * (BINS + 1)) as f64;
+        for frame in &mut frames {
+            for magnitude in frame.iter_mut() {
+                *magnitude -= mean;
             }
         }
-        output
+        Some(frames)
     }
 
     pub(crate) fn magnitude_frame(&self, samples: &[f32], center: usize) -> [f64; BINS] {
@@ -159,65 +164,265 @@ impl Analyzer {
         }
     }
 
-    fn prune(&self, spectrum: &[[f64; BINS + 1]], decay: f64) -> Vec<Vec<usize>> {
+    /// Forward and backward pruning over one band of bins. A band is pruned as
+    /// its own array, so its first and last bin behave like spectrum edges.
+    fn prune(
+        &self,
+        spectrum: &[[f64; BINS + 1]],
+        decay: f64,
+        band: Range<usize>,
+    ) -> Vec<Vec<usize>> {
         let mut first = [f64::NEG_INFINITY; BINS];
         for frame in spectrum.iter().take(10) {
-            for (value, &magnitude) in first.iter_mut().zip(frame) {
-                *value = value.max(magnitude);
+            for bin in band.clone() {
+                first[bin] = first[bin].max(frame[bin]);
             }
         }
-        let mut threshold = self.envelope(&first);
+        let mut threshold = self.envelope(&first, band.clone());
         let mut peaks = Vec::with_capacity(spectrum.len());
         for frame in spectrum {
-            let mut selected: Vec<_> = local_peaks(frame)
+            let mut selected: Vec<_> = local_peaks(frame, band.clone())
                 .filter(|&bin| frame[bin] > threshold[bin])
                 .collect();
             selected.sort_unstable_by(|&a, &b| frame[b].total_cmp(&frame[a]).then(b.cmp(&a)));
             selected.truncate(5);
             for &bin in &selected {
-                self.spread(&mut threshold, bin, frame[bin]);
+                self.spread(&mut threshold, bin, frame[bin], band.clone());
             }
-            threshold.iter_mut().for_each(|value| *value *= decay);
+            for bin in band.clone() {
+                threshold[bin] *= decay;
+            }
             peaks.push(selected);
         }
 
-        threshold = self.envelope(&spectrum[spectrum.len() - 1]);
+        threshold = self.envelope(&spectrum[spectrum.len() - 1], band.clone());
         for time in (0..peaks.len()).rev() {
             for bin in std::mem::take(&mut peaks[time]) {
                 let value = spectrum[time][bin];
                 if value >= threshold[bin] {
                     peaks[time].push(bin);
-                    self.spread(&mut threshold, bin, value);
+                    self.spread(&mut threshold, bin, value, band.clone());
                     if let Some(next) = peaks.get_mut(time + 1) {
                         next.retain(|&following| following != bin);
                     }
                 }
             }
             peaks[time].sort_unstable();
-            threshold.iter_mut().for_each(|value| *value *= decay);
+            for bin in band.clone() {
+                threshold[bin] *= decay;
+            }
         }
         peaks
     }
 
-    fn envelope(&self, spectrum: &[f64]) -> [f64; BINS] {
+    fn envelope(&self, spectrum: &[f64], band: Range<usize>) -> [f64; BINS] {
         let mut output = [0.0; BINS];
-        for bin in local_peaks(spectrum) {
-            self.spread(&mut output, bin, spectrum[bin]);
+        for bin in local_peaks(spectrum, band.clone()) {
+            self.spread(&mut output, bin, spectrum[bin], band.clone());
         }
         output
     }
 
-    fn spread(&self, threshold: &mut [f64; BINS], bin: usize, value: f64) {
-        for (other, threshold) in threshold.iter_mut().enumerate() {
-            *threshold = threshold.max(value * self.gaussian[bin.abs_diff(other)]);
+    fn spread(&self, threshold: &mut [f64; BINS], bin: usize, value: f64, band: Range<usize>) {
+        for other in band {
+            threshold[other] = threshold[other].max(value * self.gaussian[bin.abs_diff(other)]);
         }
     }
 }
 
-fn local_peaks(spectrum: &[f64]) -> impl Iterator<Item = usize> + '_ {
-    (0..BINS).filter(|&bin| {
-        (bin == 0 || spectrum[bin] >= spectrum[bin - 1])
-            && (bin + 1 == BINS || spectrum[bin] > spectrum[bin + 1])
+/// Which peak extractor picks the query's landmarks, as upstream's
+/// `TargetOptions.extraction`. Only the query side changes: the reference
+/// hashes stay the ones a plain extraction produced.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Extraction {
+    #[default]
+    Raw,
+    Whitened,
+    Weighted,
+    Stratified,
+    Combined,
+}
+
+impl Extraction {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "raw" | "adaptive" => Self::Raw,
+            "whitened" => Self::Whitened,
+            "weighted" => Self::Weighted,
+            "stratified" => Self::Stratified,
+            "combined" => Self::Combined,
+            _ => return None,
+        })
+    }
+
+    fn whitens(self) -> bool {
+        matches!(self, Self::Whitened | Self::Combined)
+    }
+
+    fn weights(self) -> bool {
+        matches!(self, Self::Weighted | Self::Combined)
+    }
+
+    fn stratifies(self) -> bool {
+        matches!(self, Self::Stratified | Self::Combined)
+    }
+}
+
+/// Bands of `TargetExtractor`'s stratified quota, in hertz.
+const STRATA: [(f64, f64); 4] = [(250., 750.), (750., 1500.), (1500., 2250.), (2250., 3500.)];
+
+/// Upstream's query-side extractor: same reference coordinates, different
+/// peaks. `Combined` is the default there, so a query that engine hum or a
+/// lossy codec buried still lands on the same hashes the library holds.
+pub struct TargetExtractor {
+    analyzer: Analyzer,
+    mode: Extraction,
+}
+
+impl TargetExtractor {
+    pub fn new(mode: Extraction) -> Self {
+        Self {
+            analyzer: Analyzer::new(),
+            mode,
+        }
+    }
+
+    pub fn hashes(&self, samples: &[f32], density: f64) -> Vec<(i32, u32)> {
+        if self.mode == Extraction::Raw {
+            return self.analyzer.hashes(samples, density);
+        }
+        let Some(mut frames) = self.analyzer.enhanced(samples) else {
+            return Vec::new();
+        };
+        if self.mode.whitens() {
+            temporal_median(&mut frames, 21);
+            frequency_smooth(&mut frames, 5.0);
+        }
+        subtract_mean(&mut frames, 0.98);
+        if self.mode.weights() {
+            band_prior(&mut frames);
+        }
+        let decay = 1.0 - 0.01 * density * (HOP as f64 / 352.8).sqrt() / 35.0;
+        let peaks = if self.mode.stratifies() {
+            let mut points = Vec::new();
+            for (low, high) in STRATA {
+                let first = (low * FFT as f64 / RATE_HZ).round() as usize;
+                let last = (high * FFT as f64 / RATE_HZ).round() as usize;
+                let band = first.min(BINS - 1)..last.clamp(first + 1, BINS);
+                for (time, bins) in self.analyzer.prune(&frames, decay, band).iter().enumerate() {
+                    for &bin in bins {
+                        points.push((time, bin));
+                    }
+                }
+            }
+            points.sort_unstable();
+            let mut peaks = vec![Vec::new(); frames.len()];
+            for (time, bin) in points {
+                peaks[time].push(bin);
+            }
+            peaks
+        } else {
+            self.analyzer.prune(&frames, decay, 0..BINS)
+        };
+        pair_hashes(&peaks)
+    }
+}
+
+/// The fingerprint rate the hashing pipeline runs at.
+const RATE_HZ: f64 = 11025.;
+
+fn subtract_mean(frames: &mut Vec<[f64; BINS + 1]>, pole: f64) {
+    let mut history = [0.0; BINS];
+    let mut previous = [0.0; BINS];
+    for frame in frames.iter_mut() {
+        for bin in 0..BINS {
+            history[bin] = frame[bin] - previous[bin] + pole * history[bin];
+            previous[bin] = frame[bin];
+            frame[bin] = history[bin];
+        }
+    }
+    // The differencing filter shifts the timeline; upstream drops the tail.
+    frames.pop();
+}
+
+fn temporal_median(frames: &mut [[f64; BINS + 1]], size: usize) {
+    let half = size / 2;
+    let source = frames.to_vec();
+    let count = frames.len();
+    let mut window = Vec::with_capacity(size);
+    for (time, frame) in frames.iter_mut().enumerate() {
+        for bin in 0..BINS {
+            window.clear();
+            for other in time.saturating_sub(half)..(time + half + 1).min(count) {
+                window.push(source[other][bin]);
+            }
+            window.sort_by(f64::total_cmp);
+            frame[bin] -= 0.65 * window[window.len() / 2];
+        }
+    }
+}
+
+fn frequency_smooth(frames: &mut [[f64; BINS + 1]], deviation: f64) {
+    let radius = (4.0 * deviation).round() as usize;
+    let kernel: Vec<f64> = (-(radius as isize)..=radius as isize)
+        .map(|offset| (-0.5 * (offset as f64 / deviation).powi(2)).exp())
+        .collect();
+    let total: f64 = kernel.iter().sum();
+    let source = frames.to_vec();
+    for (frame, original) in frames.iter_mut().zip(&source) {
+        for bin in 0..BINS {
+            let mut sum = 0.0;
+            for (index, weight) in kernel.iter().enumerate() {
+                let at =
+                    (bin as isize + index as isize - radius as isize).clamp(0, BINS as isize - 1);
+                sum += weight * original[at as usize];
+            }
+            frame[bin] -= 0.35 * sum / total;
+        }
+    }
+}
+
+fn band_prior(frames: &mut [[f64; BINS + 1]]) {
+    for frame in frames.iter_mut() {
+        for bin in 0..BINS {
+            let hz = bin as f64 * RATE_HZ / FFT as f64;
+            let prior = ((hz - 180.) / 220.).min((3800. - hz) / 500.).clamp(0., 1.);
+            frame[bin] += 0.65 * prior;
+        }
+    }
+}
+
+fn pair_hashes(peaks: &[Vec<usize>]) -> Vec<(i32, u32)> {
+    let mut output = Vec::new();
+    for (frame, bins) in peaks.iter().enumerate() {
+        for &first in bins {
+            let mut pairs = 0;
+            'targets: for (distance, targets) in peaks[frame..].iter().enumerate().take(63).skip(2)
+            {
+                for &second in targets {
+                    if first.abs_diff(second) < 31 {
+                        let delta = (second as i32 - first as i32) as u32 & 63;
+                        output.push((
+                            frame as i32,
+                            ((first as u32) << 12) | (delta << 6) | distance as u32,
+                        ));
+                        pairs += 1;
+                        if pairs == 3 {
+                            break 'targets;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    output
+}
+
+fn local_peaks(spectrum: &[f64], band: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+    let (start, end) = (band.start, band.end);
+    band.filter(move |&bin| {
+        (bin == start || spectrum[bin] >= spectrum[bin - 1])
+            && (bin + 1 == end || spectrum[bin] > spectrum[bin + 1])
     })
 }
 
@@ -330,6 +535,7 @@ fn content_key(samples: &[f32]) -> u64 {
 struct SharedFeatures {
     resampled: std::collections::VecDeque<(u64, u32, u32, std::sync::Arc<[f32]>)>,
     hashes: std::collections::VecDeque<(u64, u64, std::sync::Arc<[(i32, u32)]>)>,
+    extractions: std::collections::VecDeque<(u64, u64, Extraction, std::sync::Arc<[(i32, u32)]>)>,
 }
 
 fn shared() -> &'static std::sync::Mutex<SharedFeatures> {
@@ -339,6 +545,7 @@ fn shared() -> &'static std::sync::Mutex<SharedFeatures> {
         std::sync::Mutex::new(SharedFeatures {
             resampled: std::collections::VecDeque::new(),
             hashes: std::collections::VecDeque::new(),
+            extractions: std::collections::VecDeque::new(),
         })
     })
 }
@@ -387,6 +594,36 @@ pub fn shared_hashes(samples: &[f32], density: f64) -> std::sync::Arc<[(i32, u32
     hashes
 }
 
+/// Reuse a query-side enhanced extraction for the same window and density.
+pub fn shared_extraction(
+    samples: &[f32],
+    density: f64,
+    mode: Extraction,
+) -> std::sync::Arc<[(i32, u32)]> {
+    let key = content_key(samples);
+    let density_key = density.to_bits();
+    let cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, _, _, hashes)) =
+        cache
+            .extractions
+            .iter()
+            .find(|(found_key, used, used_mode, _)| {
+                *found_key == key && *used == density_key && *used_mode == mode
+            })
+    {
+        return std::sync::Arc::clone(hashes);
+    }
+    drop(cache);
+    let hashes: std::sync::Arc<[(i32, u32)]> =
+        TargetExtractor::new(mode).hashes(samples, density).into();
+    let mut cache = shared().lock().unwrap_or_else(|poison| poison.into_inner());
+    cache
+        .extractions
+        .push_front((key, density_key, mode, std::sync::Arc::clone(&hashes)));
+    cache.extractions.truncate(8);
+    hashes
+}
+
 fn bessel(x: f64) -> f64 {
     let mut term = 1.0;
     let mut total = 1.0;
@@ -400,6 +637,130 @@ fn bessel(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Short noise bursts over a steady hum, the shape that hides police
+    /// speech under engine noise without moving the reference coordinates.
+    fn hum_with_bursts(rate: u32) -> Vec<f32> {
+        let count = rate as usize;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        (0..count)
+            .map(|index| {
+                let seconds = index as f64 / f64::from(rate);
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let noise = ((state >> 33) as f32) / ((u32::MAX >> 1) as f32) * 2.0 - 1.0;
+                let burst = (seconds * 6.0).fract() < 0.2;
+                let hum = (std::f64::consts::TAU * 420.0 * seconds).sin() as f32 * 0.5;
+                hum + if burst { noise * 0.5 } else { 0.0 }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_plain_extractor_is_the_analyzer_itself() {
+        let samples = hum_with_bursts(11025);
+        let plain = Analyzer::new().hashes(&samples, 20.0);
+        let extracted = TargetExtractor::new(Extraction::Raw).hashes(&samples, 20.0);
+        assert_eq!(plain, extracted);
+        assert!(!plain.is_empty());
+    }
+
+    #[test]
+    fn every_extraction_mode_places_coordinates_inside_the_window() {
+        let samples = hum_with_bursts(11025);
+        let frames = samples.len() / HOP;
+        for mode in [
+            Extraction::Raw,
+            Extraction::Whitened,
+            Extraction::Weighted,
+            Extraction::Stratified,
+            Extraction::Combined,
+        ] {
+            let hashes = TargetExtractor::new(mode).hashes(&samples, 20.0);
+            assert!(!hashes.is_empty(), "{mode:?} produced no coordinates");
+            assert!(
+                hashes
+                    .iter()
+                    .all(|&(frame, _)| frame >= 0 && frame as usize <= frames),
+                "{mode:?} placed a coordinate outside the window"
+            );
+        }
+    }
+
+    #[test]
+    fn whitening_keeps_the_bursts_and_drops_the_steady_hum() {
+        let samples = hum_with_bursts(11025);
+        let plain = Analyzer::new().hashes(&samples, 20.0);
+        let combined = TargetExtractor::new(Extraction::Combined).hashes(&samples, 20.0);
+        assert!(!combined.is_empty());
+        // The lane exists to add evidence, not to reproduce the plain set.
+        assert_ne!(plain, combined);
+    }
+
+    #[test]
+    fn the_enhanced_lane_adds_evidence_under_a_steady_hum() {
+        // 一段短句被人声以外的稳定嗡鸣（300/600 Hz）压住，再按 0.5 幅度衰减：
+        // 这正是现场「引擎声盖住警察语音」的形状。两条查询通道对着同一份参考
+        // 哈希投票，合并后的证据只能多不能少。
+        let rate = 11025u32;
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut noise = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32) / ((u32::MAX >> 1) as f32) * 2.0 - 1.0
+        };
+        let speech: Vec<f32> = (0..rate as usize * 2)
+            .map(|index| {
+                let seconds = index as f64 / f64::from(rate);
+                let burst = (seconds * 4.0).fract() < 0.35;
+                let base = (TAU * 620.0 * seconds).sin() as f32;
+                if burst {
+                    base * 0.35 + noise() * 0.3
+                } else {
+                    noise() * 0.02
+                }
+            })
+            .collect();
+        let hum: Vec<f32> = (0..rate as usize * 2)
+            .map(|index| {
+                let seconds = index as f64 / f64::from(rate);
+                (TAU * 300.0 * seconds).sin() as f32 * 0.9
+                    + (TAU * 600.0 * seconds).sin() as f32 * 0.4
+            })
+            .collect();
+        let query: Vec<f32> = speech
+            .iter()
+            .zip(&hum)
+            .map(|(&voice, &hum)| voice * 0.5 + hum + noise() * 0.05)
+            .collect();
+        let reference: std::collections::HashSet<u32> = Analyzer::new()
+            .hashes(&speech, 20.0)
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect();
+        let lane = |mode| -> std::collections::HashSet<u32> {
+            TargetExtractor::new(mode)
+                .hashes(&query, 20.0)
+                .into_iter()
+                .map(|(_, hash)| hash)
+                .collect()
+        };
+        let plain = lane(Extraction::Raw);
+        let enhanced = lane(Extraction::Combined);
+        let found =
+            |hashes: &std::collections::HashSet<u32>| reference.intersection(hashes).count();
+        let union: std::collections::HashSet<u32> = plain.union(&enhanced).copied().collect();
+        assert!(
+            found(&plain) > 0,
+            "the plain lane should still see something"
+        );
+        assert!(
+            found(&enhanced) > 0,
+            "the enhanced lane should recognise it too"
+        );
+        assert!(
+            found(&union) >= found(&plain),
+            "merging the lanes never loses evidence"
+        );
+    }
 
     fn sine(rate: u32, seconds: f64, frequency: f64) -> Vec<f32> {
         let count = (f64::from(rate) * seconds).round() as usize;

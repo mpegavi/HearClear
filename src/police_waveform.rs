@@ -459,7 +459,11 @@ pub struct Attempt {
     /// 对齐后把位置往前挪的那一点（秒）。
     pub lag: f64,
     pub short: bool,
+    /// 相关度与诱饵比都过了；上游同口径的「这一窗说得通」。
     pub accepted: bool,
+    /// 覆盖率够不够据此**确认**。上游对短参考只把结果当提名用
+    /// （`can_confirm = not short or coverage >= .75`），长参考恒为真。
+    pub can_confirm: bool,
 }
 
 impl Attempt {
@@ -471,7 +475,7 @@ impl Attempt {
             "correlation"
         } else if self.decoy_floor > 0.0 && self.score < self.decoy_floor * self.decoy_ratio {
             "decoy"
-        } else if self.short && self.coverage < 0.75 {
+        } else if self.short && !self.can_confirm {
             "coverage"
         } else {
             "accepted"
@@ -524,6 +528,7 @@ pub fn attempt(query: &[f32], reference: &[f32], position: f64) -> Option<Attemp
         lag,
         short,
         accepted: false,
+        can_confirm: false,
     };
     if span < (minimum * RATE as f64).round() as usize {
         return Some(rejected(0.0, 0.0, 0.0));
@@ -550,13 +555,12 @@ pub fn attempt(query: &[f32], reference: &[f32], position: f64) -> Option<Attemp
     decoys.sort_by(f32::total_cmp);
     let floor = ((decoys[1] + decoys[2]) * 0.5).max(0.015);
     let lag_seconds = lag as f64 / RATE as f64;
-    let accepted = score >= correlation
-        && score >= floor * decoy_ratio
-        // 上游对短参考还要求 PCM 覆盖率（can_confirm = 非短参考 或 coverage>=.75）。
-        // 覆盖率不够的短片段只能提名、不能确认，这里直接判为不成立。
-        && !(short && coverage < 0.75);
+    let accepted = score >= correlation && score >= floor * decoy_ratio;
+    // 上游对短参考另要 PCM 覆盖率才能确认；不够的短片段可以提名，不能确认。
+    let can_confirm = !short || coverage >= 0.75;
     Some(Attempt {
         accepted,
+        can_confirm,
         score,
         decoy_floor: floor,
         lag: lag_seconds,
@@ -566,7 +570,7 @@ pub fn attempt(query: &[f32], reference: &[f32], position: f64) -> Option<Attemp
 
 pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verification> {
     let attempt = attempt(query, reference, position)?;
-    attempt.accepted.then_some(Verification {
+    (attempt.accepted && attempt.can_confirm).then_some(Verification {
         position: position - attempt.lag,
         score: attempt.score,
     })
@@ -750,6 +754,36 @@ mod tests {
     }
 
     #[test]
+    fn a_short_reference_that_only_half_fits_is_a_lead_not_a_confirmation() {
+        // 1.2 秒的参考，只有 0.70 秒落在窗内（覆盖率 0.58 < 0.75）。
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32) / ((u32::MAX >> 1) as f32) * 2.0 - 1.0
+        };
+        let reference: Vec<f32> = (0..(RATE * 12 / 10)).map(|_| noise() * 0.4).collect();
+        let mut query = vec![0.0; RATE * 4];
+        for (index, sample) in reference[..RATE * 70 / 100].iter().enumerate() {
+            let at = RATE as usize * 35574 / 11025 + index;
+            query[at] = *sample;
+        }
+        let position = (query.len() as f64 - (RATE as f64 * 35574.0 / 11025.0)) / RATE as f64;
+        let attempt = attempt(&query, &reference, position).expect("the window overlaps");
+        assert!(attempt.short, "a 1.2 s reference is a short one");
+        assert!(attempt.coverage < 0.75);
+        assert!(attempt.accepted, "the audio itself lines up");
+        assert!(!attempt.can_confirm, "half a reference cannot confirm");
+        assert_eq!(
+            attempt.describe().split_whitespace().next(),
+            Some("stage=coverage")
+        );
+        assert!(
+            super::verify(&query, &reference, position).is_none(),
+            "confirmation still needs the whole short reference in view"
+        );
+    }
+
+    #[test]
     fn a_short_window_reports_the_overlap_it_could_not_reach() {
         // Two seconds of reference, half a second of query: the numbers have to
         // say "overlap", because that is a different failure from a poor match
@@ -758,7 +792,11 @@ mod tests {
         let query = noise(7, RATE as usize / 2);
         let tried = attempt(&query, &reference, 0.0).expect("the geometry is valid");
         assert!(!tried.accepted);
-        assert!(tried.describe().contains("stage=overlap"), "{}", tried.describe());
+        assert!(
+            tried.describe().contains("stage=overlap"),
+            "{}",
+            tried.describe()
+        );
         assert!(tried.minimum > tried.overlap);
     }
 
@@ -777,7 +815,11 @@ mod tests {
         }
         let tried = attempt(&query, &reference, 2.0).expect("the geometry is valid");
         assert!(tried.accepted, "{}", tried.describe());
-        assert!(tried.describe().contains("stage=accepted"), "{}", tried.describe());
+        assert!(
+            tried.describe().contains("stage=accepted"),
+            "{}",
+            tried.describe()
+        );
     }
 
     #[test]

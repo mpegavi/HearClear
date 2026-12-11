@@ -1,6 +1,8 @@
 pub use crate::police_status::Card as PoliceCard;
 use crate::{
-    fingerprint::{shared_hashes, shared_resample, speech_band, Analyzer, HOP},
+    fingerprint::{
+        shared_extraction, shared_hashes, shared_resample, speech_band, Analyzer, Extraction, HOP,
+    },
     library::Library,
     police_sequence::{Arrival, Proposal, Source},
     police_status::{Catalog, Status},
@@ -401,6 +403,9 @@ const NPC_STARTUP_SECONDS: f64 = 0.125;
 /// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」的本地等价物）。
 /// 只影响未锁定的发现阶段，锁定后仍按正常间隔跟随，CPU 代价有限。
 const POLICE_RETRY_SECONDS: f64 = 0.25;
+/// Query-side extractor for the police lane, upstream's `TargetOptions`
+/// default. Only the query changes; reference hashes stay plain.
+const POLICE_EXTRACTION: Extraction = Extraction::Combined;
 
 /// 把测量到的位置轻轻拽向预测。差得太远就返回 `None`，调用方要把它当新的一句。
 fn follow_position(predicted: f64, measured: f64, jump: f64, slew: f64) -> Option<f64> {
@@ -3413,6 +3418,21 @@ impl Radio {
                 query.entry(hash).or_default().insert(offset);
             }
         }
+        // Upstream's police backend votes with two query lanes, a plain one and
+        // one built from the enhanced spectrogram, both against the same
+        // reference hashes. The enhanced lane keeps the hashes that engine hum
+        // or a lossy codec buried under a stationary floor.
+        if self.channel == Channel::Police && POLICE_EXTRACTION != Extraction::Raw {
+            for shift in shifts {
+                if *shift >= samples.len() {
+                    continue;
+                }
+                let lane = shared_extraction(&samples[*shift..], density, POLICE_EXTRACTION);
+                for (offset, hash) in lane.iter().copied() {
+                    query.entry(hash).or_default().insert(offset);
+                }
+            }
+        }
 
         let mut postings = Vec::new();
         let mut upper = HashMap::<(i64, i64), usize>::new();
@@ -3803,7 +3823,11 @@ impl Radio {
                                 ));
                             }
                         }
-                        if let Some(tried) = outcome.filter(|tried| tried.accepted) {
+                        // 确认与提名分开：上游对短参考只在覆盖率够时才算确认
+                        // （`can_confirm`），不够的那次只留作稍后再看的提名。
+                        if let Some(tried) =
+                            outcome.filter(|tried| tried.accepted && tried.can_confirm)
+                        {
                             let verification = police_waveform::Verification {
                                 position: position - tried.lag,
                                 score: tried.score,
