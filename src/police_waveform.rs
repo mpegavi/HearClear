@@ -1,6 +1,6 @@
 //! Read and correlate the upstream police DCT waveform bank.
 
-use crate::{library::read_json, Result};
+use crate::{fingerprint::HOP, library::read_json, Result};
 use flate2::read::ZlibDecoder;
 use serde::Deserialize;
 use std::{
@@ -422,9 +422,16 @@ pub fn two_sources(
     false
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct Verification {
     pub position: f64,
     pub score: f32,
+}
+
+/// 是否算「短参考」：与上游 `TargetOptions` 同口径，不足
+/// `(minimum_overlap + 2*tolerance) = 1.40` 秒即为短参考。
+pub fn short_reference(len: usize) -> bool {
+    len < ((1.25 + 2.0 * 0.075) * RATE as f64).round() as usize
 }
 
 pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verification> {
@@ -487,6 +494,143 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
     Some(Verification { position: position - lag as f64 / RATE as f64, score })
 }
 
+/// 短参考的「前半拟合、后半独立打分」二次确认（照搬上游
+/// `target_fingerprint.short_pair`）。
+///
+/// 先用参考的前半段在容差半径内重新拟合一次对齐；再用未被拟合消费到的后半段、
+/// 在**固定**对齐上打分——这样后半段是独立证据，不会被拟合过程拉过去。返回
+/// `None` 表示这条短片段不成立；`Some` 表示它拿到了两段独立 PCM 的一致支持。
+#[derive(Debug, Clone, Copy)]
+pub struct ShortPair {
+    pub first_corr: f32,
+    pub held_corr: f32,
+    pub coverage: f32,
+    pub evidence_age: f64,
+    pub position: f64,
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f64 {
+    a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum()
+}
+
+fn power(a: &[f32]) -> f64 {
+    dot(a, a)
+}
+
+fn corr_abs(a: &[f32], b: &[f32]) -> f64 {
+    dot(a, b).abs() / (power(a) * power(b)).max(1e-20).sqrt()
+}
+
+pub fn short_pair(
+    query: &[f32],
+    reference: &[f32],
+    position: f64,
+    full_position: f64,
+    new_seconds: Option<f64>,
+) -> Option<ShortPair> {
+    let sr = RATE as f64;
+    let q = filter(query);
+    let reference = filter(reference);
+    let n = reference.len();
+    if n < 8 || q.len() <= n {
+        return None;
+    }
+    let radius = (0.075 * sr).round() as isize;
+    let nominal = q.len() as isize - (position * sr).round() as isize;
+    let lo = (radius - nominal).max(0) as usize;
+    let split = n / 2;
+    let need = ((0.15 * sr).round() as usize).max((n + 3) / 4);
+    let search_end = nominal + split as isize + radius;
+    if split < lo || split - lo < need || search_end > q.len() as isize {
+        return None;
+    }
+    let search_start = nominal + lo as isize - radius;
+    if search_start < 0 {
+        return None;
+    }
+    let train = &reference[lo..split];
+    let search = &q[search_start as usize..search_end as usize];
+    if search.len() < train.len() {
+        return None;
+    }
+    let mut best = 0usize;
+    let mut best_corr = 0f64;
+    let train_power = power(train);
+    for lag in 0..=(search.len() - train.len()) {
+        let a = &search[lag..lag + train.len()];
+        let corr = dot(a, train).abs() / (power(a) * train_power).max(1e-20).sqrt();
+        if corr > best_corr {
+            best_corr = corr;
+            best = lag;
+        }
+    }
+    let origin = nominal + best as isize - radius;
+    let pos = (q.len() as isize - origin) as f64 / sr;
+    if (pos - full_position).abs() > HOP as f64 / sr {
+        return None;
+    }
+    // 被拟合消费到的那前半段，加上搜索窗口探过的 lag，都不能算进后半段。
+    let mut hold = split.max((search_end - origin).max(0) as usize);
+    if let Some(seconds) = new_seconds {
+        let extra = q.len() as isize - (seconds * sr).round() as isize - origin;
+        if extra > 0 {
+            hold = hold.max(extra as usize);
+        }
+    }
+    let stop = n.min((q.len() as isize - origin).max(0) as usize);
+    if stop <= hold || stop - hold < need {
+        return None;
+    }
+    let seen = (split - lo) + (stop - hold);
+    if (seen as f64) < 0.75 * n as f64 {
+        return None;
+    }
+    let total = power(&reference);
+    let mut corrs = [0f64; 2];
+    for (index, &(start, end)) in [(lo, split), (hold, stop)].iter().enumerate() {
+        let begin = (origin + start as isize) as usize;
+        let finish = (origin + end as isize) as usize;
+        let a = &q[begin..finish];
+        let b = &reference[start..end];
+        let segment_power = power(b);
+        if segment_power < 1e-12f64.max(0.02 * total) {
+            return None;
+        }
+        let corr = corr_abs(a, b);
+        let mut decoys = [0f64; 4];
+        for (slot, seconds) in [0.23f64, 0.41, 0.67, 0.89].iter().enumerate() {
+            let shift = ((sr * seconds).round() as usize) % b.len().max(1);
+            decoys[slot] = f64::from(normalized(a, b, 1, shift));
+        }
+        decoys.sort_by(f64::total_cmp);
+        let floor = 0.015f64.max((decoys[1] + decoys[2]) * 0.5);
+        // 前半段是"搜索"：需 .55；后半段是固定对齐的续接（≥150ms），用新鲜
+        // PCM 的门 .35。两段都要过短参考的诱饵比 ×4。
+        let minimum = if index == 0 { 0.55f64 } else { 0.35f64 };
+        if corr < minimum || corr < 4.0f64.max(2.5) * floor {
+            return None;
+        }
+        corrs[index] = corr;
+    }
+    let max_abs = reference[hold..stop]
+        .iter()
+        .fold(0f64, |peak, &x| peak.max((x as f64).abs()));
+    let threshold = 0.02 * 1e-12f64.max(max_abs);
+    let last_active = (hold..stop)
+        .rev()
+        .find(|&index| (reference[index] as f64).abs() >= threshold)?;
+    let evidence_age = (((q.len() as isize - origin - hold as isize - last_active as isize - 1) as f64)
+        / sr)
+        .max(0.0);
+    Some(ShortPair {
+        first_corr: corrs[0] as f32,
+        held_corr: corrs[1] as f32,
+        coverage: seen as f32 / n as f32,
+        evidence_age,
+        position: pos,
+    })
+}
+
 fn normalized(a: &[f32], b: &[f32], stride: usize, shift: usize) -> f32 {
     let mut dot = 0.0;
     let mut power_a = 0.0;
@@ -504,7 +648,7 @@ fn normalized(a: &[f32], b: &[f32], stride: usize, shift: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::two_sources;
+    use super::{short_pair, two_sources, RATE};
 
     /// Broadband noise, so two seeds are uncorrelated but each is self-similar.
     fn noise(seed: u64, len: usize) -> Vec<f32> {
@@ -550,5 +694,27 @@ mod tests {
         let len = 17640;
         let first = noise(11, len);
         assert!(!two_sources(&first, &first, &first, 1.6, 1.6));
+    }
+
+    #[test]
+    fn short_pair_confirms_a_reference_placed_in_the_query() {
+        let n = 6000;
+        let reference = noise(7, n);
+        let start = 1000;
+        let mut query = noise(3, 8000);
+        query[start..start + n].copy_from_slice(&reference);
+        let position = (8000 - start) as f64 / RATE as f64;
+        let pair = short_pair(&query, &reference, position, position, None)
+            .expect("an aligned short reference should confirm");
+        assert!(pair.first_corr > 0.9, "first {}", pair.first_corr);
+        assert!(pair.held_corr > 0.9, "held {}", pair.held_corr);
+        assert!((pair.position - position).abs() < 0.03);
+    }
+
+    #[test]
+    fn short_pair_rejects_an_unrelated_query() {
+        let reference = noise(7, 6000);
+        let other = noise(99, 8000);
+        assert!(short_pair(&other, &reference, 0.63, 0.63, None).is_none());
     }
 }

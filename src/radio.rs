@@ -823,6 +823,15 @@ impl Source for ContinuationSource<'_> {
     }
 }
 
+/// 同一 acoustic 源的变体组用同一个代表 id 表示：它们是「同一段声音、不同文本」，
+/// 声学上属于同一个候选，不能当作两路独立证据（对齐上游 unified 的「候选上限按
+/// 独立源计、不按变体计」）。没有目录/没有变体时退化为它自己。
+fn variant_of(library: &crate::library::Library, track: i64) -> i64 {
+    let mut group = library.acoustic_group(track);
+    group.sort_unstable();
+    group.into_iter().next().unwrap_or(track)
+}
+
 impl Radio {
     pub fn open(root: &Path, language: &str) -> Result<Self> {
         Self::open_channel(root, language, Channel::Radio)
@@ -2792,6 +2801,14 @@ impl Radio {
             {
                 continue;
             }
+            // 同一个 acoustic 源的变体只算一个候选，不占候选名额、不叠加票数
+            // （对齐上游 `_limit_candidates`：候选上限按独立源计）。
+            if candidates
+                .iter()
+                .any(|&(_, n, _, _)| n != track && variant_of(&self.library, n) == variant_of(&self.library, track))
+            {
+                continue;
+            }
             let Some(info) = self.library.tracks.get(&track) else {
                 continue;
             };
@@ -2886,7 +2903,7 @@ impl Radio {
                 .iter()
                 .skip(1)
                 .find(|&&(_, other, _, _)| {
-                    self.library.tracks[&track].id != self.library.tracks[&other].id
+                    variant_of(&self.library, track) != variant_of(&self.library, other)
                 })
                 .map_or(0, |&(other_votes, _, _, _)| other_votes);
         }
@@ -2896,7 +2913,7 @@ impl Radio {
             .iter()
             .skip(1)
             .find(|&&(_, other, _, _)| {
-                self.library.tracks[&track].id != self.library.tracks[&other].id
+                variant_of(&self.library, track) != variant_of(&self.library, other)
             })
             .map(|&(_, other, _, other_position)| Match {
                 track: other,
@@ -2938,7 +2955,28 @@ impl Radio {
                         if let Some(verification) =
                             police_waveform::verify(query, &reference, position)
                         {
-                            verified.push((count, candidate, verification));
+                            // 短参考再做一次「前半拟合、后半独立打分」的二次确认
+                            // （上游 short_pair）：两段独立 PCM 都过就采用更精确的
+                            // 对齐位置；拿不到二次确认时保留原波形结果，不额外收紧，
+                            // 避免把本来能过的短句判死。
+                            let mut chosen = verification;
+                            if police_waveform::short_reference(reference.len()) {
+                                if let Some(pair) = police_waveform::short_pair(
+                                    query,
+                                    &reference,
+                                    position,
+                                    verification.position,
+                                    None,
+                                ) {
+                                    if pair.evidence_age <= config.fresh {
+                                        chosen = police_waveform::Verification {
+                                            position: pair.position,
+                                            score: verification.score.max(pair.held_corr),
+                                        };
+                                    }
+                                }
+                            }
+                            verified.push((count, candidate, chosen));
                         }
                     }
                     Err(error) if !police.waveform_error_reported => {
@@ -2951,6 +2989,20 @@ impl Radio {
                 }
             }
             verified.sort_by(|a, b| b.2.score.total_cmp(&a.2.score).then_with(|| b.0.cmp(&a.0)));
+            // 同源变体只保留一条完整命中，绝不跨版本叠加证据（对齐上游 unified
+            // `_verify` 里的 grouped 去重）。
+            let mut deduped: Vec<(usize, i64, police_waveform::Verification)> = Vec::new();
+            for entry in verified.drain(..) {
+                let variant = variant_of(&self.library, entry.1);
+                if deduped.iter().any(|&(_, n, ref other)| {
+                    variant_of(&self.library, n) == variant
+                        && (other.position - entry.2.position).abs() <= config.track_error
+                }) {
+                    continue;
+                }
+                deduped.push(entry);
+            }
+            let verified = deduped;
             if let Some((count, track, best)) = verified.first() {
                 // 第二名不按录音过滤：同一条录音的另一个偏移也是这一窗的另一种解释。
                 // 相邻偏移在候选阶段已经合并过，这里剩下的都是真正不同的位置。
@@ -3030,7 +3082,7 @@ impl Radio {
                 .iter()
                 .skip(1)
                 .find(|&&(_, other, _, _)| {
-                    self.library.tracks[&track].id != self.library.tracks[&other].id
+                    variant_of(&self.library, track) != variant_of(&self.library, other)
                 })
                 .map_or(0, |candidate| candidate.0)
         } else {
