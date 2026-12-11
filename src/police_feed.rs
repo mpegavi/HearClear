@@ -4,12 +4,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 新条目入场这段时间里，读者读不到完整的一句，要额外补进停留时长。
+/// 一句警频在屏幕上待多久。
 ///
-/// 入场动画 260 ms（`POLICE_SCROLL_DURATION`）里条目从零高度长起来，
-/// 文字还没排满，再留约 90 ms 给文字提交到画面的延迟；上游取 450 ms，
-/// 这里对齐上游，比纯动画时长多留约 100 ms 的余量。
-pub(crate) const REVEAL_ALLOWANCE: f64 = 0.45;
+/// 上游按阅读时长退场（`reading_seconds` 4..60 s，入场动画的那段时间还会
+/// 额外补 450 ms）。这里按需求改成「一直留着，直到下一句把它挤下去」：
+/// 警频本来就是低频信息，一句只停几秒等于让人来不及看第二眼。
+/// `show_until` 因此只承担两件事——给渲染端过滤，以及给 `retired` 判重——
+/// 所以给一个单场会话不会走完的长窗口。`reading_seconds` 仍然有用：
+/// 分页换页的节奏靠它。
+pub(crate) const PERSIST_LINE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Broadcast {
@@ -113,8 +116,7 @@ pub(crate) fn observe(feed: &mut Feed, broadcast: Option<Broadcast>, now: Instan
     }) {
         return;
     }
-    let show_until =
-        now + Duration::from_secs_f64(reading_seconds(&broadcast.caption) + REVEAL_ALLOWANCE);
+    let show_until = now + PERSIST_LINE;
     let index = feed
         .visible
         .partition_point(|entry| entry.broadcast.started_at >= broadcast.started_at);
@@ -334,19 +336,22 @@ mod tests {
     }
 
     #[test]
-    fn a_new_line_keeps_its_full_reading_time_after_it_has_grown_in() {
-        // 新条目进来时先从零高度长起来（260 ms）。这段时间里文字还没排满，
-        // 读者读不到完整的一句，所以停留时长要额外补上入场的余量，
-        // 否则「4 秒的阅读时间」里有一段其实是看动画。
+    fn a_line_stays_on_screen_until_the_next_one_arrives() {
+        // 一句警频不再按阅读时长退场：它一直留着，直到新的播报把它挤下去。
+        // `reading_seconds` 还在用——分页换页的节奏靠它，而不是靠退场。
         let mut feed = Feed::default();
         let now = Instant::now();
         observe(&mut feed, Some(broadcast("a", 1.0)), now);
-        let shown = (feed[0].show_until - now).as_secs_f64();
+        assert_eq!(feed[0].show_until, now + PERSIST_LINE);
         let reading = reading_seconds(&feed[0].broadcast.caption);
-        assert!(
-            shown >= reading + REVEAL_ALLOWANCE - 1e-6,
-            "停留 {shown}s，阅读 {reading}s，没有入场余量"
-        );
+        assert!(reading >= 4.0, "阅读时长下限不该被这次改动带走");
+        // 很久之后它仍然在屏幕上。
+        let later = now + Duration::from_secs(600);
+        observe(&mut feed, None, later);
+        assert_eq!(feed.len(), 1, "没有新播报时不会自己退场");
+        // 新的一句子到了，旧的那句还在（没到容量上限），两句一起看。
+        observe(&mut feed, Some(broadcast("b", 2.0)), later);
+        assert_eq!(feed.len(), 2);
     }
 
     #[test]
@@ -403,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn the_same_police_line_does_not_extend_its_reading_time() {
+    fn the_same_police_line_does_not_extend_its_deadline() {
         let mut feed = Feed::default();
         let start = Instant::now();
         observe(&mut feed, Some(broadcast("a", 1.0)), start);
@@ -414,8 +419,7 @@ mod tests {
             start + Duration::from_secs(1),
         );
         assert_eq!(feed[0].show_until, until);
-        assert!((until - start).as_secs_f64() >= 4.0);
-        assert!((until - start).as_secs_f64() <= 60.0);
+        assert_eq!(feed.len(), 1);
     }
 
     #[test]

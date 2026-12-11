@@ -1754,10 +1754,24 @@ impl Status {
     }
 
     pub fn card(&self, now: f64) -> Option<Card> {
-        if self.wanted_stars == Some(0) {
-            return self.facts.ending(now);
+        // 卡片保留到下一次更新：不再按「无更新寿命」收起，也不再因为星级归零
+        // 就直接消失。警情本身就是低频信息，收起之后玩家再想确认「刚才说谁」
+        // 已经没地方看了；这一条跟警频字幕的 `PERSIST_LINE` 是同一个决定。
+        //
+        // 长会话不会因此堆事实：`fields` 是按 `FieldKey` 归并的 map（同一目标、
+        // 同一主体、同一细节只会被新值覆盖），部署行由 `support_line_open`
+        // 按阶段收口，所以留下来的永远是「最后一版」而不是历史全量。
+        if let Some(card) = self.facts.ending(now) {
+            // 结束通告留着，除非之后又有新的警频进来——那时玩家要看的已经是
+            // 「听到一句新的」，而不是几分钟前的「各单位撤回」。
+            let superseded = self.last_activity.is_some_and(|(onset, _)| {
+                self.facts.terminal.is_some_and(|(_, end)| onset > end)
+            });
+            if !superseded {
+                return Some(card);
+            }
         }
-        let hold = self.stars_hold();
+        let hold = true;
         self.facts
             .card(now, self.idle_timeout(), hold, &self.support_until)
             .or_else(|| {
@@ -1775,7 +1789,11 @@ impl Status {
 impl Intelligence {
     fn ending(&self, now: f64) -> Option<Card> {
         let (label, time) = self.terminal?;
-        (now - time < FOLLOWUP_LIFE).then(|| Card {
+        // 结束通告（追捕已结束 / 各单位撤回）同样保留到下一次更新，不再按
+        // `FOLLOWUP_LIFE` 收起：收起之后卡片会空白几分钟，而这段时间里玩家
+        // 最想确认的正是「刚刚是不是结束了」。新的事实进来会清掉 `terminal`
+        // （`apply` 里 `self.terminal = None`），所以这里不必再拿时间兜底。
+        (true).then(|| Card {
             heading: label.into(),
             heading_age: Some(age_seconds(now, time)),
             fields: Vec::new(),
@@ -3702,10 +3720,10 @@ mod tests {
 
         // 星级还在（level 3）就一直保留，不按无更新寿命收起，直到星级消失。
         assert!(status.card(145.0).is_some());
+        // 卡片保留到下一次更新：没有新情报时不按寿命收起，星级归零也一样。
         assert!(status.card(400.0).is_some());
-        // 星级清零（Some(0)）立即收起。
         status.set_wanted_stars(Some(0));
-        assert!(status.card(400.0).is_none());
+        assert!(status.card(400.0).is_some(), "星级归零不再把卡片收掉");
         status.set_wanted_stars(None);
         assert!(status.card(110.0).is_some());
         status.apply(
@@ -3730,11 +3748,12 @@ mod tests {
             159.0,
         );
         assert_eq!(status.card(160.0).unwrap().heading, "追捕已结束");
-        assert!(status.card(161.0).is_none());
+        // 结束通告也一样留着，直到下一条情报改写它。
+        assert_eq!(status.card(161.0).unwrap().heading, "追捕已结束");
     }
 
     #[test]
-    fn a_wanted_pursuit_keeps_the_card_until_the_stars_go_away() {
+    fn a_wanted_pursuit_keeps_the_card_and_so_does_a_heat_report() {
         let mut status = Status::default();
         status.apply(
             reviewed(json!([
@@ -3747,7 +3766,8 @@ mod tests {
         // 星级还在：早就超过 idle 与事实保留窗，卡片也留着。
         assert_eq!(status.card(130.0).unwrap().heading, "正在追捕 · 4 星");
         assert!(status.card(400.0).is_some());
-        // 星级撤掉（降级为 heat）后回到普通寿命：过期就收起。
+        // 星级撤掉（降级为 heat）之后卡片仍然留着：它显示的是最后一版情报，
+        // 而不是「这份情报还有效吗」。
         status.apply(
             reviewed(json!([
                 {"target":"wantedPhase","values":{"state":"heat"}}
@@ -3756,11 +3776,11 @@ mod tests {
             402.0,
         );
         assert!(status.card(403.0).is_some());
-        assert!(status.card(440.0).is_none());
+        assert!(status.card(440.0).is_some());
     }
 
     #[test]
-    fn information_without_a_confirmed_pursuit_still_expires() {
+    fn information_without_a_confirmed_pursuit_stays_on_screen() {
         let mut status = Status::default();
         status.apply(
             reviewed(json!([
@@ -3771,7 +3791,8 @@ mod tests {
             10.5,
         );
         assert!(status.card(15.0).is_some());
-        assert!(status.card(28.0).is_none());
+        // 没有确认追捕的情报也一样：留着，等下一条改写。
+        assert!(status.card(28.0).is_some());
     }
 
     #[test]
@@ -6589,7 +6610,8 @@ mod tests {
         status.observe(None, "standdown", 28.0, 28.1, || unreachable!())?;
         status.apply(Report::standdown("各单位撤回"), 28.0, 28.1);
         assert_eq!(status.card(32.0).unwrap().heading, "各单位撤回");
-        assert!(status.card(33.2).is_none());
+        // 结束通告也一直留着，直到下一条警频进来改写它。
+        assert_eq!(status.card(33.2).unwrap().heading, "各单位撤回");
         status.observe(None, "another-report", 34.0, 34.2, || unreachable!())?;
         status.observe(None, "delayed-old-report", 27.0, 35.0, || unreachable!())?;
         assert_eq!(status.card(36.0).unwrap().heading, "收到警频通报");
