@@ -34,6 +34,8 @@ pub struct Library {
     pub police_reset_path: Option<PathBuf>,
     references: References,
     pub reference_notice: Option<String>,
+    /// Why the NPC conversation data could not be loaded, if it failed.
+    pub npc_notice: Option<String>,
     pub npc_scope: HashMap<i64, std::collections::HashSet<i64>>,
     pub conversation: Option<crate::conversation_catalog::Catalog>,
     police_aliases: bool,
@@ -333,20 +335,43 @@ impl Library {
                     ),
                 }
             }
-            (Postings::Sqlite, _) => (References::Sqlite, None),
+            // Upstream refuses this combination outright: a track index needs
+            // compact candidate postings. Saying so beats silently falling
+            // back to per-hash sqlite lookups the packer did not intend.
+            (Postings::Sqlite, Some(_)) => (
+                References::Sqlite,
+                Some("Track index ignored: the sqlite backend has no compact candidate postings".into()),
+            ),
+            (Postings::Sqlite, None) => (References::Sqlite, None),
             _ => (References::None, None),
         };
         let preferred_subtitle = match &subtitles {
             Some(db) if police_aliases => db.table_exists("subtitle_sources")?,
             _ => false,
         };
-        let npc_scope = conversations_path
-            .as_ref()
-            .and_then(|path| load_npc_scope(path, &tracks).ok())
-            .unwrap_or_default();
-        let conversation = conversations_path
-            .as_ref()
-            .and_then(|path| crate::conversation_catalog::Catalog::load(path, &tracks).ok());
+        let mut npc_notice = None;
+        let npc_scope = match conversations_path.as_ref() {
+            None => Default::default(),
+            Some(path) => match load_npc_scope(path, &tracks) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    npc_notice = Some(format!("NPC conversation scope unavailable: {error}"));
+                    Default::default()
+                }
+            },
+        };
+        let conversation = match conversations_path.as_ref() {
+            None => None,
+            Some(path) => match crate::conversation_catalog::Catalog::load(path, &tracks) {
+                Ok(catalog) => Some(catalog),
+                Err(error) => {
+                    // Without it the reply and text-consensus gates quietly
+                    // stop working, so the reason has to reach the log.
+                    npc_notice = Some(format!("NPC conversation catalog unavailable: {error}"));
+                    None
+                }
+            },
+        };
         Ok(Self {
             database,
             subtitles,
@@ -359,6 +384,7 @@ impl Library {
             police_reset_path,
             references,
             reference_notice,
+            npc_notice,
             npc_scope,
             conversation,
             police_aliases,

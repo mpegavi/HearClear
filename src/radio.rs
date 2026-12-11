@@ -72,6 +72,14 @@ pub(crate) struct EngineConfig {
     pub silence_db: f64,
     pub confirm: u32,
     pub track_error: f64,
+    /// 同一句允许的位置差。超过这个值就是另一处，要重新确认。
+    pub jump: f64,
+    /// 一次查询最多把时钟挪这么多，大误差分几次跟上。
+    pub slew: f64,
+    /// 已经锁定的录音，本地对齐有这么多票就够延续。
+    pub track_votes: usize,
+    /// 字幕时钟停了以后，搜索锚点还留这么久。
+    pub track_memory: f64,
     /// 第二遍查询用的峰密度。0 表示关闭这一遍。
     ///
     /// 常规 `density` 取得稳，但被更强的声音盖住时可能一条峰都对不上。
@@ -95,6 +103,10 @@ impl Default for EngineConfig {
             silence_db: -65.0,
             confirm: 2,
             track_error: 0.24,
+            jump: 0.65,
+            slew: 0.07,
+            track_votes: 5,
+            track_memory: 2.0,
             overlap_density: 140.0,
         }
     }
@@ -115,6 +127,11 @@ impl EngineConfig {
             && (-160.0..=-1.0).contains(&self.silence_db)
             && (1..=10).contains(&self.confirm)
             && (0.01..=1.0).contains(&self.track_error)
+            && (0.1..=5.0).contains(&self.jump)
+            && self.track_error <= self.jump
+            && (0.0..=self.jump).contains(&self.slew)
+            && (3..=100).contains(&self.track_votes)
+            && (self.interval..=60.0).contains(&self.track_memory)
             && (0.0..=300.0).contains(&self.overlap_density)
         {
             return Ok(());
@@ -375,16 +392,8 @@ fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
 }
 
-/// 同一句允许的位置差。超过这个值就是另一处，要重新确认，不能靠挪时钟补上。
-const JUMP: f64 = 0.65;
-/// 一次查询最多把时钟挪这么多。大误差分几次慢慢跟上，避免字幕跳一下。
-const SLEW: f64 = 0.07;
 /// 每次只吃掉误差的这个比例，剩下的留给后面的查询。
 const SLEW_GAIN: f64 = 0.45;
-/// 字幕时钟停了以后，搜索锚点还留这么久。下一句可以只在这条录音上核对。
-const TRACK_MEMORY: f64 = 2.0;
-/// 已经锁定的录音，本地对齐有这么多票就够延续，不必再达到整库发现的门槛。
-const TRACK_VOTES: usize = 5;
 /// 警频一条还没锁定的候选，只在这么长的新音频里接受波形复核。
 const POLICE_PENDING_SECONDS: f64 = 0.75;
 /// 路人还没锁定时，正常查询之间插入探测的间隔。
@@ -394,31 +403,31 @@ const NPC_STARTUP_SECONDS: f64 = 0.125;
 const POLICE_RETRY_SECONDS: f64 = 0.25;
 
 /// 把测量到的位置轻轻拽向预测。差得太远就返回 `None`，调用方要把它当新的一句。
-fn follow_position(predicted: f64, measured: f64) -> Option<f64> {
+fn follow_position(predicted: f64, measured: f64, jump: f64, slew: f64) -> Option<f64> {
     let error = measured - predicted;
-    if !error.is_finite() || error.abs() >= JUMP {
+    if !error.is_finite() || error.abs() >= jump {
         return None;
     }
-    Some(predicted + (error * SLEW_GAIN).clamp(-SLEW, SLEW))
+    Some(predicted + (error * SLEW_GAIN).clamp(-slew, slew))
 }
 
 /// 搜索锚点能留多久。歌曲和它的显示一样是 5 秒；说话的频道比字幕时钟多留到 2 秒。
-fn search_anchor(music: bool) -> f64 {
+fn search_anchor(music: bool, memory: f64) -> f64 {
     if music {
-        TRACK_MEMORY.max(5.0)
+        memory.max(5.0)
     } else {
-        TRACK_MEMORY
+        memory
     }
 }
 
 /// 两次待确认的命中，位置差要小于半跳，才算在说同一处。
-fn pending_aligned(error: f64) -> bool {
-    error.is_finite() && error.abs() < JUMP / 2.0
+fn pending_aligned(error: f64, jump: f64) -> bool {
+    error.is_finite() && error.abs() < jump / 2.0
 }
 
 /// 本地延续只看票数够不够，不要求它打过整库的第一名。
-fn local_continuation(votes: usize) -> bool {
-    votes >= TRACK_VOTES
+fn local_continuation(votes: usize, floor: usize) -> bool {
+    votes >= floor
 }
 
 /// 警频候选的年龄落在 (0, 0.75] 才还开放着。零和负数不是新到的声音。
@@ -716,6 +725,9 @@ impl Police {
             },
         };
         if let Some(notice) = &library.reference_notice {
+            notices.push(notice.clone());
+        }
+        if let Some(notice) = &library.npc_notice {
             notices.push(notice.clone());
         }
         let reset_audio = match library.police_reset_path.as_ref() {
@@ -1308,7 +1320,7 @@ impl Radio {
                 // A predicted reply is only held while sound continues. Silence
                 // ends it; the window is spent and cannot be predicted again.
                 self.bridge = None;
-                let memory = search_anchor(false);
+                let memory = search_anchor(false, self.library.config.track_memory);
                 if self
                     .locked
                     .is_some_and(|locked| time - locked.observed_at > memory)
@@ -1591,12 +1603,20 @@ impl Radio {
             // 差不到一跳就还是这一句。歌曲的锚点是 5 秒，说话的频道是 2 秒，
             // 都比字幕自己的停留更长，所以一句已经收起之后仍能把时钟接上。
             // 差到一跳以外这里不返回，落到下面重新确认。
-            let anchor = search_anchor(self.channel == Channel::Music);
+            let anchor = search_anchor(
+                self.channel == Channel::Music,
+                self.library.config.track_memory,
+            );
             let followed = self
                 .locked
                 .filter(|old| old.track == matched.track && time - old.observed_at <= anchor)
                 .and_then(|old| {
-                    follow_position(old.position_at(time), matched.position)
+                    follow_position(
+                        old.position_at(time),
+                        matched.position,
+                        self.library.config.jump,
+                        self.library.config.slew,
+                    )
                         .map(|position| (old, position))
                 });
             if let Some((old, position)) = followed {
@@ -1616,7 +1636,10 @@ impl Radio {
             let count = self
                 .pending
                 .filter(|(old, _)| {
-                    pending_aligned(old.position_at(matched.observed_at) - matched.position)
+                    pending_aligned(
+                        old.position_at(matched.observed_at) - matched.position,
+                        self.library.config.jump,
+                    )
                         && old.track == matched.track
                         && (self.channel == Channel::Music
                             || time - old.observed_at <= config.interval * 2.1)
@@ -1756,7 +1779,7 @@ impl Radio {
         let origin = fresh.map(|hit| hit.observed_at - hit.position);
         let interval = self.library.config.interval;
         self.media_gate
-            .update(track, origin, time, difference, interval, JUMP);
+            .update(track, origin, time, difference, interval, self.library.config.jump);
     }
 
     fn hides_media(&self) -> bool {
@@ -1907,6 +1930,10 @@ struct DiscoveryState {
     submitted: usize,
     replaced: usize,
     stale: usize,
+    /// A discovery run that failed outright and why. Upstream refuses to
+    /// degrade silently when its backend cannot answer, and an index that
+    /// starts failing otherwise looks exactly like "nothing is playing".
+    failure: Option<String>,
 }
 
 struct Mailbox {
@@ -1926,6 +1953,7 @@ impl Mailbox {
                 submitted: 0,
                 replaced: 0,
                 stale: 0,
+                failure: None,
             }),
             wake: Condvar::new(),
         }
@@ -1978,6 +2006,15 @@ impl Mailbox {
     fn stats(&self) -> (usize, usize, usize) {
         let state = self.lock();
         (state.submitted, state.replaced, state.stale)
+    }
+
+    fn fail(&self, message: String) {
+        self.lock().failure = Some(message);
+    }
+
+    /// Report a failure once; the next call sees nothing.
+    fn take_failure(&self) -> Option<String> {
+        self.lock().failure.take()
     }
 
     fn poll(&self, now: f64, fresh: f64) -> Option<(Option<Match>, Option<Match>)> {
@@ -2098,6 +2135,10 @@ impl Discovery {
     fn reset(&self) {
         self.mailbox.reset();
     }
+
+    fn take_failure(&self) -> Option<String> {
+        self.mailbox.take_failure()
+    }
 }
 
 impl Drop for Discovery {
@@ -2111,7 +2152,14 @@ impl Drop for Discovery {
 
 fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
     while let Some(job) = mailbox.wait_job() {
-        let matched = searcher.discover(&job.samples, job.time).ok().flatten();
+        let matched = match searcher.discover(&job.samples, job.time) {
+            Ok(found) => found,
+            Err(error) => {
+                // Keep the reason: a broken index otherwise reads as silence.
+                mailbox.fail(format!("Discovery failed: {error}"));
+                None
+            }
+        };
         // A different recording can explain the same window. It is only a
         // nomination; the player thread owns the DCT bank that confirms it.
         let partner = searcher.runner_up.take();
@@ -3840,7 +3888,7 @@ impl Radio {
             // 整库这一窗认不清时，锁定的录音只要本地有 5 票、位置还在误差内，就延续。
             // 说话的频道这个窗口跟搜索锚点一样是 2 秒，不跟字幕时钟一起停。
             let memory = if matches!(self.channel, Channel::Radio | Channel::Npc) {
-                search_anchor(false)
+                search_anchor(false, self.library.config.track_memory)
             } else {
                 config.coast.min(config.interval * 2.1)
             };
@@ -3852,7 +3900,7 @@ impl Radio {
                     .iter()
                     .find_map(|&(count, candidate, shift, position)| {
                         (candidate == prior.track
-                            && local_continuation(count)
+                            && local_continuation(count, self.library.config.track_votes)
                             && (position - expected).abs() <= config.track_error
                             && position <= self.library.tracks[&candidate].duration + landmark_tail)
                             .then_some((shift, position))
@@ -4843,32 +4891,32 @@ mod tests {
     #[test]
     fn a_small_clock_error_is_pulled_in_and_a_jump_is_not() {
         // 差 0.20 秒仍是同一句：修正量是误差的 45%，并且不超过 0.07 秒。
-        let nudged = follow_position(10.0, 10.20).unwrap();
+        let nudged = follow_position(10.0, 10.20, 0.65, 0.07).unwrap();
         assert!((nudged - 10.07).abs() < 1e-9, "{nudged}");
         // 差 0.10 秒时 45% 只有 0.045，不到上限，就走这么多。
-        let small = follow_position(10.0, 10.10).unwrap();
+        let small = follow_position(10.0, 10.10, 0.65, 0.07).unwrap();
         assert!((small - 10.045).abs() < 1e-9, "{small}");
         // 差到 0.65 秒已经是另一处，不能靠挪时钟蒙混过去。
-        assert_eq!(follow_position(10.0, 10.65), None);
-        assert_eq!(follow_position(10.0, 9.0), None);
+        assert_eq!(follow_position(10.0, 10.65, 0.65, 0.07), None);
+        assert_eq!(follow_position(10.0, 9.0, 0.65, 0.07), None);
         // 两次确认要落在半跳以内。0.30 秒还算同一次，0.33 秒就是另一次。
-        assert!(pending_aligned(0.30));
-        assert!(!pending_aligned(0.325));
+        assert!(pending_aligned(0.30, 0.65));
+        assert!(!pending_aligned(0.325, 0.65));
     }
 
     #[test]
     fn the_search_anchor_outlives_the_caption_clock() {
         // 字幕时钟在 1.3 秒后停，搜索锚点留到 2 秒，下一句还能对着这条录音核对。
         assert!((speech_coast(0.8, 0.5) - 1.3).abs() < 1e-9);
-        assert!((search_anchor(false) - 2.0).abs() < 1e-9);
+        assert!((search_anchor(false, 2.0) - 2.0).abs() < 1e-9);
         // 歌曲的锚点和显示是同一个 5 秒。
-        assert!((search_anchor(true) - 5.0).abs() < 1e-9);
+        assert!((search_anchor(true, 2.0) - 5.0).abs() < 1e-9);
     }
 
     #[test]
     fn a_local_follow_needs_five_votes_not_a_full_discovery() {
-        assert!(local_continuation(5));
-        assert!(!local_continuation(4));
+        assert!(local_continuation(5, 5));
+        assert!(!local_continuation(4, 5));
     }
 
     #[test]
@@ -5180,11 +5228,18 @@ impl Stream {
     }
 
     pub fn take_notices(&mut self) -> Vec<String> {
-        self.radio
+        let mut notices = self
+            .radio
             .police
             .as_mut()
             .map(|police| std::mem::take(&mut police.notices))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(discovery) = &self.radio.discovery {
+            if let Some(failure) = discovery.take_failure() {
+                notices.push(failure);
+            }
+        }
+        notices
     }
 
     /// Recognition attempts on non-silent audio since opening the stream.

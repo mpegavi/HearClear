@@ -593,6 +593,70 @@ impl Report {
             _ => facts_common_to_all(&per_rule),
         };
         self.facts.extend(common);
+        // 上游 `police_semantics.normalize_player_effects` 的几条合成规则：
+        // 播音本身没写「看见」，但话里已经假定警员看得见目标。
+        let names: Vec<String> = ["events", "grammar_expansions"]
+            .into_iter()
+            .flat_map(|key| confirmed[key].as_array().into_iter().flatten())
+            .filter_map(|item| item["native_rule_name"].as_str())
+            .map(str::to_lowercase)
+            .collect();
+        let hashes: Vec<&str> = confirmed["native_rule_hashes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let lost = self.facts.iter().any(|fact| {
+            fact.target == "visual" && fact.values.get("state").map(String::as_str) == Some("lost")
+        });
+        let mut seen = self.facts.iter().any(|fact| {
+            fact.target == "visual"
+                && matches!(
+                    fact.values.get("state").map(String::as_str),
+                    Some("visual" | "regained")
+                )
+        });
+        let melee = !hashes.is_empty() && hashes.iter().all(|hash| MELEE_RULES.contains(hash));
+        if melee && !lost {
+            if !seen {
+                self.facts.push(synthesized(
+                    "visual",
+                    &[("state", "visual"), ("targetKind", "person")],
+                ));
+                seen = true;
+            }
+            // 近战规则就是「他手上有利器」，上游据此点亮确认持械。
+            let armed = self.facts.iter().any(|fact| {
+                fact.target == "threat" && fact.values.get("certainty").map(String::as_str)
+                    == Some("confirmed")
+            });
+            if !armed {
+                self.facts.push(synthesized(
+                    "threat",
+                    &[("certainty", "confirmed"), ("label", "确认持械")],
+                ));
+            }
+        }
+        if !lost && names.iter().any(|name| name == VEHICLE_FOUND_RULE) {
+            // 换车播报说的是「看见他上了另一辆车」，不是「看见这个人」：
+            // 标成人会误点亮「已知外貌」，并把已知位置行压掉。
+            for fact in self.facts.iter_mut().filter(|fact| fact.target == "visual") {
+                fact.values.insert("targetKind".into(), "vehicle".into());
+            }
+            if !seen {
+                self.facts.push(synthesized(
+                    "visual",
+                    &[("state", "visual"), ("targetKind", "vehicle")],
+                ));
+            }
+        }
+        if names.iter().any(|name| name.contains(ROADBLOCK_RULE)) {
+            // 嫌疑人已经冲过路障，那张「路障 · 已部署」的支援行该撤下。
+            let mut cleared = synthesized("deployment", &[("unit", "路障")]);
+            cleared.operation = "clear".into();
+            self.facts.push(cleared);
+        }
     }
 
     /// 单条规则能写出的事实。
@@ -1060,8 +1124,91 @@ struct SearchHeading<'a> {
     included: [Option<&'a FieldKey>; 3],
 }
 
+/// 播音没直接说「看见」，但事实本身是警员当场看到嫌疑人
+/// （`police_semantics.py:218-253`）：这类情报上游补一条目视。
+fn visual_state(fact: &Fact) -> Option<&str> {
+    fact.values.get("state").map(String::as_str)
+}
+
+fn implies_sighting(report: &Report) -> bool {
+    if report
+        .facts
+        .iter()
+        .any(|fact| fact.target == "visual" && visual_state(fact) == Some("lost"))
+    {
+        // 刚跟丢的时候，不能再补一条「看见了」把它压掉。
+        return false;
+    }
+    if report.facts.iter().any(|fact| {
+        fact.target == "visual" && matches!(visual_state(fact), Some("visual" | "regained"))
+    }) {
+        return false;
+    }
+    report.facts.iter().any(|fact| {
+        person_fact(&fact.target)
+            && fact.value("source") == "officer"
+            && fact.value("actionPhase") == "observed"
+            && fact.value("timeScope") == "current"
+            && fact.value("evidenceCertainty") == "asserted"
+            && !matches!(fact.value("subjectScope"), "shooter" | "unidentified_driver")
+    })
+}
+
 fn person_fact(target: &str) -> bool {
     matches!(target, "appearance" | "clothing" | "threat")
+}
+
+/// Places too small to point at (`police_semantics.py:155,188`). A suspect
+/// "last seen in the bushes" leaves the player with nothing to drive to, so the
+/// row is dropped rather than shown.
+const MICRO_LOCATIONS: [&str; 15] = [
+    "草丛",
+    "灌木丛",
+    "树林",
+    "屋顶",
+    "电梯内",
+    "楼下",
+    "楼上",
+    "楼梯",
+    "车后",
+    "车道",
+    "水里",
+    "水中",
+    "草地",
+    "死胡同",
+    "高架下",
+];
+
+/// Plain patrol strength and the other services are not backup units upstream
+/// (`police_semantics.py:157,187`): the dispatch already said so in the feed,
+/// and repeating it as a deployment row under the suspect crowds out the units
+/// that actually arrived. Units outside this list still pass, so custom packs
+/// that name their own units keep working.
+const NON_SUPPORT_UNITS: [&str; 4] = ["警力", "急救", "消防", "增援"];
+
+/// The ten melee rules upstream treats as "suspect is armed"
+/// (`police_semantics. MELEE_RULES`).
+const MELEE_RULES: [&str; 10] = [
+    "2fc5c9b8", "51c895a1", "73ec6e80", "59e083fc", "6a9e92d1", "7311ddbc", "8c5aee90", "9a388664",
+    "c99bcd0c", "e76fb975",
+];
+
+/// Upstream's "suspect got into another car" commentary rule
+/// (`police_semantics.py:224-229`).
+const VEHICLE_FOUND_RULE: &str = "commentary: update - found suspect in a new vehicle";
+
+/// And the one that says the roadblock is behind us (`police_semantics.py:255-257`).
+const ROADBLOCK_RULE: &str = "suspect runs through roadblock";
+
+fn synthesized(target: &str, state: &[(&str, &str)]) -> Fact {
+    Fact {
+        target: target.into(),
+        operation: "set".into(),
+        values: state
+            .iter()
+            .map(|&(key, value)| (key.into(), value.into()))
+            .collect(),
+    }
 }
 
 /// Whether the report puts eyes on a person (as opposed to a vehicle):
@@ -1546,6 +1693,19 @@ impl Intelligence {
                 self.updated = Some(onset);
             }
         }
+        // 播音没直接说「看见」，但写着的事实是警员当场看到嫌疑人身上的东西。
+        // 上游据此补一条目视（`police_semantics.py:218-253`），卡头才会写
+        // 「警方发现目标」，已知位置行也才会被目视压掉。
+        if implies_sighting(report)
+            && self.apply_fact(
+                &synthesized("visual", &[("state", "visual"), ("targetKind", "person")]),
+                onset,
+                &report.asset_id,
+            )
+        {
+            self.terminal = None;
+            self.updated = Some(onset);
+        }
         // Seeing the person (a visual of a person, or a visual plus on-foot in
         // the same report) is what makes the appearance "known" upstream
         // (`police_ui_metadata.py:524-527`), which lights the heat card's
@@ -1703,6 +1863,31 @@ impl Intelligence {
             return false;
         };
         self.bind_subject(&mut key);
+        // A spot no bigger than a room is not a place to look
+        // (`police_semantics.py:155,188`).
+        if key.target == "location"
+            && MICRO_LOCATIONS
+                .iter()
+                .any(|word| fact.value("place").contains(word))
+        {
+            return false;
+        }
+        // Patrol strength and the other services are not backup units; the
+        // dispatch line already carried them, and repeating them under the
+        // suspect buries the units that actually arrived
+        // (`police_semantics.py:157,187`).
+        if key.target == "deployment"
+            && NON_SUPPORT_UNITS
+                .iter()
+                .any(|unit| key.subject.contains(unit))
+        {
+            return false;
+        }
+        // One threat line, and never one for the third suspect
+        // (`police_ui_metadata.py:530-536,950-960`).
+        if key.target == "threat" && key.subject == "suspect_c" {
+            return false;
+        }
         // An unowned tracker effect must not be pinned on a random person when
         // several are on scene: upstream drops it rather than showing an
         // anonymous trace row (`police_ui_metadata.py:395-403`).
@@ -1865,6 +2050,18 @@ impl Intelligence {
             previous.map_or_else(BTreeMap::new, |old| old.values.clone())
         };
         values.extend(fact.values.clone());
+        // Seeing the suspect again after losing them is not a first sighting:
+        // upstream rewrites the state so the card says the pursuit picked them
+        // back up (`police_ui_metadata.py:508-512`).
+        if key.target == "visual"
+            && state == "visual"
+            && previous
+                .and_then(|old| old.values.get("state"))
+                .map(String::as_str)
+                == Some("lost")
+        {
+            values.insert("state".into(), "regained".into());
+        }
         // A fact whose certainty is only possible says so in its own text, the
         // way upstream qualifies it. The location row already carries a 疑似
         // role and the notice slot its own hedge; the rest have none.
@@ -6096,4 +6293,107 @@ mod tests {
             }]
         );
     }
+
+    /// 播音写了「最后目击 · 屋顶」，玩家开车过去也不会在那儿找到人。
+    #[test]
+    fn a_place_too_small_to_drive_to_never_reaches_the_card() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"place":"屋顶","role":"last_seen"}},
+                {"target":"location","values":{"place":"北桥","role":"police_search_area"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let card = status.card(11.0).expect("card");
+        let text: Vec<&str> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        assert!(text.iter().any(|line| line.contains("北桥")), "{text:?}");
+        assert!(!text.iter().any(|line| line.contains("屋顶")), "{text:?}");
+    }
+
+    /// 跟丢之后又看见，卡上写的应该是「重新发现」，不是第一次发现。
+    #[test]
+    fn seeing_the_suspect_again_after_losing_them_reads_as_a_regain() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","targetKind":"person"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"lost","observerScope":"all"}}
+            ])),
+            14.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","targetKind":"person"}}
+            ])),
+            18.0,
+            10.0,
+        );
+        let card = status.card(19.0).expect("card");
+        assert_eq!(card.heading, "警方重新发现目标");
+    }
+
+    /// 「嫌疑人挥刀扑上来」这类近战规则本身就说明他手上有利器。
+    #[test]
+    fn a_melee_call_reads_as_armed_and_puts_eyes_on_the_suspect() {
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect is attacking officers with a knife!",
+                "native_rule_hashes":["2fc5c9b8"],
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect melee attack"}]
+            },
+            "ui_annotation": null
+        });
+        let mut status = Status::default();
+        status.apply(report_of(&document), 10.0, 10.0);
+        let card = status.card(11.0).expect("card");
+        let text: Vec<&str> = card.fields.iter().map(|field| field.value.as_str()).collect();
+        assert!(text.iter().any(|line| line.contains("确认持械")), "{text:?}");
+        assert_eq!(card.heading, "警方发现目标");
+    }
+
+    /// 嫌疑人已经冲过路障，那张「路障 · 已部署」不能再挂着。
+    #[test]
+    fn a_suspect_through_the_roadblock_clears_the_roadblock_row() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"路障","stage":"arrived"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert!(status
+            .card(11.0)
+            .expect("card")
+            .fields
+            .iter()
+            .any(|field| field.value.contains("路障")));
+        let document = json!({
+            "category":"dispatch_central",
+            "metadata_status":"verified_event",
+            "confirmed":{
+                "utterance_en":"Suspect ran through the roadblock!",
+                "grammar_expansions":[{"native_rule_name":"dispatch: suspect runs through roadblock"}]
+            },
+            "ui_annotation": null
+        });
+        status.apply(report_of(&document), 14.0, 10.0);
+        let text: Vec<String> = status
+            .card(15.0)
+            .map(|card| card.fields.iter().map(|field| field.value.clone()).collect())
+            .unwrap_or_default();
+        assert!(!text.iter().any(|line| line.contains("路障")), "{text:?}");
+    }
+
 }
