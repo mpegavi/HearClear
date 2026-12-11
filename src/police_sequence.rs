@@ -49,6 +49,10 @@ pub struct Arrival {
 }
 
 /// A confirmed reference the caption layer should show.
+///
+/// `public` / `view` / `hashes` 与上游 `_process` 的返回字典同字段，当前只写不读；
+/// 留着是为了日志和排查时能直接对照上游输出。
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SeqMatch {
     pub public: String,
@@ -88,6 +92,9 @@ struct Params {
     candidate_votes: usize,
 }
 
+/// `variant` / `first` 同上游 `_hypothesis` 的字段，当前只写不读（判定用 `blocks`
+/// 与 `aligned`），保留以便对照上游日志。
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 struct Hyp {
     rid: i64,
@@ -149,6 +156,9 @@ impl Hyp {
     }
 }
 
+/// 判定证据的快照：`blocks` / `contrary` / `recall` / `spectrum` / `age` 参与打分
+/// 但结果行本身不再读它们，留着方便和上游 `_process` 的输出逐项比对。
+#[allow(dead_code)]
 #[derive(Clone, Default, Debug)]
 pub struct Row {
     pub ok: bool,
@@ -540,8 +550,10 @@ pub struct Sequence {
     params: Params,
     /// 参考峰（overlap）复核用的分析器；只用于 mode 2 的 `combined` 路径。
     analyzer: crate::fingerprint::Analyzer,
-    pub states: Vec<Hyp>,
-    pub followers: Vec<Hyp>,
+    // `Hyp` 是模块私有的判断单元；对外只暴露 `live()` / `counters`，
+    // 免得把私有类型漏进 crate 可见的 API（`private_interfaces`）。
+    states: Vec<Hyp>,
+    followers: Vec<Hyp>,
     emitted: Vec<(String, f64)>,
     pub counters: Counters,
     last_origin: f64,
@@ -1136,7 +1148,7 @@ mod tests {
                 .collect(),
             cap: 500,
         };
-        let mut sequence = Sequence::new(11025.0, 2);
+        let sequence = Sequence::new(11025.0, 2);
         let mut h = seeded_hyp(9, "REF9", 0.0);
         let mut counters = Counters::default();
         let (reference_pcm, by, pairs) = Sequence::gather(&mut source, 9).unwrap();
@@ -1188,7 +1200,7 @@ mod tests {
                 .collect(),
             cap: 500,
         };
-        let mut sequence = Sequence::new(11025.0, 2);
+        let sequence = Sequence::new(11025.0, 2);
         let mut h = seeded_hyp(9, "REF9", 0.0);
         let mut counters = Counters::default();
         let (reference_pcm, by, pairs) = Sequence::gather(&mut source, 9).unwrap();

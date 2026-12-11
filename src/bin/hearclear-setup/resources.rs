@@ -437,6 +437,9 @@ fn install_database(
     // The finished tree now lives at `installed`; the staging shell is no longer
     // needed, and a stale one would make the next run look resumable.
     stage.finish();
+    // 新版本已经装载并验证过，比它旧的目录只剩磁盘占用（一个资源包几个 GB）。
+    // 清不掉不算安装失败，下次更新还会再试。
+    let _ = prune_older(root, channel, version);
     Ok(RadioInstall::Installed)
 }
 

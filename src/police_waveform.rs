@@ -619,9 +619,8 @@ pub fn verify(query: &[f32], reference: &[f32], position: f64) -> Option<Verific
 /// `None` 表示这条短片段不成立；`Some` 表示它拿到了两段独立 PCM 的一致支持。
 #[derive(Debug, Clone, Copy)]
 pub struct ShortPair {
-    pub first_corr: f32,
+    /// 后半段（独立证据）在固定对齐上的相关。
     pub held_corr: f32,
-    pub coverage: f32,
     pub evidence_age: f64,
     pub position: f64,
 }
@@ -740,9 +739,7 @@ pub fn short_pair(
         (((q.len() as isize - origin - hold as isize - last_active as isize - 1) as f64) / sr)
             .max(0.0);
     Some(ShortPair {
-        first_corr: corrs[0] as f32,
         held_corr: corrs[1] as f32,
-        coverage: seen as f32 / n as f32,
         evidence_age,
         position: pos,
     })
@@ -909,8 +906,8 @@ mod tests {
         let position = (8000 - start) as f64 / RATE as f64;
         let pair = short_pair(&query, &reference, position, position, None)
             .expect("an aligned short reference should confirm");
-        assert!(pair.first_corr > 0.9, "first {}", pair.first_corr);
         assert!(pair.held_corr > 0.9, "held {}", pair.held_corr);
+        assert!(pair.evidence_age >= 0.0);
         assert!((pair.position - position).abs() < 0.03);
     }
 

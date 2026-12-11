@@ -233,6 +233,9 @@ impl Analyzer {
 /// Which peak extractor picks the query's landmarks, as upstream's
 /// `TargetOptions.extraction`. Only the query side changes: the reference
 /// hashes stay the ones a plain extraction produced.
+// 上游 `TargetOptions.extraction` 的完整枚举。本项目把查询侧固定成 `Combined`
+// （见 `radio::POLICE_EXTRACTION`），另外三种留着供对照与将来的开关使用。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Extraction {
     #[default]
@@ -244,6 +247,7 @@ pub enum Extraction {
 }
 
 impl Extraction {
+    #[allow(dead_code)]
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "raw" | "adaptive" => Self::Raw,

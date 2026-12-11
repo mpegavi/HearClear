@@ -11,20 +11,16 @@ use std::{
     sync::Mutex,
 };
 use windows_sys::Win32::{
-    Foundation::{BOOL, HWND, LPARAM, POINT, RECT},
-    Graphics::Gdi::{
-        ClientToScreen, CreateFontW, DeleteObject, GetStockObject, HGDIOBJ, HFONT,
-        DEFAULT_GUI_FONT,
-    },
+    Foundation::{BOOL, HWND, LPARAM},
+    Graphics::Gdi::{CreateFontW, DeleteObject, GetStockObject, HGDIOBJ, HFONT, DEFAULT_GUI_FONT},
     UI::{
         HiDpi::{
             GetDpiForSystem, SetProcessDpiAwarenessContext,
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         },
         WindowsAndMessaging::{
-            EnumChildWindows, GetParent, GetWindowRect, MoveWindow, SendMessageW,
-            SystemParametersInfoW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, WM_SETFONT,
-            WNDENUMPROC,
+            EnumChildWindows, GetParent, MoveWindow, SendMessageW, SystemParametersInfoW,
+            NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, WM_SETFONT,
         },
     },
 };
@@ -53,11 +49,6 @@ pub fn init() {
 /// 当前 DPI。
 pub fn dpi() -> i32 {
     DPI.load(Ordering::Relaxed)
-}
-
-/// 当前缩放倍率（1.0 表示 96 DPI）。
-pub fn factor() -> f64 {
-    f64::from(dpi()) / f64::from(BASE_DPI)
 }
 
 /// 设计稿像素换算成屏幕像素。
@@ -97,10 +88,6 @@ pub fn scale_size([width, height]: [i32; 2]) -> [i32; 2] {
     [scale(width).max(1), scale(height).max(1)]
 }
 
-/// 换算一个点（设计稿像素）。
-pub fn scale_point([x, y]: [i32; 2]) -> [i32; 2] {
-    [scale(x), scale(y)]
-}
 /// 更新 DPI，并按新密度重建界面字体。
 pub fn set_dpi(dpi: i32) {
     let dpi = dpi.max(BASE_DPI);
@@ -166,52 +153,6 @@ pub fn apply_layout(parent: HWND) {
     }
 }
 
-/// DPI 变化后按倍率重排所有直接子窗口。
-pub fn rescale_children(parent: HWND, factor: f64) {
-    let mut collector = Collector {
-        parent,
-        items: Vec::new(),
-    };
-    unsafe {
-        let context = &mut collector as *mut Collector as LPARAM;
-        EnumChildWindows(parent, Some(collect_proc), context);
-    }
-    for (hwnd, rect) in collector.items {
-        let x = (f64::from(rect.left) * factor).round() as i32;
-        let y = (f64::from(rect.top) * factor).round() as i32;
-        let width = ((f64::from(rect.right - rect.left) * factor).round() as i32).max(1);
-        let height = ((f64::from(rect.bottom - rect.top) * factor).round() as i32).max(1);
-        unsafe { MoveWindow(hwnd, x, y, width, height, 1) };
-    }
-}
-
-struct Collector {
-    parent: HWND,
-    items: Vec<(HWND, RECT)>,
-}
-
-unsafe extern "system" fn collect_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let collector = unsafe { &mut *(lparam as *mut Collector) };
-    if unsafe { GetParent(hwnd) } != collector.parent {
-        return 1;
-    }
-    let mut rect: RECT = unsafe { zeroed() };
-    if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
-        // 子窗口的位置要相对父窗口的客户区，先拿到客户区原点的屏幕坐标。
-        let mut origin = POINT { x: 0, y: 0 };
-        unsafe { ClientToScreen(collector.parent, &mut origin) };
-        collector.items.push((
-            hwnd,
-            RECT {
-                left: rect.left - origin.x,
-                top: rect.top - origin.y,
-                right: rect.right - origin.x,
-                bottom: rect.bottom - origin.y,
-            },
-        ));
-    }
-    1
-}
 
 unsafe extern "system" fn apply_font_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     apply_font(hwnd);

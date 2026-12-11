@@ -4668,6 +4668,11 @@ impl Radio {
                 detector.reset();
             }
             police.early.clear();
+            // 序列里的假设、跟随者与「已发布到哪里」都绑在上一段音频上，
+            // 采集重开之后它们全是过期结论。
+            if let Some(sequence) = &mut police.sequence {
+                sequence.reset();
+            }
         }
     }
 }
@@ -5871,6 +5876,7 @@ impl Stream {
         self.radio.police.as_ref()?.status.card(now)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))] // 由 Windows 运行时的字幕上屏回调调用
     pub(crate) fn note_visible_police(&mut self, ids: &[String], now: f64) {
         if let Some(police) = &mut self.radio.police {
             police.status.note_visible_audio(ids, now);

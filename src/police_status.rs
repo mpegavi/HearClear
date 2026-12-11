@@ -20,6 +20,7 @@ const FOLLOWUP_LIFE: f64 = 5.0;
 /// so a routine "helicopter unavailable" cannot hide a person on the ground.
 const OFFICER_ALERT_PRIORITY: f64 = 6.5;
 const SUPPORT_LIFE: f64 = 20.0;
+#[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
 const SUPPORT_TAIL: f64 = 5.0;
 const ACTIVITY_LIFE: f64 = 7.0;
 const VISUAL_STALE_AFTER: f64 = 30.0;
@@ -88,6 +89,7 @@ pub struct CardField {
 
 impl Card {
     /// Seconds on the clock are not a new fact. Paging stays on the same card.
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
     pub(crate) fn same_facts(&self, other: &Self) -> bool {
         self.heading == other.heading
             && self.fields.len() == other.fields.len()
@@ -1643,6 +1645,7 @@ impl Status {
         true
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
     pub fn set_wanted_stars(&mut self, stars: Option<u8>) {
         self.wanted_stars = stars.filter(|level| *level <= 6);
     }
@@ -1717,6 +1720,7 @@ impl Status {
     }
 
     /// The matching police subtitle is still on screen. Its support line stays at least five seconds after this moment.
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
     pub(crate) fn note_visible_audio(&mut self, ids: &[String], now: f64) {
         for (key, field) in &self.facts.fields {
             if key.target != "deployment"
@@ -3328,6 +3332,7 @@ fn alert_text<'a>(value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
 }
 
 /// 警频字幕开头的说话人。空中单位和军方要单独写，不能因为带有 air 或 unit 就被收成别的角色。
+#[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时的字幕头会用到
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SpeakerKind {
     Dispatch,
@@ -3339,6 +3344,7 @@ pub(crate) enum SpeakerKind {
     Other,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
 pub(crate) fn speaker_kind(speaker: &str) -> SpeakerKind {
     let speaker = speaker.trim();
     let role = speaker.to_ascii_lowercase();
