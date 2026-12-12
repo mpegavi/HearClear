@@ -124,6 +124,7 @@ struct SetupWindow {
     next_status: Instant,
     language: String,
     download_controls: [HWND; 12],
+    channel_groups: [HWND; 2],
     download_hint: HWND,
     download_selection: HWND,
     refresh_releases: HWND,
@@ -294,13 +295,15 @@ impl SetupWindow {
             "显示设置即时生效。更换目录或数据库语言后重启游戏。",
         )?;
 
-        group([20, 54, 521, 250], "频道")?;
-        group([20, 312, 521, 102], "其他显示选项")?;
-        let channel_hint = text([34, 62, 493, 38], CHANNEL_HINT)?;
-        let default_display_heading = text([34, 100, 110, 22], "默认开启")?;
-        let channel_hotkey_heading = text([149, 100, 128, 22], "切换快捷键")?;
-        let channel_status_heading = text([288, 100, 103, 22], "资源状态")?;
-        let channel_live_heading = text([396, 100, 120, 22], "游戏内状态")?;
+        let channel_groups = [
+            group([20, 48, 521, 258], "频道")?,
+            group([20, 314, 521, 126], "其他显示选项")?,
+        ];
+        let channel_hint = text([34, 70, 493, 34], CHANNEL_HINT)?;
+        let default_display_heading = text([34, 112, 110, 22], "默认开启")?;
+        let channel_hotkey_heading = text([149, 112, 128, 22], "切换快捷键")?;
+        let channel_status_heading = text([288, 112, 103, 22], "资源状态")?;
+        let channel_live_heading = text([396, 112, 120, 22], "游戏内状态")?;
         let checkbox = |bounds, title: &str, value| -> Result<HWND> {
             let handle = control(
                 hwnd,
@@ -320,7 +323,7 @@ impl SetupWindow {
         let mut channel_live = [0; 4];
         let shortcuts = settings.channel_hotkeys();
         for (i, channel) in Channel::ALL.into_iter().enumerate() {
-            let y = 127 + 44 * i as i32;
+            let y = 141 + 44 * i as i32;
             channel_checks[i] = checkbox(
                 [34, y, 110, 28],
                 CHANNEL_NAMES[i],
@@ -332,20 +335,20 @@ impl SetupWindow {
             channel_live[i] = text([396, y + 4, 120, 22], "")?;
         }
         let steady_lyrics = checkbox(
-            [34, 314, 493, 28],
+            [34, 336, 493, 28],
             "减少歌词动态效果（换句时直接切换）",
             settings.steady_lyrics,
         )?;
         let media_stereo_filter = checkbox(
-            [34, 348, 493, 28],
+            [34, 370, 493, 28],
             "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
-        let npc_mode_hint = text([34, 382, 124, 22], "路人对白模式")?;
+        let npc_mode_hint = text([34, 404, 110, 22], "路人对白模式")?;
         let npc_mode = preferences::dropdown(
             hwnd,
             module,
-            [149, 378, 377, 120],
+            [149, 400, 377, 120],
             &[
                 "补全下一句（听不清时按对白目录补）",
                 "只显示有音频依据的句子（可能漏句）",
@@ -423,6 +426,7 @@ impl SetupWindow {
             channel_labels: [None; 4],
             channel_live_labels: [""; 4],
             channel_note: CHANNEL_HINT.into(),
+            channel_groups,
             channel_labels_and_hint: [
                 channel_hint,
                 default_display_heading,
@@ -536,6 +540,7 @@ impl SetupWindow {
             .chain(self.channel_hotkeys)
             .chain(self.channel_status)
             .chain(self.channel_live)
+            .chain(self.channel_groups)
             .chain(self.channel_labels_and_hint)
             .chain([
                 self.steady_lyrics,

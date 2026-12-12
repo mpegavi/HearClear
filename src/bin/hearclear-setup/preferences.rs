@@ -736,18 +736,18 @@ impl AppearancePage {
             module,
             controls: Vec::new(),
         };
-        form.group([20, 54, 521, 251], "区域外观")?;
+        form.group([20, 51, 521, 251], "区域外观")?;
         form.group([20, 312, 521, 96], "警频与警情卡的小字")?;
         form.label([34, 93, 70, 22], "区域")?;
-        form.label([110, 71, 190, 22], "前缀／分组标题")?;
-        form.label([300, 71, 226, 22], "正文")?;
+        form.label([110, 71, 210, 22], "前缀／分组标题")?;
+        form.label([320, 71, 207, 22], "正文")?;
         let columns = [
-            [110, 56],
-            [196, 46],
-            [248, 46],
-            [300, 56],
-            [386, 46],
-            [438, 54],
+            [110, 60],
+            [200, 54],
+            [260, 54],
+            [320, 60],
+            [410, 54],
+            [470, 57],
         ];
         for (column, title) in
             columns
@@ -766,8 +766,8 @@ impl AppearancePage {
             for (field, [x, width]) in row.iter_mut().zip(columns) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
-            form.button([168, y, 22, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
-            form.button([358, y, 22, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
+            form.button([172, y, 22, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
+            form.button([382, y, 22, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
         }
         form.label([34, 344, 106, 22], "警频原文字号")?;
         form.label([236, 344, 130, 22], "警情卡计时字号")?;
