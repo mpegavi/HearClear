@@ -22,7 +22,6 @@ const OFFICER_ALERT_PRIORITY: f64 = 6.5;
 const SUPPORT_LIFE: f64 = 20.0;
 #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
 const SUPPORT_TAIL: f64 = 5.0;
-const ACTIVITY_LIFE: f64 = 7.0;
 const VISUAL_STALE_AFTER: f64 = 30.0;
 const FACT_HISTORY: f64 = 90.0;
 const REPORT_LIMIT: usize = 128;
@@ -1889,7 +1888,10 @@ impl Status {
             .or_else(|| {
                 let (onset, time) = self.last_activity?;
                 let after_end = self.facts.terminal.is_none_or(|(_, end)| onset > end);
-                (after_end && now - time < ACTIVITY_LIFE).then(|| Card::new("收到警频通报", None))
+                // 卡片不再按「无更新寿命」消失：这一条警频之后没有新事实时，
+                // 保留「收到警频通报」并让时间列继续走，直到下一条警频到来。
+                // 收起之后玩家再想确认「刚才警频说了什么」已经没地方看了。
+                (after_end).then(|| Card::new("收到警频通报", Some(age_seconds(now, time))))
             })
     }
 }
@@ -1905,6 +1907,41 @@ impl Intelligence {
             .filter(|(key, _)| key.target == "visual")
             .max_by(|(_, left), (_, right)| left.observed_at.total_cmp(&right.observed_at))
             .is_some_and(|(_, field)| field.value("state") == "lost")
+    }
+
+    /// 已经收口的部署行（`support_line_open` 为 false）。
+    ///
+    /// 它们只在「卡上别的内容都收完了」时被取出来顶住空卡片：内容照旧带
+    /// 年龄，视觉上比新鲜事实暗，玩家一眼能看出这是之前派的。
+    fn closed_support_fields(&self, now: f64, holds: &BTreeMap<String, f64>) -> Vec<CardField> {
+        let mut fields: Vec<(CardField, i64)> = self
+            .fields
+            .iter()
+            .filter(|(key, _)| key.target == "deployment")
+            .filter(|(key, field)| !support_line_open(key, field, now, holds))
+            .filter_map(|(key, field)| {
+                let value = field_text(key, &field.values)?;
+                let priority = match field.value("stage") {
+                    "on_scene" | "deployed" | "set" | "arrived" => 0,
+                    "en_route" | "responding" | "arriving" | "deploying" => 1,
+                    "requested" | "ordered" | "authorized" | "dispatched" | "expected" => 2,
+                    _ => 3,
+                };
+                Some((
+                    CardField {
+                        kind: CardFieldKind::Support,
+                        value,
+                        age: Some(age_seconds(now, field.observed_at)),
+                        subject: None,
+                        observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
+                        reported: field.value("actionPhase") == "reported",
+                    },
+                    priority,
+                ))
+            })
+            .collect();
+        fields.sort_by_key(|(field, priority)| (field.kind as u8, *priority, field.age));
+        fields.into_iter().map(|(field, _)| field).collect()
     }
 
     fn ending(&self, now: f64) -> Option<Card> {
@@ -2915,7 +2952,14 @@ impl Intelligence {
             })
             .collect();
         fields.sort_by_key(|(field, priority)| (field.kind as u8, *priority, field.age));
-        let fields: Vec<_> = fields.into_iter().map(|(field, _)| field).collect();
+        let mut fields: Vec<_> = fields.into_iter().map(|(field, _)| field).collect();
+        if fields.is_empty() {
+            // 部署行按 SUPPORT_LIFE 收口（上游：派完就算过去）。但如果卡上
+            // 最后剩下的只有这些收口的部署行，整张卡就会空掉、面板淡出——
+            // 玩家刚要确认「刚才派了谁」已经没地方看了。所以收口后的部署行
+            // 仍然留在卡上：年龄与亮度照旧显示它已经过去，卡片却不会自己消失。
+            fields = self.closed_support_fields(now, support_until);
+        }
         if let Some(heading) = search_heading {
             return Some(
                 Card::new(heading.text, Some(age_seconds(now, heading.observed_at)))
@@ -2928,7 +2972,11 @@ impl Intelligence {
         Some(
             Card::new(
                 phase.map_or_else(|| "警情动态".into(), |(_, _, text)| text.clone()),
-                phase.map(|(_, field, _)| age_seconds(now, field.observed_at)),
+                phase
+                    .map(|(_, field, _)| age_seconds(now, field.observed_at))
+                    // 没有阶段行时（只剩收口的部署行），卡头的时间取最新一条
+                    // 事实的年龄：卡头不再是「不知道多久以前」，而是跟着内容走。
+                    .or_else(|| fields.iter().filter_map(|field| field.age).min()),
             )
             .with_fields(fields),
         )
@@ -6827,12 +6875,46 @@ mod tests {
         assert!(card.fields.is_empty());
     }
 
+    /// 部署行按 SUPPORT_LIFE 收口，但整张卡不能跟着空掉。
+    #[test]
+    fn a_card_with_only_a_deployment_row_stays_on_screen_and_keeps_its_clock() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"空中一号","stage":"returning"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let fresh = status
+            .card(12.0)
+            .expect("the deployment row is on the card");
+        assert_eq!(fresh.fields.len(), 1);
+        assert_eq!(fresh.fields[0].kind, CardFieldKind::Support);
+        assert_eq!(fresh.fields[0].age, Some(0));
+        // 收口之后行还在：内容不变，时间列继续走。
+        let later = status
+            .card(50.0)
+            .expect("the card does not vanish with the deployment row");
+        assert_eq!(later.fields.len(), 1);
+        assert_eq!(later.fields[0].kind, CardFieldKind::Support);
+        assert_eq!(later.fields[0].age, Some(40));
+        // 没有阶段行时卡头是通用总结，它的时间取最新一条事实。
+        assert_eq!(later.heading, "警情动态");
+        assert_eq!(later.heading_age, Some(40));
+    }
+
     #[test]
     fn generic_audio_does_not_extend_pursuit_or_reopen_a_completed_card() -> Result<()> {
         let mut status = Status::default();
         status.observe(None, "unknown-report", 1.0, 1.2, || unreachable!())?;
         assert_eq!(status.card(1.2).unwrap().heading, "收到警频通报");
-        assert!(status.card(12.0).is_none());
+        // 卡片不再按无更新寿命消失：它留在屏上，内容按时间变化（时间列继续走）。
+        let stale = status
+            .card(12.0)
+            .expect("the card stays on screen until the next police line");
+        assert_eq!(stale.heading, "收到警频通报");
+        assert_eq!(stale.heading_age, Some(10));
 
         status.set_idle_seconds(12);
         status.apply(
