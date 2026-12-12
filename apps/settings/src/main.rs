@@ -171,6 +171,34 @@ impl App {
 
 // ─────────────────────────── 根组件 ───────────────────────────
 
+/// 侧栏图标：内联 SVG，跟着链接色走，不额外引一套图标字体。
+fn page_icon(page: Page) -> &'static str {
+    match page {
+        Page::General => {
+            r#"<svg viewBox="0 0 24 24"><path d="M4 7h8M16 7h4M4 12h4M12 12h8M4 17h12M20 17h0"/><circle cx="14" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg>"#
+        }
+        Page::Channels => r#"<svg viewBox="0 0 24 24"><path d="M5 20V11M12 20V4M19 20V14"/></svg>"#,
+        Page::Layout => {
+            r#"<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg>"#
+        }
+        Page::Fonts => {
+            r#"<svg viewBox="0 0 24 24"><path d="M4 19l6-14 6 14M7 14h6"/><path d="M17 19h4"/></svg>"#
+        }
+        Page::Colors => {
+            r#"<svg viewBox="0 0 24 24"><path d="M12 3l5 6a6.4 6.4 0 1 1-10 0z"/></svg>"#
+        }
+        Page::Police => {
+            r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.5"/><path d="M7.2 7.2a7 7 0 0 0 0 9.6M16.8 7.2a7 7 0 0 1 0 9.6"/></svg>"#
+        }
+        Page::Downloads => {
+            r#"<svg viewBox="0 0 24 24"><path d="M12 4v10M8 11l4 4 4-4M4 19h16"/></svg>"#
+        }
+        Page::About => {
+            r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.4v.6"/></svg>"#
+        }
+    }
+}
+
 /// 截图与排错用：`HEARCLEAR_SETTINGS_PAGE=downloads` 可以直接开在某一页。
 fn initial_page() -> Page {
     let Ok(wanted) = std::env::var("HEARCLEAR_SETTINGS_PAGE") else {
@@ -181,6 +209,15 @@ fn initial_page() -> Page {
         .flat_map(|(_, pages)| pages.iter().copied())
         .find(|page| page.slug() == wanted.trim())
         .unwrap_or(Page::General)
+}
+
+/// 随包带的窄体字：标题、数字、卡片小标题都用它，系统字体只兜底。
+fn font_face_css() -> String {
+    format!(
+        "@font-face{{font-family:'HCRoboto';font-weight:400;font-display:swap;src:url('{}') format('truetype')}}\n@font-face{{font-family:'HCRoboto';font-weight:500;font-display:swap;src:url('{}') format('truetype')}}",
+        asset!("/assets/fonts/RobotoCondensed-Regular.ttf"),
+        asset!("/assets/fonts/RobotoCondensed-Medium.ttf"),
+    )
 }
 
 #[component]
@@ -200,7 +237,7 @@ fn SettingsApp() -> Element {
 
     rsx! {
         document::Title { "HearClear 设置" }
-        style { dangerous_inner_html: "{CSS}" }
+        style { dangerous_inner_html: "{font_face_css()}{CSS}" }
         div { class: "window",
             div { class: "titlebar",
                 div { class: "tb-mark", "HC" }
@@ -220,7 +257,7 @@ fn SettingsApp() -> Element {
                                     let mut page = app.page;
                                     page.set(item);
                                 },
-                                span { class: "dot" }
+                                span { class: "ico", dangerous_inner_html: page_icon(item) }
                                 "{item.title()}"
                             }
                         }
