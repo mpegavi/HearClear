@@ -752,7 +752,7 @@ impl AppearancePage {
         for (column, title) in
             columns
                 .iter()
-                .zip(["颜色", "不透明度", "大小", "颜色", "不透明度", "字号"])
+                .zip(["颜色", "不透明度", "字号", "颜色", "不透明度", "字号"])
         {
             form.label([column[0], 93, column[1] + 10, 22], title)?;
         }
@@ -779,7 +779,7 @@ impl AppearancePage {
         let heading = form.edit([156, 372, 60, 24], "")?;
         form.label(
             [222, 376, 304, 22],
-            "留空按正文 × 8/7 自动排；段名用「前缀」列大小。",
+            "留空按正文 × 8/7 自动排；段名用「前缀」列字号。",
         )?;
         form.label(
             [34, 418, 493, 23],
@@ -1214,6 +1214,30 @@ fn entered(control: HWND) -> String {
     let written = unsafe { GetWindowTextW(control, buffer.as_mut_ptr(), buffer.len() as i32) }
         .max(0) as usize;
     String::from_utf16_lossy(&buffer[..written])
+}
+
+/// 选一个程序更新包（CI 打出来的 `HearClear-vX-windows-x64.zip`）。
+pub(super) fn select_update_package(owner: HWND) -> Result<Option<PathBuf>> {
+    let mut file = [0u16; 32_768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: w!("HearClear 更新包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0"),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: w!("选择 HearClear 更新包"),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..unsafe { zeroed() }
+    };
+    if unsafe { GetOpenFileNameW(&mut dialog) } != 0 {
+        return Ok(Some(path_from_buffer(&file)));
+    }
+    let error = unsafe { CommDlgExtendedError() };
+    if error == 0 {
+        Ok(None)
+    } else {
+        Err(format!("无法打开文件选择窗口（{error:#x}）。").into())
+    }
 }
 
 fn select_layout(owner: HWND) -> Result<Option<PathBuf>> {

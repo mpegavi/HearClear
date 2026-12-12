@@ -667,6 +667,82 @@ fn unpack_upgrade(archive: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()
     Ok(())
 }
 
+/// 替换脚本：等 `HearClear-Setup.exe` 退出后覆盖文件、重启、清理自己。
+///
+/// 单列出来是为了能在非 Windows 上测——里面全是 cmd 语法，写错一次就得等
+/// 一次 Windows 构建才发现。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn update_script(stage: &Path, exe_dir: &Path) -> String {
+    format!(
+        "@echo off\r\nsetlocal\r\nset /a tries=0\r\n:wait\r\ntasklist /FI \"IMAGENAME eq HearClear-Setup.exe\" 2>nul | find /I \"HearClear-Setup.exe\" >nul\r\nif errorlevel 1 goto apply\r\nset /a tries+=1\r\nif %tries% GEQ 600 goto giveup\r\ntimeout /t 1 /nobreak >nul\r\ngoto wait\r\n:apply\r\nxcopy /Y /E /I \"{stage}\\*\" \"{exe}\" >nul\r\nstart \"\" \"{exe}\\HearClear-Setup.exe\"\r\nrmdir /S /Q \"{stage}\"\r\ndel \"%~f0\"\r\n:giveup\r\ndel \"%~f0\"\r\n",
+        stage = stage.display(),
+        exe = exe_dir.display()
+    )
+}
+
+/// 应用更新包时要换掉的文件（按文件名匹配，允许包内有顶层目录）。
+#[cfg(windows)]
+const APP_UPDATE_FILES: [&str; 5] = [
+    "HearClear-Setup.exe",
+    "HearClear.dll",
+    "hearclear.example.json",
+    "README.md",
+    "LICENSE",
+];
+
+/// 把一个程序更新包展开到 `<exe 目录>/.hearclear-update/`，并写一个等待本进程
+/// 退出后替换文件、重新启动的 `apply-hearclear-update.cmd`。
+///
+/// 正在运行的 exe/dll 不能就地覆盖，所以真正的替换发生在窗口关闭之后：
+/// 脚本轮询 `HearClear-Setup.exe` 是否还在，退出后 `xcopy` 覆盖、重启、清理。
+#[cfg(windows)]
+pub fn stage_app_update(
+    zip: &Path,
+    exe_dir: &Path,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+) -> Result<usize> {
+    let stage = exe_dir.join(".hearclear-update");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage)?;
+    let mut archive = ZipArchive::new(File::open(zip)?)?;
+    let mut written = 0usize;
+    for index in 0..archive.len() {
+        check_cancel(cancel)?;
+        let mut entry = archive.by_index(index)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        let text = name.to_string_lossy().replace('\\', "/");
+        let base = text.rsplit('/').next().unwrap_or("");
+        if !APP_UPDATE_FILES.contains(&base) && !text.starts_with("HearClear-fonts/") {
+            continue;
+        }
+        let target = stage.join(&text);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut output = File::create(&target)?;
+        resource_prepare::copy_cancelled(&mut entry, &mut output, cancel)?;
+        written += 1;
+        status(format!("正在准备 {base}…"));
+    }
+    if written == 0 {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(
+            "这个 zip 里没有 HearClear 的程序文件（需要 HearClear-Setup.exe / HearClear.dll）。"
+                .into(),
+        );
+    }
+    let script = exe_dir.join("apply-hearclear-update.cmd");
+    let body = update_script(&stage, exe_dir);
+    fs::write(&script, body)?;
+    Ok(written)
+}
+
 fn prune_older(root: &Path, channel: Channel, installed: DatabaseVersion) -> Result<()> {
     let parent = hearclear::database_version::managed_path(root, channel);
     let entries = match fs::read_dir(&parent) {
@@ -1146,6 +1222,7 @@ mod tests {
     use super::{upgrade_applied, upgrade_state, UpgradeState};
     use hearclear::database_version::DatabaseVersion;
     use hearclear::release_catalog::{date_of, is_upgrade_asset, upgrade_is_fresher};
+    use std::path::Path;
 
     fn v(text: &str) -> DatabaseVersion {
         text.parse().unwrap()
@@ -1184,6 +1261,28 @@ mod tests {
             upgrade_state(None, Some(v("2026.12.8"))),
             UpgradeState::Available
         );
+    }
+
+    /// 替换脚本必须是「等进程退出 → 覆盖 → 重启 → 清自己」，且路径都带引号。
+    #[test]
+    fn the_update_script_waits_then_replaces_and_restarts() {
+        let script = super::update_script(
+            Path::new("C:\\App\\.hearclear-update"),
+            Path::new("C:\\App"),
+        );
+        assert!(script.starts_with("@echo off\r\n"), "要以 @echo off 开头");
+        assert!(script.contains("tasklist /FI"), "要查进程还在不在");
+        assert!(script.contains("goto apply"), "退出后跳到覆盖");
+        assert!(script.contains("GEQ 600"), "轮询要有上限");
+        assert!(
+            script.contains("xcopy /Y /E /I \"C:\\App\\.hearclear-update\\*\" \"C:\\App\""),
+            "覆盖命令的源和目标都要带引号：{script}"
+        );
+        assert!(
+            script.contains("start \"\" \"C:\\App\\HearClear-Setup.exe\""),
+            "要重启"
+        );
+        assert!(script.contains("del \"%~f0\""), "跑完删自己");
     }
 
     /// 标记文件里放的就是那个版本号。

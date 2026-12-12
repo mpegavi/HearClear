@@ -6,7 +6,7 @@ use super::{
     ui,
 };
 use hearclear::{
-    database_version::{installed_version, DatabaseVersion},
+    database_version::{installed_version, DatabaseVersion, BUNDLED_VERSION},
     radio::Channel,
     runtime_status::{ChannelStatus, Report},
     Channels, NpcMode, Result, Settings,
@@ -53,6 +53,9 @@ const POSITION_TAB: usize = 107;
 const RESET_POSITIONS: usize = 108;
 const APPEARANCE_TAB: usize = 109;
 const POLICE_TAB: usize = 110;
+/// 「关于」页（105 是这一组里唯一空着的编号）。
+const ABOUT_TAB: usize = 105;
+const ABOUT_UPDATE: usize = 111;
 /// 资源库复选框的控件 ID 起点。必须避开 100–119（标签页、关闭、下载等）。
 const PACK_BASE: usize = 120;
 /// 增量更新包那一行（`PACK_BASE + 4`，避开 100–119）。
@@ -85,6 +88,7 @@ enum Page {
     Position,
     Channels,
     Downloads,
+    About,
 }
 
 struct SetupWindow {
@@ -107,6 +111,8 @@ struct SetupWindow {
     apply: HWND,
     subtitles_tab: HWND,
     downloads_tab: HWND,
+    about_tab: HWND,
+    about_controls: [HWND; 6],
     channels_tab: HWND,
     page: Page,
     channel_checks: [HWND; 4],
@@ -272,13 +278,46 @@ impl SetupWindow {
                 content,
             )
         };
-        let subtitles_tab = tab([20, 17, 62, 29], SUBTITLES_TAB, "通用")?;
-        let channels_tab = tab([86, 17, 72, 29], CHANNELS_TAB, "频道状态")?;
-        let styles_tab = tab([162, 17, 74, 29], STYLES_TAB, "字体与同步")?;
-        let appearance_tab = tab([240, 17, 74, 29], APPEARANCE_TAB, "配色与字号")?;
-        let police_tab = tab([318, 17, 78, 29], POLICE_TAB, "警频与警情")?;
-        let position_tab = tab([400, 17, 69, 29], POSITION_TAB, "位置预览")?;
-        let downloads_tab = tab([473, 17, 69, 29], DOWNLOADS_TAB, "资源下载")?;
+        // 八个页签平分第一行（580 宽的客户区，右侧留一点余量）。
+        let subtitles_tab = tab([20, 17, 52, 29], SUBTITLES_TAB, "通用")?;
+        let channels_tab = tab([76, 17, 64, 29], CHANNELS_TAB, "频道状态")?;
+        let styles_tab = tab([144, 17, 66, 29], STYLES_TAB, "字体与同步")?;
+        let appearance_tab = tab([214, 17, 66, 29], APPEARANCE_TAB, "配色与字号")?;
+        let police_tab = tab([284, 17, 72, 29], POLICE_TAB, "警频与警情")?;
+        let position_tab = tab([360, 17, 62, 29], POSITION_TAB, "位置预览")?;
+        let downloads_tab = tab([426, 17, 62, 29], DOWNLOADS_TAB, "资源下载")?;
+        let about_tab = tab([492, 17, 44, 29], ABOUT_TAB, "关于")?;
+        let about_name = text([20, 62, 521, 24], "HearClear")?;
+        let about_version = text(
+            [20, 90, 521, 22],
+            &format!(
+                "版本 {}（Windows x64）　内置语音库 {BUNDLED_VERSION}",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )?;
+        let about_body = text(
+            [20, 122, 521, 210],
+            "它把游戏里的对白、歌词与电台、NPC 语音、警频播报实时识别成字幕显示在屏幕上；\
+警频还可以附一张警情卡（追捕 / 区域警戒 / 目标特征 / 载具），并同时上屏两条。\n\n\
+语音指纹库来自 Veyra-LocalizationPlus，在「资源下载」页安装与更新；\
+程序本身的更新，用本页下方的更新包按钮安装。",
+        )?;
+        let about_links = text(
+            [20, 344, 521, 88],
+            "仓库：github.com/mpegavi/HearClear\n\
+许可：见随附 LICENSE、THIRD_PARTY.md 与 licenses/ 目录。\n\
+警频数据：© Veyra-LocalizationPlus 各贡献者。",
+        )?;
+        let about_update = button([20, 440, 140, 28], ABOUT_UPDATE, "用更新包更新…")?;
+        let about_status = text([170, 438, 371, 46], "")?;
+        let about_controls = [
+            about_name,
+            about_version,
+            about_body,
+            about_links,
+            about_update,
+            about_status,
+        ];
         let styles = StylesPage::create(hwnd, module, settings, &directory)?;
         let appearance = AppearancePage::create(hwnd, module, settings, &directory)?;
         let police = PolicePage::create(hwnd, module, &settings.subtitle_styles)?;
@@ -417,6 +456,8 @@ impl SetupWindow {
             apply,
             subtitles_tab,
             downloads_tab,
+            about_tab,
+            about_controls,
             channels_tab,
             page: Page::Preferences,
             channel_checks,
@@ -485,6 +526,7 @@ impl SetupWindow {
         preferences::set_checked(self.subtitles_tab, page == Page::Preferences);
         preferences::set_checked(self.channels_tab, page == Page::Channels);
         preferences::set_checked(self.downloads_tab, page == Page::Downloads);
+        preferences::set_checked(self.about_tab, page == Page::About);
         self.preferences.show(page == Page::Preferences);
         preferences::set_checked(self.styles_tab, page == Page::Styles);
         self.styles.show(page == Page::Styles);
@@ -534,6 +576,9 @@ impl SetupWindow {
         for hwnd in self.download_controls {
             show(hwnd, page == Page::Downloads);
         }
+        for hwnd in self.about_controls {
+            show(hwnd, page == Page::About);
+        }
         for hwnd in self
             .channel_checks
             .into_iter()
@@ -552,7 +597,8 @@ impl SetupWindow {
             show(hwnd, page == Page::Channels);
         }
         for hwnd in [self.apply, self.preferences_status] {
-            show(hwnd, page != Page::Downloads);
+            // 保存/取消对「资源下载」和「关于」两页没有意义。
+            show(hwnd, page != Page::Downloads && page != Page::About);
         }
         if page == Page::Channels {
             self.refresh_channels();
@@ -565,6 +611,43 @@ impl SetupWindow {
             } else {
                 self.refresh_download_options();
             }
+        }
+    }
+
+    /// 「关于」页的更新按钮：选一个更新包，展开到 exe 目录旁边，写替换脚本。
+    /// 正在运行的 exe/dll 不能就地覆盖，所以真正的替换在窗口关闭后由脚本完成。
+    fn install_app_update(&mut self, hwnd: HWND) {
+        let zip = match preferences::select_update_package(hwnd) {
+            Ok(Some(zip)) => zip,
+            Ok(None) => return,
+            Err(error) => {
+                set_text(self.about_controls[5], &format!("{error}"));
+                return;
+            }
+        };
+        let exe_dir = match std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+        {
+            Some(dir) => dir,
+            None => {
+                set_text(self.about_controls[5], "找不到程序所在目录。");
+                return;
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        match resources::stage_app_update(&zip, &exe_dir, &cancel, &|_| {}) {
+            Ok(count) => {
+                let _ = std::process::Command::new("cmd")
+                    .current_dir(&exe_dir)
+                    .args(["/C", "start", "", "apply-hearclear-update.cmd"])
+                    .spawn();
+                set_text(
+                    self.about_controls[5],
+                    &format!("更新包已展开（{count} 个文件）。关闭本窗口后会自动替换并重新启动。"),
+                );
+            }
+            Err(error) => set_text(self.about_controls[5], &format!("{error}")),
         }
     }
 
@@ -1301,6 +1384,8 @@ unsafe extern "system" fn window_proc(
                         (RESET_POSITIONS, BN_CLICKED) => state.preview.reset(),
                         (CHANNELS_TAB, BN_CLICKED) => state.show_page(Page::Channels),
                         (DOWNLOADS_TAB, BN_CLICKED) => state.show_page(Page::Downloads),
+                        (ABOUT_TAB, BN_CLICKED) => state.show_page(Page::About),
+                        (ABOUT_UPDATE, BN_CLICKED) => state.install_app_update(hwnd),
                         (preferences::SAVE, BN_CLICKED) => state.save(),
                         (preferences::USE_LAYOUT, BN_CLICKED) => {
                             state.preferences.refresh_layout(&state.directory)
