@@ -488,3 +488,123 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 4px; }
 
 .cols-tune { grid-template-columns: minmax(0,1fr) 110px 110px 90px; }
 .cols-tune .check { justify-content: center; }
+
+/* ─────────────────────── 位置预览的画布 ───────────────────────
+   画布画的是 1920×1080 的缩略：底纹是 40 px 网格，虚线框是「安全区」（内缩 5%），
+   十字是画面中线。拖动和缩放的判定都在 main.rs，这里只管手感。 */
+.stage {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background-color: #0a0908;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, .022) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, .022) 1px, transparent 1px);
+  background-size: 40px 40px, 40px 40px;
+  user-select: none;
+  touch-action: none;
+}
+.stage-safe {
+  position: absolute;
+  inset: 5%;
+  border: 1px dashed rgba(255, 255, 255, .07);
+  border-radius: 4px;
+  pointer-events: none;
+}
+.stage-axis { position: absolute; background: rgba(249, 115, 22, .10); pointer-events: none; }
+.stage-axis.axis-v { left: 50%; top: 0; bottom: 0; width: 1px; }
+.stage-axis.axis-h { top: 50%; left: 0; right: 0; height: 1px; }
+
+.hud {
+  position: absolute;
+  padding: 3px 5px;
+  border: 1px solid rgba(249, 115, 22, .30);
+  border-radius: 4px;
+  cursor: grab;
+  outline: none;
+  transition: border-color .12s, background-color .12s, box-shadow .12s;
+}
+/* 正文自己裁到框里；框本身不裁，否则头顶的徽标和右下把手都会被切掉 */
+.hud-body {
+  position: absolute;
+  inset: 3px 5px;
+  overflow: hidden;
+}
+.hud:hover { border-color: rgba(249, 115, 22, .62); background: rgba(249, 115, 22, .045); }
+.hud.is-selected {
+  border-color: var(--accent);
+  background: rgba(249, 115, 22, .06);
+  box-shadow: 0 0 0 1px var(--accent) inset, 0 0 0 3px rgba(249, 115, 22, .14);
+}
+.hud.is-dragging { cursor: grabbing; border-style: dashed; }
+.hud:focus-visible { border-color: var(--accent); }
+
+/* 名字徽标挂在框顶外，不占正文的位置 */
+.hud .pick-tag {
+  position: absolute;
+  top: -17px;
+  left: -1px;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 15px;
+  letter-spacing: .08em;
+  color: var(--fg-3);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.hud.is-selected .pick-tag { color: var(--accent); border-color: rgba(249, 115, 22, .45); }
+/* 尺寸只在选中时露出来 */
+.hud .pick-size {
+  position: absolute;
+  right: 0;
+  bottom: -17px;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 15px;
+  letter-spacing: .04em;
+  color: var(--fg-3);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  opacity: 0;
+  transition: opacity .12s;
+  pointer-events: none;
+}
+.hud.is-selected .pick-size { opacity: 1; color: var(--accent); border-color: rgba(249, 115, 22, .45); }
+/* 八个把手：四角 + 四边，各自的方向光标；平时只露四角，选中后全露 */
+.h { position: absolute; width: 8px; height: 8px; border-radius: 2px;
+     background: var(--surface); border: 1px solid var(--accent); opacity: 0;
+     transition: opacity .12s, background-color .12s; }
+/* 四角低透明度常显：让人看得出这里能拉 */
+.hud .h-nw, .hud .h-ne, .hud .h-sw, .hud .h-se { opacity: .40; }
+.hud:hover .h, .hud.is-selected .h { opacity: 1; }
+.h:hover { background: var(--accent); }
+.h-nw { left: -4px; top: -4px; cursor: nwse-resize; }
+.h-n  { left: 50%; top: -4px; margin-left: -4px; cursor: ns-resize; }
+.h-ne { right: -4px; top: -4px; cursor: nesw-resize; }
+.h-w  { left: -4px; top: 50%; margin-top: -4px; cursor: ew-resize; }
+.h-e  { right: -4px; top: 50%; margin-top: -4px; cursor: ew-resize; }
+.h-sw { left: -4px; bottom: -4px; cursor: nesw-resize; }
+.h-s  { left: 50%; bottom: -4px; margin-left: -4px; cursor: ns-resize; }
+.h-se { right: -4px; bottom: -4px; cursor: nwse-resize; }
+
+/* 九宫格对齐条 */
+.anchors { display: flex; align-items: center; gap: 4px; margin: 10px 0 2px; flex-wrap: wrap; }
+.anchors-label { font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em;
+                 color: var(--fg-3); text-transform: uppercase; margin-right: 4px; }
+.anchor-btn { height: 24px; padding: 0 8px; border-radius: 5px; cursor: pointer;
+              border: 1px solid var(--line); background: var(--surface);
+              color: var(--fg-2); font-size: 11.5px; transition: all .12s; }
+.anchor-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--fg); }
+.anchor-btn:disabled { opacity: .38; cursor: default; }
+.anchors-hint { margin-left: 6px; font-family: var(--font-mono); font-size: 9.5px;
+                letter-spacing: .04em; color: var(--fg-3); }
+
+/* 画布上的字：不吃指针事件，否则点字拖不动框 */
+.hud-sample, .hud-heading, .hud-prefix { pointer-events: none; }

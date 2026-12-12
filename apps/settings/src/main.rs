@@ -158,13 +158,129 @@ struct App {
     page: Signal<Page>,
     status: Signal<Option<(bool, String)>>,
     drag: Signal<Option<Drag>>,
+    /// 画布上选中的那块区域（没拖也在，方便按键微调）。
+    selected: Signal<Option<usize>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gesture {
+    /// 拖框本身：改位置。
+    Move,
+    /// 拖把手：按边改大小（左/右/上/下可以同时动）。
+    Resize {
+        left: bool,
+        right: bool,
+        top: bool,
+        bottom: bool,
+    },
+}
+
+/// 八个把手：类名 + 动了哪几条边。
+const HANDLES: [(&str, Gesture); 8] = [
+    (
+        "nw",
+        Gesture::Resize {
+            left: true,
+            right: false,
+            top: true,
+            bottom: false,
+        },
+    ),
+    (
+        "n",
+        Gesture::Resize {
+            left: false,
+            right: false,
+            top: true,
+            bottom: false,
+        },
+    ),
+    (
+        "ne",
+        Gesture::Resize {
+            left: false,
+            right: true,
+            top: true,
+            bottom: false,
+        },
+    ),
+    (
+        "w",
+        Gesture::Resize {
+            left: true,
+            right: false,
+            top: false,
+            bottom: false,
+        },
+    ),
+    (
+        "e",
+        Gesture::Resize {
+            left: false,
+            right: true,
+            top: false,
+            bottom: false,
+        },
+    ),
+    (
+        "sw",
+        Gesture::Resize {
+            left: true,
+            right: false,
+            top: false,
+            bottom: true,
+        },
+    ),
+    (
+        "s",
+        Gesture::Resize {
+            left: false,
+            right: false,
+            top: false,
+            bottom: true,
+        },
+    ),
+    (
+        "se",
+        Gesture::Resize {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        },
+    ),
+];
+
+/// 九宫格对齐：贴到画面边缘或中线，留 4% 呼吸位。
+const ANCHORS: [(&str, f64, f64); 9] = [
+    ("左上", 0.0, 0.0),
+    ("上中", 0.5, 0.0),
+    ("右上", 1.0, 0.0),
+    ("左中", 0.0, 0.5),
+    ("居中", 0.5, 0.5),
+    ("右中", 1.0, 0.5),
+    ("左下", 0.0, 1.0),
+    ("下中", 0.5, 1.0),
+    ("右下", 1.0, 1.0),
+];
+const ANCHOR_MARGIN: f64 = 0.04;
 
 #[derive(Clone, Copy)]
 struct Drag {
     module: usize,
+    gesture: Gesture,
     start: (f64, f64),
-    origin: (f64, f64),
+    origin: [f64; 4],
+}
+
+/// 画布上最小的一块区域（设计像素），再小就抓不住了。
+const MIN_PICK_W: f64 = 80.0;
+const MIN_PICK_H: f64 = 40.0;
+/// 拖动时对齐到 4 px 网格，画面比例存进配置后也不会出现 0.1234 这种数。
+const SNAP: f64 = 4.0;
+
+fn snap(value: f64) -> f64 {
+    (value / SNAP).round() * SNAP
 }
 
 impl App {
@@ -260,6 +376,7 @@ fn SettingsApp() -> Element {
         page: Signal::new(initial_page()),
         status: Signal::new(None),
         drag: Signal::new(None),
+        selected: Signal::new(None),
     });
 
     let page = *app.page.read();
@@ -703,32 +820,116 @@ fn block_mut(styles: &mut BlockStyles, index: usize) -> &mut BlockStyle {
     }
 }
 
-/// 按下：记住起点与原点。
-fn drag_from(app: App, module: usize, rect: [f64; 4], event: PointerEvent) {
+/// 按下：记住起点、原始矩形和这次是拖位置还是拖大小。
+fn drag_from(app: App, module: usize, rect: [f64; 4], gesture: Gesture, event: PointerEvent) {
     let point = event.data().client_coordinates();
     let mut drag = app.drag;
     drag.set(Some(Drag {
         module,
+        gesture,
         start: (point.x, point.y),
-        origin: (rect[0], rect[1]),
+        origin: rect,
     }));
+    let mut selected = app.selected;
+    selected.set(Some(module));
 }
 
-/// 拖动：把鼠标位移换算回 1920×1080 的像素，再折成 hears.json 里存的画面比例。
+/// 拖动：换算回 1920×1080 的像素，对齐 4 px 网格，再折成 hearclear.json 里的比例。
 fn drag_to(app: App, event: PointerEvent) {
     let Some(current) = *app.drag.read() else {
         return;
     };
     let point = event.data().client_coordinates();
     let scale = STAGE_W / STAGE_CSS_W;
-    let x = current.origin.0 + (point.x - current.start.0) * scale;
-    let y = current.origin.1 + (point.y - current.start.1) * scale;
+    let dx = (point.x - current.start.0) * scale;
+    let dy = (point.y - current.start.1) * scale;
+    let [x, y, w, h] = resolve_drag(current.gesture, current.origin, dx, dy);
     let module = current.module;
     let mut draft = app.draft;
     draft.with_mut(|s: &mut Settings| {
-        block_mut(&mut s.subtitle_styles.blocks, module).position = Some(hearclear::HudPosition {
-            x: (x / STAGE_W).clamp(0.0, 1.0),
-            y: (y / STAGE_H).clamp(0.0, 1.0),
+        let style = block_mut(&mut s.subtitle_styles.blocks, module);
+        style.position = Some(hearclear::HudPosition {
+            x: x / STAGE_W,
+            y: y / STAGE_H,
+        });
+        style.size = Some(hearclear::HudSize {
+            width: w / STAGE_W,
+            height: h / STAGE_H,
+        });
+    });
+}
+
+/// 拖到位之后的矩形（设计像素）：对齐 4 px 网格，夹在画面里，最小 80×40。
+fn resolve_drag(gesture: Gesture, origin: [f64; 4], dx: f64, dy: f64) -> [f64; 4] {
+    let [ox, oy, ow, oh] = origin;
+    match gesture {
+        Gesture::Move => {
+            let x = snap(ox + dx).clamp(0.0, (STAGE_W - ow).max(0.0));
+            let y = snap(oy + dy).clamp(0.0, (STAGE_H - oh).max(0.0));
+            [x, y, ow, oh]
+        }
+        Gesture::Resize {
+            left,
+            right,
+            top,
+            bottom,
+        } => {
+            let mut x = snap(ox);
+            let mut y = snap(oy);
+            let mut w = snap(ow);
+            let mut h = snap(oh);
+            if left {
+                let edge = snap(ox + dx).clamp(0.0, ox + ow - MIN_PICK_W);
+                w = ow + (ox - edge);
+                x = edge;
+            }
+            if right {
+                w = snap(ow + dx).clamp(MIN_PICK_W, STAGE_W - ox);
+            }
+            if top {
+                let edge = snap(oy + dy).clamp(0.0, oy + oh - MIN_PICK_H);
+                h = oh + (oy - edge);
+                y = edge;
+            }
+            if bottom {
+                h = snap(oh + dy).clamp(MIN_PICK_H, STAGE_H - oy);
+            }
+            [x, y, w, h]
+        }
+    }
+}
+
+/// 贴到九宫格的一格：按当前宽高算位置，四角留 4% 呼吸位。
+fn anchor(app: App, module: usize, ax: f64, ay: f64) {
+    let mut draft = app.draft;
+    draft.with_mut(|s: &mut Settings| {
+        let base = AREAS[module].rect;
+        let style = block_mut(&mut s.subtitle_styles.blocks, module);
+        let w = style.size.map(|v| v.width * STAGE_W).unwrap_or(base[2]);
+        let h = style.size.map(|v| v.height * STAGE_H).unwrap_or(base[3]);
+        let margin_x = ANCHOR_MARGIN * STAGE_W;
+        let margin_y = ANCHOR_MARGIN * STAGE_H;
+        let x = (margin_x + (STAGE_W - 2.0 * margin_x - w) * ax).clamp(0.0, STAGE_W - w);
+        let y = (margin_y + (STAGE_H - 2.0 * margin_y - h) * ay).clamp(0.0, STAGE_H - h);
+        style.position = Some(hearclear::HudPosition {
+            x: x / STAGE_W,
+            y: y / STAGE_H,
+        });
+    });
+}
+
+/// 方向键微调：1 px，按住 ⇧ 是 10 px。
+fn nudge(app: App, module: usize, dx: f64, dy: f64) {
+    let mut draft = app.draft;
+    draft.with_mut(|s: &mut Settings| {
+        let style = block_mut(&mut s.subtitle_styles.blocks, module);
+        let current = style.position.unwrap_or(hearclear::HudPosition {
+            x: AREAS[module].rect[0] / STAGE_W,
+            y: AREAS[module].rect[1] / STAGE_H,
+        });
+        style.position = Some(hearclear::HudPosition {
+            x: (current.x + dx / STAGE_W).clamp(0.0, 1.0),
+            y: (current.y + dy / STAGE_H).clamp(0.0, 1.0),
         });
     });
 }
@@ -738,6 +939,8 @@ fn LayoutPage() -> Element {
     let app = use_context::<App>();
     let settings = app.snapshot();
     let drag = *app.drag.read();
+    let selected = *app.selected.read();
+    let selected = *app.selected.read();
 
     let set = move |edit: &dyn Fn(&mut Settings)| {
         let mut draft = app.draft;
@@ -785,6 +988,8 @@ fn LayoutPage() -> Element {
                 sample: area.sample,
                 rect: rect_of(index),
                 active: drag.map(|d| d.module) == Some(index),
+                selected: selected == Some(index),
+                size_label: format!("{:.0} × {:.0}", rect_of(index)[2], rect_of(index)[3]),
                 font: (body * CANVAS_SCALE).max(4.0),
                 line_height: (body * 1.24 * CANVAS_SCALE).max(5.0),
                 spacing: f64::from(style.letter_spacing) * CANVAS_SCALE,
@@ -836,13 +1041,41 @@ fn LayoutPage() -> Element {
                         let mut drag = app.drag;
                         drag.set(None);
                     },
-                    for pick in picks.iter().cloned() {
+                    onpointerleave: move |_| {
+                        let mut drag = app.drag;
+                        drag.set(None);
+                    },
+                    div { class: "stage-safe" }
+                    div { class: "stage-axis axis-v" }
+                    div { class: "stage-axis axis-h" }
+                    for pick in picks
+                        .iter()
+                        .filter(|pick| !pick.selected)
+                        .chain(picks.iter().filter(|pick| pick.selected))
+                        .cloned()
+                    {
                         div {
                             key: "{pick.index}",
-                            class: if pick.active { "hud pick is-active" } else { "hud pick" },
+                            class: match (pick.active, pick.selected) {
+                                (true, _) => "hud pick is-dragging",
+                                (false, true) => "hud pick is-selected",
+                                _ => "hud pick",
+                            },
                             style: pick_style(pick.rect),
-                            onpointerdown: move |event: PointerEvent| drag_from(app, pick.index, pick.rect, event),
-                            div { class: "hud-name", "{pick.name}" }
+                            tabindex: "0",
+                            onpointerdown: move |event: PointerEvent| drag_from(app, pick.index, pick.rect, Gesture::Move, event),
+                            onkeydown: move |event: KeyboardEvent| {
+                                let step = if event.modifiers().shift() { 10.0 } else { 1.0 };
+                                match event.key() {
+                                    Key::ArrowLeft => nudge(app, pick.index, -step, 0.0),
+                                    Key::ArrowRight => nudge(app, pick.index, step, 0.0),
+                                    Key::ArrowUp => nudge(app, pick.index, 0.0, -step),
+                                    Key::ArrowDown => nudge(app, pick.index, 0.0, step),
+                                    _ => {}
+                                }
+                            },
+                            span { class: "pick-tag", "{pick.name}" }
+                            div { class: "hud-body",
                             if let Some((title, size)) = pick.heading.clone() {
                                 div {
                                     class: "hud-heading",
@@ -862,13 +1095,41 @@ fn LayoutPage() -> Element {
                                 style: "font-size: {pick.font:.1}px; line-height: {pick.line_height:.1}px; color: {pick.color}; letter-spacing: {pick.spacing:.2}px;",
                                 "{pick.sample}"
                             }
-                            span { class: "grip" }
+                            }
+                            span { class: "pick-size", "{pick.size_label}" }
+                            for (handle, edge) in HANDLES {
+                                span {
+                                    class: "h h-{handle}",
+                                    onpointerdown: move |event: PointerEvent| {
+                                        event.stop_propagation();
+                                        drag_from(app, pick.index, pick.rect, edge, event);
+                                    },
+                                }
+                            }
                         }
                     }
                 }
             }
-            div { class: "card-note",
-                "拖动即生效，松手就写进 hearclear.json。位置存的是画面比例（0–1），换分辨率也不会跑位。"
+            div { class: "anchors",
+                span { class: "anchors-label", "对齐到" }
+                for (label, ax, ay) in ANCHORS {
+                    button {
+                        class: "anchor-btn",
+                        disabled: selected.is_none(),
+                        onclick: move |_| {
+                            if let Some(module) = selected {
+                                anchor(app, module, ax, ay);
+                            }
+                        },
+                        "{label}"
+                    }
+                }
+                span { class: "anchors-hint",
+                    match selected {
+                        Some(module) => format!("对 {} 生效 · 方向键 1 px，⇧ 加方向键 10 px", AREAS[module].name),
+                        None => "先点一下画布上的区域".to_string(),
+                    }
+                }
             }
             div { class: "card-head", span { class: "card-title", "版式" } }
             div { class: "card-body",
@@ -1005,7 +1266,8 @@ fn LayoutPage() -> Element {
                 }
             }
             div { class: "card-note", "缩放 0.50–2.00；换行宽度按百分比填（30–100），只有电台和路人用得上；「缩」＝这一区域放不下时自动缩字，和「配色与字号」页是一个开关。" }
-                        div { class: "card-body",
+            div { class: "card-head", span { class: "card-title", "布局文件" } }
+            div { class: "card-body",
                 TextField {
                     label: "自定义布局文件",
                     value: settings
@@ -1036,6 +1298,9 @@ struct Pick {
     sample: &'static str,
     rect: [f64; 4],
     active: bool,
+    selected: bool,
+    /// `620 × 120` 这种读数，跟着拖实时变。
+    size_label: String,
     /// 正文 CSS 字号（已经按画布缩放换算成屏幕像素）。
     font: f64,
     line_height: f64,
@@ -2321,6 +2586,68 @@ fn Choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 拖动只改位置：贴 4 px 网格，走到边上被夹住，尺寸不动。
+    #[test]
+    fn dragging_moves_on_the_grid_without_leaving_the_frame() {
+        let origin = [640.0, 660.0, 760.0, 120.0];
+        assert_eq!(
+            resolve_drag(Gesture::Move, origin, 13.0, -7.0),
+            [652.0, 652.0, 760.0, 120.0]
+        );
+        assert_eq!(
+            resolve_drag(Gesture::Move, origin, 9000.0, 9000.0),
+            [STAGE_W - 760.0, STAGE_H - 120.0, 760.0, 120.0]
+        );
+        assert_eq!(
+            resolve_drag(Gesture::Move, origin, -9000.0, -9000.0),
+            [0.0, 0.0, 760.0, 120.0]
+        );
+    }
+
+    /// 拉一条边只动这条边：对面那条边原地不动，最窄 80、最矮 40。
+    #[test]
+    fn resizing_moves_only_the_edge_being_dragged() {
+        let origin = [640.0, 660.0, 760.0, 120.0];
+        let left = Gesture::Resize {
+            left: true,
+            right: false,
+            top: false,
+            bottom: false,
+        };
+        // 左边往右拉 60：右边缘还是 1400。
+        assert_eq!(
+            resolve_drag(left, origin, 60.0, 0.0),
+            [700.0, 660.0, 700.0, 120.0]
+        );
+        // 拉到超过最小宽度：停在 80 宽。
+        assert_eq!(
+            resolve_drag(left, origin, 5000.0, 0.0),
+            [1320.0, 660.0, 80.0, 120.0]
+        );
+        let se = Gesture::Resize {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        };
+        // 右下角往外拉：左上角不动，宽高按 4 px 取整。
+        assert_eq!(
+            resolve_drag(se, origin, 44.0, 22.0),
+            [640.0, 660.0, 804.0, 144.0]
+        );
+        // 上边往上拉：下边缘不动。
+        let top = Gesture::Resize {
+            left: false,
+            right: false,
+            top: true,
+            bottom: false,
+        };
+        assert_eq!(
+            resolve_drag(top, origin, 0.0, -40.0),
+            [640.0, 620.0, 760.0, 160.0]
+        );
+    }
 
     /// 界面改的东西必须和 HUD 读到的是同一份：同一个结构体、同一个文件、同一套校验。
     #[test]
