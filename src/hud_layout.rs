@@ -196,20 +196,35 @@ impl HudPanel {
                 ],
                 Module::PoliceRadio => [width * 3 / 100, height / 8, width / 3, caption_height],
                 Module::PoliceStatus => {
-                    let top = if recent_police && styles.blocks.police_radio.position.is_none() {
-                        let [_, top, _, rows] =
-                            Self::place(Module::PoliceRadio, [width, height], settings, layout)
-                                .bounds;
-                        top + rows + 8
+                    let [radio_x, radio_y, radio_width, radio_rows] =
+                        Self::place(Module::PoliceRadio, [width, height], settings, layout).bounds;
+                    let gap = (width * 2 / 100).max(8);
+                    let room = width - (radio_x + radio_width + gap);
+                    let stacked = recent_police && styles.blocks.police_radio.position.is_none();
+                    // 列表的高度按文字行数量体，静态布局算不出它的真实高度：
+                    // 卡片压在列表下面时，列表长到 6 条就会被盖住两行（现场表现
+                    // 就是「设置 6 条只看到 4 条」）。所以列表与卡片改成并排：
+                    // 列表在左、卡片在右，两者各自吃满整列高度，互不遮挡。
+                    if stacked && room >= font_size * 8 {
+                        [
+                            radio_x + radio_width + gap,
+                            radio_y,
+                            (width * 23 / 100).max(font_size * 8).min(room),
+                            (height - radio_y).min(font_size * 22),
+                        ]
                     } else {
-                        height / 8 + base_height + 8
-                    };
-                    [
-                        width * 3 / 100,
-                        top,
-                        width * 23 / 100,
-                        (height - top).min(font_size * 22),
-                    ]
+                        let top = if stacked {
+                            radio_y + radio_rows + 8
+                        } else {
+                            height / 8 + base_height + 8
+                        };
+                        [
+                            width * 3 / 100,
+                            top,
+                            width * 23 / 100,
+                            (height - top).min(font_size * 22),
+                        ]
+                    }
                 }
                 Module::Lyrics if styles.lyrics_position.compact() => {
                     let edge = height / 20;
@@ -384,6 +399,37 @@ mod tests {
         assert!(above.bounds[1] + above.bounds[3] <= 1080);
         // Top and AboveOfficial both sit above the default below-the-band slot.
         assert!(top.bounds[1] < below.bounds[1] && above.bounds[1] < below.bounds[1]);
+    }
+
+    #[test]
+    fn the_police_card_stands_beside_the_feed_so_every_configured_row_shows() {
+        // 列表的高度由文字量体决定，静态布局算不出真实高度；卡片压在下面时
+        // 6 条只能露出 4 条。并排以后列表右缘必须小于卡片左缘，两者互不遮挡。
+        let settings = Settings::default();
+        for [width, height] in [[1280, 720], [1920, 1080], [2560, 1440], [3440, 1440]] {
+            let feed = HudPanel::place(Module::PoliceRadio, [width, height], &settings, None);
+            let card = HudPanel::place(Module::PoliceStatus, [width, height], &settings, None);
+            assert!(
+                feed.bounds[0] + feed.bounds[2] <= card.bounds[0],
+                "{width}x{height}: feed {} overlaps card {}",
+                feed.bounds[0] + feed.bounds[2],
+                card.bounds[0]
+            );
+            assert!(card.bounds[0] + card.bounds[2] <= width);
+            assert!(card.bounds[1] + card.bounds[3] <= height);
+        }
+    }
+
+    #[test]
+    fn a_hand_placed_feed_keeps_the_card_below_it() {
+        // 玩家自己给列表定过位置时不再猜它的高度，卡片退回列表下方（旧行为）。
+        let mut settings = Settings::default();
+        settings.subtitle_styles.blocks.police_radio.position =
+            Some(crate::settings::HudPosition { x: 0.03, y: 0.125 });
+        let [width, height] = [1920, 1080];
+        let feed = HudPanel::place(Module::PoliceRadio, [width, height], &settings, None);
+        let card = HudPanel::place(Module::PoliceStatus, [width, height], &settings, None);
+        assert!(card.bounds[1] > feed.bounds[1]);
     }
 
     #[test]

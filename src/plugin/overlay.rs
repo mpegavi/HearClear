@@ -564,19 +564,17 @@ impl CaptionWindow {
         );
         self.card = card;
         self.card_pages = pages;
-        if content_changed && pages > 1 {
-            let elapsed = elapsed_for_page(pages - 1, pages, review_window);
-            self.card_since = now.checked_sub(elapsed);
-            self.card_page = pages - 1;
-        } else {
-            self.card_page = card_page(
-                self.card_since
-                    .map(|since| now.saturating_duration_since(since))
-                    .unwrap_or(elapsed),
-                pages,
-                review_window,
-            );
-        }
+        // 页号只由「这张卡出现到现在过了多久」决定：换内容时 `card_since`
+        // 已经被重置为 `now`（上面 `content_changed` 分支），于是第一页先显示。
+        // 以前这里会把 `card_since` 倒拨到最后一页的起点，新卡先闪一下末页再
+        // 跳回第一页——现场看着就是「翻页时突然闪一下」。
+        self.card_page = card_page(
+            self.card_since
+                .map(|since| now.saturating_duration_since(since))
+                .unwrap_or(elapsed),
+            pages,
+            review_window,
+        );
     }
 }
 

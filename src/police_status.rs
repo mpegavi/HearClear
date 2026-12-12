@@ -3522,6 +3522,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_card_turns_one_page_at_a_time_and_wraps() {
+        // 页号只随时间单向前进：翻页时应逐页 +1，到末页回到第 0 页，
+        // 不能跳页（跳页在现场就是「翻页时闪一下」）。
+        let window = Duration::from_secs(18);
+        let pages = 3;
+        let mut last = 0;
+        let mut wraps = 0;
+        for step in 0..=600u64 {
+            let elapsed = Duration::from_millis(step * 100);
+            let page = card_page(elapsed, pages, window);
+            assert!(page < pages);
+            if page != last {
+                assert_eq!(page, (last + 1) % pages, "page jumped at {elapsed:?}");
+                if page == 0 {
+                    wraps += 1;
+                }
+                last = page;
+            }
+        }
+        assert!(wraps >= 2, "the cycle should wrap more than once");
+    }
+
+    #[test]
     fn military_and_air_units_are_not_folded_into_the_older_roles() {
         assert_eq!(speaker_kind("air_dispatch"), SpeakerKind::AirSupport);
         assert_eq!(speaker_kind("dispatch_heli"), SpeakerKind::AirSupport);
