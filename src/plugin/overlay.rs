@@ -2135,7 +2135,7 @@ impl CardLayout {
                 continue;
             }
             let mut first = true;
-            for line in section.lines {
+            for line in &section.lines {
                 let width = if first && narrow {
                     first_width
                 } else {
