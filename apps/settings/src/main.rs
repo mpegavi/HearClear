@@ -7,6 +7,7 @@
 // 发布版不要牵着黑框控制台窗口跑。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
 mod jobs;
 
 use dioxus::prelude::*;
@@ -36,6 +37,33 @@ const STAGE_CSS_W: f64 = 880.0;
 // ─────────────────────────── 入口 ───────────────────────────
 
 fn main() {
+    // 有参数就是命令行（装库、应用增量包），没有就开界面。以前这分成两个 exe。
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if cli::is_command_line(&args) {
+        #[cfg(windows)]
+        attach_console();
+        match cli::run(args) {
+            Some(Ok(())) => std::process::exit(0),
+            Some(Err(message)) => {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+            None => std::process::exit(0),
+        }
+    }
+    open_window();
+}
+
+/// 发布版是窗口子系统：从 cmd 里跑命令行时把父控制台接过来，进度才看得见。
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn open_window() {
     let window = dioxus::desktop::WindowBuilder::new()
         .with_title("HearClear 设置")
         .with_inner_size(dioxus::desktop::LogicalSize::new(1280.0, 800.0))
@@ -1556,6 +1584,18 @@ fn DownloadsPage() -> Element {
             div { class: "card-head",
                 span { class: "card-title", "资源安装目录" }
                 span { class: "spacer" }
+                {
+                    let cache_all = cache_sig.read().clone();
+                    let root_all = directory.clone();
+                    rsx! {
+                        button {
+                            class: "btn btn-sm",
+                            disabled: busy(),
+                            onclick: move |_| click_install_all(catalog, busy, cache_all.clone(), root_all.clone()),
+                            "安装全部缺失"
+                        }
+                    }
+                }
                 button {
                     class: "btn btn-sm",
                     onclick: move |_| {
@@ -1639,6 +1679,62 @@ fn click_install(
     };
     busy.set(true);
     spawn_install(pack, item, cache, root);
+}
+
+/// 一次把缺的库按顺序装上：小的先来，警频最后（它最大）。
+///
+/// 装过的库 `fetch` 自己会说「已安装」并跳过，所以这里不用先判断。
+fn click_install_all(
+    catalog: Signal<Option<Catalog>>,
+    mut busy: Signal<bool>,
+    cache: PathBuf,
+    root: PathBuf,
+) {
+    if busy() {
+        return;
+    }
+    let items: Vec<(Pack, hearclear::release_catalog::Download)> = catalog
+        .read()
+        .as_ref()
+        .map(|found| {
+            Pack::ALL
+                .into_iter()
+                .filter_map(|pack| found.get(pack).cloned().map(|item| (pack, item)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if items.is_empty() {
+        jobs::push("还没有目录，先点「检查更新源」。".to_owned());
+        return;
+    }
+    busy.set(true);
+    #[cfg(windows)]
+    {
+        std::thread::spawn(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let note = |message: String| jobs::push(message);
+            let mut failed = 0;
+            for (pack, item) in items {
+                note(format!("开始安装{} {}…", pack.label(), item.version));
+                if let Err(error) =
+                    hearclear::install::fetch(pack, &item, &cache, &root, &cancel, &note)
+                {
+                    failed += 1;
+                    note(format!("{}：安装失败 —— {error}", pack.label()));
+                }
+            }
+            if failed == 0 {
+                jobs::done("全部库都装好了，游戏里关掉再打开对应频道即可。".to_owned(), false);
+            } else {
+                jobs::done(format!("有 {failed} 个库没装好，看上面的提示。"), true);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (items, cache, root);
+        jobs::done("下载与安装只在 Windows 版里做。".to_owned(), true);
+    }
 }
 
 /// 应用增量更新包。

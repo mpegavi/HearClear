@@ -2114,6 +2114,7 @@ dependencies = [
  "hearclear",
  "rfd 0.15.4",
  "tokio",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

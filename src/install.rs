@@ -672,7 +672,7 @@ fn unpack_upgrade(archive: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()
     Ok(())
 }
 
-/// 替换脚本：等 `HearClear-Setup.exe` 退出后覆盖文件、重启、清理自己。
+/// 替换脚本：等 `HearClear-Settings.exe` 退出后覆盖文件、重启、清理自己。
 ///
 /// 文件被游戏占着时会重试三十次；实在盖不上就留一个 `update-failed.txt`。
 ///
@@ -681,7 +681,7 @@ fn unpack_upgrade(archive: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn update_script(stage: &Path, exe_dir: &Path) -> String {
     format!(
-        "@echo off\r\nsetlocal\r\nset /a tries=0\r\n:wait\r\ntasklist /FI \"IMAGENAME eq HearClear-Setup.exe\" 2>nul | find /I \"HearClear-Setup.exe\" >nul\r\nif errorlevel 1 goto apply\r\nset /a tries+=1\r\nif %tries% GEQ 600 goto giveup\r\ntimeout /t 1 /nobreak >nul\r\ngoto wait\r\n:apply\r\nset /a copies=0\r\n:copy\r\nxcopy /Y /E /I \"{stage}\\*\" \"{exe}\" >nul 2>&1\r\nif not errorlevel 1 goto done\r\nset /a copies+=1\r\nif %copies% GEQ 30 goto failed\r\ntimeout /t 2 /nobreak >nul\r\ngoto copy\r\n:failed\r\necho failed > \"{exe}\\update-failed.txt\"\r\ngoto done\r\n:done\r\nrmdir /S /Q \"{stage}\"\r\nstart \"\" \"{exe}\\HearClear-Setup.exe\"\r\ndel \"%~f0\"\r\n:giveup\r\ndel \"%~f0\"\r\n",
+        "@echo off\r\nsetlocal\r\nset /a tries=0\r\n:wait\r\ntasklist /FI \"IMAGENAME eq HearClear-Settings.exe\" 2>nul | find /I \"HearClear-Settings.exe\" >nul\r\nif errorlevel 1 goto apply\r\nset /a tries+=1\r\nif %tries% GEQ 600 goto giveup\r\ntimeout /t 1 /nobreak >nul\r\ngoto wait\r\n:apply\r\nset /a copies=0\r\n:copy\r\nxcopy /Y /E /I \"{stage}\\*\" \"{exe}\" >nul 2>&1\r\nif not errorlevel 1 goto done\r\nset /a copies+=1\r\nif %copies% GEQ 30 goto failed\r\ntimeout /t 2 /nobreak >nul\r\ngoto copy\r\n:failed\r\necho failed > \"{exe}\\update-failed.txt\"\r\ngoto done\r\n:done\r\nrmdir /S /Q \"{stage}\"\r\nstart \"\" \"{exe}\\HearClear-Settings.exe\"\r\ndel \"%~f0\"\r\n:giveup\r\ndel \"%~f0\"\r\n",
         stage = stage.display(),
         exe = exe_dir.display()
     )
@@ -689,8 +689,7 @@ pub fn update_script(stage: &Path, exe_dir: &Path) -> String {
 
 /// 应用更新包时要换掉的文件（按文件名匹配，允许包内有顶层目录）。
 #[cfg(windows)]
-const APP_UPDATE_FILES: [&str; 6] = [
-    "HearClear-Setup.exe",
+const APP_UPDATE_FILES: [&str; 5] = [
     "HearClear-Settings.exe",
     "HearClear.dll",
     "hearclear.example.json",
@@ -702,7 +701,7 @@ const APP_UPDATE_FILES: [&str; 6] = [
 /// 退出后替换文件、重新启动的 `apply-hearclear-update.cmd`。
 ///
 /// 正在运行的 exe/dll 不能就地覆盖，所以真正的替换发生在窗口关闭之后：
-/// 脚本轮询 `HearClear-Setup.exe` 是否还在，退出后 `xcopy` 覆盖、重启、清理。
+/// 脚本轮询 `HearClear-Settings.exe` 是否还在，退出后 `xcopy` 覆盖、重启、清理。
 #[cfg(windows)]
 pub fn stage_app_update(
     zip: &Path,
@@ -741,7 +740,7 @@ pub fn stage_app_update(
     if written == 0 {
         let _ = fs::remove_dir_all(&stage);
         return Err(
-            "这个 zip 里没有 HearClear 的程序文件（需要 HearClear-Setup.exe / HearClear.dll）。"
+            "这个 zip 里没有 HearClear 的程序文件（需要 HearClear-Settings.exe / HearClear.dll）。"
                 .into(),
         );
     }
@@ -1287,7 +1286,7 @@ mod tests {
             "覆盖命令的源和目标都要带引号：{script}"
         );
         assert!(
-            script.contains("start \"\" \"C:\\App\\HearClear-Setup.exe\""),
+            script.contains("start \"\" \"C:\\App\\HearClear-Settings.exe\""),
             "要重启"
         );
         assert!(script.contains("del \"%~f0\""), "跑完删自己");

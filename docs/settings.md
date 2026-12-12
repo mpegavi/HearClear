@@ -190,13 +190,11 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 发版 ZIP 里多了一个 `HearClear-Settings.exe`，是另写的设置界面（Rust + Dioxus + WebView2），
 和 `HearClear-Setup.exe` 放在同一目录。两者的关系：
 
-| | `HearClear-Setup.exe` | `HearClear-Settings.exe` |
-|---|---|---|
-| 界面技术 | Win32 原生控件 | WebView2（HTML/CSS） |
-| 读写的配置 | exe 同级 `hearclear.json` | exe 同级 `hearclear.json`（同一份） |
-| 能干什么 | 设置 + 下载安装资源包 + 检查更新 + 装更新包 | 设置（八个页签）+ 下载安装资源包 + 应用增量包 + 检查并安装新版本 |
-| 谁先被打开 | 老版本包里没有新窗口时的退路 | 游戏里按设置热键默认开它（`HearClear-Settings.exe` 在就用它） |
-| 校验 | `Settings::validate` | `Settings::validate`（同一个函数） |
+| | 旧安装器（≤ v2.2.23 的 `HearClear-Setup.exe`） | 现在只有 `HearClear-Settings.exe` |
+| --- | --- | --- |
+| 界面 | Win32 手排版面 | 与上游 VODKA 启动器同一套设计语言 |
+| 装库 / 应用增量包 | 有 | 有；另外还有命令行（`--install-radio` / `--download-radio` / `--apply-upgrade`） |
+| 自更新 | 只换程序文件 | 换 `HearClear-Settings.exe` + `HearClear.dll`，替换完自己重启 |
 
 两边改的是同一个文件，但**不要同时开着改**：后保存的那份会把先保存的覆盖掉。
 

@@ -48,7 +48,12 @@ jobs:
       - name: Verify settings round-trip
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
         shell: pwsh
-        run: cargo test --locked --release --lib --bin hearclear-setup --target x86_64-pc-windows-msvc
+        run: cargo test --locked --release --lib --target x86_64-pc-windows-msvc
+
+      - name: Test the settings app
+        shell: pwsh
+        run: cargo test --locked --release --target x86_64-pc-windows-msvc
+        working-directory: apps/settings
 
       - name: Verify radio resource installation
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
@@ -57,7 +62,8 @@ jobs:
           $release = 'target/x86_64-pc-windows-msvc/release'
           $testMods = Join-Path $env:RUNNER_TEMP 'hearclear-test-mods'
           $installLog = Join-Path $env:RUNNER_TEMP 'hearclear-install-errors.log'
-          $install = Start-Process -FilePath "$release/hearclear-setup.exe" -ArgumentList @('--download-radio', ('"{0}"' -f $testMods)) -Wait -PassThru -RedirectStandardError $installLog
+          $settings = 'apps/settings/target/release/hearclear-settings.exe'
+          $install = Start-Process -FilePath $settings -ArgumentList @('--download-radio', ('"{0}"' -f $testMods)) -Wait -PassThru -RedirectStandardError $installLog
           if ($install.ExitCode -ne 0) {
             Get-Content $installLog
             throw "HearClear setup exited with code $($install.ExitCode)"
@@ -71,7 +77,6 @@ jobs:
           New-Item -ItemType Directory -Path $package | Out-Null
           $release = 'target/x86_64-pc-windows-msvc/release'
           Copy-Item -Path "$release/hearclear.dll" -Destination (Join-Path $package 'HearClear.dll')
-          Copy-Item -Path "$release/hearclear-setup.exe" -Destination (Join-Path $package 'HearClear-Setup.exe')
           Copy-Item -Path 'apps/settings/target/release/hearclear-settings.exe' -Destination (Join-Path $package 'HearClear-Settings.exe')
           Copy-Item -Path 'hearclear.example.json', 'hud-layout.example.json', 'README.md', 'LICENSE', 'THIRD_PARTY.md' -Destination $package
           Copy-Item -Path 'licenses', 'HearClear-fonts' -Destination $package -Recurse
@@ -111,7 +116,7 @@ jobs:
           asset="HearClear-$RELEASE_TAG-windows-x64.zip"
           test -s "$notes"
           test -f package/HearClear.dll
-          test -f package/HearClear-Setup.exe
+          test -f package/HearClear-Settings.exe
           test -f package/HearClear-fonts/SourceHanSansSC-Regular.otf
           test -f package/HearClear-fonts/RobotoCondensed-Italic.ttf
           (cd package && zip -q -r "../$asset" .)

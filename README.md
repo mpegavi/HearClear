@@ -17,9 +17,9 @@ HearClear 是给 **GTA VI（DelusionFix／LARP）** 用的 Windows 字幕插件�
 ## 首次安装
 
 1. 打开 GitHub 的最新发布页，在 **Assets** 下下载文件名以 `windows-x64.zip` 结尾的压缩包。[下载页](https://github.com/mpegavi/HearClear/releases/latest)
-2. 右键压缩包，选「全部解压缩」。在解压后的文件夹里找到 **`HearClear.dll`** 和 **`HearClear-Setup.exe`**。
+2. 右键压缩包，选「全部解压缩」。在解压后的文件夹里找到 **`HearClear.dll`** 和 **`HearClear-Settings.exe`**。
 3. 退出游戏，把这两个文件和 **`HearClear-fonts`** 文件夹一起复制到 DelusionFix 的 **`DF\mods`**。把字体文件夹留在 DLL 旁边即可，Windows 无须单独安装这些字体。
-4. 双击 **`HearClear-Setup.exe`**。打开 **「资源下载」**，先勾选 **「电台／播客」**，再点 **「下载／更新所选」**。等待窗口显示安装完成。可以一次勾选多个库，也可以以后再补装。
+4. 双击 **`HearClear-Settings.exe`**。打开 **「资源下载」**，点「检查更新源」，再按需要装库：可以逐张卡片点「安装」，也可以点「安装全部缺失」一次装完。
 5. 正常启动游戏，进游戏后打开车载电台，等有主持人、广告或新闻在说话时看字幕。音乐歌词需要另装歌词库。
 
 默认安装目录大致是这样。第一次打开设置或下载资源后，其余文件和文件夹会按需生成。
@@ -27,7 +27,7 @@ HearClear 是给 **GTA VI（DelusionFix／LARP）** 用的 Windows 字幕插件�
 ```text
 DF\mods\
 ├─ HearClear.dll
-├─ HearClear-Setup.exe
+├─ HearClear-Settings.exe
 ├─ HearClear-fonts\        随包提供的字幕字体
 ├─ GameSub\                 已安装的字幕库
 ├─ HearClear-downloads\     下载的资源压缩包缓存
@@ -58,7 +58,7 @@ DF\mods\
 
 | 想做什么 | 默认快捷键或入口 |
 | --- | --- |
-| 打开设置 | **Ctrl + Shift + U**，或双击 `HearClear-Setup.exe` |
+| 打开设置 | **Ctrl + Shift + U**，或双击 `HearClear-Settings.exe` |
 | 临时显示或隐藏字幕 | **Ctrl + Shift + Y** |
 | 临时显示或隐藏电台字幕 | **Ctrl + Shift + 1** |
 | 临时显示或隐藏音乐歌词 | **Ctrl + Shift + 2** |

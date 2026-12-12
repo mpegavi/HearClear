@@ -37,7 +37,17 @@
 ## 发版里叫什么
 
 Windows 包（`HearClear-vX.Y.Z-windows-x64.zip`）里它叫 **`HearClear-Settings.exe`**，和
-`HearClear-Setup.exe` 放在同一目录——两个程序读的是同一个 `hearclear.json`（都在 exe 旁边）。
+`HearClear.dll` 放在同一目录（exe 旁边的 `hearclear.json` 就是它读的那份）。
+
+它也是唯一的设置/安装程序：`HearClear-Setup.exe` 已在合并中删除，装库、应用增量包这些
+命令行活都搬进了这里：
+
+```text
+HearClear-Settings.exe                                        打开界面
+HearClear-Settings.exe --install-radio <zip> <mods 目录>       装本地电台库
+HearClear-Settings.exe --download-radio <mods 目录>            下载并安装上游电台库
+HearClear-Settings.exe --apply-upgrade <包> <mods 目录>        应用警频增量包
+```
 `hearclear-setup` 的更新包白名单里也加了它，所以「检查新版本」会连它一起换掉。
 
 ## 跑起来
