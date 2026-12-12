@@ -30,7 +30,9 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        },
         System::{LibraryLoader::GetModuleHandleW, Threading::CREATE_NO_WINDOW},
         UI::{
             Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE},

@@ -7,7 +7,7 @@ use hearclear::{
     PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
     DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
     MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_RENDERED_FONT_SIZE,
-    POLICE_IDLE_SECONDS_RANGE,
+    POLICE_IDLE_SECONDS_RANGE, RECOMMENDED_FONT_FAMILY, RECOMMENDED_LATIN_FONT_FAMILY,
 };
 use std::{
     collections::BTreeMap,
@@ -370,8 +370,8 @@ fn installed_fonts(window: HWND, directory: &Path) -> Vec<String> {
     }
     let mut choices = vec![AUTO_FONT_FAMILY.into(), DEFAULT_FONT_FAMILY.into()];
     for (family, file) in [
-        ("Source Han Sans SC", "SourceHanSansSC-Regular.otf"),
-        ("Roboto Condensed", "RobotoCondensed-Regular.ttf"),
+        (RECOMMENDED_FONT_FAMILY, "SourceHanSansSC-Regular.otf"),
+        (RECOMMENDED_LATIN_FONT_FAMILY, "RobotoCondensed-Regular.ttf"),
     ] {
         if directory.join("HearClear-fonts").join(file).is_file() {
             choices.push(family.into());
@@ -463,7 +463,7 @@ impl StylesPage {
         }
         form.label(
             [34, 272, 493, 20],
-            "自动字体按中英文选用，也可选系统字体。字间距 −2 至 12 px。",
+            "自动＝中英文各取一款（思源黑体＋Roboto Condensed）。字间距 −2 至 12 px。",
         )?;
         form.label(
             [34, 296, 493, 20],
@@ -573,15 +573,6 @@ impl StylesPage {
                 SendMessageW(control, CB_DELETESTRING, 0, 0);
                 SendMessageW(control, CB_INSERTSTRING, 0, label.as_ptr() as isize);
                 SendMessageW(control, CB_SETCURSEL, selected, 0);
-            }
-        }
-        for (control, spacing) in self.fonts.into_iter().zip(self.spacing) {
-            let family = entered(control);
-            if family.trim().is_empty() || family == "默认字体" {
-                set_text(control, AUTO_FONT_FAMILY);
-            }
-            if entered(spacing).trim().is_empty() {
-                set_text(spacing, "0");
             }
         }
     }
@@ -749,17 +740,6 @@ pub(super) struct AppearancePage {
     heading: HWND,
     /// 「放不下时自动缩字」——作用于全部五个区域。
     fit: HWND,
-    inherited: [InheritedAppearance; Module::ALL.len()],
-}
-
-#[derive(Clone, Copy, Default)]
-struct InheritedAppearance {
-    prefix_color: Option<[u8; 3]>,
-    body_color: Option<[u8; 3]>,
-    prefix_size: Option<i32>,
-    body_size: Option<i32>,
-    secondary_size: Option<i32>,
-    heading_size: Option<i32>,
 }
 
 impl AppearancePage {
@@ -878,10 +858,10 @@ impl AppearancePage {
         )?;
         // 说明放在最下面，四行，整行宽。
         form.label(
-            [34, 392, 493, 68],
+            [34, 392, 493, 84],
             "「段名」＝说话人／标题那一行；「正文」＝滚动字幕主体。\r\n\
 「小字」＝时间列、年龄、标签与页码；「标题」只给警情卡顶部，留空＝正文 × 8/7。\r\n\
-点「…」选色或输入 #RRGGBB；字号按 1080p 像素，清空＝回默认。",
+点「…」选色或输入 #RRGGBB；字号按 1080p 像素。\r\n灰字＝不填时用的默认值；清空＝跟默认走，数字不会被改。",
         )?;
 
         let mut page = Self {
@@ -890,7 +870,6 @@ impl AppearancePage {
             secondary,
             heading,
             fit,
-            inherited: [InheritedAppearance::default(); Module::ALL.len()],
         };
         let layout = settings
             .use_custom_layout
@@ -900,55 +879,52 @@ impl AppearancePage {
         Ok(page)
     }
 
+    /// 把配置写进输入框：填过的显示数字，没填的留空、把「不填会是多少」写进
+    /// 灰字提示。留空才代表「跟默认走」，所以改过别的区域再切回这一页，用户
+    /// 敲进去的数字不会被派生值改写。
     pub fn fill(&mut self, settings: &Settings, layout: Option<&HudLayout>) {
         for (i, area) in Module::ALL.into_iter().enumerate() {
             let block = settings.subtitle_styles.blocks.get(area);
             let panel = HudPanel::place(area, [1920, 1080], settings, layout);
-            let [[pb, pg, pr], [bb, bg, br]] = area.default_inks();
-            let prefix_color = block.paint.prefix.color.unwrap_or([pr, pg, pb]);
-            let body_color = block.paint.body.color.unwrap_or([br, bg, bb]);
-            self.inherited[i] = InheritedAppearance {
-                prefix_color: block.paint.prefix.color.is_none().then_some(prefix_color),
-                body_color: block.paint.body.color.is_none().then_some(body_color),
-                prefix_size: block
-                    .paint
-                    .prefix_size
-                    .is_none()
-                    .then_some(panel.prefix_size),
-                body_size: block.text_size.is_none().then_some(panel.font_size),
-                secondary_size: block
-                    .secondary_text_size
-                    .is_none()
-                    .then_some(panel.secondary_size),
-                heading_size: block
-                    .heading_text_size
-                    .is_none()
-                    .then_some(panel.heading_size),
-            };
+            let [[pr, pg, pb], [br, bg, bb]] = area.default_inks();
             let values = [
-                format_color(prefix_color),
-                block.paint.prefix.opacity.to_string(),
+                block.paint.prefix.color.map(format_color),
+                Some(block.paint.prefix.opacity.to_string()),
+                block.paint.prefix_size.map(|size| size.to_string()),
+                block.paint.body.color.map(format_color),
+                Some(block.paint.body.opacity.to_string()),
+                block.text_size.map(|size| size.to_string()),
+            ];
+            let defaults = [
+                format_color([pr, pg, pb]),
+                "0–100".into(),
                 panel.prefix_size.to_string(),
-                format_color(body_color),
-                block.paint.body.opacity.to_string(),
+                format_color([br, bg, bb]),
+                "0–100".into(),
                 panel.font_size.to_string(),
             ];
-            for (control, value) in self.rows[i].into_iter().zip(values) {
-                set_text(control, &value);
+            for ((control, value), default) in self.rows[i].into_iter().zip(values).zip(defaults) {
+                set_text(control, value.as_deref().unwrap_or_default());
+                set_cue(control, &default);
             }
             if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus]
                 .iter()
                 .position(|&module| module == area)
             {
-                set_text(self.secondary[index], &panel.secondary_size.to_string());
+                let size = block.secondary_text_size;
+                set_text(
+                    self.secondary[index],
+                    &size.map(|size| size.to_string()).unwrap_or_default(),
+                );
+                set_cue(self.secondary[index], &panel.secondary_size.to_string());
             }
             if area == Module::PoliceStatus {
+                let size = block.heading_text_size;
                 set_text(
                     self.heading,
-                    &block
-                        .heading_text_size
-                        .map_or_else(|| panel.heading_size.to_string(), |size| size.to_string()),
+                    &size.map(|size| size.to_string()).unwrap_or_default(),
                 );
+                set_cue(self.heading, &panel.heading_size.to_string());
             }
         }
         // 任一区域开着就显示为勾选：五个区域不一致时，显示未勾选会让下一次
@@ -967,15 +943,15 @@ impl AppearancePage {
         }
     }
 
-    pub fn choose_color(&mut self, owner: HWND, id: usize) {
+    pub fn choose_color(&self, owner: HWND, id: usize) {
         let index = id - FIRST_COLOR_PICKER;
         let control = self.rows[index / 2][(index % 2) * 3];
         let [prefix, body] = Module::ALL[index / 2].default_inks();
-        let [default_b, default_g, default_r] = if index % 2 == 0 { prefix } else { body };
+        let default: [u8; 3] = if index % 2 == 0 { prefix } else { body };
         let [r, g, b] = parse_color(&entered(control))
             .ok()
             .flatten()
-            .unwrap_or([default_r, default_g, default_b]);
+            .unwrap_or(default);
         let mut custom = [0u32; 16];
         let mut request = CHOOSECOLORW {
             lStructSize: size_of::<CHOOSECOLORW>() as u32,
@@ -987,11 +963,6 @@ impl AppearancePage {
         };
         if unsafe { ChooseColorW(&mut request) } != 0 {
             let [r, g, b, _] = request.rgbResult.to_le_bytes();
-            if index % 2 == 0 {
-                self.inherited[index / 2].prefix_color = None;
-            } else {
-                self.inherited[index / 2].body_color = None;
-            }
             set_text(control, &format_color([r, g, b]));
         }
     }
@@ -999,7 +970,7 @@ impl AppearancePage {
     pub fn apply(&self, styles: &mut SubtitleStyles) -> Result<()> {
         let mut blocks = styles.blocks.clone();
         let mut legacy_lyrics = styles.lyrics_size;
-        for ((area, row), inherited) in Module::ALL.into_iter().zip(self.rows).zip(self.inherited) {
+        for (area, row) in Module::ALL.into_iter().zip(self.rows) {
             let [prefix_color, prefix_opacity, prefix_size, body_color, body_opacity, body_size] =
                 row.map(entered);
             let opacity = |value: &str| -> Result<u8> {
@@ -1013,28 +984,16 @@ impl AppearancePage {
             let style = blocks.get_mut(area);
             style.paint = BlockPaint {
                 prefix: InkStyle {
-                    color: parse_color(&prefix_color)?
-                        .filter(|color| Some(*color) != inherited.prefix_color),
+                    color: parse_color(&prefix_color)?,
                     opacity: opacity(&prefix_opacity)?,
                 },
                 body: InkStyle {
-                    color: parse_color(&body_color)?
-                        .filter(|color| Some(*color) != inherited.body_color),
+                    color: parse_color(&body_color)?,
                     opacity: opacity(&body_opacity)?,
                 },
-                prefix_size: parse_size(
-                    &prefix_size,
-                    MIN_RENDERED_FONT_SIZE,
-                    MAX_FONT_SIZE,
-                    inherited.prefix_size,
-                )?,
+                prefix_size: parse_size(&prefix_size, MIN_RENDERED_FONT_SIZE, MAX_FONT_SIZE)?,
             };
-            style.text_size = parse_size(
-                &body_size,
-                MIN_RENDERED_FONT_SIZE,
-                MAX_FONT_SIZE,
-                inherited.body_size,
-            )?;
+            style.text_size = parse_size(&body_size, MIN_RENDERED_FONT_SIZE, MAX_FONT_SIZE)?;
             if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus]
                 .iter()
                 .position(|&module| module == area)
@@ -1043,7 +1002,6 @@ impl AppearancePage {
                     &entered(self.secondary[index]),
                     MIN_RENDERED_FONT_SIZE,
                     MAX_FONT_SIZE,
-                    inherited.secondary_size,
                 )?;
             }
             if area == Module::PoliceStatus {
@@ -1051,7 +1009,6 @@ impl AppearancePage {
                     &entered(self.heading),
                     MIN_RENDERED_FONT_SIZE,
                     MAX_FONT_SIZE,
-                    inherited.heading_size,
                 )?;
             }
             // 五个区域共用这一个开关。只写在界面上真的改过的区域上，免得
@@ -1104,16 +1061,15 @@ fn parse_color(value: &str) -> Result<Option<[u8; 3]>> {
     Ok(Some([r, g, b]))
 }
 
-fn parse_size(value: &str, min: i32, max: i32, inherited: Option<i32>) -> Result<Option<i32>> {
+/// 空＝不填，也就是「跟默认走」；填了就必须是范围内的整数。
+fn parse_size(value: &str, min: i32, max: i32) -> Result<Option<i32>> {
     let value = value.trim();
     if value.is_empty() {
         return Ok(None);
     }
-    let parsed = value.parse::<i32>().ok();
-    if inherited.is_some() && parsed == inherited {
-        return Ok(None);
-    }
-    parsed
+    value
+        .parse::<i32>()
+        .ok()
         .filter(|size| (min..=max).contains(size))
         .map(Some)
         .ok_or_else(|| format!("字号请输入 {min} 到 {max} 之间的整数。").into())
@@ -1499,25 +1455,19 @@ mod tests {
             set_text(styles.spacing[0], "");
             assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 0);
             let mut appearance = AppearancePage::create(parent, module, &initial, &directory)?;
-            // 基础字号是 36（下面那一段「全局字号不被覆盖」就靠它），
-            // 前缀字号按 4/5 派生，所以这里看到的是 28 / 36。
+            // 只有不透明度是显式默认值（100）；颜色与四格字号都留空，
+            // 也就是「跟内置默认走」，默认色值只出现在灰字提示里。
             assert_eq!(
                 appearance.rows[0].map(entered),
-                ["#F38DBD", "100", "28", "#FBFBFB", "100", "36"]
+                ["", "100", "", "", "100", ""]
             );
-            assert!(appearance
-                .rows
-                .into_iter()
-                .flatten()
-                .all(|input| !entered(input).is_empty()));
             let mut draft = initial.subtitle_styles.clone();
             appearance.apply(&mut draft)?;
             assert_eq!(draft.blocks, initial.subtitle_styles.blocks);
             assert!(appearance
                 .secondary
                 .into_iter()
-                .all(|input| !entered(input).is_empty()));
-            // 填一个和继承值不同的数才算"改过"：填成继承来的那个数等于清空。
+                .all(|input| entered(input).is_empty()));
             set_text(appearance.secondary[0], "25");
             set_text(appearance.secondary[1], "21");
             appearance.apply(&mut draft)?;
@@ -1536,8 +1486,25 @@ mod tests {
             };
             appearance.fill(&changed, None);
             assert_eq!(entered(appearance.rows[0][0]), "#998877");
-            assert_eq!(entered(appearance.rows[0][2]), "28");
-            assert_eq!(entered(appearance.rows[0][5]), "36");
+            // 没填过的字号还是空的：填了颜色不会顺手把派生值写成数字。
+            assert!(entered(appearance.rows[0][2]).is_empty());
+            assert!(entered(appearance.rows[0][5]).is_empty());
+            // 联动回归：电台正文字号填成 40，保存后再重填，只有这一格是数字，
+            // 同区域的段名和其他四个区域都不会被派生值改写。
+            set_text(appearance.rows[0][5], "40");
+            let mut pinned = initial.subtitle_styles.clone();
+            appearance.apply(&mut pinned)?;
+            assert_eq!(pinned.blocks.dialogue.text_size, Some(40));
+            let changed = Settings {
+                text_size: 36,
+                subtitle_styles: pinned,
+                ..initial.clone()
+            };
+            appearance.fill(&changed, None);
+            assert_eq!(entered(appearance.rows[0][5]), "40");
+            assert!(entered(appearance.rows[0][2]).is_empty());
+            assert!(entered(appearance.rows[1][5]).is_empty());
+            assert!(entered(appearance.rows[3][5]).is_empty());
             set_checked(form.show_subtitles, false);
             set_checked(form.use_layout, false);
             unsafe {

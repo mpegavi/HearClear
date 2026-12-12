@@ -188,6 +188,11 @@ pub enum LyricsMode {
 
 pub const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
 pub const AUTO_FONT_FAMILY: &str = "自动（中英分开）";
+/// 随包分发的思源黑体。五个区域默认都用它；混排里的英文与数字由渲染端
+/// 换用同一包里的 Roboto Condensed（见 `RECOMMENDED_LATIN_FONT_FAMILY`），
+/// 所以钉住这一款字体不会把英文变成宽字距的汉字字形。
+pub const RECOMMENDED_FONT_FAMILY: &str = "Source Han Sans SC";
+pub const RECOMMENDED_LATIN_FONT_FAMILY: &str = "Roboto Condensed";
 pub const LETTER_SPACING_RANGE: std::ops::RangeInclusive<i32> = -2..=12;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -244,7 +249,7 @@ impl BlockPaint {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BlockStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +284,26 @@ pub struct BlockStyle {
 
 fn is_zero(value: &i32) -> bool {
     *value == 0
+}
+
+impl Default for BlockStyle {
+    /// 新装与「恢复默认」用的排版：字体直接写死成随包分发的思源黑体，
+    /// 字号、颜色、位置都留空（按 1080p 与各区域的名义尺寸推导）。
+    fn default() -> Self {
+        Self {
+            font_family: Some(RECOMMENDED_FONT_FAMILY.into()),
+            text_size: None,
+            secondary_text_size: None,
+            heading_text_size: None,
+            letter_spacing: 0,
+            position: None,
+            size: None,
+            scale: None,
+            fit_text: None,
+            wrap_width: None,
+            paint: BlockPaint::default(),
+        }
+    }
 }
 
 impl BlockStyle {

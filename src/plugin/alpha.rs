@@ -208,7 +208,8 @@ impl Surface {
     fn fallback_font(&mut self, text: &[u16], size: i32, bold: bool, face: FontFace) -> HFONT {
         let style = self.style(size, bold, face);
         let east_asian = font_render::has_east_asian_text(text);
-        let family = if style.family == AUTO_FONT_FAMILY {
+        // 与 DirectWrite 那条路一致：自动或随包字体都按中英文分开取。
+        let family = if font_render::bundled_pair(style.family) {
             if east_asian {
                 DEFAULT_FONT_FAMILY
             } else {

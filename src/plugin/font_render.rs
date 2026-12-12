@@ -19,8 +19,8 @@ use windows::{
     },
 };
 
-const CJK: &str = "Source Han Sans SC";
-const LATIN: &str = "Roboto Condensed";
+const CJK: &str = crate::settings::RECOMMENDED_FONT_FAMILY;
+const LATIN: &str = crate::settings::RECOMMENDED_LATIN_FONT_FAMILY;
 const SYMBOL: &str = "Segoe UI Symbol";
 const FONT_FILES: [&str; 5] = [
     "SourceHanSansSC-Regular.otf",
@@ -33,6 +33,14 @@ static FONT_DIRECTORY: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 thread_local! {
     static ENGINE: Option<Rc<Engine>> = Engine::new().map(Rc::new);
+}
+
+/// 「自动（中英分开）」与两款随包字体走同一条路：中文思源黑体、英文与数字
+/// Roboto Condensed。设置里把字体钉成思源黑体时，混排里的英文仍然换用窄体。
+pub(crate) fn bundled_pair(family: &str) -> bool {
+    family == AUTO_FONT_FAMILY
+        || family.eq_ignore_ascii_case(CJK)
+        || family.eq_ignore_ascii_case(LATIN)
 }
 
 pub fn initialize_hud_fonts(directory: &Path) {
@@ -156,22 +164,22 @@ impl Engine {
         style: Style<'a>,
         east_asian: bool,
     ) -> (&'a str, Option<&IDWriteFontCollection>) {
-        if style.family == AUTO_FONT_FAMILY {
-            if east_asian && self.bundled_cjk {
+        // 「自动（中英分开）」和两款随包字体都走同一条路：中文用思源黑体，
+        // 英文与数字用 Roboto Condensed。设置里把字体钉成思源黑体时，混排里
+        // 的英文不会跟着变成宽字距的汉字字形；随包字体不在时退回系统字体。
+        if !bundled_pair(style.family) {
+            return (style.family, None);
+        }
+        if east_asian {
+            if self.bundled_cjk {
                 (CJK, self.fonts.as_ref())
-            } else if east_asian {
-                (DEFAULT_FONT_FAMILY, None)
-            } else if self.bundled_latin {
-                (LATIN, self.fonts.as_ref())
             } else {
-                ("Segoe UI", None)
+                (DEFAULT_FONT_FAMILY, None)
             }
-        } else if (style.family.eq_ignore_ascii_case(CJK) && self.bundled_cjk)
-            || (style.family.eq_ignore_ascii_case(LATIN) && self.bundled_latin)
-        {
-            (style.family, self.fonts.as_ref())
+        } else if self.bundled_latin {
+            (LATIN, self.fonts.as_ref())
         } else {
-            (style.family, None)
+            ("Segoe UI", None)
         }
     }
 
@@ -262,7 +270,7 @@ impl Engine {
                     bounds[1].max(1) as f32,
                 )
                 .ok()?;
-            if style.family == AUTO_FONT_FAMILY && east_asian {
+            if bundled_pair(style.family) && east_asian {
                 let (english, collection) = self.family(style, false);
                 let english = wide(english);
                 for range in latin_runs(text) {

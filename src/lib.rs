@@ -1,7 +1,7 @@
-pub mod benchmark;
-pub mod builder;
 #[cfg(test)]
 mod bench_probe;
+pub mod benchmark;
+pub mod builder;
 mod compact;
 mod conversation_catalog;
 // 采集层只在 Windows 编译，非 Windows 构建时这里的下混函数只在测试里用到。
@@ -52,7 +52,8 @@ pub use settings::{
     DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_SCALE, DEFAULT_POLICE_IDLE_SECONDS,
     DEFAULT_POLICE_RECENT_LINES, FONT_SIZE_RANGE, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
     MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_FONT_SIZE, MIN_RENDERED_FONT_SIZE,
-    POLICE_CARD_SCALE_RANGE, POLICE_IDLE_SECONDS_RANGE,
+    POLICE_CARD_SCALE_RANGE, POLICE_IDLE_SECONDS_RANGE, RECOMMENDED_FONT_FAMILY,
+    RECOMMENDED_LATIN_FONT_FAMILY,
 };
 
 #[cfg(windows)]
