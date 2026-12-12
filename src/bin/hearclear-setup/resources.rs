@@ -161,6 +161,41 @@ impl RadioInstall {
     }
 }
 
+/// Only `*-Upgrade.zip` counts: the full packs are called
+/// `LocalizationPlus-Database-Police-2026.12.7.zip`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_upgrade_asset(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".zip") && lower.contains("upgrade")
+}
+
+/// True when `candidate` is a newer upgrade than `current`. Dates are
+/// `YYYY-MM-DD`, so they compare as text; a dated release always beats an
+/// undated one, because the undated one came from a page we could not read.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn upgrade_is_fresher(current: Option<&str>, candidate: Option<&str>) -> bool {
+    match (current, candidate) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(current), Some(candidate)) => candidate > current,
+    }
+}
+
+/// GitHub hands back `2026-12-07T09:12:33Z`; the setup window only needs the day.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn date_of(published_at: &str) -> Option<String> {
+    let date = published_at.get(..10)?;
+    let bytes = date.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
+    shaped.then(|| date.to_string())
+}
+
 pub fn install_local_archive(archive: &Path, root: &Path) -> Result<RadioInstall> {
     let cancel = AtomicBool::new(false);
     if sha256(archive, &cancel, &|_, _| {})? != Pack::Radio.bundled_digest() {
@@ -193,116 +228,7 @@ pub fn fetch(
     {
         return Ok(format!("{}已安装 {}。", pack.label(), version));
     }
-    let destination = cache.join(&download.filename);
-    let stamp = cache.join(format!("{}.verified", download.filename));
-    let valid_cache = if destination.try_exists()? {
-        status(format!("正在检查已下载的{}…", pack.label()));
-        verified_download(&destination, &stamp, download, cancel, &|_, _| {})?
-    } else {
-        false
-    };
-
-    if !valid_cache {
-        fs::create_dir_all(cache)?;
-        // 2 GB 的警频包下到一半没空间，比什么都不做更糟：先问清楚。
-        if let Some(size) = download.size {
-            let needed = size.saturating_mul(2).saturating_add(256 << 20);
-            let free = free_bytes(cache)?;
-            if free < needed {
-                return Err(format!(
-                    "磁盘空间不足：{} 需要约 {} GiB（下载 + 解包），当前可用 {:.1} GiB。请清理后重试。",
-                    pack.label(),
-                    needed / (1 << 30),
-                    free as f64 / (1u64 << 30) as f64
-                )
-                .into());
-            }
-        }
-        let _ = fs::remove_file(&stamp);
-        let partial = cache.join(format!("{}.partial", download.filename));
-        // A 2 GB single stream keeps one connection busy for half an hour and a
-        // drop costs the whole run. GitHub serves ranges, so pull four at once
-        // and fall back to the single stream if anything about that fails.
-        let mut fetched = false;
-        if let Some(size) = download.size {
-            if size >= SEGMENT_THRESHOLD {
-                fetched =
-                    download_segmented(&download.url, &partial, size, cancel, status, SEGMENTS)?;
-            }
-        }
-        if !fetched {
-            let mut command = release_catalog::curl()?;
-            command.args([
-                "--connect-timeout",
-                "20",
-                "--retry",
-                "2",
-                "--retry-all-errors",
-                "--max-time",
-                "43200",
-                "--speed-limit",
-                "1024",
-                "--speed-time",
-                "30",
-            ]);
-            if partial.is_file() && fs::metadata(&partial).is_ok_and(|info| info.len() > 0) {
-                command.args(["--continue-at", "-"]);
-            }
-            if let Some(size) = download.size {
-                command.arg("--max-filesize").arg(size.to_string());
-            }
-            let log = cache.join(format!("{}.log", download.filename));
-            let mut child = command
-                .arg("--output")
-                .arg(&partial)
-                .arg(&download.url)
-                .stdout(Stdio::null())
-                .stderr(File::create(&log)?)
-                .spawn()?;
-            let exit = loop {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("下载已取消。".into());
-                }
-                if let Some(exit) = child.try_wait()? {
-                    break exit;
-                }
-                let bytes = fs::metadata(&partial).map_or(0, |info| info.len());
-                let size = download
-                    .size
-                    .map_or_else(String::new, |size| format!(" / {} MiB", size / 1_048_576));
-                status(format!(
-                    "正在下载{} {}… {} MiB{size}",
-                    pack.label(),
-                    download.version,
-                    bytes / 1_048_576
-                ));
-                thread::sleep(Duration::from_millis(400));
-            };
-            if !exit.success() {
-                let detail = fs::read_to_string(&log).unwrap_or_default();
-                return Err(
-                    format!("{}下载失败（{exit}）\n{}", pack.label(), detail.trim()).into(),
-                );
-            }
-        }
-        let label = pack.label();
-        if !matches_download(&partial, download, cancel, &|read, total| {
-            let total = if total == 0 {
-                String::new()
-            } else {
-                format!(" / {} MiB", total / 1_048_576)
-            };
-            status(format!("正在校验{label}… {} MiB{total}", read / 1_048_576));
-        })? {
-            let _ = fs::remove_file(&partial);
-            return Err(format!("{}的文件大小或 SHA-256 与发布记录不符。", pack.label()).into());
-        }
-        check_cancel(cancel)?;
-        fs::rename(partial, &destination)?;
-        write_stamp(&destination, &stamp, download)?;
-    }
+    let destination = cache_archive(download, cache, cancel, pack.label(), status)?;
     status(format!(
         "正在解包并安装{} {}…",
         pack.label(),
@@ -321,6 +247,121 @@ pub fn fetch(
         ),
         RadioInstall::Existing => format!("{}已有同版或更新版本。", pack.label()),
     })
+}
+
+/// Download `item` into the cache (or reuse a verified copy) and hand back the path.
+#[cfg(windows)]
+fn cache_archive(
+    item: &Download,
+    cache: &Path,
+    cancel: &AtomicBool,
+    label: &str,
+    status: &impl Fn(String),
+) -> Result<PathBuf> {
+    use std::{process::Stdio, thread, time::Duration};
+
+    check_cancel(cancel)?;
+    let destination = cache.join(&item.filename);
+    let stamp = cache.join(format!("{}.verified", item.filename));
+    let valid_cache = if destination.try_exists()? {
+        status(format!("正在检查已下载的{label}…"));
+        verified_download(&destination, &stamp, item, cancel, &|_, _| {})?
+    } else {
+        false
+    };
+    if valid_cache {
+        return Ok(destination);
+    }
+    fs::create_dir_all(cache)?;
+    // 2 GB 的警频包下到一半没空间，比什么都不做更糟：先问清楚。
+    if let Some(size) = item.size {
+        let needed = size.saturating_mul(2).saturating_add(256 << 20);
+        let free = free_bytes(cache)?;
+        if free < needed {
+            return Err(format!(
+                "磁盘空间不足：{label}需要约 {} GiB（下载 + 解包），当前可用 {:.1} GiB。请清理后重试。",
+                needed / (1 << 30),
+                free as f64 / (1u64 << 30) as f64
+            )
+            .into());
+        }
+    }
+    let _ = fs::remove_file(&stamp);
+    let partial = cache.join(format!("{}.partial", item.filename));
+    // A 2 GB single stream keeps one connection busy for half an hour and a
+    // drop costs the whole run. GitHub serves ranges, so pull four at once and
+    // fall back to the single stream if anything about that fails.
+    let mut fetched = false;
+    if let Some(size) = item.size {
+        if size >= SEGMENT_THRESHOLD {
+            fetched = download_segmented(&item.url, &partial, size, cancel, status, SEGMENTS)?;
+        }
+    }
+    if !fetched {
+        let mut command = release_catalog::curl()?;
+        command.args([
+            "--connect-timeout",
+            "20",
+            "--retry",
+            "2",
+            "--retry-all-errors",
+            "--max-time",
+            "43200",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "30",
+        ]);
+        if partial.is_file() && fs::metadata(&partial).is_ok_and(|info| info.len() > 0) {
+            command.args(["--continue-at", "-"]);
+        }
+        if let Some(size) = item.size {
+            command.arg("--max-filesize").arg(size.to_string());
+        }
+        let log = cache.join(format!("{}.log", item.filename));
+        let mut child = command
+            .arg("--output")
+            .arg(&partial)
+            .arg(&item.url)
+            .stdout(Stdio::null())
+            .stderr(File::create(&log)?)
+            .spawn()?;
+        let exit = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("下载已取消。".into());
+            }
+            if let Some(exit) = child.try_wait()? {
+                break exit;
+            }
+            let bytes = fs::metadata(&partial).map_or(0, |info| info.len());
+            let size = item
+                .size
+                .map_or_else(String::new, |size| format!(" / {} MiB", size / 1_048_576));
+            status(format!("正在下载{label}… {} MiB{size}", bytes / 1_048_576));
+            thread::sleep(Duration::from_millis(400));
+        };
+        if !exit.success() {
+            let detail = fs::read_to_string(&log).unwrap_or_default();
+            return Err(format!("{label}下载失败（{exit}）\n{}", detail.trim()).into());
+        }
+    }
+    if !matches_download(&partial, item, cancel, &|read, total| {
+        let total = if total == 0 {
+            String::new()
+        } else {
+            format!(" / {} MiB", total / 1_048_576)
+        };
+        status(format!("正在校验{label}… {} MiB{total}", read / 1_048_576));
+    })? {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("{label}的文件大小或 SHA-256 与发布记录不符。").into());
+    }
+    check_cancel(cancel)?;
+    fs::rename(partial, &destination)?;
+    write_stamp(&destination, &stamp, item)?;
+    Ok(destination)
 }
 
 /// A cached archive is only re-hashed when its size or mtime changed since the
@@ -551,6 +592,16 @@ pub fn apply_upgrade(
     };
     let package_dir = hearclear::upgrade::package_root(&work);
     let delta = hearclear::upgrade::read_package(&package_dir)?;
+    // 增量包只对某个底库成立。先核这一条，否则装错顺序只会止步于逐文件
+    // SHA 不符，报错完全看不出「该先装整包」。
+    if let Ok(baseline) = delta.baseline.parse::<DatabaseVersion>() {
+        if baseline != installed {
+            return Err(format!(
+                "这个增量包是给 {baseline} 准备的，当前装的是 {installed}。\n请先在「资源下载」里装 {baseline} 完整库，再装增量包。"
+            )
+            .into());
+        }
+    }
     let next: DatabaseVersion = match version {
         Some(text) => text.parse()?,
         None => {
@@ -615,6 +666,45 @@ pub fn apply_upgrade(
     Ok(format!(
         "警频库已从 {installed} 增量更新到 {next}，旧目录保留。"
     ))
+}
+
+/// Install an upstream upgrade package found by `release_catalog`.
+#[cfg(windows)]
+pub fn fetch_upgrade(
+    upgrade: &super::release_catalog::Upgrade,
+    cache: &Path,
+    directory: &Path,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+) -> Result<String> {
+    let root = hearclear::configured_resource_directory(directory)?;
+    let marker = cache.join(format!("{}.applied", upgrade.filename));
+    if let Some(installed) = installed_version(&root, Channel::Police)? {
+        if let Ok(applied) = fs::read_to_string(&marker) {
+            if applied
+                .trim()
+                .parse::<DatabaseVersion>()
+                .is_ok_and(|applied| installed >= applied)
+            {
+                return Ok(format!("警频库已装有 {installed}，这个增量包不用再装。"));
+            }
+        }
+    }
+    // 走和整包同一条下载/校验/缓存路径，只是版本号对增量包没有意义。
+    let item = super::release_catalog::Download {
+        version: hearclear::database_version::BUNDLED_VERSION,
+        filename: upgrade.filename.clone(),
+        digest: upgrade.digest.clone(),
+        size: upgrade.size,
+        url: upgrade.url.clone(),
+        published: upgrade.published.clone(),
+    };
+    let package = cache_archive(&item, cache, cancel, "增量更新包", status)?;
+    let summary = apply_upgrade(&package, directory, None, cancel, status)?;
+    if let Some(installed) = installed_version(&root, Channel::Police)? {
+        let _ = fs::write(&marker, installed.to_string());
+    }
+    Ok(summary)
 }
 
 fn unpack_upgrade(archive: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()> {
@@ -1017,5 +1107,51 @@ impl Drop for Stage {
             return;
         }
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{date_of, is_upgrade_asset, upgrade_is_fresher};
+
+    #[test]
+    fn a_release_timestamp_gives_up_the_day_only() {
+        assert_eq!(
+            date_of("2026-12-07T09:12:33Z").as_deref(),
+            Some("2026-12-07")
+        );
+        assert_eq!(
+            date_of("2026-01-31T23:59:59Z").as_deref(),
+            Some("2026-01-31")
+        );
+    }
+
+    #[test]
+    fn only_upgrade_archives_count() {
+        assert!(is_upgrade_asset(
+            "Veyra-LocalizationPlus-2.2.5.2-Official-2.2.5-RadioSub-Upgrade.zip"
+        ));
+        assert!(!is_upgrade_asset(
+            "LocalizationPlus-Database-Police-2026.12.7.zip"
+        ));
+        assert!(!is_upgrade_asset("upgrade.txt"));
+    }
+
+    #[test]
+    fn the_newer_date_wins_and_dated_beats_undated() {
+        assert!(upgrade_is_fresher(None, Some("2026-12-05")));
+        assert!(upgrade_is_fresher(Some("2026-12-05"), Some("2026-12-20")));
+        assert!(!upgrade_is_fresher(Some("2026-12-20"), Some("2026-12-05")));
+        assert!(!upgrade_is_fresher(Some("2026-12-20"), None));
+        assert!(upgrade_is_fresher(None, None));
+    }
+
+    #[test]
+    fn anything_that_is_not_a_day_is_dropped() {
+        assert_eq!(date_of("2026-12-07").as_deref(), Some("2026-12-07"));
+        assert_eq!(date_of("2026-12-7"), None);
+        assert_eq!(date_of("2026-12-7T00:00:00Z"), None);
+        assert_eq!(date_of("07.12.2026"), None);
+        assert_eq!(date_of(""), None);
     }
 }

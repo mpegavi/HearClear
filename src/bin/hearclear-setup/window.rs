@@ -27,8 +27,9 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, COLOR_WINDOW, MONITORINFO,
-            MONITOR_DEFAULTTONEAREST},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, COLOR_WINDOW, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE},
@@ -54,15 +55,19 @@ const APPEARANCE_TAB: usize = 109;
 const POLICE_TAB: usize = 110;
 /// 资源库复选框的控件 ID 起点。必须避开 100–119（标签页、关闭、下载等）。
 const PACK_BASE: usize = 120;
+/// 增量更新包那一行（`PACK_BASE + 4`，避开 100–119）。
+const UPGRADE: usize = PACK_BASE + 4;
 const CHECKED: usize = 1;
 const COMPACT_WINDOW: [i32; 2] = [580, 580];
 const POSITION_WINDOW: [i32; 2] = [880, 725];
-const CHANNEL_NAMES: [&str; Channel::ALL.len()] = ["电台与播客", "音乐歌词", "路人对白", "警频字幕与警情卡"];
+const CHANNEL_NAMES: [&str; Channel::ALL.len()] =
+    ["电台与播客", "音乐歌词", "路人对白", "警频字幕与警情卡"];
 const CHANNEL_HINT: &str = "勾选设置默认开关。「游戏内状态」会跟随游戏内的快捷键刷新。";
 
 enum Update {
     Status(String),
     Installed(Pack),
+    Upgraded,
     Finished(Result<String>),
 }
 
@@ -116,7 +121,7 @@ struct SetupWindow {
     media_stereo_filter: HWND,
     next_status: Instant,
     language: String,
-    download_controls: [HWND; 11],
+    download_controls: [HWND; 12],
     download_hint: HWND,
     download_selection: HWND,
     refresh_releases: HWND,
@@ -127,6 +132,7 @@ struct SetupWindow {
     resource_dir: PathBuf,
     download_dir: PathBuf,
     packs: [HWND; 4],
+    upgrade: HWND,
     status: HWND,
     download: HWND,
     close: HWND,
@@ -300,8 +306,11 @@ impl SetupWindow {
         let shortcuts = settings.channel_hotkeys();
         for (i, channel) in Channel::ALL.into_iter().enumerate() {
             let y = 127 + 44 * i as i32;
-            channel_checks[i] =
-                checkbox([20, y, 138, 28], CHANNEL_NAMES[i], settings.channels.enabled(channel))?;
+            channel_checks[i] = checkbox(
+                [20, y, 138, 28],
+                CHANNEL_NAMES[i],
+                settings.channels.enabled(channel),
+            )?;
             channel_hotkeys[i] =
                 preferences::hotkey_input(hwnd, module, [163, y, 128, 25], shortcuts[i])?;
             channel_status[i] = text([303, y + 4, 103, 22], "")?;
@@ -320,7 +329,7 @@ impl SetupWindow {
 
         let download_hint = text(
             [20, 62, 521, 42],
-            "下载后自动安装。游戏已打开时，关掉再打开该频道即可。警频解包需要时间，建议预留 12 GB 空间。",
+            "下载后自动安装：完整库按上到下的顺序装，增量更新包永远最后装。游戏已打开时，关掉再打开该频道即可。警频解包需要时间，建议预留 12 GB 空间。",
         )?;
         let mut packs = [0; 4];
         for (index, pack) in Pack::ALL.into_iter().enumerate() {
@@ -329,7 +338,7 @@ impl SetupWindow {
                 module,
                 w!("BUTTON"),
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                [20, 112 + 31 * index as i32, 521, 26],
+                [20, 112 + 27 * index as i32, 521, 26],
                 // 从 120 起编号：110 已经是 POLICE_TAB，若资源库复选框也用 110，
                 // 在「资源下载」页点第一个复选框会命中 `(POLICE_TAB, BN_CLICKED)`
                 // 而跳到「警频与警情」页。
@@ -337,6 +346,16 @@ impl SetupWindow {
                 pack.label(),
             )?;
         }
+        // 增量包单独一行：它挂在警频库上，装完整包才能装，所以永远排在最后。
+        let upgrade = control(
+            hwnd,
+            module,
+            w!("BUTTON"),
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            [20, 112 + 27 * Pack::ALL.len() as i32, 521, 26],
+            UPGRADE,
+            "增量更新包",
+        )?;
         let resource_dir = settings.resource_root(&directory);
         let resource_label = text(
             [20, 250, 521, 40],
@@ -401,6 +420,7 @@ impl SetupWindow {
                 packs[1],
                 packs[2],
                 packs[3],
+                upgrade,
                 resource_label,
                 open_resources,
                 download_selection,
@@ -412,6 +432,7 @@ impl SetupWindow {
             resource_dir,
             download_dir: directory.join("HearClear-downloads"),
             packs,
+            upgrade,
             status,
             download,
             close,
@@ -470,7 +491,12 @@ impl SetupWindow {
             let viewport = Report::running(&self.directory).and_then(|report| report.viewport);
             self.preview.refresh(settings, layout, viewport);
         }
-        for hwnd in [self.position_hint, self.preview.hwnd, self.reset_positions, self.position_readout] {
+        for hwnd in [
+            self.position_hint,
+            self.preview.hwnd,
+            self.reset_positions,
+            self.position_readout,
+        ] {
             show(hwnd, page == Page::Position);
         }
         for hwnd in self.download_controls {
@@ -523,7 +549,10 @@ impl SetupWindow {
             ];
         }
         let (mut x, mut y) = (current.left, current.top);
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..unsafe { zeroed() } };
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..unsafe { zeroed() }
+        };
         let nearest = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
         if nearest != 0 && unsafe { GetMonitorInfoW(nearest, &mut monitor) } != 0 {
             let work = monitor.rcWork;
@@ -574,9 +603,15 @@ impl SetupWindow {
             self.preview.resize(canvas);
             let canvas_end = 106 + canvas[1];
             move_control(self.reset_positions, [20, canvas_end + 10, 133, 28]);
-            move_control(self.position_readout, [169, canvas_end + 14, (right - 169).max(1), 23]);
+            move_control(
+                self.position_readout,
+                [169, canvas_end + 14, (right - 169).max(1), 23],
+            );
             move_control(self.position_hint, [20, 64, canvas[0], 37]);
-            move_control(self.preferences_status, [20, client_height - 77, canvas[0], 29]);
+            move_control(
+                self.preferences_status,
+                [20, client_height - 77, canvas[0], 29],
+            );
             move_control(self.apply, [right - 240, client_height - 46, 125, 30]);
             move_control(self.close, [right - 105, client_height - 46, 105, 30]);
         }
@@ -670,6 +705,12 @@ impl SetupWindow {
                     }
                 }
             }
+            // 版本号本身就是日期，但 `2026.12.7` 和 `2026.12.20` 并排看不出版序，
+            // 所以另外把发布日写出来。
+            if let Some(date) = download.and_then(|asset| asset.published.as_deref()) {
+                use std::fmt::Write;
+                let _ = write!(label, " · 发布 {date}");
+            }
             if let Some(size) = download
                 .filter(|asset| current.is_none_or(|v| v < asset.version))
                 .and_then(|asset| asset.size)
@@ -683,6 +724,31 @@ impl SetupWindow {
             }
             set_text(button, &label);
         }
+        let mut label = String::from("增量更新包");
+        match (
+            self.catalog.as_ref(),
+            self.catalog
+                .as_ref()
+                .and_then(|catalog| catalog.upgrade.as_ref()),
+        ) {
+            (None, _) => {}
+            (Some(_), None) => label.push_str(" · 暂无可用的更新"),
+            (Some(_), Some(upgrade)) => {
+                use std::fmt::Write;
+                if let Some(date) = upgrade.published.as_deref() {
+                    let _ = write!(label, " · 发布 {date}");
+                }
+                if let Some(size) = upgrade.size {
+                    if size >= 1_000_000_000 {
+                        let _ = write!(label, " · {:.2} GB", size as f64 / 1_000_000_000.0);
+                    } else {
+                        let _ = write!(label, " · {:.1} MB", size as f64 / 1_000_000.0);
+                    }
+                }
+                label.push_str("（装在警频库上，最后安装）");
+            }
+        }
+        set_text(self.upgrade, &label);
         self.refresh_download_selection();
     }
 
@@ -693,13 +759,26 @@ impl SetupWindow {
         let mut unavailable = 0;
         for (pack, button) in Pack::ALL.into_iter().zip(self.packs) {
             let chosen = checked(button);
-            let available = self.catalog.as_ref().is_some_and(|catalog| catalog.get(pack).is_some());
+            let available = self
+                .catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.get(pack).is_some());
             selected += usize::from(chosen);
             unavailable += usize::from(chosen && !available);
             // Allow users to clear a selection even if the refreshed catalog omits that pack.
             let selectable = !busy && (checking || self.catalog.is_none() || available || chosen);
             unsafe { EnableWindow(button, i32::from(selectable)) };
         }
+        let chosen_upgrade = checked(self.upgrade);
+        let upgrade_available = self
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.upgrade.is_some());
+        selected += usize::from(chosen_upgrade);
+        unavailable += usize::from(chosen_upgrade && !upgrade_available);
+        let selectable_upgrade =
+            !busy && (checking || self.catalog.is_none() || upgrade_available || chosen_upgrade);
+        unsafe { EnableWindow(self.upgrade, i32::from(selectable_upgrade)) };
         let hint = if busy {
             "正在处理所选资源。".to_owned()
         } else if checking {
@@ -707,7 +786,7 @@ impl SetupWindow {
         } else if self.catalog.is_none() {
             "请先检查更新，可提前勾选资源。".into()
         } else if selected == 0 {
-            "勾选要下载或更新的资源库。".into()
+            "勾选要下载的完整库；增量更新包需要先有警频库。".into()
         } else if unavailable != 0 {
             format!("已选 {selected} 项，其中 {unavailable} 项暂不可下载。请取消该项或重新检查。")
         } else {
@@ -715,7 +794,10 @@ impl SetupWindow {
         };
         set_text(self.download_selection, &hint);
         unsafe {
-            EnableWindow(self.download, i32::from(!busy && !checking && selected > 0 && unavailable == 0));
+            EnableWindow(
+                self.download,
+                i32::from(!busy && !checking && selected > 0 && unavailable == 0),
+            );
             EnableWindow(self.refresh_releases, i32::from(!busy && !checking));
         }
     }
@@ -723,7 +805,9 @@ impl SetupWindow {
     fn refresh_channels(&mut self) {
         self.next_status = Instant::now() + Duration::from_millis(650);
         let live = Report::running(&self.directory);
-        let resources = live.as_ref().filter(|report| report.matches_resources(&self.resource_dir, &self.language));
+        let resources = live
+            .as_ref()
+            .filter(|report| report.matches_resources(&self.resource_dir, &self.language));
         for (index, channel) in Channel::ALL.into_iter().enumerate() {
             let status = resources.map_or_else(
                 || ChannelStatus::inspect(&self.resource_dir, channel),
@@ -734,7 +818,9 @@ impl SetupWindow {
                 self.channel_labels[index] = Some(status);
             }
             let display = live.as_ref().map_or("游戏未运行", |report| {
-                report.hud.map_or("状态未上报", |hud| hud.label(channel, report.channels[index]))
+                report.hud.map_or("状态未上报", |hud| {
+                    hud.label(channel, report.channels[index])
+                })
             });
             if self.channel_live_labels[index] != display {
                 set_text(self.channel_live[index], display);
@@ -752,46 +838,56 @@ impl SetupWindow {
                     })
                     .map(|(index, detail)| format!("{}：{detail}", CHANNEL_NAMES[index]))
                     .or_else(|| {
-                        report.loaded.iter().enumerate().find_map(|(index, loaded)| {
-                            let loaded = loaded.parse::<DatabaseVersion>().ok()?;
-                            let installed =
-                                installed_version(&self.resource_dir, Channel::ALL[index])
-                                    .ok()
-                                    .flatten()?;
-                            (installed > loaded).then(|| {
-                                format!(
-                                    "{}有新版本。在游戏里关掉再打开该频道后加载。",
-                                    CHANNEL_NAMES[index]
-                                )
+                        report
+                            .loaded
+                            .iter()
+                            .enumerate()
+                            .find_map(|(index, loaded)| {
+                                let loaded = loaded.parse::<DatabaseVersion>().ok()?;
+                                let installed =
+                                    installed_version(&self.resource_dir, Channel::ALL[index])
+                                        .ok()
+                                        .flatten()?;
+                                (installed > loaded).then(|| {
+                                    format!(
+                                        "{}有新版本。在游戏里关掉再打开该频道后加载。",
+                                        CHANNEL_NAMES[index]
+                                    )
+                                })
                             })
-                        })
                     })
                     .or_else(|| {
-                        report.channels.iter().enumerate().find_map(|(index, status)| {
-                            (*status == ChannelStatus::Missing
-                                && installed_version(&self.resource_dir, Channel::ALL[index])
-                                    .ok()
-                                    .flatten()
-                                    .is_some())
-                            .then(|| {
-                                format!(
-                                    "{}已安装。在游戏里关掉再打开该频道后加载。",
-                                    CHANNEL_NAMES[index]
-                                )
+                        report
+                            .channels
+                            .iter()
+                            .enumerate()
+                            .find_map(|(index, status)| {
+                                (*status == ChannelStatus::Missing
+                                    && installed_version(&self.resource_dir, Channel::ALL[index])
+                                        .ok()
+                                        .flatten()
+                                        .is_some())
+                                .then(|| {
+                                    format!(
+                                        "{}已安装。在游戏里关掉再打开该频道后加载。",
+                                        CHANNEL_NAMES[index]
+                                    )
+                                })
                             })
-                        })
                     })
             })
             .or_else(|| {
                 // 游戏在跑，但用的不是这里设的资源目录：把实际目录说出来，
                 // 否则「为什么没加载」在界面上完全看不出来。
-                live.as_ref().filter(|report| !report.matches_resources(&self.resource_dir, &self.language)).map(|report| {
-                    format!(
-                        "游戏正在用另一个资源目录：{}。这里设置的是：{}",
-                        report.resource_root().display(),
-                        self.resource_dir.display()
-                    )
-                })
+                live.as_ref()
+                    .filter(|report| !report.matches_resources(&self.resource_dir, &self.language))
+                    .map(|report| {
+                        format!(
+                            "游戏正在用另一个资源目录：{}。这里设置的是：{}",
+                            report.resource_root().display(),
+                            self.resource_dir.display()
+                        )
+                    })
             })
             .unwrap_or_else(|| CHANNEL_HINT.to_string());
         if self.channel_note != note {
@@ -860,7 +956,9 @@ impl SetupWindow {
             self.check_catalog();
             return;
         };
-        let selected: Option<Vec<_>> = Pack::ALL.into_iter().zip(self.packs)
+        let selected: Option<Vec<_>> = Pack::ALL
+            .into_iter()
+            .zip(self.packs)
             .filter(|&(_, button)| checked(button))
             .map(|(pack, _)| catalog.get(pack).cloned().map(|item| (pack, item)))
             .collect();
@@ -868,16 +966,33 @@ impl SetupWindow {
             self.refresh_download_selection();
             return;
         };
-        if selected.is_empty() {
+        let wants_upgrade = checked(self.upgrade);
+        let upgrade = catalog.upgrade.clone();
+        if wants_upgrade {
+            // 增量包只改警频那几个文件，底库必须是它认得的那一版，否则装了也白装。
+            let police_installed = installed_version(&self.resource_dir, Channel::Police)
+                .ok()
+                .flatten()
+                .is_some();
+            let police_selected = selected.iter().any(|(pack, _)| *pack == Pack::Police);
+            if !police_installed && !police_selected {
+                set_text(
+                    self.status,
+                    "增量更新包装在警频库上：请把「警频字幕」完整库一起勾上，再装增量包。",
+                );
+                return;
+            }
+        }
+        if selected.is_empty() && !wants_upgrade {
             set_text(self.status, "请至少选择一个资源库。");
             return;
         }
         // 装资源会覆盖同名目录，先问一句，别把正在用的库换掉。
-        let names = selected
-            .iter()
-            .map(|(pack, _)| pack.label())
-            .collect::<Vec<_>>()
-            .join("、");
+        let mut names: Vec<&str> = selected.iter().map(|(pack, _)| pack.label()).collect();
+        if wants_upgrade {
+            names.push("增量更新包");
+        }
+        let names = names.join("、");
         if !confirm(
             self.hwnd,
             &format!(
@@ -895,6 +1010,8 @@ impl SetupWindow {
         let worker_cancel = Arc::clone(&cancel);
         let root = self.resource_dir.clone();
         let cache = self.download_dir.clone();
+        // 增量包按 mods 目录定位已装的库，和整包用的是同一个根。
+        let mods = self.directory.clone();
         let spawn = thread::Builder::new()
             .name("HearClear download".into())
             .spawn(move || {
@@ -915,6 +1032,26 @@ impl SetupWindow {
                                 return Err(error)
                             }
                             Err(error) => failed.push(format!("{}：{error}", pack.label())),
+                        }
+                    }
+                    // 顺序固定：所有整包先装完，最后才动增量包。
+                    if let Some(upgrade) = upgrade {
+                        let label = "增量更新包";
+                        match resources::fetch_upgrade(
+                            &upgrade,
+                            &cache,
+                            &mods,
+                            &worker_cancel,
+                            &status,
+                        ) {
+                            Ok(message) => {
+                                installed.push(message);
+                                let _ = sender.send(Update::Upgraded);
+                            }
+                            Err(error) if worker_cancel.load(Ordering::Relaxed) => {
+                                return Err(error)
+                            }
+                            Err(error) => failed.push(format!("{label}：{error}")),
                         }
                     }
                     if failed.is_empty() {
@@ -944,6 +1081,10 @@ impl SetupWindow {
                 }
                 Ok(Update::Installed(pack)) => {
                     preferences::set_checked(self.packs[pack as usize], false);
+                    continue;
+                }
+                Ok(Update::Upgraded) => {
+                    preferences::set_checked(self.upgrade, false);
                     continue;
                 }
                 Ok(Update::Finished(result)) => result,
@@ -1129,7 +1270,17 @@ unsafe extern "system" fn window_proc(
                     ui::apply_font_to_children(hwnd);
                     ui::apply_layout(hwnd);
                     if let Some(rect) = unsafe { (lparam as *mut RECT).as_mut() } {
-                        unsafe { SetWindowPos(hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+                        unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                0,
+                                rect.left,
+                                rect.top,
+                                rect.right - rect.left,
+                                rect.bottom - rect.top,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            )
+                        };
                     }
                     state.layout_position_page(state.page == Page::Position);
                     state.preview.repaint();

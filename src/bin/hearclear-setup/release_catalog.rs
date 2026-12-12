@@ -1,4 +1,4 @@
-use super::resources::Pack;
+use super::resources::{self, Pack};
 use hearclear::{
     database_version::{DatabaseVersion, BUNDLED_VERSION},
     Result,
@@ -20,12 +20,27 @@ pub struct Download {
     pub digest: String,
     pub size: Option<u64>,
     pub url: String,
+    /// 发布日（`YYYY-MM-DD`）。上游的版本号本身就是日期，但 `2026.12.7` 和
+    /// `2026.12.20` 放一起看不出版序，界面上要显式写清是哪天发的。
+    pub published: Option<String>,
+}
+
+/// 上游的增量更新包（`*-Upgrade.zip`，解包后是 `subtitle-update/`）。
+/// 它挂在应用发行版下，和数据库整包不是同一批 tag，所以单独一路查。
+#[derive(Clone)]
+pub struct Upgrade {
+    pub filename: String,
+    pub digest: String,
+    pub size: Option<u64>,
+    pub url: String,
+    pub published: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct Catalog {
     pub newest: DatabaseVersion,
     pub packages: [Option<Download>; 4],
+    pub upgrade: Option<Upgrade>,
     pub status: Option<String>,
     pub offline: bool,
 }
@@ -51,8 +66,10 @@ impl Catalog {
                             "{DOWNLOADS}/{TAG_PREFIX}2026.12.7/{}",
                             pack.filename("2026.12.7")
                         ),
+                        published: None,
                     })
                 }),
+                upgrade: None,
                 status: Some(format!(
                     "暂时查不到上游版本。可下载内置兼容版 {}。\n{error}",
                     BUNDLED_VERSION
@@ -63,6 +80,7 @@ impl Catalog {
 
     fn online() -> Result<Self> {
         let mut packages: [Option<Download>; 4] = [None, None, None, None];
+        let mut upgrade: Option<Upgrade> = None;
         let mut newest = None;
         for page in 1..=4 {
             let response = curl()?
@@ -90,15 +108,39 @@ impl Catalog {
             let releases: Vec<Release> = serde_json::from_slice(&response.stdout)?;
             let end = releases.len() < 100;
             for release in releases {
+                if release.draft || release.prerelease {
+                    continue;
+                }
+                let published = release.published_at.as_deref().and_then(resources::date_of);
+                // 增量包挂在应用发行版下（`v2.2.5.2` 这种 tag），和数据库整包
+                // 的 `localizationplus-db-*` 不是一批，所以先扫一遍所有发行版。
+                for asset in &release.assets {
+                    if asset.size == 0 || !resources::is_upgrade_asset(&asset.name) {
+                        continue;
+                    }
+                    let Some(digest) = published_digest(asset, &release.body) else {
+                        continue;
+                    };
+                    let fresher = resources::upgrade_is_fresher(
+                        upgrade.as_ref().and_then(|old| old.published.as_deref()),
+                        published.as_deref(),
+                    );
+                    if fresher {
+                        upgrade = Some(Upgrade {
+                            filename: asset.name.clone(),
+                            digest,
+                            size: Some(asset.size),
+                            url: format!("{DOWNLOADS}/{}/{}", release.tag_name, asset.name),
+                            published: published.clone(),
+                        });
+                    }
+                }
                 let Some(raw) = release.tag_name.strip_prefix(TAG_PREFIX) else {
                     continue;
                 };
                 let Ok(version) = raw.parse::<DatabaseVersion>() else {
                     continue;
                 };
-                if release.draft || release.prerelease {
-                    continue;
-                }
                 newest = Some(newest.map_or(version, |old: DatabaseVersion| old.max(version)));
                 for pack in Pack::ALL {
                     let slot = &mut packages[pack as usize];
@@ -125,6 +167,7 @@ impl Catalog {
                         filename,
                         digest,
                         size: Some(asset.size),
+                        published: published.clone(),
                     });
                 }
             }
@@ -142,6 +185,7 @@ impl Catalog {
         Ok(Self {
             newest,
             packages,
+            upgrade,
             offline: false,
             status: incomplete.then(|| "部分库暂缺可验证的最新附件，版本以各项标注为准。".into()),
         })
@@ -153,6 +197,8 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
     #[serde(default, deserialize_with = "body_or_empty")]
     body: String,
     assets: Vec<Asset>,
