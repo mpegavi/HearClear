@@ -1472,9 +1472,11 @@ mod tests {
             set_text(styles.spacing[0], "");
             assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 0);
             let mut appearance = AppearancePage::create(parent, module, &initial, &directory)?;
+            // 基础字号是 36（下面那一段「全局字号不被覆盖」就靠它），
+            // 前缀字号按 4/5 派生，所以这里看到的是 28 / 36。
             assert_eq!(
                 appearance.rows[0].map(entered),
-                ["#F38DBD", "100", "24", "#FBFBFB", "100", "30"]
+                ["#F38DBD", "100", "28", "#FBFBFB", "100", "36"]
             );
             assert!(appearance
                 .rows
