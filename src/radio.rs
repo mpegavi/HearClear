@@ -211,6 +211,14 @@ impl Match {
     fn position_at(self, time: f64) -> f64 {
         self.position + time - self.observed_at
     }
+
+    /// 这条录音在这一窗的句首（音频时间轴上的绝对起点）。
+    ///
+    /// 上游每个 lane 都记 `origin`：它既是「同一条车道」的判据，也是
+    /// 「槽位空没空」的判据（`end = origin + duration`）。
+    fn origin(self) -> f64 {
+        self.observed_at - self.position
+    }
 }
 
 pub struct Radio {
@@ -460,6 +468,24 @@ const POLICE_PHASES: [usize; 4] = [0, HOP / 2, HOP / 4, HOP * 3 / 4];
 /// 说话频道（电台/路人）与音乐用上游通用路径的两个相位：
 /// `target_fingerprint.py:653` 的 `_add(query, y, self.raw, (0, HOP//2))`。
 const SPEECH_PHASES: [usize; 2] = [0, HOP / 2];
+
+/// 屏幕上同时最多几条警频。
+///
+/// 上游 `police_sequence.py:399-458` 的 `SequenceChannel._run` 就是两张卡：
+/// 每张卡一个 `Display`、一个 `Engine`、一个 `origin`，谁先到谁占槽位。
+const POLICE_LANES: usize = 2;
+
+/// 同一条录音的两次提名，句首相差不到这个量就算同一条车道。
+///
+/// 上游 `_run`：`abs(origin - lane['origin']) <= 0.16`（同一句被下一窗又
+/// 提了一次，只是拟合位置略有出入，不该在屏幕上开第二条）。
+const LANE_MERGE_SECONDS: f64 = 0.16;
+
+/// 旧车道的结束点落进新句首前这么多，槽位才算空出来。
+///
+/// 上游 `_run`：`free = [v for v in lanes if v['end'] <= origin + .02]`——
+/// 上一句还在放，新的第二句就不许抢它的卡。
+const LANE_FREE_SECONDS: f64 = 0.02;
 
 /// 警频快扫开关。上游同名开关是 `GAMESUB_POLICE_FAST_SCAN`
 /// （`compat_group.py:203`，默认开）；关掉就退回两相位，用来在真机上做 A/B。
@@ -2339,11 +2365,54 @@ impl Radio {
     /// Only a window that passed `two_sources` reaches this. The partner keeps
     /// its own clock and cues; it is dropped on the next window unless it is
     /// confirmed again.
+    /// 一条车道放到它的录音结尾的时刻。
+    ///
+    /// 上游 lane 有 `end = origin + duration`：到点自动让位，不需要再看它
+    /// 有没有被重新观测到（长句中间会有好几秒没证据，但屏幕上那句话没读完
+    /// 就不该消失）。
+    fn lane_end(&self, lane: &Match) -> Option<f64> {
+        let duration = self.library.tracks.get(&lane.track)?.duration;
+        Some(lane.origin() + duration)
+    }
+
+    /// 把一条确认过的第二句放进第二张卡，按上游 `_run` 的车道规则。
+    ///
+    /// 屏幕最多 `POLICE_LANES` 条：第一条是 `locked`，第二条是这个槽位。
+    /// - 同一条录音、句首差 0.16 s 内：同一条车道，只把观测刷新到更近的那次
+    ///   （位置拟合更准），不在屏幕上多开一条。
+    /// - 不同录音：只有旧车道已经放到结尾（`end <= 新句首 + 0.02`）才让位；
+    ///   旧句还在放就把这次提名丢掉——上游也是直接丢，不排队。
+    fn note_lane(&mut self, candidate: Match, time: f64) {
+        if self.channel != Channel::Police || POLICE_LANES < 2 {
+            return;
+        }
+        if let Some(existing) = self.partner {
+            if existing.track == candidate.track
+                && (existing.origin() - candidate.origin()).abs() <= LANE_MERGE_SECONDS
+            {
+                if candidate.observed_at >= existing.observed_at {
+                    self.partner = Some(candidate);
+                }
+                self.adopt_partner(time);
+                return;
+            }
+            match self.lane_end(&existing) {
+                Some(end) if end <= candidate.origin() + LANE_FREE_SECONDS => {}
+                // 旧车道还占着屏幕：这次提名丢掉。
+                Some(_) => return,
+                // 不知道旧车道多长（录音已不在库里），让它让位。
+                None => {}
+            }
+        }
+        self.partner = Some(candidate);
+        self.adopt_partner(time);
+    }
+
     fn adopt_partner(&mut self, time: f64) {
         let Some(partner) = self.partner else {
             return;
         };
-        if self.channel != Channel::Police {
+        if self.channel != Channel::Police || POLICE_LANES < 2 {
             return;
         }
         let Some(duration) = self
@@ -3505,29 +3574,40 @@ impl Radio {
             self.partner = None;
             return Ok(());
         };
-        let references = {
-            let Some(police) = self.police.as_mut() else {
-                return Ok(());
+        // 上游每张卡靠自己的参考确认（`police_sequence.py:399-458`），不要求两条
+        // 联合拟合。联合拟合只用来挡住「同一句话的两个变体各占一张卡」。
+        let same_group =
+            variant_of(&self.library, main.track) == variant_of(&self.library, now.track);
+        let joint = if same_group {
+            let references = {
+                let Some(police) = self.police.as_mut() else {
+                    return Ok(());
+                };
+                let Some(bank) = police.bank.as_mut() else {
+                    self.partner = None;
+                    return Ok(());
+                };
+                let (Ok(Some(first)), Ok(Some(second))) = (
+                    bank.reference(main.track, main_duration),
+                    bank.reference(now.track, partner_duration),
+                ) else {
+                    self.partner = None;
+                    return Ok(());
+                };
+                (first, second)
             };
-            let Some(bank) = police.bank.as_mut() else {
-                return Ok(());
-            };
-            let (Ok(Some(first)), Ok(Some(second))) = (
-                bank.reference(main.track, main_duration),
-                bank.reference(now.track, partner_duration),
-            ) else {
-                return Ok(());
-            };
-            (first, second)
+            let query = police_waveform::filter(samples);
+            police_waveform::two_sources(
+                &query,
+                &references.0,
+                &references.1,
+                main.position_at(time),
+                now.position_at(time),
+            )
+        } else {
+            true
         };
-        let query = police_waveform::filter(samples);
-        if police_waveform::two_sources(
-            &query,
-            &references.0,
-            &references.1,
-            main.position_at(time),
-            now.position_at(time),
-        ) {
+        if joint {
             self.partner = Some(now);
             if let Some(police) = &mut self.police {
                 police.observe(&self.library, now);
@@ -3596,14 +3676,21 @@ impl Radio {
             (first, second)
         };
         let query = police_waveform::filter(samples);
-        if police_waveform::two_sources(
+        let joint = police_waveform::two_sources(
             &query,
             &references.0,
             &references.1,
             main.position_at(time),
             partner.position_at(time),
-        ) {
-            self.partner = Some(partner);
+        );
+        // 上游的双卡不要求两条参考联合拟合：每张卡有自己的 `Engine`，靠自己的
+        // 参考证据成立（`police_sequence.py:399-458`）。只有两条录音属于同一个
+        // 声学组（同一句话的不同变体）时，才必须过联合拟合——否则同一个声音
+        // 会被两张卡各念一遍。
+        let same_group =
+            variant_of(&self.library, main.track) == variant_of(&self.library, partner.track);
+        if joint || (!same_group && partner.waveform) {
+            self.note_lane(partner, time);
         }
         Ok(())
     }
@@ -5445,9 +5532,15 @@ impl Radio {
     #[cfg_attr(not(windows), allow(dead_code))] // compiled here for type checking only
     fn partner_caption(&mut self, time: f64, lead: f64) -> Option<(Caption, f64)> {
         let partner = self.partner?;
-        if time - partner.observed_at > self.library.config.coast {
-            self.partner = None;
-            return None;
+        // 车道放到它的录音结尾才让位（上游 `end = origin + duration`）：长句
+        // 中间可能好几秒没有新证据，屏幕上那句话没读完，就不该因为「没再被
+        // 观测到」而消失。
+        match self.lane_end(&partner) {
+            Some(end) if time <= end => {}
+            _ => {
+                self.partner = None;
+                return None;
+            }
         }
         if self
             .partner_cached
@@ -7581,5 +7674,71 @@ mod police_candidates {
             led * 2 >= windows,
             "只有 {led}/{windows} 窗走会话直通，会话没有真正接成主路径"
         );
+    }
+
+    /// 第二张卡按上游 `_run` 的车道规则占槽位。
+    ///
+    /// 上游 `police_sequence.py:399-458`：同一条录音再被提名算同一条车道；
+    /// 不同录音只有等旧车道放到结尾（`end <= 新句首 + .02`）才允许换人。
+    #[test]
+    fn the_second_line_keeps_its_slot_until_its_recording_ends() {
+        let dir = std::env::temp_dir().join(format!("hearclear-lanes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        let lane = |track: i64, position: f64, observed_at: f64| Match {
+            track,
+            position,
+            observed_at,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        // 第二句：句首 10.0，3 s 的录音在 13.0 结束。
+        radio.note_lane(lane(1, 0.0, 10.0), 10.0);
+        assert_eq!(radio.partner.map(|partner| partner.track), Some(1));
+        let end = radio
+            .lane_end(&radio.partner.expect("lane"))
+            .expect("duration");
+        assert!((end - 13.0).abs() < 0.05, "{end}");
+        // 同一句被下一窗又提了一次（句首差 0.1 s）：仍是同一条车道。
+        radio.note_lane(lane(1, 0.1, 10.1), 10.1);
+        assert_eq!(radio.partner.map(|partner| partner.track), Some(1));
+        // 旧句还在放（13.0 才结束），别的录音来抢槽位：丢掉这次提名。
+        radio.note_lane(lane(0, 0.0, 11.0), 11.0);
+        assert_eq!(
+            radio.partner.map(|partner| partner.track),
+            Some(1),
+            "上一句还没放完，第二张卡不该被抢走"
+        );
+        // 旧句放完之后，新句才拿到槽位。
+        radio.note_lane(lane(0, 0.0, 13.5), 13.5);
+        assert_eq!(radio.partner.map(|partner| partner.track), Some(0));
+    }
+
+    /// 第二张卡只活到它自己那条录音的结尾。
+    #[test]
+    fn the_second_line_leaves_when_its_recording_ends() {
+        let dir = std::env::temp_dir().join(format!("hearclear-lane-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        radio.note_lane(
+            Match {
+                track: 1,
+                position: 0.0,
+                observed_at: 10.0,
+                waveform: true,
+                alternate: false,
+                continuation: false,
+            },
+            10.0,
+        );
+        // 录音还没放完：没读到 cue 也不许把车道清掉。
+        assert!(radio.partner_caption(12.9, 0.0).is_none_or(|_| true));
+        assert!(radio.partner.is_some(), "录音结束前车道不该消失");
+        // 过结尾：车道自己让位。
+        assert!(radio.partner_caption(13.2, 0.0).is_none());
+        assert!(radio.partner.is_none());
     }
 }
