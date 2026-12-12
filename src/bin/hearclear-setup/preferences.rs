@@ -727,11 +727,9 @@ impl AppearancePage {
             module,
             controls: Vec::new(),
         };
-        form.group([20, 51, 521, 251], "区域外观")?;
-        form.group([20, 312, 521, 96], "警频与警情卡的小字")?;
-        form.label([34, 93, 70, 22], "区域")?;
-        form.label([110, 71, 210, 22], "前缀／分组标题")?;
-        form.label([320, 71, 207, 22], "正文")?;
+        // 两组：普通字幕区域（只有段名色/正文色）与警频/警情卡（多出小字、标题两级字号）。
+        form.group([20, 51, 521, 146], "字幕区域（对白与歌词）")?;
+        form.group([20, 203, 521, 196], "警频与警情卡")?;
         let columns = [
             [110, 60],
             [200, 54],
@@ -740,53 +738,64 @@ impl AppearancePage {
             [410, 54],
             [470, 57],
         ];
-        for (column, title) in
-            columns
-                .iter()
-                .zip(["颜色", "不透明度", "字号", "颜色", "不透明度", "字号"])
-        {
-            form.label([column[0], 93, column[1] + 10, 22], title)?;
+        let captions = ["颜色", "不透明度", "字号", "颜色", "不透明度", "字号"];
+        form.label([34, 71, 70, 22], "区域")?;
+        form.label([110, 71, 210, 22], "段名／分组标题")?;
+        form.label([320, 71, 207, 22], "正文")?;
+        for (column, title) in columns.iter().zip(captions) {
+            form.label([column[0], 89, column[1] + 10, 20], title)?;
         }
         let mut rows = [[0; 6]; Module::ALL.len()];
-        for (i, row) in rows.iter_mut().enumerate() {
-            let y = 117 + i as i32 * 38;
-            form.label(
-                [34, y + 4, 70, 22],
-                ["电台", "音乐", "路人对白", "警频播报", "警情卡"][i],
-            )?;
+        for (i, row) in rows.iter_mut().take(3).enumerate() {
+            let y = 109 + i as i32 * 30;
+            form.label([34, y + 4, 70, 22], ["电台", "音乐", "路人对白"][i])?;
             for (field, [x, width]) in row.iter_mut().zip(columns) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
             form.button([172, y, 22, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
             form.button([382, y, 22, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
         }
-        form.label([34, 344, 106, 22], "警频原文字号")?;
-        form.label([236, 344, 130, 22], "警情卡计时字号")?;
-        let secondary = [
-            form.edit([144, 340, 60, 24], "")?,
-            form.edit([370, 340, 60, 24], "")?,
-        ];
-        form.label([34, 376, 118, 22], "警情卡标题字号")?;
-        let heading = form.edit([156, 372, 60, 24], "")?;
+        for (column, title) in columns.iter().zip(captions) {
+            form.label([column[0], 211, column[1] + 10, 20], title)?;
+        }
+        // 警频播报：段名/正文六格 + 时间列小字一号。
+        let mut secondary = [0; 2];
+        for (offset, area) in [3usize, 4].into_iter().enumerate() {
+            let y = 233 + offset as i32 * 64;
+            form.label([34, y + 4, 70, 22], ["警频播报", "警情卡"][offset])?;
+            for (field, [x, width]) in rows[area].iter_mut().zip(columns) {
+                *field = form.edit([x, y, width, 24], "")?;
+            }
+            form.button([172, y, 22, 24], FIRST_COLOR_PICKER + area * 2, "…")?;
+            form.button([382, y, 22, 24], FIRST_COLOR_PICKER + area * 2 + 1, "…")?;
+            let label = if offset == 0 {
+                "时间列小字字号"
+            } else {
+                "计时小字字号"
+            };
+            form.label([34, y + 30, 130, 22], label)?;
+            secondary[offset] = form.edit([168, y + 26, 60, 24], "")?;
+        }
+        form.label([236, 327, 136, 22], "卡片标题字号")?;
+        let heading = form.edit([376, 323, 60, 24], "")?;
         form.label(
-            [222, 376, 304, 22],
-            "留空按正文 × 8/7 自动排；段名用「前缀」列字号。",
+            [236, 355, 305, 44],
+            "留空＝正文 × 8/7；段名用「段名／分组标题」那列的字号。",
         )?;
-        form.group([20, 414, 521, 52], "排版")?;
+        form.group([20, 405, 521, 52], "排版")?;
         let fit = form.checkbox(
-            [34, 436, 493, 24],
+            [34, 427, 493, 24],
             FIT_TEXT,
             "放不下时自动缩字（关掉＝严格按字号，多了换行或分页）",
             false,
         )?;
         form.label(
-            [34, 472, 493, 23],
-            "点「…」选色，也可输入 #RRGGBB；字号是 1080p 下的像素值。",
+            [34, 463, 493, 46],
+            "「正文」＝该区域滚动字幕的主体文字；「小字」＝右侧时间列、卡片年龄列、特征标签与页码；\
+「标题」只用于警情卡顶部那行总结。点「…」选色，也可输入 #RRGGBB；字号是 1080p 下的像素值。\n\
+清空颜色或字号＝回到内置默认（正文 36 px、其余按比例派生）；不透明度 0–100%。",
         )?;
-        form.label(
-            [34, 498, 493, 26],
-            "清空颜色或字号＝回到内置默认（正文字号 36 px、按区域比例派生）。不透明度 0–100%。",
-        )?;
+
         let mut page = Self {
             controls: form.controls,
             rows,
