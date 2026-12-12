@@ -1619,6 +1619,7 @@ fn check_update() -> Result<Option<String>, String> {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn is_newer(remote: &str, local: &str) -> bool {
     let parse = |text: &str| -> Vec<u32> {
         text.split(['.', '-', '+'])
