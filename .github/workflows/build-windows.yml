@@ -32,6 +32,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release --target x86_64-pc-windows-msvc
 
+      - name: Build the settings app
+        shell: pwsh
+        run: |
+          cargo build --locked --release --manifest-path apps/settings/Cargo.toml --target-dir apps/settings/target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the settings app edits the same file
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path apps/settings/Cargo.toml --target-dir apps/settings/target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Verify settings round-trip
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
         shell: pwsh
@@ -59,6 +72,7 @@ jobs:
           $release = 'target/x86_64-pc-windows-msvc/release'
           Copy-Item -Path "$release/hearclear.dll" -Destination (Join-Path $package 'HearClear.dll')
           Copy-Item -Path "$release/hearclear-setup.exe" -Destination (Join-Path $package 'HearClear-Setup.exe')
+          Copy-Item -Path 'apps/settings/target/release/hearclear-settings.exe' -Destination (Join-Path $package 'HearClear-Settings.exe')
           Copy-Item -Path 'hearclear.example.json', 'hud-layout.example.json', 'README.md', 'LICENSE', 'THIRD_PARTY.md' -Destination $package
           Copy-Item -Path 'licenses', 'HearClear-fonts' -Destination $package -Recurse
 

@@ -684,8 +684,9 @@ pub fn update_script(stage: &Path, exe_dir: &Path) -> String {
 
 /// 应用更新包时要换掉的文件（按文件名匹配，允许包内有顶层目录）。
 #[cfg(windows)]
-const APP_UPDATE_FILES: [&str; 5] = [
+const APP_UPDATE_FILES: [&str; 6] = [
     "HearClear-Setup.exe",
+    "HearClear-Settings.exe",
     "HearClear.dll",
     "hearclear.example.json",
     "README.md",

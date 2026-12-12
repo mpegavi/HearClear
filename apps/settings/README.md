@@ -16,6 +16,12 @@
 
 界面里没有一个是假开关：每一项都能在 `settings.rs` 里找到对应字段，找不到的字段就不出现在界面上。
 
+## 发版里叫什么
+
+Windows 包（`HearClear-vX.Y.Z-windows-x64.zip`）里它叫 **`HearClear-Settings.exe`**，和
+`HearClear-Setup.exe` 放在同一目录——两个程序读的是同一个 `hearclear.json`（都在 exe 旁边）。
+`hearclear-setup` 的更新包白名单里也加了它，所以「检查新版本」会连它一起换掉。
+
 ## 跑起来
 
 ```sh

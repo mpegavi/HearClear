@@ -4,6 +4,9 @@
 //! 也就是 `hearclear.json` 本身，校验走同一个 `Settings::validate`。
 //! 换句话说，这个窗口里改的每一项，HUD 装进去以后读到的就是它。
 
+// 发布版不要牵着黑框控制台窗口跑。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use dioxus::prelude::*;
 use hearclear::radio::Channel;
 use hearclear::{
