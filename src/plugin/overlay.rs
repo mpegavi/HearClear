@@ -2471,11 +2471,16 @@ fn draw_card_dim(
     pages.len()
 }
 
-/// 边框跟着通缉等级变红，跟丢目标时呼吸；事实只是转述时画虚线。
+/// 卡片外框：一圈 2 px 实线，语义只体现在颜色和亮度上。
 ///
 /// 上游 `PoliceChannelOverlay` 的外框按星星数加红、`lost` 时整圈呼吸、
-/// `reported` 用虚线框表示「已通报但没有目视确认」。面板底图是四个频道共用
-/// 的 `HudPanel`，所以在卡面内侧再画一圈 2 px 的色调边框，只影响警情卡。
+/// `reported` 用虚线框表示「已通报但没有目视确认」。虚线/无框/实线三种混在
+/// 同一块屏上时，同一个卡片在不同时刻看起来像三套样式——这里统一成「每张卡
+/// 都有框、都是实线」，强弱改成调颜色：
+///
+/// * 有悬赏：红色，1 星 ~94、6 星 ~214，跟丢目标时在 0.55..1 之间呼吸；
+/// * 只是通报、没有悬赏：低亮琥珀（比红色弱，说明不是我方确认的目标）；
+/// * 纯目击事实：中性灰，最弱的一档，但框仍然在。
 fn draw_tone_border(
     surface: &mut Surface,
     card: &PoliceCard,
@@ -2488,44 +2493,18 @@ fn draw_tone_border(
         return;
     }
     let colour = match card.stars.filter(|level| *level > 0) {
-        // 1 星 ~94，6 星 ~214；跟丢目标时在 0.55..1 之间呼吸。
         Some(stars) => {
             let level = f32::from(stars.min(6));
             let alpha = (70.0 + 24.0 * level) * (0.55 + 0.45 * pulse);
-            Some(scale_alpha(
-                [40, 40, 190, alpha.clamp(0.0, 255.0) as u8],
-                dim,
-            ))
+            scale_alpha([40, 40, 190, alpha.clamp(0.0, 255.0) as u8], dim)
         }
-        // 没有悬赏、只是有人通报过：琥珀色虚线，别把边框画得比事实还响。
-        None if card.reported => Some(scale_alpha([40, 150, 190, 110], dim)),
-        None => None,
+        None if card.reported => scale_alpha([40, 150, 190, 110], dim),
+        None => scale_alpha([112, 104, 94, 90], dim),
     };
-    let Some(colour) = colour else {
-        return;
-    };
-    if card.reported {
-        let (dash, step) = (6, 11);
-        let mut x = 0;
-        while x < width {
-            let end = (x + dash).min(width);
-            surface.fill([x, 0, end, 2], colour);
-            surface.fill([x, bottom - 2, end, bottom], colour);
-            x += step;
-        }
-        let mut y = 0;
-        while y < bottom {
-            let end = (y + dash).min(bottom);
-            surface.fill([0, y, 2, end], colour);
-            surface.fill([width - 2, y, width, end], colour);
-            y += step;
-        }
-    } else {
-        surface.fill([0, 0, width, 2], colour);
-        surface.fill([0, bottom - 2, width, bottom], colour);
-        surface.fill([0, 0, 2, bottom], colour);
-        surface.fill([width - 2, 0, width, bottom], colour);
-    }
+    surface.fill([0, 0, width, 2], colour);
+    surface.fill([0, bottom - 2, width, bottom], colour);
+    surface.fill([0, 0, 2, bottom], colour);
+    surface.fill([width - 2, 0, width, bottom], colour);
 }
 
 /// Renders the layout editor's sample content with the same painter as the HUD.
