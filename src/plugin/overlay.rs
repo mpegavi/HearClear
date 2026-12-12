@@ -1987,6 +1987,8 @@ struct CardRow {
     section: usize,
     /// 该行的年龄（秒）。用于按新旧做亮度渐隐，与上游 `factExpireSec` 的新旧强调一致。
     age: Option<u32>,
+    /// 这一段的名字画在这一行左边的缩进列里（每段只有第一行带）。
+    label: bool,
     body: CardBody,
 }
 
@@ -2035,20 +2037,18 @@ fn chip_rank(text: &str) -> u8 {
     }
 }
 
-struct CardSectionLabel {
-    text: Vec<u16>,
-    height: i32,
-}
-
 struct CardLayout {
     heading: CardText,
-    labels: Vec<CardSectionLabel>,
+    /// 每一段的段名（已编码），画在正文左侧的缩进列里。
+    labels: Vec<Vec<u16>>,
     rows: Vec<CardRow>,
     padding: i32,
     gap: i32,
     line_gap: i32,
     title_size: i32,
     label_size: i32,
+    /// 段名那一列的宽度；没有任何段名时为 0。
+    label_column: i32,
     footer_height: i32,
 }
 
@@ -2095,43 +2095,69 @@ impl CardLayout {
         let header_gap = if heading.height == 0 { 0 } else { 2 * gap };
         let page_body = style.content_height_limit()
             - (2 * padding + heading.height + header_gap + footer_height + gap);
+        // 段名不再单占一行：先量出最宽的段名，留一条缩进列，段名画在每段
+        // 第一行的左侧，正文从列后开始折行。这样每段省下一整行，页面上能多
+        // 放一条事实，而「哪个字段属于哪一段」仍然一眼可读。
+        let sections = card.sections();
         let mut labels = Vec::new();
-        let mut rows = Vec::new();
-        for section in card.sections() {
-            let index = labels.len();
-            let text = if style.paint.prefix.opacity == 0 {
+        let mut widest = 0;
+        for section in &sections {
+            let text = if style.paint.prefix.opacity == 0 || section.label.is_empty() {
                 Vec::new()
             } else {
                 encode(section.label)
             };
-            let height = surface.measure(&text, content_width, label_size, true, LEFT | WRAP);
-            labels.push(CardSectionLabel { text, height });
-            let page_height = page_body - if height == 0 { 0 } else { height + line_gap };
+            if !text.is_empty() {
+                widest = widest.max(surface.text_width(&text, label_size, true));
+            }
+            labels.push(text);
+        }
+        let label_column = if widest == 0 {
+            0
+        } else {
+            (widest + line_gap).min((content_width / 3).max(1))
+        };
+        let page_height = page_body;
+        let mut rows = Vec::new();
+        for (index, section) in sections.iter().enumerate() {
+            let narrow = !labels[index].is_empty();
+            let first_width = if narrow {
+                (content_width - label_column).max(1)
+            } else {
+                content_width
+            };
             if section.chips {
-                rows.extend(chip_rows(
-                    surface,
-                    index,
-                    &section.lines,
-                    content_width,
-                    age_size,
-                ));
+                let mut produced = chip_rows(surface, index, &section.lines, first_width, age_size);
+                if let Some(row) = produced.first_mut() {
+                    row.label = narrow;
+                }
+                rows.extend(produced);
                 continue;
             }
+            let mut first = true;
             for line in section.lines {
+                let width = if first && narrow {
+                    first_width
+                } else {
+                    content_width
+                };
+                let mark = first && narrow;
                 if !line.spans.is_empty() {
                     if let Some(value) = CardText::measure_spans(
                         surface,
                         &line.spans,
                         line.age,
-                        content_width,
+                        width,
                         [font, age_size],
                         age_column(font * 6),
                     ) {
                         rows.push(CardRow {
                             section: index,
                             age: line.age,
+                            label: mark,
                             body: CardBody::Line(value),
                         });
+                        first = false;
                         continue;
                     }
                 }
@@ -2139,16 +2165,20 @@ impl CardLayout {
                     surface,
                     &line.text,
                     line.age,
-                    content_width,
+                    width,
                     [font, age_size],
                     age_column(font * 6),
                     page_height,
                 );
-                rows.extend(fragments.into_iter().map(|value| CardRow {
-                    section: index,
-                    age: line.age,
-                    body: CardBody::Line(value),
-                }));
+                for (part, value) in fragments.into_iter().enumerate() {
+                    rows.push(CardRow {
+                        section: index,
+                        age: line.age,
+                        label: mark && part == 0,
+                        body: CardBody::Line(value),
+                    });
+                }
+                first = false;
             }
         }
         Self {
@@ -2160,6 +2190,7 @@ impl CardLayout {
             line_gap,
             title_size,
             label_size,
+            label_column,
             footer_height,
         }
     }
@@ -2177,13 +2208,11 @@ impl CardLayout {
         if previous == Some(section) {
             return self.line_gap;
         }
-        let height = self.labels[section].height;
-        let label = if height == 0 {
-            0
+        if previous.is_some() {
+            2 * self.gap
         } else {
-            height + self.line_gap
-        };
-        label + if previous.is_some() { 2 * self.gap } else { 0 }
+            0
+        }
     }
 
     fn height(&self) -> i32 {
@@ -2265,6 +2294,7 @@ fn chip_rows(
             rows.push(CardRow {
                 section,
                 age: None,
+                label: false,
                 body: CardBody::Chips(std::mem::take(&mut current), height),
             });
             used = 0;
@@ -2283,6 +2313,7 @@ fn chip_rows(
         rows.push(CardRow {
             section,
             age: None,
+            label: false,
             body: CardBody::Chips(current, height),
         });
     }
@@ -2399,15 +2430,19 @@ fn draw_card_dim(
         if end <= top {
             break;
         }
-        let label = &layout.labels[row.section];
-        if previous != Some(row.section) && label.height > 0 {
-            let label_end = top - layout.line_gap;
+        let offset = if row.label { layout.label_column } else { 0 };
+        if row.label {
             surface.text(
-                &label.text,
-                [padding, label_end - label.height, right, label_end],
+                &layout.labels[row.section],
+                [
+                    padding,
+                    top,
+                    padding + offset - layout.line_gap,
+                    (top + layout.label_size).min(end),
+                ],
                 layout.label_size,
                 true,
-                LEFT | WRAP,
+                LEFT | SINGLE,
                 prefix,
             );
         }
@@ -2415,7 +2450,7 @@ fn draw_card_dim(
         match &row.body {
             CardBody::Line(value) => value.draw(
                 surface,
-                [padding, top, right, end],
+                [padding + offset, top, right, end],
                 [style.font_size, style.secondary_size],
                 false,
                 [scale_alpha(body, fade), scale_alpha(meta, fade)],
@@ -2423,7 +2458,7 @@ fn draw_card_dim(
             ),
             CardBody::Chips(chips, _) => {
                 let size = style.secondary_size.max(1);
-                let mut x = padding;
+                let mut x = padding + offset;
                 for chip in chips {
                     x += chip.gap;
                     let chip_right = (x + chip.width).min(right);
@@ -2471,15 +2506,15 @@ fn draw_card_dim(
     pages.len()
 }
 
-/// 卡片外框：一圈 2 px 实线，语义只体现在颜色和亮度上。
+/// 卡片外框：一圈 2 px 虚线，语义只体现在颜色和亮度上。
 ///
 /// 上游 `PoliceChannelOverlay` 的外框按星星数加红、`lost` 时整圈呼吸、
-/// `reported` 用虚线框表示「已通报但没有目视确认」。虚线/无框/实线三种混在
-/// 同一块屏上时，同一个卡片在不同时刻看起来像三套样式——这里统一成「每张卡
-/// 都有框、都是实线」，强弱改成调颜色：
+/// `reported` 用虚线框表示「已通报但没有目视确认」。同一块屏上虚线/实线/无框
+/// 三种混用时，同一张卡在不同时刻看起来像三套样式——这里统一成「每张卡都有
+/// 框、都是同一圈虚线」，强弱只调颜色：
 ///
 /// * 有悬赏：红色，1 星 ~94、6 星 ~214，跟丢目标时在 0.55..1 之间呼吸；
-/// * 只是通报、没有悬赏：低亮琥珀（比红色弱，说明不是我方确认的目标）；
+/// * 只是通报、没有悬赏：低亮琥珀；
 /// * 纯目击事实：中性灰，最弱的一档，但框仍然在。
 fn draw_tone_border(
     surface: &mut Surface,
@@ -2501,10 +2536,21 @@ fn draw_tone_border(
         None if card.reported => scale_alpha([40, 150, 190, 110], dim),
         None => scale_alpha([112, 104, 94, 90], dim),
     };
-    surface.fill([0, 0, width, 2], colour);
-    surface.fill([0, bottom - 2, width, bottom], colour);
-    surface.fill([0, 0, 2, bottom], colour);
-    surface.fill([width - 2, 0, width, bottom], colour);
+    let (dash, step) = (6, 11);
+    let mut x = 0;
+    while x < width {
+        let end = (x + dash).min(width);
+        surface.fill([x, 0, end, 2], colour);
+        surface.fill([x, bottom - 2, end, bottom], colour);
+        x += step;
+    }
+    let mut y = 0;
+    while y < bottom {
+        let end = (y + dash).min(bottom);
+        surface.fill([0, y, 2, end], colour);
+        surface.fill([width - 2, y, width, end], colour);
+        y += step;
+    }
 }
 
 /// Renders the layout editor's sample content with the same painter as the HUD.
