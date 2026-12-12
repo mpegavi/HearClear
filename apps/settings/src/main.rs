@@ -1255,6 +1255,15 @@ fn DownloadsPage() -> Element {
         .as_ref()
         .map(|found| found.newest.to_string());
     let open_root = root.clone();
+    // 增量包装过没有：标记文件 + 现在装的警频版本一起看。
+    let police_installed =
+        hearclear::database_version::installed_version(&root, hearclear::radio::Channel::Police)
+            .ok()
+            .flatten();
+    let applied = upgrade
+        .as_ref()
+        .and_then(|item| hearclear::install::upgrade_applied(&cache, &item.filename));
+    let upgrade_state = hearclear::install::upgrade_state(police_installed, applied);
 
     rsx! {
         div { class: "card",
@@ -1309,6 +1318,9 @@ fn DownloadsPage() -> Element {
                         if let Some(item) = upgrade.clone() {
                             span { class: "badge", {human_size(item.size)} }
                         }
+                        if let hearclear::install::UpgradeState::Applied(version) = upgrade_state {
+                            span { class: "badge ok", "已应用 · 警频 {version}" }
+                        }
                     }
                     div { class: "pack-size",
                         {match &upgrade {
@@ -1319,7 +1331,9 @@ fn DownloadsPage() -> Element {
                     div { class: "pack-foot",
                         button {
                             class: "btn btn-sm",
-                            disabled: busy() || upgrade.is_none(),
+                            disabled: busy()
+                                || upgrade.is_none()
+                                || matches!(upgrade_state, hearclear::install::UpgradeState::Applied(_)),
                             onclick: move |_| {
                                 click_upgrade(catalog, busy, cache_sig.read().clone(), directory.clone())
                             },
