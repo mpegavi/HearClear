@@ -459,9 +459,9 @@ mod tests {
             .subtitle_styles
             .blocks
             .police_status
-            .heading_text_size = Some(90);
+            .heading_text_size = Some(72);
         let panel = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
-        assert_eq!(panel.heading_size, 90);
+        assert_eq!(panel.heading_size, 72);
 
         // 其他区域没有卡片标题，填了也不生效。
         settings.subtitle_styles.blocks.dialogue.heading_text_size = Some(70);
@@ -482,16 +482,16 @@ mod tests {
     }
 
     #[test]
-    fn a_font_size_above_the_old_ceiling_reaches_the_panel() {
-        // 以前字号在 144（警情卡 220）封顶，想坐远一点就没得调。现在只挡手误。
+    fn a_font_size_above_the_ceiling_is_clamped_to_the_ceiling() {
+        // 上限 80：配置文件里被手改出来的 200 / 300 画到屏上就是 80。
         let mut settings = Settings::default();
         settings.text_size = 200;
         let dialogue = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, None);
-        assert_eq!(dialogue.font_size, 200);
+        assert_eq!(dialogue.font_size, crate::settings::MAX_FONT_SIZE);
 
         settings.subtitle_styles.blocks.police_radio.text_size = Some(300);
         let police = HudPanel::place(Module::PoliceRadio, [1920, 1080], &settings, None);
-        assert_eq!(police.font_size, 300);
+        assert_eq!(police.font_size, crate::settings::MAX_FONT_SIZE);
     }
 
     /// 同一个字号，五个区域必须是同一个像素——「一样大小就是一样大小」。
@@ -525,8 +525,11 @@ mod tests {
             .map(|area| HudPanel::place(*area, [1920, 1080], &settings, None).font_size)
             .collect();
         assert!(
-            sizes.iter().all(|size| *size == 13),
-            "下限应统一为 13：{sizes:?}"
+            sizes
+                .iter()
+                .all(|size| *size == crate::settings::MIN_RENDERED_FONT_SIZE),
+            "下限应统一为 {}：{sizes:?}",
+            crate::settings::MIN_RENDERED_FONT_SIZE
         );
     }
 
@@ -537,8 +540,10 @@ mod tests {
         let wide = HudPanel::place(Module::Dialogue, [1920, 1080], &Settings::default(), None);
         let tall = HudPanel::place(Module::Dialogue, [1080, 1920], &Settings::default(), None);
         let text = Settings::default().text_size;
-        let expected = ((f64::from(text) * (1080.0 / 1920.0)).round() as i32)
-            .clamp(13, crate::settings::MAX_FONT_SIZE);
+        let expected = ((f64::from(text) * (1080.0 / 1920.0)).round() as i32).clamp(
+            crate::settings::MIN_RENDERED_FONT_SIZE,
+            crate::settings::MAX_FONT_SIZE,
+        );
         assert_eq!(tall.font_size, expected);
         assert!(
             tall.font_size < wide.font_size,

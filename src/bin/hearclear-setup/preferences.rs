@@ -774,102 +774,114 @@ impl AppearancePage {
             module,
             controls: Vec::new(),
         };
-        // 两组：普通字幕区域（只有段名色/正文色）与警频/警情卡（多出小字、标题两级字号）。
-        form.group([20, 54, 521, 146], "字幕区域（对白与歌词）")?;
-        form.group([20, 206, 521, 198], "警频与警情卡")?;
-        let columns = [
-            [110, 60],
-            [200, 54],
-            [260, 54],
-            [320, 60],
-            [410, 54],
-            [470, 57],
+        // 列宽先算好：六个输入框加两个取色按钮，从 34 排到 482；段名组与正文组
+        // 之间留 8 px 空档，视觉上就是两栏，不用画分隔线。
+        const COLUMNS: [[i32; 2]; 6] = [
+            [106, 66],
+            [198, 44],
+            [246, 44],
+            [298, 66],
+            [390, 44],
+            [438, 44],
         ];
-        let captions = ["颜色", "不透明度", "字号", "颜色", "不透明度", "字号"];
-        form.label([34, 74, 70, 22], "区域")?;
-        form.label([110, 74, 210, 22], "段名／分组标题")?;
-        form.label([320, 74, 207, 22], "正文")?;
-        for (column, title) in columns.iter().zip(captions) {
-            form.label([column[0], 92, column[1] + 10, 20], title)?;
+        const PICKERS: [i32; 2] = [174, 366];
+        // 表头只在页顶出现一次，两节共用：省掉重复两遍的「颜色 / 不透明度 / 字号」。
+        form.label([34, 54, 68, 20], "区域")?;
+        form.label([106, 54, 192, 20], "段名／分组标题")?;
+        form.label([298, 54, 184, 20], "正文")?;
+        for (x, title) in [
+            (126, "颜色"),
+            (196, "不透明度"),
+            (252, "字号"),
+            (318, "颜色"),
+            (388, "不透明度"),
+            (444, "字号"),
+        ] {
+            form.label([x, 72, 56, 18], title)?;
         }
+        form.group([20, 96, 521, 18], "字幕区域（对白与歌词）")?;
         let mut rows = [[0; 6]; Module::ALL.len()];
         for (i, row) in rows.iter_mut().take(3).enumerate() {
-            let y = 112 + i as i32 * 30;
+            let y = 118 + i as i32 * 30;
             form.label(
                 [
                     34,
                     settings_layout::field_label_y(y),
-                    70,
+                    68,
                     settings_layout::LABEL_HEIGHT,
                 ],
                 ["电台", "音乐", "路人对白"][i],
             )?;
-            for (field, [x, width]) in row.iter_mut().zip(columns) {
+            for (field, [x, width]) in row.iter_mut().zip(COLUMNS) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
-            form.button([172, y, 22, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
-            form.button([382, y, 22, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
+            form.button([PICKERS[0], y, 20, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
+            form.button([PICKERS[1], y, 20, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
+            hint_appearance_row(row);
         }
-        for (column, title) in columns.iter().zip(captions) {
-            form.label([column[0], 214, column[1] + 10, 20], title)?;
-        }
+        form.group([20, 200, 521, 18], "警频与警情卡")?;
         // 警频播报：段名/正文六格 + 时间列小字一号。
         let mut secondary = [0; 2];
         for (offset, area) in [3usize, 4].into_iter().enumerate() {
-            let y = 236 + offset as i32 * 56;
+            let y = 224 + offset as i32 * 58;
             form.label(
                 [
                     34,
                     settings_layout::field_label_y(y),
-                    70,
+                    68,
                     settings_layout::LABEL_HEIGHT,
                 ],
                 ["警频播报", "警情卡"][offset],
             )?;
-            for (field, [x, width]) in rows[area].iter_mut().zip(columns) {
+            for (field, [x, width]) in rows[area].iter_mut().zip(COLUMNS) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
-            form.button([172, y, 22, 24], FIRST_COLOR_PICKER + area * 2, "…")?;
-            form.button([382, y, 22, 24], FIRST_COLOR_PICKER + area * 2 + 1, "…")?;
-            let label = if offset == 0 {
-                "时间列小字字号"
-            } else {
-                "计时小字字号"
-            };
+            form.button([PICKERS[0], y, 20, 24], FIRST_COLOR_PICKER + area * 2, "…")?;
+            form.button(
+                [PICKERS[1], y, 20, 24],
+                FIRST_COLOR_PICKER + area * 2 + 1,
+                "…",
+            )?;
+            hint_appearance_row(&rows[area]);
+            // 小字对齐「段名字号」那一列，标题对齐「正文字号」那一列。
+            let under = y + 26;
             form.label(
                 [
                     34,
-                    settings_layout::field_label_y(y + 24),
+                    settings_layout::field_label_y(under),
                     130,
                     settings_layout::LABEL_HEIGHT,
                 ],
-                label,
+                ["时间列小字字号", "计时小字字号"][offset],
             )?;
-            secondary[offset] = form.edit([168, y + 24, 60, 24], "")?;
+            secondary[offset] = form.edit([246, under, 44, 24], "")?;
+            set_cue(secondary[offset], "px");
         }
+        let card_under = 224 + 58 + 26;
         form.label(
             [
-                236,
-                settings_layout::field_label_y(316),
-                136,
+                298,
+                settings_layout::field_label_y(card_under),
+                96,
                 settings_layout::LABEL_HEIGHT,
             ],
             "卡片标题字号",
         )?;
-        let heading = form.edit([376, 316, 60, 24], "")?;
-        // 说明放在第二行控件下面，整行宽；文本自己换行，行高按四行留。
-        form.label(
-            [34, 340, 493, 62],
-            "「正文」＝滚动字幕主体；「小字」＝时间列、年龄列、标签与页码。\r\n\
-「标题」只给警情卡顶部那行；留空＝正文 × 8/7。\r\n\
-点「…」选色或输入 #RRGGBB；字号按 1080p 像素；清空＝回默认。",
-        )?;
-        form.group([20, 408, 521, 42], "排版")?;
+        let heading = form.edit([438, card_under, 44, 24], "")?;
+        set_cue(heading, "px");
+        form.group([20, 344, 521, 18], "排版")?;
         let fit = form.checkbox(
-            [34, 426, 493, 22],
+            [34, 364, 493, 22],
             FIT_TEXT,
             "放不下时自动缩字（关掉＝严格按字号，多了换行或分页）",
             false,
+        )?;
+        // 说明放在最下面，四行，整行宽。
+        form.label(
+            [34, 392, 493, 68],
+            "「段名」＝说话人／标题那一行；「正文」＝滚动字幕主体。\r\n\
+「小字」＝时间列、年龄、标签与页码；「标题」只给警情卡顶部，留空＝正文 × 8/7。\r\n\
+点「…」选色或输入 #RRGGBB；字号按 1080p 像素，清空＝回默认。",
         )?;
 
         let mut page = Self {
@@ -1062,6 +1074,21 @@ impl AppearancePage {
 
 fn format_color([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// 六个格子的灰字提示：色值、百分比、像素。空格子看这行就够了，
+/// 表头也就不用挤两行小字。
+fn hint_appearance_row(row: &[HWND; 6]) {
+    for (index, &field) in row.iter().enumerate() {
+        set_cue(
+            field,
+            match index % 3 {
+                0 => "#RRGGBB",
+                1 => "0–100",
+                _ => "px",
+            },
+        );
+    }
 }
 
 fn parse_color(value: &str) -> Result<Option<[u8; 3]>> {

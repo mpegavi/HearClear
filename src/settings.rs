@@ -160,13 +160,14 @@ pub enum PoliceFeedMode {
     #[default]
     Recent,
 }
-/// 字号下限与上限。上限只是挡住明显的手误（多打一两个 0），不再按「常用字号」
-/// 截断——4K 屏、超宽屏和坐得远的人常常需要比 72 大得多的字号。
-pub const MIN_FONT_SIZE: i32 = 6;
-/// 真正画到屏幕上的最小字号。再小的字在 1080p 上已经看不清，渲染时会抬到
-/// 这个值；设置界面也按它校验，免得存进去的数值被渲染端悄悄改掉。
-pub const MIN_RENDERED_FONT_SIZE: i32 = 13;
-pub const MAX_FONT_SIZE: i32 = 1000;
+/// 字号下限与上限。按 1080p 的像素算：8 px 是还能认出笔画的极限（再小就只是
+/// 一团光），80 px 已经占掉屏幕高度的十三分之一。上下限都收紧到"真能看"的范围，
+/// 免得存进一个渲染端要再改一次的数值。
+pub const MIN_FONT_SIZE: i32 = 8;
+/// 真正画到屏幕上的最小字号。和设置界面的下限是同一个数：界面允许填多少，
+/// 渲染端就按多少画，不再偷偷抬到另一个值。
+pub const MIN_RENDERED_FONT_SIZE: i32 = MIN_FONT_SIZE;
+pub const MAX_FONT_SIZE: i32 = 80;
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<i32> = MIN_FONT_SIZE..=MAX_FONT_SIZE;
 pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
 pub const MAX_POLICE_RECENT_LINES: u8 = 12;
@@ -469,13 +470,41 @@ impl Default for Settings {
 
 impl Settings {
     pub fn read(path: &Path) -> Result<Self> {
-        let settings: Self = if path.try_exists()? {
+        let mut settings: Self = if path.try_exists()? {
             crate::library::read_json(path)?
         } else {
             Self::default()
         };
+        // 上下限收紧过两次（1000 → 80、13 → 8）。老配置文件里的数值越界时
+        // 夹回范围，而不是让整份设置读不出来。
+        settings.clamp_font_sizes();
         settings.validate()?;
         Ok(settings)
+    }
+
+    /// 把越界的字号夹回 `MIN_FONT_SIZE..=MAX_FONT_SIZE`。只在读取旧配置时用，
+    /// 保存仍然严格校验，界面上填错仍然会报错。
+    fn clamp_font_sizes(&mut self) {
+        let clamp = |size: &mut i32| *size = (*size).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        clamp(&mut self.text_size);
+        if let Some(size) = self.subtitle_styles.lyrics_size.as_mut() {
+            clamp(size);
+        }
+        for module in Module::ALL {
+            let block = self.subtitle_styles.blocks.get_mut(module);
+            if let Some(size) = block.text_size.as_mut() {
+                clamp(size);
+            }
+            if let Some(size) = block.secondary_text_size.as_mut() {
+                clamp(size);
+            }
+            if let Some(size) = block.heading_text_size.as_mut() {
+                clamp(size);
+            }
+            if let Some(size) = block.paint.prefix_size.as_mut() {
+                clamp(size);
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -737,62 +766,34 @@ mod tests {
     }
 
     #[test]
-    fn a_big_font_size_is_accepted_for_every_area() -> Result<()> {
-        // 上限只挡手误：200 这种给 4K 屏用的字号必须能存能读。
+    fn a_font_size_out_of_range_in_an_old_file_is_clamped() -> Result<()> {
+        // 上下限收紧过（1000 → 80、13 → 8）：老配置里越界的字号要夹回范围，
+        // 整份设置不能因此读不出来；只有界面保存时才严格报错。
         let root = std::env::temp_dir().join(format!("gamesub-big-font-{}", std::process::id()));
         fs::create_dir_all(&root)?;
         let file = root.join("hearclear.json");
         fs::write(
             &file,
-            r#"{"text_size":200,"subtitle_styles":{"lyrics_size":180,"blocks":{"npc":{"text_size":220},"policeRadio":{"text_size":240,"secondary_text_size":180},"policeStatus":{"text_size":160,"heading_text_size":120,"secondary_text_size":90},"lyrics":{"text_size":190}}}}"#,
+            r#"{"text_size":200,"subtitle_styles":{"lyrics_size":180,"blocks":{"npc":{"text_size":220},"policeRadio":{"text_size":240,"secondary_text_size":180},"policeStatus":{"text_size":4,"heading_text_size":120,"secondary_text_size":90},"lyrics":{"text_size":190}}}}"#,
         )?;
         let settings = Settings::read(&file)?;
-        assert_eq!(settings.text_size, 200);
-        assert_eq!(settings.subtitle_styles.lyrics_size, Some(180));
-        assert_eq!(settings.subtitle_styles.blocks.npc.text_size, Some(220));
+        let blocks = &settings.subtitle_styles.blocks;
+        assert_eq!(settings.text_size, MAX_FONT_SIZE);
+        assert_eq!(settings.subtitle_styles.lyrics_size, Some(MAX_FONT_SIZE));
+        assert_eq!(blocks.npc.text_size, Some(MAX_FONT_SIZE));
+        assert_eq!(blocks.police_radio.text_size, Some(MAX_FONT_SIZE));
+        assert_eq!(blocks.police_radio.secondary_text_size, Some(MAX_FONT_SIZE));
+        assert_eq!(blocks.police_status.text_size, Some(MIN_FONT_SIZE));
+        assert_eq!(blocks.police_status.heading_text_size, Some(MAX_FONT_SIZE));
         assert_eq!(
-            settings.subtitle_styles.blocks.police_radio.text_size,
-            Some(240)
+            blocks.police_status.secondary_text_size,
+            Some(MAX_FONT_SIZE)
         );
-        assert_eq!(
-            settings
-                .subtitle_styles
-                .blocks
-                .police_radio
-                .secondary_text_size,
-            Some(180)
-        );
-        assert_eq!(
-            settings
-                .subtitle_styles
-                .blocks
-                .police_status
-                .heading_text_size,
-            Some(120)
-        );
-        assert_eq!(
-            settings
-                .subtitle_styles
-                .blocks
-                .police_status
-                .secondary_text_size,
-            Some(90)
-        );
-        assert_eq!(
-            settings.subtitle_styles.blocks.police_status.text_size,
-            Some(160)
-        );
-        assert_eq!(settings.subtitle_styles.blocks.lyrics.text_size, Some(190));
-        fs::write(&file, r#"{"text_size":1001}"#)?;
-        assert!(
-            Settings::read(&file).is_err(),
-            "a typo still has to be caught"
-        );
-        fs::write(
-            &file,
-            r#"{"subtitle_styles":{"blocks":{"policeRadio":{"text_size":1200}}}}"#,
-        )?;
-        assert!(Settings::read(&file).is_err());
+        assert_eq!(blocks.lyrics.text_size, Some(MAX_FONT_SIZE));
+        // 保存仍然严格：界面上填错要看得见。
+        let mut broken = Settings::default();
+        broken.text_size = MAX_FONT_SIZE + 1;
+        assert!(broken.save(&file).is_err(), "a typo still has to be caught");
         let _ = fs::remove_dir_all(root);
         Ok(())
     }
