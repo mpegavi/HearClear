@@ -74,9 +74,9 @@ impl Preferences {
             module,
             controls: Vec::new(),
         };
-        form.group([20, 56, 521, 120], "字幕显示")?;
-        form.group([20, 187, 521, 164], "资源与布局")?;
-        form.group([20, 362, 521, 93], "全局快捷键")?;
+        form.group([20, 54, 521, 120], "字幕显示")?;
+        form.group([20, 187, 521, 168], "资源与布局")?;
+        form.group([20, 366, 521, 93], "全局快捷键")?;
         let show_subtitles = form.checkbox(
             [35, 76, 475, 23],
             0,
@@ -122,12 +122,12 @@ impl Preferences {
         form.button([445, 290, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
         let layout_hint = form.label([35, 320, 487, 28], "")?;
 
-        form.label([35, 390, 122, 22], "打开设置")?;
-        let settings_hotkey = form.hotkey([164, 386, 134, 24], settings.settings_hotkey)?;
-        form.label([319, 390, 75, 22], "切换字幕")?;
-        let toggle_hotkey = form.hotkey([400, 386, 126, 24], settings.toggle_hotkey)?;
+        form.label([35, 394, 122, 22], "打开设置")?;
+        let settings_hotkey = form.hotkey([164, 390, 134, 24], settings.settings_hotkey)?;
+        form.label([319, 394, 75, 22], "切换字幕")?;
+        let toggle_hotkey = form.hotkey([400, 390, 126, 24], settings.toggle_hotkey)?;
         form.label(
-            [35, 422, 490, 22],
+            [35, 426, 490, 22],
             "点击输入框后按组合键。退格或 Delete 清空。",
         )?;
 
@@ -411,13 +411,13 @@ impl StylesPage {
             .use_custom_layout
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
-        form.group([14, 54, 534, 281], "分频道字体与语言")?;
-        form.group([14, 351, 534, 82], "歌词")?;
-        form.label([20, 78, 98, 22], "区域")?;
-        form.label([120, 78, 148, 22], "字体")?;
-        form.label([278, 78, 66, 22], "字间距")?;
-        form.label([346, 78, 105, 22], "显示语言")?;
-        form.label([457, 78, 84, 22], "同步（ms）")?;
+        form.group([20, 54, 521, 281], "分频道字体与语言")?;
+        form.group([20, 351, 521, 82], "歌词")?;
+        form.label([34, 78, 86, 22], "区域")?;
+        form.label([126, 78, 140, 22], "字体")?;
+        form.label([272, 78, 56, 22], "字间距")?;
+        form.label([336, 78, 100, 22], "显示语言")?;
+        form.label([442, 78, 84, 22], "同步（ms）")?;
 
         let mut fonts = [0; Module::ALL.len()];
         let mut spacing = [0; Module::ALL.len()];
@@ -429,17 +429,17 @@ impl StylesPage {
         for (i, block) in Module::ALL.into_iter().enumerate() {
             let style = styles.blocks.get(block);
             let y = 106 + i as i32 * 33;
-            form.label([20, y + 4, 98, 24], names[i])?;
+            form.label([34, y + 4, 86, 24], names[i])?;
             fonts[i] = form.font_combo(
-                [120, y, 148, 235],
+                [126, y, 140, 235],
                 style.font_family.as_deref(),
                 &font_names,
             )?;
-            spacing[i] = form.edit([278, y, 56, 24], &style.letter_spacing.to_string())?;
+            spacing[i] = form.edit([272, y, 56, 24], &style.letter_spacing.to_string())?;
             if let Some(&channel) = Channel::ALL.get(i) {
                 let style = styles.channel(channel);
                 displays[i] = form.combo(
-                    [346, y, 105, 130],
+                    [336, y, 100, 130],
                     &[
                         global_display_label(settings.display),
                         "中文优先",
@@ -448,21 +448,21 @@ impl StylesPage {
                     ],
                     style.display.map_or(0, |v| display_index(v) + 1),
                 )?;
-                offsets[i] = form.edit([457, y, 84, 24], &style.offset_ms.to_string())?;
+                offsets[i] = form.edit([442, y, 84, 24], &style.offset_ms.to_string())?;
             }
         }
         form.label(
-            [20, 287, 521, 20],
+            [34, 287, 493, 20],
             "自动字体按中英文选用，也可选系统字体。字间距 −2 至 12 px。",
         )?;
         form.label(
-            [20, 311, 521, 20],
+            [34, 311, 493, 20],
             "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。",
         )?;
 
-        form.label([28, 386, 92, 24], "歌词样式")?;
+        form.label([34, 386, 92, 24], "歌词样式")?;
         let lyrics_mode = form.combo(
-            [120, 382, 414, 96],
+            [126, 382, 401, 96],
             &["QQ 式滚动歌词", "单行歌词"],
             usize::from(styles.lyrics_mode(layout.as_ref()) == LyricsMode::SingleLine),
         )?;
@@ -588,10 +588,10 @@ impl PolicePage {
             module,
             controls: Vec::new(),
         };
-        form.group([20, 58, 521, 80], "显示内容")?;
-        form.label([35, 94, 122, 22], "警频模式")?;
+        form.group([20, 54, 521, 80], "显示内容")?;
+        form.label([34, 90, 122, 22], "警频模式")?;
         let display = form.combo(
-            [164, 90, 362, 106],
+            [163, 86, 362, 106],
             &["只显示语音播报", "语音播报＋警情卡", "只显示警情卡"],
             match styles.police_display {
                 PoliceDisplay::RadioOnly => 0,
@@ -600,35 +600,35 @@ impl PolicePage {
             },
         )?;
 
-        form.group([20, 153, 521, 136], "警频对话")?;
-        form.label([35, 189, 122, 22], "显示条数")?;
+        form.group([20, 149, 521, 136], "警频对话")?;
+        form.label([34, 185, 122, 22], "显示条数")?;
         let feed = form.combo(
-            [164, 185, 362, 100],
+            [163, 181, 362, 100],
             &["单条（最新通报）", "多条（从底部滑入）"],
             usize::from(styles.police_feed == PoliceFeedMode::Recent),
         )?;
-        form.label([35, 227, 122, 22], "多条最多保留")?;
+        form.label([34, 223, 122, 22], "多条最多保留")?;
         let recent_lines = form.edit(
-            [164, 223, 66, 24],
+            [163, 219, 66, 24],
             &styles.recent_police_lines().to_string(),
         )?;
-        form.label([245, 227, 250, 22], "条（2–12）")?;
+        form.label([244, 223, 250, 22], "条（2–12）")?;
         form.label(
-            [35, 256, 481, 22],
+            [34, 252, 493, 22],
             "画面上实际显示的条数也取决于预览区域的高度。",
         )?;
 
-        form.group([20, 304, 521, 126], "警情卡")?;
-        form.label([35, 340, 122, 22], "翻页时长")?;
+        form.group([20, 300, 521, 126], "警情卡")?;
+        form.label([34, 336, 122, 22], "翻页时长")?;
         let idle_seconds = form.edit(
-            [164, 336, 66, 24],
+            [163, 332, 66, 24],
             &styles.police_idle_seconds().to_string(),
         )?;
-        form.label([245, 340, 250, 22], "秒（10–90）")?;
+        form.label([244, 336, 250, 22], "秒（10–90）")?;
         form.label(
-            [35, 372, 481, 44],
+            [34, 368, 493, 44],
             "卡片内容多于一页时按这个节奏自动翻页（上限 18 秒）。\n\
-             卡片不会自己消失；字号和颜色在「外观」页统一设置。",
+             卡片不会自己消失；字号和颜色在「配色与字号」页统一设置。",
         )?;
         Ok(Self {
             controls: form.controls,
@@ -736,18 +736,18 @@ impl AppearancePage {
             module,
             controls: Vec::new(),
         };
-        form.group([14, 51, 534, 251], "区域外观")?;
-        form.group([14, 312, 534, 96], "警频与警情卡的小字")?;
-        form.label([20, 93, 75, 22], "区域")?;
-        form.label([103, 71, 203, 22], "前缀／分组标题")?;
-        form.label([326, 71, 216, 22], "正文")?;
+        form.group([20, 54, 521, 251], "区域外观")?;
+        form.group([20, 312, 521, 96], "警频与警情卡的小字")?;
+        form.label([34, 93, 70, 22], "区域")?;
+        form.label([110, 71, 190, 22], "前缀／分组标题")?;
+        form.label([300, 71, 226, 22], "正文")?;
         let columns = [
-            [103, 68],
-            [202, 53],
-            [264, 51],
-            [326, 68],
-            [425, 53],
-            [487, 54],
+            [110, 56],
+            [196, 46],
+            [248, 46],
+            [300, 56],
+            [386, 46],
+            [438, 54],
         ];
         for (column, title) in
             columns
@@ -760,33 +760,33 @@ impl AppearancePage {
         for (i, row) in rows.iter_mut().enumerate() {
             let y = 117 + i as i32 * 38;
             form.label(
-                [20, y + 4, 78, 22],
+                [34, y + 4, 70, 22],
                 ["电台", "音乐", "路人对白", "警频播报", "警情卡"][i],
             )?;
             for (field, [x, width]) in row.iter_mut().zip(columns) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
-            form.button([174, y, 23, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
-            form.button([397, y, 23, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
+            form.button([168, y, 22, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
+            form.button([358, y, 22, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
         }
-        form.label([28, 344, 113, 22], "警频原文字号")?;
-        form.label([247, 344, 130, 22], "警情卡计时字号")?;
+        form.label([34, 344, 106, 22], "警频原文字号")?;
+        form.label([236, 344, 130, 22], "警情卡计时字号")?;
         let secondary = [
-            form.edit([142, 340, 66, 24], "")?,
-            form.edit([397, 340, 68, 24], "")?,
+            form.edit([144, 340, 60, 24], "")?,
+            form.edit([370, 340, 60, 24], "")?,
         ];
-        form.label([28, 376, 130, 22], "警情卡标题字号")?;
-        let heading = form.edit([142, 372, 66, 24], "")?;
+        form.label([34, 376, 118, 22], "警情卡标题字号")?;
+        let heading = form.edit([156, 372, 60, 24], "")?;
         form.label(
-            [222, 376, 326, 22],
-            "留空则按正文 × 8/7 自动排；段名用「前缀」列的大小。",
+            [222, 376, 304, 22],
+            "留空按正文 × 8/7 自动排；段名用「前缀」列大小。",
         )?;
         form.label(
-            [20, 418, 521, 23],
+            [34, 418, 493, 23],
             "点「…」选色，也可输入 #RRGGBB；字号是 1080p 下的像素值。",
         )?;
         form.label(
-            [20, 446, 521, 26],
+            [34, 446, 493, 26],
             "清空颜色或字号可恢复默认。不透明度 0–100%。",
         )?;
         let mut page = Self {

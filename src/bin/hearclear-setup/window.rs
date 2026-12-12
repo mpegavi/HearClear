@@ -246,6 +246,17 @@ impl SetupWindow {
     ) -> Result<Self> {
         let text =
             |bounds, content: &str| control(hwnd, module, w!("STATIC"), 0, bounds, 0, content);
+        let group = |bounds, content: &str| {
+            control(
+                hwnd,
+                module,
+                w!("BUTTON"),
+                BS_GROUPBOX as u32,
+                bounds,
+                0,
+                content,
+            )
+        };
         let button = |bounds, id, content: &str| {
             control(hwnd, module, w!("BUTTON"), WS_TABSTOP, bounds, id, content)
         };
@@ -272,22 +283,24 @@ impl SetupWindow {
         let police = PolicePage::create(hwnd, module, &settings.subtitle_styles)?;
         let form = Preferences::create(hwnd, module, settings, &directory)?;
         let position_hint = text(
-            [20, 64, 512, 37],
+            [20, 56, 521, 37],
             "拖动字幕移动。拖右边或下边改变宽高，右下角可一起调。空格选区，方向键微调。",
         )?;
         let position_readout = text([169, 413, 363, 23], "")?;
         let preview = LayoutPreview::create(hwnd, module, settings, position_readout)?;
         let reset_positions = button([20, 408, 133, 28], RESET_POSITIONS, "重置位置与大小")?;
         let preferences_status = text(
-            [20, 461, 521, 30],
+            [20, 456, 521, 28],
             "显示设置即时生效。更换目录或数据库语言后重启游戏。",
         )?;
 
-        let channel_hint = text([20, 62, 521, 38], CHANNEL_HINT)?;
-        let default_display_heading = text([20, 100, 137, 22], "默认开启")?;
-        let channel_hotkey_heading = text([163, 100, 128, 22], "切换快捷键")?;
-        let channel_status_heading = text([303, 100, 103, 22], "资源状态")?;
-        let channel_live_heading = text([411, 100, 130, 22], "游戏内状态")?;
+        group([20, 54, 521, 250], "频道")?;
+        group([20, 312, 521, 102], "其他显示选项")?;
+        let channel_hint = text([34, 62, 493, 38], CHANNEL_HINT)?;
+        let default_display_heading = text([34, 100, 110, 22], "默认开启")?;
+        let channel_hotkey_heading = text([149, 100, 128, 22], "切换快捷键")?;
+        let channel_status_heading = text([288, 100, 103, 22], "资源状态")?;
+        let channel_live_heading = text([396, 100, 120, 22], "游戏内状态")?;
         let checkbox = |bounds, title: &str, value| -> Result<HWND> {
             let handle = control(
                 hwnd,
@@ -309,30 +322,30 @@ impl SetupWindow {
         for (i, channel) in Channel::ALL.into_iter().enumerate() {
             let y = 127 + 44 * i as i32;
             channel_checks[i] = checkbox(
-                [20, y, 138, 28],
+                [34, y, 110, 28],
                 CHANNEL_NAMES[i],
                 settings.channels.enabled(channel),
             )?;
             channel_hotkeys[i] =
-                preferences::hotkey_input(hwnd, module, [163, y, 128, 25], shortcuts[i])?;
-            channel_status[i] = text([303, y + 4, 103, 22], "")?;
-            channel_live[i] = text([411, y + 4, 130, 22], "")?;
+                preferences::hotkey_input(hwnd, module, [149, y, 128, 25], shortcuts[i])?;
+            channel_status[i] = text([288, y + 4, 103, 22], "")?;
+            channel_live[i] = text([396, y + 4, 120, 22], "")?;
         }
         let steady_lyrics = checkbox(
-            [20, 314, 521, 28],
+            [34, 314, 493, 28],
             "减少歌词动态效果（换句时直接切换）",
             settings.steady_lyrics,
         )?;
         let media_stereo_filter = checkbox(
-            [20, 348, 521, 28],
+            [34, 348, 493, 28],
             "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
-        let npc_mode_hint = text([20, 382, 138, 22], "路人对白模式")?;
+        let npc_mode_hint = text([34, 382, 124, 22], "路人对白模式")?;
         let npc_mode = preferences::dropdown(
             hwnd,
             module,
-            [163, 378, 378, 120],
+            [149, 378, 377, 120],
             &[
                 "补全下一句（听不清时按对白目录补）",
                 "只显示有音频依据的句子（可能漏句）",
@@ -371,12 +384,12 @@ impl SetupWindow {
         )?;
         let resource_dir = settings.resource_root(&directory);
         let resource_label = text(
-            [20, 250, 521, 40],
+            [20, 256, 521, 40],
             &format!("资源安装目录：{}", resource_dir.display()),
         )?;
-        let open_resources = button([20, 292, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
-        let download_selection = text([153, 294, 388, 22], "")?;
-        let status = text([20, 348, 521, 100], "")?;
+        let open_resources = button([20, 300, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
+        let download_selection = text([153, 302, 388, 22], "")?;
+        let status = text([20, 356, 521, 92], "")?;
         let apply = button([301, 492, 125, 30], preferences::SAVE, "保存设置")?;
         let download = button([301, 492, 125, 30], DOWNLOAD, "下载／更新所选")?;
         let refresh_releases = button([20, 492, 125, 30], REFRESH_RELEASES, "检查更新")?;
