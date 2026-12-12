@@ -5,8 +5,8 @@ use hearclear::{
     radio::Channel,
     BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
     Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_SCALE,
-    DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE,
-    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, POLICE_CARD_SCALE_RANGE,
+    DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
+    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_FONT_SIZE, POLICE_CARD_SCALE_RANGE,
     POLICE_IDLE_SECONDS_RANGE,
 };
 use std::{
@@ -92,7 +92,7 @@ impl Preferences {
         )?;
         form.label([35, 138, 113, 22], "默认字号")?;
         let text_size = form.edit([164, 134, 80, 24], &settings.text_size.to_string())?;
-        form.label([255, 138, 255, 22], "16–72 px（以 1080p 为基准）")?;
+        form.label([255, 138, 255, 22], "6–1000 px（以 1080p 为基准）")?;
 
         form.label([35, 215, 113, 22], "数据库语言")?;
         let language = form.combo(
@@ -181,7 +181,7 @@ impl Preferences {
         settings.text_size = entered(self.text_size)
             .trim()
             .parse()
-            .map_err(|_| "字号请输入 16 到 72 之间的整数。")?;
+            .map_err(|_| format!("字号请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。"))?;
         settings.settings_hotkey = read_hotkey(self.settings_hotkey, "打开设置快捷键")?;
         settings.toggle_hotkey = read_hotkey(self.toggle_hotkey, "切换字幕快捷键")?;
         if settings.use_custom_layout && settings.hud_layout_file.is_some() {
@@ -620,7 +620,7 @@ impl PolicePage {
         form.label([245, 340, 250, 22], "秒（10–90）")?;
         form.label([35, 374, 122, 22], "正文字号")?;
         let card_scale = form.edit([164, 370, 66, 24], &styles.police_card_scale().to_string())?;
-        form.label([245, 374, 250, 22], "％（80–180，100 为默认）")?;
+        form.label([245, 374, 250, 22], "％（30–250，100 为默认）")?;
         Ok(Self {
             controls: form.controls,
             display,
@@ -668,7 +668,7 @@ impl PolicePage {
             self.card_scale,
             POLICE_CARD_SCALE_RANGE,
             DEFAULT_POLICE_CARD_SCALE,
-            "警情卡正文字号请输入 80 到 180（百分比）。",
+            "警情卡正文字号请输入 30 到 250（百分比）。",
         )?;
         styles.police_card_scale = card_scale;
         styles.police_recent_lines = recent_lines;
@@ -896,17 +896,27 @@ impl AppearancePage {
                         .filter(|color| Some(*color) != inherited.body_color),
                     opacity: opacity(&body_opacity)?,
                 },
-                prefix_size: parse_size(&prefix_size, 10, 120, inherited.prefix_size)?,
+                prefix_size: parse_size(
+                    &prefix_size,
+                    MIN_FONT_SIZE,
+                    MAX_FONT_SIZE,
+                    inherited.prefix_size,
+                )?,
             };
-            style.text_size = parse_size(&body_size, 16, 72, inherited.body_size)?;
+            style.text_size = parse_size(
+                &body_size,
+                MIN_FONT_SIZE,
+                MAX_FONT_SIZE,
+                inherited.body_size,
+            )?;
             if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus]
                 .iter()
                 .position(|&module| module == area)
             {
                 style.secondary_text_size = parse_size(
                     &entered(self.secondary[index]),
-                    10,
-                    72,
+                    MIN_FONT_SIZE,
+                    MAX_FONT_SIZE,
                     inherited.secondary_size,
                 )?;
             }
@@ -1382,7 +1392,7 @@ mod tests {
                 .is_err());
             set_text(form.settings_hotkey, "");
 
-            set_text(form.text_size, "9");
+            set_text(form.text_size, "3");
             assert!(form
                 .apply(
                     &directory,

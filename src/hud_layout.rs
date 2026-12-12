@@ -147,11 +147,12 @@ impl HudPanel {
         } else {
             13
         };
-        let font_size = (font_size.round() as i32).clamp(min_font, 144);
+        let font_size = (font_size.round() as i32).clamp(min_font, crate::settings::MAX_FONT_SIZE);
         // 警情卡整张卡片的尺寸都从 `font_size` 派生（标题、标签、行距、内边距、
         // 边框），所以「正文字号」只需要在这里乘一个比例，其余会一起跟着变。
         let font_size = if module == Module::PoliceStatus {
-            (font_size * i32::from(styles.police_card_scale()) / 100).clamp(min_font, 220)
+            (font_size * i32::from(styles.police_card_scale()) / 100)
+                .clamp(min_font, crate::settings::MAX_FONT_SIZE)
         } else {
             font_size
         };
@@ -166,7 +167,10 @@ impl HudPanel {
                 },
                 |size| (f64::from(size) * viewport_scale).round() as i32,
             )
-            .clamp(8, 220);
+            .clamp(
+                crate::settings::MIN_FONT_SIZE,
+                crate::settings::MAX_FONT_SIZE,
+            );
         let secondary_size = block
             .secondary_text_size
             .map(|size| (f64::from(size) * viewport_scale).round() as i32)
@@ -175,7 +179,10 @@ impl HudPanel {
                 Module::PoliceRadio => font_size * 3 / 4,
                 _ => font_size * 4 / 5,
             })
-            .clamp(7, 144);
+            .clamp(
+                crate::settings::MIN_FONT_SIZE,
+                crate::settings::MAX_FONT_SIZE,
+            );
         let [mut x, mut y, mut panel_width, mut panel_height] = if let Some(target) = imported {
             [target.x, target.y, target.width, target.height].map(|value| value.round() as i32)
         } else {
@@ -433,13 +440,27 @@ mod tests {
     }
 
     #[test]
+    fn a_font_size_above_the_old_ceiling_reaches_the_panel() {
+        // 以前字号在 144（警情卡 220）封顶，想坐远一点就没得调。现在只挡手误。
+        let mut settings = Settings::default();
+        settings.text_size = 200;
+        let dialogue = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, None);
+        assert_eq!(dialogue.font_size, 200);
+
+        settings.subtitle_styles.blocks.police_radio.text_size = Some(300);
+        let police = HudPanel::place(Module::PoliceRadio, [1920, 1080], &settings, None);
+        assert_eq!(police.font_size, 300);
+    }
+
+    #[test]
     fn font_size_follows_the_smaller_of_the_two_viewport_ratios() {
         // 16:9 stays exactly as before; a tall frame shrinks the type to the
         // width ratio instead of blowing it up with the height ratio.
         let wide = HudPanel::place(Module::Dialogue, [1920, 1080], &Settings::default(), None);
         let tall = HudPanel::place(Module::Dialogue, [1080, 1920], &Settings::default(), None);
         let text = Settings::default().text_size;
-        let expected = ((f64::from(text) * (1080.0 / 1920.0)).round() as i32).clamp(13, 144);
+        let expected = ((f64::from(text) * (1080.0 / 1920.0)).round() as i32)
+            .clamp(13, crate::settings::MAX_FONT_SIZE);
         assert_eq!(tall.font_size, expected);
         assert!(
             tall.font_size < wide.font_size,

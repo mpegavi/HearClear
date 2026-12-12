@@ -160,13 +160,18 @@ pub enum PoliceFeedMode {
     #[default]
     Recent,
 }
+/// 字号下限与上限。上限只是挡住明显的手误（多打一两个 0），不再按「常用字号」
+/// 截断——4K 屏、超宽屏和坐得远的人常常需要比 72 大得多的字号。
+pub const MIN_FONT_SIZE: i32 = 6;
+pub const MAX_FONT_SIZE: i32 = 1000;
+pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<i32> = MIN_FONT_SIZE..=MAX_FONT_SIZE;
 pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
 pub const MAX_POLICE_RECENT_LINES: u8 = 12;
 pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 25;
 pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
 /// 警情卡正文字号的百分比。卡片的所有尺寸都从字号派生，所以一个比例就够。
 pub const DEFAULT_POLICE_CARD_SCALE: u8 = 100;
-pub const POLICE_CARD_SCALE_RANGE: std::ops::RangeInclusive<u8> = 80..=180;
+pub const POLICE_CARD_SCALE_RANGE: std::ops::RangeInclusive<u8> = 30..=250;
 /// 警频字幕默认前移（毫秒）。识别有半拍延迟，前移锚点把它抵消。
 pub const DEFAULT_POLICE_OFFSET_MS: i32 = 1200;
 
@@ -323,7 +328,7 @@ pub struct SubtitleStyles {
     pub police_recent_lines: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_idle_seconds: Option<u8>,
-    /// 警情卡正文字号百分比（80–180）。`None` 表示跟随对白字号。
+    /// 警情卡正文字号百分比（30–250）。`None` 表示跟随对白字号。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_card_scale: Option<u8>,
 }
@@ -532,39 +537,52 @@ impl Settings {
         if !matches!(self.language.as_str(), "zh-Hans" | "zh-Hant") {
             return Err("数据库语言请选简体中文或繁体中文。".into());
         }
-        if !(16..=72).contains(&self.text_size) {
-            return Err("字号请输入 16 到 72 之间的整数。".into());
+        if !FONT_SIZE_RANGE.contains(&self.text_size) {
+            return Err(
+                format!("字号请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。").into(),
+            );
         }
         if self
             .subtitle_styles
             .lyrics_size
-            .is_some_and(|size| !(16..=72).contains(&size))
+            .is_some_and(|size| !FONT_SIZE_RANGE.contains(&size))
         {
-            return Err("歌词字号请输入 16 到 72 之间的整数。".into());
+            return Err(
+                format!("歌词字号请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。").into(),
+            );
         }
         for module in Module::ALL {
             let style = self.subtitle_styles.blocks.get(module);
             if style
                 .text_size
-                .is_some_and(|size| !(16..=72).contains(&size))
+                .is_some_and(|size| !FONT_SIZE_RANGE.contains(&size))
             {
-                return Err("各区域字号请输入 16 到 72 之间的整数。".into());
+                return Err(format!(
+                    "各区域字号请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。"
+                )
+                .into());
             }
             if !LETTER_SPACING_RANGE.contains(&style.letter_spacing) {
                 return Err("字间距请输入 -2 到 12 之间的整数。".into());
             }
             if style
                 .secondary_text_size
-                .is_some_and(|size| !(10..=72).contains(&size))
+                .is_some_and(|size| !FONT_SIZE_RANGE.contains(&size))
             {
-                return Err("副文字号请输入 10 到 72 之间的整数。".into());
+                return Err(format!(
+                    "副文字号请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。"
+                )
+                .into());
             }
             if style
                 .paint
                 .prefix_size
-                .is_some_and(|size| !(10..=120).contains(&size))
+                .is_some_and(|size| !FONT_SIZE_RANGE.contains(&size))
             {
-                return Err("前缀字号请输入 10 到 120 之间的整数。".into());
+                return Err(format!(
+                    "前缀字号请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。"
+                )
+                .into());
             }
             if style.paint.prefix.opacity > 100 || style.paint.body.opacity > 100 {
                 return Err("不透明度请输入 0 到 100 之间的整数。".into());
@@ -592,7 +610,12 @@ impl Settings {
             return Err("警情卡无更新收起时间请输入 10 到 90 秒。".into());
         }
         if !POLICE_CARD_SCALE_RANGE.contains(&self.subtitle_styles.police_card_scale()) {
-            return Err("警情卡正文字号请输入 80 到 180（百分比）。".into());
+            return Err(format!(
+                "警情卡正文字号请输入 {} 到 {}（百分比）。",
+                POLICE_CARD_SCALE_RANGE.start(),
+                POLICE_CARD_SCALE_RANGE.end()
+            )
+            .into());
         }
         if Channel::ALL.into_iter().any(|channel| {
             let offset = self.subtitle_styles.channel(channel).offset_ms;
@@ -644,14 +667,65 @@ mod tests {
         fs::create_dir_all(&root)?;
         let file = root.join("hearclear.json");
         fs::write(&file, "{}")?;
-        assert_eq!(Settings::read(&file)?.subtitle_styles.police_card_scale(), 100);
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.police_card_scale(),
+            100
+        );
         fs::write(&file, r#"{"subtitle_styles":{"police_card_scale":140}}"#)?;
-        assert_eq!(Settings::read(&file)?.subtitle_styles.police_card_scale(), 140);
-        fs::write(&file, r#"{"subtitle_styles":{"police_card_scale":181}}"#)?;
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.police_card_scale(),
+            140
+        );
+        fs::write(&file, r#"{"subtitle_styles":{"police_card_scale":251}}"#)?;
         assert!(
             Settings::read(&file).is_err(),
             "out-of-range scale must be rejected"
         );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_big_font_size_is_accepted_for_every_area() -> Result<()> {
+        // 上限只挡手误：200 这种给 4K 屏用的字号必须能存能读。
+        let root = std::env::temp_dir().join(format!("gamesub-big-font-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(
+            &file,
+            r#"{"text_size":200,"subtitle_styles":{"lyrics_size":180,"blocks":{"npc":{"text_size":220},"policeRadio":{"text_size":240,"secondary_text_size":180},"policeStatus":{"text_size":160},"lyrics":{"text_size":190}}}}"#,
+        )?;
+        let settings = Settings::read(&file)?;
+        assert_eq!(settings.text_size, 200);
+        assert_eq!(settings.subtitle_styles.lyrics_size, Some(180));
+        assert_eq!(settings.subtitle_styles.blocks.npc.text_size, Some(220));
+        assert_eq!(
+            settings.subtitle_styles.blocks.police_radio.text_size,
+            Some(240)
+        );
+        assert_eq!(
+            settings
+                .subtitle_styles
+                .blocks
+                .police_radio
+                .secondary_text_size,
+            Some(180)
+        );
+        assert_eq!(
+            settings.subtitle_styles.blocks.police_status.text_size,
+            Some(160)
+        );
+        assert_eq!(settings.subtitle_styles.blocks.lyrics.text_size, Some(190));
+        fs::write(&file, r#"{"text_size":1001}"#)?;
+        assert!(
+            Settings::read(&file).is_err(),
+            "a typo still has to be caught"
+        );
+        fs::write(
+            &file,
+            r#"{"subtitle_styles":{"blocks":{"policeRadio":{"text_size":1200}}}}"#,
+        )?;
+        assert!(Settings::read(&file).is_err());
         let _ = fs::remove_dir_all(root);
         Ok(())
     }
@@ -722,7 +796,7 @@ mod tests {
             assert_eq!(Settings::read(&file)?, after);
 
             let invalid = Settings {
-                text_size: 80,
+                text_size: 1200,
                 ..after.clone()
             };
             assert!(invalid.save(&file).is_err());
