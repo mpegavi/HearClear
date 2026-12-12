@@ -71,6 +71,19 @@ enum Page {
 }
 
 impl Page {
+    fn slug(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Channels => "channels",
+            Self::Layout => "layout",
+            Self::Fonts => "fonts",
+            Self::Colors => "colors",
+            Self::Police => "police",
+            Self::Downloads => "downloads",
+            Self::About => "about",
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::General => "通用",
@@ -158,6 +171,18 @@ impl App {
 
 // ─────────────────────────── 根组件 ───────────────────────────
 
+/// 截图与排错用：`HEARCLEAR_SETTINGS_PAGE=downloads` 可以直接开在某一页。
+fn initial_page() -> Page {
+    let Ok(wanted) = std::env::var("HEARCLEAR_SETTINGS_PAGE") else {
+        return Page::General;
+    };
+    Page::GROUPS
+        .iter()
+        .flat_map(|(_, pages)| pages.iter().copied())
+        .find(|page| page.slug() == wanted.trim())
+        .unwrap_or(Page::General)
+}
+
 #[component]
 fn SettingsApp() -> Element {
     let path = config_path();
@@ -165,7 +190,7 @@ fn SettingsApp() -> Element {
     let app = use_context_provider(|| App {
         draft: Signal::new(loaded.clone()),
         original: Signal::new(loaded),
-        page: Signal::new(Page::General),
+        page: Signal::new(initial_page()),
         status: Signal::new(None),
         drag: Signal::new(None),
     });
@@ -1252,12 +1277,10 @@ fn DownloadsPage() -> Element {
             }
             div { class: "card-note", "每个版本一个目录，装在 .hearclear-libraries 下。" }
         }
-        div { class: "card",
-            div { class: "card-head", span { class: "card-title", "进度" } }
-            div { class: "card-body",
-                if lines.read().is_empty() {
-                    div { class: "empty", "还没有动作。" }
-                } else {
+        if !lines.read().is_empty() {
+            div { class: "card",
+                div { class: "card-head", span { class: "card-title", "进度" } }
+                div { class: "card-body log",
                     for (index, line) in lines.read().iter().enumerate() {
                         div {
                             key: "{index}",

@@ -4,7 +4,10 @@
 /* 侧栏之外的五列表格：通道 / 启用 / 快捷键 */
 .cols-font3 { grid-template-columns: 104px minmax(0, 1fr) 96px; }
 .cols-channels { grid-template-columns: minmax(0, 1fr) 90px 170px; }
-.cols-libs { grid-template-columns: minmax(0, 1fr) 160px 90px; }
+.log { max-height: 148px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.log .status { white-space: normal; line-height: 1.5; }
+
+.cols-libs { grid-template-columns: minmax(0, 1fr) 150px 86px 84px; }
 .cols-about { grid-template-columns: 180px minmax(0, 1fr); }
 
 /* 取景区里每个可拖区域的名字与示例字 */
