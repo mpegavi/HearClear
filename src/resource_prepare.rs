@@ -27,7 +27,7 @@ const PREFIXES: [&str; 4] = [
     "police/officers.",
     "police/supplement.",
 ];
-const HASH_BITS: u32 = 20;
+use crate::compact::HASH_BITS;
 const POSTINGS: [&str; 7] = [
     "track-postings.index.json",
     "track-postings.offsets.npy",
@@ -66,12 +66,12 @@ struct SqliteSpec {
 }
 
 #[derive(Deserialize)]
-struct CandidateMeta {
-    cap: u32,
-    frame_bits: u32,
-    source_rows: usize,
-    stored_rows: usize,
-    full_postings: bool,
+pub(crate) struct CandidateMeta {
+    pub(crate) cap: u32,
+    pub(crate) frame_bits: u32,
+    pub(crate) source_rows: usize,
+    pub(crate) stored_rows: usize,
+    pub(crate) full_postings: bool,
 }
 
 /// Restore in the installer's private staging directory. Publish the finished
@@ -315,7 +315,7 @@ fn rebuild_indexes(root: &Path, blob: &Path, prefix: &str, cancel: &AtomicBool) 
     Ok(())
 }
 
-fn write_header(writer: &mut impl Write, width: usize, len: usize) -> Result<usize> {
+pub(crate) fn write_header(writer: &mut impl Write, width: usize, len: usize) -> Result<usize> {
     let header = format!("{{'descr': '<u{width}', 'fortran_order': False, 'shape': ({len},), }}");
     // NumPy's v1 writer pads one-dimensional headers to a 64-byte boundary.
     let total = (10 + header.len() + 1).next_multiple_of(64);
@@ -328,7 +328,7 @@ fn write_header(writer: &mut impl Write, width: usize, len: usize) -> Result<usi
     Ok(total)
 }
 
-fn write_values(
+pub(crate) fn write_values(
     path: &Path,
     width: usize,
     len: usize,

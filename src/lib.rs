@@ -30,6 +30,7 @@ mod stream_extract;
 mod stream_index;
 mod stream_session;
 mod track_postings;
+pub mod upgrade;
 mod wanted;
 
 pub mod database_version;

@@ -19,6 +19,39 @@ use std::{path::Path, process::ExitCode};
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     if let Some(command) = args.next() {
+        if command == "--apply-upgrade" {
+            let rest: Vec<std::ffi::OsString> = args.collect();
+            let mut package: Option<&Path> = None;
+            let mut directory: Option<&Path> = None;
+            let mut version: Option<&str> = None;
+            let mut index = 0;
+            while index < rest.len() {
+                let text = rest[index].to_string_lossy().to_string();
+                if text == "--version" {
+                    version = rest.get(index + 1).and_then(|value| value.to_str());
+                    index += 2;
+                    continue;
+                }
+                if package.is_none() {
+                    package = Some(Path::new(&rest[index]));
+                } else if directory.is_none() {
+                    directory = Some(Path::new(&rest[index]));
+                }
+                index += 1;
+            }
+            let (Some(package), Some(directory)) = (package, directory) else {
+                return Err("Usage: hearclear-setup --apply-upgrade <subtitle-update dir or zip> <mods directory> [--version x.y.z]".into());
+            };
+            let summary = resources::apply_upgrade(
+                package,
+                directory,
+                version,
+                &std::sync::atomic::AtomicBool::new(false),
+                &|status| println!("{status}"),
+            )?;
+            println!("{summary}");
+            return Ok(());
+        }
         return match (command.to_str(), args.next(), args.next(), args.next()) {
             (Some("--install-radio"), Some(archive), Some(directory), None) => {
                 let target = hearclear::configured_resource_directory(Path::new(&directory))?;
@@ -42,7 +75,7 @@ fn run() -> Result<()> {
                 )?;
                 Ok(())
             }
-            _ => Err("Usage: hearclear-setup [--install-radio <zip> <mods directory> | --download-radio <mods directory>]".into()),
+            _ => Err("Usage: hearclear-setup [--install-radio <zip> <mods directory> | --download-radio <mods directory> | --apply-upgrade <package> <mods directory> [--version x.y.z]]".into()),
         };
     }
     #[cfg(windows)]

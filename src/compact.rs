@@ -9,6 +9,8 @@ use std::{
 };
 
 pub(crate) const HASHES: usize = 1 << 20;
+/// Frame/hash split of a candidate row: low bits are the hash, the rest the frame.
+pub(crate) const HASH_BITS: u32 = 20;
 
 #[derive(Deserialize)]
 struct Index {

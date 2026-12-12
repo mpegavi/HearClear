@@ -194,68 +194,98 @@ pub fn fetch(
         return Ok(format!("{}已安装 {}。", pack.label(), version));
     }
     let destination = cache.join(&download.filename);
+    let stamp = cache.join(format!("{}.verified", download.filename));
     let valid_cache = if destination.try_exists()? {
         status(format!("正在检查已下载的{}…", pack.label()));
-        matches_download(&destination, download, cancel, &|_, _| {})?
+        verified_download(&destination, &stamp, download, cancel, &|_, _| {})?
     } else {
         false
     };
 
     if !valid_cache {
         fs::create_dir_all(cache)?;
-        let partial = cache.join(format!("{}.partial", download.filename));
-        let mut command = release_catalog::curl()?;
-        command.args([
-            "--connect-timeout",
-            "20",
-            "--retry",
-            "2",
-            "--retry-all-errors",
-            "--max-time",
-            "43200",
-            "--speed-limit",
-            "1024",
-            "--speed-time",
-            "30",
-        ]);
-        if partial.is_file() && fs::metadata(&partial).is_ok_and(|info| info.len() > 0) {
-            command.args(["--continue-at", "-"]);
-        }
+        // 2 GB 的警频包下到一半没空间，比什么都不做更糟：先问清楚。
         if let Some(size) = download.size {
-            command.arg("--max-filesize").arg(size.to_string());
+            let needed = size.saturating_mul(2).saturating_add(256 << 20);
+            let free = free_bytes(cache)?;
+            if free < needed {
+                return Err(format!(
+                    "磁盘空间不足：{} 需要约 {} GiB（下载 + 解包），当前可用 {:.1} GiB。请清理后重试。",
+                    pack.label(),
+                    needed / (1 << 30),
+                    free as f64 / (1u64 << 30) as f64
+                )
+                .into());
+            }
         }
-        let log = cache.join(format!("{}.log", download.filename));
-        let mut child = command
-            .arg("--output")
-            .arg(&partial)
-            .arg(&download.url)
-            .stdout(Stdio::null())
-            .stderr(File::create(&log)?)
-            .spawn()?;
-        let exit = loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("下载已取消。".into());
+        let _ = fs::remove_file(&stamp);
+        let partial = cache.join(format!("{}.partial", download.filename));
+        // A 2 GB single stream keeps one connection busy for half an hour and a
+        // drop costs the whole run. GitHub serves ranges, so pull four at once
+        // and fall back to the single stream if anything about that fails.
+        let mut fetched = false;
+        if let Some(size) = download.size {
+            if size >= SEGMENT_THRESHOLD {
+                fetched =
+                    download_segmented(&download.url, &partial, size, cancel, status, SEGMENTS)?;
             }
-            if let Some(exit) = child.try_wait()? {
-                break exit;
+        }
+        if !fetched {
+            let mut command = release_catalog::curl()?;
+            command.args([
+                "--connect-timeout",
+                "20",
+                "--retry",
+                "2",
+                "--retry-all-errors",
+                "--max-time",
+                "43200",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "30",
+            ]);
+            if partial.is_file() && fs::metadata(&partial).is_ok_and(|info| info.len() > 0) {
+                command.args(["--continue-at", "-"]);
             }
-            let bytes = fs::metadata(&partial).map_or(0, |info| info.len());
-            let size = download
-                .size
-                .map_or_else(String::new, |size| format!(" / {} MiB", size / 1_048_576));
-            status(format!(
-                "正在下载{} {}… {} MiB{size}",
-                pack.label(),
-                download.version,
-                bytes / 1_048_576
-            ));
-            thread::sleep(Duration::from_millis(400));
-        };
-        if !exit.success() {
-            let detail = fs::read_to_string(&log).unwrap_or_default();
-            return Err(format!("{}下载失败（{exit}）\n{}", pack.label(), detail.trim()).into());
+            if let Some(size) = download.size {
+                command.arg("--max-filesize").arg(size.to_string());
+            }
+            let log = cache.join(format!("{}.log", download.filename));
+            let mut child = command
+                .arg("--output")
+                .arg(&partial)
+                .arg(&download.url)
+                .stdout(Stdio::null())
+                .stderr(File::create(&log)?)
+                .spawn()?;
+            let exit = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("下载已取消。".into());
+                }
+                if let Some(exit) = child.try_wait()? {
+                    break exit;
+                }
+                let bytes = fs::metadata(&partial).map_or(0, |info| info.len());
+                let size = download
+                    .size
+                    .map_or_else(String::new, |size| format!(" / {} MiB", size / 1_048_576));
+                status(format!(
+                    "正在下载{} {}… {} MiB{size}",
+                    pack.label(),
+                    download.version,
+                    bytes / 1_048_576
+                ));
+                thread::sleep(Duration::from_millis(400));
+            };
+            if !exit.success() {
+                let detail = fs::read_to_string(&log).unwrap_or_default();
+                return Err(
+                    format!("{}下载失败（{exit}）\n{}", pack.label(), detail.trim()).into(),
+                );
+            }
         }
         let label = pack.label();
         if !matches_download(&partial, download, cancel, &|read, total| {
@@ -264,16 +294,14 @@ pub fn fetch(
             } else {
                 format!(" / {} MiB", total / 1_048_576)
             };
-            status(format!(
-                "正在校验{label}… {} MiB{total}",
-                read / 1_048_576
-            ));
+            status(format!("正在校验{label}… {} MiB{total}", read / 1_048_576));
         })? {
             let _ = fs::remove_file(&partial);
             return Err(format!("{}的文件大小或 SHA-256 与发布记录不符。", pack.label()).into());
         }
         check_cancel(cancel)?;
         fs::rename(partial, &destination)?;
+        write_stamp(&destination, &stamp, download)?;
     }
     status(format!(
         "正在解包并安装{} {}…",
@@ -295,6 +323,193 @@ pub fn fetch(
     })
 }
 
+/// A cached archive is only re-hashed when its size or mtime changed since the
+/// last successful verification. Hashing 2 GB takes ~10 s, and the download
+/// button is often pressed again just to finish an interrupted install.
+#[cfg(windows)]
+const SEGMENT_THRESHOLD: u64 = 256 << 20;
+#[cfg(windows)]
+const SEGMENTS: usize = 4;
+
+/// Pull `size` bytes as `segments` parallel range requests, then stitch them in
+/// order. Returns `false` when the server or the network will not cooperate, so
+/// the caller can fall back to one resumable stream.
+#[cfg(windows)]
+fn download_segmented(
+    url: &str,
+    partial: &Path,
+    size: u64,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+    segments: usize,
+) -> Result<bool> {
+    use std::{process::Stdio, thread, time::Duration};
+
+    let directory = partial.with_extension("parts");
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory)?;
+    let count = segments.max(1) as u64;
+    let span = size.div_ceil(count);
+    let mut children = Vec::new();
+    for index in 0..count {
+        let first = index * span;
+        if first >= size {
+            break;
+        }
+        let last = (first + span - 1).min(size - 1);
+        let path = directory.join(index.to_string());
+        let mut command = release_catalog::curl()?;
+        command.args([
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "43200",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "30",
+        ]);
+        command
+            .arg("--range")
+            .arg(format!("{first}-{last}"))
+            .arg("--output")
+            .arg(&path)
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(File::create(directory.join(format!("{index}.log")))?);
+        match command.spawn() {
+            Ok(child) => children.push((child, path, last - first + 1)),
+            Err(_) => {
+                let _ = fs::remove_dir_all(&directory);
+                return Ok(false);
+            }
+        }
+    }
+    if children.is_empty() {
+        let _ = fs::remove_dir_all(&directory);
+        return Ok(false);
+    }
+    let parts = children.len();
+    let complete = loop {
+        if cancel.load(Ordering::Relaxed) {
+            for (child, _, _) in children.iter_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = fs::remove_dir_all(&directory);
+            return Err("下载已取消。".into());
+        }
+        let mut running = false;
+        let mut failed = false;
+        let mut bytes = 0u64;
+        for (child, path, _) in children.iter_mut() {
+            bytes += fs::metadata(&path).map_or(0, |info| info.len());
+            match child.try_wait() {
+                Ok(Some(exit)) if exit.success() => {}
+                Ok(Some(_)) => failed = true,
+                Ok(None) => running = true,
+                Err(_) => failed = true,
+            }
+        }
+        if failed {
+            break false;
+        }
+        if !running {
+            break true;
+        }
+        status(format!(
+            "正在下载… {} / {} MiB（{parts} 段并行）",
+            bytes / 1_048_576,
+            size / 1_048_576
+        ));
+        thread::sleep(Duration::from_millis(400));
+    };
+    if !complete {
+        let _ = fs::remove_dir_all(&directory);
+        return Ok(false);
+    }
+    let mut output = File::create(partial)?;
+    for (_, path, length) in children {
+        if !fs::metadata(&path).is_ok_and(|info| info.len() == length) {
+            drop(output);
+            let _ = fs::remove_dir_all(&directory);
+            let _ = fs::remove_file(partial);
+            return Ok(false);
+        }
+        let mut input = File::open(&path)?;
+        io::copy(&mut input, &mut output)?;
+    }
+    drop(output);
+    let _ = fs::remove_dir_all(&directory);
+    Ok(fs::metadata(partial).is_ok_and(|info| info.len() == size))
+}
+
+#[cfg(windows)]
+fn verified_download(
+    path: &Path,
+    stamp: &Path,
+    item: &Download,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64, u64),
+) -> Result<bool> {
+    let info = fs::metadata(path)?;
+    if let Some(size) = item.size {
+        if info.len() != size {
+            return Ok(false);
+        }
+    }
+    if fs::read_to_string(stamp).is_ok_and(|text| text == stamp_text(&info, item)) {
+        return Ok(true);
+    }
+    if !matches_download(path, item, cancel, progress)? {
+        return Ok(false);
+    }
+    write_stamp(path, stamp, item)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn stamp_text(info: &std::fs::Metadata, item: &Download) -> String {
+    let modified = info
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |value| value.as_nanos());
+    format!("{} {} {}\n", info.len(), modified, item.digest)
+}
+
+#[cfg(windows)]
+fn write_stamp(path: &Path, stamp: &Path, item: &Download) -> Result<()> {
+    if let Ok(info) = fs::metadata(path) {
+        fs::write(stamp, stamp_text(&info, item))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn free_bytes(path: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(available)
+}
+
 #[cfg(windows)]
 fn matches_download(
     path: &Path,
@@ -308,6 +523,123 @@ fn matches_download(
         }
     }
     Ok(sha256(path, cancel, progress)? == item.digest)
+}
+
+/// Apply an upstream incremental update (`subtitle-update/delta.json`) onto the
+/// installed police library and publish the result as a new sibling version.
+/// 9 MB of payload instead of re-downloading 2 GB.
+pub fn apply_upgrade(
+    package: &Path,
+    directory: &Path,
+    version: Option<&str>,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+) -> Result<String> {
+    let root = hearclear::configured_resource_directory(directory)?;
+    let channel = Channel::Police;
+    let installed = installed_version(&root, channel)?
+        .ok_or("还没有安装警频库，请先装完整包，再用增量更新。")?;
+    let work = if package.is_dir() {
+        package.to_path_buf()
+    } else {
+        let target = directory.join("HearClear-downloads").join("upgrade");
+        let _ = fs::remove_dir_all(&target);
+        fs::create_dir_all(&target)?;
+        status("正在解包增量更新…".into());
+        unpack_upgrade(package, &target, cancel)?;
+        target
+    };
+    let package_dir = hearclear::upgrade::package_root(&work);
+    let delta = hearclear::upgrade::read_package(&package_dir)?;
+    let next: DatabaseVersion = match version {
+        Some(text) => text.parse()?,
+        None => {
+            let parts: Vec<u32> = installed
+                .to_string()
+                .split('.')
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            if parts.len() != 3 {
+                return Err("推算不出新版本号，请加 --version x.y.z。".into());
+            }
+            format!("{}.{}.{}", parts[0], parts[1], parts[2] + 1).parse()?
+        }
+    };
+    if next <= installed {
+        return Err(format!("新版本 {next} 必须高于已安装的 {installed}。").into());
+    }
+    let parent = managed_path(&root, channel);
+    let source = parent.join(installed.to_string()).join("police");
+    if !source.is_dir() {
+        return Err(format!("找不到已安装的警频目录：{}", source.display()).into());
+    }
+    let building = parent.join(format!("{next}.building"));
+    let _ = fs::remove_dir_all(&building);
+    let dest = building.join("police");
+    fs::create_dir_all(&dest)?;
+    status(format!("正在把 {installed} 增量更新到 {next}…"));
+    hearclear::upgrade::apply(&delta, &package_dir, &source, &dest, cancel, &|step| {
+        status(step)
+    })
+    .map_err(|error| {
+        let _ = fs::remove_dir_all(&building);
+        error
+    })?;
+
+    // The rolling index is fingerprinted against the old library.sqlite, so a
+    // copied one would sit there stale. Drop it; `hearclear-index` rebuilds it.
+    let _ = fs::remove_file(dest.join("stream-index.bin"));
+
+    // The manifest comes from the installed pack and only its advertised
+    // version and revision change.
+    let manifest = parent.join(installed.to_string()).join("resources.json");
+    let mut document: serde_json::Value = serde_json::from_str(&fs::read_to_string(&manifest)?)?;
+    if let Some(object) = document.as_object_mut() {
+        object.insert(
+            "distribution_version".into(),
+            serde_json::json!(next.to_string()),
+        );
+        object.insert("revision".into(), serde_json::json!(delta.revision));
+    }
+    fs::write(
+        building.join("resources.json"),
+        serde_json::to_vec(&document)?,
+    )?;
+
+    status("正在校验增量更新后的资料库…".into());
+    if let Err(error) = Radio::validate_installed(&building, "zh-Hans", channel) {
+        let _ = fs::remove_dir_all(&building);
+        return Err(format!("增量更新校验没通过，原库保留。\n{error}").into());
+    }
+    fs::rename(&building, parent.join(next.to_string()))?;
+    Ok(format!(
+        "警频库已从 {installed} 增量更新到 {next}，旧目录保留。"
+    ))
+}
+
+fn unpack_upgrade(archive: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()> {
+    let mut zip = ZipArchive::new(File::open(archive)?)?;
+    for index in 0..zip.len() {
+        check_cancel(cancel)?;
+        let mut entry = zip.by_index(index)?;
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        let text = name.to_string_lossy().replace('\\', "/");
+        let Some(relative) = text.strip_prefix("subtitle-update/") else {
+            continue;
+        };
+        if relative.is_empty() || entry.is_dir() {
+            continue;
+        }
+        let target = dest.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut output = File::create(target)?;
+        resource_prepare::copy_cancelled(&mut entry, &mut output, cancel)?;
+    }
+    Ok(())
 }
 
 fn prune_older(root: &Path, channel: Channel, installed: DatabaseVersion) -> Result<()> {
