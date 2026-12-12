@@ -610,11 +610,12 @@ impl Settings {
             return Err("警频多条模式请输入 2 到 12 条。".into());
         }
         if !POLICE_IDLE_SECONDS_RANGE.contains(&self.subtitle_styles.police_idle_seconds()) {
-            return Err("警情卡无更新收起时间请输入 10 到 90 秒。".into());
+            return Err("警情卡翻页时长请输入 10 到 90 秒。".into());
         }
         if !POLICE_CARD_SCALE_RANGE.contains(&self.subtitle_styles.police_card_scale()) {
             return Err(format!(
-                "警情卡正文字号请输入 {} 到 {}（百分比）。",
+                "配置文件里的 police_card_scale（警情卡整卡百分比，旧字段）\
+                 请输入 {} 到 {}。",
                 POLICE_CARD_SCALE_RANGE.start(),
                 POLICE_CARD_SCALE_RANGE.end()
             )

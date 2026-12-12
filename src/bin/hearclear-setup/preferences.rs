@@ -3,10 +3,10 @@ use hearclear::{
     hotkey::{Hotkey, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
     radio::Channel,
-    BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
-    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_IDLE_SECONDS,
-    DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE, MAX_POLICE_RECENT_LINES,
-    MAX_SUBTITLE_OFFSET_MS, MIN_FONT_SIZE, POLICE_IDLE_SECONDS_RANGE,
+    BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceDisplay, PoliceFeedMode,
+    Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
+    DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
+    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_FONT_SIZE, POLICE_IDLE_SECONDS_RANGE,
 };
 use std::{
     collections::BTreeMap,
@@ -59,6 +59,7 @@ pub(super) struct Preferences {
     layout_hint: HWND,
     settings_hotkey: HWND,
     toggle_hotkey: HWND,
+    npc_mode: NpcMode,
 }
 
 impl Preferences {
@@ -143,6 +144,7 @@ impl Preferences {
             layout_hint,
             settings_hotkey,
             toggle_hotkey,
+            npc_mode: settings.npc_mode,
         };
         page.refresh_layout(directory);
         Ok(page)
@@ -161,6 +163,7 @@ impl Preferences {
         channel_hotkeys: [Option<Hotkey>; Channel::ALL.len()],
         steady_lyrics: bool,
         media_stereo_filter: bool,
+        npc_mode: NpcMode,
         subtitle_styles: SubtitleStyles,
     ) -> Result<Settings> {
         let mut settings = self.layout_settings();
@@ -169,6 +172,7 @@ impl Preferences {
         settings.channel_hotkeys = Some(channel_hotkeys);
         settings.steady_lyrics = steady_lyrics;
         settings.media_stereo_filter = media_stereo_filter;
+        settings.npc_mode = npc_mode;
         settings.subtitle_styles = subtitle_styles;
         settings.display = self.display_mode();
         settings.language = if current(self.language) == 1 {
@@ -261,7 +265,7 @@ impl Preferences {
         settings.subtitle_styles = styles;
         settings.display = self.display_mode();
         if let Ok(size) = entered(self.text_size).trim().parse::<i32>() {
-            if (16..=72).contains(&size) {
+            if (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size) {
                 settings.text_size = size;
             }
         }
@@ -277,12 +281,17 @@ impl Preferences {
         let resources = entered(self.resource_dir);
         Settings {
             resource_dir: PathBuf::from(resources.trim()),
+            npc_mode: self.npc_mode,
             bottom_margin: self.bottom_margin,
             hud_layout_file: (!layout_path.trim().is_empty())
                 .then(|| PathBuf::from(layout_path.trim())),
             use_custom_layout: checked(self.use_layout),
             ..Settings::default()
         }
+    }
+
+    pub fn remember_npc_mode(&mut self, mode: NpcMode) {
+        self.npc_mode = mode;
     }
 
     pub fn display_mode(&self) -> Display {
@@ -435,7 +444,7 @@ impl StylesPage {
                         global_display_label(settings.display),
                         "中文优先",
                         "仅显示原文",
-                        "双语",
+                        "中英双语",
                     ],
                     style.display.map_or(0, |v| display_index(v) + 1),
                 )?;
@@ -1076,7 +1085,27 @@ fn global_display_label(display: Display) -> &'static str {
     }
 }
 
-fn current(control: HWND) -> LRESULT {
+pub(super) fn dropdown(
+    parent: HWND,
+    module: HINSTANCE,
+    bounds: [i32; 4],
+    options: &[&str],
+    selected: usize,
+) -> Result<HWND> {
+    let control = control(
+        parent,
+        module,
+        w!("COMBOBOX"),
+        WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+        bounds,
+        0,
+        "",
+    )?;
+    Form::populate_combo(control, options, selected)?;
+    Ok(control)
+}
+
+pub(super) fn current(control: HWND) -> LRESULT {
     unsafe { SendMessageW(control, CB_GETCURSEL, 0, 0) }
 }
 

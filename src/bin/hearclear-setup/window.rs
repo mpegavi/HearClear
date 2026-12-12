@@ -9,7 +9,7 @@ use hearclear::{
     database_version::{installed_version, DatabaseVersion},
     radio::Channel,
     runtime_status::{ChannelStatus, Report},
-    Channels, Result, Settings,
+    Channels, NpcMode, Result, Settings,
 };
 use std::{
     cell::RefCell,
@@ -61,7 +61,7 @@ const CHECKED: usize = 1;
 const COMPACT_WINDOW: [i32; 2] = [580, 580];
 const POSITION_WINDOW: [i32; 2] = [880, 725];
 const CHANNEL_NAMES: [&str; Channel::ALL.len()] =
-    ["电台与播客", "音乐歌词", "路人对白", "警频字幕与警情卡"];
+    ["电台与播客", "音乐歌词", "路人对白", "警频播报"];
 const CHANNEL_HINT: &str = "勾选设置默认开关。「游戏内状态」会跟随游戏内的快捷键刷新。";
 
 enum Update {
@@ -119,6 +119,8 @@ struct SetupWindow {
     channel_labels_and_hint: [HWND; 5],
     steady_lyrics: HWND,
     media_stereo_filter: HWND,
+    npc_mode_hint: HWND,
+    npc_mode: HWND,
     next_status: Instant,
     language: String,
     download_controls: [HWND; 12],
@@ -326,6 +328,17 @@ impl SetupWindow {
             "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
+        let npc_mode_hint = text([20, 382, 138, 22], "路人对白模式")?;
+        let npc_mode = preferences::dropdown(
+            hwnd,
+            module,
+            [163, 378, 378, 120],
+            &[
+                "补全下一句（听不清时按对白目录补）",
+                "只显示有音频依据的句子（可能漏句）",
+            ],
+            usize::from(settings.npc_mode == NpcMode::Precision),
+        )?;
 
         let download_hint = text(
             [20, 62, 521, 42],
@@ -406,6 +419,8 @@ impl SetupWindow {
             ],
             steady_lyrics,
             media_stereo_filter,
+            npc_mode_hint,
+            npc_mode,
             next_status: Instant::now(),
             language: settings.language.clone(),
             download_hint,
@@ -509,7 +524,12 @@ impl SetupWindow {
             .chain(self.channel_status)
             .chain(self.channel_live)
             .chain(self.channel_labels_and_hint)
-            .chain([self.steady_lyrics, self.media_stereo_filter])
+            .chain([
+                self.steady_lyrics,
+                self.media_stereo_filter,
+                self.npc_mode_hint,
+                self.npc_mode,
+            ])
         {
             show(hwnd, page == Page::Channels);
         }
@@ -915,17 +935,24 @@ impl SetupWindow {
             for (i, control) in self.channel_hotkeys.into_iter().enumerate() {
                 channel_hotkeys[i] = preferences::read_hotkey(control, CHANNEL_NAMES[i])?;
             }
+            let npc_mode = if preferences::current(self.npc_mode) == 1 {
+                NpcMode::Precision
+            } else {
+                NpcMode::Completion
+            };
             self.preferences.apply(
                 &self.directory,
                 channels,
                 channel_hotkeys,
                 checked(self.steady_lyrics),
                 checked(self.media_stereo_filter),
+                npc_mode,
                 styles,
             )
         });
         match styles {
             Ok(settings) => {
+                self.preferences.remember_npc_mode(settings.npc_mode);
                 self.styles.remember_saved_values(&settings.subtitle_styles);
                 self.police.fill_defaults(&settings.subtitle_styles);
                 self.resource_dir = settings.resource_root(&self.directory);
