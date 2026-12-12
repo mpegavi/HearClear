@@ -51,6 +51,10 @@ enum References {
     None,
     Sqlite,
     Track(crate::compact::TrackIndex),
+    /// Decoupled reader for the upstream `track-postings` files. Works with
+    /// either postings backend, so a sqlite pack that ships a per-track index
+    /// keeps a usable reference instead of dropping it.
+    TrackPostings(crate::track_postings::TrackPostings),
 }
 
 #[derive(Deserialize)]
@@ -75,6 +79,17 @@ struct Resource {
     spectral_templates: Option<PathBuf>,
     #[serde(default)]
     track_index: Option<PathBuf>,
+    /// Explicit per-track posting files (upstream `track-postings`). When all
+    /// three are present they are used as-is; when only the index is present
+    /// the offsets/packed siblings are derived from its name, matching upstream
+    /// `resource_files.py`. `track_index` above stays for the older single-path
+    /// manifest shape.
+    #[serde(default)]
+    track_postings_index: Option<PathBuf>,
+    #[serde(default)]
+    track_postings_offsets: Option<PathBuf>,
+    #[serde(default)]
+    track_postings_packed: Option<PathBuf>,
     #[serde(default)]
     police_reset_audio: Option<PathBuf>,
     #[serde(default)]
@@ -172,6 +187,7 @@ impl Library {
         let mut police_reset_path = None;
         let mut conversations_path = None;
         let mut track_index_path = None;
+        let mut track_postings_paths: Option<(PathBuf, PathBuf, PathBuf)> = None;
         let manifest_path = root.join("resources.json");
         let (database_path, subtitles_path, index, config) = if manifest_path.try_exists()? {
             let manifest: Manifest = read_json(&manifest_path)?;
@@ -203,6 +219,19 @@ impl Library {
                 conversations_path = entry.conversations.map(|path| root.join(path));
             }
             track_index_path = entry.track_index.map(|path| root.join(path));
+            let explicit_index = entry.track_postings_index.map(|path| root.join(path));
+            let explicit_offsets = entry.track_postings_offsets.map(|path| root.join(path));
+            let explicit_packed = entry.track_postings_packed.map(|path| root.join(path));
+            track_postings_paths = match (explicit_index, explicit_offsets, explicit_packed) {
+                (Some(index), Some(offsets), Some(packed)) => Some((index, offsets, packed)),
+                (Some(index), None, None) => {
+                    let (offsets, packed) =
+                        crate::track_postings::TrackPostings::sibling_paths(&index)?;
+                    Some((index, offsets, packed))
+                }
+                (None, None, None) => None,
+                _ => return Err(format!("{id} track postings paths are incomplete").into()),
+            };
             let index = match entry.backend.as_str() {
                 "landmark" => None,
                 backend
@@ -350,28 +379,74 @@ impl Library {
         if tracks.is_empty() {
             return Err(format!("Empty GameSub {id} database").into());
         }
-        let (references, reference_notice) = match (&mut postings, track_index_path) {
-            (Postings::Compact(compact), Some(path)) => {
-                match crate::compact::TrackIndex::open(&path, compact) {
-                    Ok(index) => (References::Track(index), None),
-                    Err(error) => (
-                        References::None,
-                        Some(format!("Track index unavailable: {error}")),
-                    ),
+        // Resolve the per-track posting trio: explicit manifest fields win,
+        // otherwise derive the offsets/packed siblings from the legacy
+        // `track_index` path. This decoupled reader works with either postings
+        // backend, so a sqlite pack that ships a per-track index keeps a usable
+        // reference instead of dropping it ("Track index ignored").
+        let track_paths = match track_postings_paths {
+            Some(triple) => Some(triple),
+            None => match track_index_path.as_ref() {
+                Some(index) => crate::track_postings::TrackPostings::sibling_paths(index)
+                    .ok()
+                    .map(|(offsets, packed)| (index.clone(), offsets, packed)),
+                None => None,
+            },
+        };
+        let (references, reference_notice) = match track_paths {
+            Some((index, offsets, packed)) => {
+                match crate::track_postings::TrackPostings::open(&index, &offsets, &packed) {
+                    Ok(reader) => {
+                        let mut notice = None;
+                        if let Postings::Compact(compact) = &postings {
+                            // Same-track row totals pin both indices to the same
+                            // source; a mismatch means the pack is inconsistent
+                            // and trusting the reader would confirm wrong peaks.
+                            if let Some(rows) = compact.source_rows {
+                                if reader.row_count() != rows {
+                                    return Err(
+                                        "Track postings row count disagrees with the candidate index"
+                                            .into(),
+                                    );
+                                }
+                            }
+                            if let (Some(a), Some(b)) =
+                                (reader.metadata_sha256(), compact.metadata_sha256.as_deref())
+                            {
+                                if a != b {
+                                    notice = Some(
+                                        "Track postings metadata hash differs from the candidate index"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                        (References::TrackPostings(reader), notice)
+                    }
+                    // Fall back to the compact-bound reader when the files are a
+                    // shape only it understands, so we never regress a pack the
+                    // older `TrackIndex` could already serve.
+                    Err(error) => match (&mut postings, track_index_path.as_ref()) {
+                        (Postings::Compact(compact), Some(path)) => {
+                            match crate::compact::TrackIndex::open(path, compact) {
+                                Ok(reader) => (References::Track(reader), None),
+                                Err(inner) => (
+                                    References::None,
+                                    Some(format!("Track index unavailable: {error}; {inner}")),
+                                ),
+                            }
+                        }
+                        _ => (
+                            References::None,
+                            Some(format!("Track postings unavailable: {error}")),
+                        ),
+                    },
                 }
             }
-            // Upstream refuses this combination outright: a track index needs
-            // compact candidate postings. Saying so beats silently falling
-            // back to per-hash sqlite lookups the packer did not intend.
-            (Postings::Sqlite, Some(_)) => (
-                References::Sqlite,
-                Some(
-                    "Track index ignored: the sqlite backend has no compact candidate postings"
-                        .into(),
-                ),
-            ),
-            (Postings::Sqlite, None) => (References::Sqlite, None),
-            _ => (References::None, None),
+            None => match &postings {
+                Postings::Sqlite => (References::Sqlite, None),
+                Postings::Compact(_) => (References::None, None),
+            },
         };
         let preferred_subtitle = match &subtitles {
             Some(db) if police_aliases => db.table_exists("subtitle_sources")?,
@@ -451,6 +526,18 @@ impl Library {
         match &mut self.references {
             References::None => Ok(None),
             References::Track(index) => index.rows(track, first, last).map(Some),
+            References::TrackPostings(index) => {
+                if track < 0 || track >= i64::from(index.track_count()) {
+                    return Ok(Some(Vec::new()));
+                }
+                index.rows(track, first, last).map(|rows| {
+                    Some(
+                        rows.into_iter()
+                            .map(|(hash, frame)| (frame, hash))
+                            .collect::<Vec<(i32, u32)>>(),
+                    )
+                })
+            }
             References::Sqlite => {
                 let read = (|| -> Result<Vec<(i32, u32)>> {
                     let mut rows = self
@@ -941,7 +1028,10 @@ mod upstream_probe {
             Library::open(&root, "zh-Hans", Channel::Police).expect("the upstream pack opens");
         println!("reference notice: {:?}", library.reference_notice);
         assert!(
-            matches!(library.references, References::Track(_)),
+            matches!(
+                library.references,
+                References::Track(_) | References::TrackPostings(_)
+            ),
             "the per-track index did not open: {:?}",
             library.reference_notice
         );
