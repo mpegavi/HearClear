@@ -20,9 +20,9 @@ use hearclear::{
 use std::path::{Path, PathBuf};
 
 const CSS: &str = concat!(
-    include_str!("../../../../design/hearclear-settings/tokens.css"),
+    include_str!("design/tokens.css"),
     "\n",
-    include_str!("../../../../design/hearclear-settings/app.css"),
+    include_str!("design/app.css"),
     "\n",
     include_str!("ui.css")
 );
@@ -1104,7 +1104,7 @@ fn DownloadsPage() -> Element {
     let settings = app.snapshot();
     let directory = config_dir();
     let root = settings.resource_root(&directory);
-    let cache = directory.join(".hearclear-downloads");
+    let cache = download_cache();
 
     let mut libraries = use_signal(|| installed(&root));
     let mut catalog = use_signal(|| None::<Catalog>);
@@ -1414,6 +1414,14 @@ fn spawn_upgrade(upgrade: hearclear::release_catalog::Upgrade, cache: PathBuf, m
 #[cfg(not(windows))]
 fn spawn_upgrade(_upgrade: hearclear::release_catalog::Upgrade, _cache: PathBuf, _mods: PathBuf) {
     jobs::done("增量更新包：只有 Windows 版能安装资源包。".to_owned(), true);
+}
+
+/// 下载缓存：和安装器一样放在本地应用数据里，不往 GameSub 里塞 zip。
+fn download_cache() -> PathBuf {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(base).join("HearClear").join("downloads");
+    }
+    std::env::temp_dir().join("hearclear-downloads")
 }
 
 /// 程序自己所在的目录：更新包就展开在这里。

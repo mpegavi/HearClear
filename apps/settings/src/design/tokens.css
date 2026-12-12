@@ -1,0 +1,72 @@
+/* HearClear 设置 · 设计变量
+   参考 VODKA（skuza-oss/vodka）的 14 个单色 token 体系与 ember 预设。
+   颜色 / 字号 / 圆角 / 间距只从这里取。 */
+
+:root {
+  /* —— 画布与承载 —— */
+  --bg: #0c0b0a;
+  --bg-elevated: #141210;
+  --surface: #1c1917;
+  --surface-hover: #241f1c;
+
+  /* —— 线 —— */
+  --border: #2a2522;
+  --border-strong: #4a4038;
+
+  /* —— 文字 —— */
+  --fg: #f5f2ee;
+  --fg-muted: #a89f96;
+  --fg-subtle: #8f867d;
+
+  /* —— 强调与语义 —— */
+  --accent: #f97316;
+  --accent-fg: #1a1108;
+  --accent-soft: rgba(249, 115, 22, .12);
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --danger: #f87171;
+
+  /* —— 圆角 —— */
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-pill: 999px;
+
+  /* —— 间距（4 的倍数） —— */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* —— 字体 —— */
+  --font-display: "Inter", "Segoe UI Variable Display", "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-body: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace,
+    "SF Mono", monospace;
+
+  /* —— 字号 —— */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 15px;
+  --text-lg: 19px;
+  --text-xl: 24px;
+
+  /* —— 控件尺寸 —— */
+  --control-h: 30px;
+  --control-h-sm: 26px;
+  --row-h: 34px;
+
+  /* —— 高度 —— */
+  --titlebar-h: 44px;
+  --rail-w: 212px;
+
+  /* —— 阴影 —— */
+  --shadow-panel: 0 18px 48px rgba(0, 0, 0, .55);
+  --shadow-pop: 0 10px 28px rgba(0, 0, 0, .45);
+}
