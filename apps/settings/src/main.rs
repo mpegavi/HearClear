@@ -248,6 +248,10 @@ fn SettingsApp() -> Element {
             }
             div { class: "body",
                 nav { class: "rail",
+                    div { class: "wordmark",
+                        div { class: "wordmark-name", "HearClear" }
+                        div { class: "wordmark-by", "字幕设置" }
+                    }
                     for (group, pages) in Page::GROUPS {
                         div { class: "rail-section", "{group}" }
                         for item in pages.iter().copied() {
@@ -282,6 +286,7 @@ fn SettingsApp() -> Element {
                     }
                     div { class: "pane-foot",
                         span { class: "hint",
+                            span { class: "dot" }
                             if let Some((ok, text)) = app.status.read().clone() {
                                 span {
                                     class: if ok { "status ok" } else { "status bad" },
@@ -343,11 +348,28 @@ fn GeneralPage() -> Element {
         div { class: "card",
             div { class: "card-head", span { class: "card-title", "资源与语言" } }
             div { class: "card-body",
-                TextField {
-                    label: "GameSub 目录",
-                    value: settings.resource_dir.display().to_string(),
-                    hint: "游戏 mods 下的 GameSub；字幕库装在这里。",
-                    onchange: move |value: String| set(&|s: &mut Settings| s.resource_dir = value.clone().into()),
+                div { class: "field",
+                    span { class: "label", "GameSub 目录" }
+                    div { class: "inline",
+                        input {
+                            class: "input mono",
+                            value: settings.resource_dir.display().to_string(),
+                            onchange: move |event: FormEvent| set(&|s: &mut Settings| s.resource_dir = event.value().clone().into()),
+                        }
+                        button {
+                            class: "btn btn-sm",
+                            onclick: move |_| {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_title("选择 GameSub 目录")
+                                    .pick_folder()
+                                {
+                                    set(&|s: &mut Settings| s.resource_dir = dir.clone());
+                                }
+                            },
+                            "选择…"
+                        }
+                    }
+                    span { class: "unit", "游戏 mods 下的 GameSub；字幕库装在这里。" }
                 }
                 Choice {
                     label: "字幕语言",
@@ -380,15 +402,15 @@ fn GeneralPage() -> Element {
         div { class: "card",
             div { class: "card-head", span { class: "card-title", "热键" } }
             div { class: "card-body",
-                TextField {
+                HotkeyField {
                     label: "打开设置",
                     value: hotkey(&settings.settings_hotkey),
-                    hint: "点击输入框后按组合键记下来；退格清空。",
+                    hint: "点一下这个框，然后按组合键；Esc 或退格清空。",
                     onchange: move |value: String| set(&|s: &mut Settings| {
                         s.settings_hotkey = value.parse().ok();
                     }),
                 }
-                TextField {
+                HotkeyField {
                     label: "显示 / 隐藏字幕",
                     value: hotkey(&settings.toggle_hotkey),
                     hint: "游戏中随时可以按。",
@@ -410,6 +432,7 @@ fn GeneralPage() -> Element {
                 }
                 TextField {
                     label: "底部留白",
+                    narrow: true,
                     value: format!("{:.0}", settings.bottom_margin),
                     hint: "像素。给游戏自己的字幕留位置。",
                     onchange: move |value: String| set(&|s: &mut Settings| {
@@ -491,12 +514,11 @@ fn ChannelsPage() -> Element {
                                 }),
                             }
                         }
-                        input {
-                            class: "input mono btn-sm",
+                        KeyInput {
                             value: hotkeys[index].as_ref().map(|h| h.to_string()).unwrap_or_default(),
-                            onchange: move |event: FormEvent| set(&|s: &mut Settings| {
+                            onchange: move |text: String| set(&|s: &mut Settings| {
                                 let mut list = s.channel_hotkeys.unwrap_or([None; 4]);
-                                list[index] = event.value().parse().ok();
+                                list[index] = text.parse().ok();
                                 s.channel_hotkeys = Some(list);
                             }),
                         }
@@ -1085,6 +1107,7 @@ fn PolicePage() -> Element {
                 }
                 TextField {
                     label: "显示条数",
+                    narrow: true,
                     value: format!("{}", styles.recent_police_lines()),
                     hint: "2–12 条。",
                     onchange: move |value: String| set(&|s: &mut Settings| {
@@ -1101,6 +1124,7 @@ fn PolicePage() -> Element {
             div { class: "card-body",
                 TextField {
                     label: "翻页时长",
+                    narrow: true,
                     value: format!("{}", styles.police_idle_seconds()),
                     hint: "10–90 秒。这条案卷停多久后翻到下一页。",
                     onchange: move |value: String| set(&|s: &mut Settings| {
@@ -1116,6 +1140,7 @@ fn PolicePage() -> Element {
                 }
                 TextField {
                     label: "整卡缩放",
+                    narrow: true,
                     value: format!("{}", styles.police_card_scale()),
                     hint: "30–250%。字号填过就不起作用，只影响没填字号的区域。",
                     onchange: move |value: String| set(&|s: &mut Settings| {
@@ -1250,32 +1275,56 @@ fn DownloadsPage() -> Element {
                 if rows.iter().all(|(_, item)| item.is_none()) {
                     div { class: "empty", "还没读到上游目录。点右上角「检查更新源」。" }
                 }
-                for (pack, item) in rows {
-                    div { key: "{pack.label()}", class: "tr cols-libs",
-                        div { class: "area-name", "{pack.label()}" }
-                        div { class: "mono", {match &item { Some(item) => item.version.to_string(), None => "—".into() }} }
-                        div { class: "mono", {match &item { Some(item) => human_size(item.size), None => "—".into() }} }
-                        button {
-                            class: "btn btn-sm",
-                            disabled: busy(),
-                            onclick: move |_| {
-                                click_install(pack, catalog, busy, cache_sig.read().clone(), root_sig.read().clone())
-                            },
-                            "安装"
+                div { class: "pack-grid",
+                    for (pack, item) in rows {
+                        div { key: "{pack.label()}", class: "pack",
+                            div { class: "pack-top",
+                                span { class: "pack-name", "{pack.label()}" }
+                                if let Some(item) = item.clone() {
+                                    span { class: "badge", "{item.version}" }
+                                }
+                            }
+                            div { class: "pack-size",
+                                {match &item {
+                                    Some(item) => format!("{} · {}", human_size(item.size), item.filename),
+                                    None => "还没有目录".to_string(),
+                                }}
+                            }
+                            div { class: "pack-foot",
+                                button {
+                                    class: "btn btn-sm btn-primary",
+                                    disabled: busy() || item.is_none(),
+                                    onclick: move |_| {
+                                        click_install(pack, catalog, busy, cache_sig.read().clone(), root_sig.read().clone())
+                                    },
+                                    "安装"
+                                }
+                            }
                         }
                     }
                 }
-                div { class: "tr cols-libs",
-                    div { class: "area-name", "增量更新包" }
-                    div { class: "mono", {match &upgrade { Some(item) => item.filename.clone(), None => "—".into() }} }
-                    div { class: "mono", {match &upgrade { Some(item) => human_size(item.size), None => "—".into() }} }
-                    button {
-                        class: "btn btn-sm",
-                        disabled: busy() || upgrade.is_none(),
-                        onclick: move |_| {
-                            click_upgrade(catalog, busy, cache_sig.read().clone(), directory.clone())
-                        },
-                        "应用"
+                div { class: "pack pack-wide",
+                    div { class: "pack-top",
+                        span { class: "pack-name", "增量更新包" }
+                        if let Some(item) = upgrade.clone() {
+                            span { class: "badge", {human_size(item.size)} }
+                        }
+                    }
+                    div { class: "pack-size",
+                        {match &upgrade {
+                            Some(item) => item.filename.clone(),
+                            None => "还没有增量包".to_string(),
+                        }}
+                    }
+                    div { class: "pack-foot",
+                        button {
+                            class: "btn btn-sm",
+                            disabled: busy() || upgrade.is_none(),
+                            onclick: move |_| {
+                                click_upgrade(catalog, busy, cache_sig.read().clone(), directory.clone())
+                            },
+                            "应用"
+                        }
                     }
                 }
             }
@@ -1309,7 +1358,7 @@ fn DownloadsPage() -> Element {
                     div { class: "empty", "这里还没装字幕库。" }
                 } else {
                     for (name, version) in libraries.read().iter() {
-                        div { key: "{name}-{version}", class: "tr cols-libs",
+                        div { key: "{name}-{version}", class: "installed-row",
                             div { class: "area-name", "{name}" }
                             div { class: "mono", "{version}" }
                             div { class: "badge ok", "已安装" }
@@ -1709,17 +1758,113 @@ fn TextField(
     label: String,
     value: String,
     #[props(default)] hint: String,
+    /// 纯数字的字段用窄格右对齐，别占满整列。
+    #[props(default)]
+    narrow: bool,
     onchange: EventHandler<String>,
 ) -> Element {
     rsx! {
         label { class: "field",
             span { class: "label", "{label}" }
             input {
-                class: "input",
+                class: if narrow { "input input-tight" } else { "input" },
                 value: "{value}",
                 onchange: move |event: FormEvent| onchange.call(event.value()),
             }
             span { class: "unit", "{hint}" }
+        }
+    }
+}
+
+/// 把按下的键翻成 `Hotkey` 认的写法：字母、数字或 F1–F24，前面按住的修饰键。
+///
+/// 用物理键位（`code`）而不是字符：Shift+1 打出来是 `!`，但这里要的是 `Ctrl+Shift+1`。
+fn hotkey_text(event: &KeyboardEvent) -> Option<String> {
+    let modifiers = event.modifiers();
+    hotkey_from(
+        &format!("{:?}", event.code()),
+        modifiers.ctrl(),
+        modifiers.alt(),
+        modifiers.shift(),
+    )
+}
+
+/// `hotkey_text` 的纯函数部分：物理键位 + 修饰键 → `Ctrl+Shift+1` 这种写法。
+fn hotkey_from(code: &str, ctrl: bool, alt: bool, shift: bool) -> Option<String> {
+    let primary = if let Some(letter) = code.strip_prefix("Key") {
+        letter.to_string()
+    } else if let Some(digit) = code.strip_prefix("Digit") {
+        digit.to_string()
+    } else if let Some(digits) = code.strip_prefix('F') {
+        let number: u16 = digits.parse().ok()?;
+        if !(1..=24).contains(&number) {
+            return None;
+        }
+        code.to_string()
+    } else {
+        return None;
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(primary.as_str());
+    Some(parts.join("+"))
+}
+
+/// 按下组合键就记下来的输入框（`field` 行里的那种，带标签和提示）。
+#[component]
+fn HotkeyField(
+    label: String,
+    value: String,
+    #[props(default)] hint: String,
+    onchange: EventHandler<String>,
+) -> Element {
+    rsx! {
+        div { class: "field",
+            span { class: "label", "{label}" }
+            KeyInput { value: value.clone(), onchange }
+            div { class: "unit",
+                span { "{hint}" }
+                if !value.is_empty() {
+                    span { class: "keys",
+                        for (index, key) in value.split('+').enumerate() {
+                            span { key: "{index}", class: "kbd", "{key}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 只负责录制的输入框本体：点进去、按键、记下来，Esc/退格清空。
+#[component]
+fn KeyInput(value: String, onchange: EventHandler<String>) -> Element {
+    rsx! {
+        input {
+            class: "input mono",
+            readonly: true,
+            value: "{value}",
+            placeholder: "点这里再按组合键",
+            onkeydown: move |event: KeyboardEvent| {
+                event.prevent_default();
+                let code = format!("{:?}", event.code());
+                if code == "Escape" || code == "Backspace" {
+                    onchange.call(String::new());
+                    return;
+                }
+                if let Some(text) = hotkey_text(&event) {
+                    onchange.call(text);
+                }
+            },
         }
     }
 }
@@ -1812,6 +1957,28 @@ mod tests {
                 y: 660.0 / 1080.0
             })
         );
+
+        // 录制框：物理键位 + 修饰键 → hotkey 认的写法。
+        assert_eq!(
+            hotkey_from("KeyU", true, false, true).as_deref(),
+            Some("Ctrl+Shift+U")
+        );
+        assert_eq!(
+            hotkey_from("Digit1", true, false, true).as_deref(),
+            Some("Ctrl+Shift+1")
+        );
+        assert_eq!(
+            hotkey_from("F10", true, false, true).as_deref(),
+            Some("Ctrl+Shift+F10")
+        );
+        assert_eq!(hotkey_from("F25", true, false, false), None);
+        assert_eq!(hotkey_from("Space", true, false, false), None);
+        assert_eq!(hotkey_from("Escape", true, false, false), None);
+        // 录出来的字串必须能被热键解析器原样吃下去。
+        for code in ["KeyA", "Digit7", "F3"] {
+            let text = hotkey_from(code, true, true, true).unwrap();
+            assert!(text.parse::<hearclear::hotkey::Hotkey>().is_ok(), "{text}");
+        }
 
         // 越界值被同一套 validate 拦住，不会写坏配置。
         let mut broken = read.clone();
