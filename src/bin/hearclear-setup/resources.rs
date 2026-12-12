@@ -480,6 +480,12 @@ fn write_stamp(path: &Path, stamp: &Path, item: &Download) -> Result<()> {
     Ok(())
 }
 
+/// 只有 Windows 安装器会查盘；其它平台跑测试时按"空间充足"处理。
+#[cfg(not(windows))]
+fn free_bytes(_path: &Path) -> Result<u64> {
+    Ok(u64::MAX)
+}
+
 #[cfg(windows)]
 fn free_bytes(path: &Path) -> Result<u64> {
     use std::os::windows::ffi::OsStrExt;
@@ -583,6 +589,19 @@ pub fn apply_upgrade(
     let source = parent.join(installed.to_string()).join("police");
     if !source.is_dir() {
         return Err(format!("找不到已安装的警频目录：{}", source.display()).into());
+    }
+    // 增量要写出新的一整套（旧的还留着），至少得有目标大小的空间；
+    // 上游也是先查盘再动手（`install_police_update.py` 要求 4 GiB）。
+    let needed: u64 = delta.files.values().map(|entry| entry.target.bytes).sum();
+    let free = free_bytes(&parent).unwrap_or(u64::MAX);
+    if free < needed + (512 << 20) {
+        return Err(format!(
+            "磁盘空间不足：这次更新要写出约 {:.1} GB，{} 只剩 {:.1} GB。\n请清理出空间后再试（旧版本会保留，不会删）。",
+            needed as f64 / 1e9,
+            parent.display(),
+            free as f64 / 1e9
+        )
+        .into());
     }
     let building = parent.join(format!("{next}.building"));
     let _ = fs::remove_dir_all(&building);

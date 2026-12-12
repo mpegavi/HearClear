@@ -101,7 +101,7 @@ pub fn read_package(dir: &Path) -> Result<Package> {
         if entry.operation != expected {
             return Err(format!("Upgrade file {name} has operation {}", entry.operation).into());
         }
-        if !REBUILD.iter().any(|suffix| name.ends_with(suffix)) {
+        if !is_rebuild(name) {
             let blob = entry
                 .blob
                 .as_ref()
@@ -112,6 +112,17 @@ pub fn read_package(dir: &Path) -> Result<Package> {
         }
     }
     Ok(package)
+}
+
+/// 判定"这个文件由重建产生、包里没有载荷"。
+///
+/// 不能写成 `name.ends_with("postings.offsets.npy")`：`unified.track-postings.
+/// offsets.npy` 也以它结尾，于是 track-postings 的三个 append 项会被当成重建
+/// 目标跳过——文件永远不写出来，后面重建时直接找不到。
+fn is_rebuild(name: &str) -> bool {
+    let bare = name.trim_start_matches("police/");
+    let after = bare.strip_prefix("unified.").unwrap_or(bare);
+    REBUILD.contains(&after)
 }
 
 fn expected_operation(name: &str) -> Option<&'static str> {
@@ -178,7 +189,12 @@ pub fn apply(
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy().to_string();
-        if package.files.contains_key(&name_str) || name_str == "resources-before-update.json" {
+        // 清单本身不能硬链接：调用方随后要覆写它，硬链接会把旧目录的清单
+        // 一起改掉（同一个 inode），旧版本的版本号就被悄悄改写成了新版本。
+        if package.files.contains_key(&name_str)
+            || name_str == "resources-before-update.json"
+            || name_str == "resources.json"
+        {
             continue;
         }
         let target = dest.join(&name);
@@ -189,7 +205,7 @@ pub fn apply(
 
     let payload_dir = root.join("payload");
     for (name, entry) in &package.files {
-        if REBUILD.iter().any(|suffix| name.ends_with(suffix)) {
+        if is_rebuild(name) {
             continue;
         }
         check_cancel(cancel)?;
@@ -268,11 +284,28 @@ fn apply_entry(
             let mut source = File::open(old)?;
             let mut page = vec![0u8; size as usize];
             for number in 0..total / size {
-                source.read_exact(&mut page)?;
-                let row = pages
-                    .get(&(number as u32))
-                    .copied()
-                    .map_or(page.as_slice(), |row| row);
+                // 目标库往往比底库多出几页（新字幕），底库读到头之后的那几页
+                // 必须由增量自己给出；`read_exact` 在这种情况下会直接报
+                // UnexpectedEof，把整次更新打断。
+                // 必须每个页号都从底库读一次，否则被增量覆盖的页不会推进
+                // 读指针，后面所有未改动的页都会错位。
+                let mut filled = 0usize;
+                while filled < page.len() {
+                    let read = source.read(&mut page[filled..])?;
+                    if read == 0 {
+                        break;
+                    }
+                    filled += read;
+                }
+                let row: &[u8] = match pages.get(&(number as u32)) {
+                    Some(row) => row,
+                    None => {
+                        if filled != page.len() {
+                            return Err("增量缺少数据库页".into());
+                        }
+                        page.as_slice()
+                    }
+                };
                 file.write_all(row)?;
             }
         }
@@ -665,5 +698,69 @@ mod tests {
             }
         }
         assert_eq!(appended, 6);
+    }
+
+    /// 端到端：用真发版整包走安装器的还原路径，再套真增量包。
+    /// 需要 `HEARCLEAR_UPGRADE_E2E=<警频整包 zip>`、`HEARCLEAR_UPGRADE_PACKAGE=<升级包目录>`。
+    #[test]
+    fn the_real_base_package_accepts_the_real_upgrade() {
+        let (Ok(archive), Ok(package_dir)) = (
+            std::env::var("HEARCLEAR_UPGRADE_E2E"),
+            std::env::var("HEARCLEAR_UPGRADE_PACKAGE"),
+        ) else {
+            return;
+        };
+        let dir = scratch("e2e");
+        let base = dir.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).unwrap();
+            let Some(name) = entry.enclosed_name() else {
+                continue;
+            };
+            let text = name.to_string_lossy().replace('\\', "/");
+            let Some(relative) = text.strip_prefix("GameSub/") else {
+                continue;
+            };
+            if relative.is_empty() || entry.is_dir() {
+                continue;
+            }
+            let target = base.join(relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let mut out = File::create(&target).unwrap();
+            std::io::copy(&mut entry, &mut out).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        crate::resource_prepare::restore_police(&base, &cancel, &|step| eprintln!("{step}"))
+            .unwrap();
+        assert!(
+            base.join(".distribution").exists(),
+            "还原本应保留 .distribution 供核对"
+        );
+
+        let package = read_package(Path::new(&package_dir)).unwrap();
+        let police = base.join("police");
+        for (name, entry) in &package.files {
+            let (bytes, sha) = digest(&police.join(name));
+            assert_eq!(
+                (bytes, sha.as_str()),
+                (entry.base.bytes, entry.base.sha256.as_str()),
+                "还原后的 {name} 与增量清单的底库不符"
+            );
+        }
+        let dest = dir.join("dest/police");
+        fs::create_dir_all(&dest).unwrap();
+        apply(
+            &package,
+            Path::new(&package_dir),
+            &police,
+            &dest,
+            &cancel,
+            &|step| eprintln!("{step}"),
+        )
+        .expect("真增量包应该能套在真底库上");
     }
 }
