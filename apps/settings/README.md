@@ -1,0 +1,72 @@
+# HearClear 设置界面（Dioxus）
+
+这是「真实的」设置界面：它不模拟、不占位，打开的就是 `hearclear.json`，改完写回去的也是同一份文件。
+
+## 为什么它能算「真实」
+
+| 界面上的东西 | 真实来源 |
+| --- | --- |
+| 字段与取值范围 | `hearclear::Settings`（`project/src/settings.rs`），和 HUD 读的是同一个结构体 |
+| 保存前的校验 | `Settings::validate()`，和服务端/安装器同一份规则（字号 6–1000、条数 2–12、翻页 10–90 秒……） |
+| 读写文件 | `Settings::read` / `Settings::save`，路径默认取 exe 同级的 `hearclear.json`，可用 `HEARCLEAR_CONFIG` 指定 |
+| 位置预览的坐标 | 直接落到 `subtitle_styles.blocks.<区域>.position / size`，存的是画面比例（0–1），界面按 1920×1080 换算成像素来画 |
+| 版本号 | `hearclear::VERSION`（`env!("CARGO_PKG_VERSION")`），也就是 `Cargo.toml` 里那一个 |
+| 检查更新 | 真去拉 `hearclear-updates/main/version.json`，用 `release_feed::parse_manifest` 解析 |
+| 已装字幕库列表 | 真去读 `<资源目录>/.hearclear-libraries/*/resources.json` |
+
+界面里没有一个是假开关：每一项都能在 `settings.rs` 里找到对应字段，找不到的字段就不出现在界面上。
+
+## 跑起来
+
+```sh
+cd project/apps/settings
+cargo run
+```
+
+首次编译会拉 dioxus（约 400 个 crate），后面就快了。窗口 1280×800，固定尺寸。
+
+Windows 上同理（`cargo run --release`），跑的是系统 WebView2 —— 和 VODKA 的启动器同一条技术路线。Win10/11 自带 WebView2，不用额外装。
+
+跑之前想换一份配置：`HEARCLEAR_CONFIG=/path/to/hearclear.json cargo run`。
+
+## 验证
+
+```sh
+cargo test     # 4 个
+```
+
+- `the_window_edits_the_same_file_the_hud_reads`：走真实的 `Settings::save` → `Settings::read` 往返，顺手确认越界的位置会被 `validate` 拒掉；
+- `a_version_compares_the_way_a_user_expects`：`2.2.9 < 2.2.23`，不是字符串比较；
+- `a_colour_survives_the_round_trip_through_the_picker`：`#f97316` 存成 `[249, 115, 22]` 再读回来不变；
+- `every_area_has_a_default_rect_inside_the_stage`：五个区域的默认矩形都在 1920×1080 之内。
+
+## 各页对应关系
+
+| 页面 | 写进配置的字段 |
+| --- | --- |
+| 通用 | `resource_dir`、`language`、`display`、`show_subtitles`、`bottom_margin`、`use_custom_layout`、两个热键 |
+| 频道状态 | `channels.*`、`channel_hotkeys`、`police_display`、`steady_lyrics`、`media_stereo_filter`、`npc_mode` |
+| 位置预览 | `blocks.<区域>.position` / `.size` |
+| 字体与同步 | `blocks.<区域>.font_family` / `.letter_spacing`、`<通道>.offset_ms`、`lyrics_mode` |
+| 配色与字号 | `blocks.<区域>.paint.*`、`.text_size`、`.secondary_text_size`、`.heading_text_size`、`.fit_text` |
+| 警频与警情 | `police_display`、`police_feed`、`police_recent_lines`、`police_idle_seconds`、`police_card_scale` |
+| 资源下载 | 只读（扫目录），安装与下载仍在 `hearclear-setup` |
+| 关于 | 只读 + 检查更新 |
+
+## 还没做的
+
+- **下载 / 安装字幕库**不在这里：要解 zip、校验 SHA-256、重建索引、留旧目录回滚，那套逻辑在 `hearclear-setup` 里，搬进来只会把设置窗口变成一个安装器。想并进来的话，下一步是把 `release_catalog` 的 `Catalog` 接上，只读展示「有新版本」并调起安装器。
+- **字体下拉**目前是文本框（填字体名），没做系统字体枚举 —— 枚举要 `EnumFontFamiliesExW`，是 Windows-only 的一段代码，等界面确定要用了再补。
+- **热键录入**是文本框（`Ctrl+Shift+F10` 这种写法），没做「按下即记录」的键盘捕获。
+- 拖动只移动位置，不支持拖右下角改尺寸（尺寸可以在配色页/配置里填）。
+
+## 目录
+
+```
+apps/settings/
+  Cargo.toml        # 独立 crate，不并入 hearclear 构建
+  src/main.rs       # 状态 + 八个页面 + 四个通用控件
+  src/ui.css        # 在 design/hearclear-settings 的 tokens.css/app.css 之上补运行时类
+```
+
+样式直接从 `design/hearclear-settings/` 里 `include_str!` 进来，所以设计稿和实现不会各长各的。

@@ -1,0 +1,57 @@
+/* Dioxus 版设置界面在 tokens.css + app.css 之上的补充。
+   只加设计稿里没有的运行时类，不改任何既有变量。 */
+
+/* 侧栏之外的五列表格：通道 / 启用 / 快捷键 */
+.cols-font3 { grid-template-columns: 104px minmax(0, 1fr) 96px; }
+.cols-channels { grid-template-columns: minmax(0, 1fr) 90px 170px; }
+.cols-libs { grid-template-columns: minmax(0, 1fr) 160px 90px; }
+.cols-about { grid-template-columns: 180px minmax(0, 1fr); }
+
+/* 取景区里每个可拖区域的名字与示例字 */
+.hud { cursor: grab; }
+.hud:active { cursor: grabbing; }
+.hud-name {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: .08em;
+  color: var(--accent);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .9);
+}
+.hud-sample {
+  margin-top: 3px;
+  font-size: 13px;
+  color: rgba(245, 242, 238, .82);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .9);
+}
+.pick.is-active { outline-offset: 2px; }
+
+/* 状态行：成功与失败同一个位置，只换颜色 */
+.status.ok { color: var(--ok); }
+.status.bad { color: var(--danger); }
+.hint-right { color: var(--fg-subtle); font-size: var(--text-sm); }
+
+/* 资源页 */
+.path-line {
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+  word-break: break-all;
+  padding: 2px 0;
+}
+.empty {
+  color: var(--fg-subtle);
+  font-size: var(--text-base);
+  padding: var(--space-3) 0;
+}
+
+/* 颜色小方块：点一下打开系统取色器 */
+.color-dot {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  cursor: pointer;
+}
+.color-dot::-webkit-color-swatch-wrapper { padding: 2px; }
+.color-dot::-webkit-color-swatch { border: 0; border-radius: 2px; }

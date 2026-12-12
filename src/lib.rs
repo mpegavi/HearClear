@@ -34,6 +34,9 @@ mod track_postings;
 pub mod upgrade;
 mod wanted;
 
+/// 版本号唯一来源（Cargo.toml），设置界面与关于页都从这里读。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod database_version;
 pub mod hotkey;
 pub mod hud_layout;

@@ -548,7 +548,7 @@ impl Settings {
         Ok(layout)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if !matches!(self.language.as_str(), "zh-Hans" | "zh-Hant") {
             return Err("数据库语言请选简体中文或繁体中文。".into());
         }
