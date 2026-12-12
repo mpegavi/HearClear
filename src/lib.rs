@@ -43,6 +43,9 @@ pub mod hud_layout;
 pub mod radio;
 pub mod release_catalog;
 pub mod release_feed;
+pub mod install;
+#[cfg(windows)]
+pub mod app_update;
 pub mod resource_prepare;
 #[cfg(windows)]
 pub mod runtime_status;

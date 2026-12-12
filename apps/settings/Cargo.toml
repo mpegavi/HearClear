@@ -12,6 +12,7 @@ description = "HearClear 设置界面（Dioxus），直接读写 hearclear.json"
 [dependencies]
 dioxus = { version = "0.7.10", features = ["desktop"] }
 hearclear = { path = "../.." }
+tokio = { version = "1", features = ["time"] }
 
 [profile.dev]
 opt-level = 1

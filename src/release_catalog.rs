@@ -725,3 +725,97 @@ mod tests {
         assert_eq!(upgrade.published.as_deref(), Some("2026-12-10"));
     }
 }
+
+/// How long the window waits before asking GitHub again.
+pub const LIST_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(180);
+
+#[cfg(windows)]
+mod probe {
+    use super::{Catalog, Fetcher};
+    use crate::Result;
+    use std::{
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    struct Curl;
+
+    impl Fetcher for Curl {
+        fn get(&mut self, url: &str) -> Result<String> {
+            let response = curl()?
+                .args([
+                    "--max-time",
+                    "15",
+                    "--connect-timeout",
+                    "5",
+                    "--max-filesize",
+                    "4194304",
+                ])
+                .arg(url)
+                .stderr(Stdio::piped())
+                .output()?;
+            if !response.status.success() {
+                return Err(curl_error(&response.stderr).into());
+            }
+            Ok(String::from_utf8_lossy(&response.stdout).into_owned())
+        }
+    }
+
+    /// 查上游的目录。
+    ///
+    /// 先问公开发布页（它不吃 GitHub 未登录时每小时 60 次的查询配额），再问接口，
+    /// 最后用上次记下的那份；全都问不到时给出内置兼容版。
+    pub fn check(cache: Option<&Path>) -> Catalog {
+        Catalog::check(&mut Curl, cache)
+    }
+
+    /// 把 curl 的报错翻译成人能看懂的话。
+    pub fn curl_error(stderr: &[u8]) -> String {
+        let message: String = String::from_utf8_lossy(stderr)
+            .trim()
+            .chars()
+            .take(140)
+            .collect();
+        if message.contains("403") {
+            format!(
+                "GitHub 拒绝了这次请求（403）。未登录时 GitHub 的查询配额是每个 IP 每小时 60 次，\
+                 同一网络下的人会一起用完；过一会儿会自动恢复，也可以手动下载四库 ZIP 后本地安装。\n{message}"
+            )
+        } else {
+            format!("GitHub 查询失败：{message}")
+        }
+    }
+
+    /// 一条不弹窗、只走 https 的 curl 命令。
+    pub fn curl() -> Result<Command> {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut command = Command::new(crate::install::system_curl()?);
+        command
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--max-redirs",
+                "8",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--user-agent",
+                concat!("HearClear/", env!("CARGO_PKG_VERSION")),
+                "--retry",
+                "2",
+                "--retry-delay",
+                "2",
+            ])
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        Ok(command)
+    }
+}
+
+#[cfg(windows)]
+pub use probe::{check as check_catalog, curl, curl_error};

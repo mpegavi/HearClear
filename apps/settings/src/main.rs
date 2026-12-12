@@ -7,8 +7,12 @@
 // 发布版不要牵着黑框控制台窗口跑。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod jobs;
+
 use dioxus::prelude::*;
+use hearclear::install::Pack;
 use hearclear::radio::Channel;
+use hearclear::release_catalog::Catalog;
 use hearclear::{
     BlockStyle, BlockStyles, Display, LyricsMode, NpcMode, PoliceDisplay, PoliceFeedMode, Settings,
     MAX_FONT_SIZE, MIN_FONT_SIZE,
@@ -1098,10 +1102,120 @@ fn installed(root: &Path) -> Vec<(String, String)> {
 fn DownloadsPage() -> Element {
     let app = use_context::<App>();
     let settings = app.snapshot();
-    let root = settings.resource_dir.clone();
-    let libraries = installed(&root);
+    let directory = config_dir();
+    let root = settings.resource_root(&directory);
+    let cache = directory.join(".hearclear-downloads");
+
+    let mut libraries = use_signal(|| installed(&root));
+    let mut catalog = use_signal(|| None::<Catalog>);
+    let mut lines = use_signal(Vec::<jobs::Line>::new);
+    let mut busy = use_signal(|| false);
+
+    // 后台线程不碰信号，只往信箱里写字；这里每 250 ms 取一次。
+    let watch = root.clone();
+    use_future(move || {
+        let watch = watch.clone();
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let fresh = jobs::drain();
+                let mut ended = false;
+                if !fresh.is_empty() {
+                    ended = fresh.iter().any(|line| line.done);
+                    let mut current = lines.write();
+                    current.extend(fresh);
+                    if current.len() > 300 {
+                        let cut = current.len() - 300;
+                        current.drain(0..cut);
+                    }
+                }
+                if let Some(found) = jobs::take_catalog() {
+                    catalog.set(Some(found));
+                }
+                if ended {
+                    busy.set(false);
+                    libraries.set(installed(&watch));
+                }
+            }
+        }
+    });
+
+    // 路径存进信号：信号可以随便复制，闭包就能安全地进 rsx。
+    let cache_sig = use_signal(|| cache.clone());
+    let root_sig = use_signal(|| root.clone());
+
+    let rows: Vec<(Pack, Option<hearclear::release_catalog::Download>)> = (0..Pack::ALL.len())
+        .map(|index| {
+            let pack = Pack::ALL[index];
+            let item = catalog
+                .read()
+                .as_ref()
+                .and_then(|found| found.get(pack).cloned());
+            (pack, item)
+        })
+        .collect();
+    let upgrade = catalog
+        .read()
+        .as_ref()
+        .and_then(|found| found.upgrade.clone());
+    let newest = catalog
+        .read()
+        .as_ref()
+        .map(|found| found.newest.to_string());
+    let open_root = root.clone();
 
     rsx! {
+        div { class: "card",
+            div { class: "card-head",
+                span { class: "card-title", "字幕库" }
+                if let Some(newest) = newest {
+                    span { class: "badge accent", "上游最新 {newest}" }
+                }
+                span { class: "spacer" }
+                button {
+                    class: "btn",
+                    disabled: busy(),
+                    onclick: move |_| click_catalog(busy, cache_sig.read().clone()),
+                    if busy() { "读取中…" } else { "检查更新源" }
+                }
+            }
+            div { class: "card-body",
+                if rows.iter().all(|(_, item)| item.is_none()) {
+                    div { class: "empty", "还没读到上游目录。点右上角「检查更新源」。" }
+                }
+                for (pack, item) in rows {
+                    div { key: "{pack.label()}", class: "tr cols-libs",
+                        div { class: "area-name", "{pack.label()}" }
+                        div { class: "mono", {match &item { Some(item) => item.version.to_string(), None => "—".into() }} }
+                        div { class: "mono", {match &item { Some(item) => human_size(item.size), None => "—".into() }} }
+                        button {
+                            class: "btn btn-sm",
+                            disabled: busy(),
+                            onclick: move |_| {
+                                click_install(pack, catalog, busy, cache_sig.read().clone(), root_sig.read().clone())
+                            },
+                            "安装"
+                        }
+                    }
+                }
+                div { class: "tr cols-libs",
+                    div { class: "area-name", "增量更新包" }
+                    div { class: "mono", {match &upgrade { Some(item) => item.filename.clone(), None => "—".into() }} }
+                    div { class: "mono", {match &upgrade { Some(item) => human_size(item.size), None => "—".into() }} }
+                    button {
+                        class: "btn btn-sm",
+                        disabled: busy() || upgrade.is_none(),
+                        onclick: move |_| {
+                            click_upgrade(catalog, busy, cache_sig.read().clone(), directory.clone())
+                        },
+                        "应用"
+                    }
+                }
+            }
+            div { class: "card-note",
+                "增量包只改警频库的那几个文件，装之前要先有 2026.12.7 的整包。"
+            }
+        }
         div { class: "card",
             div { class: "card-head",
                 span { class: "card-title", "资源安装目录" }
@@ -1109,7 +1223,7 @@ fn DownloadsPage() -> Element {
                 button {
                     class: "btn btn-sm",
                     onclick: move |_| {
-                        let path = root.clone();
+                        let path = open_root.clone();
                         let program = if cfg!(windows) {
                             "explorer"
                         } else if cfg!(target_os = "macos") {
@@ -1123,21 +1237,11 @@ fn DownloadsPage() -> Element {
                 }
             }
             div { class: "card-body",
-                div { class: "mono path-line", "{settings.resource_dir.display()}" }
-            }
-            div { class: "card-note", "字幕库装在这里的 .hearclear-libraries 下，每个版本一个目录。" }
-        }
-        div { class: "card",
-            div { class: "card-head",
-                span { class: "card-title", "已安装的字幕库" }
-                span { class: "spacer" }
-                span { class: "badge", "{libraries.len()}" }
-            }
-            div { class: "card-body",
-                if libraries.is_empty() {
-                    div { class: "empty", "这里还没装字幕库。安装器会把它放到上面的目录里。" }
+                div { class: "mono path-line", "{root.display()}" }
+                if libraries.read().is_empty() {
+                    div { class: "empty", "这里还没装字幕库。" }
                 } else {
-                    for (name, version) in libraries.iter() {
+                    for (name, version) in libraries.read().iter() {
                         div { key: "{name}-{version}", class: "tr cols-libs",
                             div { class: "area-name", "{name}" }
                             div { class: "mono", "{version}" }
@@ -1146,10 +1250,194 @@ fn DownloadsPage() -> Element {
                     }
                 }
             }
-            div { class: "card-note",
-                "下载与安装仍在 hearclear-setup 里做：那里要解 zip、校验 SHA-256、重建索引，不适合放进设置窗口。"
+            div { class: "card-note", "每个版本一个目录，装在 .hearclear-libraries 下。" }
+        }
+        div { class: "card",
+            div { class: "card-head", span { class: "card-title", "进度" } }
+            div { class: "card-body",
+                if lines.read().is_empty() {
+                    div { class: "empty", "还没有动作。" }
+                } else {
+                    for (index, line) in lines.read().iter().enumerate() {
+                        div {
+                            key: "{index}",
+                            class: if line.failed { "status bad" } else if line.done { "status ok" } else { "status" },
+                            "{line.text}"
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+/// 「检查更新源」：后台读目录，界面下一拍从信箱里取走。
+fn click_catalog(mut busy: Signal<bool>, cache: PathBuf) {
+    if busy() {
+        return;
+    }
+    busy.set(true);
+    jobs::push("正在读取上游目录…".to_owned());
+    spawn_catalog_check(cache);
+}
+
+/// 装一个库。
+fn click_install(
+    pack: Pack,
+    catalog: Signal<Option<Catalog>>,
+    mut busy: Signal<bool>,
+    cache: PathBuf,
+    root: PathBuf,
+) {
+    if busy() {
+        return;
+    }
+    let item = catalog
+        .read()
+        .as_ref()
+        .and_then(|found| found.get(pack).cloned());
+    let Some(item) = item else {
+        jobs::push(format!(
+            "{}：还没有目录，先点「检查更新源」。",
+            pack.label()
+        ));
+        return;
+    };
+    busy.set(true);
+    spawn_install(pack, item, cache, root);
+}
+
+/// 应用增量更新包。
+fn click_upgrade(
+    catalog: Signal<Option<Catalog>>,
+    mut busy: Signal<bool>,
+    cache: PathBuf,
+    mods: PathBuf,
+) {
+    if busy() {
+        return;
+    }
+    let upgrade = catalog
+        .read()
+        .as_ref()
+        .and_then(|found| found.upgrade.clone());
+    let Some(upgrade) = upgrade else {
+        jobs::push("还没有可用的增量包。".to_owned());
+        return;
+    };
+    busy.set(true);
+    spawn_upgrade(upgrade, cache, mods);
+}
+
+/// 后台读上游目录。目录本身放信箱里，界面下一拍取走。
+fn spawn_catalog_check(cache: PathBuf) {
+    std::thread::spawn(move || {
+        let found = catalog_now(&cache);
+        match found {
+            Some(found) => {
+                let newest = found.newest.to_string();
+                let cached = found.cached;
+                let note = found.status.clone().unwrap_or_default();
+                jobs::set_catalog(found);
+                let tail = if cached {
+                    "（用的是上次记下的那份）"
+                } else {
+                    ""
+                };
+                jobs::done(format!("目录已读到：最新 {newest}{tail}。{note}"), false);
+            }
+            None => jobs::done("下载与安装只在 Windows 版里做。".to_owned(), true),
+        }
+    });
+}
+
+#[cfg(windows)]
+fn catalog_now(cache: &Path) -> Option<Catalog> {
+    Some(hearclear::release_catalog::check_catalog(Some(cache)))
+}
+
+#[cfg(not(windows))]
+fn catalog_now(_cache: &Path) -> Option<Catalog> {
+    None
+}
+
+/// 装一个库：下载、校验、解包、重建索引都在这里发生。
+#[cfg(windows)]
+fn spawn_install(
+    pack: Pack,
+    item: hearclear::release_catalog::Download,
+    cache: PathBuf,
+    root: PathBuf,
+) {
+    jobs::push(format!("开始安装{} {}…", pack.label(), item.version));
+    std::thread::spawn(move || {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let note = |message: String| jobs::push(message);
+        match hearclear::install::fetch(pack, &item, &cache, &root, &cancel, &note)
+            .map_err(|error| error.to_string())
+        {
+            Ok(message) => jobs::done(message, false),
+            Err(error) => jobs::done(format!("{}：{error}", pack.label()), true),
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_install(
+    pack: Pack,
+    _item: hearclear::release_catalog::Download,
+    _cache: PathBuf,
+    _root: PathBuf,
+) {
+    jobs::done(
+        format!("{}：只有 Windows 版能安装资源包。", pack.label()),
+        true,
+    );
+}
+
+/// 应用增量更新包：只改警频库的几个文件，底库必须是它认得的那一版。
+#[cfg(windows)]
+fn spawn_upgrade(upgrade: hearclear::release_catalog::Upgrade, cache: PathBuf, mods: PathBuf) {
+    jobs::push("开始应用增量更新包…".to_owned());
+    std::thread::spawn(move || {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let note = |message: String| jobs::push(message);
+        match hearclear::install::fetch_upgrade(&upgrade, &cache, &mods, &cancel, &note)
+            .map_err(|error| error.to_string())
+        {
+            Ok(message) => jobs::done(message, false),
+            Err(error) => jobs::done(format!("增量更新包：{error}"), true),
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_upgrade(_upgrade: hearclear::release_catalog::Upgrade, _cache: PathBuf, _mods: PathBuf) {
+    jobs::done("增量更新包：只有 Windows 版能安装资源包。".to_owned(), true);
+}
+
+/// 程序自己所在的目录：更新包就展开在这里。
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 放 `hearclear.json` 的那个目录（安装器里叫 mods 目录）。
+fn config_dir() -> PathBuf {
+    config_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 体积按二进制单位显示，和下载页、安装器里的数字一致。
+fn human_size(size: Option<u64>) -> String {
+    match size {
+        Some(size) if size >= 1 << 30 => format!("{:.2} GB", size as f64 / (1u64 << 30) as f64),
+        Some(size) => format!("{:.1} MB", size as f64 / (1u64 << 20) as f64),
+        None => "—".into(),
     }
 }
 
@@ -1159,6 +1447,19 @@ fn DownloadsPage() -> Element {
 fn AboutPage() -> Element {
     let mut status = use_signal(|| None::<(bool, String)>);
     let mut checking = use_signal(|| false);
+    let mut newer = use_signal(|| None::<String>);
+
+    // 更新是后台线程干的，它也往同一个信箱里写字；这里把最后一行搬到状态栏。
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let fresh = jobs::drain();
+            if let Some(last) = fresh.into_iter().last() {
+                checking.set(!last.done);
+                status.set(Some((!last.failed, last.text)));
+            }
+        }
+    });
 
     rsx! {
         div { class: "card",
@@ -1190,12 +1491,16 @@ fn AboutPage() -> Element {
                         disabled: checking(),
                         onclick: move |_| {
                             checking.set(true);
+                            newer.set(None);
                             status.set(Some((true, "正在连接更新源…".into())));
                             spawn(async move {
                                 let outcome = check_update();
                                 checking.set(false);
                                 status.set(Some(match outcome {
-                                    Ok(Some(version)) => (true, format!("有新版本 v{version}，到发布页下载。")),
+                                    Ok(Some(version)) => {
+                                        newer.set(Some(version.clone()));
+                                        (true, format!("有新版本 v{version}。"))
+                                    }
                                     Ok(None) => (true, "已经是最新版本。".into()),
                                     Err(error) => (false, error),
                                 }));
@@ -1203,46 +1508,106 @@ fn AboutPage() -> Element {
                         },
                         if checking() { "检查中…" } else { "检查新版本" }
                     }
+                    if newer().is_some() {
+                        button {
+                            class: "btn btn-primary",
+                            disabled: checking(),
+                            onclick: move |_| {
+                                checking.set(true);
+                                status.set(Some((true, "正在下载更新包…".into())));
+                                let dir = exe_dir();
+                                std::thread::spawn(move || {
+                                    match install_update(&dir) {
+                                        Ok(version) => {
+                                            jobs::done(
+                                                format!("v{version} 已展开，正在关闭并替换…"),
+                                                false,
+                                            );
+                                            replace_and_restart(&dir);
+                                        }
+                                        Err(error) => {
+                                            jobs::done(format!("更新失败：{error}"), true);
+                                        }
+                                    }
+                                });
+                            },
+                            "下载并安装"
+                        }
+                    }
                     if let Some((ok, text)) = status.read().clone() {
                         span { class: if ok { "status ok" } else { "status bad" }, "{text}" }
                     }
                 }
             }
             div { class: "card-note",
-                "更新源 https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json。"
+                "更新包从 https://github.com/mpegavi/hearclear-updates 取，装完自动重启。"
             }
         }
     }
 }
 
+/// 下载并展开更新包，返回新版本号。
+#[cfg(windows)]
+fn install_update(exe_dir: &Path) -> Result<String, String> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    hearclear::app_update::check_and_prepare(exe_dir, &cancel, &|message| jobs::push(message))
+}
+
+#[cfg(not(windows))]
+fn install_update(_exe_dir: &Path) -> Result<String, String> {
+    Err("只有 Windows 版能自己替换程序文件。".to_owned())
+}
+
+/// 起那个隐藏的替换脚本，然后关掉自己——脚本要等本进程退出才动文件。
+#[cfg(windows)]
+fn replace_and_restart(exe_dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    let script = exe_dir.join("apply-hearclear-update.cmd");
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &script.to_string_lossy()])
+        .creation_flags(0x0800_0000)
+        .spawn();
+    std::process::exit(0);
+}
+
+#[cfg(not(windows))]
+fn replace_and_restart(_exe_dir: &Path) {}
+
 fn check_update() -> Result<Option<String>, String> {
-    let output = std::process::Command::new("curl")
-        .args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "40",
-            "https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json",
-        ])
-        .output()
-        .map_err(|error| format!("curl 起不来：{error}"))?;
-    if !output.status.success() {
-        return Err("连不上更新源，稍后再试。".into());
+    #[cfg(windows)]
+    {
+        return hearclear::app_update::check().map(|found| found.map(|manifest| manifest.version));
     }
-    let text = String::from_utf8_lossy(&output.stdout).to_string();
-    let manifest = hearclear::release_feed::parse_manifest(&text)
-        .ok_or_else(|| "更新源返回的内容不认识。".to_string())?;
-    if is_newer(&manifest.version, hearclear::VERSION) {
-        Ok(Some(manifest.version))
-    } else {
-        Ok(None)
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("curl")
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "40",
+                "https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json",
+            ])
+            .output()
+            .map_err(|error| format!("curl 起不来：{error}"))?;
+        if !output.status.success() {
+            return Err("连不上更新源，稍后再试。".into());
+        }
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        let manifest = hearclear::release_feed::parse_manifest(&text)
+            .ok_or_else(|| "更新源返回的内容不认识。".to_string())?;
+        if is_newer(&manifest.version, hearclear::VERSION) {
+            Ok(Some(manifest.version))
+        } else {
+            Ok(None)
+        }
     }
 }
 
