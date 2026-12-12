@@ -336,14 +336,14 @@ impl SetupWindow {
         )?;
 
         let channel_groups = [
-            group([20, 48, 521, 258], "频道")?,
-            group([20, 314, 521, 126], "其他显示选项")?,
+            group([20, 54, 521, 258], "频道")?,
+            group([20, 320, 521, 126], "其他显示选项")?,
         ];
-        let channel_hint = text([34, 70, 493, 34], CHANNEL_HINT)?;
-        let default_display_heading = text([34, 112, 110, 22], "默认开启")?;
-        let channel_hotkey_heading = text([149, 112, 128, 22], "切换快捷键")?;
-        let channel_status_heading = text([288, 112, 103, 22], "资源状态")?;
-        let channel_live_heading = text([396, 112, 120, 22], "游戏内状态")?;
+        let channel_hint = text([34, 76, 493, 34], CHANNEL_HINT)?;
+        let default_display_heading = text([34, 118, 110, 22], "默认开启")?;
+        let channel_hotkey_heading = text([149, 118, 128, 22], "切换快捷键")?;
+        let channel_status_heading = text([288, 118, 103, 22], "资源状态")?;
+        let channel_live_heading = text([396, 118, 120, 22], "游戏内状态")?;
         let checkbox = |bounds, title: &str, value| -> Result<HWND> {
             let handle = control(
                 hwnd,
@@ -363,7 +363,7 @@ impl SetupWindow {
         let mut channel_live = [0; 4];
         let shortcuts = settings.channel_hotkeys();
         for (i, channel) in Channel::ALL.into_iter().enumerate() {
-            let y = 141 + 44 * i as i32;
+            let y = 147 + 44 * i as i32;
             channel_checks[i] = checkbox(
                 [34, y, 110, 28],
                 CHANNEL_NAMES[i],
@@ -375,20 +375,20 @@ impl SetupWindow {
             channel_live[i] = text([396, y + 4, 120, 22], "")?;
         }
         let steady_lyrics = checkbox(
-            [34, 336, 493, 28],
+            [34, 342, 493, 28],
             "减少歌词动态效果（换句时直接切换）",
             settings.steady_lyrics,
         )?;
         let media_stereo_filter = checkbox(
-            [34, 370, 493, 28],
+            [34, 376, 493, 28],
             "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
-        let npc_mode_hint = text([34, 404, 110, 22], "路人对白模式")?;
+        let npc_mode_hint = text([34, 410, 110, 22], "路人对白模式")?;
         let npc_mode = preferences::dropdown(
             hwnd,
             module,
-            [149, 400, 377, 120],
+            [149, 406, 377, 120],
             &[
                 "补全下一句（听不清时按对白目录补）",
                 "只显示有音频依据的句子（可能漏句）",

@@ -78,37 +78,37 @@ impl Preferences {
         form.group([20, 187, 521, 168], "资源与布局")?;
         form.group([20, 366, 521, 93], "全局快捷键")?;
         let show_subtitles = form.checkbox(
-            [35, 76, 475, 23],
+            [34, 76, 475, 23],
             0,
             "默认显示字幕",
             settings.show_subtitles,
         )?;
 
-        form.label([35, 107, 113, 22], "显示方式")?;
+        form.label([34, 107, 113, 22], "显示方式")?;
         let display = form.combo(
-            [164, 103, 362, 110],
+            [163, 103, 362, 110],
             &["中文优先", "仅显示原文", "中英双语"],
             display_index(settings.display),
         )?;
         form.label(
-            [35, 138, 490, 22],
+            [34, 138, 490, 22],
             "字号请在「配色与字号」页按区域设置（五个区域可以各不相同）。",
         )?;
 
-        form.label([35, 215, 113, 22], "数据库语言")?;
+        form.label([34, 215, 113, 22], "数据库语言")?;
         let language = form.combo(
-            [164, 211, 362, 100],
+            [163, 211, 362, 100],
             &["简体中文", "繁體中文"],
             usize::from(settings.language == "zh-Hant"),
         )?;
-        form.label([35, 246, 113, 22], "GameSub 目录")?;
+        form.label([34, 246, 113, 22], "GameSub 目录")?;
         let resource_dir = form.edit(
-            [164, 242, 271, 24],
+            [163, 242, 271, 24],
             &settings.resource_dir.to_string_lossy(),
         )?;
         form.button([445, 241, 81, 26], BROWSE_RESOURCES, "浏览…")?;
         let use_layout = form.checkbox(
-            [35, 268, 490, 22],
+            [34, 268, 490, 22],
             USE_LAYOUT,
             "使用导入的 HUD 布局",
             settings.use_custom_layout,
@@ -118,17 +118,17 @@ impl Preferences {
             .as_deref()
             .map(|path| path.to_string_lossy())
             .unwrap_or_default();
-        let layout_file = form.edit([35, 291, 400, 24], &layout_text)?;
+        let layout_file = form.edit([34, 291, 400, 24], &layout_text)?;
         set_cue(layout_file, "自动查找 hud-layout.json");
         form.button([445, 290, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
-        let layout_hint = form.label([35, 320, 487, 28], "")?;
+        let layout_hint = form.label([34, 320, 487, 28], "")?;
 
-        form.label([35, 394, 122, 22], "打开设置")?;
-        let settings_hotkey = form.hotkey([164, 390, 134, 24], settings.settings_hotkey)?;
+        form.label([34, 394, 122, 22], "打开设置")?;
+        let settings_hotkey = form.hotkey([163, 390, 134, 24], settings.settings_hotkey)?;
         form.label([319, 394, 75, 22], "切换字幕")?;
         let toggle_hotkey = form.hotkey([400, 390, 126, 24], settings.toggle_hotkey)?;
         form.label(
-            [35, 426, 490, 22],
+            [34, 426, 490, 22],
             "点击输入框后按组合键。退格或 Delete 清空。",
         )?;
 
@@ -389,8 +389,8 @@ impl StylesPage {
             .use_custom_layout
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
-        form.group([20, 54, 521, 281], "分频道字体与语言")?;
-        form.group([20, 351, 521, 82], "歌词")?;
+        form.group([20, 54, 521, 266], "分频道字体与语言")?;
+        form.group([20, 330, 521, 82], "歌词")?;
         form.label([34, 78, 86, 22], "区域")?;
         form.label([126, 78, 140, 22], "字体")?;
         form.label([272, 78, 56, 22], "字间距")?;
@@ -430,17 +430,17 @@ impl StylesPage {
             }
         }
         form.label(
-            [34, 287, 493, 20],
+            [34, 272, 493, 20],
             "自动字体按中英文选用，也可选系统字体。字间距 −2 至 12 px。",
         )?;
         form.label(
-            [34, 311, 493, 20],
+            [34, 296, 493, 20],
             "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。",
         )?;
 
-        form.label([34, 386, 92, 24], "歌词样式")?;
+        form.label([34, 365, 92, 24], "歌词样式")?;
         let lyrics_mode = form.combo(
-            [126, 382, 401, 96],
+            [126, 361, 401, 96],
             &["QQ 式滚动歌词", "单行歌词"],
             usize::from(styles.lyrics_mode(layout.as_ref()) == LyricsMode::SingleLine),
         )?;
@@ -717,8 +717,8 @@ impl AppearancePage {
             controls: Vec::new(),
         };
         // 两组：普通字幕区域（只有段名色/正文色）与警频/警情卡（多出小字、标题两级字号）。
-        form.group([20, 51, 521, 146], "字幕区域（对白与歌词）")?;
-        form.group([20, 203, 521, 196], "警频与警情卡")?;
+        form.group([20, 54, 521, 146], "字幕区域（对白与歌词）")?;
+        form.group([20, 206, 521, 196], "警频与警情卡")?;
         let columns = [
             [110, 60],
             [200, 54],
@@ -728,15 +728,15 @@ impl AppearancePage {
             [470, 57],
         ];
         let captions = ["颜色", "不透明度", "字号", "颜色", "不透明度", "字号"];
-        form.label([34, 71, 70, 22], "区域")?;
-        form.label([110, 71, 210, 22], "段名／分组标题")?;
-        form.label([320, 71, 207, 22], "正文")?;
+        form.label([34, 74, 70, 22], "区域")?;
+        form.label([110, 74, 210, 22], "段名／分组标题")?;
+        form.label([320, 74, 207, 22], "正文")?;
         for (column, title) in columns.iter().zip(captions) {
-            form.label([column[0], 89, column[1] + 10, 20], title)?;
+            form.label([column[0], 92, column[1] + 10, 20], title)?;
         }
         let mut rows = [[0; 6]; Module::ALL.len()];
         for (i, row) in rows.iter_mut().take(3).enumerate() {
-            let y = 109 + i as i32 * 30;
+            let y = 112 + i as i32 * 30;
             form.label([34, y + 4, 70, 22], ["电台", "音乐", "路人对白"][i])?;
             for (field, [x, width]) in row.iter_mut().zip(columns) {
                 *field = form.edit([x, y, width, 24], "")?;
@@ -745,12 +745,12 @@ impl AppearancePage {
             form.button([382, y, 22, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
         }
         for (column, title) in columns.iter().zip(captions) {
-            form.label([column[0], 211, column[1] + 10, 20], title)?;
+            form.label([column[0], 214, column[1] + 10, 20], title)?;
         }
         // 警频播报：段名/正文六格 + 时间列小字一号。
         let mut secondary = [0; 2];
         for (offset, area) in [3usize, 4].into_iter().enumerate() {
-            let y = 233 + offset as i32 * 64;
+            let y = 236 + offset as i32 * 64;
             form.label([34, y + 4, 70, 22], ["警频播报", "警情卡"][offset])?;
             for (field, [x, width]) in rows[area].iter_mut().zip(columns) {
                 *field = form.edit([x, y, width, 24], "")?;
@@ -765,21 +765,21 @@ impl AppearancePage {
             form.label([34, y + 30, 130, 22], label)?;
             secondary[offset] = form.edit([168, y + 26, 60, 24], "")?;
         }
-        form.label([236, 327, 136, 22], "卡片标题字号")?;
-        let heading = form.edit([376, 323, 60, 24], "")?;
+        form.label([236, 330, 136, 22], "卡片标题字号")?;
+        let heading = form.edit([376, 326, 60, 24], "")?;
         form.label(
-            [236, 355, 305, 44],
+            [236, 358, 305, 44],
             "留空＝正文 × 8/7；段名用「段名／分组标题」那列的字号。",
         )?;
-        form.group([20, 405, 521, 52], "排版")?;
+        form.group([20, 408, 521, 52], "排版")?;
         let fit = form.checkbox(
-            [34, 427, 493, 24],
+            [34, 430, 493, 24],
             FIT_TEXT,
             "放不下时自动缩字（关掉＝严格按字号，多了换行或分页）",
             false,
         )?;
         form.label(
-            [34, 463, 493, 46],
+            [34, 466, 493, 46],
             "「正文」＝该区域滚动字幕的主体文字；「小字」＝右侧时间列、卡片年龄列、特征标签与页码；\
 「标题」只用于警情卡顶部那行总结。点「…」选色，也可输入 #RRGGBB；字号是 1080p 下的像素值。\n\
 清空颜色或字号＝回到内置默认（正文 36 px、其余按比例派生）；不透明度 0–100%。",

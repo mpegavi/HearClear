@@ -553,9 +553,23 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
     candidate > current
 }
 
+/// 多个镜像里挑版本号最大的那个。镜像可能有缓存，不能只信第一个。
+pub fn newest(manifests: &[Manifest]) -> Option<Manifest> {
+    let mut best: Option<&Manifest> = None;
+    for manifest in manifests {
+        let newer = best
+            .map(|current| is_newer(&current.version, &manifest.version))
+            .unwrap_or(true);
+        if newer {
+            best = Some(manifest);
+        }
+    }
+    best.cloned()
+}
+
 #[cfg(test)]
 mod manifest_tests {
-    use super::{is_newer, parse_manifest};
+    use super::{is_newer, newest, parse_manifest, Manifest};
 
     const SAMPLE: &str = r#"{
       "version": "2.2.19",
@@ -599,5 +613,30 @@ mod manifest_tests {
         assert!(!is_newer("2.2.19", "2.2.19"));
         assert!(!is_newer("2.2.19", "2.2.18"));
         assert!(!is_newer("2.2.19", "nonsense"));
+    }
+
+    #[test]
+    fn the_newest_manifest_wins_when_mirrors_disagree() {
+        let older = Manifest {
+            version: "2.2.20".to_owned(),
+            published: None,
+            notes: None,
+            zip: "https://example.com/a.zip".to_owned(),
+            size: None,
+            sha256: None,
+        };
+        let newer = Manifest {
+            version: "2.2.21".to_owned(),
+            ..older.clone()
+        };
+        assert_eq!(
+            newest(&[older.clone(), newer.clone()]).map(|m| m.version),
+            Some("2.2.21".to_owned())
+        );
+        assert_eq!(
+            newest(&[newer.clone(), older.clone()]).map(|m| m.version),
+            Some("2.2.21".to_owned())
+        );
+        assert!(newest(&[]).is_none());
     }
 }

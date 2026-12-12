@@ -11,8 +11,16 @@ use sha2::{Digest, Sha256};
 use super::resources;
 
 /// 公开更新源（无令牌可读，不占 GitHub API 配额）。
-pub const MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json";
+///
+/// 官方那条走 raw.githubusercontent.com，部分网络连不上，所以后面备了几条镜像，
+/// 按顺序试到能用的为止。
+pub const MANIFESTS: &[&str] = &[
+    "https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json",
+    "https://cdn.jsdelivr.net/gh/mpegavi/hearclear-updates@main/version.json",
+    "https://ghfast.top/https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json",
+    "https://raw.gitmirror.com/mpegavi/hearclear-updates/main/version.json",
+];
+pub const MANIFEST_URL: &str = MANIFESTS[0];
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 fn curl_text(url: &str) -> Result<String, String> {
@@ -49,14 +57,32 @@ fn curl_text(url: &str) -> Result<String, String> {
 }
 
 /// 有更新的版本就返回清单；已经是最新返回 `Ok(None)`。
+///
+/// 依次试各个地址；全都不通就把每一处的失败原因都报出来，别只丢一句「失败」。
 pub fn check() -> Result<Option<Manifest>, String> {
-    let text = curl_text(MANIFEST_URL)?;
-    let manifest = release_feed::parse_manifest(&text)
-        .ok_or_else(|| "更新源里的 version.json 读不懂。".to_owned())?;
-    if release_feed::is_newer(CURRENT, &manifest.version) {
-        Ok(Some(manifest))
-    } else {
-        Ok(None)
+    let mut problems = Vec::new();
+    let mut manifests = Vec::new();
+    for url in MANIFESTS {
+        match curl_text(url) {
+            Ok(text) => {
+                let Some(manifest) = release_feed::parse_manifest(&text) else {
+                    problems.push(format!("{url}：内容读不懂"));
+                    continue;
+                };
+                manifests.push(manifest);
+            }
+            Err(error) => problems.push(format!("{url}：{error}")),
+        }
+    }
+    // 镜像可能有缓存，取各家里版本号最大的那个，别被旧缓存骗了。
+    match release_feed::newest(&manifests) {
+        Some(manifest) if release_feed::is_newer(CURRENT, &manifest.version) => Ok(Some(manifest)),
+        Some(_) => Ok(None),
+        None => Err(format!(
+            "更新源都连不上：\n{}\n可以用浏览器打开 {} 手动下载。",
+            problems.join("\n"),
+            MANIFESTS[0]
+        )),
     }
 }
 
@@ -90,37 +116,50 @@ pub fn download(
             }
         }
     }
-    status(format!("正在下载 v{}…", manifest.version));
-    let status_line = Command::new("curl")
-        .args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-redirs",
-            "8",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "20",
-            "--retry",
-            "2",
-            "--max-time",
-            "1800",
-            "--user-agent",
-            concat!("HearClear/", env!("CARGO_PKG_VERSION")),
-            "--output",
-            &target.to_string_lossy(),
-        ])
-        .arg(&manifest.zip)
-        .status()
-        .map_err(|error| format!("调用 curl 失败：{error}"))?;
-    if !status_line.success() {
+    // 官方地址连不上时换镜像试，同一个文件，校验还是按长度 + sha256 走。
+    let mut urls = vec![manifest.zip.clone()];
+    urls.push(format!("https://ghfast.top/{}", manifest.zip));
+    urls.push(format!("https://gh-proxy.com/{}", manifest.zip));
+    let mut problems = Vec::new();
+    let mut fetched = false;
+    for url in &urls {
+        status(format!("正在下载 v{}…", manifest.version));
+        let status_line = Command::new("curl")
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--max-redirs",
+                "8",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "20",
+                "--retry",
+                "2",
+                "--max-time",
+                "1800",
+                "--user-agent",
+                concat!("HearClear/", env!("CARGO_PKG_VERSION")),
+                "--output",
+                &target.to_string_lossy(),
+            ])
+            .arg(url)
+            .status()
+            .map_err(|error| format!("调用 curl 失败：{error}"))?;
+        if status_line.success() {
+            fetched = true;
+            break;
+        }
+        problems.push(format!("{url}：{status_line}"));
         let _ = std::fs::remove_file(&target);
-        return Err(format!("下载失败（{status_line}）。",));
+    }
+    if !fetched {
+        return Err(format!("下载失败：\n{}", problems.join("\n")));
     }
     let length = std::fs::metadata(&target)
         .map(|meta| meta.len())

@@ -2443,13 +2443,17 @@ fn draw_card_dim(
         }
         let offset = if row.label { layout.label_column } else { 0 };
         if row.label {
+            // 段名画在缩进列里：基线跟着正文首行走，高度给足，别把下半截切掉。
+            // （原来高度只有 `label_size`，中文的上下伸展比字号高，底部会被裁掉。）
+            let label_top = top + (style.font_size - layout.label_size).max(0) * 88 / 100;
+            let label_bottom = (label_top + layout.label_size * 5 / 4).min(end);
             surface.text(
                 &layout.labels[row.section],
                 [
                     padding,
-                    top,
+                    label_top,
                     padding + offset - layout.line_gap,
-                    (top + layout.label_size).min(end),
+                    label_bottom,
                 ],
                 layout.label_size,
                 true,
