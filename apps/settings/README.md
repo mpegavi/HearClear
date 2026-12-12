@@ -16,6 +16,24 @@
 
 界面里没有一个是假开关：每一项都能在 `settings.rs` 里找到对应字段，找不到的字段就不出现在界面上。
 
+## 版式照抄 VODKA
+
+界面不是「像」VODKA，是把它的 shell 规则搬过来了（`skuza-oss/vodka` 的 `launcher/src/shell.css`，
+我们抄成 `src/ui.css`，颜色只从 `design/tokens.css` 派生）：
+
+| VODKA 的规则 | 在这里的样子 |
+| --- | --- |
+| 深色框包一块稍亮的页 | `--frame`（标题栏/侧栏/底栏）＋ `--page`（内容区） |
+| 分区不画框，靠发丝线 | `.card` 无底色无边框，`.card-head` 下一条 `--line`，行间也是 `1px --line` |
+| 大号页标题 | `.pane-head h1` 30px / 800 / `letter-spacing:-.015em` |
+| 「标签在上、控件在右」的设置行 | `.field` = `minmax(min(35%,230px),1fr) auto`，控件列 232px |
+| 控件填充、无描边、一个圆角 | `.input`/`.select` 36px 高、`--well` 底、`border:1px transparent`，聚焦才亮 accent 边框 |
+| 主操作在底栏最右 | 底栏 `保存`（accent）＋ `取消`（填充灰） |
+| 只有 wordmark 是斜体 | 我们不斜，标题一律等宽/窄体正立 |
+
+字体随包：`HCRoboto`（Roboto Condensed 500/700，Latin 数字与英文）＋ 系统中文（雅黑/PingFang）。
+数字全部 `font-variant-numeric: tabular-nums`，改字号时列不会跳。
+
 ## 发版里叫什么
 
 Windows 包（`HearClear-vX.Y.Z-windows-x64.zip`）里它叫 **`HearClear-Settings.exe`**，和
