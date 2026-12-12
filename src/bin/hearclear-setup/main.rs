@@ -18,6 +18,16 @@ mod window;
 use hearclear::Result;
 use std::{path::Path, process::ExitCode};
 
+/// 旁边的 `HearClear-Settings.exe`：新的设置界面。
+#[cfg(windows)]
+fn settings_window() -> Option<std::path::PathBuf> {
+    let sibling = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join("HearClear-Settings.exe");
+    sibling.is_file().then_some(sibling)
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     if let Some(command) = args.next() {
@@ -82,6 +92,15 @@ fn run() -> Result<()> {
     }
     #[cfg(windows)]
     {
+        // 新的设置界面（Dioxus）就装在旁边。默认把双击交出去，老窗口只当兜底：
+        // 设 HEARCLEAR_CLASSIC_SETUP=1 才打开它（装库、看日志、排查用）。
+        if std::env::var_os("HEARCLEAR_CLASSIC_SETUP").is_none() {
+            if let Some(settings) = settings_window() {
+                if std::process::Command::new(&settings).spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
         window::open()
     }
     #[cfg(not(windows))]

@@ -14,8 +14,8 @@ use hearclear::install::Pack;
 use hearclear::radio::Channel;
 use hearclear::release_catalog::Catalog;
 use hearclear::{
-    BlockStyle, BlockStyles, Display, LyricsMode, NpcMode, PoliceDisplay, PoliceFeedMode, Settings,
-    MAX_FONT_SIZE, MIN_FONT_SIZE,
+    BlockStyle, BlockStyles, Display, LyricsMode, LyricsPosition, NpcMode, PoliceDisplay,
+    PoliceFeedMode, Settings, SubtitlePosition, MAX_FONT_SIZE, MIN_FONT_SIZE,
 };
 use std::path::{Path, PathBuf};
 
@@ -431,6 +431,17 @@ fn GeneralPage() -> Element {
                     onchange: move |value: bool| set(&|s: &mut Settings| s.show_subtitles = value),
                 }
                 TextField {
+                    label: "基础字号",
+                    narrow: true,
+                    value: format!("{}", settings.text_size),
+                    hint: "各区域没单独填字号时用它；清空会回到 30。",
+                    onchange: move |value: String| set(&|s: &mut Settings| {
+                        if let Ok(number) = value.trim().parse::<i32>() {
+                            s.text_size = number.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                        }
+                    }),
+                }
+                TextField {
                     label: "底部留白",
                     narrow: true,
                     value: format!("{:.0}", settings.bottom_margin),
@@ -499,6 +510,7 @@ fn ChannelsPage() -> Element {
                     div { class: "th", "通道" }
                     div { class: "th", "启用" }
                     div { class: "th", "快捷键" }
+                    div { class: "th", "显示方式" }
                 }
                 for (index, (channel, on, name, note)) in rows.iter().copied().enumerate() {
                     div { key: "{index}", class: "tr cols-channels",
@@ -521,6 +533,33 @@ fn ChannelsPage() -> Element {
                                 list[index] = text.parse().ok();
                                 s.channel_hotkeys = Some(list);
                             }),
+                        }
+                        select {
+                            class: "select",
+                            value: match channel_style(&settings, channel).display {
+                                None => "0",
+                                Some(Display::Translation) => "1",
+                                Some(Display::Source) => "2",
+                                Some(Display::Bilingual) => "3",
+                            },
+                            onchange: move |event: FormEvent| set(&|s: &mut Settings| {
+                                let picked = match event.value().as_str() {
+                                    "1" => Some(Display::Translation),
+                                    "2" => Some(Display::Source),
+                                    "3" => Some(Display::Bilingual),
+                                    _ => None,
+                                };
+                                match channel {
+                                    Channel::Radio => s.subtitle_styles.radio.display = picked,
+                                    Channel::Music => s.subtitle_styles.music.display = picked,
+                                    Channel::Npc => s.subtitle_styles.npc.display = picked,
+                                    Channel::Police => s.subtitle_styles.police.display = picked,
+                                }
+                            }),
+                            option { value: "0", "跟随全局" }
+                            option { value: "1", "译文" }
+                            option { value: "2", "原文" }
+                            option { value: "3", "双语" }
                         }
                     }
                 }
@@ -755,7 +794,128 @@ fn LayoutPage() -> Element {
             div { class: "card-note",
                 "拖动即生效，松手就写进 hearclear.json。位置存的是画面比例（0–1），换分辨率也不会跑位。"
             }
+            div { class: "card-head", span { class: "card-title", "版式" } }
             div { class: "card-body",
+                Choice {
+                    label: "对白位置",
+                    options: vec!["官方字幕下方".to_string(), "画面顶部".to_string(), "官方字幕上方".to_string()],
+                    selected: match settings.subtitle_styles.subtitle_position {
+                        SubtitlePosition::Below => 0,
+                        SubtitlePosition::Top => 1,
+                        SubtitlePosition::AboveOfficial => 2,
+                    },
+                    hint: "和游戏自带字幕带的关系；改完在预览里立刻能看出来。",
+                    onchange: move |index: usize| set(&|s: &mut Settings| {
+                        s.subtitle_styles.subtitle_position = match index {
+                            1 => SubtitlePosition::Top,
+                            2 => SubtitlePosition::AboveOfficial,
+                            _ => SubtitlePosition::Below,
+                        };
+                    }),
+                }
+                Choice {
+                    label: "歌词位置",
+                    options: vec![
+                        "跟随布局".to_string(),
+                        "靠左".to_string(),
+                        "靠右".to_string(),
+                        "靠上".to_string(),
+                        "靠下".to_string(),
+                    ],
+                    selected: match settings.subtitle_styles.lyrics_position {
+                        LyricsPosition::FollowLayout => 0,
+                        LyricsPosition::Left => 1,
+                        LyricsPosition::Right => 2,
+                        LyricsPosition::Top => 3,
+                        LyricsPosition::Bottom => 4,
+                    },
+                    hint: "「跟随布局」＝用上面拖出来的位置；其余是紧凑排版。",
+                    onchange: move |index: usize| set(&|s: &mut Settings| {
+                        s.subtitle_styles.lyrics_position = match index {
+                            1 => LyricsPosition::Left,
+                            2 => LyricsPosition::Right,
+                            3 => LyricsPosition::Top,
+                            4 => LyricsPosition::Bottom,
+                            _ => LyricsPosition::FollowLayout,
+                        };
+                    }),
+                }
+                TextField {
+                    label: "歌词字号（未填区域字号时）",
+                    narrow: true,
+                    value: settings
+                        .subtitle_styles
+                        .lyrics_size
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
+                    hint: "留空＝27。区域字号填了就以区域为准。",
+                    onchange: move |value: String| set(&|s: &mut Settings| {
+                        let text = value.trim().to_string();
+                        s.subtitle_styles.lyrics_size = if text.is_empty() {
+                            None
+                        } else {
+                            text.parse()
+                                .ok()
+                                .filter(|v: &i32| (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(v))
+                        };
+                    }),
+                }
+            }
+            div { class: "card-head", span { class: "card-title", "区域微调" } }
+            div { class: "card-body",
+                div { class: "tr cols-tune",
+                    div { class: "th", "区域" }
+                    div { class: "th", "整块缩放" }
+                    div { class: "th", "换行宽度" }
+                }
+                for (index, name) in BLOCK_NAMES.iter().enumerate() {
+                    {
+                        let style = block(&settings.subtitle_styles.blocks, index).clone();
+                        let scale = style.scale.map(|v| format!("{v:.2}")).unwrap_or_default();
+                        let wrap = style
+                            .wrap_width
+                            .map(|v| format!("{:.0}", v * 100.0))
+                            .unwrap_or_default();
+                        rsx! {
+                            div { key: "{index}", class: "tr cols-tune",
+                                div { class: "area-name", "{name}" }
+                                input {
+                                    class: "input-num mono",
+                                    placeholder: "1.00",
+                                    value: "{scale}",
+                                    onchange: move |event: FormEvent| set(&|s: &mut Settings| {
+                                        let text = event.value().trim().to_string();
+                                        block_mut(&mut s.subtitle_styles.blocks, index).scale = if text.is_empty() {
+                                            None
+                                        } else {
+                                            text.parse().ok().filter(|v: &f64| (0.5..=2.0).contains(v))
+                                        };
+                                    }),
+                                }
+                                input {
+                                    class: "input-num mono",
+                                    placeholder: "默认",
+                                    value: "{wrap}",
+                                    onchange: move |event: FormEvent| set(&|s: &mut Settings| {
+                                        let text = event.value().trim().to_string();
+                                        block_mut(&mut s.subtitle_styles.blocks, index).wrap_width =
+                                            if text.is_empty() {
+                                                None
+                                            } else {
+                                                text.parse::<f64>()
+                                                    .ok()
+                                                    .map(|v| (v / 100.0).round() * 0.05)
+                                                    .filter(|v: &f64| (0.3..=1.0).contains(v))
+                                            };
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "card-note", "缩放 0.50–2.00；换行宽度按百分比填（30–100），只有电台和路人用得上。" }
+                        div { class: "card-body",
                 TextField {
                     label: "自定义布局文件",
                     value: settings
@@ -785,6 +945,16 @@ struct Pick {
     sample: &'static str,
     rect: [f64; 4],
     active: bool,
+}
+
+/// 某个频道自己的样式（`ChannelStyle`），用于「显示方式」那一栏。
+fn channel_style(settings: &Settings, channel: Channel) -> &hearclear::ChannelStyle {
+    match channel {
+        Channel::Radio => &settings.subtitle_styles.radio,
+        Channel::Music => &settings.subtitle_styles.music,
+        Channel::Npc => &settings.subtitle_styles.npc,
+        Channel::Police => &settings.subtitle_styles.police,
+    }
 }
 
 fn pick_style(rect: [f64; 4]) -> String {
@@ -953,8 +1123,8 @@ fn ColorsPage() -> Element {
             div { class: "card-body",
                 div { class: "tr cols-colors",
                     div { class: "th", "区域" }
-                    div { class: "th", "前缀／分组标题" }
-                    div { class: "th", "正文" }
+                    div { class: "th", "前缀　色 / 不透明 / 字号" }
+                    div { class: "th", "正文　色 / 不透明 / 字号" }
                     div { class: "th", "小字" }
                     div { class: "th", "标题" }
                 }
@@ -965,10 +1135,34 @@ fn ColorsPage() -> Element {
                         let prefix_size = style.paint.prefix_size.map(|v| v.to_string()).unwrap_or_default();
                         let secondary = style.secondary_text_size.map(|v| v.to_string()).unwrap_or_default();
                         let heading = style.heading_text_size.map(|v| v.to_string()).unwrap_or_default();
+                        let prefix_opacity = style.paint.prefix.opacity.to_string();
+                        let body_opacity = style.paint.body.opacity.to_string();
                         rsx! {
                             div { key: "{index}", class: "tr cols-colors",
                                 div { class: "area-name", "{name}" }
                                 div { class: "inline",
+                                    input {
+                                        class: "color-dot",
+                                        r#type: "color",
+                                        value: hex(style.paint.prefix.color, [234, 208, 154]),
+                                        onchange: move |event: FormEvent| set(&|s: &mut Settings| {
+                                            if let Some(rgb) = parse_hex(&event.value()) {
+                                                block_mut(&mut s.subtitle_styles.blocks, index).paint.prefix.color = Some(rgb);
+                                            }
+                                        }),
+                                    }
+                                    input {
+                                        class: "input-num mono",
+                                        placeholder: "100",
+                                        value: "{prefix_opacity}",
+                                        title: "不透明度 %",
+                                        onchange: move |event: FormEvent| set(&|s: &mut Settings| {
+                                            let text = event.value().trim().to_string();
+                                            if let Ok(value) = text.parse::<u8>() {
+                                                block_mut(&mut s.subtitle_styles.blocks, index).paint.prefix.opacity = value.min(100);
+                                            }
+                                        }),
+                                    }
                                     input {
                                         class: "input-num mono",
                                         placeholder: "默认",
@@ -988,6 +1182,18 @@ fn ColorsPage() -> Element {
                                         onchange: move |event: FormEvent| set(&|s: &mut Settings| {
                                             if let Some(rgb) = parse_hex(&event.value()) {
                                                 block_mut(&mut s.subtitle_styles.blocks, index).paint.body.color = Some(rgb);
+                                            }
+                                        }),
+                                    }
+                                    input {
+                                        class: "input-num mono",
+                                        placeholder: "100",
+                                        value: "{body_opacity}",
+                                        title: "不透明度 %",
+                                        onchange: move |event: FormEvent| set(&|s: &mut Settings| {
+                                            let text = event.value().trim().to_string();
+                                            if let Ok(value) = text.parse::<u8>() {
+                                                block_mut(&mut s.subtitle_styles.blocks, index).paint.body.opacity = value.min(100);
                                             }
                                         }),
                                     }

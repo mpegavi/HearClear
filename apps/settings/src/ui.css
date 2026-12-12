@@ -462,3 +462,14 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 4px; }
 .btn.btn-primary:disabled { background: var(--raise); color: var(--fg-muted); opacity: .42; }
 .pack { gap: 4px; padding-bottom: 10px; }
 .pack-foot { padding-top: 2px; }
+
+/* 配色表：色块 / 不透明 / 字号 三件一组 */
+.cols-colors { grid-template-columns: minmax(96px,1fr) auto auto 80px 80px; }
+.cols-colors .input-num { width: 58px; }
+.cols-colors .input-num[title="不透明度 %"] { width: 48px; }
+
+/* 区域微调表 */
+.cols-tune { grid-template-columns: minmax(0,1fr) 120px 120px; }
+.cols-tune .input-num { width: 88px; }
+
+.cols-channels { grid-template-columns: minmax(0,1fr) 88px 190px 150px; }
