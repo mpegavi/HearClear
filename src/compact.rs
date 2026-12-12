@@ -139,6 +139,55 @@ impl Compact {
         })
     }
 
+    /// Look one hash up inside a candidate set, the way upstream
+    /// `compact_postings.py:137-149` does it.
+    ///
+    /// Two differences from `lookup`: the `cap` is compared against the rows
+    /// **inside the set**, and rows are found by binary search per recording
+    /// because the packed values are sorted by `(track << frame_bits) | frame`.
+    /// A globally hot hash that the plain lookup has to skip can still be the
+    /// most informative one inside a conversation.
+    pub fn lookup_scoped(
+        &mut self,
+        hash: u32,
+        cap: usize,
+        tracks: &[i64],
+        output: &mut Vec<(i64, i64)>,
+    ) -> Result<()> {
+        let hash = hash as usize;
+        let Some(&count) = self.counts.get(hash) else {
+            return Ok(());
+        };
+        if count == 0 || tracks.is_empty() {
+            return Ok(());
+        }
+        let start = self.postings.data + self.offsets[hash] * 4;
+        let count = count as usize;
+        let mut rows: Vec<u32> = Vec::with_capacity(count);
+        if let Some(bytes) = self.postings.bytes(start, count * 4) {
+            rows.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| u32::from_le_bytes(*bytes)),
+            );
+        } else {
+            self.postings.file.seek(SeekFrom::Start(start))?;
+            let mut bytes = vec![0; count * 4];
+            self.postings.file.read_exact(&mut bytes)?;
+            rows.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| u32::from_le_bytes(*bytes)),
+            );
+        }
+        scoped_rows(&rows, self.frame_bits, cap, tracks, output);
+        Ok(())
+    }
+
     pub fn lookup(&mut self, hash: u32, cap: usize, output: &mut Vec<(i64, i64)>) -> Result<()> {
         let hash = hash as usize;
         let Some(&count) = self.counts.get(hash) else {
@@ -171,6 +220,45 @@ impl Compact {
             )
         }));
         Ok(())
+    }
+}
+
+/// Pick the rows that belong to `tracks` out of one hash's posting list.
+///
+/// The list is sorted by `(track << frame_bits) | frame`, so each recording is
+/// a contiguous run found by binary search — no scan over the whole list.
+/// `cap` is compared against the rows **inside** the set, which is the upstream
+/// scoped rule (`compact_postings.py:146-147`): a crowded hash in the library
+/// can still be a sparse, decisive one inside a conversation. Over budget
+/// leaves `output` empty, exactly like the plain lookup.
+pub(crate) fn scoped_rows(
+    rows: &[u32],
+    frame_bits: u32,
+    cap: usize,
+    tracks: &[i64],
+    output: &mut Vec<(i64, i64)>,
+) {
+    let mask = (1u32 << frame_bits) - 1;
+    let highest = i64::from(u32::MAX >> frame_bits);
+    let mut kept = 0usize;
+    for &track in tracks {
+        if track < 0 || track > highest {
+            continue;
+        }
+        let low = (track as u32) << frame_bits;
+        let high = low | mask;
+        let begin = rows.partition_point(|&value| value < low);
+        let end = rows.partition_point(|&value| value <= high);
+        kept += end - begin;
+        if kept > cap {
+            output.clear();
+            return;
+        }
+        output.extend(
+            rows[begin..end]
+                .iter()
+                .map(|&packed| (track, i64::from(packed & mask))),
+        );
     }
 }
 
@@ -501,5 +589,33 @@ mod tests {
         };
         assert_eq!(bytes, [2u8, 0, 0, 0, 3, 0, 0, 0]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 范围查询只留范围内的行，且 `cap` 按范围内的行数算。
+    ///
+    /// 上游 `compact_postings.py:137-149`：全局太挤的哈希，在某个对话里可能
+    /// 一点都不挤，不能因为整库口径把它整条丢掉。
+    #[test]
+    fn a_scoped_lookup_keeps_hash_rows_the_plain_lookup_drops() {
+        // 5 行、3 条录音：0 有 3 行、1 有 1 行、2 有 1 行，按 packed 升序。
+        let mut rows = Vec::new();
+        for (track, frame) in [(0u32, 10u32), (0, 20), (0, 30), (1, 10), (2, 10)] {
+            rows.push((track << 10) | frame);
+        }
+        let mut out = Vec::new();
+        // cap = 3：整条 5 行超了（普通 lookup 直接丢），但只看 2 号轨只有 1 行。
+        scoped_rows(&rows, 10, 3, &[2], &mut out);
+        assert_eq!(out, vec![(2, 10)]);
+        out.clear();
+        scoped_rows(&rows, 10, 4, &[0, 1], &mut out);
+        assert_eq!(out.len(), 4);
+        // 范围内超预算：整条作废，与普通 lookup 同一口径。
+        out.clear();
+        scoped_rows(&rows, 10, 2, &[0, 1], &mut out);
+        assert!(out.is_empty());
+        // 超出帧位能表示的录音直接跳过，不 panic。
+        out.clear();
+        scoped_rows(&rows, 10, 8, &[-1, 4_000_000, 1], &mut out);
+        assert_eq!(out, vec![(1, 10)]);
     }
 }

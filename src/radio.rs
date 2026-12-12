@@ -4783,9 +4783,20 @@ impl Radio {
         };
         // 一次查询把每个哈希的倒排表缓存下来，第二遍直接用，免得同一窗对同一个
         // 哈希各查一次索引（上游 `compact_postings.py:106-110` 的 counts 是 O(1)）。
+        // 路人按对话范围查倒排：范围里有多少行才和 `max_postings` 比
+        // （上游 `compact_postings.py:137-149`）。整库口径下会被整条丢掉的
+        // 热哈希，在这个对话里可能正是最有信息量的那一条。
+        let scope_sorted: Option<Vec<i64>> = scope.as_ref().map(|ids| {
+            let mut tracks: Vec<i64> = ids.iter().copied().collect();
+            tracks.sort_unstable();
+            tracks
+        });
         let mut cached = HashMap::<u32, Vec<(i64, i64)>>::new();
         for (hash, times) in &query {
-            self.library.postings(*hash, &mut postings)?;
+            match &scope_sorted {
+                Some(tracks) => self.library.postings_scoped(*hash, tracks, &mut postings)?,
+                None => self.library.postings(*hash, &mut postings)?,
+            }
             cached.insert(*hash, postings.clone());
             count_hit(&mut upper, &postings, times);
         }

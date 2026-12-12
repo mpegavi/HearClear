@@ -615,6 +615,50 @@ impl Library {
         }
     }
 
+    /// Only the postings that belong to `tracks` (sorted, deduplicated).
+    ///
+    /// Upstream `npc_startup.py` restricts a conversation lookup to that
+    /// conversation's clips (`compact_postings.py:137-149`), and so does the
+    /// `cap`: a hash is dropped because it is crowded *in this conversation*,
+    /// not because it is crowded in the library.
+    pub fn postings_scoped(
+        &mut self,
+        hash: u32,
+        tracks: &[i64],
+        output: &mut Vec<(i64, i64)>,
+    ) -> Result<()> {
+        output.clear();
+        let cap = self.config.max_postings;
+        match &mut self.postings {
+            Postings::Compact(index) => index.lookup_scoped(hash, cap, tracks, output),
+            Postings::Sqlite => {
+                let mut rows = self
+                    .database
+                    .prepare("SELECT n,t FROM fp WHERE h=?1 LIMIT ?2")?;
+                rows.integer_arg(1, i64::from(hash))?;
+                rows.integer_arg(2, cap as i64 + 1)?;
+                let mut kept = 0usize;
+                while rows.step()? {
+                    let track = rows.integer(0);
+                    if tracks.binary_search(&track).is_err() {
+                        continue;
+                    }
+                    let frame = rows.integer(1);
+                    if !((0..=i64::from(u32::MAX)).contains(&frame)) {
+                        return Err("Invalid radio posting frame".into());
+                    }
+                    kept += 1;
+                    if kept > cap {
+                        output.clear();
+                        return Ok(());
+                    }
+                    output.push((track, frame));
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// The one short reply these tracks agree on, as `(track, duration, cues)`.
     ///
     /// Every candidate must carry identical text in both languages. Different
@@ -1105,14 +1149,21 @@ mod upstream_compat {
         let mut postings = Vec::new();
         let mut upper: HashMap<(i64, i64), usize> = HashMap::new();
         for (hash, times) in &query {
-            library.postings(*hash, &mut postings).expect("a postings lookup");
+            library
+                .postings(*hash, &mut postings)
+                .expect("a postings lookup");
             for &(other, reference) in &postings {
                 for &offset in times {
-                    *upper.entry((other, reference - i64::from(offset))).or_default() += 1;
+                    *upper
+                        .entry((other, reference - i64::from(offset)))
+                        .or_default() += 1;
                 }
             }
         }
-        assert!(!upper.is_empty(), "the upstream postings answered the query");
+        assert!(
+            !upper.is_empty(),
+            "the upstream postings answered the query"
+        );
 
         // 每条录音取相邻三档的最大值（上游 `rolling_votes` 的三连合并）。
         let mut best: HashMap<i64, usize> = HashMap::new();
