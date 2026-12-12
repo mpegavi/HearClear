@@ -1173,6 +1173,88 @@ mod upstream_probe {
     use crate::radio::{Channel, Radio};
     use std::path::PathBuf;
 
+    /// 打包阶段建好的会话索引，能不能真的替会话层投票。
+    ///
+    /// 上游包里**没有** `stream-index.bin`（那是我们自己 `hearclear-index`
+    /// 的产物，见 `builder::build_pack_stream_index`），所以这个探针只在
+    /// 索引已经建过之后才有意义：它断言查表命中（`session_rows > 0`）并且
+    /// 会话层因此提名出了候选（`session_nominated > 0`）。索引只覆盖前 N 条
+    /// 录音时，挑的参考也必须落在 N 之内——这里按 id 升序取第 50 条。
+    #[test]
+    fn the_packed_index_votes_for_the_line_it_was_built_from() {
+        let Ok(root) = std::env::var("HEARCLEAR_UPSTREAM_POLICE") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let library =
+            crate::library::Library::open(&root, "zh-Hans", Channel::Police).expect("the pack opens");
+        let Some(index) = library.stream_index() else {
+            println!("PROBE no stream-index.bin in this pack; nothing to vote with");
+            return;
+        };
+        println!("PROBE index {} tracks, {} rows", index.tracks(), index.rows());
+        let mut ids: Vec<(i64, f64)> = library
+            .tracks
+            .iter()
+            .filter(|(_, info)| info.duration > 2.0)
+            .map(|(&track, info)| (track, info.duration))
+            .collect();
+        ids.sort_unstable_by_key(|&(track, _)| track);
+        let Some(&(track, duration)) = ids.get(50) else {
+            return;
+        };
+        let path = library.waveform_path.clone().expect("a waveform bank");
+        let (id, revision, signature) = library.waveform_binding().expect("a binding");
+        let mut bank = Bank::open(&path, &id, &revision, &signature).expect("the bank opens");
+        let pcm = bank
+            .reference(track, duration)
+            .expect("a reference decodes")
+            .expect("the track has a reference");
+        // 先直接查表：参考自己的哈希必须能在索引里指回这条录音，否则两侧坐标
+        // 就不是同一套，后面的「没提名」只是它的后果。
+        let mut extractor = crate::stream_extract::Extractor::new();
+        let mut hashes: Vec<u32> = Vec::new();
+        extractor.push(&pcm, |print| hashes.push(print.hash));
+        let mut rows: Vec<(i64, i64)> = Vec::new();
+        let mut hits = 0;
+        for hash in &hashes {
+            index.lookup(*hash, &mut rows);
+            if rows.iter().any(|&(found, _)| found == track) {
+                hits += 1;
+            }
+        }
+        println!("PROBE {} hashes, {hits} point back at track {track}", hashes.len());
+        assert!(hits > 0, "打包索引里查不到这条录音自己的哈希");
+
+        let radio = Radio::open_channel(&root, "zh-Hans", Channel::Police).expect("the lane opens");
+        let mut stream = radio.stream(RATE as u32).expect("a stream");
+        let mut end = 0.0;
+        for chunk in pcm.chunks(4096) {
+            end += chunk.len() as f64 / RATE as f64;
+            stream.push_views(&[chunk], end).expect("a push");
+        }
+        // 参考本身很短，攒不满 warmup + 一个查询窗；补静音把时间推过去，
+        // 让播放线程走到那一次 `probe_with_discovery`。
+        let mut pad = 0usize;
+        while end < 8.0 {
+            let chunk = vec![0.0f32; 4096];
+            pad += 1;
+            end += chunk.len() as f64 / RATE as f64;
+            stream.push_views(&[&chunk], end).expect("a push");
+        }
+        println!("PROBE fed {pad} silent chunks to reach {end:.1}s");
+        let report = stream.take_diagnostics();
+        println!("PROBE {report}");
+        assert!(report.contains("session nominated"), "诊断行里没有会话计数：{report}");
+        let nominated = report
+            .split("session nominated ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        assert!(nominated > 0, "会话层没提名出候选：{report}");
+    }
+
     /// 把一个上游警频包跑一遍整库扫描，并给这次扫描定一个预算。
     ///
     /// 上游包里**没有原始音频**（只有 DCT/谱压缩参考与倒排表），所以这里

@@ -21,6 +21,68 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// What a finished pack-time index looks like. Kept here (and not in
+/// `stream_index`) so the CLI can print it without reaching into a private
+/// module.
+pub struct StreamIndexSummary {
+    pub tracks: usize,
+    pub rows: u64,
+    pub bytes: u64,
+    pub anchor_bits: u32,
+}
+
+/// Build the rolling-session index for a finished pack and write it beside the
+/// waveform bank (`<root>/stream-index.bin`).
+///
+/// Upstream does this in a separate offline script (`build_stream_police.py`)
+/// because runtime only ever reads the index. Same here: the pack builder runs
+/// this once, the channel thread just memory-maps the result. The hash geometry
+/// has to be `stream_extract`'s (512-point frames, 256 hop, two peaks), which is
+/// why the index is rebuilt from decoded references instead of reused from the
+/// windowed postings table.
+pub fn build_pack_stream_index(
+    root: &Path,
+    language: &str,
+    limit: Option<usize>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<StreamIndexSummary> {
+    let library = crate::library::Library::open(root, language, Channel::Police)?;
+    let path = library
+        .waveform_path
+        .clone()
+        .ok_or("this pack has no waveform bank to decode")?;
+    let (resource, revision, fingerprint) = library.waveform_binding()?;
+    let mut bank = crate::police_waveform::Bank::open(&path, &resource, &revision, &fingerprint)?;
+    // The stamp has to be the one `Library::open` will check, or the pack
+    // builds an index the runtime refuses to read.
+    let stamp = library
+        .stream_stamp()
+        .ok_or("cannot stat the pack database")?;
+    let mut writer = crate::stream_index::PackedWriter::new(&root.join("stream-index.buckets"))?;
+    let mut tracks: Vec<(i64, f64)> = library
+        .tracks
+        .iter()
+        .map(|(&track, info)| (track, info.duration))
+        .collect();
+    tracks.sort_unstable_by_key(|&(track, _)| track);
+    let total = limit.map_or(tracks.len(), |limit| limit.min(tracks.len()));
+    for (done, &(track, duration)) in tracks.iter().take(total).enumerate() {
+        if let Ok(Some(pcm)) = bank.reference(track, duration) {
+            writer.add(track, &pcm);
+        }
+        if done % 5_000 == 0 {
+            progress(done, total);
+        }
+    }
+    let stats = writer.finish(&root.join("stream-index.bin"), stamp)?;
+    Ok(StreamIndexSummary {
+        tracks: stats.tracks,
+        rows: stats.rows,
+        bytes: stats.bytes,
+        anchor_bits: stats.anchor_bits,
+    })
+}
+
 /// One recording to fold into the database. `samples` is mono at `rate`.
 pub struct Recording {
     pub audio_id: String,

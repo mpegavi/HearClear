@@ -40,7 +40,9 @@ pub struct Library {
     pub conversation: Option<crate::conversation_catalog::Catalog>,
     /// 会话层要用的参考索引（`stream_index`）：与 `stream_extract` 同一套
     /// 512/256 分帧，所以只能按这份索引投票，不能拿 `fp` 表的窗口指纹凑。
-    stream: Option<crate::stream_index::StreamIndex>,
+    stream: Option<crate::stream_index::References>,
+    /// The stamp `stream-index.bin` must match: the pack database's size/mtime.
+    stream_stamp: Option<crate::stream_index::Stamp>,
     police_aliases: bool,
     preferred_subtitle: bool,
 }
@@ -400,8 +402,12 @@ impl Library {
         };
         // 会话索引由打包阶段用真 PCM 建好（`builder::build_resource`），键在
         // library.sqlite 的戳上：换包即失效，不会拿旧坐标投票。
-        let stream = crate::stream_index::Stamp::of(&database_path).and_then(|stamp| {
-            crate::stream_index::StreamIndex::load(&root.join("stream-index.bin"), stamp)
+        // 打包阶段写好的两份索引都认：小包用内存表（HCSIDX02），真实包用
+        // 打包产物（HCSIDX03，mmap，5.75 亿行也不进内存）。戳挂在
+        // library.sqlite 上，换包即失效。
+        let stream_stamp = crate::stream_index::Stamp::of(&database_path);
+        let stream = stream_stamp.and_then(|stamp| {
+            crate::stream_index::References::open(&root.join("stream-index.bin"), stamp)
         });
         Ok(Self {
             database,
@@ -419,13 +425,19 @@ impl Library {
             npc_scope,
             conversation,
             stream,
+            stream_stamp,
             police_aliases,
             preferred_subtitle,
         })
     }
 
     /// 会话层的参考索引；没有就退回整窗重算（线上老包没有这一份）。
-    pub fn stream_index(&self) -> Option<&crate::stream_index::StreamIndex> {
+    /// The stamp a pack-time index has to be keyed on.
+    pub fn stream_stamp(&self) -> Option<crate::stream_index::Stamp> {
+        self.stream_stamp
+    }
+
+    pub fn stream_index(&self) -> Option<&crate::stream_index::References> {
         self.stream.as_ref()
     }
 

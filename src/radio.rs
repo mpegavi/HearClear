@@ -1108,8 +1108,9 @@ impl Police {
         // 警频一句都上不了屏，CPU 占满还带得游戏掉帧。
         match library.stream_index() {
             Some(index) => notices.push(format!(
-                "Police stream index ready ({} tracks)",
-                index.tracks()
+                "Police stream index ready ({} tracks, {} rows)",
+                index.tracks(),
+                index.rows()
             )),
             None => notices.push(
                 "Police stream index missing: rolling votes stay off until the pack is rebuilt"
@@ -1379,7 +1380,7 @@ impl crate::stream_session::Lookup for Radio {
 impl Radio {
     /// 会话层可用的参考索引。警频优先用波形库现建的那份（老包只有波形库），
     /// 其次用包里带的——音乐/电台/路人的索引是打包时用真 PCM 建出来的。
-    fn session_index(&self) -> Option<&crate::stream_index::StreamIndex> {
+    fn session_index(&self) -> Option<&crate::stream_index::References> {
         // 警频与其它频道同源：只用包里带的索引，不在运行期构建。
         self.library.stream_index()
     }
@@ -7499,7 +7500,7 @@ mod police_candidates {
         let radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
         let index = radio.library.stream_index();
         let loaded = index
-            .map(crate::stream_index::StreamIndex::tracks)
+            .map(crate::stream_index::References::tracks)
             .unwrap_or(0);
         assert_eq!(loaded, 4, "包里那四条的索引没读上来");
         let mut stream = radio.stream(48_000).unwrap();
