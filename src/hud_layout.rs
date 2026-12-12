@@ -58,6 +58,8 @@ pub struct HudPanel {
     /// 警情卡标题的字号；其他区域与正文字号相同。
     pub heading_size: i32,
     pub letter_spacing: i32,
+    /// 放不下时是否缩字；关掉时字号就是设定的值。
+    pub fit_text: bool,
     pub paint: BlockPaint,
     pub top_inset: Option<i32>,
     max_height: i32,
@@ -133,7 +135,7 @@ impl HudPanel {
                     Module::Lyrics => styles.lyrics_size.unwrap_or(27),
                     _ => 27,
                 };
-                f64::from(size) * target.scale
+                f64::from(size) * target.scale * viewport_scale
             }
             (None, None) => {
                 let size = match module {
@@ -144,11 +146,8 @@ impl HudPanel {
                 f64::from(size) * viewport_scale
             }
         };
-        let min_font = if is_lyrics || imported.is_some() {
-            10
-        } else {
-            13
-        };
+        // 下限统一：同一个字号在哪个区域都是同一个字。
+        let min_font = 13;
         let font_size = (font_size.round() as i32).clamp(min_font, crate::settings::MAX_FONT_SIZE);
         // 警情卡整张卡片的尺寸都从 `font_size` 派生（标题、标签、行距、内边距、
         // 边框），所以「正文字号」只需要在这里乘一个比例，其余会一起跟着变。
@@ -359,6 +358,7 @@ impl HudPanel {
             secondary_size,
             heading_size,
             letter_spacing: (f64::from(block.letter_spacing) * height_scale).round() as i32,
+            fit_text: block.fit_text(),
             paint: block.paint,
             top_inset,
             max_height: max_height.max(panel_height),
@@ -491,6 +491,42 @@ mod tests {
         settings.subtitle_styles.blocks.police_radio.text_size = Some(300);
         let police = HudPanel::place(Module::PoliceRadio, [1920, 1080], &settings, None);
         assert_eq!(police.font_size, 300);
+    }
+
+    /// 同一个字号，五个区域必须是同一个像素——「一样大小就是一样大小」。
+    #[test]
+    fn one_number_means_one_size_in_every_area() {
+        let mut settings = Settings::default();
+        settings.text_size = 40;
+        for area in Module::ALL {
+            settings.subtitle_styles.blocks.get_mut(area).text_size = Some(40);
+        }
+        let sizes: Vec<i32> = Module::ALL
+            .iter()
+            .map(|area| HudPanel::place(*area, [1920, 1080], &settings, None).font_size)
+            .collect();
+        assert!(
+            sizes.iter().all(|size| *size == sizes[0]),
+            "五个区域填 40 却得到不同字号：{sizes:?}"
+        );
+        assert!(sizes[0] > 0);
+    }
+
+    /// 小号不再按区域走两套下限（原来歌词/导入布局 10，其它 13）。
+    #[test]
+    fn a_tiny_font_is_clamped_the_same_way_everywhere() {
+        let mut settings = Settings::default();
+        for area in Module::ALL {
+            settings.subtitle_styles.blocks.get_mut(area).text_size = Some(4);
+        }
+        let sizes: Vec<i32> = Module::ALL
+            .iter()
+            .map(|area| HudPanel::place(*area, [1920, 1080], &settings, None).font_size)
+            .collect();
+        assert!(
+            sizes.iter().all(|size| *size == 13),
+            "下限应统一为 13：{sizes:?}"
+        );
     }
 
     #[test]

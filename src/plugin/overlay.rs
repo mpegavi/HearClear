@@ -1211,12 +1211,15 @@ impl DialogueRows {
         let min = (preferred * 2 / 3).max(12).min(preferred);
         let mut font_size = preferred;
         let (mut first, mut body_height, mut prefix_size) = measure_primary(surface, font_size);
-        for smaller in [(preferred * 5 / 6).max(min), min] {
-            if body_height <= available || smaller >= font_size {
-                break;
+        // 缩字只算「允许」时的兜底：默认关，字号就是设定值，多了换行。
+        if style.fit_text {
+            for smaller in [(preferred * 5 / 6).max(min), min] {
+                if body_height <= available || smaller >= font_size {
+                    break;
+                }
+                font_size = smaller;
+                (first, body_height, prefix_size) = measure_primary(surface, font_size);
             }
-            font_size = smaller;
-            (first, body_height, prefix_size) = measure_primary(surface, font_size);
         }
         let original_size = (font_size * 4 / 5).max(9).min(font_size);
         let original_height = if !original.is_empty() {
@@ -1505,7 +1508,12 @@ impl BroadcastRow {
             return vec![current];
         }
         let mut previous = style.font_size;
-        for font in [(style.font_size * 5 / 6).max(minimum), minimum] {
+        let shrink = if style.fit_text {
+            &[(style.font_size * 5 / 6).max(minimum), minimum][..]
+        } else {
+            &[][..]
+        };
+        for font in shrink.iter().copied() {
             if font == previous {
                 continue;
             }

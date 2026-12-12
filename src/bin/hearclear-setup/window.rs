@@ -1,4 +1,5 @@
 use super::{
+    app_update,
     layout_preview::LayoutPreview,
     preferences::{self, AppearancePage, PolicePage, Preferences, StylesPage},
     release_catalog::{Catalog, LIST_FRESHNESS},
@@ -14,7 +15,7 @@ use hearclear::{
 use std::{
     cell::RefCell,
     mem::{size_of, zeroed},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::null,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -56,6 +57,7 @@ const POLICE_TAB: usize = 110;
 /// 「关于」页（105 是这一组里唯一空着的编号）。
 const ABOUT_TAB: usize = 105;
 const ABOUT_UPDATE: usize = 111;
+const ABOUT_CHECK: usize = 112;
 /// 资源库复选框的控件 ID 起点。必须避开 100–119（标签页、关闭、下载等）。
 const PACK_BASE: usize = 120;
 /// 增量更新包那一行（`PACK_BASE + 4`，避开 100–119）。
@@ -112,7 +114,8 @@ struct SetupWindow {
     subtitles_tab: HWND,
     downloads_tab: HWND,
     about_tab: HWND,
-    about_controls: [HWND; 6],
+    about_controls: [HWND; 7],
+    about_checked: bool,
     channels_tab: HWND,
     page: Page,
     channel_checks: [HWND; 4],
@@ -308,13 +311,15 @@ impl SetupWindow {
 许可：见随附 LICENSE、THIRD_PARTY.md 与 licenses/ 目录。\n\
 警频数据：© Veyra-LocalizationPlus 各贡献者。",
         )?;
-        let about_update = button([20, 440, 140, 28], ABOUT_UPDATE, "用更新包更新…")?;
-        let about_status = text([170, 438, 371, 46], "")?;
+        let about_check = button([20, 440, 120, 28], ABOUT_CHECK, "检查新版本")?;
+        let about_update = button([150, 440, 140, 28], ABOUT_UPDATE, "用本地更新包…")?;
+        let about_status = text([20, 472, 501, 62], "")?;
         let about_controls = [
             about_name,
             about_version,
             about_body,
             about_links,
+            about_check,
             about_update,
             about_status,
         ];
@@ -458,6 +463,7 @@ impl SetupWindow {
             downloads_tab,
             about_tab,
             about_controls,
+            about_checked: false,
             channels_tab,
             page: Page::Preferences,
             channel_checks,
@@ -611,43 +617,79 @@ impl SetupWindow {
             } else {
                 self.refresh_download_options();
             }
+        } else if page == Page::About && !self.about_checked {
+            // 进「关于」页先悄悄查一次；只报告，不擅自下载。
+            self.about_checked = true;
+            self.peek_app_update();
         }
     }
 
     /// 「关于」页的更新按钮：选一个更新包，展开到 exe 目录旁边，写替换脚本。
     /// 正在运行的 exe/dll 不能就地覆盖，所以真正的替换在窗口关闭后由脚本完成。
     fn install_app_update(&mut self, hwnd: HWND) {
+        let status = self.about_controls[6];
         let zip = match preferences::select_update_package(hwnd) {
             Ok(Some(zip)) => zip,
             Ok(None) => return,
             Err(error) => {
-                set_text(self.about_controls[5], &format!("{error}"));
+                set_text(status, &format!("{error}"));
                 return;
             }
         };
-        let exe_dir = match std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
-        {
-            Some(dir) => dir,
-            None => {
-                set_text(self.about_controls[5], "找不到程序所在目录。");
-                return;
-            }
+        let Some(exe_dir) = exe_dir() else {
+            set_text(status, "找不到程序所在目录。");
+            return;
         };
         let cancel = AtomicBool::new(false);
         match resources::stage_app_update(&zip, &exe_dir, &cancel, &|_| {}) {
             Ok(count) => {
-                let _ = std::process::Command::new("cmd")
-                    .current_dir(&exe_dir)
-                    .args(["/C", "start", "", "apply-hearclear-update.cmd"])
-                    .spawn();
-                set_text(
-                    self.about_controls[5],
-                    &format!("更新包已展开（{count} 个文件）。关闭本窗口后会自动替换并重新启动。"),
+                launch_replace(
+                    &exe_dir,
+                    status,
+                    &format!("更新包已展开（{count} 个文件）。"),
                 );
             }
-            Err(error) => set_text(self.about_controls[5], &format!("{error}")),
+            Err(error) => set_text(status, &format!("{error}")),
+        }
+    }
+
+    /// 打开「关于」页时悄悄看一眼：有新版本只写一行提示，不动手下载。
+    fn peek_app_update(&mut self) {
+        let status = self.about_controls[6];
+        set_text(status, "正在检查新版本…");
+        match app_update::check() {
+            Ok(Some(manifest)) => set_text(
+                status,
+                &format!(
+                    "有新版本 v{}（当前 {}）。点「检查新版本」就会下载并安装。",
+                    manifest.version,
+                    app_update::CURRENT
+                ),
+            ),
+            Ok(None) => set_text(
+                status,
+                &format!("已经是最新版本（{}）。", app_update::CURRENT),
+            ),
+            Err(error) => set_text(status, &format!("{error}")),
+        }
+    }
+
+    /// 「关于」页的「检查新版本」：读公开更新源，有新版本就下载、展开、起替换脚本。
+    fn check_app_update(&mut self) {
+        let status = self.about_controls[6];
+        let Some(exe_dir) = exe_dir() else {
+            set_text(status, "找不到程序所在目录。");
+            return;
+        };
+        set_text(status, "正在检查新版本…");
+        let cancel = AtomicBool::new(false);
+        match app_update::check_and_prepare(&exe_dir, &cancel, &|line| set_text(status, &line)) {
+            Ok(version) if version.is_empty() => set_text(
+                status,
+                &format!("已经是最新版本（{}）。", app_update::CURRENT),
+            ),
+            Ok(version) => launch_replace(&exe_dir, status, &format!("已准备好 v{version}。")),
+            Err(error) => set_text(status, &format!("{error}")),
         }
     }
 
@@ -1386,6 +1428,7 @@ unsafe extern "system" fn window_proc(
                         (DOWNLOADS_TAB, BN_CLICKED) => state.show_page(Page::Downloads),
                         (ABOUT_TAB, BN_CLICKED) => state.show_page(Page::About),
                         (ABOUT_UPDATE, BN_CLICKED) => state.install_app_update(hwnd),
+                        (ABOUT_CHECK, BN_CLICKED) => state.check_app_update(),
                         (preferences::SAVE, BN_CLICKED) => state.save(),
                         (preferences::USE_LAYOUT, BN_CLICKED) => {
                             state.preferences.refresh_layout(&state.directory)
@@ -1497,4 +1540,20 @@ fn confirm(owner: HWND, text: &str) -> bool {
 
 pub fn show_error(error: &str) {
     message_box(0, error);
+}
+
+/// 程序所在目录。
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+}
+
+/// 起替换脚本并提示用户关窗口。
+fn launch_replace(dir: &Path, status: HWND, note: &str) {
+    let _ = std::process::Command::new("cmd")
+        .current_dir(dir)
+        .args(["/C", "start", "", "apply-hearclear-update.cmd"])
+        .spawn();
+    set_text(status, &format!("{note}关闭本窗口后会自动替换并重新启动。"));
 }

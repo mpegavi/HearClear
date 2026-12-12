@@ -104,3 +104,16 @@ jobs:
           gh release create "$RELEASE_TAG" "$asset" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "HearClear $RELEASE_TAG · Windows x64" --notes-file "$notes"
+
+      # 公开更新源：程序在终端机上靠它判断有没有新版本（匿名可读，不吃 API 配额）。
+      # 没配 UPDATE_TOKEN 时脚本自己跳过，不会让发布失败。
+      - name: Mirror to the public update source
+        shell: bash
+        env:
+          UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 scripts/publish_update.py \
+            --tag "$RELEASE_TAG" \
+            --zip "HearClear-$RELEASE_TAG-windows-x64.zip" \
+            --notes-url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG"

@@ -509,3 +509,95 @@ mod tests {
         assert_eq!(picked.size, Some(13_002_342));
     }
 }
+
+/// 公开更新源里的 `version.json`。
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+pub struct Manifest {
+    pub version: String,
+    #[serde(default)]
+    pub published: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    pub zip: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+/// 解析 `version.json`；字段不全或版本号不是 `x.y.z` 一律当没有。
+pub fn parse_manifest(text: &str) -> Option<Manifest> {
+    let manifest: Manifest = serde_json::from_str(text).ok()?;
+    if manifest
+        .version
+        .parse::<crate::database_version::DatabaseVersion>()
+        .is_err()
+    {
+        return None;
+    }
+    if !manifest.zip.starts_with("https://") {
+        return None;
+    }
+    Some(manifest)
+}
+
+/// `candidate` 比 `current` 新才算更新。
+pub fn is_newer(current: &str, candidate: &str) -> bool {
+    use crate::database_version::DatabaseVersion;
+    let (Ok(current), Ok(candidate)) = (
+        current.parse::<DatabaseVersion>(),
+        candidate.parse::<DatabaseVersion>(),
+    ) else {
+        return false;
+    };
+    candidate > current
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::{is_newer, parse_manifest};
+
+    const SAMPLE: &str = r#"{
+      "version": "2.2.19",
+      "published": "2026-12-12",
+      "notes": "https://github.com/mpegavi/HearClear/releases/tag/v2.2.19",
+      "zip": "https://github.com/mpegavi/hearclear-updates/releases/download/v2.2.19/HearClear-v2.2.19-windows-x64.zip",
+      "size": 30925436,
+      "sha256": "f073a3c1327eddf563d845f8c29e58b955238540a4f2e80728a6e0c2b70dc40e"
+    }"#;
+
+    #[test]
+    fn a_manifest_carries_the_version_and_the_zip() {
+        let manifest = parse_manifest(SAMPLE).expect("应当解析成功");
+        assert_eq!(manifest.version, "2.2.19");
+        assert_eq!(manifest.size, Some(30_925_436));
+        assert!(manifest.zip.ends_with("HearClear-v2.2.19-windows-x64.zip"));
+        assert_eq!(manifest.sha256.as_deref().map(str::len), Some(64));
+    }
+
+    #[test]
+    fn a_broken_manifest_is_no_manifest() {
+        assert!(parse_manifest("").is_none());
+        assert!(
+            parse_manifest(r#"{"version":"2.2.19"}"#).is_none(),
+            "缺 zip"
+        );
+        assert!(
+            parse_manifest(r#"{"version":"latest","zip":"https://x/y.zip"}"#).is_none(),
+            "版本号必须 x.y.z"
+        );
+        assert!(
+            parse_manifest(r#"{"version":"2.2.19","zip":"http://x/y.zip"}"#).is_none(),
+            "只认 https"
+        );
+    }
+
+    #[test]
+    fn only_a_strictly_newer_version_counts() {
+        assert!(is_newer("2.2.19", "2.2.20"));
+        assert!(is_newer("2.2.19", "2.3.0"));
+        assert!(!is_newer("2.2.19", "2.2.19"));
+        assert!(!is_newer("2.2.19", "2.2.18"));
+        assert!(!is_newer("2.2.19", "nonsense"));
+    }
+}

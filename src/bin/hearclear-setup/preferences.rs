@@ -42,6 +42,7 @@ pub(super) const SAVE: usize = 201;
 pub(super) const USE_LAYOUT: usize = 202;
 pub(super) const BROWSE_LAYOUT: usize = 203;
 pub(super) const BROWSE_RESOURCES: usize = 204;
+pub(super) const FIT_TEXT: usize = 205;
 const CHECKED: usize = 1;
 pub(super) const FIRST_COLOR_PICKER: usize = 300;
 pub(super) const LAST_COLOR_PICKER: usize = FIRST_COLOR_PICKER + 2 * Module::ALL.len() - 1;
@@ -711,6 +712,8 @@ pub(super) struct AppearancePage {
     secondary: [HWND; 2],
     /// 警情卡标题字号（留空＝按正文字号自动排版）。
     heading: HWND,
+    /// 「放不下时自动缩字」——作用于全部五个区域。
+    fit: HWND,
     inherited: [InheritedAppearance; Module::ALL.len()],
 }
 
@@ -781,12 +784,19 @@ impl AppearancePage {
             [222, 376, 304, 22],
             "留空按正文 × 8/7 自动排；段名用「前缀」列字号。",
         )?;
+        form.group([20, 414, 521, 52], "排版")?;
+        let fit = form.checkbox(
+            [34, 436, 493, 24],
+            FIT_TEXT,
+            "放不下时自动缩字（关掉＝严格按字号，多了换行或分页）",
+            false,
+        )?;
         form.label(
-            [34, 418, 493, 23],
+            [34, 472, 493, 23],
             "点「…」选色，也可输入 #RRGGBB；字号是 1080p 下的像素值。",
         )?;
         form.label(
-            [34, 446, 493, 26],
+            [34, 498, 493, 26],
             "清空颜色或字号可恢复默认。不透明度 0–100%。",
         )?;
         let mut page = Self {
@@ -794,6 +804,7 @@ impl AppearancePage {
             rows,
             secondary,
             heading,
+            fit,
             inherited: [InheritedAppearance::default(); Module::ALL.len()],
         };
         let layout = settings
@@ -855,6 +866,12 @@ impl AppearancePage {
                 );
             }
         }
+        set_checked(
+            self.fit,
+            Module::ALL
+                .iter()
+                .all(|area| settings.subtitle_styles.blocks.get(*area).fit_text()),
+        );
     }
 
     pub fn show(&self, show: bool) {
@@ -950,6 +967,7 @@ impl AppearancePage {
                     inherited.heading_size,
                 )?;
             }
+            style.fit_text = Some(checked(self.fit));
             if area == Module::Lyrics && (style.text_size.is_some() || body_size.trim().is_empty())
             {
                 legacy_lyrics = None;

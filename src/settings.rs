@@ -262,6 +262,10 @@ pub struct BlockStyle {
     /// 布局文件上的整块缩放，0.5 到 2。有自由矩形时仍以矩形为准。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
+    /// 放不下时是否自动缩字。默认关：关掉后字号严格等于设定的值，
+    /// 多了就换行或分页，这样不同区域填同一个数字就是同一个字。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit_text: Option<bool>,
     /// 电台和路人的换行宽度，相对模块名义宽度，按 5% 一档。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrap_width: Option<f64>,
@@ -274,6 +278,10 @@ fn is_zero(value: &i32) -> bool {
 }
 
 impl BlockStyle {
+    pub fn fit_text(&self) -> bool {
+        self.fit_text.unwrap_or(false)
+    }
+
     pub fn font_family(&self) -> &str {
         self.font_family.as_deref().unwrap_or(AUTO_FONT_FAMILY)
     }
@@ -699,6 +707,29 @@ mod tests {
             "out-of-range scale must be rejected"
         );
         let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn autoshrink_is_off_unless_asked_for() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("gamesub-fit-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, "{}")?;
+        let settings = Settings::read(&file)?;
+        for area in Module::ALL {
+            assert!(
+                !settings.subtitle_styles.blocks.get(area).fit_text(),
+                "默认不该缩字：{area:?}"
+            );
+        }
+        fs::write(
+            &file,
+            r#"{"subtitle_styles":{"blocks":{"npc":{"fit_text":true}}}}"#,
+        )?;
+        let settings = Settings::read(&file)?;
+        assert!(settings.subtitle_styles.blocks.npc.fit_text());
+        assert!(!settings.subtitle_styles.blocks.dialogue.fit_text());
         Ok(())
     }
 
