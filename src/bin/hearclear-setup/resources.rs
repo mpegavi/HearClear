@@ -86,66 +86,9 @@ const POLICE_OPTIONAL: [&str; 7] = [
     "police/police-reset-audio.sqlite",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pack {
-    Radio,
-    #[cfg(windows)]
-    Music,
-    #[cfg(windows)]
-    Npc,
-    #[cfg(windows)]
-    Police,
-}
-
-impl Pack {
-    #[cfg(windows)]
-    pub const ALL: [Self; 4] = [Self::Radio, Self::Music, Self::Npc, Self::Police];
-
-    #[cfg(windows)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Radio => "电台 / 播客",
-            Self::Music => "音乐歌词",
-            Self::Npc => "NPC 对白",
-            Self::Police => "警频字幕",
-        }
-    }
-
-    pub fn channel(self) -> Channel {
-        match self {
-            Self::Radio => Channel::Radio,
-            #[cfg(windows)]
-            Self::Music => Channel::Music,
-            #[cfg(windows)]
-            Self::Npc => Channel::Npc,
-            #[cfg(windows)]
-            Self::Police => Channel::Police,
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn filename(self, version: &str) -> String {
-        let channel = match self {
-            Self::Radio => "Radio",
-            Self::Music => "Music",
-            Self::Npc => "NPC",
-            Self::Police => "Police",
-        };
-        format!("LocalizationPlus-Database-{channel}-{version}.zip")
-    }
-
-    pub fn bundled_digest(self) -> &'static str {
-        match self {
-            Self::Radio => "752cbc5989043e1823670ee5f25161eb730424a6d623ffcccd90371cb5705186",
-            #[cfg(windows)]
-            Self::Music => "b8fa55e98699c6a19a0a9612b8650a69946d120b3231d70df1e56ea6a59be3d8",
-            #[cfg(windows)]
-            Self::Npc => "59e95a3fbc1a602ab12f02780d0c74ffccabf9b3a3e5015f47881e62a3efc991",
-            #[cfg(windows)]
-            Self::Police => "9b7c8893a8080e6ed0accdd86ebab10e4b767629dffe839b774e8fa066429721",
-        }
-    }
-}
+/// The four libraries, defined once in the library so the catalogue and the
+/// installer cannot drift apart.
+pub use hearclear::release_catalog::Pack;
 
 pub enum RadioInstall {
     Installed,
@@ -159,41 +102,6 @@ impl RadioInstall {
             Self::Existing => "已有电台资源，已保留现有安装。",
         }
     }
-}
-
-/// Only `*-Upgrade.zip` counts: the full packs are called
-/// `LocalizationPlus-Database-Police-2026.12.7.zip`.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn is_upgrade_asset(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".zip") && lower.contains("upgrade")
-}
-
-/// True when `candidate` is a newer upgrade than `current`. Dates are
-/// `YYYY-MM-DD`, so they compare as text; a dated release always beats an
-/// undated one, because the undated one came from a page we could not read.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn upgrade_is_fresher(current: Option<&str>, candidate: Option<&str>) -> bool {
-    match (current, candidate) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(current), Some(candidate)) => candidate > current,
-    }
-}
-
-/// GitHub hands back `2026-12-07T09:12:33Z`; the setup window only needs the day.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn date_of(published_at: &str) -> Option<String> {
-    let date = published_at.get(..10)?;
-    let bytes = date.as_bytes();
-    let shaped = bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
-    shaped.then(|| date.to_string())
 }
 
 pub fn install_local_archive(archive: &Path, root: &Path) -> Result<RadioInstall> {
@@ -827,6 +735,10 @@ fn install_database(
         }
         #[cfg(windows)]
         Pack::Police => install_police(&mut zip, &ready, cancel, status)?,
+        // The graphical installer only runs on Windows; the command line tool
+        // is used on the other platforms to test the radio archive.
+        #[cfg(not(windows))]
+        _ => return Err("此平台只支持安装电台库。".into()),
     };
     drop(zip);
     entry["distribution_version"] = version.to_string().into();
@@ -1112,7 +1024,7 @@ impl Drop for Stage {
 
 #[cfg(test)]
 mod tests {
-    use super::{date_of, is_upgrade_asset, upgrade_is_fresher};
+    use hearclear::release_catalog::{date_of, is_upgrade_asset, upgrade_is_fresher};
 
     #[test]
     fn a_release_timestamp_gives_up_the_day_only() {

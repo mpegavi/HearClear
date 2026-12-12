@@ -626,10 +626,11 @@ impl SetupWindow {
             return;
         }
         let (sender, receiver) = mpsc::channel();
+        let cache = self.resource_dir.clone();
         match thread::Builder::new()
             .name("HearClear database releases".into())
             .spawn(move || {
-                let _ = sender.send(Catalog::check());
+                let _ = sender.send(release_catalog::check(Some(&cache)));
             }) {
             Ok(_) => {
                 self.catalog_lookup = Some(receiver);
@@ -659,6 +660,8 @@ impl SetupWindow {
             Some(catalog) => {
                 let label = if catalog.offline {
                     "备用下载版本"
+                } else if catalog.cached {
+                    "上次查到的版本"
                 } else {
                     "上游数据库最新版本"
                 };

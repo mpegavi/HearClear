@@ -63,7 +63,7 @@ fn run() -> Result<()> {
             (Some("--download-radio"), Some(directory), None, None) => {
                 let directory = Path::new(&directory);
                 let root = hearclear::configured_resource_directory(directory)?;
-                let catalog = release_catalog::Catalog::check();
+                let catalog = release_catalog::check(Some(&root));
                 let asset = catalog.get(resources::Pack::Radio).ok_or("上游未提供可校验的电台库。")?;
                 resources::fetch(
                     resources::Pack::Radio,

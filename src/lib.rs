@@ -37,6 +37,8 @@ pub mod database_version;
 pub mod hotkey;
 pub mod hud_layout;
 pub mod radio;
+pub mod release_catalog;
+pub mod release_feed;
 pub mod resource_prepare;
 #[cfg(windows)]
 pub mod runtime_status;

@@ -9,7 +9,9 @@ use std::{
 
 pub const BUNDLED_VERSION: DatabaseVersion = DatabaseVersion([2026, 12, 7]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct DatabaseVersion([u32; 3]);
 
 impl FromStr for DatabaseVersion {
