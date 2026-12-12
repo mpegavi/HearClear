@@ -786,11 +786,32 @@ impl SetupWindow {
                         let _ = write!(label, " · {:.1} MB", size as f64 / (1u64 << 20) as f64);
                     }
                 }
-                label.push_str("（装在警频库上，最后安装）");
+                match self.upgrade_state() {
+                    resources::UpgradeState::Applied(version) => {
+                        let _ = write!(label, " · 已应用（警频库 → {version}）");
+                    }
+                    resources::UpgradeState::Available => {
+                        label.push_str("（装在警频库上，最后安装）");
+                    }
+                }
             }
         }
         set_text(self.upgrade, &label);
         self.refresh_download_selection();
+    }
+
+    /// 增量包相对当前警频库走到哪一步：靠 `.applied` 标记 + 已装版本判断，
+    /// 两者一致才算"已应用"（整库被换回旧版就自动回到"可安装"）。
+    fn upgrade_state(&self) -> resources::UpgradeState {
+        let applied = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.upgrade.as_ref())
+            .and_then(|upgrade| resources::upgrade_applied(&self.download_dir, &upgrade.filename));
+        let installed = installed_version(&self.resource_dir, Channel::Police)
+            .ok()
+            .flatten();
+        resources::upgrade_state(installed, applied)
     }
 
     fn refresh_download_selection(&self) {
@@ -817,8 +838,11 @@ impl SetupWindow {
             .is_some_and(|catalog| catalog.upgrade.is_some());
         selected += usize::from(chosen_upgrade);
         unavailable += usize::from(chosen_upgrade && !upgrade_available);
-        let selectable_upgrade =
-            !busy && (checking || self.catalog.is_none() || upgrade_available || chosen_upgrade);
+        // 已经应用过的增量包不给再勾（点了也只是白跑一遍下载校验）。
+        let upgrade_done = matches!(self.upgrade_state(), resources::UpgradeState::Applied(_));
+        let selectable_upgrade = !upgrade_done
+            && !busy
+            && (checking || self.catalog.is_none() || upgrade_available || chosen_upgrade);
         unsafe { EnableWindow(self.upgrade, i32::from(selectable_upgrade)) };
         let hint = if busy {
             "正在处理所选资源。".to_owned()
@@ -1139,6 +1163,8 @@ impl SetupWindow {
                 }
                 Ok(Update::Upgraded) => {
                     preferences::set_checked(self.upgrade, false);
+                    // 应用成功后重画增量那一行，让「已应用（警频库 → X）」立刻出现。
+                    self.refresh_download_options();
                     continue;
                 }
                 Ok(Update::Finished(result)) => result,

@@ -1161,16 +1161,18 @@ impl Police {
         // 再走增量前端在真实包上是分钟级的工作，挂在打开路径上会把频道线程
         // 卡死——采集队列一路溢出（`dropped 7800 police_unified audio packets`）、
         // 警频一句都上不了屏，CPU 占满还带得游戏掉帧。
-        match library.stream_index() {
-            Some(index) => notices.push(format!(
-                "Police stream index ready ({} tracks, {} rows)",
-                index.tracks(),
-                index.rows()
-            )),
-            None => notices.push(
-                "Police stream index missing: rolling votes stay off until the pack is rebuilt"
-                    .into(),
-            ),
+        // 会话车道是可选的加速（上游默认也不开），默认状态不该打出一条像故障的
+        // "missing"。真要排障时设 HEARCLEAR_DEBUG=1 才提这一句。
+        if std::env::var_os("HEARCLEAR_DEBUG").is_some() {
+            match library.stream_index() {
+                Some(index) => notices.push(format!(
+                    "Police stream index ready ({} tracks, {} rows)",
+                    index.tracks(),
+                    index.rows()
+                )),
+                None => notices
+                    .push("Police stream index off (this pack has no stream-index.bin)".into()),
+            }
         }
         Self {
             bank,
@@ -7272,10 +7274,13 @@ impl Stream {
             text.push_str(&format!(" mode {mode}"));
         }
         if self.radio.channel == Channel::Police {
-            text.push_str(&format!(
-                " | session nominated {} votes {}",
-                self.radio.session_nominated, self.radio.session_votes
-            ));
+            // 只有真发生过会话投票才值得打一行；默认 0 就静默，别拿恒零的计数冒充状态。
+            if self.radio.session_nominated > 0 {
+                text.push_str(&format!(
+                    " | session nominated {} votes {}",
+                    self.radio.session_nominated, self.radio.session_votes
+                ));
+            }
             self.radio.session_nominated = 0;
             self.radio.session_votes = 0;
         }
@@ -7635,10 +7640,13 @@ mod police_candidates {
             radio.library.stream_index().is_none(),
             "索引文件删掉了，不该还读到一份"
         );
-        assert!(
-            notices.contains("stream index missing"),
-            "缺少索引必须在提示里说清楚，实际是：{notices}"
-        );
+        // 会话索引只是可选加速，默认状态不吭声；只有排障（HEARCLEAR_DEBUG）才提。
+        if std::env::var_os("HEARCLEAR_DEBUG").is_none() {
+            assert!(
+                !notices.contains("stream index"),
+                "默认状态不该提索引，实际是：{notices}"
+            );
+        }
         // 现建索引要解码整库；只要还在打开路径上做，这个时间就会失控。
         assert!(
             elapsed < std::time::Duration::from_secs(5),

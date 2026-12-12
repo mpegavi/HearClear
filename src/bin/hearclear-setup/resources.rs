@@ -1108,9 +1108,97 @@ impl Drop for Stage {
     }
 }
 
+/// 增量包应用过没有：`<cache>/<文件名>.applied` 里存的是"应用之后已装的警频版本"。
+///
+/// 这枚标记由 `fetch_upgrade` 在应用成功后写入，这里供界面回读——否则增量包
+/// 装完了界面一点反应都没有（它改的是警频库，不是自己那一行）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn upgrade_applied(cache: &Path, filename: &str) -> Option<DatabaseVersion> {
+    let text = fs::read_to_string(cache.join(format!("{filename}.applied"))).ok()?;
+    text.trim().parse::<DatabaseVersion>().ok()
+}
+
+/// 一个增量包相对"当前已装的警频库"处在哪一步。
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeState {
+    /// 没应用过；或者应用过，但玩家后来把警频库换回了更旧的整库。
+    Available,
+    /// 应用过，且现在装的警频库不比它旧。
+    Applied(DatabaseVersion),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn upgrade_state(
+    installed: Option<DatabaseVersion>,
+    applied: Option<DatabaseVersion>,
+) -> UpgradeState {
+    match (installed, applied) {
+        (Some(installed), Some(applied)) if installed >= applied => {
+            UpgradeState::Applied(installed)
+        }
+        _ => UpgradeState::Available,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{upgrade_applied, upgrade_state, UpgradeState};
+    use hearclear::database_version::DatabaseVersion;
     use hearclear::release_catalog::{date_of, is_upgrade_asset, upgrade_is_fresher};
+
+    fn v(text: &str) -> DatabaseVersion {
+        text.parse().unwrap()
+    }
+
+    /// 应用过、警频库也确实是这一版：显示已应用。
+    #[test]
+    fn an_applied_upgrade_reports_the_police_version_it_produced() {
+        assert_eq!(
+            upgrade_state(Some(v("2026.12.8")), Some(v("2026.12.8"))),
+            UpgradeState::Applied(v("2026.12.8"))
+        );
+    }
+
+    /// 应用过之后玩家又装了更新的整库：仍然算已应用，别提示"再装一遍"。
+    #[test]
+    fn a_newer_whole_pack_keeps_the_upgrade_applied() {
+        assert_eq!(
+            upgrade_state(Some(v("2026.12.9")), Some(v("2026.12.8"))),
+            UpgradeState::Applied(v("2026.12.9"))
+        );
+    }
+
+    /// 整库被换回旧版、或者标记丢了：回到"可安装"。
+    #[test]
+    fn swapping_the_base_pack_back_makes_the_upgrade_available_again() {
+        assert_eq!(
+            upgrade_state(Some(v("2026.12.6")), Some(v("2026.12.8"))),
+            UpgradeState::Available
+        );
+        assert_eq!(
+            upgrade_state(Some(v("2026.12.8")), None),
+            UpgradeState::Available
+        );
+        assert_eq!(
+            upgrade_state(None, Some(v("2026.12.8"))),
+            UpgradeState::Available
+        );
+    }
+
+    /// 标记文件里放的就是那个版本号。
+    #[test]
+    fn the_applied_marker_reads_back_the_version_it_stored() {
+        let dir = std::env::temp_dir().join(format!("hc-applied-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Pack-Upgrade.zip.applied"), " 2026.12.8\n").unwrap();
+        assert_eq!(
+            upgrade_applied(&dir, "Pack-Upgrade.zip"),
+            Some(v("2026.12.8"))
+        );
+        assert_eq!(upgrade_applied(&dir, "absent.zip"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_release_timestamp_gives_up_the_day_only() {
