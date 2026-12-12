@@ -1490,11 +1490,12 @@ mod tests {
                 .secondary
                 .into_iter()
                 .all(|input| !entered(input).is_empty()));
+            // 填一个和继承值不同的数才算"改过"：填成继承来的那个数等于清空。
             set_text(appearance.secondary[0], "25");
-            set_text(appearance.secondary[1], "18");
+            set_text(appearance.secondary[1], "21");
             appearance.apply(&mut draft)?;
             assert_eq!(draft.blocks.police_radio.secondary_text_size, Some(25));
-            assert_eq!(draft.blocks.police_status.secondary_text_size, Some(18));
+            assert_eq!(draft.blocks.police_status.secondary_text_size, Some(21));
             set_text(appearance.rows[0][0], "#998877");
             appearance.apply(&mut draft)?;
             assert_eq!(
