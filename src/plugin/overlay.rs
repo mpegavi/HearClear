@@ -736,9 +736,16 @@ impl Window {
                 );
             }
             if setup_key.pressed(settings.settings_hotkey, key, modifiers, active) {
+                // 设置界面优先用新的那个窗口；没装（老版本包）就退回安装器自带的设置页。
+                let settings_window = directory.join("HearClear-Settings.exe");
                 let setup = directory.join("HearClear-Setup.exe");
-                if let Err(error) = Command::new(setup).spawn() {
-                    record(log, &format!("Could not open HearClear setup: {error}"));
+                let program = if settings_window.is_file() {
+                    settings_window
+                } else {
+                    setup
+                };
+                if let Err(error) = Command::new(program).spawn() {
+                    record(log, &format!("Could not open HearClear settings: {error}"));
                 }
             }
             for (index, channel) in Channel::ALL.into_iter().enumerate() {
