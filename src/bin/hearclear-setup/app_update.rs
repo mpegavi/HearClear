@@ -22,7 +22,6 @@ pub const MANIFESTS: &[&str] = &[
     "https://ghfast.top/https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json",
     "https://raw.gitmirror.com/mpegavi/hearclear-updates/main/version.json",
 ];
-pub const MANIFEST_URL: &str = MANIFESTS[0];
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 /// 跑 curl 但不弹控制台窗口。
