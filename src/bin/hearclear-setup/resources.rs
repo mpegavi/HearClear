@@ -167,11 +167,18 @@ fn cache_archive(
     use std::{process::Stdio, thread, time::Duration};
 
     check_cancel(cancel)?;
+    // 发布页上的体积是四舍五入过的展示值（`48.3 MB` 只代表约 50 646 220 字节），
+    // 拿它当分段边界、上限或相等判据都会出事：一个 48 MB 的包会被说成 6 MB。
+    // 先问一次真实长度（一次 HEAD），问不到才退回展示值 + 容差比较。
+    let mut item = item.clone();
+    if let Some(exact) = remote_size(&item.url) {
+        item.size = Some(exact);
+    }
     let destination = cache.join(&item.filename);
     let stamp = cache.join(format!("{}.verified", item.filename));
     let valid_cache = if destination.try_exists()? {
         status(format!("正在检查已下载的{label}…"));
-        verified_download(&destination, &stamp, item, cancel, &|_, _| {})?
+        verified_download(&destination, &stamp, &item, cancel, &|_, _| {})?
     } else {
         false
     };
@@ -222,7 +229,9 @@ fn cache_archive(
             command.args(["--continue-at", "-"]);
         }
         if let Some(size) = item.size {
-            command.arg("--max-filesize").arg(size.to_string());
+            // 真实长度已问过；再留 1% 余量，免得四舍五入的展示值把好文件截断。
+            let ceiling = size + (size / 100).max(1 << 20);
+            command.arg("--max-filesize").arg(ceiling.to_string());
         }
         let log = cache.join(format!("{}.log", item.filename));
         let mut child = command
@@ -253,7 +262,7 @@ fn cache_archive(
             return Err(format!("{label}下载失败（{exit}）\n{}", detail.trim()).into());
         }
     }
-    if !matches_download(&partial, item, cancel, &|read, total| {
+    if !matches_download(&partial, &item, cancel, &|read, total| {
         let total = if total == 0 {
             String::new()
         } else {
@@ -277,6 +286,43 @@ fn cache_archive(
 const SEGMENT_THRESHOLD: u64 = 256 << 20;
 #[cfg(windows)]
 const SEGMENTS: usize = 4;
+
+/// Asks the download URL for the real file length.
+///
+/// The release pages only advertise a rounded size, which is fine for a label
+/// and useless for range planning. `curl --head --location` walks the redirect
+/// to the CDN and the last `Content-Length` is the exact byte count.
+#[cfg(windows)]
+fn remote_size(url: &str) -> Option<u64> {
+    let output = release_catalog::curl()
+        .ok()?
+        .args([
+            "--head",
+            "--location",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "60",
+        ])
+        .arg(url)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let headers = String::from_utf8_lossy(&output.stdout);
+    headers
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
+        })
+        .last()
+}
 
 /// Pull `size` bytes as `segments` parallel range requests, then stitch them in
 /// order. Returns `false` when the server or the network will not cooperate, so
@@ -388,7 +434,8 @@ fn download_segmented(
     }
     drop(output);
     let _ = fs::remove_dir_all(&directory);
-    Ok(fs::metadata(partial).is_ok_and(|info| info.len() == size))
+    Ok(fs::metadata(partial)
+        .is_ok_and(|info| hearclear::release_feed::size_is_plausible(info.len(), size)))
 }
 
 #[cfg(windows)]
@@ -401,7 +448,7 @@ fn verified_download(
 ) -> Result<bool> {
     let info = fs::metadata(path)?;
     if let Some(size) = item.size {
-        if info.len() != size {
+        if !hearclear::release_feed::size_is_plausible(info.len(), size) {
             return Ok(false);
         }
     }
@@ -464,8 +511,15 @@ fn matches_download(
     cancel: &AtomicBool,
     progress: &dyn Fn(u64, u64),
 ) -> Result<bool> {
+    let length = fs::metadata(path)?.len();
+    if item.digest.is_empty() {
+        // 没有哈希可依时，体积是唯一的凭据——只要求落在四舍五入的容差内。
+        return Ok(item
+            .size
+            .is_none_or(|expected| hearclear::release_feed::size_is_plausible(length, expected)));
+    }
     if let Some(expected) = item.size {
-        if fs::metadata(path)?.len() != expected {
+        if !hearclear::release_feed::size_is_plausible(length, expected) {
             return Ok(false);
         }
     }

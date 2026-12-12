@@ -121,12 +121,26 @@ pub fn parse_size(text: &str) -> Option<u64> {
         while index < bytes.len() && bytes[index] == b' ' {
             index += 1;
         }
-        let power = match bytes.get(index).map(u8::to_ascii_uppercase) {
-            Some(b'B') => 0,
-            Some(b'K') => 1,
-            Some(b'M') => 2,
-            Some(b'G') => 3,
-            Some(b'T') => 4,
+        // The unit must be a whole token. Matching a lone letter turns CSS
+        // classes into sizes: `class="col-md-6 ml-4"` reads as `6` + `m` and
+        // every attachment ends up reported as "6.0 MB".
+        let letter = |offset: usize| bytes.get(index + offset).map(u8::to_ascii_uppercase);
+        let power = match letter(0) {
+            Some(b'B') if !letter(1).is_some_and(|byte| byte.is_ascii_alphanumeric()) => 0,
+            Some(unit @ (b'K' | b'M' | b'G' | b'T')) => {
+                // `MB`/`GB` from the page, `MiB`/`GiB` from the notes.
+                let plain = letter(1) == Some(b'B');
+                let binary = letter(1) == Some(b'I') && letter(2) == Some(b'B');
+                if !(plain || binary) {
+                    continue;
+                }
+                match unit {
+                    b'K' => 1,
+                    b'M' => 2,
+                    b'G' => 3,
+                    _ => 4,
+                }
+            }
             _ => continue,
         };
         let value = number * 1024f64.powi(power as i32);
@@ -296,6 +310,64 @@ pub fn date_of(stamp: &str) -> Option<String> {
             .enumerate()
             .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
     shaped.then(|| date.to_string())
+}
+
+/// Whether a real file length agrees with the size a release page printed.
+///
+/// GitHub rounds the printed size to three significant digits (`48.3 MB`,
+/// `1.87 GB`), so it is an estimate, never an equality test: a 48.3 MB label
+/// stands for 50 646 220 bytes but the file can be a few kilobytes shorter.
+/// The digest is what actually proves a download.
+pub fn size_is_plausible(actual: u64, stated: u64) -> bool {
+    let slack = (stated / 200).max(64 * 1024);
+    actual.abs_diff(stated) <= slack
+}
+
+#[cfg(test)]
+mod plausibility {
+    use super::*;
+
+    /// The real asset fragment wraps each row in classes like
+    /// `col-md-6 ml-4`; a lone `m` there used to be read as "MB", so every
+    /// attachment was reported as 6.0 MB.
+    #[test]
+    fn a_size_comes_from_the_size_cell_not_from_the_css() {
+        let html = concat!(
+            r#"<div class="d-flex col-md-6 ml-4">"#,
+            r#"<a href="/o/r/releases/download/tag/A.zip">A.zip</a>"#,
+            r#"<span>sha256:b8fa55e98699c6a19a0a9612b8650a69946d120b3231d70df1e56ea6a59be3d8</span>"#,
+            r#"<span>48.3 MB</span><span>2026-12-07T11:48:05Z</span></div>"#,
+            r#"<div class="d-flex col-md-6 ml-4">"#,
+            r#"<a href="/o/r/releases/download/tag/B.zip">B.zip</a>"#,
+            r#"<span>1.87 GB</span></div>"#,
+        );
+        let assets = parse_assets(html);
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "A.zip");
+        assert_eq!(assets[0].size, Some(50_646_220));
+        assert_eq!(
+            assets[1].size,
+            Some((1.87 * 1024.0 * 1024.0 * 1024.0) as u64)
+        );
+    }
+
+    #[test]
+    fn a_bare_letter_is_not_a_unit() {
+        assert_eq!(parse_size("col-md-6 ml-4"), None);
+        assert_eq!(parse_size("0 0 16 16"), None);
+        assert_eq!(parse_size("16B"), Some(16));
+        assert_eq!(parse_size("512 KB"), Some(512 * 1024));
+        assert_eq!(parse_size("2 TiB"), Some(2 * 1024 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn a_printed_size_is_compared_with_slack() {
+        let stated = 50_646_220u64;
+        assert!(size_is_plausible(stated, stated));
+        assert!(size_is_plausible(stated - 30_000, stated));
+        assert!(!size_is_plausible(6 * 1024 * 1024, stated));
+        assert!(size_is_plausible(1_000, 1_000));
+    }
 }
 
 #[cfg(test)]

@@ -739,10 +739,10 @@ impl SetupWindow {
                 .and_then(|asset| asset.size)
             {
                 use std::fmt::Write;
-                if size >= 1_000_000_000 {
-                    let _ = write!(label, " · {:.2} GB", size as f64 / 1_000_000_000.0);
+                if size >= 1 << 30 {
+                    let _ = write!(label, " · {:.2} GB", size as f64 / (1u64 << 30) as f64);
                 } else {
-                    let _ = write!(label, " · {:.1} MB", size as f64 / 1_000_000.0);
+                    let _ = write!(label, " · {:.1} MB", size as f64 / (1u64 << 20) as f64);
                 }
             }
             set_text(button, &label);
@@ -762,10 +762,10 @@ impl SetupWindow {
                     let _ = write!(label, " · 发布 {date}");
                 }
                 if let Some(size) = upgrade.size {
-                    if size >= 1_000_000_000 {
-                        let _ = write!(label, " · {:.2} GB", size as f64 / 1_000_000_000.0);
+                    if size >= 1 << 30 {
+                        let _ = write!(label, " · {:.2} GB", size as f64 / (1u64 << 30) as f64);
                     } else {
-                        let _ = write!(label, " · {:.1} MB", size as f64 / 1_000_000.0);
+                        let _ = write!(label, " · {:.1} MB", size as f64 / (1u64 << 20) as f64);
                     }
                 }
                 label.push_str("（装在警频库上，最后安装）");
