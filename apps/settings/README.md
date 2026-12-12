@@ -90,4 +90,6 @@ apps/settings/
   src/ui.css        # 在 design/hearclear-settings 的 tokens.css/app.css 之上补运行时类
 ```
 
-样式直接从 `design/hearclear-settings/` 里 `include_str!` 进来，所以设计稿和实现不会各长各的。
+样式在设计目录 `design/hearclear-settings/{tokens.css,app.css}` 里改，然后用
+`scripts/sync-settings-css.sh` 同步进本 crate（`src/design/`）——CI 只结代码，够不到仓库外面的设计目录，
+所以 crate 里必须有实体文件。改样式之后跑一次这个脚本，再构建。
