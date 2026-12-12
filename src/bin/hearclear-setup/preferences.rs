@@ -709,6 +709,8 @@ pub(super) struct AppearancePage {
     controls: Vec<HWND>,
     rows: [[HWND; 6]; Module::ALL.len()],
     secondary: [HWND; 2],
+    /// 警情卡标题字号（留空＝按正文字号自动排版）。
+    heading: HWND,
     inherited: [InheritedAppearance; Module::ALL.len()],
 }
 
@@ -719,6 +721,7 @@ struct InheritedAppearance {
     prefix_size: Option<i32>,
     body_size: Option<i32>,
     secondary_size: Option<i32>,
+    heading_size: Option<i32>,
 }
 
 impl AppearancePage {
@@ -734,7 +737,7 @@ impl AppearancePage {
             controls: Vec::new(),
         };
         form.group([14, 51, 534, 251], "区域外观")?;
-        form.group([14, 312, 534, 64], "警频与警情卡的小字")?;
+        form.group([14, 312, 534, 96], "警频与警情卡的小字")?;
         form.label([20, 93, 75, 22], "区域")?;
         form.label([103, 71, 203, 22], "前缀／分组标题")?;
         form.label([326, 71, 216, 22], "正文")?;
@@ -772,18 +775,25 @@ impl AppearancePage {
             form.edit([142, 340, 66, 24], "")?,
             form.edit([397, 340, 68, 24], "")?,
         ];
+        form.label([28, 376, 130, 22], "警情卡标题字号")?;
+        let heading = form.edit([142, 372, 66, 24], "")?;
         form.label(
-            [20, 390, 521, 23],
-            "警情卡标题自动排版。点「…」选色，也可输入 #RRGGBB。",
+            [222, 376, 326, 22],
+            "留空则按正文 × 8/7 自动排；段名用「前缀」列的大小。",
         )?;
         form.label(
-            [20, 422, 521, 26],
+            [20, 418, 521, 23],
+            "点「…」选色，也可输入 #RRGGBB；字号是 1080p 下的像素值。",
+        )?;
+        form.label(
+            [20, 446, 521, 26],
             "清空颜色或字号可恢复默认。不透明度 0–100%。",
         )?;
         let mut page = Self {
             controls: form.controls,
             rows,
             secondary,
+            heading,
             inherited: [InheritedAppearance::default(); Module::ALL.len()],
         };
         let layout = settings
@@ -814,6 +824,10 @@ impl AppearancePage {
                     .secondary_text_size
                     .is_none()
                     .then_some(panel.secondary_size),
+                heading_size: block
+                    .heading_text_size
+                    .is_none()
+                    .then_some(panel.heading_size),
             };
             let values = [
                 format_color(prefix_color),
@@ -831,6 +845,14 @@ impl AppearancePage {
                 .position(|&module| module == area)
             {
                 set_text(self.secondary[index], &panel.secondary_size.to_string());
+            }
+            if area == Module::PoliceStatus {
+                set_text(
+                    self.heading,
+                    &block
+                        .heading_text_size
+                        .map_or_else(|| panel.heading_size.to_string(), |size| size.to_string()),
+                );
             }
         }
     }
@@ -918,6 +940,14 @@ impl AppearancePage {
                     MIN_FONT_SIZE,
                     MAX_FONT_SIZE,
                     inherited.secondary_size,
+                )?;
+            }
+            if area == Module::PoliceStatus {
+                style.heading_text_size = parse_size(
+                    &entered(self.heading),
+                    MIN_FONT_SIZE,
+                    MAX_FONT_SIZE,
+                    inherited.heading_size,
                 )?;
             }
             if area == Module::Lyrics && (style.text_size.is_some() || body_size.trim().is_empty())

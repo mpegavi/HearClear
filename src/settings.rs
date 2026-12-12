@@ -249,6 +249,10 @@ pub struct BlockStyle {
     pub text_size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary_text_size: Option<i32>,
+    /// 警情卡标题的字号。留空时标题按正文字号自动排版（正文 × 8/7），
+    /// 填了就以填的为准，卡片上每一处文字于是都各有各的入口。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading_text_size: Option<i32>,
     #[serde(skip_serializing_if = "is_zero")]
     pub letter_spacing: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -587,6 +591,15 @@ impl Settings {
                 )
                 .into());
             }
+            if style
+                .heading_text_size
+                .is_some_and(|size| !FONT_SIZE_RANGE.contains(&size))
+            {
+                return Err(format!(
+                    "标题字号请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。"
+                )
+                .into());
+            }
             if style.paint.prefix.opacity > 100 || style.paint.body.opacity > 100 {
                 return Err("不透明度请输入 0 到 100 之间的整数。".into());
             }
@@ -697,7 +710,7 @@ mod tests {
         let file = root.join("hearclear.json");
         fs::write(
             &file,
-            r#"{"text_size":200,"subtitle_styles":{"lyrics_size":180,"blocks":{"npc":{"text_size":220},"policeRadio":{"text_size":240,"secondary_text_size":180},"policeStatus":{"text_size":160},"lyrics":{"text_size":190}}}}"#,
+            r#"{"text_size":200,"subtitle_styles":{"lyrics_size":180,"blocks":{"npc":{"text_size":220},"policeRadio":{"text_size":240,"secondary_text_size":180},"policeStatus":{"text_size":160,"heading_text_size":120,"secondary_text_size":90},"lyrics":{"text_size":190}}}}"#,
         )?;
         let settings = Settings::read(&file)?;
         assert_eq!(settings.text_size, 200);
@@ -714,6 +727,22 @@ mod tests {
                 .police_radio
                 .secondary_text_size,
             Some(180)
+        );
+        assert_eq!(
+            settings
+                .subtitle_styles
+                .blocks
+                .police_status
+                .heading_text_size,
+            Some(120)
+        );
+        assert_eq!(
+            settings
+                .subtitle_styles
+                .blocks
+                .police_status
+                .secondary_text_size,
+            Some(90)
         );
         assert_eq!(
             settings.subtitle_styles.blocks.police_status.text_size,

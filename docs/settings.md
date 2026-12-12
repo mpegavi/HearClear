@@ -92,7 +92,18 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 控件 | JSON 键 | 作用 |
 |---|---|---|
 | 警频原文字号 | `blocks.policeRadio.secondary_text_size` | 警频行右侧的时间列 |
-| 警情卡计时字号 | `blocks.policeStatus.secondary_text_size` | 卡片里的段名、时间列 |
+| 警情卡计时字号 | `blocks.policeStatus.secondary_text_size` | 卡片里的年龄列、时间列、特征标签、页码 |
+| 警情卡标题字号 | `blocks.policeStatus.heading_text_size` | 卡片顶部那行总结（`正在追捕 · 3 星`）。空 = 正文 × 8/7 自动排 |
+
+**警情卡上每一处文字都各有入口**：
+
+| 卡片上的位置 | 用哪个设置 |
+|---|---|
+| 顶部总结（标题） | 警情卡标题字号 `heading_text_size`（空则正文 × 8/7） |
+| 段名（外貌 / 衣着 / 载具…） | 警情卡那一行的「前缀字号」`paint.prefix_size`（空则正文 × 3/4） |
+| 正文 | 警情卡那一行的「正文字号」`text_size` |
+| 年龄列、时间列、特征标签、页码 | 警情卡计时字号 `secondary_text_size`（空则正文 × 2/3） |
+| 整张卡一起缩放（旧配置） | `subtitle_styles.police_card_scale` 30–250%，只在没设过正文字号时生效 |
 
 格子里显示的是**继承来的实际值**（例如警情卡显示的是已经乘过旧字段 `police_card_scale` 的像素数）。填一个和它不同的数就变成绝对字号；清空恢复继承。
 

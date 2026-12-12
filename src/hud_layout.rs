@@ -55,6 +55,8 @@ pub struct HudPanel {
     pub font_size: i32,
     pub prefix_size: i32,
     pub secondary_size: i32,
+    /// 警情卡标题的字号；其他区域与正文字号相同。
+    pub heading_size: i32,
     pub letter_spacing: i32,
     pub paint: BlockPaint,
     pub top_inset: Option<i32>,
@@ -187,6 +189,18 @@ impl HudPanel {
                 crate::settings::MIN_FONT_SIZE,
                 crate::settings::MAX_FONT_SIZE,
             );
+        let heading_size = if module == Module::PoliceStatus {
+            block
+                .heading_text_size
+                .map(|size| (f64::from(size) * viewport_scale).round() as i32)
+                .unwrap_or(font_size + font_size / 7)
+        } else {
+            font_size
+        }
+        .clamp(
+            crate::settings::MIN_FONT_SIZE,
+            crate::settings::MAX_FONT_SIZE,
+        );
         let [mut x, mut y, mut panel_width, mut panel_height] = if let Some(target) = imported {
             [target.x, target.y, target.width, target.height].map(|value| value.round() as i32)
         } else {
@@ -343,6 +357,7 @@ impl HudPanel {
             font_size,
             prefix_size,
             secondary_size,
+            heading_size,
             letter_spacing: (f64::from(block.letter_spacing) * height_scale).round() as i32,
             paint: block.paint,
             top_inset,
@@ -429,6 +444,28 @@ mod tests {
             assert!(card.bounds[0] + card.bounds[2] <= width);
             assert!(card.bounds[1] + card.bounds[3] <= height);
         }
+    }
+
+    #[test]
+    fn the_police_card_heading_has_its_own_size() {
+        // 卡片上每一处字都有入口：标题不再只能跟着正文按 8/7 走。
+        let mut settings = Settings::default();
+        settings.subtitle_styles.blocks.police_status.text_size = Some(40);
+        let panel = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
+        assert_eq!(panel.heading_size, 40 + 40 / 7);
+
+        settings
+            .subtitle_styles
+            .blocks
+            .police_status
+            .heading_text_size = Some(90);
+        let panel = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
+        assert_eq!(panel.heading_size, 90);
+
+        // 其他区域没有卡片标题，填了也不生效。
+        settings.subtitle_styles.blocks.dialogue.heading_text_size = Some(70);
+        let dialogue = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, None);
+        assert_eq!(dialogue.heading_size, dialogue.font_size);
     }
 
     #[test]

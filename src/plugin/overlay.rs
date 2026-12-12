@@ -2060,7 +2060,8 @@ impl CardLayout {
         let gap = (font / 4).max(3);
         let line_gap = (gap / 2).max(2);
         let content_width = (width - 2 * padding).max(1);
-        let label_size = style.prefix_size.min((content_width / 5).max(1));
+        // 段名字号用「前缀字号」，只按卡片宽度收一收，免得撑破缩进列。
+        let label_size = style.prefix_size.min((content_width / 2).max(1));
         let age_size = style.secondary_size;
         let age_width = surface.text_width(&encode("99 分钟以上"), age_size, false) + gap;
         let age_column = |minimum: i32| {
@@ -2070,7 +2071,9 @@ impl CardLayout {
                 0
             }
         };
-        let title_size = (font + font / 7).min((content_width / 5).max(1));
+        // 标题跟着 `heading_size` 走（没填时由正文字号推出），不再自己封顶：
+        // 放不下就折行，字号是用户说了算。
+        let title_size = style.heading_size.min(content_width.max(font)).max(1);
         let title = if style.paint.body.opacity == 0 {
             ""
         } else {
