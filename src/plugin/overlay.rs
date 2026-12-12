@@ -2607,6 +2607,7 @@ impl PreviewPainter {
             panel.font_size = scale(panel.font_size).max(1);
             panel.prefix_size = scale(panel.prefix_size).max(1);
             panel.secondary_size = scale(panel.secondary_size).max(1);
+            panel.heading_size = scale(panel.heading_size).max(1);
             panel.letter_spacing = scale(panel.letter_spacing);
             panel.top_inset = panel.top_inset.map(scale);
             panel.set_preview_height(height);

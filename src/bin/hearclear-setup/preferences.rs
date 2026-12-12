@@ -52,7 +52,6 @@ pub(super) struct Preferences {
     show_subtitles: HWND,
     display: HWND,
     language: HWND,
-    text_size: HWND,
     bottom_margin: f64,
     use_layout: HWND,
     layout_file: HWND,
@@ -91,9 +90,10 @@ impl Preferences {
             &["中文优先", "仅显示原文", "中英双语"],
             display_index(settings.display),
         )?;
-        form.label([35, 138, 113, 22], "默认字号")?;
-        let text_size = form.edit([164, 134, 80, 24], &settings.text_size.to_string())?;
-        form.label([255, 138, 255, 22], "6–1000 px，没单独设过的区域都用它")?;
+        form.label(
+            [35, 138, 490, 22],
+            "字号请在「配色与字号」页按区域设置（五个区域可以各不相同）。",
+        )?;
 
         form.label([35, 215, 113, 22], "数据库语言")?;
         let language = form.combo(
@@ -137,7 +137,6 @@ impl Preferences {
             show_subtitles,
             display,
             language,
-            text_size,
             bottom_margin: settings.bottom_margin,
             use_layout,
             layout_file,
@@ -182,10 +181,6 @@ impl Preferences {
             "zh-Hans"
         }
         .into();
-        settings.text_size = entered(self.text_size)
-            .trim()
-            .parse()
-            .map_err(|_| format!("字号请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。"))?;
         settings.settings_hotkey = read_hotkey(self.settings_hotkey, "打开设置快捷键")?;
         settings.toggle_hotkey = read_hotkey(self.toggle_hotkey, "切换字幕快捷键")?;
         if settings.use_custom_layout && settings.hud_layout_file.is_some() {
@@ -252,9 +247,7 @@ impl Preferences {
             set_text(self.layout_hint, "位置可以在「位置预览」中调整。");
             false
         };
-        unsafe {
-            EnableWindow(self.text_size, i32::from(!active));
-        }
+        unsafe {}
     }
 
     pub fn preview_settings(
@@ -265,11 +258,6 @@ impl Preferences {
         let mut settings = self.layout_settings();
         settings.subtitle_styles = styles;
         settings.display = self.display_mode();
-        if let Ok(size) = entered(self.text_size).trim().parse::<i32>() {
-            if (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size) {
-                settings.text_size = size;
-            }
-        }
         let layout = settings
             .use_custom_layout
             .then(|| settings.load_hud_layout(directory).ok().flatten())
@@ -797,7 +785,7 @@ impl AppearancePage {
         )?;
         form.label(
             [34, 498, 493, 26],
-            "清空颜色或字号可恢复默认。不透明度 0–100%。",
+            "清空颜色或字号＝回到内置默认（正文字号 36 px、按区域比例派生）。不透明度 0–100%。",
         )?;
         let mut page = Self {
             controls: form.controls,
@@ -1234,30 +1222,6 @@ fn entered(control: HWND) -> String {
     String::from_utf16_lossy(&buffer[..written])
 }
 
-/// 选一个程序更新包（CI 打出来的 `HearClear-vX-windows-x64.zip`）。
-pub(super) fn select_update_package(owner: HWND) -> Result<Option<PathBuf>> {
-    let mut file = [0u16; 32_768];
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
-        lpstrFilter: w!("HearClear 更新包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0"),
-        lpstrFile: file.as_mut_ptr(),
-        nMaxFile: file.len() as u32,
-        lpstrTitle: w!("选择 HearClear 更新包"),
-        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        ..unsafe { zeroed() }
-    };
-    if unsafe { GetOpenFileNameW(&mut dialog) } != 0 {
-        return Ok(Some(path_from_buffer(&file)));
-    }
-    let error = unsafe { CommDlgExtendedError() };
-    if error == 0 {
-        Ok(None)
-    } else {
-        Err(format!("无法打开文件选择窗口（{error:#x}）。").into())
-    }
-}
-
 fn select_layout(owner: HWND) -> Result<Option<PathBuf>> {
     let mut file = [0u16; 32_768];
     let mut dialog = OPENFILENAMEW {
@@ -1451,7 +1415,6 @@ mod tests {
                 SendMessageW(form.display, CB_SETCURSEL, 2, 0);
                 SendMessageW(form.language, CB_SETCURSEL, 1, 0);
             }
-            set_text(form.text_size, "36");
             set_text(form.resource_dir, "字幕库");
             set_text(form.settings_hotkey, "");
             set_text(form.toggle_hotkey, "shift + ctrl + f23");
@@ -1484,16 +1447,6 @@ mod tests {
                 .is_err());
             set_text(form.settings_hotkey, "");
 
-            set_text(form.text_size, "3");
-            assert!(form
-                .apply(
-                    &directory,
-                    Channels::default(),
-                    Settings::default().channel_hotkeys(),
-                    false,
-                    SubtitleStyles::default()
-                )
-                .is_err());
             assert_eq!(Settings::read(&directory.join("hearclear.json"))?, saved);
             Ok(())
         })();
