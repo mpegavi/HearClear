@@ -56,15 +56,29 @@ cargo test     # 4 个
 | 字体与同步 | `blocks.<区域>.font_family` / `.letter_spacing`、`<通道>.offset_ms`、`lyrics_mode` |
 | 配色与字号 | `blocks.<区域>.paint.*`、`.text_size`、`.secondary_text_size`、`.heading_text_size`、`.fit_text` |
 | 警频与警情 | `police_display`、`police_feed`、`police_recent_lines`、`police_idle_seconds`、`police_card_scale` |
-| 资源下载 | 只读（扫目录），安装与下载仍在 `hearclear-setup` |
-| 关于 | 只读 + 检查更新 |
+| 资源下载 | 读上游目录、装四库、应用增量包（与安装器同一套 `hearclear::install`） |
+| 关于 | 只读 + 检查更新 + 下载更新包并自替换 |
+
+## 功能是完整的
+
+装资源、应用增量包、检查并安装新版本，这三件事和 `hearclear-setup.exe` 用的是同一份代码：
+
+| 事 | 落在哪 |
+| --- | --- |
+| 读上游目录 | `hearclear::release_catalog::check_catalog`（走发布页，不吃 API 配额） |
+| 下载 / 校验 / 解包 / 重建索引 | `hearclear::install::fetch` |
+| 应用增量更新包 | `hearclear::install::fetch_upgrade`（校验底库版本，装完写 `.applied`） |
+| 检查新版本 / 下载更新包 | `hearclear::app_update::{check, check_and_prepare}` |
+| 替换自己 | `resources::update_script` 生成的 `apply-hearclear-update.cmd`，退出本进程后执行 |
+
+界面侧只有一个信箱（`src/jobs.rs`）：工作线程往里写字，页面每 250 ms 取一次，所以下载 2 GB 的时候窗口不会卡。
 
 ## 还没做的
 
-- **下载 / 安装字幕库**不在这里：要解 zip、校验 SHA-256、重建索引、留旧目录回滚，那套逻辑在 `hearclear-setup` 里，搬进来只会把设置窗口变成一个安装器。想并进来的话，下一步是把 `release_catalog` 的 `Catalog` 接上，只读展示「有新版本」并调起安装器。
 - **字体下拉**目前是文本框（填字体名），没做系统字体枚举 —— 枚举要 `EnumFontFamiliesExW`，是 Windows-only 的一段代码，等界面确定要用了再补。
 - **热键录入**是文本框（`Ctrl+Shift+F10` 这种写法），没做「按下即记录」的键盘捕获。
 - 拖动只移动位置，不支持拖右下角改尺寸（尺寸可以在配色页/配置里填）。
+- 非 Windows 平台上「资源下载 / 更新」只做展示，点了会明说只有 Windows 版能装。
 
 ## 目录
 
@@ -72,6 +86,7 @@ cargo test     # 4 个
 apps/settings/
   Cargo.toml        # 独立 crate，不并入 hearclear 构建
   src/main.rs       # 状态 + 八个页面 + 四个通用控件
+  src/jobs.rs       # 后台线程到界面的信箱
   src/ui.css        # 在 design/hearclear-settings 的 tokens.css/app.css 之上补运行时类
 ```
 
