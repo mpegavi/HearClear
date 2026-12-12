@@ -669,12 +669,14 @@ fn unpack_upgrade(archive: &Path, dest: &Path, cancel: &AtomicBool) -> Result<()
 
 /// 替换脚本：等 `HearClear-Setup.exe` 退出后覆盖文件、重启、清理自己。
 ///
+/// 文件被游戏占着时会重试三十次；实在盖不上就留一个 `update-failed.txt`。
+///
 /// 单列出来是为了能在非 Windows 上测——里面全是 cmd 语法，写错一次就得等
 /// 一次 Windows 构建才发现。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn update_script(stage: &Path, exe_dir: &Path) -> String {
     format!(
-        "@echo off\r\nsetlocal\r\nset /a tries=0\r\n:wait\r\ntasklist /FI \"IMAGENAME eq HearClear-Setup.exe\" 2>nul | find /I \"HearClear-Setup.exe\" >nul\r\nif errorlevel 1 goto apply\r\nset /a tries+=1\r\nif %tries% GEQ 600 goto giveup\r\ntimeout /t 1 /nobreak >nul\r\ngoto wait\r\n:apply\r\nxcopy /Y /E /I \"{stage}\\*\" \"{exe}\" >nul\r\nstart \"\" \"{exe}\\HearClear-Setup.exe\"\r\nrmdir /S /Q \"{stage}\"\r\ndel \"%~f0\"\r\n:giveup\r\ndel \"%~f0\"\r\n",
+        "@echo off\r\nsetlocal\r\nset /a tries=0\r\n:wait\r\ntasklist /FI \"IMAGENAME eq HearClear-Setup.exe\" 2>nul | find /I \"HearClear-Setup.exe\" >nul\r\nif errorlevel 1 goto apply\r\nset /a tries+=1\r\nif %tries% GEQ 600 goto giveup\r\ntimeout /t 1 /nobreak >nul\r\ngoto wait\r\n:apply\r\nset /a copies=0\r\n:copy\r\nxcopy /Y /E /I \"{stage}\\*\" \"{exe}\" >nul 2>&1\r\nif not errorlevel 1 goto done\r\nset /a copies+=1\r\nif %copies% GEQ 30 goto failed\r\ntimeout /t 2 /nobreak >nul\r\ngoto copy\r\n:failed\r\necho failed > \"{exe}\\update-failed.txt\"\r\ngoto done\r\n:done\r\nrmdir /S /Q \"{stage}\"\r\nstart \"\" \"{exe}\\HearClear-Setup.exe\"\r\ndel \"%~f0\"\r\n:giveup\r\ndel \"%~f0\"\r\n",
         stage = stage.display(),
         exe = exe_dir.display()
     )
@@ -1283,6 +1285,18 @@ mod tests {
             "要重启"
         );
         assert!(script.contains("del \"%~f0\""), "跑完删自己");
+        assert!(
+            script.contains("if %copies% GEQ 30 goto failed"),
+            "文件被占着时要重试：{script}"
+        );
+        assert!(
+            script.contains("update-failed.txt"),
+            "实在盖不上要留个记号：{script}"
+        );
+        assert!(
+            script.contains("if not errorlevel 1 goto done"),
+            "覆盖成功才收工：{script}"
+        );
     }
 
     /// 标记文件里放的就是那个版本号。

@@ -3,8 +3,8 @@ use hearclear::{
     hotkey::{Hotkey, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
     radio::Channel,
-    BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceDisplay, PoliceFeedMode,
-    Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
+    settings_layout, BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceDisplay,
+    PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
     DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
     MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_FONT_SIZE, POLICE_IDLE_SECONDS_RANGE,
 };
@@ -84,7 +84,10 @@ impl Preferences {
             settings.show_subtitles,
         )?;
 
-        form.label([34, 107, 113, 22], "显示方式")?;
+        form.label(
+            [34, settings_layout::combo_label_y(103), 113, 22],
+            "显示方式",
+        )?;
         let display = form.combo(
             [163, 103, 362, 110],
             &["中文优先", "仅显示原文", "中英双语"],
@@ -95,13 +98,19 @@ impl Preferences {
             "字号请在「配色与字号」页按区域设置（五个区域可以各不相同）。",
         )?;
 
-        form.label([34, 215, 113, 22], "数据库语言")?;
+        form.label(
+            [34, settings_layout::combo_label_y(211), 113, 22],
+            "数据库语言",
+        )?;
         let language = form.combo(
             [163, 211, 362, 100],
             &["简体中文", "繁體中文"],
             usize::from(settings.language == "zh-Hant"),
         )?;
-        form.label([34, 246, 113, 22], "GameSub 目录")?;
+        form.label(
+            [34, settings_layout::field_label_y(242), 113, 22],
+            "GameSub 目录",
+        )?;
         let resource_dir = form.edit(
             [163, 242, 271, 24],
             &settings.resource_dir.to_string_lossy(),
@@ -123,9 +132,15 @@ impl Preferences {
         form.button([445, 290, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
         let layout_hint = form.label([34, 320, 487, 28], "")?;
 
-        form.label([34, 394, 122, 22], "打开设置")?;
+        form.label(
+            [34, settings_layout::field_label_y(390), 122, 22],
+            "打开设置",
+        )?;
         let settings_hotkey = form.hotkey([163, 390, 134, 24], settings.settings_hotkey)?;
-        form.label([319, 394, 75, 22], "切换字幕")?;
+        form.label(
+            [319, settings_layout::field_label_y(390), 75, 22],
+            "切换字幕",
+        )?;
         let toggle_hotkey = form.hotkey([400, 390, 126, 24], settings.toggle_hotkey)?;
         form.label(
             [34, 426, 490, 22],
@@ -407,7 +422,15 @@ impl StylesPage {
         for (i, block) in Module::ALL.into_iter().enumerate() {
             let style = styles.blocks.get(block);
             let y = 106 + i as i32 * 33;
-            form.label([34, y + 4, 86, 24], names[i])?;
+            form.label(
+                [
+                    34,
+                    settings_layout::field_label_y(y),
+                    86,
+                    settings_layout::LABEL_HEIGHT,
+                ],
+                names[i],
+            )?;
             fonts[i] = form.font_combo(
                 [126, y, 140, 235],
                 style.font_family.as_deref(),
@@ -438,7 +461,15 @@ impl StylesPage {
             "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。",
         )?;
 
-        form.label([34, 365, 92, 24], "歌词样式")?;
+        form.label(
+            [
+                34,
+                settings_layout::combo_label_y(361),
+                92,
+                settings_layout::LABEL_HEIGHT,
+            ],
+            "歌词样式",
+        )?;
         let lyrics_mode = form.combo(
             [126, 361, 401, 96],
             &["QQ 式滚动歌词", "单行歌词"],
@@ -567,7 +598,10 @@ impl PolicePage {
             controls: Vec::new(),
         };
         form.group([20, 54, 521, 80], "显示内容")?;
-        form.label([34, 90, 122, 22], "警频模式")?;
+        form.label(
+            [34, settings_layout::combo_label_y(86), 122, 22],
+            "警频模式",
+        )?;
         let display = form.combo(
             [163, 86, 362, 106],
             &["只显示语音播报", "语音播报＋警情卡", "只显示警情卡"],
@@ -579,30 +613,45 @@ impl PolicePage {
         )?;
 
         form.group([20, 149, 521, 136], "警频对话")?;
-        form.label([34, 185, 122, 22], "显示条数")?;
+        form.label(
+            [34, settings_layout::combo_label_y(181), 122, 22],
+            "显示条数",
+        )?;
         let feed = form.combo(
             [163, 181, 362, 100],
             &["单条（最新通报）", "多条（从底部滑入）"],
             usize::from(styles.police_feed == PoliceFeedMode::Recent),
         )?;
-        form.label([34, 223, 122, 22], "多条最多保留")?;
+        form.label(
+            [34, settings_layout::field_label_y(219), 122, 22],
+            "多条最多保留",
+        )?;
         let recent_lines = form.edit(
             [163, 219, 66, 24],
             &styles.recent_police_lines().to_string(),
         )?;
-        form.label([244, 223, 250, 22], "条（2–12）")?;
+        form.label(
+            [244, settings_layout::field_label_y(219), 250, 22],
+            "条（2–12）",
+        )?;
         form.label(
             [34, 252, 493, 22],
             "画面上实际显示的条数也取决于预览区域的高度。",
         )?;
 
         form.group([20, 300, 521, 126], "警情卡")?;
-        form.label([34, 336, 122, 22], "翻页时长")?;
+        form.label(
+            [34, settings_layout::field_label_y(332), 122, 22],
+            "翻页时长",
+        )?;
         let idle_seconds = form.edit(
             [163, 332, 66, 24],
             &styles.police_idle_seconds().to_string(),
         )?;
-        form.label([244, 336, 250, 22], "秒（10–90）")?;
+        form.label(
+            [244, settings_layout::field_label_y(332), 250, 22],
+            "秒（10–90）",
+        )?;
         form.label(
             [34, 368, 493, 44],
             "卡片内容多于一页时按这个节奏自动翻页（上限 18 秒）。\n\
@@ -737,7 +786,15 @@ impl AppearancePage {
         let mut rows = [[0; 6]; Module::ALL.len()];
         for (i, row) in rows.iter_mut().take(3).enumerate() {
             let y = 112 + i as i32 * 30;
-            form.label([34, y + 4, 70, 22], ["电台", "音乐", "路人对白"][i])?;
+            form.label(
+                [
+                    34,
+                    settings_layout::field_label_y(y),
+                    70,
+                    settings_layout::LABEL_HEIGHT,
+                ],
+                ["电台", "音乐", "路人对白"][i],
+            )?;
             for (field, [x, width]) in row.iter_mut().zip(columns) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
@@ -751,7 +808,15 @@ impl AppearancePage {
         let mut secondary = [0; 2];
         for (offset, area) in [3usize, 4].into_iter().enumerate() {
             let y = 236 + offset as i32 * 64;
-            form.label([34, y + 4, 70, 22], ["警频播报", "警情卡"][offset])?;
+            form.label(
+                [
+                    34,
+                    settings_layout::field_label_y(y),
+                    70,
+                    settings_layout::LABEL_HEIGHT,
+                ],
+                ["警频播报", "警情卡"][offset],
+            )?;
             for (field, [x, width]) in rows[area].iter_mut().zip(columns) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
@@ -762,10 +827,26 @@ impl AppearancePage {
             } else {
                 "计时小字字号"
             };
-            form.label([34, y + 30, 130, 22], label)?;
+            form.label(
+                [
+                    34,
+                    settings_layout::field_label_y(y + 26),
+                    130,
+                    settings_layout::LABEL_HEIGHT,
+                ],
+                label,
+            )?;
             secondary[offset] = form.edit([168, y + 26, 60, 24], "")?;
         }
-        form.label([236, 330, 136, 22], "卡片标题字号")?;
+        form.label(
+            [
+                236,
+                settings_layout::field_label_y(326),
+                136,
+                settings_layout::LABEL_HEIGHT,
+            ],
+            "卡片标题字号",
+        )?;
         let heading = form.edit([376, 326, 60, 24], "")?;
         form.label(
             [236, 358, 305, 44],

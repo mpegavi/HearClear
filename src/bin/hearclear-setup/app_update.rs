@@ -1,9 +1,11 @@
 //! 自动检查程序新版本：读公开更新源里的 `version.json`，比版本号、下载、展开。
 
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use hearclear::release_feed::{self, Manifest};
 use sha2::{Digest, Sha256};
@@ -23,8 +25,21 @@ pub const MANIFESTS: &[&str] = &[
 pub const MANIFEST_URL: &str = MANIFESTS[0];
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
+/// 跑 curl 但不弹控制台窗口。
+///
+/// 用系统目录里的 curl.exe，避开 PATH 里被塞进来的同名程序；
+/// `CREATE_NO_WINDOW` 让它安安静静地跑，设置窗口旁边不会再多出 DOS 窗口。
+fn curl_command() -> Command {
+    let mut command = match resources::system_curl() {
+        Ok(path) => Command::new(path),
+        Err(_) => Command::new("curl"),
+    };
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 fn curl_text(url: &str) -> Result<String, String> {
-    let output = Command::new("curl")
+    let output = curl_command()
         .args([
             "--disable",
             "--fail",
@@ -124,7 +139,7 @@ pub fn download(
     let mut fetched = false;
     for url in &urls {
         status(format!("正在下载 v{}…", manifest.version));
-        let status_line = Command::new("curl")
+        let status_line = curl_command()
             .args([
                 "--disable",
                 "--fail",

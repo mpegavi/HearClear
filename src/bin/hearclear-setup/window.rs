@@ -15,7 +15,9 @@ use hearclear::{
 use std::{
     cell::RefCell,
     mem::{size_of, zeroed},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
+    process::Command,
     ptr::null,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -31,7 +33,7 @@ use windows_sys::{
         Graphics::Gdi::{
             GetMonitorInfoW, MonitorFromWindow, COLOR_WINDOW, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::CREATE_NO_WINDOW},
         UI::{
             Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE},
             Shell::ShellExecuteW,
@@ -78,6 +80,12 @@ enum Update {
 struct Job {
     updates: mpsc::Receiver<Update>,
     cancel: Arc<AtomicBool>,
+}
+
+/// 「检查新版本」跑在后台线程里，消息走这里回主线程。
+enum AppUpdate {
+    Status(String),
+    Done(std::result::Result<String, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,6 +155,9 @@ struct SetupWindow {
     download: HWND,
     close: HWND,
     job: Option<Job>,
+    update_lookup: Option<mpsc::Receiver<AppUpdate>>,
+    /// 更新已备好：等当前下载收尾后就退出窗口。
+    exit_when_idle: bool,
 }
 
 pub fn open() -> Result<()> {
@@ -511,6 +522,8 @@ impl SetupWindow {
             download,
             close,
             job: None,
+            update_lookup: None,
+            exit_when_idle: false,
         };
         state.show_page(Page::Preferences);
         Ok(state)
@@ -616,22 +629,75 @@ impl SetupWindow {
     }
 
     /// 「关于」页的「检查新版本」：读公开更新源，有新版本就下载、展开、起替换脚本。
+    ///
+    /// 下载在后台线程里跑，界面不会卡住；结果由 `poll_app_update` 取回来。
     fn check_app_update(&mut self) {
+        if self.update_lookup.is_some() {
+            return;
+        }
         let status = self.about_controls[5];
         let Some(exe_dir) = exe_dir() else {
             set_text(status, "找不到程序所在目录。");
             return;
         };
         set_text(status, "正在检查新版本…");
+        let (sender, receiver) = mpsc::channel();
         let cancel = AtomicBool::new(false);
-        match app_update::check_and_prepare(&exe_dir, &cancel, &|line| set_text(status, &line)) {
-            Ok(version) if version.is_empty() => set_text(
+        match thread::Builder::new()
+            .name("HearClear app update".into())
+            .spawn(move || {
+                let result = app_update::check_and_prepare(&exe_dir, &cancel, &|line| {
+                    let _ = sender.send(AppUpdate::Status(line));
+                });
+                let _ = sender.send(AppUpdate::Done(result.map_err(|error| error.to_string())));
+            }) {
+            Ok(_) => self.update_lookup = Some(receiver),
+            Err(error) => set_text(status, &format!("无法检查新版本：{error}")),
+        }
+    }
+
+    /// 取回后台的更新结果；备好了就存盘、退出、让脚本覆盖文件后重启。
+    fn poll_app_update(&mut self) {
+        let Some(receiver) = &self.update_lookup else {
+            return;
+        };
+        let status = self.about_controls[5];
+        let mut done: Option<std::result::Result<String, String>> = None;
+        loop {
+            match receiver.try_recv() {
+                Ok(AppUpdate::Status(line)) => {
+                    set_text(status, &line);
+                    continue;
+                }
+                Ok(AppUpdate::Done(result)) => {
+                    done = Some(result);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.update_lookup = None;
+        match done {
+            Some(Ok(version)) if version.is_empty() => set_text(
                 status,
                 &format!("已经是最新版本（{}）。", app_update::CURRENT),
             ),
-            Ok(version) => launch_replace(&exe_dir, status, &format!("已准备好 v{version}。")),
-            Err(error) => set_text(status, &format!("{error}")),
+            Some(Ok(version)) => self.install_app_update(&version),
+            Some(Err(error)) => set_text(status, &error),
+            None => set_text(status, "版本检查意外退出，可以再点一次。"),
         }
+    }
+
+    /// 更新包已经备好：先把设置存盘，再关掉程序，替换脚本接手覆盖并重启。
+    fn install_app_update(&mut self, version: &str) {
+        let Some(exe_dir) = exe_dir() else {
+            set_text(self.about_controls[5], "找不到程序所在目录。");
+            return;
+        };
+        self.save();
+        let note = format!("v{version} 已下载完成，正在关闭程序并安装…");
+        launch_replace(&exe_dir, self.hwnd, self.about_controls[5], &note);
     }
 
     fn resize_position_page(&mut self, expanded: bool) {
@@ -1240,6 +1306,11 @@ impl SetupWindow {
             let cancelled = job.cancel.load(Ordering::Relaxed);
             self.job = None;
             self.set_busy(false);
+            if self.exit_when_idle {
+                self.exit_when_idle = false;
+                unsafe { DestroyWindow(owner) };
+                return;
+            }
             match result {
                 Ok(message) => set_text(self.status, &message),
                 Err(error) if cancelled => set_text(self.status, &error.to_string()),
@@ -1284,9 +1355,11 @@ impl SetupWindow {
         }
     }
 
-    fn close(&self, hwnd: HWND) {
+    fn close(&mut self, hwnd: HWND) {
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
+            // 更新已经备好时，下载一停就退出，好让替换脚本接手。
+            self.exit_when_idle = true;
             set_text(self.status, "正在取消下载…");
         } else {
             unsafe { DestroyWindow(hwnd) };
@@ -1406,6 +1479,7 @@ unsafe extern "system" fn window_proc(
                 WM_TIMER => {
                     state.poll(hwnd);
                     state.poll_catalog();
+                    state.poll_app_update();
                     if state.page == Page::Channels && Instant::now() >= state.next_status {
                         state.refresh_channels();
                     }
@@ -1490,10 +1564,15 @@ fn exe_dir() -> Option<PathBuf> {
 }
 
 /// 起替换脚本并提示用户关窗口。
-fn launch_replace(dir: &Path, status: HWND, note: &str) {
-    let _ = std::process::Command::new("cmd")
+fn launch_replace(dir: &Path, hwnd: HWND, status: HWND, note: &str) {
+    // 替换脚本没有控制台窗口：它等本进程退出后再覆盖文件并重启程序。
+    let mut command = Command::new("cmd");
+    command
         .current_dir(dir)
         .args(["/C", "start", "", "apply-hearclear-update.cmd"])
-        .spawn();
-    set_text(status, &format!("{note}关闭本窗口后会自动替换并重新启动。"));
+        .creation_flags(CREATE_NO_WINDOW);
+    let _ = command.spawn();
+    set_text(status, &format!("{note}"));
+    // 关掉设置窗口 → 进程退出 → 脚本接手覆盖文件并重新启动程序。
+    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
 }

@@ -24,6 +24,7 @@ mod police_status;
 mod police_waveform;
 mod rolling_votes;
 mod settings;
+pub mod settings_layout;
 mod spectral;
 mod sqlite;
 mod stream_extract;
