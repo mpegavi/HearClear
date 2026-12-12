@@ -58,3 +58,187 @@
 }
 .color-dot::-webkit-color-swatch-wrapper { padding: 2px; }
 .color-dot::-webkit-color-swatch { border: 0; border-radius: 2px; }
+
+/* ───────── 视觉打磨：让表单看起来像一件产品，而不是一排输入框 ───────── */
+/* 排版节奏：标题更大更紧，说明更淡，卡片标题走等宽小字 */
+.pane-head { padding: 26px 32px 18px; border-bottom: 1px solid var(--border); }
+.pane-head h1 { font-size: 26px; letter-spacing: -.028em; line-height: 1.15; }
+.pane-head p { margin-top: 6px; font-size: 13px; color: var(--fg-muted); max-width: 60ch; }
+.pane-body { padding: 22px 32px 28px; gap: 18px; }
+.pane-foot { padding: 14px 32px; background: var(--bg-elevated); }
+
+.card {
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 0 rgba(255,255,255,.02) inset;
+}
+.card-head {
+  padding: 13px 20px;
+  border-bottom: 1px solid var(--border);
+  gap: 10px;
+}
+.card-title {
+  font: 500 11px/1 var(--font-mono);
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.card-title::before {
+  content: "";
+  width: 6px; height: 6px;
+  border-radius: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(249,115,22,.12);
+}
+.card-body { padding: 6px 20px 14px; }
+.card-note { padding: 2px 20px 14px; color: var(--fg-subtle); font-size: 12px; line-height: 1.6; }
+
+/* 设置项：标签一列、控件一列，控件不再拉满整行 */
+.field {
+  grid-template-columns: 176px minmax(0, 1fr);
+  align-items: center;
+  min-height: 42px;
+  padding: 7px 0;
+  row-gap: 3px;
+}
+/* 说明文字挂在控件下面，不和标签抢左边那一条 */
+.field > .unit {
+  grid-column: 2;
+  grid-row: 2;
+  color: var(--fg-subtle);
+  font-size: 12px;
+  line-height: 1.55;
+  max-width: 440px;
+}
+.field + .field { border-top: 1px solid rgba(42,37,34,.55); }
+.field > .label {
+  font: 500 11px/1.2 var(--font-mono);
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--fg-subtle);
+}
+.field .input, .field .select { max-width: 440px; }
+
+.input, .select {
+  height: 34px;
+  border-radius: 8px;
+  background: var(--surface);
+  border-color: var(--border);
+  font-variant-numeric: tabular-nums;
+  transition: border-color .12s ease, box-shadow .12s ease, background .12s ease;
+}
+.input:hover, .select:hover { border-color: var(--border-strong); }
+.input:focus, .select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(249,115,22,.16);
+  outline: none;
+}
+
+.btn { height: 32px; border-radius: 8px; padding: 0 14px; font-size: 12.5px; font-weight: 500; }
+.btn-primary { box-shadow: 0 1px 0 rgba(255,255,255,.14) inset, 0 2px 8px rgba(249,115,22,.20); }
+.badge { height: 22px; padding: 0 9px; font: 500 11px/22px var(--font-mono); letter-spacing: .04em; }
+
+/* 侧栏：更像导航而不是清单 */
+.rail { width: 232px; padding: 10px 10px 18px; }
+.rail-section {
+  font: 500 10px/1 var(--font-mono);
+  letter-spacing: .16em;
+  padding: 16px 10px 8px;
+  color: var(--fg-subtle);
+}
+.nav-item {
+  height: 34px;
+  border-radius: 8px;
+  padding: 0 10px;
+  gap: 9px;
+  font-size: 13px;
+  transition: background .12s ease, color .12s ease;
+}
+.nav-item:hover { background: var(--surface); color: var(--fg); }
+.nav-item.is-active { box-shadow: inset 2px 0 0 var(--accent); }
+
+/* 表头与行：等宽小字表头 + 悬停高亮 + 数字对齐 */
+.th { font-size: 10px; letter-spacing: .12em; min-height: 30px; }
+.tr { min-height: 42px; border-radius: 6px; padding: 0 6px; }
+.tr:not(.th):hover { background: var(--surface); }
+.mono, .input-num { font-variant-numeric: tabular-nums; }
+
+/* 细滚动条 */
+.pane-body::-webkit-scrollbar, .rail::-webkit-scrollbar { width: 10px; }
+.pane-body::-webkit-scrollbar-thumb, .rail::-webkit-scrollbar-thumb {
+  background: var(--surface-hover);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: var(--radius-pill);
+}
+.pane-body::-webkit-scrollbar-thumb:hover { background: var(--border-strong); background-clip: padding-box; }
+::selection { background: rgba(249,115,22,.28); }
+
+/* 页头一点点暖光，和 accent 呼应，别让上半屏死黑 */
+.pane-head { position: relative; overflow: hidden; }
+.pane-head::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(620px 140px at 10% 0%, rgba(249,115,22,.10), transparent 72%);
+  pointer-events: none;
+}
+.pane-head h1, .pane-head p { position: relative; }
+
+/* 数字框在标记里只写了 input-num，得把输入框的皮一起给它 */
+.card input:not([type="color"]), .card select {
+  height: 30px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  padding: 0 8px;
+  outline: none;
+  transition: border-color .12s ease, box-shadow .12s ease;
+}
+.card input:not([type="color"]):hover, .card select:hover { border-color: var(--border-strong); }
+.card input:not([type="color"]):focus, .card select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(249,115,22,.16);
+}
+.input-num { width: 84px; text-align: right; }
+.color-dot {
+  width: 26px; height: 22px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+.color-dot, input[type="color"] {
+  width: 28px !important;
+  min-width: 28px;
+  height: 22px !important;
+  flex: 0 0 28px;
+  padding: 0 !important;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 4px; }
+
+/* 表格里的数字框不要被网格拉宽 */
+.tr .input, .tr .input-num { justify-self: start; width: 76px; }
+.tr .inline { gap: 10px; }
+.cols-fonts .input, .cols-fonts .select { width: 100%; max-width: 150px; }
+.cols-channels .input { width: 100%; max-width: 190px; }
+.cols-libs .input { width: 100%; }
+
+/* 配色表：正文那格要塞色块 + 字号，给它两倍宽 */
+.cols-colors { grid-template-columns: minmax(120px, 1fr) 132px 200px 96px 96px; }
+.cols-colors .inline { gap: 10px; }
