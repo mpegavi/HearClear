@@ -29,8 +29,8 @@ use windows_sys::{
                 CHOOSECOLORW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
             Input::KeyboardAndMouse::{
-                EnableWindow, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN,
-                VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB,
+                GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
+                VK_SHIFT, VK_TAB,
             },
             Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS},
             WindowsAndMessaging::*,
@@ -219,35 +219,24 @@ impl Preferences {
 
     pub fn refresh_layout(&self, directory: &Path) {
         let settings = self.layout_settings();
-        let active = if settings.use_custom_layout {
+        if settings.use_custom_layout {
             match settings.load_hud_layout(directory) {
-                Ok(Some(_)) => {
-                    set_text(
-                        self.layout_hint,
-                        "已导入 HUD 布局。拖过的位置、缩放和换行宽度优先于布局文件。",
-                    );
-                    true
-                }
-                Ok(None) => {
-                    set_text(
-                        self.layout_hint,
-                        "未找到 HUD 布局文件，使用预设字号和位置。",
-                    );
-                    false
-                }
-                Err(_) => {
-                    set_text(
-                        self.layout_hint,
-                        "布局文件无法读取。请选择有效的 HUD 布局，或关闭自定义布局。",
-                    );
-                    false
-                }
+                Ok(Some(_)) => set_text(
+                    self.layout_hint,
+                    "已导入 HUD 布局。拖过的位置、缩放和换行宽度优先于布局文件。",
+                ),
+                Ok(None) => set_text(
+                    self.layout_hint,
+                    "未找到 HUD 布局文件，使用预设字号和位置。",
+                ),
+                Err(_) => set_text(
+                    self.layout_hint,
+                    "布局文件无法读取。请选择有效的 HUD 布局，或关闭自定义布局。",
+                ),
             }
         } else {
             set_text(self.layout_hint, "位置可以在「位置预览」中调整。");
-            false
-        };
-        unsafe {}
+        }
     }
 
     pub fn preview_settings(

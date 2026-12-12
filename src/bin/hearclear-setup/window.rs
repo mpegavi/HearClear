@@ -54,9 +54,9 @@ const POSITION_TAB: usize = 107;
 const RESET_POSITIONS: usize = 108;
 const APPEARANCE_TAB: usize = 109;
 const POLICE_TAB: usize = 110;
-/// 「关于」页（105 是这一组里唯一空着的编号）。
-const ABOUT_TAB: usize = 105;
-const ABOUT_CHECK: usize = 111;
+/// 「关于」页（112、113 是这一组里空着的编号）。
+const ABOUT_TAB: usize = 112;
+const ABOUT_CHECK: usize = 113;
 /// 资源库复选框的控件 ID 起点。必须避开 100–119（标签页、关闭、下载等）。
 const PACK_BASE: usize = 120;
 /// 增量更新包那一行（`PACK_BASE + 4`，避开 100–119）。
