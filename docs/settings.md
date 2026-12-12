@@ -182,3 +182,21 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 六个页面的分组框顶线分别是 51 / 54 / 56 / 58 | 统一 54（内容也就统一到 54） |
 | 「频道状态」第一列复选框宽 124 压住第二列快捷键框 9 px | 列宽改 110，四列重排到 34 / 149 / 288 / 396 |
 | 资源下载的「增量更新包」行紧贴「资源安装目录」（差 4 px） | 目录行 250→256、按钮 292→300、状态 348→356，并把组说明下移 |
+
+---
+
+## 十二、新版设置界面（`HearClear-Settings.exe`）
+
+发版 ZIP 里多了一个 `HearClear-Settings.exe`，是另写的设置界面（Rust + Dioxus + WebView2），
+和 `HearClear-Setup.exe` 放在同一目录。两者的关系：
+
+| | `HearClear-Setup.exe` | `HearClear-Settings.exe` |
+|---|---|---|
+| 界面技术 | Win32 原生控件 | WebView2（HTML/CSS） |
+| 读写的配置 | exe 同级 `hearclear.json` | exe 同级 `hearclear.json`（同一份） |
+| 能干什么 | 设置 + 下载安装资源包 + 检查更新 + 装更新包 | 只设置（八个页签），下载安装仍回 Setup |
+| 校验 | `Settings::validate` | `Settings::validate`（同一个函数） |
+
+两边改的是同一个文件，但**不要同时开着改**：后保存的那份会把先保存的覆盖掉。
+配置里 `subtitle_styles.blocks.<区域>.position / size` 存的是画面比例（0–1）；
+新版界面里的「拖动」就是按 1920×1080 换算成像素再写回去，与 HUD 的读法一致。
