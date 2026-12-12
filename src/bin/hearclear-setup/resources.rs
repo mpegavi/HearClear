@@ -275,7 +275,7 @@ fn cache_archive(
     }
     check_cancel(cancel)?;
     fs::rename(partial, &destination)?;
-    write_stamp(&destination, &stamp, item)?;
+    write_stamp(&destination, &stamp, &item)?;
     Ok(destination)
 }
 
