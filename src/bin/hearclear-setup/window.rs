@@ -320,8 +320,8 @@ impl SetupWindow {
 许可：见随附 LICENSE、THIRD_PARTY.md 与 licenses/ 目录。\n\
 警频数据：© Veyra-LocalizationPlus 各贡献者。",
         )?;
-        let about_check = button([20, 440, 140, 28], ABOUT_CHECK, "检查新版本")?;
-        let about_status = text([170, 438, 351, 62], "")?;
+        let about_check = button([20, 442, 140, 28], ABOUT_CHECK, "检查新版本")?;
+        let about_status = text([170, 442, 351, 44], "")?;
         let about_controls = [
             about_name,
             about_version,
@@ -348,7 +348,7 @@ impl SetupWindow {
 
         let channel_groups = [
             group([20, 54, 521, 258], "频道")?,
-            group([20, 320, 521, 126], "其他显示选项")?,
+            group([20, 327, 521, 132], "其他显示选项")?,
         ];
         let channel_hint = text([34, 76, 493, 34], CHANNEL_HINT)?;
         let default_display_heading = text([34, 118, 110, 22], "默认开启")?;
@@ -386,20 +386,20 @@ impl SetupWindow {
             channel_live[i] = text([396, y + 4, 120, 22], "")?;
         }
         let steady_lyrics = checkbox(
-            [34, 342, 493, 28],
+            [34, 349, 493, 28],
             "减少歌词动态效果（换句时直接切换）",
             settings.steady_lyrics,
         )?;
         let media_stereo_filter = checkbox(
-            [34, 376, 493, 28],
+            [34, 383, 493, 28],
             "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
-        let npc_mode_hint = text([34, 410, 110, 22], "路人对白模式")?;
+        let npc_mode_hint = text([34, 417, 110, 22], "路人对白模式")?;
         let npc_mode = preferences::dropdown(
             hwnd,
             module,
-            [149, 406, 377, 120],
+            [149, 416, 377, 120],
             &[
                 "补全下一句（听不清时按对白目录补）",
                 "只显示有音频依据的句子（可能漏句）",
