@@ -447,7 +447,14 @@ impl CaptionWindow {
                 let lines = broadcasts
                     .iter()
                     .zip(pages.iter().copied())
-                    .map(|(entry, page)| (&entry.broadcast.caption, page));
+                    .map(|(entry, page)| {
+                        let age = now.saturating_duration_since(entry.arrived_at).as_secs();
+                        (
+                            &entry.broadcast.caption,
+                            page,
+                            age.min(u32::MAX as u64) as u32,
+                        )
+                    });
                 let (paged, heights, parts) =
                     draw_broadcasts(surface, style, lines, display, grow, leave_gap);
                 paginated = paged;
@@ -1334,7 +1341,7 @@ fn broadcast_stack_height(
 fn draw_broadcasts<'a>(
     surface: &mut Surface,
     style: HudPanel,
-    broadcasts: impl IntoIterator<Item = (&'a Caption, usize)>,
+    broadcasts: impl IntoIterator<Item = (&'a Caption, usize, u32)>,
     display: Display,
     grow: f64,
     leave: Option<(usize, i32)>,
@@ -1348,7 +1355,7 @@ fn draw_broadcasts<'a>(
     let mut part_counts = Vec::new();
     let rows: Vec<_> = broadcasts
         .into_iter()
-        .filter_map(|(caption, page)| {
+        .filter_map(|(caption, page, age)| {
             let mut parts = BroadcastRow::fit(surface, caption, display, style, available);
             // Recorded by audio id so a later line cannot inherit the split.
             part_counts.push((caption.audio_id.clone(), parts.len().max(1)));
@@ -1357,11 +1364,12 @@ fn draw_broadcasts<'a>(
             }
             paginated |= parts.len() > 1;
             let index = page % parts.len();
-            Some(parts.swap_remove(index))
+            // 整行按「到现在的秒数」压暗，颜色不动——和警情卡同一套曲线。
+            Some((parts.swap_remove(index), row_fade(Some(age))))
         })
         .collect();
-    let count = complete_rows(rows.iter().map(BroadcastRow::height), available, gap);
-    let heights: Vec<i32> = rows.iter().map(BroadcastRow::height).collect();
+    let count = complete_rows(rows.iter().map(|(row, _)| row.height()), available, gap);
+    let heights: Vec<i32> = rows.iter().map(|(row, _)| row.height()).collect();
     // A region shorter than one whole line would otherwise show nothing even
     // though a line is being spoken. Keep the newest one and clip it instead.
     let count = if count == 0 && !rows.is_empty() && available > 0 {
@@ -1372,7 +1380,7 @@ fn draw_broadcasts<'a>(
     // The newest line grows up from the bottom edge. Older lines sit on top of
     // whatever height it has reached, so they only move as it opens.
     let mut bottom = bottom_edge;
-    for (index, row) in rows.iter().take(count).enumerate() {
+    for (index, (row, opacity)) in rows.iter().take(count).enumerate() {
         if leave.is_some_and(|(slot, _)| slot == index) {
             bottom -= leave.map(|(_, gap_left)| gap_left).unwrap_or(0);
         }
@@ -1389,13 +1397,7 @@ fn draw_broadcasts<'a>(
         let clip_top = top.max(top_edge);
         let clip_bottom = bottom.min(height);
         surface.with_vertical_text_clip([clip_top, clip_bottom], |surface| {
-            row.paint(
-                surface,
-                top,
-                bottom,
-                style,
-                if index == 0 { 255 } else { 205 },
-            );
+            row.paint(surface, top, bottom, style, *opacity);
         });
         let spacing = if index == 0 {
             (f64::from(gap) * grow.clamp(0.0, 1.0)).round() as i32
@@ -1909,6 +1911,19 @@ impl CardText {
 #[cfg(test)]
 mod police_card_text_tests {
     use super::*;
+
+    #[test]
+    fn an_older_broadcast_row_is_dimmed_but_keeps_its_colours() {
+        assert_eq!(row_fade(Some(0)), 255);
+        assert_eq!(row_fade(Some(3)), 255);
+        assert!(row_fade(Some(20)) < 255);
+        assert!(row_fade(Some(20)) > 70);
+        assert_eq!(row_fade(Some(45)), 70);
+        assert_eq!(row_fade(Some(900)), 70);
+        // 压暗只动 alpha，三个颜色通道保持原样。
+        assert_eq!(scale_alpha([10, 200, 30, 255], 70), [10, 200, 30, 70]);
+        assert_eq!(scale_alpha([10, 200, 30, 128], 0), [10, 200, 30, 0]);
+    }
 
     #[test]
     fn an_oversized_report_carries_its_full_text_to_additional_rows() -> Result<()> {
@@ -2633,7 +2648,7 @@ fn draw_sample(
                 let _ = draw_broadcasts(
                     surface,
                     panel,
-                    broadcasts.iter().map(|caption| (caption, 0)),
+                    broadcasts.iter().map(|caption| (caption, 0, 0)),
                     display,
                     1.0,
                     None,
