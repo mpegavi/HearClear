@@ -828,6 +828,7 @@ fn FontsPage() -> Element {
                                 }
                                 input {
                                     class: "input-num mono",
+                                        placeholder: "默认",
                                     value: "{style.letter_spacing}",
                                     onchange: move |event: FormEvent| set(&|s: &mut Settings| {
                                         if let Ok(number) = event.value().trim().parse::<i32>() {
@@ -948,6 +949,7 @@ fn ColorsPage() -> Element {
                                 div { class: "inline",
                                     input {
                                         class: "input-num mono",
+                                        placeholder: "默认",
                                         value: "{prefix_size}",
                                         onchange: move |event: FormEvent| set(&|s: &mut Settings| {
                                             let text = event.value().trim().to_string();
@@ -969,6 +971,7 @@ fn ColorsPage() -> Element {
                                     }
                                     input {
                                         class: "input-num mono",
+                                        placeholder: "默认",
                                         value: "{text_size}",
                                         onchange: move |event: FormEvent| set(&|s: &mut Settings| {
                                             let text = event.value().trim().to_string();
@@ -979,6 +982,7 @@ fn ColorsPage() -> Element {
                                 }
                                 input {
                                     class: "input-num mono",
+                                        placeholder: "默认",
                                     value: "{secondary}",
                                     onchange: move |event: FormEvent| set(&|s: &mut Settings| {
                                         let text = event.value().trim().to_string();
@@ -988,6 +992,7 @@ fn ColorsPage() -> Element {
                                 }
                                 input {
                                     class: "input-num mono",
+                                        placeholder: "默认",
                                     value: "{heading}",
                                     onchange: move |event: FormEvent| set(&|s: &mut Settings| {
                                         let text = event.value().trim().to_string();
