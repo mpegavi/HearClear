@@ -630,7 +630,7 @@ impl SetupWindow {
         match thread::Builder::new()
             .name("HearClear database releases".into())
             .spawn(move || {
-                let _ = sender.send(release_catalog::check(Some(&cache)));
+                let _ = sender.send(super::release_catalog::check(Some(&cache)));
             }) {
             Ok(_) => {
                 self.catalog_lookup = Some(receiver);

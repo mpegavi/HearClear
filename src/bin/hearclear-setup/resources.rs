@@ -128,8 +128,6 @@ pub fn fetch(
     cancel: &AtomicBool,
     status: &impl Fn(String),
 ) -> Result<String> {
-    use std::{process::Stdio, thread, time::Duration};
-
     check_cancel(cancel)?;
     if let Some(version) =
         installed_version(root, pack.channel())?.filter(|version| *version >= download.version)

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-pub use hearclear::release_catalog::{Catalog, Download, Pack, Upgrade};
+pub use hearclear::release_catalog::{Catalog, Download, Upgrade};
 
 /// How long the setup window waits before asking GitHub again.
 pub const LIST_FRESHNESS: Duration = Duration::from_secs(180);
