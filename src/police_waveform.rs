@@ -1186,13 +1186,17 @@ mod upstream_probe {
             return;
         };
         let root = PathBuf::from(root);
-        let library =
-            crate::library::Library::open(&root, "zh-Hans", Channel::Police).expect("the pack opens");
+        let library = crate::library::Library::open(&root, "zh-Hans", Channel::Police)
+            .expect("the pack opens");
         let Some(index) = library.stream_index() else {
             println!("PROBE no stream-index.bin in this pack; nothing to vote with");
             return;
         };
-        println!("PROBE index {} tracks, {} rows", index.tracks(), index.rows());
+        println!(
+            "PROBE index {} tracks, {} rows",
+            index.tracks(),
+            index.rows()
+        );
         let mut ids: Vec<(i64, f64)> = library
             .tracks
             .iter()
@@ -1223,7 +1227,10 @@ mod upstream_probe {
                 hits += 1;
             }
         }
-        println!("PROBE {} hashes, {hits} point back at track {track}", hashes.len());
+        println!(
+            "PROBE {} hashes, {hits} point back at track {track}",
+            hashes.len()
+        );
         assert!(hits > 0, "打包索引里查不到这条录音自己的哈希");
 
         let radio = Radio::open_channel(&root, "zh-Hans", Channel::Police).expect("the lane opens");
@@ -1245,7 +1252,10 @@ mod upstream_probe {
         println!("PROBE fed {pad} silent chunks to reach {end:.1}s");
         let report = stream.take_diagnostics();
         println!("PROBE {report}");
-        assert!(report.contains("session nominated"), "诊断行里没有会话计数：{report}");
+        assert!(
+            report.contains("session nominated"),
+            "诊断行里没有会话计数：{report}"
+        );
         let nominated = report
             .split("session nominated ")
             .nth(1)
@@ -1270,27 +1280,49 @@ mod upstream_probe {
             return;
         };
         let root = PathBuf::from(root);
-        let library =
-            crate::library::Library::open(&root, "zh-Hans", Channel::Police).expect("the pack opens");
+        let library = crate::library::Library::open(&root, "zh-Hans", Channel::Police)
+            .expect("the pack opens");
         let path = library
             .waveform_path
             .clone()
             .expect("the upstream pack carries a waveform bank");
         let (id, revision, signature) = library.waveform_binding().expect("a binding");
-        let mut bank =
-            Bank::open(&path, &id, &revision, &signature).expect("the upstream waveform bank opens");
-        let mut picked = None;
-        for (&track, info) in library.tracks.iter() {
-            if info.duration > 3.0 {
-                picked = Some((track, info.duration));
-                break;
-            }
-        }
+        let mut bank = Bank::open(&path, &id, &revision, &signature)
+            .expect("the upstream waveform bank opens");
+        // 挑哪条决定测量噪声：默认取最小的那条（id 稳定，便于两次运行对比），
+        // 需要指定时用 `HEARCLEAR_PROBE_TRACK`。
+        let pinned = std::env::var("HEARCLEAR_PROBE_TRACK")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok());
+        let picked = match pinned {
+            Some(track) => library
+                .tracks
+                .get(&track)
+                .map(|info| (track, info.duration)),
+            None => library
+                .tracks
+                .iter()
+                // 太短的话 warmup + 一个查询窗（1.5 + 2.35 s）根本放不下，
+                // 探针会一次查询都走不到；太长又白等。取 6–20 s 里 id 最小的一条。
+                .filter(|(_, info)| (6.0..=20.0).contains(&info.duration))
+                .map(|(&track, info)| (track, info.duration))
+                .min_by_key(|(track, _)| *track),
+        };
         let (track, duration) = picked.expect("a track with a reference");
         let pcm = bank
             .reference(track, duration)
             .expect("a reference decodes")
             .expect("the track has a reference");
+        // 再挑一条**不同**的录音当作下一句。第一句被认住之后播放线程会一直
+        // 续跟，不会把任何窗交给搜索线程；换一句它续不上，才会真的派活——
+        // 这一步就是让「整库扫描」必然发生，探针只负责量它多久。
+        let second = library
+            .tracks
+            .iter()
+            .filter(|(&other, info)| other != track && (6.0..=20.0).contains(&info.duration))
+            .map(|(&other, info)| (other, info.duration))
+            .min_by_key(|(other, _)| *other)
+            .expect("a second track with a reference");
         let peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
         assert!(
             peak > 0.01,
@@ -1299,7 +1331,11 @@ mod upstream_probe {
 
         println!(
             "PROBE fed track {track} id {}",
-            library.tracks.get(&track).map(|info| info.id.clone()).unwrap_or_default()
+            library
+                .tracks
+                .get(&track)
+                .map(|info| info.id.clone())
+                .unwrap_or_default()
         );
         let radio = Radio::open_channel(&root, "zh-Hans", Channel::Police).expect("the lane opens");
         let mut stream = radio.stream(RATE as u32).expect("a stream");
@@ -1315,6 +1351,24 @@ mod upstream_probe {
 
         // 搜索在它自己的线程里跑，扫完要有人来取。持续喂静音把时间推下去，
         // 播放线程才会一轮一轮地去问。
+        let next = bank
+            .reference(second.0, second.1)
+            .expect("the second reference decodes")
+            .expect("the second track has a reference");
+        println!("PROBE then fed track {} id {}", second.0, {
+            library
+                .tracks
+                .get(&second.0)
+                .map(|info| info.id.clone())
+                .unwrap_or_default()
+        });
+        for chunk in next.chunks(4096) {
+            end += chunk.len() as f64 / RATE as f64;
+            stream.push_views(&[chunk], end).expect("a push");
+            std::thread::sleep(std::time::Duration::from_secs_f64(
+                chunk.len() as f64 / RATE as f64,
+            ));
+        }
         let quiet = vec![0.0_f32; 4096];
         let mut diagnostics = String::new();
         let mut windows = 0u64;
@@ -1331,7 +1385,8 @@ mod upstream_probe {
             }
             diagnostics.push_str(&report);
             windows = number_after(&report, "search windows ").unwrap_or(windows);
-            search_micros = number_after(&report, "search_ms last ").unwrap_or(search_micros) * 1000;
+            search_micros =
+                number_after(&report, "search_ms last ").unwrap_or(search_micros) * 1000;
             if windows >= 1 {
                 break;
             }

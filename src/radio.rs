@@ -443,9 +443,34 @@ const POLICE_PENDING_SECONDS: f64 = 0.75;
 /// 路人还没锁定时，正常查询之间插入探测的间隔。
 const NPC_STARTUP_SECONDS: f64 = 0.125;
 
-/// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」的本地等价物）。
-/// 只影响未锁定的发现阶段，锁定后仍按正常间隔跟随，CPU 代价有限。
-const POLICE_RETRY_SECONDS: f64 = 0.25;
+/// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」）。
+///
+/// 上游给警频 owner 的采集间隔就是 125 ms（`veyra_worker.py:683`
+/// `interval=min(.125, cfg.interval)`），`native/README.md` 也写着
+/// 「Veyra.exe 默认每 125 ms 用四个频谱起点检查三个警频库」。只有锁定的
+/// 那一拍走便宜的 `masked()` 续跟，不重新取峰，所以这个节拍只压在发现阶段。
+const POLICE_RETRY_SECONDS: f64 = 0.125;
+
+/// 警频快扫的四个相位。上游 `compat_group.py:341`
+/// `shifts=((0,HOP//2,HOP//4,3*HOP//4) if fast_scan else (0,HOP//2))`。
+/// 四个起点错开半跳的整数分之一，掩蔽或丢帧把某个起点的峰吃掉时，另一个
+/// 起点还能对上——这是上游新句更快出候选的主要原因。
+const POLICE_PHASES: [usize; 4] = [0, HOP / 2, HOP / 4, HOP * 3 / 4];
+
+/// 说话频道（电台/路人）与音乐用上游通用路径的两个相位：
+/// `target_fingerprint.py:653` 的 `_add(query, y, self.raw, (0, HOP//2))`。
+const SPEECH_PHASES: [usize; 2] = [0, HOP / 2];
+
+/// 警频快扫开关。上游同名开关是 `GAMESUB_POLICE_FAST_SCAN`
+/// （`compat_group.py:203`，默认开）；关掉就退回两相位，用来在真机上做 A/B。
+fn police_fast_scan() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| {
+        std::env::var("HEARCLEAR_POLICE_FAST_SCAN")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
 /// 发现线程打开资源库的期限。上游给警频发现进程留 30 s
 /// （`police_discovery_process.py` 的超时）；我们宽一倍，但必须有，否则库
 /// 打不开时打开频道会一起卡死。
@@ -622,7 +647,11 @@ fn rare_weight(count: usize, cap: usize) -> f64 {
 ///
 /// 上游 `rolling_votes::top_if` 只对头部候选做这个合并，我们现在也一样：
 /// 表里存精确票，要比较时才合并。
-fn merged_votes(upper: &std::collections::HashMap<(i64, i64), usize>, track: i64, shift: i64) -> usize {
+fn merged_votes(
+    upper: &std::collections::HashMap<(i64, i64), usize>,
+    track: i64,
+    shift: i64,
+) -> usize {
     upper.get(&(track, shift - 1)).copied().unwrap_or(0)
         + upper.get(&(track, shift)).copied().unwrap_or(0)
         + upper.get(&(track, shift + 1)).copied().unwrap_or(0)
@@ -1556,6 +1585,8 @@ impl Radio {
             until_query: 0,
             push_started: None,
             pushed_seconds: 0.0,
+            shared_hits: 0,
+            shared_misses: 0,
             radio: self,
             rate,
             views: Vec::new(),
@@ -3886,7 +3917,12 @@ impl Radio {
     fn discover(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let waveform = OnceCell::new();
-        let shifts = [0, HOP / 2];
+        // 警频走上游的快扫四相位；电台/路人/音乐走上游通用路径的两相位。
+        let shifts: &[usize] = if self.channel == Channel::Police && police_fast_scan() {
+            &POLICE_PHASES
+        } else {
+            &SPEECH_PHASES
+        };
         let locked = self
             .scene
             .or(self.locked)
@@ -3915,7 +3951,7 @@ impl Radio {
                 &waveform,
                 time,
                 false,
-                &shifts,
+                shifts,
                 Some(track),
                 config.density,
                 false,
@@ -3931,7 +3967,7 @@ impl Radio {
                     &waveform,
                     time,
                     false,
-                    &shifts,
+                    shifts,
                     Some(track),
                     config.density,
                     false,
@@ -3946,7 +3982,7 @@ impl Radio {
             &waveform,
             time,
             false,
-            &shifts,
+            shifts,
             None,
             config.density,
             false,
@@ -3978,7 +4014,7 @@ impl Radio {
                 &waveform,
                 time,
                 true,
-                &shifts,
+                shifts,
                 None,
                 config.density,
                 false,
@@ -4022,7 +4058,7 @@ impl Radio {
                 &waveform,
                 time,
                 false,
-                &shifts,
+                shifts,
                 None,
                 config.density,
                 false,
@@ -4060,7 +4096,7 @@ impl Radio {
             &waveform,
             time,
             false,
-            &shifts,
+            shifts,
             None,
             config.overlap_density,
             false,
@@ -4610,11 +4646,15 @@ impl Radio {
         // 结果会因为「已经排了新任务」被丢掉（见 `Mailbox::publish`），表现为
         // 警频一句话都不上屏。所以这里只在救援那一遍打开（`enhanced = true`）。
         if enhanced && self.channel == Channel::Police && POLICE_EXTRACTION != Extraction::Raw {
-            for shift in shifts {
-                if *shift >= samples.len() {
+            // 上游救援那一遍的增强道固定在 (0, HOP//2) 上：
+            // `target_fingerprint.py:653` 先补 raw 的 (HOP//4, 3*HOP//4)，
+            // 再用 `self.target` 在 (0, HOP//2) 上重取一遍。两相位已经错了半跳，
+            // 增强道本来就为「常规峰被埋掉」准备，不需要四个起点。
+            for shift in [0, HOP / 2] {
+                if shift >= samples.len() {
                     continue;
                 }
-                let lane = shared_extraction(&samples[*shift..], density, POLICE_EXTRACTION);
+                let lane = shared_extraction(&samples[shift..], density, POLICE_EXTRACTION);
                 for (offset, hash) in lane.iter().copied() {
                     query.entry(hash).or_default().insert(offset);
                 }
@@ -6706,6 +6746,10 @@ pub struct Stream {
     /// 和「离线快放」：离线回放时音频比墙钟走得快得多，降频会拖慢基准。
     push_started: Option<std::time::Instant>,
     pushed_seconds: f64,
+    /// 上一次报告时共享特征缓存的累计命中/未命中，用来印每 12 秒的增量。
+    /// 命中说明同一个窗被别的频道或别的相位复用过了，不必重算。
+    shared_hits: u64,
+    shared_misses: u64,
 }
 
 impl Stream {
@@ -7130,6 +7174,19 @@ impl Stream {
             ));
             self.radio.session_nominated = 0;
             self.radio.session_votes = 0;
+        }
+        {
+            // 共享特征缓存的命中率：上游 `SharedWindow.once` 只在「同一个窗被
+            // 多个频道/相位复用」时才省下 FFT。命中为 0 说明缓存只存不省。
+            let (hits, misses) = crate::fingerprint::shared_stats();
+            let delta_hits = hits.saturating_sub(self.shared_hits);
+            let delta_misses = misses.saturating_sub(self.shared_misses);
+            self.shared_hits = hits;
+            self.shared_misses = misses;
+            let total = delta_hits + delta_misses;
+            if total > 0 {
+                text.push_str(&format!(" | cache {}/{} hit", delta_hits, total));
+            }
         }
         if self.radio.discovery.is_some() {
             // 搜索线程那一半单独印：它探的窗数和播放线程的失败率是两件事，

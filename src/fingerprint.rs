@@ -590,6 +590,25 @@ pub fn shared_resample(input: &[f32], from: u32, to: u32) -> std::sync::Arc<[f32
     audio
 }
 
+/// 共享特征的命中/未命中计数。上游 `SharedWindow.once` 的价值全在命中率上：
+/// 同一个窗如果每个频道都各自重算，缓存只是多存了一份。
+static SHARED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHARED_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 返回 (命中, 未命中) 累计数。
+pub fn shared_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SHARED_HITS.load(Relaxed), SHARED_MISSES.load(Relaxed))
+}
+
+/// 清零计数，测量用（只在测试里需要）。
+#[cfg(test)]
+pub fn reset_shared_stats() {
+    use std::sync::atomic::Ordering::Relaxed;
+    SHARED_HITS.store(0, Relaxed);
+    SHARED_MISSES.store(0, Relaxed);
+}
+
 /// Reuse landmark hashes when the samples and density match a recent window.
 pub fn shared_hashes(samples: &[f32], density: f64) -> std::sync::Arc<[(i32, u32)]> {
     let key = content_key(samples);
@@ -600,8 +619,10 @@ pub fn shared_hashes(samples: &[f32], density: f64) -> std::sync::Arc<[(i32, u32
         .iter()
         .find(|(found, used, _)| *found == key && *used == density_key)
     {
+        SHARED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return std::sync::Arc::clone(hashes);
     }
+    SHARED_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     drop(cache);
     let analyzer = Analyzer::new();
     let hashes: std::sync::Arc<[(i32, u32)]> = analyzer.hashes(samples, density).into();
@@ -821,5 +842,33 @@ mod tests {
             worst = worst.max((left - right).abs());
         }
         assert!(worst < 0.05, "worst sample difference {worst}");
+    }
+}
+
+#[cfg(test)]
+mod shared_stats_tests {
+    use super::{reset_shared_stats, shared_hashes, shared_stats};
+
+    #[test]
+    fn a_repeated_window_is_answered_from_the_cache() {
+        reset_shared_stats();
+        let samples: Vec<f32> = (0..9000)
+            .map(|i| {
+                let t = i as f32 / 11025.0;
+                let mut v = 0.0;
+                for k in 1..=8 {
+                    v += (1.0 / k as f32) * (std::f32::consts::TAU * 120.0 * k as f32 * t).sin();
+                }
+                v * (0.6 + 0.4 * (std::f32::consts::TAU * 3.0 * t).sin())
+            })
+            .collect();
+        let first = shared_hashes(&samples, 70.0);
+        let second = shared_hashes(&samples, 70.0);
+        assert!(!first.is_empty());
+        assert_eq!(first.len(), second.len());
+        assert_eq!(shared_stats(), (1, 1));
+        let other: Vec<f32> = samples.iter().rev().copied().collect();
+        let _ = shared_hashes(&other, 70.0);
+        assert_eq!(shared_stats(), (1, 2));
     }
 }
