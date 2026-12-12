@@ -1015,7 +1015,13 @@ impl SetupWindow {
             return;
         };
         let wants_upgrade = checked(self.upgrade);
-        let upgrade = catalog.upgrade.clone();
+        // 没勾就不许装：这里要是无条件取 catalogue 的 upgrade，
+        // 每个用户点「下载／更新所选」都会顺带装一遍增量包。
+        let upgrade = if wants_upgrade {
+            catalog.upgrade.clone()
+        } else {
+            None
+        };
         if wants_upgrade {
             // 增量包只改警频那几个文件，底库必须是它认得的那一版，否则装了也白装。
             let police_installed = installed_version(&self.resource_dir, Channel::Police)

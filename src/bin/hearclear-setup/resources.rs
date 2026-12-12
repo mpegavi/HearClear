@@ -38,53 +38,9 @@ const NPC_FILES: [&str; 8] = [
 ];
 
 #[cfg(windows)]
-/// 上游四个前缀装的是同一份警频库，文件名只差公共前缀
-/// （`prepare_resources.PREFIXES`）。`{stem}` 在实际安装时替换成包里真正的那个。
-#[cfg(windows)]
-const POLICE_STEMS: [&str; 4] = ["unified", "dispatch", "officers", "supplement"];
-
-#[cfg(windows)]
-const POLICE_PACKED: [&str; 9] = [
-    ".distribution/police/{stem}.postings.index.json",
-    ".distribution/police/{stem}.subtitles.zh-Hans.sqlite.zst",
-    ".distribution/police/{stem}.track-postings.delta.zlib",
-    ".distribution/police/{stem}.track-postings.index.json",
-    ".distribution/police/{stem}.track-postings.offsets.npy",
-    ".distribution/police/{stem}.tracks.sqlite.zst",
-    ".distribution/resources.json",
-    ".distribution/recipe.json",
-    "prepare-needed.txt",
-];
-
-#[cfg(windows)]
-const POLICE_CORE: [&str; 4] = [
-    "police/{stem}.dct.entries.npy",
-    "police/{stem}.dct.packets.bin",
-    "police/{stem}.dct.templates.json",
-    "police/{stem}.engine.json",
-];
-
-#[cfg(windows)]
-const POLICE_EXPANDED: [&str; 7] = [
-    "police/{stem}.tracks.sqlite",
-    "police/{stem}.subtitles.zh-Hans.sqlite",
-    "police/police-metadata.sqlite",
-    "police/{stem}.postings.index.json",
-    "police/{stem}.postings.counts.npy",
-    "police/{stem}.postings.offsets.npy",
-    "police/{stem}.postings.packed.npy",
-];
-
-#[cfg(windows)]
-const POLICE_OPTIONAL: [&str; 7] = [
-    "police/{stem}.spectral.entries.npy",
-    "police/{stem}.spectral.packets.bin",
-    "police/{stem}.spectral.templates.json",
-    "police/{stem}.track-postings.index.json",
-    "police/{stem}.track-postings.offsets.npy",
-    "police/{stem}.track-postings.packed.npy",
-    "police/police-reset-audio.sqlite",
-];
+use hearclear::resource_prepare::{
+    POLICE_CORE, POLICE_EXPANDED, POLICE_OPTIONAL, POLICE_PACKED, POLICE_STEMS,
+};
 
 /// The four libraries, defined once in the library so the catalogue and the
 /// installer cannot drift apart.
@@ -832,12 +788,21 @@ fn install_database(
     }
     check_cancel(cancel)?;
     let installed = parent.join(version.to_string());
-    if let Err(error) = move_new(&ready, &installed) {
-        if installed.join("resources.json").is_file() {
+    // 上一次中断、或者旧版安装，可能留下一个同名目录却没有 resources.json。
+    // Windows 上把目录改名到一个已存在的目录会直接 ERROR_ACCESS_DENIED(5)，
+    // 玩家看到的就是一句"拒绝访问"，所以先把不完整的那份清掉。
+    if installed.is_dir() && !installed.join("resources.json").is_file() {
+        let _ = fs::remove_dir_all(&installed);
+    }
+    match publish(&ready, &installed) {
+        Ok(Publish::Moved) => {}
+        Ok(Publish::AlreadyThere) => {
             stage.finish();
             return Ok(RadioInstall::Existing);
         }
-        return Err(error.into());
+        Err(error) => {
+            return Err(format!("无法写入资源目录 {}：{error}", installed.display()).into());
+        }
     }
     // The finished tree now lives at `installed`; the staging shell is no longer
     // needed, and a stale one would make the next run look resumable.
@@ -1011,6 +976,56 @@ fn reject_reparse(path: &Path) -> Result<()> {
             }
         }
         current = probe.parent();
+    }
+    Ok(())
+}
+
+enum Publish {
+    Moved,
+    AlreadyThere,
+}
+
+/// 把验证过的暂存树搬成正式目录。
+///
+/// `MoveFileW` 在"目标已经是目录""杀软/游戏正握着句柄"时会失败（5 / 183 / 32），
+/// 所以先重试几次，真搬不动就退化成逐文件复制再删暂存——这条路径能跨卷，
+/// 也不受 rename 的那几条限制。
+fn publish(ready: &Path, installed: &Path) -> io::Result<Publish> {
+    if installed.join("resources.json").is_file() {
+        return Ok(Publish::AlreadyThere);
+    }
+    let mut last: Option<io::Error> = None;
+    // 大文件（音乐字幕库 367 MB）刚写完时杀毒还在扫，句柄往往握着一个来回，
+    // 所以给足 6 次、逐步拉长的退避。
+    for attempt in 0..6u64 {
+        match move_new(ready, installed) {
+            Ok(()) => return Ok(Publish::Moved),
+            Err(error) => {
+                if installed.join("resources.json").is_file() {
+                    return Ok(Publish::AlreadyThere);
+                }
+                last = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(150 * (attempt + 1)));
+            }
+        }
+    }
+    if copy_tree(ready, installed).is_ok() && installed.join("resources.json").is_file() {
+        let _ = fs::remove_dir_all(ready);
+        return Ok(Publish::Moved);
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("cannot publish the new library")))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
     }
     Ok(())
 }

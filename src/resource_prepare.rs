@@ -28,6 +28,53 @@ const PREFIXES: [&str; 4] = [
     "police/supplement.",
 ];
 use crate::compact::HASH_BITS;
+/// 上游四个前缀装的是同一份警频库，文件名只差公共前缀
+/// （`prepare_resources.PREFIXES`）。`{stem}` 在安装时替换成包里真正的那个。
+pub const POLICE_STEMS: [&str; 4] = ["unified", "dispatch", "officers", "supplement"];
+/// 打包发行版（`.distribution/`）里必须原样解出来的条目。
+///
+/// `police-metadata.sqlite.zst` 曾经漏在这里，`restore_police` 还原到第三张库时
+/// 直接 `os error 2`，整个警频包装不上——清单必须和 `restore_police` 的 `sqlites`
+/// 一一对应，改一边就要改另一边。
+pub const POLICE_PACKED: [&str; 10] = [
+    ".distribution/police/{stem}.postings.index.json",
+    ".distribution/police/{stem}.subtitles.zh-Hans.sqlite.zst",
+    ".distribution/police/{stem}.tracks.sqlite.zst",
+    ".distribution/police/police-metadata.sqlite.zst",
+    ".distribution/police/{stem}.track-postings.delta.zlib",
+    ".distribution/police/{stem}.track-postings.index.json",
+    ".distribution/police/{stem}.track-postings.offsets.npy",
+    ".distribution/resources.json",
+    ".distribution/recipe.json",
+    "prepare-needed.txt",
+];
+/// 已经展开成普通文件的发行版。
+pub const POLICE_EXPANDED: [&str; 7] = [
+    "police/{stem}.tracks.sqlite",
+    "police/{stem}.subtitles.zh-Hans.sqlite",
+    "police/police-metadata.sqlite",
+    "police/{stem}.postings.index.json",
+    "police/{stem}.postings.counts.npy",
+    "police/{stem}.postings.offsets.npy",
+    "police/{stem}.postings.packed.npy",
+];
+/// 打包版抽出来的公共核心 + 有就装的可选件。
+pub const POLICE_CORE: [&str; 4] = [
+    "police/{stem}.dct.entries.npy",
+    "police/{stem}.dct.packets.bin",
+    "police/{stem}.dct.templates.json",
+    "police/{stem}.engine.json",
+];
+pub const POLICE_OPTIONAL: [&str; 7] = [
+    "police/{stem}.spectral.entries.npy",
+    "police/{stem}.spectral.packets.bin",
+    "police/{stem}.spectral.templates.json",
+    "police/{stem}.track-postings.index.json",
+    "police/{stem}.track-postings.offsets.npy",
+    "police/{stem}.track-postings.packed.npy",
+    "police/police-reset-audio.sqlite",
+];
+
 const POSTINGS: [&str; 7] = [
     "track-postings.index.json",
     "track-postings.offsets.npy",
@@ -379,4 +426,51 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
         return Err("安装已取消。".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pack_layout_tests {
+    use super::*;
+
+    /// `restore_police` 要还原三张库，打包清单必须把它们三个 `.zst` 都带上。
+    #[test]
+    fn the_packed_list_carries_every_database_restore_police_writes() {
+        for name in [
+            "police/unified.tracks.sqlite",
+            "police/unified.subtitles.zh-Hans.sqlite",
+            "police/police-metadata.sqlite",
+        ] {
+            let prefix = name.trim_end_matches("tracks.sqlite");
+            let blob = format!("{name}.zst");
+            let listed = POLICE_PACKED.iter().any(|template| {
+                let expanded = template.replace("{stem}", "unified");
+                expanded == blob
+                    // `{stem}` only labels the per-stem names; the metadata blob
+                    // is fixed. Anything else must match literally.
+                    || format!(".distribution/{blob}") == expanded
+                    || (template.starts_with(".distribution/police/")
+                        && blob.ends_with(expanded.trim_start_matches(".distribution/")))
+            });
+            assert!(
+                listed,
+                "{name}.zst 不在 POLICE_PACKED 里，restore_police 会 os error 2（prefix {prefix}）"
+            );
+        }
+    }
+
+    #[test]
+    fn every_police_list_expands_the_stem_placeholder() {
+        for list in [
+            &POLICE_PACKED[..],
+            &POLICE_EXPANDED[..],
+            &POLICE_CORE[..],
+            &POLICE_OPTIONAL[..],
+        ] {
+            for template in list {
+                let filled = template.replace("{stem}", "unified");
+                assert!(!filled.contains("{stem}"));
+                assert!(!filled.is_empty());
+            }
+        }
+    }
 }
