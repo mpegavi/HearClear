@@ -263,6 +263,43 @@ impl Npy {
         map.get(start..start.checked_add(length)?)
     }
 
+    /// Number of values in the array (its declared element count).
+    pub(crate) fn values(&self) -> u64 {
+        self.len
+    }
+
+    /// Read `count` little-endian `u32` values starting at value index `start`.
+    ///
+    /// Slices the read-only mapping when it exists (no per-hash seek+read, the
+    /// way upstream `compact_postings.py:122-125` works off `mmap_mode='r'`),
+    /// and falls back to a single seek+read when mapping is unavailable. The
+    /// caller validates the array width as `<u4` at open time, so every stride
+    /// here is four bytes.
+    pub(crate) fn read_u32_range(&mut self, start: u64, count: usize) -> Result<Vec<u32>> {
+        debug_assert_eq!(self.width, 4);
+        let end = start
+            .checked_add(count as u64)
+            .ok_or("NPY range overflow")?;
+        if end > self.len {
+            return Err("NPY range outside the array".into());
+        }
+        let offset = self.data + start * self.width as u64;
+        let length = count * self.width;
+        if let Some(bytes) = self.bytes(offset, length) {
+            return Ok(bytes
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four bytes")))
+                .collect());
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut buffer = vec![0u8; length];
+        self.file.read_exact(&mut buffer)?;
+        Ok(buffer
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four bytes")))
+            .collect())
+    }
+
     pub(crate) fn read_all(mut self, expected: usize) -> Result<Vec<u64>> {
         if self.len != expected as u64 {
             return Err("Unexpected NPY array length".into());
