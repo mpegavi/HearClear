@@ -175,6 +175,11 @@ fn rebuild_font() {
 }
 
 fn rebuild_design_font() {
+    // 换 DPI 会重建一次：先放掉上一套，否则每次切屏都漏一个字体句柄。
+    let previous = DESIGN_FONT.swap(0, Ordering::Relaxed);
+    if previous != 0 {
+        unsafe { DeleteObject(previous as HGDIOBJ) };
+    }
     let font = build_font(false);
     if font != 0 {
         DESIGN_FONT.store(font, Ordering::Relaxed);

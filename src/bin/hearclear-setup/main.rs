@@ -11,6 +11,8 @@ mod layout_preview;
 #[cfg(windows)]
 mod preferences;
 #[cfg(windows)]
+mod theme;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod window;

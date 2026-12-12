@@ -4,7 +4,7 @@ use super::{
     preferences::{self, AppearancePage, PolicePage, Preferences, StylesPage},
     release_catalog::{Catalog, LIST_FRESHNESS},
     resources::{self, Pack},
-    ui,
+    theme, ui,
 };
 use hearclear::{
     database_version::{installed_version, DatabaseVersion, BUNDLED_VERSION},
@@ -170,6 +170,8 @@ pub fn open() -> Result<()> {
         return Ok(());
     }
     ui::init();
+    // 配色与控件外观要先就位：窗口类的背景刷从这里取，控件样式按它切换。
+    theme::install();
     let exe = std::env::current_exe()?;
     let directory = exe
         .parent()
@@ -180,7 +182,7 @@ pub fn open() -> Result<()> {
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: module,
-        hbrBackground: (COLOR_WINDOW + 1) as isize,
+        hbrBackground: theme::background_brush(),
         lpszClassName: CLASS,
         hCursor: unsafe { LoadCursorW(0, IDC_ARROW) },
         ..unsafe { zeroed() }
@@ -224,6 +226,8 @@ pub fn open() -> Result<()> {
             DestroyWindow(hwnd);
             return Err(std::io::Error::last_os_error().into());
         }
+        // 控件都建好之后再套主题，标题栏也一起换成深色。
+        theme::apply(hwnd);
         ShowWindow(hwnd, SW_SHOW);
     }
     loop {
@@ -265,16 +269,10 @@ impl SetupWindow {
     ) -> Result<Self> {
         let text =
             |bounds, content: &str| control(hwnd, module, w!("STATIC"), 0, bounds, 0, content);
-        let group = |bounds, content: &str| {
-            control(
-                hwnd,
-                module,
-                w!("BUTTON"),
-                BS_GROUPBOX as u32,
-                bounds,
-                0,
-                content,
-            )
+        // 分组只写一行标题，不再用 `BS_GROUPBOX` 画框：深色底上一圈描边
+        // 就是一块灰纸，标题加留白反而更干净。
+        let group = |bounds: [i32; 4], content: &str| {
+            text([bounds[0], bounds[1], bounds[2].min(320), 18], content)
         };
         let button = |bounds, id, content: &str| {
             control(hwnd, module, w!("BUTTON"), WS_TABSTOP, bounds, id, content)
@@ -310,18 +308,18 @@ impl SetupWindow {
         let about_body = text(
             [20, 122, 521, 210],
             "它把游戏里的对白、歌词与电台、NPC 语音、警频播报实时识别成字幕显示在屏幕上；\
-警频还可以附一张警情卡（追捕 / 区域警戒 / 目标特征 / 载具），并同时上屏两条。\n\n\
+警频还可以附一张警情卡（追捕 / 区域警戒 / 目标特征 / 载具），并同时上屏两条。\r\n\r\n\
 语音指纹库来自 Veyra-LocalizationPlus，在「资源下载」页安装与更新；\
 程序本身有新版本时，点下面的「检查新版本」即可下载并自动替换。",
         )?;
         let about_links = text(
             [20, 344, 521, 88],
-            "仓库：github.com/mpegavi/HearClear\n\
-许可：见随附 LICENSE、THIRD_PARTY.md 与 licenses/ 目录。\n\
+            "仓库：github.com/mpegavi/HearClear\r\n\
+许可：见随附 LICENSE、THIRD_PARTY.md 与 licenses/ 目录。\r\n\
 警频数据：© Veyra-LocalizationPlus 各贡献者。",
         )?;
         let about_check = button([20, 440, 140, 28], ABOUT_CHECK, "检查新版本")?;
-        let about_status = text([170, 438, 351, 62], "")?;
+        let about_status = text([170, 438, 351, 50], "")?;
         let about_controls = [
             about_name,
             about_version,
@@ -760,7 +758,7 @@ impl SetupWindow {
         if !expanded {
             move_control(self.apply, [301, 492, 125, 30]);
             move_control(self.close, [436, 492, 105, 30]);
-            move_control(self.preferences_status, [20, 461, 521, 30]);
+            move_control(self.preferences_status, [20, 456, 521, 28]);
             return;
         }
         let mut client: RECT = unsafe { zeroed() };
@@ -1413,6 +1411,10 @@ unsafe extern "system" fn window_proc(
         unsafe { PostQuitMessage(0) };
         return 0;
     }
+    // 底色与文字色：标签、分组框、按钮铺同一个底色，输入框亮一档。
+    if let Some(result) = theme::handle_color(message, wparam) {
+        return result;
+    }
     if matches!(
         message,
         WM_COMMAND | WM_TIMER | WM_CLOSE | WM_SIZE | WM_GETMINMAXINFO | WM_DPICHANGED
@@ -1466,7 +1468,11 @@ unsafe extern "system" fn window_proc(
                         (DOWNLOAD, BN_CLICKED) => state.start(),
                         (REFRESH_RELEASES, BN_CLICKED) => state.check_catalog(),
                         (OPEN_RESOURCES, BN_CLICKED) => state.open_resources(),
-                        (_, BN_CLICKED) if state.packs.contains(&lparam) => {
+                        // 四个整库和增量包都要跟着刷新一次：它们共用「已选 N 项」
+                        // 和下载按钮的启用状态。
+                        (_, BN_CLICKED)
+                            if state.packs.contains(&lparam) || lparam == state.upgrade =>
+                        {
                             state.refresh_download_selection();
                         }
                         (CLOSE, BN_CLICKED) => state.close(hwnd),

@@ -146,8 +146,9 @@ impl HudPanel {
                 f64::from(size) * viewport_scale
             }
         };
-        // 下限统一：同一个字号在哪个区域都是同一个字。
-        let min_font = 13;
+        // 下限统一：同一个字号在哪个区域都是同一个字。设置界面用同一个常量
+        // 校验，存进来的值就是画出来的值。
+        let min_font = crate::settings::MIN_RENDERED_FONT_SIZE;
         let font_size = (font_size.round() as i32).clamp(min_font, crate::settings::MAX_FONT_SIZE);
         // 警情卡整张卡片的尺寸都从 `font_size` 派生（标题、标签、行距、内边距、
         // 边框），所以「正文字号」只需要在这里乘一个比例，其余会一起跟着变。

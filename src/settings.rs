@@ -163,6 +163,9 @@ pub enum PoliceFeedMode {
 /// 字号下限与上限。上限只是挡住明显的手误（多打一两个 0），不再按「常用字号」
 /// 截断——4K 屏、超宽屏和坐得远的人常常需要比 72 大得多的字号。
 pub const MIN_FONT_SIZE: i32 = 6;
+/// 真正画到屏幕上的最小字号。再小的字在 1080p 上已经看不清，渲染时会抬到
+/// 这个值；设置界面也按它校验，免得存进去的数值被渲染端悄悄改掉。
+pub const MIN_RENDERED_FONT_SIZE: i32 = 13;
 pub const MAX_FONT_SIZE: i32 = 1000;
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<i32> = MIN_FONT_SIZE..=MAX_FONT_SIZE;
 pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;

@@ -6,7 +6,8 @@ use hearclear::{
     settings_layout, BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceDisplay,
     PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
     DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
-    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_FONT_SIZE, POLICE_IDLE_SECONDS_RANGE,
+    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_RENDERED_FONT_SIZE,
+    POLICE_IDLE_SECONDS_RANGE,
 };
 use std::{
     collections::BTreeMap,
@@ -38,6 +39,10 @@ use windows_sys::{
     },
 };
 
+/// 分组标题占一行。控件坐标是按"原来画框时"的留白排的（标题在最上面那 18 px），
+/// 所以换成纯文字标题后每个控件的位置都不用动。
+const GROUP_TITLE_HEIGHT: i32 = 18;
+
 pub(super) const SAVE: usize = 201;
 pub(super) const USE_LAYOUT: usize = 202;
 pub(super) const BROWSE_LAYOUT: usize = 203;
@@ -49,6 +54,9 @@ pub(super) const LAST_COLOR_PICKER: usize = FIRST_COLOR_PICKER + 2 * Module::ALL
 
 pub(super) struct Preferences {
     controls: Vec<HWND>,
+    /// 打开窗口时读到的设置。界面上没有入口的字段（比如全局字号）原样带回去，
+    /// 保存时不会用默认值把它们盖掉。
+    base: Settings,
     show_subtitles: HWND,
     display: HWND,
     language: HWND,
@@ -149,6 +157,7 @@ impl Preferences {
 
         let page = Self {
             controls: form.controls,
+            base: settings.clone(),
             show_subtitles,
             display,
             language,
@@ -279,7 +288,7 @@ impl Preferences {
             hud_layout_file: (!layout_path.trim().is_empty())
                 .then(|| PathBuf::from(layout_path.trim())),
             use_custom_layout: checked(self.use_layout),
-            ..Settings::default()
+            ..self.base.clone()
         }
     }
 
@@ -654,8 +663,8 @@ impl PolicePage {
         )?;
         form.label(
             [34, 368, 493, 44],
-            "卡片内容多于一页时按这个节奏自动翻页（上限 18 秒）。\n\
-             卡片不会自己消失；字号和颜色在「配色与字号」页统一设置。",
+            "卡片内容多于一页时按这个节奏自动翻页（上限 18 秒）。\r\n\
+卡片不会自己消失；字号和颜色在「配色与字号」页统一设置。",
         )?;
         Ok(Self {
             controls: form.controls,
@@ -767,7 +776,7 @@ impl AppearancePage {
         };
         // 两组：普通字幕区域（只有段名色/正文色）与警频/警情卡（多出小字、标题两级字号）。
         form.group([20, 54, 521, 146], "字幕区域（对白与歌词）")?;
-        form.group([20, 206, 521, 196], "警频与警情卡")?;
+        form.group([20, 206, 521, 198], "警频与警情卡")?;
         let columns = [
             [110, 60],
             [200, 54],
@@ -807,7 +816,7 @@ impl AppearancePage {
         // 警频播报：段名/正文六格 + 时间列小字一号。
         let mut secondary = [0; 2];
         for (offset, area) in [3usize, 4].into_iter().enumerate() {
-            let y = 236 + offset as i32 * 64;
+            let y = 236 + offset as i32 * 56;
             form.label(
                 [
                     34,
@@ -830,40 +839,37 @@ impl AppearancePage {
             form.label(
                 [
                     34,
-                    settings_layout::field_label_y(y + 26),
+                    settings_layout::field_label_y(y + 24),
                     130,
                     settings_layout::LABEL_HEIGHT,
                 ],
                 label,
             )?;
-            secondary[offset] = form.edit([168, y + 26, 60, 24], "")?;
+            secondary[offset] = form.edit([168, y + 24, 60, 24], "")?;
         }
         form.label(
             [
                 236,
-                settings_layout::field_label_y(326),
+                settings_layout::field_label_y(316),
                 136,
                 settings_layout::LABEL_HEIGHT,
             ],
             "卡片标题字号",
         )?;
-        let heading = form.edit([376, 326, 60, 24], "")?;
+        let heading = form.edit([376, 316, 60, 24], "")?;
+        // 说明放在第二行控件下面，整行宽；文本自己换行，行高按四行留。
         form.label(
-            [236, 358, 305, 44],
-            "留空＝正文 × 8/7；段名用「段名／分组标题」那列的字号。",
+            [34, 340, 493, 62],
+            "「正文」＝滚动字幕主体；「小字」＝时间列、年龄列、标签与页码。\r\n\
+「标题」只给警情卡顶部那行；留空＝正文 × 8/7。\r\n\
+点「…」选色或输入 #RRGGBB；字号按 1080p 像素；清空＝回默认。",
         )?;
-        form.group([20, 408, 521, 52], "排版")?;
+        form.group([20, 408, 521, 42], "排版")?;
         let fit = form.checkbox(
-            [34, 430, 493, 24],
+            [34, 426, 493, 22],
             FIT_TEXT,
             "放不下时自动缩字（关掉＝严格按字号，多了换行或分页）",
             false,
-        )?;
-        form.label(
-            [34, 466, 493, 46],
-            "「正文」＝该区域滚动字幕的主体文字；「小字」＝右侧时间列、卡片年龄列、特征标签与页码；\
-「标题」只用于警情卡顶部那行总结。点「…」选色，也可输入 #RRGGBB；字号是 1080p 下的像素值。\n\
-清空颜色或字号＝回到内置默认（正文 36 px、其余按比例派生）；不透明度 0–100%。",
         )?;
 
         let mut page = Self {
@@ -933,11 +939,13 @@ impl AppearancePage {
                 );
             }
         }
+        // 任一区域开着就显示为勾选：五个区域不一致时，显示未勾选会让下一次
+        // 保存把它们全部关掉。
         set_checked(
             self.fit,
             Module::ALL
                 .iter()
-                .all(|area| settings.subtitle_styles.blocks.get(*area).fit_text()),
+                .any(|area| settings.subtitle_styles.blocks.get(*area).fit_text()),
         );
     }
 
@@ -1004,14 +1012,14 @@ impl AppearancePage {
                 },
                 prefix_size: parse_size(
                     &prefix_size,
-                    MIN_FONT_SIZE,
+                    MIN_RENDERED_FONT_SIZE,
                     MAX_FONT_SIZE,
                     inherited.prefix_size,
                 )?,
             };
             style.text_size = parse_size(
                 &body_size,
-                MIN_FONT_SIZE,
+                MIN_RENDERED_FONT_SIZE,
                 MAX_FONT_SIZE,
                 inherited.body_size,
             )?;
@@ -1021,7 +1029,7 @@ impl AppearancePage {
             {
                 style.secondary_text_size = parse_size(
                     &entered(self.secondary[index]),
-                    MIN_FONT_SIZE,
+                    MIN_RENDERED_FONT_SIZE,
                     MAX_FONT_SIZE,
                     inherited.secondary_size,
                 )?;
@@ -1029,14 +1037,20 @@ impl AppearancePage {
             if area == Module::PoliceStatus {
                 style.heading_text_size = parse_size(
                     &entered(self.heading),
-                    MIN_FONT_SIZE,
+                    MIN_RENDERED_FONT_SIZE,
                     MAX_FONT_SIZE,
                     inherited.heading_size,
                 )?;
             }
-            style.fit_text = Some(checked(self.fit));
-            if area == Module::Lyrics && (style.text_size.is_some() || body_size.trim().is_empty())
-            {
+            // 五个区域共用这一个开关。只写在界面上真的改过的区域上，免得
+            // 各区域原本不一致时被一次保存统统改成同一个值。
+            let fit = checked(self.fit);
+            if style.fit_text() != fit {
+                style.fit_text = Some(fit);
+            }
+            // 歌词字号优先取旧的 `lyrics_size`；只要在这一页动过歌词，
+            // 就把旧字段清掉，否则「恢复默认」对它不起作用。
+            if area == Module::Lyrics {
                 legacy_lyrics = None;
             }
         }
@@ -1102,8 +1116,12 @@ impl Form {
         self.add(w!("STATIC"), 0, bounds, 0, text)
     }
 
+    /// 分组标题。这里原本放的是 `BS_GROUPBOX`：经典外观画一圈刻线、视觉样式画
+    /// 一圈浅色描边，深色底上那就是"贴了一块纸"。现在只留一行标题，分组靠
+    /// 留白和标题本身表达，整个页面只有一个底色。
     fn group(&mut self, bounds: [i32; 4], text: &str) -> Result<HWND> {
-        self.add(w!("BUTTON"), BS_GROUPBOX as u32, bounds, 0, text)
+        let [x, y, width, _] = bounds;
+        self.label([x, y, width.min(320), GROUP_TITLE_HEIGHT], text)
     }
 
     fn button(&mut self, bounds: [i32; 4], id: usize, text: &str) -> Result<HWND> {
@@ -1422,6 +1440,8 @@ mod tests {
             }
             let initial = Settings {
                 bottom_margin: 0.125,
+                // 界面上没有全局字号的入口：保存后必须原样留着，不能被默认值盖掉。
+                text_size: 36,
                 ..Settings::default()
             };
             let form = Preferences::create(parent, module, &initial, &directory)?;
@@ -1502,7 +1522,9 @@ mod tests {
                 Channels::default(),
                 Settings::default().channel_hotkeys(),
                 false,
-                SubtitleStyles::default(),
+                false,
+                initial.npc_mode,
+                initial.subtitle_styles.clone(),
             )?;
             assert_eq!(saved, Settings::read(&directory.join("hearclear.json"))?);
             assert_eq!(saved.display, Display::Bilingual);
@@ -1521,7 +1543,9 @@ mod tests {
                     Channels::default(),
                     Settings::default().channel_hotkeys(),
                     false,
-                    SubtitleStyles::default()
+                    false,
+                    initial.npc_mode,
+                    initial.subtitle_styles.clone()
                 )
                 .is_err());
             set_text(form.settings_hotkey, "");
