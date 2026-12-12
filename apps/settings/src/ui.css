@@ -473,3 +473,18 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 4px; }
 .cols-tune .input-num { width: 88px; }
 
 .cols-channels { grid-template-columns: minmax(0,1fr) 88px 190px 150px; }
+
+/* 画布上的文字：按配置的字号、行高、颜色排，宽了就换行。 */
+.hud-sample {
+  margin-top: 2px;
+  font-family: "HCRoboto", var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: hidden;
+  text-wrap: pretty;
+}
+.hud-heading { font-weight: 800; letter-spacing: -0.01em; }
+.hud-prefix { font-weight: 700; opacity: .92; margin-bottom: 2px; }
+
+.cols-tune { grid-template-columns: minmax(0,1fr) 110px 110px 90px; }
+.cols-tune .check { justify-content: center; }

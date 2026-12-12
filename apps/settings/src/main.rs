@@ -33,6 +33,8 @@ const STAGE_W: f64 = 1920.0;
 const STAGE_H: f64 = 1080.0;
 /// 预览画布在窗口里的实际宽度（px）。拖动时用它把鼠标位移换算回设计尺寸。
 const STAGE_CSS_W: f64 = 880.0;
+/// 画布上一像素等于多少屏幕像素：1920 设计宽度压到 880 的 CSS 宽度。
+const CANVAS_SCALE: f64 = STAGE_CSS_W / STAGE_W;
 
 // ─────────────────────────── 入口 ───────────────────────────
 
@@ -656,27 +658,27 @@ struct Area {
 const AREAS: [Area; 5] = [
     Area {
         name: "电台 / 播客",
-        sample: "对白两行预览…",
+        sample: "欢迎收听自由城之声，接下来这首歌来自洛圣都的深夜频道，送给还在路上的你。",
         rect: [200.0, 630.0, 620.0, 120.0],
     },
     Area {
         name: "音乐 / 歌词",
-        sample: "扫亮中的这一句",
+        sample: "我在城市里醒来，霓虹还在闪，脚步声散在雨里。",
         rect: [1080.0, 700.0, 620.0, 100.0],
     },
     Area {
         name: "路人 / 对白",
-        sample: "随机路人说的话",
+        sample: "你看见刚才那辆车往哪边开走了吗？白色那辆，开得飞快。",
         rect: [380.0, 470.0, 620.0, 90.0],
     },
     Area {
         name: "警频播报",
-        sample: "10-4 已收到，正在前往",
+        sample: "10-4 已收到，正在前往维斯普奇海滩，请求后援。",
         rect: [1240.0, 170.0, 520.0, 140.0],
     },
     Area {
         name: "警情卡",
-        sample: "02:14 持械抢劫",
+        sample: "02:14　维斯普奇海滩　两名嫌疑人驾驶白色轿车逃离，方向朝北。",
         rect: [1240.0, 350.0, 520.0, 300.0],
     },
 ];
@@ -762,12 +764,40 @@ fn LayoutPage() -> Element {
         .iter()
         .copied()
         .enumerate()
-        .map(|(index, area)| Pick {
-            index,
-            name: area.name,
-            sample: area.sample,
-            rect: rect_of(index),
-            active: drag.map(|d| d.module) == Some(index),
+        .map(|(index, area)| {
+            let style = block(&settings.subtitle_styles.blocks, index);
+            let scale = style.scale.unwrap_or(1.0);
+            let body = f64::from(style.text_size.unwrap_or(settings.text_size)) * scale;
+            let heading = f64::from(
+                style
+                    .heading_text_size
+                    .unwrap_or(style.text_size.unwrap_or(settings.text_size) * 8 / 7),
+            ) * scale;
+            let prefix = f64::from(
+                style
+                    .paint
+                    .prefix_size
+                    .unwrap_or(style.text_size.unwrap_or(settings.text_size) * 2 / 3),
+            ) * scale;
+            Pick {
+                index,
+                name: area.name,
+                sample: area.sample,
+                rect: rect_of(index),
+                active: drag.map(|d| d.module) == Some(index),
+                font: (body * CANVAS_SCALE).max(4.0),
+                line_height: (body * 1.24 * CANVAS_SCALE).max(5.0),
+                spacing: f64::from(style.letter_spacing) * CANVAS_SCALE,
+                color: rgba(
+                    style.paint.body.color,
+                    style.paint.body.opacity,
+                    [234, 208, 154],
+                ),
+                heading: (index == 4)
+                    .then(|| ("持械抢劫".to_string(), (heading * CANVAS_SCALE).max(4.0))),
+                prefix: (index == 4)
+                    .then(|| ("路况播报".to_string(), (prefix * CANVAS_SCALE).max(4.0))),
+            }
         })
         .collect();
 
@@ -806,14 +836,32 @@ fn LayoutPage() -> Element {
                         let mut drag = app.drag;
                         drag.set(None);
                     },
-                    for pick in picks.iter().copied() {
+                    for pick in picks.iter().cloned() {
                         div {
                             key: "{pick.index}",
                             class: if pick.active { "hud pick is-active" } else { "hud pick" },
                             style: pick_style(pick.rect),
                             onpointerdown: move |event: PointerEvent| drag_from(app, pick.index, pick.rect, event),
                             div { class: "hud-name", "{pick.name}" }
-                            div { class: "hud-sample", "{pick.sample}" }
+                            if let Some((title, size)) = pick.heading.clone() {
+                                div {
+                                    class: "hud-heading",
+                                    style: "font-size: {size:.1}px; line-height: {size:.1}px; color: {pick.color};",
+                                    "{title}"
+                                }
+                            }
+                            if let Some((text, size)) = pick.prefix.clone() {
+                                div {
+                                    class: "hud-prefix",
+                                    style: "font-size: {size:.1}px; line-height: {size:.1}px; color: {pick.color};",
+                                    "{text}"
+                                }
+                            }
+                            div {
+                                class: "hud-sample",
+                                style: "font-size: {pick.font:.1}px; line-height: {pick.line_height:.1}px; color: {pick.color}; letter-spacing: {pick.spacing:.2}px;",
+                                "{pick.sample}"
+                            }
                             span { class: "grip" }
                         }
                     }
@@ -895,6 +943,7 @@ fn LayoutPage() -> Element {
                     div { class: "th", "区域" }
                     div { class: "th", "整块缩放" }
                     div { class: "th", "换行宽度" }
+                    div { class: "th", "放不下时缩字" }
                 }
                 for (index, name) in BLOCK_NAMES.iter().enumerate() {
                     {
@@ -937,12 +986,25 @@ fn LayoutPage() -> Element {
                                             };
                                     }),
                                 }
+                                label { class: "check",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: style.fit_text(),
+                                        onchange: move |event: FormEvent| {
+                                            let on = event.value() == "true";
+                                            set(&|s: &mut Settings| {
+                                                block_mut(&mut s.subtitle_styles.blocks, index).fit_text = Some(on);
+                                            });
+                                        },
+                                    }
+                                    span { "缩" }
+                                }
                             }
                         }
                     }
                 }
             }
-            div { class: "card-note", "缩放 0.50–2.00；换行宽度按百分比填（30–100），只有电台和路人用得上。" }
+            div { class: "card-note", "缩放 0.50–2.00；换行宽度按百分比填（30–100），只有电台和路人用得上；「缩」＝这一区域放不下时自动缩字，和「配色与字号」页是一个开关。" }
                         div { class: "card-body",
                 TextField {
                     label: "自定义布局文件",
@@ -966,13 +1028,23 @@ fn LayoutPage() -> Element {
 }
 
 /// 画布上一块可拖区域：名字、示例字、当前矩形、是不是正在被拖。
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Pick {
     index: usize,
     name: &'static str,
+    /// 画布上要画的文字：就是这一句，按配置的字号、颜色、换行宽度排。
     sample: &'static str,
     rect: [f64; 4],
     active: bool,
+    /// 正文 CSS 字号（已经按画布缩放换算成屏幕像素）。
+    font: f64,
+    line_height: f64,
+    color: String,
+    spacing: f64,
+    /// 警情卡的标题，跟着 `heading_text_size` 走。
+    heading: Option<(String, f64)>,
+    /// 段名／分组标题，跟着 `prefix_size` 走。
+    prefix: Option<(String, f64)>,
 }
 
 /// 某个频道自己的样式（`ChannelStyle`），用于「显示方式」那一栏。
@@ -1118,6 +1190,13 @@ fn FontsPage() -> Element {
 }
 
 // ─────────────────────────── 配色与字号 ───────────────────────────
+
+/// 带不透明度的 `rgba(...)`；不透明度是 0–100 的百分数。
+fn rgba(color: Option<[u8; 3]>, opacity: u8, fallback: [u8; 3]) -> String {
+    let [r, g, b] = color.unwrap_or(fallback);
+    let alpha = f64::from(opacity.min(100)) / 100.0;
+    format!("rgba({r}, {g}, {b}, {alpha:.2})")
+}
 
 fn hex(color: Option<[u8; 3]>, fallback: [u8; 3]) -> String {
     let [r, g, b] = color.unwrap_or(fallback);
@@ -1269,7 +1348,7 @@ fn ColorsPage() -> Element {
             div { class: "card-head", span { class: "card-title", "排版" } }
             div { class: "card-body",
                 Toggle {
-                    label: "放不下时自动缩字",
+                    label: "放不下时自动缩字（全部区域）",
                     on: settings.subtitle_styles.blocks.dialogue.fit_text(),
                     hint: "关掉＝严格按字号，多了换行或分页；五个区域共用这一个开关。",
                     onchange: move |value: bool| set(&|s: &mut Settings| {
@@ -1724,7 +1803,10 @@ fn click_install_all(
                 }
             }
             if failed == 0 {
-                jobs::done("全部库都装好了，游戏里关掉再打开对应频道即可。".to_owned(), false);
+                jobs::done(
+                    "全部库都装好了，游戏里关掉再打开对应频道即可。".to_owned(),
+                    false,
+                );
             } else {
                 jobs::done(format!("有 {failed} 个库没装好，看上面的提示。"), true);
             }

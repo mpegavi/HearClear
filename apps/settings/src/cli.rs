@@ -14,7 +14,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use hearclear::install::{self, Pack};
+use hearclear::install;
+#[cfg(windows)]
+use hearclear::install::Pack;
 
 /// 有参数就走命令行，没参数回 `None`（交给界面）。
 pub fn run(args: Vec<String>) -> Option<Result<(), String>> {
@@ -25,7 +27,9 @@ pub fn run(args: Vec<String>) -> Option<Result<(), String>> {
         #[cfg(windows)]
         "--download-radio" => download_radio(args.next()),
         #[cfg(not(windows))]
-        "--download-radio" => Err("下载电台库要走 Windows 的 curl，这个平台请用 --install-radio。".into()),
+        "--download-radio" => {
+            Err("下载电台库要走 Windows 的 curl，这个平台请用 --install-radio。".into())
+        }
         "--apply-upgrade" => apply_upgrade(args.collect()),
         "--version" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -92,14 +96,11 @@ fn apply_upgrade(mut args: Vec<String>) -> Result<(), String> {
     let package = path(positional.next(), " 增量包路径")?;
     let directory = path(positional.next(), " mods 目录")?;
     let cancel = AtomicBool::new(false);
-    let summary = install::apply_upgrade(
-        &package,
-        &directory,
-        version.as_deref(),
-        &cancel,
-        &|line| println!("{line}"),
-    )
-    .map_err(describe)?;
+    let summary =
+        install::apply_upgrade(&package, &directory, version.as_deref(), &cancel, &|line| {
+            println!("{line}")
+        })
+        .map_err(describe)?;
     println!("{summary}");
     Ok(())
 }
