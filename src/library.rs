@@ -905,3 +905,131 @@ fn warm_file(path: &Path, limit: u64) {
         })
         .ok();
 }
+
+#[cfg(test)]
+mod upstream_probe {
+    use super::{Channel, Library, References};
+    use std::path::PathBuf;
+
+    /// Reads an upstream police package staged on disk.
+    ///
+    /// The upstream package ships a per-track forward index next to the
+    /// candidate postings. This probe proves the reader takes it, because the
+    /// reference confirmation is the one gate the upstream package can satisfy
+    /// and ours cannot.
+    ///
+    /// Point `HEARCLEAR_UPSTREAM_POLICE` at the package root to run it.
+    #[test]
+    fn an_upstream_police_pack_exposes_its_track_index() {
+        let Ok(root) = std::env::var("HEARCLEAR_UPSTREAM_POLICE") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let mut library =
+            Library::open(&root, "zh-Hans", Channel::Police).expect("the upstream pack opens");
+        println!("reference notice: {:?}", library.reference_notice);
+        assert!(
+            matches!(library.references, References::Track(_)),
+            "the per-track index did not open: {:?}",
+            library.reference_notice
+        );
+        let mut rows = 0usize;
+        for track in 0..64 {
+            let found = library
+                .reference_rows(track, 0, 4096)
+                .expect("rows for a track")
+                .expect("the track index answers");
+            rows += found.len();
+        }
+        println!("rows in the first 64 tracks: {rows}");
+        assert!(rows > 0, "the per-track index returned nothing");
+    }
+}
+
+#[cfg(test)]
+/// 上游包的兼容性检验（env 门控：`HEARCLEAR_UPSTREAM_POLICE` 指向包根目录）。
+///
+/// 上游包里**没有原始音频**（只有 DCT/谱压缩参考与倒排表），所以「把现场
+/// 声音喂进去」这条路在上游包里没法复现。但上游的按轨索引里存的是**原始
+/// 音频的哈希**——拿它当查询、用我们自己的倒排计票去投票，正确的录音必须
+/// 排第一。这是对「上游包和我们的索引口径同源」的正面检验，不需要现场
+/// 音频，也不需要上游的 WAV。
+#[cfg(test)]
+mod upstream_compat {
+    use super::Library;
+    use crate::radio::Channel;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::path::PathBuf;
+
+    #[test]
+    fn upstream_postings_name_the_track_the_rows_came_from() {
+        let Ok(root) = std::env::var("HEARCLEAR_UPSTREAM_POLICE") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let mut library =
+            Library::open(&root, "zh-Hans", Channel::Police).expect("the upstream pack opens");
+        assert!(
+            library.tracks.len() > 1000,
+            "the upstream pack carries the whole game: {} tracks",
+            library.tracks.len()
+        );
+
+        // 找一条在按轨索引里有足够行的录音。
+        let ids: Vec<i64> = library.tracks.keys().copied().take(4096).collect();
+        let mut picked = None;
+        for track in ids {
+            if let Ok(Some(rows)) = library.reference_rows(track, 0, 100_000) {
+                if rows.len() > 50 {
+                    picked = Some((track, rows));
+                    break;
+                }
+            }
+        }
+        let (track, rows) = picked.expect("a track with reference rows");
+
+        // 行是（参考帧, 哈希）。把它们当查询，等于「拿这条录音自己的指纹去查
+        // 整库」——正确的录音必须得票最多。
+        let mut query: BTreeMap<u32, BTreeSet<i32>> = BTreeMap::new();
+        for (reference, hash) in &rows {
+            query.entry(*hash).or_default().insert(*reference as i32);
+        }
+        assert!(
+            query.len() > 20,
+            "the track index gave us {} distinct hashes",
+            query.len()
+        );
+
+        let mut postings = Vec::new();
+        let mut upper: HashMap<(i64, i64), usize> = HashMap::new();
+        for (hash, times) in &query {
+            library.postings(*hash, &mut postings).expect("a postings lookup");
+            for &(other, reference) in &postings {
+                for &offset in times {
+                    *upper.entry((other, reference - i64::from(offset))).or_default() += 1;
+                }
+            }
+        }
+        assert!(!upper.is_empty(), "the upstream postings answered the query");
+
+        // 每条录音取相邻三档的最大值（上游 `rolling_votes` 的三连合并）。
+        let mut best: HashMap<i64, usize> = HashMap::new();
+        for (&(other, shift), &votes) in &upper {
+            let merged = upper.get(&(other, shift - 1)).copied().unwrap_or(0)
+                + votes
+                + upper.get(&(other, shift + 1)).copied().unwrap_or(0);
+            let entry = best.entry(other).or_default();
+            *entry = (*entry).max(merged);
+        }
+        let (winner, votes) = best
+            .iter()
+            .max_by_key(|&(other, votes)| (*votes, std::cmp::Reverse(*other)))
+            .map(|(&other, &votes)| (other, votes))
+            .expect("a winner");
+        assert_eq!(
+            winner, track,
+            "the track its own hashes came from must win: {votes} votes"
+        );
+        assert!(votes >= 10, "the winner needs real evidence: {votes} votes");
+    }
+}

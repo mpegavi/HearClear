@@ -1166,3 +1166,114 @@ mod tests {
         assert!(short_pair(&filter(&other), &filter(&reference), 0.63, 0.63, None).is_none());
     }
 }
+
+#[cfg(test)]
+mod upstream_probe {
+    use super::{Bank, RATE};
+    use crate::radio::{Channel, Radio};
+    use std::path::PathBuf;
+
+    /// 把一个上游警频包跑一遍整库扫描，并给这次扫描定一个预算。
+    ///
+    /// 上游包里**没有原始音频**（只有 DCT/谱压缩参考与倒排表），所以这里
+    /// 喂进去的解码参考并不是现场声音：它提名不出正确的录音是意料之中的
+    /// （峰值哈希与倒排不同源）。这个探针要回答的是另一个问题——
+    /// **上游规模下，我们的一次整库扫描要花多久**：上游包有上百万条录音，
+    /// 扫描慢了就会被 `trim` 裁掉，裁掉的窗就是「警频那句话没上屏」。
+    ///
+    /// 指向包根目录才跑：`HEARCLEAR_UPSTREAM_POLICE`。
+    #[test]
+    fn an_upstream_package_searches_within_budget() {
+        let Ok(root) = std::env::var("HEARCLEAR_UPSTREAM_POLICE") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let library =
+            crate::library::Library::open(&root, "zh-Hans", Channel::Police).expect("the pack opens");
+        let path = library
+            .waveform_path
+            .clone()
+            .expect("the upstream pack carries a waveform bank");
+        let (id, revision, signature) = library.waveform_binding().expect("a binding");
+        let mut bank =
+            Bank::open(&path, &id, &revision, &signature).expect("the upstream waveform bank opens");
+        let mut picked = None;
+        for (&track, info) in library.tracks.iter() {
+            if info.duration > 3.0 {
+                picked = Some((track, info.duration));
+                break;
+            }
+        }
+        let (track, duration) = picked.expect("a track with a reference");
+        let pcm = bank
+            .reference(track, duration)
+            .expect("a reference decodes")
+            .expect("the track has a reference");
+        let peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(
+            peak > 0.01,
+            "the upstream reference decodes to audio, not silence: peak {peak}"
+        );
+
+        println!(
+            "PROBE fed track {track} id {}",
+            library.tracks.get(&track).map(|info| info.id.clone()).unwrap_or_default()
+        );
+        let radio = Radio::open_channel(&root, "zh-Hans", Channel::Police).expect("the lane opens");
+        let mut stream = radio.stream(RATE as u32).expect("a stream");
+        let mut end = 0.0;
+        for chunk in pcm.chunks(4096) {
+            end += chunk.len() as f64 / RATE as f64;
+            stream.push_views(&[chunk], end).expect("a push");
+            // 实时喂：快一百倍回放会把每一份搜索结果都变成过期结果。
+            std::thread::sleep(std::time::Duration::from_secs_f64(
+                chunk.len() as f64 / RATE as f64,
+            ));
+        }
+
+        // 搜索在它自己的线程里跑，扫完要有人来取。持续喂静音把时间推下去，
+        // 播放线程才会一轮一轮地去问。
+        let quiet = vec![0.0_f32; 4096];
+        let mut diagnostics = String::new();
+        let mut windows = 0u64;
+        let mut search_micros = 0u64;
+        for _ in 0..160 {
+            end += quiet.len() as f64 / RATE as f64;
+            stream.push_views(&[&quiet], end).expect("a push");
+            std::thread::sleep(std::time::Duration::from_secs_f64(
+                quiet.len() as f64 / RATE as f64,
+            ));
+            let report = stream.take_diagnostics();
+            if report.trim().is_empty() {
+                continue;
+            }
+            diagnostics.push_str(&report);
+            windows = number_after(&report, "search windows ").unwrap_or(windows);
+            search_micros = number_after(&report, "search_ms last ").unwrap_or(search_micros) * 1000;
+            if windows >= 1 {
+                break;
+            }
+        }
+        println!("diagnostics: {diagnostics}");
+        assert!(
+            windows >= 1,
+            "the search thread never finished a sweep: {diagnostics}"
+        );
+        // 上游包有上百万条录音；一次整库扫描超过三秒就说明又被裁了。
+        assert!(
+            search_micros <= 3_000_000,
+            "a full-library sweep took {} ms",
+            search_micros / 1000
+        );
+    }
+
+    /// 报告里 `name N` 后面那个数。
+    fn number_after(report: &str, name: &str) -> Option<u64> {
+        report
+            .split(name)
+            .skip(1)
+            .next()
+            .and_then(|tail| tail.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+    }
+}

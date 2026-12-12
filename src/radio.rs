@@ -618,6 +618,16 @@ fn rare_weight(count: usize, cap: usize) -> f64 {
 ///
 /// 库里查不到的哈希按上限处理，也就是给最低权重，而不是当成罕见哈希——
 /// 「不知道」不能变成「很稀有」的证据。
+/// 相邻三档的票数之和（上游 `rolling_votes` 的三连合并）。
+///
+/// 上游 `rolling_votes::top_if` 只对头部候选做这个合并，我们现在也一样：
+/// 表里存精确票，要比较时才合并。
+fn merged_votes(upper: &std::collections::HashMap<(i64, i64), usize>, track: i64, shift: i64) -> usize {
+    upper.get(&(track, shift - 1)).copied().unwrap_or(0)
+        + upper.get(&(track, shift)).copied().unwrap_or(0)
+        + upper.get(&(track, shift + 1)).copied().unwrap_or(0)
+}
+
 fn rank_candidates(
     upper: &std::collections::HashMap<(i64, i64), usize>,
     hits: &std::collections::HashMap<(i64, i64), Vec<(u32, i32)>>,
@@ -628,8 +638,11 @@ fn rank_candidates(
         let seen = counts.get(&hash).copied().unwrap_or(cap);
         rare_weight(seen.min(cap).max(1), cap)
     };
-    let mut ranked: Vec<((i64, i64), usize)> =
-        upper.iter().map(|(&key, &votes)| (key, votes)).collect();
+    // 排名用的票数是三连合并后的值：表里存的是精确票，合并只在这一步算。
+    let mut ranked: Vec<((i64, i64), usize)> = upper
+        .iter()
+        .map(|(&key, _)| (key, merged_votes(upper, key.0, key.1)))
+        .collect();
     let score = |key: &(i64, i64)| {
         hits.get(key).map_or(0.0, |shared| {
             let mut distinct = std::collections::BTreeSet::new();
@@ -2819,7 +2832,6 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
         let matched = match found {
             Ok(found) => found,
             Err(error) => {
-                // Keep the reason: a broken index otherwise reads as silence.
                 mailbox.fail(format!("Discovery failed: {error}"));
                 None
             }
@@ -4631,10 +4643,13 @@ impl Radio {
                     continue;
                 }
                 for &offset in times {
+                    // 只记**精确位移**。上游 `compact_postings.py:grouped_votes`
+                    // 也是这么存的：±1 的合并推迟到排名那一步
+                    // （`rolling_votes::top_if`）。我们原来在计票时就展开 ±1，
+                    // 一次查询能把表撑到 250 万条，整库扫描因此要 0.2–1.7 秒，
+                    // 被 `trim` 裁掉的窗就变成「警频那句话没上屏」。
                     let shift = reference - i64::from(offset);
-                    for adjacent in shift - 1..=shift + 1 {
-                        *upper.entry((track, adjacent)).or_default() += 1;
-                    }
+                    *upper.entry((track, shift)).or_default() += 1;
                 }
             }
         };
@@ -4649,8 +4664,10 @@ impl Radio {
         self.diag.anchors += upper.len() as u64;
         let floor = config.min_votes / 2;
         let mut keep = HashSet::<(i64, i64)>::new();
-        for (&(track, shift), &votes) in &upper {
-            if votes >= floor {
+        for (&(track, shift), _) in &upper {
+            // 门限看的是三连合并后的票数（和展开 ±1 时算出来的一样），
+            // 但表里只留精确位移。
+            if merged_votes(&upper, track, shift) >= floor {
                 for adjacent in shift - 1..=shift + 1 {
                     keep.insert((track, adjacent));
                 }
