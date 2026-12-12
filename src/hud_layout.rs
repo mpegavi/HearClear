@@ -150,7 +150,11 @@ impl HudPanel {
         let font_size = (font_size.round() as i32).clamp(min_font, crate::settings::MAX_FONT_SIZE);
         // 警情卡整张卡片的尺寸都从 `font_size` 派生（标题、标签、行距、内边距、
         // 边框），所以「正文字号」只需要在这里乘一个比例，其余会一起跟着变。
-        let font_size = if module == Module::PoliceStatus {
+        //
+        // 字号只有一个入口：外观页里给警情卡填的正文字号。`police_card_scale`
+        // 只是旧配置的兼容手段——卡片没单独设过字号时，才用它缩放继承来的
+        // 字号；一旦设过绝对字号，百分比就不再叠加，免得两处互相打架。
+        let font_size = if module == Module::PoliceStatus && block.text_size.is_none() {
             (font_size * i32::from(styles.police_card_scale()) / 100)
                 .clamp(min_font, crate::settings::MAX_FONT_SIZE)
         } else {

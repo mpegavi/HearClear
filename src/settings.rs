@@ -326,9 +326,12 @@ pub struct SubtitleStyles {
     pub police_feed: PoliceFeedMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_recent_lines: Option<u8>,
+    /// 警情卡翻页时长（秒，10–90）：卡片内容多于一页时按这个节奏翻页，
+    /// 上限是 `CARD_LIFE`（18 秒）。它不再决定卡片何时消失。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_idle_seconds: Option<u8>,
-    /// 警情卡正文字号百分比（30–250）。`None` 表示跟随对白字号。
+    /// 旧配置的兼容字段：警情卡正文字号的百分比（30–250）。只有在外观页
+    /// 没给警情卡单独设正文字号时才生效；设了绝对字号就以它为准。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_card_scale: Option<u8>,
 }

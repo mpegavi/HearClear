@@ -4,10 +4,9 @@ use hearclear::{
     hud_layout::{HudLayout, HudPanel, Module},
     radio::Channel,
     BlockPaint, Channels, Display, InkStyle, LyricsMode, PoliceDisplay, PoliceFeedMode, Result,
-    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_SCALE,
-    DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
-    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_FONT_SIZE, POLICE_CARD_SCALE_RANGE,
-    POLICE_IDLE_SECONDS_RANGE,
+    Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_IDLE_SECONDS,
+    DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE, MAX_POLICE_RECENT_LINES,
+    MAX_SUBTITLE_OFFSET_MS, MIN_FONT_SIZE, POLICE_IDLE_SECONDS_RANGE,
 };
 use std::{
     collections::BTreeMap,
@@ -92,7 +91,7 @@ impl Preferences {
         )?;
         form.label([35, 138, 113, 22], "默认字号")?;
         let text_size = form.edit([164, 134, 80, 24], &settings.text_size.to_string())?;
-        form.label([255, 138, 255, 22], "6–1000 px（以 1080p 为基准）")?;
+        form.label([255, 138, 255, 22], "6–1000 px，没单独设过的区域都用它")?;
 
         form.label([35, 215, 113, 22], "数据库语言")?;
         let language = form.combo(
@@ -570,7 +569,6 @@ pub(super) struct PolicePage {
     display: HWND,
     feed: HWND,
     recent_lines: HWND,
-    card_scale: HWND,
     idle_seconds: HWND,
 }
 
@@ -611,23 +609,24 @@ impl PolicePage {
             "画面上实际显示的条数也取决于预览区域的高度。",
         )?;
 
-        form.group([20, 304, 521, 126], "警情卡收起时间")?;
-        form.label([35, 340, 122, 22], "无更新后收起")?;
+        form.group([20, 304, 521, 126], "警情卡")?;
+        form.label([35, 340, 122, 22], "翻页时长")?;
         let idle_seconds = form.edit(
             [164, 336, 66, 24],
             &styles.police_idle_seconds().to_string(),
         )?;
         form.label([245, 340, 250, 22], "秒（10–90）")?;
-        form.label([35, 374, 122, 22], "正文字号")?;
-        let card_scale = form.edit([164, 370, 66, 24], &styles.police_card_scale().to_string())?;
-        form.label([245, 374, 250, 22], "％（30–250，100 为默认）")?;
+        form.label(
+            [35, 372, 481, 44],
+            "卡片内容多于一页时按这个节奏自动翻页（上限 18 秒）。\n\
+             卡片不会自己消失；字号和颜色在「外观」页统一设置。",
+        )?;
         Ok(Self {
             controls: form.controls,
             display,
             feed,
             recent_lines,
             idle_seconds,
-            card_scale,
         })
     }
 
@@ -662,15 +661,8 @@ impl PolicePage {
             self.idle_seconds,
             POLICE_IDLE_SECONDS_RANGE,
             DEFAULT_POLICE_IDLE_SECONDS,
-            "警情卡无更新收起时间请输入 10 到 90 秒。",
+            "警情卡翻页时长请输入 10 到 90 秒。",
         )?;
-        let card_scale = number(
-            self.card_scale,
-            POLICE_CARD_SCALE_RANGE,
-            DEFAULT_POLICE_CARD_SCALE,
-            "警情卡正文字号请输入 30 到 250（百分比）。",
-        )?;
-        styles.police_card_scale = card_scale;
         styles.police_recent_lines = recent_lines;
         styles.police_idle_seconds = idle_seconds;
         styles.police_feed = if current(self.feed) == 1 {
@@ -689,7 +681,6 @@ impl PolicePage {
     pub fn fill_defaults(&self, styles: &SubtitleStyles) {
         set_text(self.recent_lines, &styles.recent_police_lines().to_string());
         set_text(self.idle_seconds, &styles.police_idle_seconds().to_string());
-        set_text(self.card_scale, &styles.police_card_scale().to_string());
     }
 }
 
