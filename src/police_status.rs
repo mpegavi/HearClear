@@ -33,7 +33,9 @@ pub(crate) fn card_review_window(idle_seconds: u8) -> Duration {
     Duration::from_secs_f64(CARD_LIFE.min(f64::from(idle_seconds)))
 }
 
+// 保留给「手动翻页 / 分页计算」；当前卡片不再自动翻页，故暂未调用。
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 pub(crate) fn card_page(elapsed: Duration, page_count: usize, review_window: Duration) -> usize {
     if page_count <= 1 {
         return 0;
@@ -43,6 +45,7 @@ pub(crate) fn card_page(elapsed: Duration, page_count: usize, review_window: Dur
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn elapsed_for_page(
     page: usize,
     page_count: usize,
@@ -158,14 +161,6 @@ enum CardSectionKind<'a> {
 pub(crate) struct CardSection<'a> {
     pub label: &'a str,
     pub lines: Vec<CardLine>,
-    /// 这一段是否该画成一排 chip 而不是普通文字行。
-    ///
-    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
-    /// 只有部署段是 chip：上游把在场单位画成一排带阶段色的小方块
-    /// （`PoliceChannelOverlay.qml` 的支援 chip，GtaSub `GtaSub.cs:4720` 起
-    /// 照抄），「已到场」还用红底红框标出来。普通文字行做不到这种「一眼看出
-    /// 谁在现场」，所以这一段交给渲染端按 chip 排。
-    pub chips: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -4103,7 +4098,6 @@ mod tests {
         let card = status.card(12.0).unwrap();
         let sections = card.sections();
         // 纯文字卡：任何段都不再画 chip 小方块。
-        assert!(sections.iter().all(|section| !section.chips));
         let deployment = sections.last().expect("部署段应该存在");
         assert_eq!(deployment.lines.len(), 1);
         let text = &deployment.lines[0].text;

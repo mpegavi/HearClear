@@ -1902,9 +1902,9 @@ mod police_card_text_tests {
         assert_eq!(row_fade(Some(0)), 255);
         assert_eq!(row_fade(Some(3)), 255);
         assert!(row_fade(Some(20)) < 255);
-        assert!(row_fade(Some(20)) > 70);
-        assert_eq!(row_fade(Some(45)), 70);
-        assert_eq!(row_fade(Some(900)), 70);
+        assert!(row_fade(Some(20)) > 200);
+        assert_eq!(row_fade(Some(120)), 200);
+        assert_eq!(row_fade(Some(900)), 200);
         // 压暗只动 alpha，三个颜色通道保持原样。
         assert_eq!(scale_alpha([10, 200, 30, 255], 70), [10, 200, 30, 70]);
         assert_eq!(scale_alpha([10, 200, 30, 128], 0), [10, 200, 30, 0]);

@@ -70,11 +70,7 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                     .collect(),
             };
             // 标题区（`Phase`/`Visual`/`Search`）由 `Card.heading` 单独画，这里不再重复。
-            CardSection {
-                label: "",
-                lines,
-                chips: false,
-            }
+            CardSection { label: "", lines }
         })
         .filter(|section| !section.lines.is_empty())
         .collect()
