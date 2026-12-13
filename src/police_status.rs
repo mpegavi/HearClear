@@ -155,7 +155,7 @@ impl Card {
     }
 
     /// Seconds on the clock are not a new fact. Paging stays on the same card.
-    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
+    #[allow(dead_code)] // 旧 `Card` 兼容路径，批次 5 随 `Status::card` 删除
     pub(crate) fn same_facts(&self, other: &Self) -> bool {
         // 方案 V2 §D08：显示内容是否「同一件事」，只看文字、主体和语义状态
         // （未确认 / 已历史化）。单次确认只会推 `observed_at` 和年龄文字，
@@ -198,6 +198,7 @@ enum CardSectionKind<'a> {
 
 #[cfg(any(windows, test))]
 pub(crate) struct CardSection<'a> {
+    #[allow(dead_code)] // 旧文本组合器的兼容字段
     pub label: &'a str,
     pub lines: Vec<CardLine>,
     /// 这一段的行要不要在右侧显示时间桶（方案 §07.2：只有位置 / 支援 / 追踪
@@ -231,7 +232,7 @@ impl CardLine {
     /// in or highlight once. It is derived from what is on screen, never from
     /// the clock and never from the underlying fact, so composed lines that
     /// merge several facts still compare correctly.
-    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
+    #[allow(dead_code)] // 旧 `Card` 兼容路径，批次 5 删除
     pub(crate) fn revision(&self) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut eat = |bytes: &[u8]| {
@@ -258,10 +259,10 @@ pub(crate) struct CardSpan {
     #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
     pub text: String,
     /// true = 用强调色画（渲染端的 `inks[1]`）。
-    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
+    #[allow(dead_code)] // 旧 `Card` 兼容路径，批次 5 删除
     pub alert: bool,
     /// true = 这段只是「可能 / 转述」，用未确认色 #BFC4CC 画（需求 §7.6）。
-    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
+    #[allow(dead_code)] // 旧 `Card` 兼容路径，批次 5 删除
     pub muted: bool,
 }
 
@@ -278,6 +279,7 @@ impl CardSpan {
 
 #[cfg(any(windows, test))]
 impl Card {
+    #[allow(dead_code)] // 旧 `Card` 兼容路径，批次 5 删除
     pub(crate) fn sections(&self) -> Vec<CardSection<'_>> {
         composer::sections(self)
     }
