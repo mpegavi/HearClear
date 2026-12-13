@@ -263,7 +263,9 @@ pub fn view(
 ///
 /// 与 `age_seconds`（整卡按 5 秒 / 60 秒取整）分开：那个是排版用的粗粒度，这个
 /// 是文案用的桶，边界按方案 §07.3。
-#[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 渲染端会问
+/// 现在卡片不再给每条事实显示秒数（需求 §8.2），这个格式化只留给测试与将来的
+/// 时间标记文案，故只在测试构建里编译。
+#[cfg(test)]
 pub fn format_age(seconds: f64) -> String {
     let seconds = seconds.max(0.0);
     if seconds < 5.0 {
