@@ -701,23 +701,25 @@ fn match_audio(
             card_at = now + Duration::from_millis(100);
             Some({
                 stream.set_wanted_stars(crate::wanted::player_stars());
-                let mut ids = shared
-                    .lock()
-                    .map(|hud| {
-                        hud.police_broadcasts
-                            .iter()
-                            .filter(|entry| now < entry.show_until)
-                            .map(|entry| entry.broadcast.caption.audio_id.clone())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                // 只报「本帧真正在屏上的那几句」。以前这里把
+                // `police_broadcasts` 里所有未到 show_until 的句子都拿来续期，
+                // 而那个窗口是 24 小时，等于把开服以来的每一条警频都算成
+                // 「还在播」——事实于是永远新鲜，卡片永远显示「刚刚」。
+                let mut active = Vec::new();
                 for entry in broadcast.iter().chain(partner.iter()) {
-                    let id = entry.caption.audio_id.clone();
-                    if !id.is_empty() && !ids.contains(&id) {
-                        ids.push(id);
+                    if entry.caption.audio_id.is_empty() {
+                        continue;
                     }
+                    let onset = entry.onset();
+                    let ends_at =
+                        entry.started_at + (entry.caption.cue.end - entry.caption.cue.start);
+                    active.push(crate::police_status::ActiveSpeech {
+                        audio_id: entry.caption.audio_id.clone(),
+                        onset,
+                        ends_at,
+                    });
                 }
-                stream.note_visible_police(&ids, audio_now);
+                stream.note_active_police(&active, audio_now);
                 stream.police_card(audio_now)
             })
         } else {

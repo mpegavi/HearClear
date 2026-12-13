@@ -27,6 +27,16 @@ impl Broadcast {
             started_at,
         }
     }
+
+    /// 句首在音频时钟上的时刻。
+    ///
+    /// `started_at` 是「这个音频时刻刚好读到 cue.start」，所以句首 = 该时刻
+    /// 减去 cue 内的偏移。警情事实的 `observed_at` 记的正是句首，两者用这个
+    /// 值对齐，才不会随着字幕在屏幕上停留多久而漂移。
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时会读
+    pub fn onset(&self) -> f64 {
+        self.started_at - self.caption.cue.start
+    }
 }
 
 #[derive(Clone)]

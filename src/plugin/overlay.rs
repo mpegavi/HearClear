@@ -652,7 +652,10 @@ impl CaptionWindow {
         );
         // 被删掉的事实在原位淡出（需求 §7.7）：上一帧有、这一帧没有的行，
         // 保留文字和纵坐标，交给下一帧按 220ms 淡出。
-        let live_rows: Vec<u64> = drawn_rows.iter().map(|(revision, _, _)| *revision).collect();
+        let live_rows: Vec<u64> = drawn_rows
+            .iter()
+            .map(|(revision, _, _)| *revision)
+            .collect();
         for (revision, text, y) in self.last_rows.drain(..) {
             if !live_rows.contains(&revision) {
                 ghosts.push((text, y, now));
@@ -2537,7 +2540,11 @@ fn draw_card_dim(
     let mut previous = None;
     for row in &layout.rows[pages[page].clone()] {
         let text = row_text(row);
-        if !text.is_empty() && !out_rows.iter().any(|(revision, _, _)| *revision == row.revision) {
+        if !text.is_empty()
+            && !out_rows
+                .iter()
+                .any(|(revision, _, _)| *revision == row.revision)
+        {
             out_rows.push((row.revision, text, top));
         }
         top += layout.before_row(row.section, previous);

@@ -7166,9 +7166,13 @@ impl Stream {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))] // 由 Windows 运行时的字幕上屏回调调用
-    pub(crate) fn note_visible_police(&mut self, ids: &[String], now: f64) {
+    pub(crate) fn note_active_police(
+        &mut self,
+        active: &[crate::police_status::ActiveSpeech],
+        now: f64,
+    ) {
         if let Some(police) = &mut self.radio.police {
-            police.status.note_visible_audio(ids, now);
+            police.status.note_active_broadcasts(active, now);
         }
     }
 

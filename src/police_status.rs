@@ -2,6 +2,7 @@
 
 #[cfg(any(windows, test))]
 mod composer;
+mod lifecycle;
 mod metadata;
 mod scope;
 mod support;
@@ -25,6 +26,17 @@ const OFFICER_ALERT_PRIORITY: f64 = 6.5;
 const SUPPORT_LIFE: f64 = 20.0;
 #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
 const SUPPORT_TAIL: f64 = 5.0;
+/// 支援行的绝对上限（秒，自句首起算）。
+///
+/// 字幕续期只允许把窗口做长到「阅读窗口」和「句尾 + 5 秒」里较大的那个；如果
+/// 一条播报在音频里被反复续帧，或者下游把同一句的 `ends_at` 算错，这个上限保证
+/// 支援行不会永远挂在卡上。65 秒够读完最长的一句警频，再长就没有信息意义了。
+const SUPPORT_HARD_CAP: f64 = 65.0;
+/// 判定「同一条播报实例」时句首允许的误差（秒）。
+///
+/// 事实的 `observed_at` 取的是句首，字幕这一侧按 `started_at - cue.start` 反推
+/// 句首，两边差几帧是正常的；差出一大截说明是另一次播放，不能算续期。
+const SPEECH_ONSET_SLACK: f64 = 0.16;
 const VISUAL_STALE_AFTER: f64 = 30.0;
 const FACT_HISTORY: f64 = 90.0;
 const REPORT_LIMIT: usize = 128;
@@ -1146,6 +1158,20 @@ fn clean(value: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// 一条正在播放（或刚播完仍在屏上）的已确认警频实例。
+///
+/// 只带三样东西：它播的是哪条音频、句首在音频时钟上的时刻、这句话什么时候
+/// 播完。`plugin` 每帧从字幕流里现取，不缓存历史——事实的寿命只能由「这一次
+/// 播报」决定，缓存下来的旧实例会把已经过期的线索无限续命。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveSpeech {
+    pub audio_id: String,
+    /// 句首（音频时钟秒），与 `KnownField::observed_at` 同一坐标系。
+    pub onset: f64,
+    /// 这句话结束播放的音频时刻。
+    pub ends_at: f64,
+}
+
 #[derive(Default)]
 pub struct Status {
     recent: VecDeque<(String, f64)>,
@@ -1203,14 +1229,65 @@ struct FieldKey {
     detail: String,
 }
 
+/// 一条被确认过的事实。
+///
+/// 四个时间戳各管一件不同的事，别再合并成一个「更新时间」——上游把它们分开记，
+/// 就是为了让「刚才说过什么」「这条多久没变」「这条什么时候第一次出现」互不
+/// 干扰（方案 §05）。
 #[derive(Clone)]
+#[allow(dead_code)] // 时间字段与 `revision` 下一轮接进渲染层，先保证写入正确
 struct KnownField {
     values: BTreeMap<String, String>,
     observed_at: f64,
     source: String,
+    /// 本字段第一次被通报的时刻（音频时钟）。
+    first_seen_at: f64,
+    /// 最近一次被通报确认的时刻；同一件事重复播报也会刷新。
+    ///
+    /// 与 `observed_at` 分开：「被提醒某个地点」不会把那个地点的观察时间变新
+    /// （`observed_at` 保留原值），但它确实是被重新通报了一次。
+    last_reported_at: f64,
+    /// 内容最后一次真正改变的时刻；同一件事重复播报**不**刷新。
+    last_changed_at: f64,
+    /// 内容变化次数。片段级高亮用它判断「这一行是不是刚变过」，时间流逝不算。
+    revision: u32,
 }
 
 impl KnownField {
+    fn new(
+        values: BTreeMap<String, String>,
+        observed_at: f64,
+        source: String,
+        reported_at: f64,
+    ) -> Self {
+        Self {
+            values,
+            observed_at,
+            source,
+            first_seen_at: reported_at.min(observed_at),
+            last_reported_at: reported_at,
+            last_changed_at: observed_at,
+            revision: 0,
+        }
+    }
+
+    /// 用新的一次通报续写这条事实，同时保留它的来历时间与变化计数。
+    ///
+    /// 只有内容真的变了才推 `last_changed_at` 与 `revision`；同一件事再说一遍
+    /// 只是 `last_reported_at` 前移，界面上不该闪一下。
+    fn renewed(mut self, next: KnownField) -> Self {
+        let changed = self.values != next.values;
+        self.values = next.values;
+        self.observed_at = next.observed_at;
+        self.source = next.source;
+        self.first_seen_at = self.first_seen_at.min(next.first_seen_at);
+        self.last_reported_at = self.last_reported_at.max(next.last_reported_at);
+        if changed {
+            self.last_changed_at = next.observed_at;
+            self.revision = self.revision.saturating_add(1);
+        }
+        self
+    }
     fn value(&self, name: &str) -> &str {
         self.values
             .get(name)
@@ -1755,17 +1832,29 @@ impl Status {
         }
     }
 
-    /// The matching police subtitle is still on screen. Its support line stays at least five seconds after this moment.
+    /// 这条已确认警频正在播放（或刚播完仍在屏上）。它的支援行至少要留到最后
+    /// 五秒之后。
+    ///
+    /// 关键在于期限**只由这一次播报实例本身推导**：句首时刻决定基础窗口，句尾
+    /// 决定字幕续期，两者都是音频时钟上的常量。重复渲染、回看、改行数、翻页都
+    /// 只是把同一条实例再报一遍，算出来的期限一模一样，不会越推越远（需求
+    /// §04 的「不要用时间重置」）。同一 `audio_id` 若在不同句首再次播放，就是
+    /// 另一条实例，各自有各自的窗口。
     #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
-    pub(crate) fn note_visible_audio(&mut self, ids: &[String], now: f64) {
+    pub(crate) fn note_active_broadcasts(&mut self, active: &[ActiveSpeech], now: f64) {
         for (key, field) in &self.facts.fields {
-            if key.target != "deployment"
-                || field.source.is_empty()
-                || !ids.iter().any(|id| id == &field.source)
-            {
+            if key.target != "deployment" || field.source.is_empty() {
                 continue;
             }
-            let until = (field.observed_at + SUPPORT_LIFE).max(now + SUPPORT_TAIL);
+            let Some(speech) = active.iter().find(|speech| {
+                speech.audio_id == field.source
+                    && (field.observed_at - speech.onset).abs() < SPEECH_ONSET_SLACK
+            }) else {
+                continue;
+            };
+            let until = (field.observed_at + SUPPORT_LIFE)
+                .max(speech.ends_at + SUPPORT_TAIL)
+                .min(field.observed_at + SUPPORT_HARD_CAP);
             let hold = support_hold_key(&key.subject, field.observed_at);
             self.support_until
                 .entry(hold)
@@ -1976,14 +2065,8 @@ impl Intelligence {
         };
         let mut values = BTreeMap::new();
         values.insert("known".into(), "true".into());
-        self.fields.insert(
-            key,
-            KnownField {
-                values,
-                observed_at: onset,
-                source: String::new(),
-            },
-        );
+        self.fields
+            .insert(key, KnownField::new(values, onset, String::new(), onset));
     }
 
     fn life(&self, idle_timeout: f64) -> f64 {
@@ -2059,23 +2142,18 @@ impl Intelligence {
                 Some(existing) if existing.observed_at > anonymous.observed_at => {
                     self.fields.insert(bound, existing);
                 }
-                Some(existing) => {
+                Some(mut existing) => {
                     let observed_at = anonymous.observed_at;
-                    let mut values = existing.values;
+                    let mut values = std::mem::take(&mut existing.values);
                     values.extend(anonymous.values);
                     let source = if anonymous.source.is_empty() {
-                        existing.source
+                        existing.source.clone()
                     } else {
                         anonymous.source
                     };
-                    self.fields.insert(
-                        bound,
-                        KnownField {
-                            values,
-                            observed_at,
-                            source,
-                        },
-                    );
+                    let merged =
+                        existing.renewed(KnownField::new(values, observed_at, source, observed_at));
+                    self.fields.insert(bound, merged);
                 }
                 None => {
                     self.fields.insert(bound, anonymous);
@@ -2506,14 +2584,12 @@ impl Intelligence {
         } else {
             reminder_at
         };
-        self.fields.insert(
-            key,
-            KnownField {
-                values,
-                observed_at,
-                source,
-            },
-        );
+        let next = KnownField::new(values, observed_at, source, onset);
+        let stored = match self.fields.get(&key) {
+            Some(existing) => existing.clone().renewed(next),
+            None => next,
+        };
+        self.fields.insert(key, stored);
         true
     }
 
@@ -7337,5 +7413,109 @@ mod tests {
         status.apply(report_of(&document), 10.0, 10.0);
         let card = status.card(11.0).expect("card");
         assert_ne!(card.heading, "警方发现目标");
+    }
+
+    #[test]
+    fn a_support_line_is_extended_only_by_the_broadcast_instance_still_playing() {
+        let mut status = Status::default();
+        let mut report = reviewed(json!([
+            {"target":"deployment","values":{"unit":"空中一号","stage":"en_route"}}
+        ]));
+        report.asset_id = "a1".into();
+        status.apply(report, 100.0, 100.0);
+        let source = status
+            .facts
+            .fields
+            .iter()
+            .find(|(key, _)| key.target == "deployment")
+            .map(|(_, field)| field.source.clone())
+            .expect("deployment fact");
+        let speech = ActiveSpeech {
+            audio_id: source.clone(),
+            onset: 100.0,
+            ends_at: 105.0,
+        };
+        // 基础窗口 20 秒、句尾续期 5 秒，取大的那个。
+        status.note_active_broadcasts(&[speech.clone()], 106.0);
+        let window = *status.support_until.values().next().expect("window");
+        assert!(window >= 120.0, "window was {window}");
+        // 每帧重复渲染只是再报同一条实例，窗口不能往前挪。
+        for now in [107.0, 108.0, 109.0, 110.0] {
+            status.note_active_broadcasts(&[speech.clone()], now);
+        }
+        assert_eq!(*status.support_until.values().next().unwrap(), window);
+        // 同一个 audio_id 换个句首就是另一次播放，不算续期。
+        status.support_until.clear();
+        status.note_active_broadcasts(
+            &[ActiveSpeech {
+                audio_id: source,
+                onset: 200.0,
+                ends_at: 205.0,
+            }],
+            300.0,
+        );
+        assert!(status.support_until.is_empty());
+    }
+
+    #[test]
+    fn a_support_line_never_outlives_the_hard_cap() {
+        let mut status = Status::default();
+        let mut report = reviewed(json!([
+            {"target":"deployment","values":{"unit":"地面二组","stage":"on_scene"}}
+        ]));
+        report.asset_id = "b1".into();
+        status.apply(report, 100.0, 100.0);
+        let source = status
+            .facts
+            .fields
+            .iter()
+            .find(|(key, _)| key.target == "deployment")
+            .map(|(_, field)| field.source.clone())
+            .expect("deployment fact");
+        // 一条异常长的播报想把它续到几百秒，上限必须兜住。
+        status.note_active_broadcasts(
+            &[ActiveSpeech {
+                audio_id: source,
+                onset: 100.0,
+                ends_at: 400.0,
+            }],
+            101.0,
+        );
+        let window = *status.support_until.values().next().expect("window");
+        assert!(window <= 100.0 + SUPPORT_HARD_CAP, "window was {window}");
+    }
+
+    #[test]
+    fn re_reporting_the_same_fact_moves_the_report_clock_but_not_the_change_clock() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{"target":"location","values":{"place":"北桥"}}])),
+            100.0,
+            100.0,
+        );
+        let key = status.facts.fields.keys().next().cloned().expect("fact");
+        let first = status.facts.fields[&key].clone();
+        status.apply(
+            reviewed(json!([{"target":"location","values":{"place":"北桥"}}])),
+            110.0,
+            110.0,
+        );
+        let same = status.facts.fields[&key].clone();
+        assert_eq!(same.revision, first.revision, "same text is not an edit");
+        assert_eq!(same.last_changed_at, first.last_changed_at);
+        assert_eq!(same.first_seen_at, first.first_seen_at);
+        assert!(
+            same.last_reported_at >= 110.0,
+            "a reminder is still a report: {}",
+            same.last_reported_at
+        );
+        status.apply(
+            reviewed(json!([{"target":"location","values":{"place":"东码头"}}])),
+            120.0,
+            120.0,
+        );
+        let changed = status.facts.fields[&key].clone();
+        assert_eq!(changed.revision, first.revision + 1);
+        assert_eq!(changed.last_changed_at, 120.0);
     }
 }
