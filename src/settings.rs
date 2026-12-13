@@ -227,7 +227,24 @@ impl Default for InkStyle {
     }
 }
 
+/// 方案 V2 §8.3：调色板里写的是 sRGB（`#RRGGBB`），而 GDI 的 32 位位图是 BGRA。
+/// 这个函数是**唯一**的转换边界；不要改 `InkStyle::bgra` 的既有契约，
+/// 否则用户自定义颜色会跟着被反转一次。
+pub fn police_palette_rgb_to_bgra(rgb: [u8; 3], alpha: u8) -> [u8; 4] {
+    let [r, g, b] = rgb;
+    [b, g, r, alpha]
+}
+
 impl InkStyle {
+    /// 已知的 RGB 兜底色；用户没设颜色时走 `police_palette_rgb_to_bgra`，
+    /// 设了就按用户颜色（`InkStyle::bgra` 内部会做 R/B 交换）。
+    pub fn police_ink(self, rgb: [u8; 3], alpha: u8) -> [u8; 4] {
+        match self.color {
+            Some(_) => self.bgra(rgb, alpha),
+            None => police_palette_rgb_to_bgra(rgb, alpha),
+        }
+    }
+
     pub fn bgra(self, fallback: [u8; 3], opacity: u8) -> [u8; 4] {
         let [b, g, r] = self.color.map_or(fallback, |[r, g, b]| [b, g, r]);
         [
@@ -775,6 +792,44 @@ pub fn configured_resource_directory(directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 方案 V2 §8.3 的验收字节：调色板给的是 sRGB，画到 GDI 上必须是 BGRA。
+    #[test]
+    fn the_palette_turns_srgb_into_bgra_at_one_boundary() {
+        assert_eq!(
+            police_palette_rgb_to_bgra([0xFF, 0x8B, 0x85], 200),
+            [0x85, 0x8B, 0xFF, 200]
+        );
+        assert_eq!(
+            police_palette_rgb_to_bgra([0xE8, 0xB6, 0x6A], 90),
+            [0x6A, 0xB6, 0xE8, 90]
+        );
+        assert_eq!(
+            police_palette_rgb_to_bgra([0x12, 0x12, 0x14], 158),
+            [0x14, 0x12, 0x12, 158]
+        );
+        assert_eq!(
+            police_palette_rgb_to_bgra([0xA9, 0xC8, 0xDC], 255),
+            [0xDC, 0xC8, 0xA9, 255]
+        );
+        // 没设自定义颜色时走调色板；设了就以用户颜色为准（同样交换 R/B）。
+        let unset = InkStyle {
+            color: None,
+            opacity: 100,
+        };
+        assert_eq!(
+            unset.police_ink([0xFF, 0x8B, 0x85], 255),
+            [0x85, 0x8B, 0xFF, 255]
+        );
+        let custom = InkStyle {
+            color: Some([0x10, 0x20, 0x30]),
+            opacity: 100,
+        };
+        assert_eq!(
+            custom.police_ink([0xFF, 0x8B, 0x85], 255),
+            [0x30, 0x20, 0x10, 255]
+        );
+    }
 
     #[test]
     fn the_card_scale_defaults_to_one_hundred_and_stays_in_range() -> Result<()> {

@@ -166,3 +166,12 @@
 | D09 目视 | 不再隐藏全部 Location | `card()` 删除 `direct_visual && kind == Location` 分支 | `a_direct_visual_no_longer_hides_the_known_place_and_an_on_scene_unit_stays` |
 | D06 支援 | 按单位/阶段分行，时间各自独立 | `composer::deployment_lines` | `only_the_deployment_section_is_drawn_as_chips` |
 | D14 显示模型 | 稳定片段 ID、不形成第二套事实 | 新增 `src/police_status/display_model.rs`（`DisplayCard/Block/Line/Span` + `build(&Card)`） | `span_ids_ignore_the_time_bucket`、`spans_always_cover_the_whole_line` |
+
+## v2.6.0 · 颜色通道与时间列（D07 / D13 / D16 / D18）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| D07 | sRGB 与 BGRA 只在一个边界转换 | `settings::police_palette_rgb_to_bgra`、`InkStyle::police_ink`；`overlay::draw_card_dim` 全部色值改走它 | `the_palette_turns_srgb_into_bgra_at_one_boundary` |
+| D13 | 时间列右对齐、多行只首行带时间 | `overlay::CardText::draw`（`RIGHT | SINGLE`） | Windows CI 编译 + 既有布局测试 |
+| D16 | 不设配置键，全显示到可用高度，剩余计数 | `overlay::draw_card_dim` 的页脚「还有 N 条」 | — |
+| D18 | 历史情报只轻微变淡（下限 200） | `overlay::row_fade` | `an_older_broadcast_row_is_dimmed_but_keeps_its_colours` |

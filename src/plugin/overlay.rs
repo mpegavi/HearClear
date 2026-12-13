@@ -1,5 +1,5 @@
 use super::{
-    alpha::{InlineLine, Surface, LEFT, MIDDLE, SINGLE, WRAP},
+    alpha::{InlineLine, Surface, LEFT, MIDDLE, RIGHT, SINGLE, WRAP},
     lyrics_view, record, Display, Hud, LiveControls, Settings,
 };
 use crate::{
@@ -2003,12 +2003,13 @@ impl CardText {
         } else {
             [text_right + gap, top, right, bottom]
         };
+        // 方案 V2 §7.1 / D13：时间列右对齐，多行时只第一行带时间。
         surface.text(
             &self.age,
             age_bounds,
             age_size,
             false,
-            LEFT | SINGLE,
+            RIGHT | SINGLE,
             age_ink,
         );
     }
@@ -2485,42 +2486,37 @@ fn draw_card_dim(
     let bottom = layout.height().min(height);
     let pages = layout.pages(bottom);
     let page = 0;
-    // 需求 §7.6 的配色只作为「用户没改过颜色」时的兜底：
-    // 正文 #EEEEEE、次要 #B0B4BB、标题按状态（目视追捕 #FFFFFF / 失去目视 #E8B66A）、
-    // 段名与部署 #9BBBD0。用户在外观页改过的颜色仍然优先。
-    const INK_BODY: [u8; 3] = [0xEE, 0xEE, 0xEE];
-    const INK_SECONDARY: [u8; 3] = [0xB0, 0xB4, 0xBB];
-    const INK_DEPLOY: [u8; 3] = [0x9B, 0xBB, 0xD0];
-    // 需求 §7.6：「未确认信息」用 #BFC4CC，「明确危险」用 #EF7777。
-    const INK_MUTED: [u8; 3] = [0xBF, 0xC4, 0xCC];
-    const INK_DANGER: [u8; 3] = [0xEF, 0x77, 0x77];
+    // 方案 V2 §8.2 的调色板（sRGB 十六进制）。只有当用户在外观页改过颜色时，
+    // `InkStyle::police_ink` 才改用用户颜色；否则一律走 §8.3 的 RGB→BGRA 边界，
+    // 不再把 RGB 常量直接塞进按 BGR 解释的接口（D07）。
+    const TEXT_PRIMARY: [u8; 3] = [0xF1, 0xF2, 0xF4];
+    const TEXT_SECONDARY: [u8; 3] = [0xB0, 0xB4, 0xBB];
+    const TEXT_UNCERTAIN: [u8; 3] = [0xBF, 0xC4, 0xCC];
+    const THREAT_CONFIRMED: [u8; 3] = [0xFF, 0x8B, 0x85];
+    const STATUS_SEARCH: [u8; 3] = [0xE8, 0xB6, 0x6A];
+    const STATUS_VISUAL: [u8; 3] = [0xFF, 0xFF, 0xFF];
+    const POLICE_ACTION: [u8; 3] = [0xA9, 0xC8, 0xDC];
+    const BACKGROUND: [u8; 3] = [0x12, 0x12, 0x14];
     let danger = card.fields.iter().any(|field| {
         field.kind == CardFieldKind::Threat
             && (field.value.contains("确认持械") || field.value.contains("重武器"))
     });
     let title_ink: [u8; 3] = if danger {
-        INK_DANGER
+        THREAT_CONFIRMED
     } else if card.lost {
-        [0xE8, 0xB6, 0x6A]
+        STATUS_SEARCH
     } else {
-        [0xFF, 0xFF, 0xFF]
+        STATUS_VISUAL
     };
-    let body = scale_alpha(style.paint.body.bgra(INK_BODY, 255), dim);
-    let meta = scale_alpha(style.paint.body.bgra(INK_SECONDARY, 191), dim);
-    let title = scale_alpha(style.paint.body.bgra(title_ink, 255), dim);
-    let prefix = scale_alpha(style.paint.prefix.bgra(INK_DEPLOY, 232), dim);
-    let muted = scale_alpha(style.paint.body.bgra(INK_MUTED, 255), dim);
-    let background_alpha = scale_alpha(style.paint.prefix.bgra(AMBER, 140), dim)[3]
-        .max(scale_alpha(style.paint.body.bgra(WHITE, 140), dim)[3]);
-    // 需求 §7.6：圆角 4px（按正文字号等比）。Surface 只有矩形填充，这里把
-    // 四条圆角的每一行按圆弧向内收一点，拼出圆角；角上留空即透明。
+    let body = scale_alpha(style.paint.body.police_ink(TEXT_PRIMARY, 255), dim);
+    let meta = scale_alpha(style.paint.body.police_ink(TEXT_SECONDARY, 191), dim);
+    let title = scale_alpha(style.paint.body.police_ink(title_ink, 255), dim);
+    let prefix = scale_alpha(style.paint.prefix.police_ink(POLICE_ACTION, 232), dim);
+    let muted = scale_alpha(style.paint.body.police_ink(TEXT_UNCERTAIN, 255), dim);
+    // §8.1：背景 #121214、62% 不透明（158/255），圆角 4px。
+    let background = scale_alpha(style.paint.prefix.police_ink(BACKGROUND, 158), dim);
     let radius = (style.font_size * 4 / 15).max(2);
-    rounded_fill(
-        surface,
-        [0, 0, width, bottom],
-        [18, 18, 20, background_alpha],
-        radius,
-    );
+    rounded_fill(surface, [0, 0, width, bottom], background, radius);
 
     let title_end = (padding + layout.heading.height).min(bottom);
     layout.heading.draw(
@@ -2535,7 +2531,7 @@ fn draw_card_dim(
         let y = (title_end + layout.gap).min(bottom - 1);
         surface.fill(
             [padding, y, right, y + 1],
-            scale_alpha(style.paint.body.bgra(title_ink, 90), dim),
+            scale_alpha(style.paint.body.police_ink(title_ink, 90), dim),
         );
     }
     let footer = if pages.len() > 1 {
