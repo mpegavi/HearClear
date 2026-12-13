@@ -3,6 +3,7 @@
 #[cfg(any(windows, test))]
 mod composer;
 
+mod keys;
 pub(crate) mod lifecycle;
 mod metadata;
 #[cfg(test)]
@@ -146,13 +147,17 @@ impl Card {
     /// Seconds on the clock are not a new fact. Paging stays on the same card.
     #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
     pub(crate) fn same_facts(&self, other: &Self) -> bool {
+        // 方案 V2 §D08：显示内容是否「同一件事」，只看文字、主体和语义状态
+        // （未确认 / 已历史化）。单次确认只会推 `observed_at` 和年龄文字，
+        // 不该让整卡按「内容变了」重算一遍。
         self.heading == other.heading
             && self.fields.len() == other.fields.len()
             && self.fields.iter().zip(&other.fields).all(|(left, right)| {
                 left.kind == right.kind
                     && left.value == right.value
                     && left.subject == right.subject
-                    && left.observed_at_us == right.observed_at_us
+                    && left.muted == right.muted
+                    && left.stale == right.stale
             })
     }
 }
@@ -1288,7 +1293,9 @@ impl KnownField {
     /// 只有内容真的变了才推 `last_changed_at` 与 `revision`；同一件事再说一遍
     /// 只是 `last_reported_at` 前移，界面上不该闪一下。
     fn renewed(mut self, next: KnownField) -> Self {
-        let changed = self.values != next.values;
+        // 方案 V2 §D08：比「语义内容」，不比每次都会变的组件时钟
+        // （`modelUpdatedAt` 之类）。同一件事再说一遍不该让片段重新高亮。
+        let changed = keys::semantic_values(&self.values) != keys::semantic_values(&next.values);
         self.values = next.values;
         self.observed_at = next.observed_at;
         self.source = next.source;
@@ -1595,61 +1602,39 @@ fn subject_id(id: &str) -> &str {
 }
 
 fn location_role(role: &str) -> Option<&'static str> {
-    match role {
-        "suspect_destination" | "destination" | "intended_destination" => Some("destination"),
-        "search_area" | "police_search_area" | "unit_search_area" | "police_watch_area" => {
-            Some("search_area")
-        }
-        "roadblock_site" | "roadblock_location" => Some("roadblock"),
-        "road_closure" | "police_road_closure" => Some("road_closure"),
-        "unit_destination"
-        | "police_destination"
-        | "deployment_destination"
-        | "support_destination"
-        | "business_lockdown_area"
-        | "unit_area"
-        | "police_operating_area"
-        | "police_breach_target"
-        | "unit_response_area"
-        | "police_response_site"
-        | "police_operation"
-        | "perimeter_area"
-        | "verification_area"
-        | "unit_position"
-        | "unit_location"
-        | "police_position" => Some("deployment"),
-        "incident"
-        | "incident_site"
-        | "last_reported_incident_site"
-        | "possible_incident_site"
-        | "alarm_site" => Some("incident"),
-        ""
-        | "reported"
-        | "observed"
-        | "last_seen"
-        | "last_sighting"
-        | "last_reported"
-        | "possible_sighting"
-        | "possible_vicinity"
-        | "recorded_sighting"
-        | "last_reported_vicinity"
-        | "nearby"
-        | "last_seen_generic_site"
-        | "possible_presence"
-        | "outside"
-        | "beyond"
-        | "suspect_at_large_area"
-        | "camera_sighting"
-        | "entered_area"
-        | "reported_inside"
-        | "caller_reported"
-        | "relative_position"
-        | "possible_location"
-        | "suspect_travel_direction"
-        | "lane"
-        | "route" => Some("known"),
-        _ => None,
+    // 方案 V2 §3.3：角色归一只有一份实现，槽位表在 `keys` 里。
+    keys::location_slot(role)
+}
+
+/// 方案 V2 §3.3：方向单独播报时归一成独立的槽位。
+///
+/// 地点与方向出现在同一条 effect 里时**不拆成两条事实**：方向留在这个字段内部
+/// 当作独立组件（有自己的 `directionUpdatedAt` 和寿命规则，见 `component_slice`）。
+/// 这样上游「地点 · 方向」的单行显示保持不变，方向的时钟却能独立走——新报告只
+/// 确认地点时，不会把旧方向的时间顶新。
+fn split_location(fact: &Fact) -> Vec<Fact> {
+    let Some(slot) = keys::location_slot(fact.value("role")) else {
+        return vec![fact.clone()];
+    };
+    if slot != "travel_direction" {
+        return vec![fact.clone()];
     }
+    // 上游把方向文字写在 `place` 里的时候也认；归一之后它只带方向。
+    let Some(text) = keys::direction_of(&fact.values).or_else(|| keys::place_of(&fact.values))
+    else {
+        return vec![fact.clone()];
+    };
+    let mut values = fact.values.clone();
+    values.insert("direction".into(), text);
+    values.remove("place");
+    values.remove("placeKey");
+    values.remove("placeLabelEn");
+    values.insert("role".into(), "suspect_travel_direction".into());
+    vec![Fact {
+        target: fact.target.clone(),
+        operation: fact.operation.clone(),
+        values,
+    }]
 }
 
 impl Fact {
@@ -1666,16 +1651,20 @@ impl Fact {
             _ => subject_id(self.value("subjectId")),
         };
         let detail = match self.target.as_str() {
-            "location" => match location_role(self.value("role"))? {
-                "known"
-                    if self.value("evidenceCertainty") == "possible"
-                        || self.value("role").starts_with("possible_") =>
-                {
-                    "possible"
+            "location" => {
+                // 方案 V2 §3.3：角色先归一到槽位，再按确定性细分。
+                let slot = keys::location_slot(self.value("role"))?;
+                match slot {
+                    "known"
+                        if self.value("evidenceCertainty") == "possible"
+                            || self.value("role").starts_with("possible_") =>
+                    {
+                        "possible"
+                    }
+                    "known" if self.value("timeScope") == "historical" => "historical",
+                    slot => slot,
                 }
-                "known" if self.value("timeScope") == "historical" => "historical",
-                role => role,
-            },
+            }
             "clothing" => self.value("part"),
             "appearance" => self.value("attribute"),
             "visual" => self.value("observerId"),
@@ -2195,6 +2184,22 @@ impl Intelligence {
         if fact.target == "clear" || fact.operation == "clear" {
             return self.clear_fact(fact);
         }
+        // 方案 V2 §3.3：地点与方向拆成两条投影，各自进各自的槽位。
+        if fact.target == "location" {
+            let parts = split_location(fact);
+            // 只有在真的改写了内容时才走拆分子事实的路径；否则继续用原事实，
+            // 避免「方向已归一」的分支原地递归。
+            if parts
+                .iter()
+                .any(|part| part.values != fact.values || part.target != fact.target)
+            {
+                let mut applied = false;
+                for part in &parts {
+                    applied |= self.apply_fact(part, onset, asset);
+                }
+                return applied;
+            }
+        }
         // One display name per unit, whatever source wrote it, so a variant
         // spelling cannot key a second support row. Only support facts carry a
         // unit, so nothing else is copied.
@@ -2510,8 +2515,12 @@ impl Intelligence {
             values.remove("identityConfirmed");
             values.insert("identityCandidate".into(), "true".into());
         }
-        if field_text(&key, &values).is_none() {
-            return false;
+        // 方案 V2 §3.4：结构化有效性检查取代「拼不出文字就没有事实」。
+        // 方向可以单独成立，地点类仍需要真实地点，其余类别沿用原来的判断。
+        match keys::has_renderable_payload(key.target.as_str(), key.detail.as_str(), &values) {
+            Some(false) => return false,
+            None if field_text(&key, &values).is_none() => return false,
+            _ => {}
         }
         if (key.target == "wantedPhase" && state == "heat")
             || (key.target == "visual" && state == "lost" && fact.value("observerScope") == "all")
@@ -2602,6 +2611,21 @@ impl Intelligence {
                 }
             }
             garment_clock(&values, onset)
+        } else if key.target == "location" {
+            // 方案 V2 §3.3：方向是独立组件，带自己的时间戳；新报告只确认地点时，
+            // 旧方向的 `directionUpdatedAt` 不会被顶新。
+            if fact
+                .values
+                .get("direction")
+                .is_some_and(|value| !value.is_empty())
+                || fact
+                    .values
+                    .get("heading")
+                    .is_some_and(|value| !value.is_empty())
+            {
+                values.insert("directionUpdatedAt".into(), onset.to_string());
+            }
+            reminder_at
         } else {
             reminder_at
         };
@@ -2777,19 +2801,12 @@ impl Intelligence {
             .filter(|(key, value)| {
                 (hold || self.pursuit_active || now - value.observed_at < FACT_HISTORY)
                     && support_line_open(key, value, now, support_until)
-                    // 字段级寿命：方向、瞬时动作、计划阶段这类信息过了自己的窗口
-                    // 就不再出现在卡上；身份、案发地永不收起（`Rule::NEVER`）。
-                    && lifecycle::view(
-                        &key.target,
-                        &key.detail,
-                        &value.values,
-                        value.observed_at,
-                        now,
-                    )
-                    .visible()
             })
             .filter_map(|(key, field)| {
-                let mut text = field_text(key, &field.values)?;
+                // 字段级寿命 + 组件级寿命：方向、瞬时动作这类信息过了自己的窗口
+                // 就从显示里去掉，同一行的车型/颜色/地点照常保留（方案 §3.1 / §D03）。
+                let slice = component_slice(key, &field.values, field.observed_at, now)?;
+                let mut text = field_text(key, &slice)?;
                 if key.target == "wantedPhase" && field.value("state") == "heat" {
                     text = format!(
                         "区域警戒 · {}",
@@ -3102,6 +3119,57 @@ fn age_seconds(now: f64, time: f64) -> u32 {
 /// A car is named by its model, and the paint, modifier and era refine it. The
 /// row is as old as the oldest of those, so a supplement cannot make an older
 /// description look freshly confirmed.
+/// 方案 V2 §3.1 / §D03：按组件切出仍然可显示的 values。
+///
+/// 整条字段先过一遍字段级寿命；再做组件级过滤——瞬时动作到 20 秒就从显示的
+/// values 里去掉，同一行的车型/颜色/方式照常留着。全部组件都过期才返回 `None`。
+fn component_slice(
+    key: &FieldKey,
+    values: &BTreeMap<String, String>,
+    observed_at: f64,
+    now: f64,
+) -> Option<BTreeMap<String, String>> {
+    if !lifecycle::view(&key.target, &key.detail, values, observed_at, now).visible() {
+        return None;
+    }
+    let components = keys::component_names(&key.target, values);
+    if components.is_empty() {
+        return Some(values.clone());
+    }
+    let mut slice = values.clone();
+    let mut shown = false;
+    for component in components {
+        let owned = keys::component_value_keys(&key.target, component);
+        let present = owned.iter().any(|name| {
+            values
+                .get(*name)
+                .is_some_and(|text| !text.trim().is_empty())
+        });
+        if !present {
+            continue;
+        }
+        let stamp = owned
+            .iter()
+            .find_map(|name| {
+                values
+                    .get(&format!("{name}UpdatedAt"))
+                    .and_then(|text| text.parse::<f64>().ok())
+            })
+            .unwrap_or(observed_at);
+        if lifecycle::component_rule(&key.target, component, &key.detail, values)
+            .at(now - stamp)
+            .visible()
+        {
+            shown = true;
+        } else {
+            for name in owned {
+                slice.remove(*name);
+            }
+        }
+    }
+    shown.then_some(slice)
+}
+
 fn mobility_clock(values: &BTreeMap<String, String>, fallback: f64) -> f64 {
     let stamp = |name: &str| {
         values
@@ -3199,10 +3267,16 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
         "location" => {
             let place = value("place")
                 .or_else(|| value("placeLabelEn"))
-                .map(strip_place_lead);
-            // A direction on its own is not a place. Upstream keeps it in the
-            // snapshot but draws no row, because there is nowhere to point at.
-            let place = place.filter(|text| !text.trim().is_empty())?;
+                .map(strip_place_lead)
+                .filter(|text| !text.trim().is_empty());
+            // 方案 V2 §3.3：只报方向、没有地点时也照样显示（独立成行）。
+            let Some(place) = place else {
+                let direction = value("direction")
+                    .or_else(|| value("heading"))
+                    .map(str::to_string)
+                    .filter(|text| !text.trim().is_empty())?;
+                return Some(format!("通报方向：{direction}"));
+            };
             let place = place.as_str();
             let direction = value("direction").filter(|direction| *direction != place);
             let heading =
@@ -7562,6 +7636,114 @@ mod tests {
         let changed = status.facts.fields[&key].clone();
         assert_eq!(changed.revision, first.revision + 1);
         assert_eq!(changed.last_changed_at, 120.0);
+    }
+
+    #[test]
+    fn a_movement_note_expires_before_the_vehicle_it_belongs_to() {
+        // 方案 V2 §D03：瞬时动作 20 秒就到点，车的颜色/型号留到 60 秒。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"mobility","values":{"model":"Benefactor","colorKey":"black","movementDetail":"沿街步行"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let early = status.card(119.9).expect("card while the note is fresh");
+        assert!(
+            early
+                .fields
+                .iter()
+                .any(|field| field.value.contains("沿街步行")),
+            "19.9 s in the note is still there: {:?}",
+            early
+                .fields
+                .iter()
+                .map(|field| &field.value)
+                .collect::<Vec<_>>()
+        );
+        let late = status.card(120.5).expect("card stays up");
+        assert!(
+            !late
+                .fields
+                .iter()
+                .any(|field| field.value.contains("沿街步行")),
+            "past 20 s the note is gone: {:?}",
+            late.fields
+                .iter()
+                .map(|field| &field.value)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            late.fields
+                .iter()
+                .any(|field| field.value.contains("black")),
+            "but the vehicle stays: {:?}",
+            late.fields
+                .iter()
+                .map(|field| &field.value)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn restating_the_same_thing_moves_the_report_clock_but_not_the_change_clock() {
+        // 方案 V2 §D08：同一件事再说一遍，只推 last_reported_at / revision 不变。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(
+                json!([{"target":"mobility","values":{"model":"Benefactor","colorKey":"black"}}]),
+            ),
+            100.0,
+            100.0,
+        );
+        let first = status
+            .facts
+            .fields
+            .values()
+            .next()
+            .cloned()
+            .expect("one field");
+        status.apply(
+            reviewed(
+                json!([{"target":"mobility","values":{"model":"Benefactor","colorKey":"black"}}]),
+            ),
+            130.0,
+            130.0,
+        );
+        let again = status
+            .facts
+            .fields
+            .values()
+            .next()
+            .cloned()
+            .expect("one field");
+        assert_eq!(
+            again.revision, first.revision,
+            "same meaning is not an edit"
+        );
+        assert_eq!(again.last_changed_at, first.last_changed_at);
+        assert!(
+            again.last_reported_at >= 130.0,
+            "a restatement is still a report: {}",
+            again.last_reported_at
+        );
+        status.apply(
+            reviewed(
+                json!([{"target":"mobility","values":{"model":"Benefactor","colorKey":"red"}}]),
+            ),
+            140.0,
+            140.0,
+        );
+        let changed = status
+            .facts
+            .fields
+            .values()
+            .next()
+            .cloned()
+            .expect("one field");
+        assert_eq!(changed.revision, first.revision + 1);
     }
 
     #[test]

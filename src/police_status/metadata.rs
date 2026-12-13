@@ -2094,7 +2094,10 @@ fn facts_from_effect(item: &Value, doc: &Value, slots: &[&Value]) -> Vec<Fact> {
     values.insert("timeScope".into(), scope.into());
     for (source, key) in [
         ("certainty", "evidenceCertainty"),
-        ("evidence_source", "source"),
+        // 方案 V2 §D10：`evidence_source` 是「这条消息从哪来」的限定词，和上游
+        // values 里的 `source`（谁说的/什么设备看到的）不是同一个东西。两者分开
+        // 存，否则一条证人转述会把「警方目视」覆盖掉。
+        ("evidence_source", "evidenceSource"),
         ("action_phase", "actionPhase"),
         ("observer_id", "observerId"),
         ("observer_scope", "observerScope"),
@@ -2102,6 +2105,13 @@ fn facts_from_effect(item: &Value, doc: &Value, slots: &[&Value]) -> Vec<Fact> {
     ] {
         if let Some(text) = clean(&qualifiers[source]) {
             values.entry(key.into()).or_insert(text);
+        }
+    }
+    // 没有原始 `source` 时退回限定词，保持既有读取方（`source_word`、合并键、
+    // 「目视证据」判定）的行为不变。
+    if !values.contains_key("source") {
+        if let Some(text) = values.get("evidenceSource").cloned() {
+            values.insert("source".into(), text);
         }
     }
     let operation = if operation == "extract_native_clothing" {
@@ -2207,6 +2217,68 @@ mod tests {
                 }]
             }
         })
+    }
+
+    #[test]
+    fn a_reported_source_does_not_overwrite_who_saw_it() {
+        // 方案 V2 §D10：`evidence_source`（消息来源限定词）与 values.source
+        // （谁说的/什么看到的）分开存，互不覆盖。
+        let doc = json!({"metadata_status": "verified_event", "confirmed": {}});
+        let annotation = json!({
+            "schema_version": 2,
+            "ui_relevance": "update",
+            "effects": [{
+                "target": "visual",
+                "operation": "set",
+                "values": {"state": "reported", "source": "witness"},
+                "qualifiers": {
+                    "time_scope": "current",
+                    "certainty": "asserted",
+                    "evidence_source": "officer"
+                }
+            }]
+        });
+        let facts = reviewed_facts(&doc, &annotation);
+        let fact = facts
+            .iter()
+            .find(|fact| fact.target == "visual")
+            .expect("visual fact");
+        assert_eq!(
+            fact.values.get("source").map(String::as_str),
+            Some("witness")
+        );
+        assert_eq!(
+            fact.values.get("evidenceSource").map(String::as_str),
+            Some("officer")
+        );
+    }
+
+    #[test]
+    fn a_missing_raw_source_falls_back_to_the_evidence_source() {
+        let doc = json!({"metadata_status": "verified_event", "confirmed": {}});
+        let annotation = json!({
+            "schema_version": 2,
+            "ui_relevance": "update",
+            "effects": [{
+                "target": "visual",
+                "operation": "set",
+                "values": {"state": "reported"},
+                "qualifiers": {
+                    "time_scope": "current",
+                    "certainty": "asserted",
+                    "evidence_source": "officer"
+                }
+            }]
+        });
+        let facts = reviewed_facts(&doc, &annotation);
+        let fact = facts
+            .iter()
+            .find(|fact| fact.target == "visual")
+            .expect("visual fact");
+        assert_eq!(
+            fact.values.get("source").map(String::as_str),
+            Some("officer")
+        );
     }
 
     #[test]

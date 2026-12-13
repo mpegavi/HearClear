@@ -295,10 +295,12 @@ pub fn rule(
         },
         "location" => location_rule(detail, values),
         "mobility" => {
-            // 正在做的动作（「正沿街步行」）是瞬时信息；车的型号颜色是持续信息。
-            if !value("movementDetail").is_empty() || !value("actionDetail").is_empty() {
-                Rule::fading(10.0, 20.0, 20.0)
-            } else if detail.contains("foot") && value("model").is_empty() {
+            // 方案 V2 §D03：整条移动事实不再按「有没有动作」整条收起——瞬时动作
+            // 由组件级规则（`component_rule`）单独隐藏，车型/颜色/方式继续留着。
+            if detail.contains("foot")
+                && value("model").is_empty()
+                && value("movementDetail").is_empty()
+            {
                 Rule::known_after(30.0)
             } else {
                 Rule::aged(30.0, 60.0)
@@ -351,6 +353,27 @@ fn location_rule(detail: &str, values: &std::collections::BTreeMap<String, Strin
         "roadblock" | "road_closure" => Rule::aged(60.0, 120.0),
         "destination" => Rule::aged(15.0, 45.0),
         _ => Rule::aged(15.0, 30.0),
+    }
+}
+
+/// 组件级寿命（方案 V2 §3.1 / §D03）。
+///
+/// 一条移动事实里，「正沿街逃逸」这种瞬时动作和「黑色轿跑车」这种持续描述
+/// 各自的寿命差得远：动作 20 秒就该消失，车的型号颜色要到 60 秒才变旧闻。
+/// 只按整条字段算寿命，要么动作留太久、要么整辆车跟着动作一起消失。
+pub fn component_rule(
+    target: &str,
+    component: &str,
+    detail: &str,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Rule {
+    match (target, component) {
+        ("mobility", "action") => Rule::fading(10.0, 20.0, 20.0),
+        ("mobility", _) => Rule::aged(30.0, 60.0),
+        ("clothing", _) => Rule::aged(60.0, 120.0),
+        ("location", "direction") => Rule::fading(8.0, 15.0, 20.0),
+        ("location", "place") => location_rule(detail, values),
+        _ => rule(target, detail, values),
     }
 }
 
@@ -523,9 +546,18 @@ mod tests {
     fn an_instant_movement_note_disappears_but_a_vehicle_description_does_not() {
         let action = values(&[("movementDetail", "沿街步行")]);
         let vehicle = values(&[("model", "Benefactor"), ("colorKey", "black")]);
-        assert_eq!(rule("mobility", "", &action).at(25.0), Freshness::Hidden);
+        // 方案 V2 §D03：整条 mobility 不再随动作收起，瞬时动作交给组件级规则。
+        assert_eq!(rule("mobility", "", &action).at(25.0), Freshness::Fresh);
         assert_eq!(rule("mobility", "", &vehicle).at(25.0), Freshness::Fresh);
         assert_eq!(rule("mobility", "", &vehicle).at(90.0), Freshness::Stale);
+        assert_eq!(
+            component_rule("mobility", "action", "", &action).at(25.0),
+            Freshness::Hidden
+        );
+        assert_eq!(
+            component_rule("mobility", "model", "", &vehicle).at(25.0),
+            Freshness::Fresh
+        );
     }
 
     #[test]
