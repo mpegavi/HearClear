@@ -46,4 +46,4 @@
 ## 四、验证记录
 
 - 本机：`cargo test --lib` 434 passed / 0 failed；`cargo fmt --check` 通过。
-- Windows：见 `docs/releases/v2.11.0.md` 记录的 CI run 与测试数（本机无 Windows target，渲染端结论以 CI 为准）。
+- Windows CI run **49145373830**：438 lib + 10 bin 全过，0 warning（本机无 Windows target，渲染端结论以 CI 为准）。
