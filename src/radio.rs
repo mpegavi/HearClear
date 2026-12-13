@@ -7165,6 +7165,15 @@ impl Stream {
         self.radio.police.as_ref()?.status.card(now)
     }
 
+    /// 结构化显示模型：Windows 渲染只消费这一份（方案 §07）。
+    #[cfg(any(windows, test))]
+    pub fn police_display(
+        &self,
+        now: f64,
+    ) -> Option<crate::police_status::display_model::DisplayCard> {
+        self.radio.police.as_ref()?.status.display_card(now)
+    }
+
     #[cfg(windows)]
     pub(crate) fn set_wanted_stars(&mut self, stars: Option<u8>) {
         if let Some(police) = &mut self.radio.police {

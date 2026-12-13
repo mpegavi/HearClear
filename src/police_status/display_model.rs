@@ -152,6 +152,8 @@ pub struct DisplayLine {
     pub spans: Vec<DisplaySpan>,
     /// 时间列（只有位置 / 警力 / 追踪有）。
     pub time: Option<DisplayTime>,
+    /// 这一行事实的年龄（秒）。只用于「刚出现 6 秒内弹一次提示」，不参与配色。
+    pub age: Option<u32>,
     /// 同一块内的显示优先级（数字小的在前）。
     pub priority: u8,
 }
@@ -227,6 +229,93 @@ impl DisplayCard {
             }
         }
         texts
+    }
+}
+
+/// 背景色（方案 §08.2）：`#121214`，62% 不透明（158/255）。
+pub const BACKGROUND_RGB: [u8; 3] = [0x12, 0x12, 0x14];
+/// 分隔线（普通 / 搜寻）。
+pub const SEPARATOR_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
+pub const SEPARATOR_SEARCH_RGB: [u8; 3] = [0xE8, 0xB6, 0x6A];
+
+/// 语气 → sRGB。渲染端只做一次 `police_ink`（RGB→BGRA）转换，见方案 §08.3。
+pub fn tone_rgb(tone: Tone) -> [u8; 3] {
+    match tone {
+        Tone::Primary => [0xF1, 0xF2, 0xF4],
+        Tone::Secondary => [0xB0, 0xB4, 0xBB],
+        Tone::Historical => [0xC0, 0xC5, 0xCC],
+        Tone::Uncertain => [0xBF, 0xC4, 0xCC],
+        Tone::Time => [0xAD, 0xB4, 0xBE],
+        Tone::Visual => [0xFF, 0xFF, 0xFF],
+        Tone::Reported => [0xD1, 0xD6, 0xDE],
+        Tone::Responding => [0xA9, 0xC8, 0xDC],
+        Tone::Search => [0xE8, 0xB6, 0x6A],
+        Tone::Ended => [0xB0, 0xB4, 0xBB],
+        Tone::ThreatConfirmed => [0xFF, 0x8B, 0x85],
+        Tone::ThreatPossible => [0xE7, 0xC4, 0x8B],
+        Tone::ThreatHistorical => [0xE0, 0xA0, 0x9C],
+        Tone::PoliceAction => [0xA9, 0xC8, 0xDC],
+        Tone::Tracker => [0xA5, 0xD0, 0xCC],
+    }
+}
+
+fn feed(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+}
+
+impl DisplayCard {
+    /// 内容指纹：只包含「说了什么、属于谁、什么语气、语义修订号」。
+    ///
+    /// 时间桶（`bucket_text`）、`reference_at` 与整卡年龄都不进指纹——时间往前走
+    /// 不是内容变化，不该触发高亮或整卡淡入（方案 §09.2 / D12）。
+    pub fn content_signature(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        feed(&mut hash, self.incident_epoch.as_bytes());
+        for span in &self.heading.spans {
+            feed(&mut hash, span.id.as_bytes());
+            feed(&mut hash, span.text.as_bytes());
+            feed(&mut hash, &[span.tone as u8]);
+            feed(&mut hash, &span.semantic_revision.to_le_bytes());
+        }
+        feed(&mut hash, &[self.heading.tone as u8]);
+        for block in &self.blocks {
+            feed(&mut hash, block.kind.label().as_bytes());
+            feed(&mut hash, block.label.as_bytes());
+            feed(&mut hash, &[block.layout as u8]);
+            for line in &block.lines {
+                feed(&mut hash, line.id.as_bytes());
+                feed(&mut hash, &[line.priority]);
+                for span in &line.spans {
+                    feed(&mut hash, span.id.as_bytes());
+                    feed(&mut hash, span.text.as_bytes());
+                    feed(&mut hash, &[span.tone as u8]);
+                    feed(&mut hash, &span.semantic_revision.to_le_bytes());
+                    feed(&mut hash, &[span.freshness as u8]);
+                }
+            }
+            for person in &block.people {
+                feed(&mut hash, person.subject_id.as_bytes());
+                feed(&mut hash, person.label.as_bytes());
+                for line in &person.lines {
+                    feed(&mut hash, line.id.as_bytes());
+                    for span in &line.spans {
+                        feed(&mut hash, span.id.as_bytes());
+                        feed(&mut hash, span.text.as_bytes());
+                        feed(&mut hash, &[span.tone as u8]);
+                        feed(&mut hash, &span.semantic_revision.to_le_bytes());
+                    }
+                }
+            }
+        }
+        hash
+    }
+
+    /// 两张卡说的是不是同一件事。时间桶变化返回 `true`（不重放动画）。
+    pub fn same_facts(&self, other: &Self) -> bool {
+        self.content_signature() == other.content_signature()
     }
 }
 

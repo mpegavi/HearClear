@@ -227,6 +227,11 @@ impl Default for InkStyle {
     }
 }
 
+/// 把 `InkStyle::opacity`（百分比）乘到 alpha 上，四舍五入。
+pub fn scale_opacity(opacity: u8, alpha: u8) -> u8 {
+    ((u16::from(opacity) * u16::from(alpha) + 50) / 100).min(255) as u8
+}
+
 /// 方案 V2 §8.3：调色板里写的是 sRGB（`#RRGGBB`），而 GDI 的 32 位位图是 BGRA。
 /// 这个函数是**唯一**的转换边界；不要改 `InkStyle::bgra` 的既有契约，
 /// 否则用户自定义颜色会跟着被反转一次。
@@ -241,7 +246,9 @@ impl InkStyle {
     pub fn police_ink(self, rgb: [u8; 3], alpha: u8) -> [u8; 4] {
         match self.color {
             Some(_) => self.bgra(rgb, alpha),
-            None => police_palette_rgb_to_bgra(rgb, alpha),
+            // D19：走调色板时也必须乘用户的整体不透明度，否则「没自定义颜色」
+            // 反而比「自定义过颜色」更亮，透明度滑杆在默认外观下完全失灵。
+            None => police_palette_rgb_to_bgra(rgb, scale_opacity(self.opacity, alpha)),
         }
     }
 
@@ -829,6 +836,16 @@ mod tests {
             custom.police_ink([0xFF, 0x8B, 0x85], 255),
             [0x30, 0x20, 0x10, 255]
         );
+        // D19：没自定义颜色时透明度同样生效（以前这里永远是 255）。
+        let faded = InkStyle {
+            color: None,
+            opacity: 60,
+        };
+        assert_eq!(
+            faded.police_ink([0xFF, 0x8B, 0x85], 255),
+            [0x85, 0x8B, 0xFF, 153]
+        );
+        assert_eq!(scale_opacity(100, 158), 158);
     }
 
     #[test]

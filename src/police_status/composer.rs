@@ -578,6 +578,7 @@ fn line_of(
         id,
         spans,
         time,
+        age: view.age_seconds,
         priority,
     }
 }
@@ -820,11 +821,9 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
     Some(DisplayBlock {
         id: "people".to_owned(),
         kind: BlockKind::People,
-        label: if two_people {
-            String::new()
-        } else {
-            subjects.keys().next().cloned().unwrap_or_default()
-        },
+        // 单人也按「无块名」渲染：主体名由渲染端按人物名单独一行给出，
+        // 不能把内部 ID（`suspect_a`）当标签写到界面上。
+        label: String::new(),
         priority: 0,
         layout: if two_people {
             Layout::PeopleGrid

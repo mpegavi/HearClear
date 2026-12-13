@@ -18,7 +18,7 @@ use super::{CardFieldKind, CardSubject};
 
 /// 一条事实的确定度。三个维度（确定度 / 时间范围 / 生命周期）互相独立。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Certainty {
+pub enum Certainty {
     /// 已确认。
     Confirmed,
     /// 「可能」——转述或未确认。

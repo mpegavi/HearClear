@@ -6,8 +6,13 @@ use crate::{
     hotkey::{KeyPress, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
     police_feed::{complete_rows, FeedEntry},
-    police_status::{card_review_window, CardField, CardFieldKind, CardLine, CardSubject},
-    radio::{Caption, Channel, PoliceCard},
+    police_status::{
+        card_review_window,
+        display_model::{
+            self, BlockKind, DisplayCard, DisplayPerson, DisplaySpan, DisplayTime, Tone,
+        },
+    },
+    radio::{Caption, Channel},
     runtime_status::{HudStatus, Report},
     Channels, LyricsMode, PoliceFeedMode, Result,
 };
@@ -141,7 +146,7 @@ struct CaptionWindow {
     broadcast_parts: Vec<(String, usize)>,
     broadcast_pages: Vec<usize>,
     broadcast_paginated: bool,
-    card: Option<PoliceCard>,
+    card: Option<DisplayCard>,
     card_since: Option<Instant>,
     /// 整卡第一次出现的时刻（需求 §8：首次出现 → 整卡淡入）。
     card_first_shown: Option<Instant>,
@@ -492,7 +497,7 @@ impl CaptionWindow {
 
     fn card(
         &mut self,
-        card: Option<PoliceCard>,
+        card: Option<DisplayCard>,
         panel: Option<HudPanel>,
         font_family: &str,
         now: Instant,
@@ -569,9 +574,17 @@ impl CaptionWindow {
         let mut motion = std::collections::HashMap::new();
         if let Some(next) = &card {
             let live: Vec<u64> = next
-                .sections()
+                .blocks
                 .iter()
-                .flat_map(|section| section.lines.iter().map(CardLine::revision))
+                .flat_map(|block| {
+                    block
+                        .lines
+                        .iter()
+                        .map(|line| row_revision(&line.spans))
+                        .chain(block.people.iter().flat_map(|person| {
+                            person.lines.iter().map(|line| row_revision(&line.spans))
+                        }))
+                })
                 .collect();
             self.line_since.retain(|key, _| live.contains(key));
             for key in live {
@@ -609,7 +622,11 @@ impl CaptionWindow {
         let grow = self.card_size_from;
         let mut target_height: Option<i32> = None;
         // 不再按时间自动翻页：卡片始终显示第一页，剩下的折叠成「还有 N 条」。
-        let changed = card != self.card || self.card_page != 0;
+        let changed = match (&card, &self.card) {
+            (Some(next), Some(previous)) => !next.same_facts(previous) || self.card_page != 0,
+            (None, None) => false,
+            _ => true,
+        };
         self.render_content(
             panel.filter(|_| card.is_some()),
             font_family,
@@ -892,19 +909,27 @@ impl Window {
                     },
                 visible_channels.police && police_mode.shows_card() && hud.police.is_some(),
             ];
-            let alert_field = hud
-                .police
-                .as_ref()
-                .and_then(|card| {
-                    card.fields.iter().find(|field| {
+            let alert_text = hud.police.as_ref().and_then(|card| {
+                card.blocks
+                    .iter()
+                    .find(|block| block.kind == display_model::BlockKind::Event)
+                    .and_then(|block| {
                         // 重大事件提醒只在事发后 6 秒内单独弹出（需求 §9：3～6 秒）；
                         // 同一句重复播报文字不变，窗口内容不变，不会再弹一次。
-                        field.kind == CardFieldKind::Event && field.age.is_some_and(|age| age < 6)
+                        block
+                            .lines
+                            .iter()
+                            .find(|line| line.age.is_some_and(|age| age < 6))
                     })
-                })
-                .cloned();
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.text.as_str())
+                            .collect::<String>()
+                    })
+            });
             let notice_panel = active_bounds
-                .filter(|_| active[4] && alert_field.is_some())
+                .filter(|_| active[4] && alert_text.is_some())
                 .map(|bounds| alert_panel(bounds, &settings));
             let [radio_panel, lyrics_panel, npc_panel, broadcast_panel, card_panel] = active_bounds
                 .map(|viewport| {
@@ -975,14 +1000,7 @@ impl Window {
             let police_font = settings.subtitle_styles.blocks.police_status.font_family();
             let review_window = card_review_window(settings.subtitle_styles.police_idle_seconds());
             self.police_alert.card(
-                alert_field.as_ref().map(|field| PoliceCard {
-                    heading: field.value.clone(),
-                    heading_age: None,
-                    fields: Vec::new(),
-                    stars: None,
-                    lost: false,
-                    reported: false,
-                }),
+                alert_text.map(simple_card),
                 notice_panel,
                 police_font,
                 now,
@@ -1781,17 +1799,77 @@ struct CardText {
     text_height: i32,
     height: i32,
     age_column: i32,
-    /// 需要多种颜色时的分段；空表示整行用 `text` 单色画。
+    /// 分段；空表示整行用单色画（`text` + `tone`）。
     runs: Vec<CardRun>,
+    /// 整行的默认语气（`runs` 为空时使用）。
+    tone: Tone,
 }
 
-/// 一行里的一段文字。`alert` 为真时用强调色（`inks[1]`）画；
-/// `muted` 为真时用未确认色（`inks[2]`，#BFC4CC）画（需求 §7.6）。
+/// 一行里的一段文字。颜色只由语义语气 `tone` 决定（方案 §08.2）。
 struct CardRun {
     text: Vec<u16>,
-    alert: bool,
-    muted: bool,
+    tone: Tone,
     width: i32,
+}
+
+/// 语气 → 最终 BGRA。渲染端在画的这一层才做 RGB→BGRA（方案 §08.3）。
+type ToneInk<'a> = &'a dyn Fn(Tone) -> [u8; 4];
+
+/// 逐字符宽度。中英文都按字符累加即可，`Surface::text_width` 本身就是整段度量，
+/// 单个字符量出来的和整段差在 1px 内，够用来做贪心折行。
+fn run_widths(surface: &mut Surface, text: &str, font: i32) -> Vec<(char, i32)> {
+    text.chars()
+        .map(|ch| {
+            let mut buffer = [0u16; 2];
+            let width = surface.text_width(ch.encode_utf16(&mut buffer), font, false);
+            (ch, width)
+        })
+        .collect()
+}
+
+/// 行首禁则：这些标点不该出现在一行的开头（方案 §08.5）。
+fn is_closing_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '？'
+            | '！'
+            | '）'
+            | '】'
+            | '》'
+            | '」'
+            | '』'
+            | '…'
+            | '·'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | ')'
+            | ']'
+            | '}'
+            | '%'
+    )
+}
+
+/// 把当前缓冲收成一段，追加到最近一行。
+fn flush_run(rows: &mut Vec<Vec<CardRun>>, buffer: &[(char, i32)], tone: Tone, width: i32) {
+    if buffer.is_empty() {
+        return;
+    }
+    let text: String = buffer.iter().map(|(ch, _)| *ch).collect();
+    if let Some(row) = rows.last_mut() {
+        row.push(CardRun {
+            text: encode(&text),
+            tone,
+            width,
+        });
+    }
 }
 
 impl CardText {
@@ -1823,60 +1901,93 @@ impl CardText {
             height,
             age_column,
             runs: Vec::new(),
+            tone: Tone::Primary,
         }
     }
 
-    /// 带颜色的行：整行放得下才算成立。
+    /// 带颜色的行：按片段折行，**换行后每一段还是原来的颜色**（D11）。
     ///
-    /// 放不下就返回 `None`，让调用方退回单色分行——多色还要按段折行，而卡面
-    /// 里唯一需要两种颜色的就是「位置 + 载具」那一行，长到要换行时把颜色丢给
-    /// 整行反而更清楚。
+    /// 返回值至少一行；时间列只挂在第一行，多行时右对齐显示（方案 §07.1 / D13）。
     fn measure_spans(
         surface: &mut Surface,
-        spans: &[crate::police_status::CardSpan],
-        age: Option<u32>,
+        spans: &[DisplaySpan],
+        time: Option<&DisplayTime>,
         width: i32,
         sizes: [i32; 2],
         age_column: i32,
-    ) -> Option<Self> {
+    ) -> Vec<Self> {
         let [font, age_size] = sizes;
-        let age = age.map_or_else(Vec::new, |value| encode(&age_label(value)));
+        let age = time.map_or_else(Vec::new, |value| encode(&value.bucket_text));
         let age_column = if age.is_empty() { 0 } else { age_column };
         let text_width = (width - age_column).max(1);
-        let mut runs = Vec::new();
-        let mut joined = String::new();
-        let mut total = 0;
+        let mut rows: Vec<Vec<CardRun>> = vec![Vec::new()];
+        let mut used = 0;
         for span in spans {
-            let text = encode(&span.text);
-            let span_width = surface.text_width(&text, font, false);
-            total += span_width;
-            joined.push_str(&span.text);
-            runs.push(CardRun {
-                text,
-                alert: span.alert,
-                muted: span.muted,
-                width: span_width,
+            let mut buffer: Vec<(char, i32)> = Vec::new();
+            let mut buffer_width = 0;
+            for (ch, ch_width) in run_widths(surface, &span.text, font) {
+                if used + buffer_width + ch_width > text_width && (buffer_width > 0 || used > 0) {
+                    // 行首禁则：别把标点甩到下一行开头，把上一个字一起带下去。
+                    let mut carry = None;
+                    if is_closing_punctuation(ch) && buffer.len() > 1 {
+                        if let Some(last) = buffer.pop() {
+                            buffer_width -= last.1;
+                            carry = Some(last);
+                        }
+                    }
+                    flush_run(&mut rows, &buffer, span.tone, buffer_width);
+                    rows.push(Vec::new());
+                    used = 0;
+                    if let Some(last) = carry {
+                        buffer.push(last);
+                        buffer_width = last.1;
+                    }
+                }
+                buffer.push((ch, ch_width));
+                buffer_width += ch_width;
+            }
+            flush_run(&mut rows, &buffer, span.tone, buffer_width);
+            used += buffer_width;
+        }
+        // 折行正好落在段尾时会多出一个空行，去掉它，别在卡上留一条空行。
+        while rows.len() > 1 && rows.last().is_some_and(|row| row.is_empty()) {
+            rows.pop();
+        }
+        if rows.len() == 1 && rows[0].is_empty() {
+            rows[0].push(CardRun {
+                text: Vec::new(),
+                tone: Tone::Primary,
+                width: 0,
             });
         }
-        if runs.is_empty() || total > text_width {
-            return None;
+        let mut output = Vec::with_capacity(rows.len());
+        for (index, runs) in rows.into_iter().enumerate() {
+            let joined: String = runs
+                .iter()
+                .map(|run| String::from_utf16_lossy(&run.text))
+                .collect();
+            let text = encode(&joined);
+            let text_height = surface.measure(&text, text_width, font, false, LEFT | SINGLE);
+            let row_age = if index == 0 { age.clone() } else { Vec::new() };
+            let age_height = surface.measure(&row_age, width, age_size, false, LEFT | SINGLE);
+            let row_column = if row_age.is_empty() { 0 } else { age_column };
+            let height = if row_column == 0 {
+                text_height + age_height
+            } else {
+                text_height.max(age_height)
+            };
+            let tone = runs.first().map_or(Tone::Primary, |run| run.tone);
+            output.push(Self {
+                text,
+                age: row_age,
+                text_height,
+                height,
+                age_column: row_column,
+                runs,
+                tone,
+            });
         }
-        let text = encode(&joined);
-        let text_height = surface.measure(&text, text_width, font, false, LEFT | SINGLE);
-        let age_height = surface.measure(&age, width, age_size, false, LEFT | SINGLE);
-        let height = if age_column == 0 {
-            text_height + age_height
-        } else {
-            text_height.max(age_height)
-        };
-        Some(Self {
-            text,
-            age,
-            text_height,
-            height,
-            age_column,
-            runs,
-        })
+        output
     }
 
     fn measure_rows(
@@ -1963,7 +2074,7 @@ impl CardText {
         [left, top, right, bottom]: [i32; 4],
         [font, age_size]: [i32; 2],
         bold: bool,
-        [text_ink, age_ink, muted_ink]: [[u8; 4]; 3],
+        ink: ToneInk,
         gap: i32,
     ) {
         let text_right = right - self.age_column;
@@ -1975,25 +2086,22 @@ impl CardText {
                 font,
                 bold,
                 LEFT | WRAP,
-                text_ink,
+                ink(self.tone),
             );
         } else {
             // 分段逐段画：每段的宽度在度量时已经算好，这里只累加横坐标。
             let mut x = left;
             for run in &self.runs {
+                if run.text.is_empty() {
+                    continue;
+                }
                 surface.text(
                     &run.text,
                     [x, top, (x + run.width + 2).min(text_right), text_bottom],
                     font,
                     bold,
                     LEFT | SINGLE,
-                    if run.alert {
-                        age_ink
-                    } else if run.muted {
-                        muted_ink
-                    } else {
-                        text_ink
-                    },
+                    ink(run.tone),
                 );
                 x += run.width;
             }
@@ -2004,14 +2112,16 @@ impl CardText {
             [text_right + gap, top, right, bottom]
         };
         // 方案 V2 §7.1 / D13：时间列右对齐，多行时只第一行带时间。
-        surface.text(
-            &self.age,
-            age_bounds,
-            age_size,
-            false,
-            RIGHT | SINGLE,
-            age_ink,
-        );
+        if !self.age.is_empty() {
+            surface.text(
+                &self.age,
+                age_bounds,
+                age_size,
+                false,
+                RIGHT | SINGLE,
+                ink(Tone::Time),
+            );
+        }
     }
 }
 
@@ -2091,26 +2201,40 @@ mod police_card_text_tests {
 }
 
 struct CardRow {
-    section: usize,
-    /// 这一行可见文字的稳定指纹（`CardLine::revision`）。用于「只有真正变化的
-    /// 文字才淡入/高亮」，年龄增长与重复播报都不算变化。
+    /// 这一行属于哪个显示块（块间距与段名缩进都按它算）。
+    block: usize,
+    /// 稳定指纹：片段的稳定 ID + 语义修订号；时间桶与年龄都不参与（D12）。
     revision: u64,
-    /// 该行的年龄（秒）。用于按新旧做亮度渐隐，与上游 `factExpireSec` 的新旧强调一致。
-    age: Option<u32>,
-    /// 这一段的名字画在这一行左边的缩进列里（每段只有第一行带）。
+    /// 段名画在本块第一行左边的缩进列里。
     label: bool,
     body: CardBody,
 }
 
-/// 一行正文。纯文字卡：只有文字行，不再画 chip 小方块。
+/// 一行正文。
 enum CardBody {
+    /// 单列一行。
     Line(CardText),
+    /// 人物双列：同一行的两个人并排。
+    Pair(Option<CardText>, Option<CardText>),
 }
 
 /// 取一行的纯文字（渲染端存的是 UTF-16）。
 fn row_text(row: &CardRow) -> String {
     match &row.body {
         CardBody::Line(value) => String::from_utf16_lossy(&value.text),
+        CardBody::Pair(left, right) => {
+            let mut text = left
+                .as_ref()
+                .map(|value| String::from_utf16_lossy(&value.text))
+                .unwrap_or_default();
+            if let Some(value) = right {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&String::from_utf16_lossy(&value.text));
+            }
+            text
+        }
     }
 }
 
@@ -2118,13 +2242,42 @@ impl CardBody {
     fn height(&self) -> i32 {
         match self {
             Self::Line(value) => value.height,
+            Self::Pair(left, right) => left
+                .as_ref()
+                .map_or(0, |value| value.height)
+                .max(right.as_ref().map_or(0, |value| value.height)),
         }
     }
 }
 
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+}
+
+/// 片段指纹：同一个片段重新确认（语义修订号不变）不会重新淡入。
+fn row_revision(spans: &[DisplaySpan]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for span in spans {
+        hash_bytes(&mut hash, span.id.as_bytes());
+        hash_bytes(&mut hash, &span.semantic_revision.to_le_bytes());
+    }
+    hash
+}
+
+fn label_revision(label: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_bytes(&mut hash, label.as_bytes());
+    hash
+}
+
 struct CardLayout {
-    heading: CardText,
-    /// 每一段的段名（已编码），画在正文左侧的缩进列里。
+    /// 卡头（标题折行时会有多行）。
+    heading: Vec<CardText>,
+    heading_height: i32,
+    /// 每一块的段名（已编码），画在正文左侧的缩进列里。
     labels: Vec<Vec<u16>>,
     rows: Vec<CardRow>,
     padding: i32,
@@ -2135,27 +2288,29 @@ struct CardLayout {
     /// 段名那一列的宽度；没有任何段名时为 0。
     label_column: i32,
     footer_height: i32,
+    /// 人物双列的列宽与列间距。
+    columns: Option<(i32, i32)>,
 }
 
 impl CardLayout {
-    fn measure(surface: &mut Surface, style: HudPanel, card: &PoliceCard) -> Self {
+    fn measure(surface: &mut Surface, style: HudPanel, card: &DisplayCard) -> Self {
         let width = surface.size()[0];
         let font = style.font_size;
-        // 需求 §7.6：1080p 下内边距 12、区域间距 8、行间距 4，随正文字号等比缩放。
+        // 需求 §8.1：1080p 下内边距 12、区域间距 8、行间距 4，随正文字号等比缩放。
         let padding = (font * 4 / 5).max(6).min((width / 6).max(1));
         let gap = (font * 8 / 15).max(4);
         let line_gap = (font * 4 / 15).max(2);
         let content_width = (width - 2 * padding).max(1);
-        // 段名字号用「前缀字号」，只按卡片宽度收一收，免得撑破缩进列。
         let label_size = style.prefix_size.min((content_width / 2).max(1));
         let age_size = style.secondary_size;
-        // 方案 §07.2：只有「位置 / 支援 / 追踪」这类有独立时效意义的行显示时间，
-        // 静态人物、衣着、载具颜色与型号不逐行显示。列宽按最长标签预留，大小
-        // 变化不会让正文重排（§07.3）。
-        let sections = card.sections();
-        let timed = card.heading_age.is_some()
-            || sections.iter().any(|section| {
-                section.shows_time && section.lines.iter().any(|line| line.age.is_some())
+        // 方案 §07.2：只有「位置 / 支援 / 追踪」这类有独立时效意义的行显示时间。
+        let timed = card.heading.time.is_some()
+            || card.blocks.iter().any(|block| {
+                block.lines.iter().any(|line| line.time.is_some())
+                    || block
+                        .people
+                        .iter()
+                        .any(|person| person.lines.iter().any(|line| line.time.is_some()))
             });
         let age_column = move |minimum: i32| {
             if timed {
@@ -2164,43 +2319,39 @@ impl CardLayout {
                 0
             }
         };
-        // 标题跟着 `heading_size` 走（没填时由正文字号推出），不再自己封顶：
-        // 放不下就折行，字号是用户说了算。
         let title_size = style.heading_size.min(content_width.max(font)).max(1);
-        let title = if style.paint.body.opacity == 0 {
-            ""
+        let heading = if style.paint.body.opacity == 0 || card.heading.spans.is_empty() {
+            Vec::new()
         } else {
-            &card.heading
+            CardText::measure_spans(
+                surface,
+                &card.heading.spans,
+                card.heading.time.as_ref(),
+                content_width,
+                [title_size, age_size],
+                age_column(title_size * 6),
+            )
         };
-        let heading = CardText::measure(
-            surface,
-            title,
-            card.heading_age,
-            content_width,
-            [title_size, age_size],
-            true,
-            age_column(title_size * 6),
-        );
+        let heading_height = heading.iter().map(|part| part.height).sum::<i32>();
         let footer_height = surface.measure(
-            &encode("1/1"),
+            &encode("还有 4 条"),
             content_width,
             age_size,
             false,
             LEFT | SINGLE,
         );
-        let header_gap = if heading.height == 0 { 0 } else { 2 * gap };
-        let page_body = style.content_height_limit()
-            - (2 * padding + heading.height + header_gap + footer_height + gap);
         // 段名不再单占一行：先量出最宽的段名，留一条缩进列，段名画在每段
-        // 第一行的左侧，正文从列后开始折行。这样每段省下一整行，页面上能多
-        // 放一条事实，而「哪个字段属于哪一段」仍然一眼可读。
-        let mut labels = Vec::new();
+        // 第一行的左侧，正文从列后开始折行。人物块的块名留空（人名单独一行）。
+        let mut labels = Vec::with_capacity(card.blocks.len());
         let mut widest = 0;
-        for section in &sections {
-            let text = if style.paint.prefix.opacity == 0 || section.label.is_empty() {
+        for block in &card.blocks {
+            let text = if style.paint.prefix.opacity == 0
+                || block.label.is_empty()
+                || block.kind == BlockKind::People
+            {
                 Vec::new()
             } else {
-                encode(section.label)
+                encode(&block.label)
             };
             if !text.is_empty() {
                 widest = widest.max(surface.text_width(&text, label_size, true));
@@ -2212,60 +2363,143 @@ impl CardLayout {
         } else {
             (widest + line_gap).min((content_width / 3).max(1))
         };
-        let page_height = page_body;
         let mut rows = Vec::new();
-        for (index, section) in sections.iter().enumerate() {
+        let mut columns = None;
+        for (index, block) in card.blocks.iter().enumerate() {
+            if block.kind == BlockKind::People && block.people.len() == 2 {
+                let column_gap = gap;
+                let column_width = (content_width - column_gap) / 2;
+                if column_width >= (font * 6).max(80) {
+                    let left = &block.people[0];
+                    let right = &block.people[1];
+                    let measure_person =
+                        |surface: &mut Surface, person: &DisplayPerson| -> Vec<CardText> {
+                            person
+                                .lines
+                                .iter()
+                                .flat_map(|line| {
+                                    CardText::measure_spans(
+                                        surface,
+                                        &line.spans,
+                                        line.time.as_ref(),
+                                        column_width,
+                                        [font, age_size],
+                                        age_column(font * 6),
+                                    )
+                                })
+                                .collect()
+                        };
+                    let mut left_rows = measure_person(surface, left).into_iter();
+                    let mut right_rows = measure_person(surface, right).into_iter();
+                    rows.push(CardRow {
+                        block: index,
+                        revision: label_revision(&format!(
+                            "names/{}/{}",
+                            left.subject_id, right.subject_id
+                        )),
+                        label: false,
+                        body: CardBody::Pair(
+                            Some(CardText::measure(
+                                surface,
+                                &left.label,
+                                None,
+                                column_width,
+                                [label_size, age_size],
+                                true,
+                                0,
+                            )),
+                            Some(CardText::measure(
+                                surface,
+                                &right.label,
+                                None,
+                                column_width,
+                                [label_size, age_size],
+                                true,
+                                0,
+                            )),
+                        ),
+                    });
+                    loop {
+                        let next_left = left_rows.next();
+                        let next_right = right_rows.next();
+                        if next_left.is_none() && next_right.is_none() {
+                            break;
+                        }
+                        rows.push(CardRow {
+                            block: index,
+                            revision: label_revision(&format!(
+                                "pair/{}/{}/{}",
+                                left.subject_id,
+                                right.subject_id,
+                                rows.len()
+                            )),
+                            label: false,
+                            body: CardBody::Pair(next_left, next_right),
+                        });
+                    }
+                    columns = Some((column_width, column_gap));
+                    continue;
+                }
+                // 放不下双列（窄屏）：按单列渲染，人名单独一行（§08.4.4）。
+                for person in &block.people {
+                    rows.push(CardRow {
+                        block: index,
+                        revision: label_revision(&format!("name/{}", person.subject_id)),
+                        label: false,
+                        body: CardBody::Line(CardText::measure(
+                            surface,
+                            &person.label,
+                            None,
+                            content_width,
+                            [label_size, age_size],
+                            true,
+                            0,
+                        )),
+                    });
+                    for line in &person.lines {
+                        for text in CardText::measure_spans(
+                            surface,
+                            &line.spans,
+                            line.time.as_ref(),
+                            content_width,
+                            [font, age_size],
+                            age_column(font * 6),
+                        ) {
+                            rows.push(CardRow {
+                                block: index,
+                                revision: row_revision(&line.spans),
+                                label: false,
+                                body: CardBody::Line(text),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
             let narrow = !labels[index].is_empty();
-            let first_width = if narrow {
-                (content_width - label_column).max(1)
-            } else {
-                content_width
-            };
             let mut first = true;
-            for line in &section.lines {
-                let width = if first && narrow {
-                    first_width
+            for line in &block.lines {
+                let first_width = if first && narrow {
+                    (content_width - label_column).max(1)
                 } else {
                     content_width
                 };
-                let mark = first && narrow;
-                let time = if section.shows_time { line.age } else { None };
-                if !line.spans.is_empty() {
-                    if let Some(value) = CardText::measure_spans(
-                        surface,
-                        &line.spans,
-                        time,
-                        width,
-                        [font, age_size],
-                        age_column(font * 6),
-                    ) {
-                        rows.push(CardRow {
-                            section: index,
-                            revision: line.revision(),
-                            age: line.age,
-                            label: mark,
-                            body: CardBody::Line(value),
-                        });
-                        first = false;
-                        continue;
-                    }
-                }
-                let fragments = CardText::measure_rows(
+                for (part, text) in CardText::measure_spans(
                     surface,
-                    &line.text,
-                    time,
-                    width,
+                    &line.spans,
+                    line.time.as_ref(),
+                    first_width,
                     [font, age_size],
                     age_column(font * 6),
-                    page_height,
-                );
-                for (part, value) in fragments.into_iter().enumerate() {
+                )
+                .into_iter()
+                .enumerate()
+                {
                     rows.push(CardRow {
-                        section: index,
-                        revision: line.revision(),
-                        age: line.age,
-                        label: mark && part == 0,
-                        body: CardBody::Line(value),
+                        block: index,
+                        revision: row_revision(&line.spans),
+                        label: first && narrow && part == 0,
+                        body: CardBody::Line(text),
                     });
                 }
                 first = false;
@@ -2273,6 +2507,7 @@ impl CardLayout {
         }
         Self {
             heading,
+            heading_height,
             labels,
             rows,
             padding,
@@ -2282,20 +2517,21 @@ impl CardLayout {
             label_size,
             label_column,
             footer_height,
+            columns,
         }
     }
 
     fn rows_top(&self) -> i32 {
-        let separation = if self.heading.height > 0 && !self.rows.is_empty() {
+        let separation = if self.heading_height > 0 && !self.rows.is_empty() {
             2 * self.gap
         } else {
             0
         };
-        self.padding + self.heading.height + separation
+        self.padding + self.heading_height + separation
     }
 
-    fn before_row(&self, section: usize, previous: Option<usize>) -> i32 {
-        if previous == Some(section) {
+    fn before_row(&self, block: usize, previous: Option<usize>) -> i32 {
+        if previous == Some(block) {
             return self.line_gap;
         }
         if previous.is_some() {
@@ -2311,14 +2547,15 @@ impl CardLayout {
             .rows
             .iter()
             .map(|row| {
-                let height = self.before_row(row.section, previous) + row.body.height();
-                previous = Some(row.section);
+                let height = self.before_row(row.block, previous) + row.body.height();
+                previous = Some(row.block);
                 height
             })
             .sum::<i32>();
         self.rows_top() + rows + self.padding
     }
 
+    /// 能放几行：放不下的部分折叠成「还有 N 条」（用户明确要求不设翻页键）。
     fn pages(&self, height: i32) -> Vec<std::ops::Range<usize>> {
         if self.height() <= height || self.rows.is_empty() {
             return vec![0..self.rows.len()];
@@ -2328,36 +2565,260 @@ impl CardLayout {
         let mut pages = Vec::new();
         let (mut start, mut used, mut previous) = (0, 0, None);
         for (index, row) in self.rows.iter().enumerate() {
-            let before = self.before_row(row.section, previous);
+            let before = self.before_row(row.block, previous);
             let current = before + row.body.height();
-            let keep_section_together = if previous.is_some_and(|previous| previous != row.section)
-            {
+            let keep_block_together = if previous.is_some_and(|previous| previous != row.block) {
                 let body_height = self.rows[index..]
                     .iter()
-                    .take_while(|next| next.section == row.section)
+                    .take_while(|next| next.block == row.block)
                     .map(|next| next.body.height() + self.line_gap)
                     .sum::<i32>()
                     - self.line_gap;
-                body_height + self.before_row(row.section, None) <= capacity
+                body_height + self.before_row(row.block, None) <= capacity
                     && used + before + body_height > capacity
             } else {
                 false
             };
-            if index != start && (used + current > capacity || keep_section_together) {
+            if index != start && (used + current > capacity || keep_block_together) {
                 pages.push(start..index);
                 start = index;
-                used = self.before_row(row.section, None) + row.body.height();
+                used = self.before_row(row.block, None) + row.body.height();
             } else {
                 used += current;
             }
-            previous = Some(row.section);
+            previous = Some(row.block);
         }
         pages.push(start..self.rows.len());
         pages
     }
 }
 
-fn card_height(surface: &mut Surface, style: HudPanel, card: &PoliceCard) -> i32 {
+/// 设置预览用的示例卡：走显示模型，不再手拼一行行字符串。
+fn sample_display_card() -> DisplayCard {
+    use crate::police_status::display_model::{
+        BlockKind, DisplayBlock, DisplayHeading, DisplayLine, DisplayPerson, DisplaySpan,
+        DisplayTime, Layout as BlockLayout, TimeKind,
+    };
+    use crate::police_status::lifecycle::Freshness;
+    let span = |id: &str, text: &str, tone: Tone, freshness: Freshness| DisplaySpan {
+        id: id.to_string(),
+        fact_refs: Vec::new(),
+        text: text.to_string(),
+        tone,
+        freshness,
+        certainty: crate::police_status::fact_view::Certainty::Confirmed,
+        semantic_revision: 0,
+        last_changed_at: 0.0,
+    };
+    let line = |id: &str,
+                spans: Vec<DisplaySpan>,
+                age: u32,
+                priority: u8,
+                kind: Option<TimeKind>|
+     -> DisplayLine {
+        DisplayLine {
+            id: id.to_string(),
+            spans,
+            time: kind.map(|kind| DisplayTime {
+                reference_at: 0.0,
+                kind,
+                bucket_text: crate::police_status::lifecycle::format_age(f64::from(age)),
+            }),
+            age: Some(age),
+            priority,
+        }
+    };
+    let scene = DisplayBlock {
+        id: "scene".to_string(),
+        kind: BlockKind::Scene,
+        label: "现场".to_string(),
+        priority: 1,
+        layout: BlockLayout::Rows,
+        lines: vec![
+            line(
+                "scene/vehicle",
+                vec![span(
+                    "scene/vehicle#0",
+                    "深蓝色绝致刺刑官 · 向北行驶",
+                    Tone::Primary,
+                    Freshness::Fresh,
+                )],
+                12,
+                1,
+                None,
+            ),
+            line(
+                "scene/location",
+                vec![span(
+                    "scene/location#0",
+                    "目击者报告：西风群岛",
+                    Tone::Primary,
+                    Freshness::Fresh,
+                )],
+                12,
+                2,
+                Some(TimeKind::LastObservation),
+            ),
+        ],
+        people: Vec::new(),
+    };
+    let threat = DisplayBlock {
+        id: "threat".to_string(),
+        kind: BlockKind::Threat,
+        label: "威胁".to_string(),
+        priority: 2,
+        layout: BlockLayout::Rows,
+        lines: vec![line(
+            "threat/0",
+            vec![span(
+                "threat/0#0",
+                "目击者报告持械",
+                Tone::ThreatConfirmed,
+                Freshness::Fresh,
+            )],
+            20,
+            1,
+            None,
+        )],
+        people: Vec::new(),
+    };
+    let people = DisplayBlock {
+        id: "people".to_string(),
+        kind: BlockKind::People,
+        label: String::new(),
+        priority: 3,
+        layout: BlockLayout::PeopleGrid,
+        lines: Vec::new(),
+        people: vec![
+            DisplayPerson {
+                subject_id: "suspect_a".to_string(),
+                label: "嫌疑人 A".to_string(),
+                lines: vec![
+                    line(
+                        "people/suspect_a/appearance",
+                        vec![span(
+                            "people/suspect_a/appearance#0",
+                            "白人男性 · 30 多岁 · 短发",
+                            Tone::Secondary,
+                            Freshness::Fresh,
+                        )],
+                        40,
+                        1,
+                        None,
+                    ),
+                    line(
+                        "people/suspect_a/clothing",
+                        vec![span(
+                            "people/suspect_a/clothing#0",
+                            "上装 · 灰色夹克",
+                            Tone::Secondary,
+                            Freshness::Fresh,
+                        )],
+                        40,
+                        2,
+                        None,
+                    ),
+                ],
+            },
+            DisplayPerson {
+                subject_id: "suspect_b".to_string(),
+                label: "嫌疑人 B".to_string(),
+                lines: vec![line(
+                    "people/suspect_b/appearance",
+                    vec![span(
+                        "people/suspect_b/appearance#0",
+                        "女性 · 20 多岁 · 长发",
+                        Tone::Secondary,
+                        Freshness::Fresh,
+                    )],
+                    40,
+                    1,
+                    None,
+                )],
+            },
+        ],
+    };
+    let support = DisplayBlock {
+        id: "support".to_string(),
+        kind: BlockKind::Support,
+        label: "警方行动".to_string(),
+        priority: 4,
+        layout: BlockLayout::Rows,
+        lines: vec![
+            line(
+                "support/0",
+                vec![span(
+                    "support/0#0",
+                    "空中单位 · 在途",
+                    Tone::Responding,
+                    Freshness::Fresh,
+                )],
+                120,
+                1,
+                Some(TimeKind::LastReport),
+            ),
+            line(
+                "support/1",
+                vec![span(
+                    "support/1#0",
+                    "路障位置：西桥",
+                    Tone::PoliceAction,
+                    Freshness::Fresh,
+                )],
+                5,
+                2,
+                Some(TimeKind::LastReport),
+            ),
+        ],
+        people: Vec::new(),
+    };
+    DisplayCard {
+        incident_epoch: "preview".to_string(),
+        heading: DisplayHeading {
+            spans: vec![span(
+                "heading/s0",
+                "目视追捕",
+                Tone::Visual,
+                Freshness::Fresh,
+            )],
+            tone: Tone::Visual,
+            time: Some(DisplayTime {
+                reference_at: 0.0,
+                kind: TimeKind::LastReport,
+                bucket_text: "刚刚".to_string(),
+            }),
+        },
+        blocks: vec![scene, threat, people, support],
+        last_effective_report_at: Some(0.0),
+        next_temporal_change_at: None,
+    }
+}
+
+/// 单独弹出的重大事件提醒：一行文字，没有正文块。
+fn simple_card(text: String) -> DisplayCard {
+    DisplayCard {
+        incident_epoch: String::new(),
+        heading: crate::police_status::display_model::DisplayHeading {
+            spans: vec![crate::police_status::display_model::DisplaySpan {
+                id: "alert/s0".to_string(),
+                fact_refs: Vec::new(),
+                text,
+                tone: Tone::Primary,
+                freshness: crate::police_status::lifecycle::Freshness::Fresh,
+                certainty: crate::police_status::fact_view::Certainty::Confirmed,
+                semantic_revision: 0,
+                last_changed_at: 0.0,
+            }],
+            tone: Tone::Primary,
+            time: None,
+        },
+        blocks: Vec::new(),
+        last_effective_report_at: None,
+        next_temporal_change_at: None,
+    }
+}
+
+fn card_height(surface: &mut Surface, style: HudPanel, card: &DisplayCard) -> i32 {
     CardLayout::measure(surface, style, card).height()
 }
 
@@ -2409,7 +2870,7 @@ fn exit_dim(elapsed: Duration) -> u8 {
 fn draw_card(
     surface: &mut Surface,
     style: HudPanel,
-    card: &PoliceCard,
+    card: &DisplayCard,
     elapsed: Duration,
     review_window: Duration,
     motion: &std::collections::HashMap<u64, Duration>,
@@ -2468,7 +2929,7 @@ fn rounded_fill(
 fn draw_card_dim(
     surface: &mut Surface,
     style: HudPanel,
-    card: &PoliceCard,
+    card: &DisplayCard,
     _elapsed: Duration,
     _review_window: Duration,
     dim: u8,
@@ -2486,52 +2947,54 @@ fn draw_card_dim(
     let bottom = layout.height().min(height);
     let pages = layout.pages(bottom);
     let page = 0;
-    // 方案 V2 §8.2 的调色板（sRGB 十六进制）。只有当用户在外观页改过颜色时，
-    // `InkStyle::police_ink` 才改用用户颜色；否则一律走 §8.3 的 RGB→BGRA 边界，
-    // 不再把 RGB 常量直接塞进按 BGR 解释的接口（D07）。
-    const TEXT_PRIMARY: [u8; 3] = [0xF1, 0xF2, 0xF4];
-    const TEXT_SECONDARY: [u8; 3] = [0xB0, 0xB4, 0xBB];
-    const TEXT_UNCERTAIN: [u8; 3] = [0xBF, 0xC4, 0xCC];
-    const THREAT_CONFIRMED: [u8; 3] = [0xFF, 0x8B, 0x85];
-    const STATUS_SEARCH: [u8; 3] = [0xE8, 0xB6, 0x6A];
-    const STATUS_VISUAL: [u8; 3] = [0xFF, 0xFF, 0xFF];
-    const POLICE_ACTION: [u8; 3] = [0xA9, 0xC8, 0xDC];
-    const BACKGROUND: [u8; 3] = [0x12, 0x12, 0x14];
-    let danger = card.fields.iter().any(|field| {
-        field.kind == CardFieldKind::Threat
-            && (field.value.contains("确认持械") || field.value.contains("重武器"))
-    });
-    let title_ink: [u8; 3] = if danger {
-        THREAT_CONFIRMED
-    } else if card.lost {
-        STATUS_SEARCH
-    } else {
-        STATUS_VISUAL
+    // 颜色只由片段语气决定（方案 §08.2），不再按中文关键词猜危险（D10）。
+    let ink = |tone: Tone| {
+        scale_alpha(
+            style
+                .paint
+                .body
+                .police_ink(display_model::tone_rgb(tone), 255),
+            dim,
+        )
     };
-    let body = scale_alpha(style.paint.body.police_ink(TEXT_PRIMARY, 255), dim);
-    let meta = scale_alpha(style.paint.body.police_ink(TEXT_SECONDARY, 191), dim);
-    let title = scale_alpha(style.paint.body.police_ink(title_ink, 255), dim);
-    let prefix = scale_alpha(style.paint.prefix.police_ink(POLICE_ACTION, 232), dim);
-    let muted = scale_alpha(style.paint.body.police_ink(TEXT_UNCERTAIN, 255), dim);
+    let (separator_rgb, separator_alpha) = if card.heading.tone == Tone::Search {
+        (display_model::SEPARATOR_SEARCH_RGB, 90)
+    } else {
+        (display_model::SEPARATOR_RGB, 55)
+    };
     // §8.1：背景 #121214、62% 不透明（158/255），圆角 4px。
-    let background = scale_alpha(style.paint.prefix.police_ink(BACKGROUND, 158), dim);
+    let background = scale_alpha(
+        style
+            .paint
+            .prefix
+            .police_ink(display_model::BACKGROUND_RGB, 158),
+        dim,
+    );
     let radius = (style.font_size * 4 / 15).max(2);
     rounded_fill(surface, [0, 0, width, bottom], background, radius);
 
-    let title_end = (padding + layout.heading.height).min(bottom);
-    layout.heading.draw(
-        surface,
-        [padding, padding, right, title_end],
-        [layout.title_size, style.secondary_size],
-        true,
-        [title, meta, muted],
-        layout.gap,
-    );
-    if layout.heading.height > 0 && !layout.rows.is_empty() {
+    let title_end = (padding + layout.heading_height).min(bottom);
+    let mut title_top = padding;
+    for part in &layout.heading {
+        let end = (title_top + part.height).min(title_end);
+        part.draw(
+            surface,
+            [padding, title_top, right, end],
+            [layout.title_size, style.secondary_size],
+            true,
+            &ink,
+            layout.gap,
+        );
+        title_top = end;
+    }
+    if layout.heading_height > 0 && !layout.rows.is_empty() {
         let y = (title_end + layout.gap).min(bottom - 1);
         surface.fill(
             [padding, y, right, y + 1],
-            scale_alpha(style.paint.body.police_ink(title_ink, 90), dim),
+            scale_alpha(
+                style.paint.body.police_ink(separator_rgb, separator_alpha),
+                dim,
+            ),
         );
     }
     let footer = if pages.len() > 1 {
@@ -2551,7 +3014,7 @@ fn draw_card_dim(
         {
             out_rows.push((row.revision, text, top));
         }
-        top += layout.before_row(row.section, previous);
+        top += layout.before_row(row.block, previous);
         let end = (top + row.body.height()).min(limit);
         if end <= top {
             break;
@@ -2559,11 +3022,10 @@ fn draw_card_dim(
         let offset = if row.label { layout.label_column } else { 0 };
         if row.label {
             // 段名画在缩进列里：基线跟着正文首行走，高度给足，别把下半截切掉。
-            // （原来高度只有 `label_size`，中文的上下伸展比字号高，底部会被裁掉。）
             let label_top = top + (style.font_size - layout.label_size).max(0) * 88 / 100;
             let label_bottom = (label_top + layout.label_size * 5 / 4).min(end);
             surface.text(
-                &layout.labels[row.section],
+                &layout.labels[row.block],
                 [
                     padding,
                     label_top,
@@ -2573,11 +3035,14 @@ fn draw_card_dim(
                 layout.label_size,
                 true,
                 LEFT | SINGLE,
-                prefix,
+                ink(Tone::Secondary),
             );
         }
-        // 新增事实：对应文字在 150ms 内淡入（需求 §8 表）。
-        let appear = match motion.get(&row.revision) {
+        // 新增事实：对应文字 150ms 淡入；刚变化的片段 700ms 亮一档（§09.2）。
+        // 不再按整行年龄压暗（D19）：稳定事实一直保持可读，历史事实改用
+        // Historical 语气色区分，而不是把线索在余光里渐渐抹掉。
+        let age = motion.get(&row.revision).copied();
+        let appear = match age {
             Some(age) => {
                 let span = CARD_APPEAR.as_millis() as u32;
                 let done = age.as_millis().min(span as u128) as u32;
@@ -2585,15 +3050,33 @@ fn draw_card_dim(
             }
             None => 255,
         };
-        // 刚出现/刚改写的片段亮一档，700ms 内线性回落，之后与普通行同亮度。
-        let fade = match motion.get(&row.revision) {
-            Some(age) if *age < CARD_HIGHLIGHT => {
+        let highlight = match age {
+            Some(age) if age < CARD_HIGHLIGHT => {
                 let span = CARD_HIGHLIGHT.as_millis() as u32;
                 let left = span.saturating_sub(age.as_millis() as u32);
-                let base = (u16::from(row_fade(row.age)) * u16::from(appear) / 255) as u8;
-                base.saturating_add((60 * left / span) as u8)
+                (60 * left / span) as u8
             }
-            _ => (u16::from(row_fade(row.age)) * u16::from(appear) / 255) as u8,
+            _ => 0,
+        };
+        let row_ink = |tone: Tone| {
+            let base = scale_alpha(
+                style
+                    .paint
+                    .body
+                    .police_ink(display_model::tone_rgb(tone), 255),
+                dim,
+            );
+            let scaled = scale_alpha(base, appear);
+            if highlight == 0 {
+                scaled
+            } else {
+                [
+                    scaled[0],
+                    scaled[1],
+                    scaled[2],
+                    scaled[3].saturating_add(highlight),
+                ]
+            }
         };
         match &row.body {
             CardBody::Line(value) => value.draw(
@@ -2601,15 +3084,35 @@ fn draw_card_dim(
                 [padding + offset, top, right, end],
                 [style.font_size, style.secondary_size],
                 false,
-                [
-                    scale_alpha(body, fade),
-                    scale_alpha(meta, fade),
-                    scale_alpha(muted, fade),
-                ],
+                &row_ink,
                 layout.gap,
             ),
+            CardBody::Pair(left, right_part) => {
+                if let Some((column, column_gap)) = layout.columns {
+                    if let Some(left) = left {
+                        left.draw(
+                            surface,
+                            [padding + offset, top, padding + offset + column, end],
+                            [style.font_size, style.secondary_size],
+                            false,
+                            &row_ink,
+                            layout.gap,
+                        );
+                    }
+                    if let Some(right_part) = right_part {
+                        right_part.draw(
+                            surface,
+                            [padding + offset + column + column_gap, top, right, end],
+                            [style.font_size, style.secondary_size],
+                            false,
+                            &row_ink,
+                            layout.gap,
+                        );
+                    }
+                }
+            }
         }
-        previous = Some(row.section);
+        previous = Some(row.block);
         top = end;
     }
     // 需求 §7.7：被删除的事实在原位淡出，而不是瞬间消失。
@@ -2627,11 +3130,11 @@ fn draw_card_dim(
             style.font_size,
             false,
             LEFT | SINGLE,
-            scale_alpha(body, alpha),
+            scale_alpha(ink(Tone::Primary), alpha),
         );
     }
     if footer > 0 {
-        // 不自动翻页：高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
+        // 不翻页：高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
         let shown = pages[page].len();
         let remaining = layout.rows.len().saturating_sub(shown);
         surface.text(
@@ -2640,7 +3143,7 @@ fn draw_card_dim(
             style.secondary_size,
             false,
             LEFT | SINGLE,
-            meta,
+            ink(Tone::Secondary),
         );
     }
     pages.len()
@@ -2777,63 +3280,10 @@ fn draw_sample(
             }
         }
         Module::PoliceStatus => {
-            let suspect = CardSubject {
-                id: "suspect_a".into(),
-                label: "嫌疑人 A".into(),
-            };
-            let fields = [
-                (
-                    CardFieldKind::Location,
-                    "最后目击 · 旧码头（目击者）",
-                    5,
-                    None,
-                ),
-                (CardFieldKind::Mobility, "蓝色轿车", 5, None),
-                (
-                    CardFieldKind::PoliceLocation,
-                    "警方搜寻范围 · 港区",
-                    10,
-                    None,
-                ),
-                (CardFieldKind::Support, "空中一号 · 已到场", 0, None),
-                (
-                    CardFieldKind::Appearance,
-                    "短发 · 中等身材",
-                    15,
-                    Some(&suspect),
-                ),
-                (
-                    CardFieldKind::Clothing,
-                    "上装 · 灰色夹克",
-                    15,
-                    Some(&suspect),
-                ),
-            ];
-            let card = PoliceCard {
-                heading: "警方跟丢目标 · 正在搜寻".into(),
-                heading_age: Some(0),
-                fields: fields
-                    .into_iter()
-                    .map(|(kind, value, age, subject)| CardField {
-                        kind,
-                        value: value.into(),
-                        age: Some(age),
-                        subject: subject.cloned(),
-                        observed_at_us: i64::from(30 - age) * 1_000_000,
-                        reported: false,
-                        muted: false,
-                        stale: false,
-                        slot: String::new(),
-                    })
-                    .collect(),
-                stars: Some(3),
-                lost: true,
-                reported: false,
-            };
             draw_card(
                 surface,
                 panel,
-                &card,
+                &sample_display_card(),
                 Duration::ZERO,
                 card_review_window(settings.subtitle_styles.police_idle_seconds()),
                 &std::collections::HashMap::new(),

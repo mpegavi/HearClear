@@ -10,7 +10,8 @@ use crate::{
     caption_timing::StableCaption,
     latest_queue::{LatestQueue, Popped, Pushed},
     police_feed::{self, Broadcast},
-    radio::{Caption, Channel, Lyrics, PoliceCard, Radio, Stream},
+    police_status::display_model::DisplayCard,
+    radio::{Caption, Channel, Lyrics, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
     settings::{Display, NpcMode, Settings, MAX_SUBTITLE_OFFSET_MS},
     Result,
@@ -111,7 +112,7 @@ fn module_path(module: HMODULE) -> Result<PathBuf> {
 struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
     companions: [Option<Caption>; Channel::ALL.len()],
-    police: Option<PoliceCard>,
+    police: Option<DisplayCard>,
     police_broadcasts: police_feed::Feed,
     lyrics: Option<Lyrics>,
     status: [ChannelStatus; 4],
@@ -712,7 +713,7 @@ fn match_audio(
                 stream.set_wanted_stars(crate::wanted::player_stars());
                 // 方案 V2 §5.2 / D17：字幕不再参与事实的寿命推导。警频在屏上多久、
                 // 重播几遍都只影响字幕本身，卡片只跟随事实自己的生命周期。
-                stream.police_card(audio_now)
+                stream.police_display(audio_now)
             })
         } else {
             None
@@ -763,18 +764,38 @@ fn match_audio(
 ///
 /// 只为排查「卡片内容不对」而存在，进日志不进界面，所以只取文本、不带样式与
 /// 条目种类。空卡片写成 `card none`，这样日志里能分清「卡没出」和「卡是空的」。
-fn card_summary(card: Option<&PoliceCard>) -> String {
+fn card_summary(card: Option<&DisplayCard>) -> String {
     let Some(card) = card else {
         return " card none".to_string();
     };
-    let mut text = format!(" card {}s", card.heading_age.unwrap_or(0));
+    let mut text = String::from(" card ");
+    text.push_str(
+        &card
+            .heading
+            .time
+            .as_ref()
+            .map_or_else(String::new, |time| time.bucket_text.clone()),
+    );
     text.push_str(" | ");
-    text.push_str(&card.heading);
-    for field in &card.fields {
+    text.push_str(&title_text(card));
+    for line in card.line_texts() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
         text.push_str(" | ");
-        text.push_str(field.value.trim());
+        text.push_str(line);
     }
     text
+}
+
+/// 卡头文字（日志用）。
+fn title_text(card: &DisplayCard) -> String {
+    card.heading
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect()
 }
 
 #[derive(Clone, Default, PartialEq)]
