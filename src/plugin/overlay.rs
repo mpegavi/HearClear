@@ -2075,14 +2075,9 @@ impl CardLayout {
         // 段名字号用「前缀字号」，只按卡片宽度收一收，免得撑破缩进列。
         let label_size = style.prefix_size.min((content_width / 2).max(1));
         let age_size = style.secondary_size;
-        let age_width = surface.text_width(&encode("99 分钟以上"), age_size, false) + gap;
-        let age_column = |minimum: i32| {
-            if content_width - age_width >= minimum {
-                age_width
-            } else {
-                0
-            }
-        };
+        // 需求 §8.2：不再给每条事实显示「7 分钟前」这种持续递增的年龄，
+        // 时间语义交给「早前位置 / 最后目击」这类文字标记，所以年龄列宽恒为 0。
+        let age_column = |_minimum: i32| 0;
         // 标题跟着 `heading_size` 走（没填时由正文字号推出），不再自己封顶：
         // 放不下就折行，字号是用户说了算。
         let title_size = style.heading_size.min(content_width.max(font)).max(1);
@@ -2094,7 +2089,7 @@ impl CardLayout {
         let heading = CardText::measure(
             surface,
             title,
-            card.heading_age.filter(|_| !title.is_empty()),
+            None,
             content_width,
             [title_size, age_size],
             true,
@@ -2153,7 +2148,7 @@ impl CardLayout {
                     if let Some(value) = CardText::measure_spans(
                         surface,
                         &line.spans,
-                        line.age,
+                        None,
                         width,
                         [font, age_size],
                         age_column(font * 6),
@@ -2172,7 +2167,7 @@ impl CardLayout {
                 let fragments = CardText::measure_rows(
                     surface,
                     &line.text,
-                    line.age,
+                    None,
                     width,
                     [font, age_size],
                     age_column(font * 6),

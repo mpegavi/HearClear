@@ -2628,7 +2628,9 @@ impl Intelligence {
         } else {
             "警方跟丢目标 · 正在搜寻"
         };
-        let text = stars.map_or_else(|| text.into(), |stars| format!("{text} · {stars} 星"));
+        // 需求 §7.1：不再把通缉星级写进标题（星级只用来给边框/标题上色）。
+        let _ = stars;
+        let text = text.to_owned();
         Some(SearchHeading {
             text,
             observed_at: search.observed_at.max(loss.observed_at),
@@ -2682,9 +2684,7 @@ impl Intelligence {
                             "目标特征未知"
                         }
                     );
-                    if let Some(stars) = wanted_stars(&field.values) {
-                        text = format!("{text} · {stars} 星");
-                    }
+                    // 需求 §7.1：标题不再带「N 星」。
                 } else if key.target == "visual"
                     || (key.target == "wantedPhase" && field.value("state") == "visual_lost")
                 {
@@ -3129,7 +3129,7 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             let location = if role.is_empty() {
                 location
             } else {
-                format!("{role} · {location}")
+                format!("{role}：{location}")
             };
             return Some(if source.is_empty() {
                 location
@@ -3414,8 +3414,7 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 "heat" => "区域警戒",
                 _ => return None,
             };
-            let level = wanted_stars(values);
-            Some(level.map_or_else(|| phase.into(), |n| format!("{phase} · {n} 星")))
+            Some(phase.to_owned())
         }
         "visual" | "search" => {
             let label = action_label(&key.target, value("state")?);
@@ -3714,7 +3713,7 @@ mod tests {
         status.apply(report_of(&same_level), 10.0, 10.0);
         let card = status.card(11.0).unwrap();
         assert_eq!(card.heading, "警方发现目标");
-        assert_eq!(card.fields[0].value, "正在追捕 · 4 星");
+        assert_eq!(card.fields[0].value, "正在追捕");
     }
 
     #[test]
@@ -3917,7 +3916,7 @@ mod tests {
             100.0,
             101.0,
         );
-        assert_eq!(status.card(119.0).unwrap().heading, "正在追捕 · 3 星");
+        assert_eq!(status.card(119.0).unwrap().heading, "正在追捕");
         status.apply(
             reviewed(json!([
                 {"target":"deployment","values":{"unit":"空中一号","stage":"returning"}}
@@ -3956,7 +3955,7 @@ mod tests {
             151.0,
         );
         let card = status.card(152.0).unwrap();
-        assert_eq!(card.heading, "正在追捕 · 2 星");
+        assert_eq!(card.heading, "正在追捕");
         assert!(card.fields.iter().any(|field| field.value == "南门"));
         assert!(!card.fields.iter().any(|field| field.value == "北桥"));
 
@@ -3985,7 +3984,7 @@ mod tests {
             101.0,
         );
         // 星级还在：早就超过 idle 与事实保留窗，卡片也留着。
-        assert_eq!(status.card(130.0).unwrap().heading, "正在追捕 · 4 星");
+        assert_eq!(status.card(130.0).unwrap().heading, "正在追捕");
         assert!(status.card(400.0).is_some());
         // 星级撤掉（降级为 heat）之后卡片仍然留着：它显示的是最后一版情报，
         // 而不是「这份情报还有效吗」。
@@ -4035,7 +4034,7 @@ mod tests {
             {"target":"deployment","values":{"unit":"地面二组","stage":"withdrawn"}}
         ])), 10.0, 10.3);
         let card = status.card(16.0).unwrap();
-        assert_eq!(card.heading, "警方跟丢目标 · 正在搜寻 · 3 星");
+        assert_eq!(card.heading, "警方跟丢目标 · 正在搜寻");
         assert_eq!(card.heading_age, Some(5));
         assert!(!card.fields.iter().any(|field| {
             matches!(
@@ -4050,8 +4049,8 @@ mod tests {
             (CardFieldKind::Clothing, "头饰 · 灰色 · 帽子"),
             (CardFieldKind::Clothing, "下装 · 长裤"),
             (CardFieldKind::Threat, "确认持械"),
-            (CardFieldKind::Location, "疑似地点 · 北桥（目击者）"),
-            (CardFieldKind::PoliceLocation, "警方搜寻范围 · 西门（警员）"),
+            (CardFieldKind::Location, "疑似地点：北桥（目击者）"),
+            (CardFieldKind::PoliceLocation, "警方搜寻范围：西门（警员）"),
             (CardFieldKind::Tracker, "载具 · 信号丢失"),
             (CardFieldKind::Support, "空中一号 · 返航中"),
             (CardFieldKind::Support, "地面二组 · 已撤离"),
@@ -4241,16 +4240,16 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // 位置与载具合成一行；颜色段单独成段供渲染端标红，拼起来等于整行文字。
-        assert_eq!(values(&sections[0]), ["疑似地点 · 东站 · 蓝色轿车"]);
-        let spans = &sections[0].lines[0].spans;
+        assert_eq!(values(&sections[0]), ["疑似地点：东站", "驾驶蓝色轿车"]);
+        let spans = &sections[0].lines[1].spans;
         assert_eq!(
             spans
                 .iter()
                 .map(|span| span.text.as_str())
                 .collect::<String>(),
-            "疑似地点 · 东站 · 蓝色轿车"
+            "驾驶蓝色轿车"
         );
-        assert_eq!(spans.len(), 3);
+        assert!(spans.len() >= 2);
         assert!(spans[1].alert && spans[1].text == "蓝色");
         assert!(!spans[0].alert && !spans[2].alert);
         // 多人时每人一段：姓名一行，外貌与衣着各自成句。
@@ -4263,7 +4262,7 @@ mod tests {
         assert_eq!(
             values(&sections[3]),
             [
-                "警方搜寻范围 · 港区 / 封路地点 · 西桥",
+                "警方搜寻范围：港区 / 封路地点：西桥",
                 "地面二组已到场、空中一号在途",
             ]
         );
@@ -5030,7 +5029,7 @@ mod tests {
             .into_iter()
             .find(|field| field.kind == CardFieldKind::Location)
             .expect("the place row");
-        assert_eq!(row.value, "最后目击 · 西风群岛");
+        assert_eq!(row.value, "最后目击：西风群岛");
 
         // A real direction is still printed after the place.
         let mut north = Status::default();
@@ -5048,7 +5047,7 @@ mod tests {
             .into_iter()
             .find(|field| field.kind == CardFieldKind::Location)
             .expect("the place row");
-        assert_eq!(row.value, "最后目击 · 西风群岛 · 向北");
+        assert_eq!(row.value, "最后目击：西风群岛 · 向北");
     }
 
     #[test]
@@ -5107,7 +5106,7 @@ mod tests {
                 .find(|field| field.kind == CardFieldKind::Location)
                 .expect("the place row");
             assert!(row.value.contains(wanted), "{written} -> {}", row.value);
-            assert_eq!(row.value, format!("最后目击 · {wanted}"), "{written}");
+            assert_eq!(row.value, format!("最后目击：{wanted}"), "{written}");
         }
     }
 
@@ -6265,7 +6264,7 @@ mod tests {
         // label must not carry either of them a second time.
         assert_eq!(
             status.card(12.0).unwrap().heading,
-            "区域警戒 · 已掌握目标特征 · 3 星"
+            "区域警戒 · 已掌握目标特征"
         );
     }
 
@@ -6560,7 +6559,7 @@ mod tests {
             16.1,
         );
         let card = status.card(17.0).unwrap();
-        assert_eq!(card.heading, "警方跟丢目标 · 正在搜寻 · 3 星");
+        assert_eq!(card.heading, "警方跟丢目标 · 正在搜寻");
         assert_eq!(card.heading_age, Some(0));
         assert_eq!(card.sections()[0].lines[0].text, "空中单位报告");
         assert_eq!(card.sections()[0].lines[0].age, Some(5));
@@ -6586,7 +6585,7 @@ mod tests {
             23.0,
             23.0,
         );
-        assert_eq!(status.card(23.5).unwrap().heading, "警方跟丢目标 · 3 星");
+        assert_eq!(status.card(23.5).unwrap().heading, "警方跟丢目标");
         status.apply(
             reviewed(json!([{"target":"search","values":{"state":"active"}}])),
             24.0,
@@ -6594,14 +6593,14 @@ mod tests {
         );
         assert_eq!(
             status.card(24.5).unwrap().heading,
-            "警方跟丢目标 · 正在搜寻 · 3 星"
+            "警方跟丢目标 · 正在搜寻"
         );
         status.apply(
             reviewed(json!([{"target":"search","values":{"state":"standdown"}}])),
             25.0,
             25.0,
         );
-        assert_eq!(status.card(26.0).unwrap().heading, "警方跟丢目标 · 3 星");
+        assert_eq!(status.card(26.0).unwrap().heading, "警方跟丢目标");
     }
 
     #[test]
@@ -6962,7 +6961,7 @@ mod tests {
             15.1,
             || unreachable!(),
         )?;
-        assert_eq!(status.card(23.9).unwrap().heading, "正在追捕 · 2 星");
+        assert_eq!(status.card(23.9).unwrap().heading, "正在追捕");
         // 星级还在就不按 idle 收起，等 standdown 才消失。
         assert!(status.card(24.0).is_some());
         assert!(status.card(60.0).is_some());

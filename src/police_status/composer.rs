@@ -125,14 +125,30 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
             )
         });
 
+    // 需求 §7.2：位置一行、载具一行，读成「最后已知位置：市中心」「驾驶黑色运动型轿车」，
+    // 不再用「·」把两件事挤在半句里。
     match (place, vehicle) {
         (Some(place), Some((mob, text, spans))) => {
-            // 位置 + 载具合成一句；颜色段在载具内偏移一位。
-            let mut line_spans = vec![CardSpan::plain(format!("{} · ", place.value))];
-            line_spans.extend(spans);
+            lines.push(plain_line(&place.value, place.age));
+            let full = format!("驾驶{text}");
+            let mut line_spans = vec![CardSpan::plain("驾驶")];
+            if spans.is_empty() {
+                // 整段没有分段（颜色词单独成一个 token）时，补一整段纯文字，
+                // 保证「分段拼起来 == 整行文字」这个渲染端不变式仍然成立。
+                line_spans.push(CardSpan::plain(text.clone()));
+            } else {
+                line_spans.extend(spans);
+            }
+            debug_assert_eq!(
+                line_spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>(),
+                full
+            );
             lines.push(CardLine {
-                text: format!("{} · {text}", place.value),
-                age: mob.age.or(place.age),
+                text: full,
+                age: mob.age,
                 spans: line_spans,
             });
         }
@@ -222,14 +238,25 @@ fn subject_lines(
     if show_header {
         lines.push(plain_line(&subject.label, None));
     }
+    let mut appearance: Vec<String> = Vec::new();
+    let mut appearance_age: Option<u32> = None;
     let mut clothing: Vec<String> = Vec::new();
     let mut clothing_age: Option<u32> = None;
     for field in fields {
         match field.kind {
             CardFieldKind::Appearance => {
+                // 需求 §7.2：外貌读成一句「一名白人男性，短发，金色」，不再一条一行。
                 let text = appearance_phrase(&field.value);
                 if !text.is_empty() {
-                    lines.push(plain_line(&text, field.age));
+                    let repeated = appearance.last().is_some_and(|last| *last == text);
+                    if !repeated {
+                        appearance.push(text);
+                    }
+                    appearance_age = match (appearance_age, field.age) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (None, b) => b,
+                        (a, None) => a,
+                    };
                 }
             }
             CardFieldKind::Clothing => {
@@ -251,6 +278,13 @@ fn subject_lines(
             }
             _ => {}
         }
+    }
+    if !appearance.is_empty() {
+        lines.push(CardLine {
+            text: appearance.join("，"),
+            age: appearance_age,
+            spans: Vec::new(),
+        });
     }
     if !clothing.is_empty() {
         lines.push(CardLine {
