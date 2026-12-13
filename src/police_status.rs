@@ -4,6 +4,8 @@
 mod composer;
 #[cfg(any(windows, test))]
 pub(crate) mod display_model;
+#[cfg(any(windows, test))]
+pub(crate) mod fact_view;
 
 mod keys;
 pub(crate) mod lifecycle;
@@ -1884,6 +1886,16 @@ impl Status {
         Some(card)
     }
 
+    /// 显示模型入口（方案 V3 §07）。
+    ///
+    /// 渲染端最终只消费这个返回值：`FactView` → `DisplayCard`。旧的 `card()`
+    /// 保留给还没有迁移的路径，两条链路的语义必须一致（回归测试盯这一点）。
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    pub fn display_card(&self, now: f64) -> Option<display_model::DisplayCard> {
+        self.facts.display_card(now)
+    }
+
     fn build_card(&self, now: f64) -> Option<Card> {
         // 卡片保留到下一次更新：不再按「无更新寿命」收起，也不再因为星级归零
         // 就直接消失。警情本身就是低频信息，收起之后玩家再想确认「刚才说谁」
@@ -1915,6 +1927,136 @@ impl Intelligence {
             .filter(|(key, _)| key.target == "visual")
             .max_by(|(_, left), (_, right)| left.observed_at.total_cmp(&right.observed_at))
             .is_some_and(|(_, field)| field.value("state") == "lost")
+    }
+
+    /// 结构化事实视图（方案 V3 §04 / §07）。
+    ///
+    /// 这一层是「事实 → 卡面」之间唯一的中间表示：它带的是结构化字段（目标、
+    /// 细节、主体、槽位、确定度、证据来源、时间范围、三个时钟、生命周期状态），
+    /// 中文只是这些字段的一个投影。组合器从此不再从中文反解语义。
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    fn fact_views(&self, now: f64) -> Vec<fact_view::FactView> {
+        self.fields
+            .iter()
+            .filter_map(|(key, field)| {
+                // 组件级寿命先裁剪：过期组件不在视图里（方案 §04.2）。
+                let slice = component_slice(key, &field.values, field.observed_at, now)?;
+                let text = field_text(key, &slice)?;
+                let kind = display_kind(key)?;
+                // 上游 `police_metadata.py:604-608`：`suspect_c` 是六星通缉那一栏，
+                // 不是人物描述，别让它占一行。
+                if matches!(kind, CardFieldKind::Appearance | CardFieldKind::Clothing)
+                    && key.subject == "suspect_c"
+                {
+                    return None;
+                }
+                let freshness =
+                    lifecycle::view(&key.target, &key.detail, &slice, field.observed_at, now);
+                let subject = self.subject_of(key, kind);
+                Some(fact_view::FactView {
+                    target: key.target.clone(),
+                    detail: key.detail.clone(),
+                    subject_id: key.subject.clone(),
+                    subject,
+                    slot: if key.target == "location" {
+                        key.detail.clone()
+                    } else {
+                        String::new()
+                    },
+                    kind,
+                    values: slice.clone(),
+                    text,
+                    observed_at: field.observed_at,
+                    last_reported_at: field.last_reported_at,
+                    last_changed_at: field.last_changed_at,
+                    revision: field.revision,
+                    freshness: freshness.state,
+                    certainty: fact_view::certainty_of(&slice),
+                    evidence_source: slice.get("source").cloned().unwrap_or_default(),
+                    time_scope: slice.get("timeScope").cloned().unwrap_or_default(),
+                    action_phase: slice.get("actionPhase").cloned().unwrap_or_default(),
+                    reported: slice.get("actionPhase").map(String::as_str) == Some("reported"),
+                    age_seconds: Some(age_seconds(now, field.observed_at)),
+                })
+            })
+            .collect()
+    }
+
+    /// 主体显示名（身份已确认的名字优先）。
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    fn subject_of(&self, key: &FieldKey, kind: CardFieldKind) -> Option<CardSubject> {
+        if key.subject.is_empty() || kind == CardFieldKind::Support {
+            return None;
+        }
+        let label = match key.subject.as_str() {
+            "suspect_a" => "嫌疑人 A".to_owned(),
+            "suspect_b" => "嫌疑人 B".to_owned(),
+            "suspect_c" => "嫌疑人 C".to_owned(),
+            subject => self
+                .fields
+                .get(&FieldKey {
+                    target: "appearance".into(),
+                    subject: subject.into(),
+                    detail: String::new(),
+                })
+                .and_then(|person| {
+                    (person.values.get("identityConfirmed").map(String::as_str) == Some("true"))
+                        .then(|| person.values.get("name").cloned())
+                        .flatten()
+                })
+                .unwrap_or_default(),
+        };
+        Some(CardSubject {
+            id: key.subject.clone(),
+            label: if label.is_empty() {
+                "嫌疑人（未具名）".to_owned()
+            } else {
+                label
+            },
+        })
+    }
+
+    /// 卡头的显示模型：标题 + 块。
+    ///
+    /// 方案 V3 §07：这是卡面唯一的生产链路——`Status` → `FactView` → 组合器 →
+    /// `DisplayCard`。渲染端只消费 `DisplayCard`。
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    pub(crate) fn display_card(&self, now: f64) -> Option<display_model::DisplayCard> {
+        if let Some((label, time)) = self.terminal {
+            let heading = composer::Heading {
+                text: label.to_owned(),
+                tone: display_model::Tone::Ended,
+                last_report_at: Some(time),
+            };
+            return Some(composer::compose(
+                &[],
+                &heading,
+                &self.incident_epoch(),
+                now,
+            ));
+        }
+        let views = self.fact_views(now);
+        if views.is_empty() {
+            return None;
+        }
+        let traits = traits_known(&self.fields);
+        let heading = composer::heading(&views, traits, now, self.updated);
+        Some(composer::compose(
+            &views,
+            &heading,
+            &self.incident_epoch(),
+            now,
+        ))
+    }
+
+    /// 本轮警情的标识：同一轮里不变，换轮就变。
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    fn incident_epoch(&self) -> String {
+        format!("incident-{:.3}", self.incident_start.unwrap_or_default())
     }
 
     fn ending(&self, now: f64) -> Option<Card> {
@@ -2927,29 +3069,7 @@ impl Intelligence {
                         value = insert_direction(&value, &direction);
                     }
                 }
-                let kind = match key.target.as_str() {
-                    "majorEvent" => CardFieldKind::Event,
-                    "visual" => CardFieldKind::Visual,
-                    "wantedPhase" => CardFieldKind::Phase,
-                    "search" => CardFieldKind::Search,
-                    "mobility" => CardFieldKind::Mobility,
-                    "location"
-                        if matches!(
-                            key.detail.as_str(),
-                            "search_area" | "roadblock" | "road_closure" | "deployment"
-                        ) =>
-                    {
-                        CardFieldKind::PoliceLocation
-                    }
-                    "location" => CardFieldKind::Location,
-                    "suspects" => CardFieldKind::Suspects,
-                    "appearance" => CardFieldKind::Appearance,
-                    "clothing" => CardFieldKind::Clothing,
-                    "threat" => CardFieldKind::Threat,
-                    "tracker" => CardFieldKind::Tracker,
-                    "deployment" => CardFieldKind::Support,
-                    _ => return None,
-                };
+                let kind = display_kind(key)?;
                 // 上游 `police_metadata.py:604-608`：`suspect_c` 是六星通缉那一栏，
                 // 不是人物描述，从外观/衣着里剔除，免得渲染出「嫌疑人 C」占位行。
                 if matches!(kind, CardFieldKind::Appearance | CardFieldKind::Clothing)
@@ -3268,6 +3388,36 @@ fn insert_direction(text: &str, direction: &str) -> String {
         Some(index) => format!("{} · {}{}", &text[..index], direction, &text[index..]),
         None => format!("{text} · {direction}"),
     }
+}
+
+/// 事实目标 → 显示类别（方案 V3 §07.1 的映射表）。
+///
+/// 警方位置与嫌犯位置是两个类别：警方的搜寻范围、路障、部署点归 `PoliceLocation`，
+/// 其余位置归 `Location`。
+fn display_kind(key: &FieldKey) -> Option<CardFieldKind> {
+    Some(match key.target.as_str() {
+        "majorEvent" => CardFieldKind::Event,
+        "visual" => CardFieldKind::Visual,
+        "wantedPhase" => CardFieldKind::Phase,
+        "search" => CardFieldKind::Search,
+        "mobility" => CardFieldKind::Mobility,
+        "location"
+            if matches!(
+                key.detail.as_str(),
+                "search_area" | "roadblock" | "road_closure" | "deployment"
+            ) =>
+        {
+            CardFieldKind::PoliceLocation
+        }
+        "location" => CardFieldKind::Location,
+        "suspects" => CardFieldKind::Suspects,
+        "appearance" => CardFieldKind::Appearance,
+        "clothing" => CardFieldKind::Clothing,
+        "threat" => CardFieldKind::Threat,
+        "tracker" => CardFieldKind::Tracker,
+        "deployment" => CardFieldKind::Support,
+        _ => return None,
+    })
 }
 
 fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<String> {
@@ -8180,5 +8330,260 @@ mod tests {
             .find(|(key, _)| key.target == "location")
             .expect("the place is still stored");
         assert_eq!(field.revision, 1, "a different source is a real change");
+    }
+    // ------------------------------------------------------------------
+    // 方案 V3 §07：显示模型的数据快照（八组）
+    // ------------------------------------------------------------------
+
+    /// 把显示模型压成一段可比较的文本：标题、块、行、行内片段、时间槽。
+    fn snapshot(card: &display_model::DisplayCard) -> String {
+        let mut out = String::new();
+        let heading = card
+            .heading
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        out.push_str(&format!("标题：{heading}"));
+        if let Some(time) = &card.heading.time {
+            out.push_str(&format!(" [{}]", time.bucket_text));
+        }
+        out.push('\n');
+        for block in &card.blocks {
+            out.push_str(&format!("[{}]\n", block.kind.label()));
+            for line in &block.lines {
+                let text = line
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>();
+                match &line.time {
+                    Some(time) => out.push_str(&format!("  {text} [{}]\n", time.bucket_text)),
+                    None => out.push_str(&format!("  {text}\n")),
+                }
+            }
+            for person in &block.people {
+                out.push_str(&format!("  {}：\n", person.label));
+                for line in &person.lines {
+                    let text = line
+                        .spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>();
+                    out.push_str(&format!("    {text}\n"));
+                }
+            }
+        }
+        out
+    }
+
+    fn display_of(effects: serde_json::Value, now: f64) -> String {
+        let mut status = Status::default();
+        status.apply(reviewed(effects), 100.0, 100.0);
+        let card = status.display_card(now).expect("display card");
+        snapshot(&card)
+    }
+
+    // ------------------------------------------------------------------
+    // 方案 V3 §07：八组数据快照
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn snapshot_one_a_sighting_while_the_chase_is_on() {
+        let text = display_of(
+            json!([
+                {"target":"visual","values":{"state":"visual","subjectId":"first"}},
+                {"target":"wantedPhase","values":{"state":"pursuit"}}
+            ]),
+            105.0,
+        );
+        assert_eq!(text, "标题：目视追捕 [5秒前]\n");
+    }
+
+    #[test]
+    fn snapshot_two_the_vehicle_and_the_direction() {
+        let text = display_of(
+            json!([
+                {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","colorLabel":"红色","subjectId":"first"}},
+                {"target":"location","values":{"role":"suspect_travel_direction","direction":"向北","subjectId":"first"}}
+            ]),
+            105.0,
+        );
+        assert_eq!(
+            text,
+            "标题：警情动态 [5秒前]\n[现场]\n  通报方向：向北 [5秒前]\n  驾驶红色经典跑车\n"
+        );
+    }
+
+    #[test]
+    fn snapshot_three_an_officer_is_down() {
+        let text = display_of(
+            json!([{"target":"majorEvent","values":{"kind":"officer_down","label":"警员倒地"}}]),
+            105.0,
+        );
+        assert_eq!(text, "标题：警情动态 [5秒前]\n[事件]\n  警员倒地\n");
+    }
+
+    #[test]
+    fn snapshot_four_a_witness_reports_a_weapon() {
+        let text = display_of(
+            json!([{"target":"threat","values":{"certainty":"confirmed","source":"witness"}}]),
+            105.0,
+        );
+        assert_eq!(text, "标题：警情动态 [5秒前]\n[威胁]\n  确认持械\n");
+    }
+
+    #[test]
+    fn snapshot_five_two_people() {
+        let text = display_of(
+            json!([
+                {"target":"appearance","values":{"name":"嫌疑人 A","identityConfirmed":"true","subjectId":"first"}},
+                {"target":"clothing","values":{"part":"top","colorLabel":"棕色","type":"开衫","subjectId":"first"}},
+                {"target":"appearance","values":{"name":"嫌疑人 B","identityConfirmed":"true","subjectId":"second"}}
+            ]),
+            105.0,
+        );
+        assert_eq!(
+            text,
+            "标题：警情动态 [5秒前]\n[人物]\n  嫌疑人 A：\n    身份已确认 · 嫌疑人 A\n    上装 · 棕色 · 开衫\n  嫌疑人 B：\n    身份已确认 · 嫌疑人 B\n"
+        );
+    }
+
+    #[test]
+    fn snapshot_six_an_unattributed_height() {
+        let text = display_of(
+            json!([{"target":"appearance","values":{"demographics":"身高约180厘米"}}]),
+            105.0,
+        );
+        assert_eq!(text, "标题：警情动态 [5秒前]\n[未归属]\n  身高约180厘米\n");
+    }
+
+    #[test]
+    fn snapshot_seven_support_and_a_roadblock() {
+        let text = display_of(
+            json!([
+                {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}},
+                {"target":"location","values":{"role":"roadblock_site","place":"西桥"}}
+            ]),
+            105.0,
+        );
+        assert_eq!(
+            text,
+            "标题：警情动态 [5秒前]\n[警方行动]\n  空中单位 · 在途 [5秒前]\n  路障位置：西桥 [5秒前]\n"
+        );
+    }
+
+    #[test]
+    fn snapshot_eight_a_tracker_signal() {
+        let text = display_of(
+            json!([{"target":"tracker","values":{"state":"active"}}]),
+            105.0,
+        );
+        assert_eq!(text, "标题：警情动态 [5秒前]\n[追踪]\n  信号正常 [5秒前]\n");
+    }
+
+    // ------------------------------------------------------------------
+    // 方案 V3 §06.4 / D06：状态历史化与标题优先
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_sighting_turns_into_a_last_report_once_it_is_stale() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","subjectId":"first"}},
+                {"target":"wantedPhase","values":{"state":"pursuit"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let fresh = snapshot(&status.display_card(105.0).expect("card"));
+        assert!(fresh.starts_with("标题：目视追捕"), "{fresh}");
+        let stale = snapshot(&status.display_card(140.0).expect("card"));
+        assert!(
+            stale.starts_with("标题：上次通报 · 目视追捕"),
+            "a stale sighting is history, not a live chase: {stale}"
+        );
+    }
+
+    #[test]
+    fn losing_the_sighting_while_the_search_runs_changes_the_title() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"visual_lost"}},
+                {"target":"search","values":{"state":"active"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let text = snapshot(&status.display_card(110.0).expect("card"));
+        assert!(text.starts_with("标题：失去目视 · 正在搜寻"), "{text}");
+        let later = snapshot(&status.display_card(150.0).expect("card"));
+        assert!(
+            later.starts_with("标题：正在搜寻 · 此前失去目视"),
+            "the loss is history once it is old: {later}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 方案 V3 §07.8 / D17：行级时间槽
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn only_locations_support_and_tracking_carry_a_time_column() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","subjectId":"first"}},
+                {"target":"location","values":{"place":"北桥","subjectId":"first"}},
+                {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}},
+                {"target":"tracker","values":{"state":"active"}},
+                {"target":"threat","values":{"certainty":"confirmed","source":"officer"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let card = status.display_card(105.0).expect("card");
+        let timed: Vec<String> = card
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter())
+            .filter(|line| line.time.is_some())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .collect();
+        let untimed: Vec<String> = card
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter())
+            .filter(|line| line.time.is_none())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            timed.iter().any(|text| text.contains("北桥")),
+            "a location carries its own clock: {timed:?}"
+        );
+        assert!(
+            timed.iter().any(|text| text.contains("空中单位")),
+            "support carries its own clock: {timed:?}"
+        );
+        assert!(
+            untimed.iter().any(|text| text.contains("红色经典跑车")),
+            "a vehicle does not carry a clock: {untimed:?}"
+        );
+        assert!(
+            untimed.iter().any(|text| text.contains("持械")),
+            "a threat does not carry a clock: {untimed:?}"
+        );
     }
 }

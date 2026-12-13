@@ -510,3 +510,816 @@ fn split_tokens(value: &str) -> Vec<&str> {
         .filter(|token| !token.is_empty())
         .collect()
 }
+
+// ---------------------------------------------------------------------------
+// 方案 V3 §07：结构化组合（FactView → DisplayCard）
+//
+// 上面的组合器吃的是「一条事实一行」的扁平文本；这一段吃的是 `FactView`——
+// 结构化的事实视图。它按方案 §07.1 的固定顺序（标题 → 重大事件 → 现场 → 威胁 →
+// 人物 → 警方行动 → 追踪）产出显示模型，并且按 §07.8 决定哪一行带时间列：
+// 只有位置、警力、追踪带时间，载具、外貌、衣着、人数、身份、威胁都不带。
+// ---------------------------------------------------------------------------
+
+use super::display_model::{
+    BlockKind, DisplayBlock, DisplayCard, DisplayHeading, DisplayLine, DisplayPerson, DisplaySpan,
+    DisplayTime, Layout, TimeKind, Tone,
+};
+use super::fact_view::{Certainty, FactView};
+use super::lifecycle;
+
+/// 卡头：文字、语气、最后一次有效通报时间。
+#[allow(dead_code)]
+pub(crate) struct Heading {
+    pub text: String,
+    pub tone: Tone,
+    pub last_report_at: Option<f64>,
+}
+
+/// 时间列：桶好的文字 + 它指向的时刻。
+#[allow(dead_code)]
+fn time_of(reference_at: f64, now: f64, kind: TimeKind) -> DisplayTime {
+    DisplayTime {
+        reference_at,
+        kind,
+        bucket_text: lifecycle::format_age((now - reference_at).max(0.0)),
+    }
+}
+
+/// 一条事实 → 一个片段。语气由确定度与生命周期决定，修订号跟着事实走。
+#[allow(dead_code)]
+fn span_of(view: &FactView, text: &str, id: String, tone: Tone) -> DisplaySpan {
+    DisplaySpan {
+        id,
+        fact_refs: vec![view.fact_id()],
+        text: text.to_owned(),
+        tone,
+        freshness: view.freshness,
+        certainty: view.certainty,
+        semantic_revision: view.revision,
+        last_changed_at: view.last_changed_at,
+    }
+}
+
+/// 一行 = 一个或多个片段。`parts` 为空时用事实本身的一句话。
+#[allow(dead_code)]
+fn line_of(
+    view: &FactView,
+    id: String,
+    parts: &[(String, Tone)],
+    priority: u8,
+    time: Option<DisplayTime>,
+) -> DisplayLine {
+    let spans = parts
+        .iter()
+        .enumerate()
+        .map(|(index, (text, tone))| span_of(view, text, format!("{id}/s{index}"), *tone))
+        .collect::<Vec<_>>();
+    DisplayLine {
+        id,
+        spans,
+        time,
+        priority,
+    }
+}
+
+/// 位置行的优先级：确定的当前地点最前，历史地点靠后。
+#[allow(dead_code)]
+fn location_priority(view: &FactView) -> u8 {
+    match view.slot.as_str() {
+        "known" => 0,
+        "historical" => 2,
+        _ => 1,
+    }
+}
+
+/// 现场块：位置一行、载具一行。方向不跟载具硬拼（§07.4：只有同主体、同一移动
+/// 关系且来源与时间相容才组合），所以方向单独一行。
+#[allow(dead_code)]
+fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
+    let mut lines = Vec::new();
+    // 位置：同一主体同一槽位只留最新一条。
+    let mut places: BTreeMap<(String, String), &FactView> = BTreeMap::new();
+    let mut vehicles: BTreeMap<String, &FactView> = BTreeMap::new();
+    for view in views {
+        match view.kind {
+            CardFieldKind::Location => {
+                places
+                    .entry((view.subject_id.clone(), view.slot.clone()))
+                    .and_modify(|current| {
+                        if view.observed_at >= current.observed_at {
+                            *current = view;
+                        }
+                    })
+                    .or_insert(view);
+            }
+            CardFieldKind::Mobility => {
+                vehicles
+                    .entry(view.subject_id.clone())
+                    .and_modify(|current| {
+                        if view.observed_at >= current.observed_at {
+                            *current = view;
+                        }
+                    })
+                    .or_insert(view);
+            }
+            _ => {}
+        }
+    }
+    let mut ordered: Vec<&FactView> = places.values().copied().collect();
+    ordered.sort_by(|left, right| {
+        location_priority(left)
+            .cmp(&location_priority(right))
+            .then_with(|| left.observed_at.total_cmp(&right.observed_at))
+    });
+    for view in ordered {
+        lines.push(line_of(
+            view,
+            format!("scene/loc/{}/{}", view.subject_id, view.slot),
+            &[(view.text.clone(), tone_for(view))],
+            location_priority(view),
+            Some(time_of(view.observed_at, now, TimeKind::LastObservation)),
+        ));
+    }
+    for view in vehicles.values() {
+        let (prefix, tone) = vehicle_prefix(view);
+        let mut parts = Vec::new();
+        if !prefix.is_empty() {
+            parts.push((prefix, tone));
+        }
+        parts.push((vehicle_fact_text(view), tone));
+        lines.push(line_of(
+            view,
+            format!("scene/veh/{}", view.subject_id),
+            &parts,
+            1,
+            // §07.8：载具默认不显示时间（颜色、型号、方向都不带时间）。
+            None,
+        ));
+    }
+    lines
+}
+
+/// 移动方式的读法（与 `field_text` 的词表一致）。
+fn mode_word(mode: &str) -> Option<&'static str> {
+    Some(match mode {
+        "foot" | "on_foot" => "徒步",
+        "vehicle" | "car" => "乘车",
+        "motorcycle" => "摩托车",
+        "bicycle" => "自行车",
+        "boat" => "船只",
+        "aircraft" | "airborne" => "空中",
+        "swimming" => "游泳",
+        "parachute" | "parachuting" => "跳伞",
+        "train" => "列车",
+        _ => return None,
+    })
+}
+
+/// 载具文本：按结构化字段拼（方案 V3 §07.4）。
+///
+/// 型号、颜色、修饰、年代、瞬时动作各自是组件；型号里已经出现的颜色不再重复，
+/// 徒步这类没有驾驶关系的移动方式不写「驾驶」。
+fn vehicle_fact_text(view: &FactView) -> String {
+    let text =
+        |key: &str| -> Option<&str> { view.value(key).filter(|value| !value.trim().is_empty()) };
+    let model = text("model");
+    let era = text("era");
+    let name = match (model, era) {
+        (Some(model), Some(era)) => Some(format!("{model} · {era}")),
+        (Some(model), None) => Some(model.to_owned()),
+        (None, Some(era)) => Some(era.to_owned()),
+        (None, None) => text("vehicleClass")
+            .map(str::to_owned)
+            .or_else(|| text("mode").and_then(mode_word).map(str::to_owned))
+            .or_else(|| text("description").map(str::to_owned)),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(detail) = text("movementDetail") {
+        parts.push(detail.to_owned());
+    }
+    if let Some(modifier) = text("modifier") {
+        parts.push(modifier.to_owned());
+    }
+    if let Some(color) = text("colorLabel").or_else(|| text("colorKey")) {
+        let repeated = name
+            .as_deref()
+            .map(|name| name.contains(color))
+            .unwrap_or(false);
+        if !repeated {
+            parts.push(color.to_owned());
+        }
+    }
+    if let Some(name) = name {
+        if !parts.iter().any(|part| part == &name) {
+            parts.push(name);
+        }
+    }
+    if parts.is_empty() {
+        return view.text.clone();
+    }
+    parts.join(" · ")
+}
+
+/// 载具前缀：历史、疑似、以及「有没有驾驶关系」都由结构化字段决定。
+#[allow(dead_code)]
+fn vehicle_prefix(view: &FactView) -> (String, Tone) {
+    if view.is_historical() {
+        return ("最后已知载具：".to_owned(), Tone::Historical);
+    }
+    if view.is_possible() {
+        return ("疑似载具：".to_owned(), Tone::Uncertain);
+    }
+    let mode = view.value("mode").unwrap_or_default();
+    match mode {
+        "foot" | "on_foot" | "swimming" | "parachute" | "parachuting" => {
+            (String::new(), Tone::Primary)
+        }
+        "car" | "vehicle" | "truck" | "bus" | "motorcycle" | "boat" | "aircraft" | "train" => {
+            ("驾驶".to_owned(), Tone::Primary)
+        }
+        _ => (String::new(), Tone::Primary),
+    }
+}
+
+/// 语气：确定度优先，其次是类别。
+#[allow(dead_code)]
+fn tone_for(view: &FactView) -> Tone {
+    if view.is_historical() {
+        return Tone::Historical;
+    }
+    if view.is_possible() {
+        return Tone::Uncertain;
+    }
+    match view.kind {
+        CardFieldKind::Threat => Tone::ThreatConfirmed,
+        CardFieldKind::Support | CardFieldKind::PoliceLocation => Tone::PoliceAction,
+        CardFieldKind::Tracker => Tone::Tracker,
+        _ => Tone::Primary,
+    }
+}
+
+/// 人物块：按主体分组。恰好两个明确主体时用双列网格。
+#[allow(dead_code)]
+fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
+    let mut subjects: BTreeMap<String, Vec<&FactView>> = BTreeMap::new();
+    let mut unassigned: Vec<&FactView> = Vec::new();
+    for view in views {
+        if !matches!(
+            view.kind,
+            CardFieldKind::Appearance | CardFieldKind::Clothing | CardFieldKind::Threat
+        ) {
+            continue;
+        }
+        if view.subject_id.is_empty() {
+            unassigned.push(view);
+        } else {
+            subjects
+                .entry(view.subject_id.clone())
+                .or_default()
+                .push(view);
+        }
+    }
+    if subjects.is_empty() {
+        return None;
+    }
+    let named: Vec<_> = subjects.iter().filter(|(id, _)| !id.is_empty()).collect();
+    let two_people = named.len() == 2;
+    let mut people = Vec::new();
+    let mut lines = Vec::new();
+    for (subject_id, facts) in &subjects {
+        let label = facts
+            .iter()
+            .find(|view| view.kind == CardFieldKind::Appearance)
+            .and_then(|view| view.value("name"))
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "嫌疑人（未具名）".to_owned());
+        let mut person_lines = Vec::new();
+        for view in facts {
+            person_lines.push(line_of(
+                view,
+                format!("person/{subject_id}/{}", view.fact_id()),
+                &[(person_text(view), tone_for(view))],
+                person_priority(view),
+                None,
+            ));
+        }
+        if two_people {
+            people.push(DisplayPerson {
+                subject_id: subject_id.clone(),
+                label,
+                lines: person_lines,
+            });
+        } else {
+            for line in person_lines {
+                lines.push(line);
+            }
+        }
+    }
+    let _ = unassigned;
+    Some(DisplayBlock {
+        id: "people".to_owned(),
+        kind: BlockKind::People,
+        label: if two_people {
+            String::new()
+        } else {
+            subjects.keys().next().cloned().unwrap_or_default()
+        },
+        priority: 0,
+        layout: if two_people {
+            Layout::PeopleGrid
+        } else {
+            Layout::Rows
+        },
+        lines,
+        people,
+    })
+}
+
+/// 人物行的文字：衣着按结构化的部位与颜色拼，不再从「上装 · 棕色 · 开衫」反解。
+#[allow(dead_code)]
+fn person_text(view: &FactView) -> String {
+    match view.kind {
+        CardFieldKind::Clothing => {
+            let part = match view.detail.as_str() {
+                "headgear" => "头饰",
+                "top" => "上装",
+                "bottom" => "下装",
+                "fullBody" => "连身装",
+                _ => "",
+            };
+            let mut pieces: Vec<String> = Vec::new();
+            for key in [
+                "colorLabel",
+                "colorKey",
+                "type",
+                "description",
+                "pattern",
+                "label",
+            ] {
+                let Some(value) = view.value(key) else {
+                    continue;
+                };
+                if value.is_empty() {
+                    continue;
+                }
+                for piece in value.split(" · ") {
+                    if !piece.is_empty() && !pieces.iter().any(|old| old == piece) {
+                        pieces.push(piece.to_owned());
+                    }
+                }
+            }
+            if pieces.is_empty() {
+                return view.text.clone();
+            }
+            let body = pieces.join(" · ");
+            if part.is_empty() {
+                body
+            } else {
+                format!("{part} · {body}")
+            }
+        }
+        _ => view.text.clone(),
+    }
+}
+
+/// 人物行内部优先级：身份 → 外貌 → 衣着 → 威胁。
+#[allow(dead_code)]
+fn person_priority(view: &FactView) -> u8 {
+    match view.kind {
+        CardFieldKind::Appearance => 0,
+        CardFieldKind::Clothing => 1,
+        CardFieldKind::Threat => 2,
+        _ => 3,
+    }
+}
+
+/// 未归属块：没有主体归属的外貌与衣着集中成一块，只写一次「未归属特征」。
+#[allow(dead_code)]
+fn unassigned_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
+    // 威胁不在这里重复：未归属的威胁单独一块（方案 §07.6）。
+    let facts: Vec<&FactView> = views
+        .iter()
+        .copied()
+        .filter(|view| {
+            view.subject_id.is_empty()
+                && matches!(
+                    view.kind,
+                    CardFieldKind::Appearance | CardFieldKind::Clothing
+                )
+        })
+        .collect();
+    if facts.is_empty() {
+        return None;
+    }
+    let lines = facts
+        .iter()
+        .map(|view| {
+            line_of(
+                view,
+                format!("unassigned/{}", view.fact_id()),
+                &[(person_text(view), tone_for(view))],
+                person_priority(view),
+                None,
+            )
+        })
+        .collect();
+    Some(DisplayBlock {
+        id: "unassigned".to_owned(),
+        kind: BlockKind::Unassigned,
+        label: "未归属特征".to_owned(),
+        priority: 1,
+        layout: Layout::Rows,
+        lines,
+        people: Vec::new(),
+    })
+}
+
+/// 警方行动块：每个单位、每个阶段各自一行、各自一个时钟（§07.7）。
+#[allow(dead_code)]
+fn support_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
+    let facts: Vec<&FactView> = views
+        .iter()
+        .copied()
+        .filter(|view| {
+            matches!(
+                view.kind,
+                CardFieldKind::Support | CardFieldKind::PoliceLocation
+            )
+        })
+        .collect();
+    if facts.is_empty() {
+        return None;
+    }
+    let mut ordered = facts;
+    ordered.sort_by(|left, right| {
+        support_priority(left)
+            .cmp(&support_priority(right))
+            .then_with(|| left.observed_at.total_cmp(&right.observed_at))
+    });
+    let lines = ordered
+        .iter()
+        .map(|view| {
+            line_of(
+                view,
+                format!("support/{}", view.fact_id()),
+                &[(view.text.clone(), tone_for(view))],
+                support_priority(view),
+                Some(time_of(view.observed_at, now, TimeKind::LastReport)),
+            )
+        })
+        .collect();
+    Some(DisplayBlock {
+        id: "support".to_owned(),
+        kind: BlockKind::Support,
+        label: String::new(),
+        priority: 0,
+        layout: Layout::Rows,
+        lines,
+        people: Vec::new(),
+    })
+}
+
+/// 警力行的优先级：已到场最前，请求与预计最后。
+#[allow(dead_code)]
+fn support_priority(view: &FactView) -> u8 {
+    match view.value("stage") {
+        Some("on_scene" | "arrived" | "deployed" | "set") => 0,
+        Some("en_route" | "responding" | "arriving" | "deploying") => 1,
+        Some("requested" | "ordered" | "authorized" | "dispatched" | "expected") => 2,
+        _ => 3,
+    }
+}
+
+/// 追踪块：信号与定位分开，没有定位就不造地点（§07.7）。
+#[allow(dead_code)]
+fn tracker_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
+    let facts: Vec<&FactView> = views
+        .iter()
+        .copied()
+        .filter(|view| view.kind == CardFieldKind::Tracker)
+        .collect();
+    if facts.is_empty() {
+        return None;
+    }
+    let lines = facts
+        .iter()
+        .map(|view| {
+            line_of(
+                view,
+                format!("tracker/{}", view.fact_id()),
+                &[(view.text.clone(), Tone::Tracker)],
+                0,
+                Some(time_of(view.observed_at, now, TimeKind::LastReport)),
+            )
+        })
+        .collect();
+    Some(DisplayBlock {
+        id: "tracker".to_owned(),
+        kind: BlockKind::Tracker,
+        label: String::new(),
+        priority: 0,
+        layout: Layout::Rows,
+        lines,
+        people: Vec::new(),
+    })
+}
+
+/// 重大事件块：警员倒地这类短命提醒（§07.6）。
+#[allow(dead_code)]
+fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
+    let facts: Vec<&FactView> = views
+        .iter()
+        .copied()
+        .filter(|view| view.kind == CardFieldKind::Event)
+        .collect();
+    if facts.is_empty() {
+        return None;
+    }
+    let lines = facts
+        .iter()
+        .map(|view| {
+            line_of(
+                view,
+                format!("event/{}", view.fact_id()),
+                &[(view.text.clone(), Tone::ThreatConfirmed)],
+                0,
+                None,
+            )
+        })
+        .collect();
+    Some(DisplayBlock {
+        id: "event".to_owned(),
+        kind: BlockKind::Event,
+        label: String::new(),
+        priority: 0,
+        layout: Layout::Rows,
+        lines,
+        people: Vec::new(),
+    })
+}
+
+/// 由事实视图组装整张卡的显示模型。
+#[allow(dead_code)]
+pub(crate) fn compose(
+    views: &[FactView],
+    heading: &Heading,
+    incident_epoch: &str,
+    now: f64,
+) -> DisplayCard {
+    let by_kind = |predicate: fn(&FactView) -> bool| -> Vec<&FactView> {
+        views.iter().filter(|view| predicate(view)).collect()
+    };
+    let mut blocks: Vec<DisplayBlock> = Vec::new();
+    if let Some(block) = event_block(&by_kind(|view| view.kind == CardFieldKind::Event), now) {
+        blocks.push(block);
+    }
+    if let Some(block) = scene_block(
+        &by_kind(|view| matches!(view.kind, CardFieldKind::Location | CardFieldKind::Mobility)),
+        now,
+    ) {
+        blocks.push(block);
+    }
+    if let Some(block) = threat_block(
+        &by_kind(|view| view.kind == CardFieldKind::Threat && view.subject_id.is_empty()),
+        now,
+    ) {
+        blocks.push(block);
+    }
+    if let Some(block) = people_block(
+        &by_kind(|view| {
+            matches!(
+                view.kind,
+                CardFieldKind::Appearance | CardFieldKind::Clothing | CardFieldKind::Threat
+            )
+        }),
+        now,
+    ) {
+        blocks.push(block);
+    }
+    if let Some(block) = unassigned_block(
+        &by_kind(|view| {
+            matches!(
+                view.kind,
+                CardFieldKind::Appearance | CardFieldKind::Clothing | CardFieldKind::Threat
+            )
+        }),
+        now,
+    ) {
+        blocks.push(block);
+    }
+    if let Some(block) = support_block(
+        &by_kind(|view| {
+            matches!(
+                view.kind,
+                CardFieldKind::Support | CardFieldKind::PoliceLocation
+            )
+        }),
+        now,
+    ) {
+        blocks.push(block);
+    }
+    if let Some(block) = tracker_block(&by_kind(|view| view.kind == CardFieldKind::Tracker), now) {
+        blocks.push(block);
+    }
+    blocks.sort_by_key(|block| (block.kind.order(), block.priority));
+    let heading_spans = vec![DisplaySpan {
+        id: "heading/s0".to_owned(),
+        fact_refs: Vec::new(),
+        text: heading.text.clone(),
+        tone: heading.tone,
+        freshness: lifecycle::Freshness::Fresh,
+        certainty: Certainty::Unknown,
+        semantic_revision: 0,
+        last_changed_at: heading.last_report_at.unwrap_or_default(),
+    }];
+    DisplayCard {
+        incident_epoch: incident_epoch.to_owned(),
+        heading: DisplayHeading {
+            spans: heading_spans,
+            tone: heading.tone,
+            time: heading
+                .last_report_at
+                .map(|at| time_of(at, now, TimeKind::LastReport)),
+        },
+        blocks,
+        last_effective_report_at: heading.last_report_at,
+        next_temporal_change_at: None,
+    }
+}
+
+/// 现场块（位置 + 载具）。
+#[allow(dead_code)]
+fn scene_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
+    if views.is_empty() {
+        return None;
+    }
+    Some(DisplayBlock {
+        id: "scene".to_owned(),
+        kind: BlockKind::Scene,
+        label: String::new(),
+        priority: 0,
+        layout: Layout::Rows,
+        lines: scene_lines_fact(views, now),
+        people: Vec::new(),
+    })
+}
+
+/// 未归属威胁块。
+#[allow(dead_code)]
+fn threat_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
+    if views.is_empty() {
+        return None;
+    }
+    let lines = views
+        .iter()
+        .map(|view| {
+            line_of(
+                view,
+                format!("threat/{}", view.fact_id()),
+                &[(view.text.clone(), tone_for(view))],
+                0,
+                None,
+            )
+        })
+        .collect();
+    Some(DisplayBlock {
+        id: "threat".to_owned(),
+        kind: BlockKind::Threat,
+        label: String::new(),
+        priority: 0,
+        layout: Layout::Rows,
+        lines,
+        people: Vec::new(),
+    })
+}
+
+/// 卡头：按状态优先级挑一句，并给出语气。
+///
+/// 方案 V3 §06.4 / D06：状态历史化与标题优先——全局失去目视且正在搜寻时写
+/// 「失去目视 · 正在搜寻」；搜寻命令写「已下令搜寻」；目视事实超过 30 秒就写成
+/// 「上次通报 · …」，不再说成「正在追捕」。
+#[allow(dead_code)]
+pub(crate) fn heading(
+    views: &[FactView],
+    traits_known: bool,
+    now: f64,
+    last_report_at: Option<f64>,
+) -> Heading {
+    let general = |target: &str| -> Option<&FactView> {
+        views
+            .iter()
+            .filter(|view| view.target == target && view.subject_id.is_empty())
+            .max_by(|left, right| left.observed_at.total_cmp(&right.observed_at))
+    };
+    // 区域警戒：目标特征已知与否决定后半句。
+    if general("wantedPhase").is_some_and(|view| view.value("state") == Some("heat")) {
+        return Heading {
+            text: format!(
+                "区域警戒 · {}",
+                if traits_known {
+                    "已掌握目标特征"
+                } else {
+                    "目标特征未知"
+                }
+            ),
+            tone: Tone::Search,
+            last_report_at,
+        };
+    }
+    // 失去目视 + 正在搜寻。
+    let loss = views
+        .iter()
+        .filter(|view| {
+            (view.target == "wantedPhase" && view.value("state") == Some("visual_lost"))
+                || (view.target == "visual" && view.value("state") == Some("lost"))
+        })
+        .max_by(|left, right| left.observed_at.total_cmp(&right.observed_at));
+    if let (Some(search), Some(loss)) = (general("search"), loss) {
+        if search.value("state") == Some("active") {
+            let text = if now - loss.observed_at >= super::VISUAL_STALE_AFTER {
+                "正在搜寻 · 此前失去目视"
+            } else {
+                "失去目视 · 正在搜寻"
+            };
+            return Heading {
+                text: text.to_owned(),
+                tone: Tone::Search,
+                last_report_at,
+            };
+        }
+    }
+    // 目视 + 追捕 = 目视追捕（方案 §06.2 / 案例 A）。
+    let visual = views
+        .iter()
+        .filter(|view| {
+            view.target == "visual"
+                && matches!(view.value("state"), Some("visual") | Some("regained"))
+        })
+        .max_by(|left, right| left.observed_at.total_cmp(&right.observed_at));
+    let pursuit = views
+        .iter()
+        .filter(|view| view.target == "wantedPhase" && view.value("state") == Some("pursuit"));
+    if let Some(visual) = visual {
+        if pursuit.clone().next().is_some() {
+            let mut text = "目视追捕".to_owned();
+            if now - visual.observed_at >= super::VISUAL_STALE_AFTER {
+                text = format!("上次通报 · {text}");
+            }
+            return Heading {
+                text,
+                tone: Tone::Visual,
+                last_report_at,
+            };
+        }
+    }
+    // 其余按优先级：目视（确认） > 通缉阶段 > 搜寻 > 其它目视状态。
+    let phase = views
+        .iter()
+        .filter(|view| matches!(view.target.as_str(), "visual" | "wantedPhase" | "search"))
+        .max_by(|left, right| {
+            let rank = |view: &FactView| match view.target.as_str() {
+                "visual" if matches!(view.value("state"), Some("visual" | "regained")) => 3,
+                "wantedPhase" => 2,
+                "search" => 1,
+                _ => 0,
+            };
+            rank(left)
+                .cmp(&rank(right))
+                .then_with(|| left.observed_at.total_cmp(&right.observed_at))
+        });
+    let Some(phase) = phase else {
+        return Heading {
+            text: "警情动态".to_owned(),
+            tone: Tone::Primary,
+            last_report_at,
+        };
+    };
+    let mut text = phase.text.clone();
+    let tone = match phase.target.as_str() {
+        "visual" => match phase.value("state") {
+            Some("visual") | Some("regained") => Tone::Visual,
+            Some("lost") => Tone::Secondary,
+            _ => Tone::Reported,
+        },
+        "search" => Tone::Search,
+        "wantedPhase" => match phase.value("state") {
+            Some("pursuit") => Tone::Visual,
+            Some("visual_lost") => Tone::Secondary,
+            _ => Tone::Responding,
+        },
+        _ => Tone::Primary,
+    };
+    // §06.4：目视事实超过 30 秒且没有更新的状态时，标题写成「上次通报 · …」。
+    if phase.target == "visual"
+        && matches!(phase.value("state"), Some("visual") | Some("regained"))
+        && now - phase.observed_at >= super::VISUAL_STALE_AFTER
+    {
+        text = format!("上次通报 · {text}");
+    }
+    Heading {
+        text,
+        tone,
+        last_report_at,
+    }
+}
