@@ -202,7 +202,7 @@ pub(crate) struct CardSection<'a> {
     pub lines: Vec<CardLine>,
     /// 这一段的行要不要在右侧显示时间桶（方案 §07.2：只有位置 / 支援 / 追踪
     /// 这类有独立时效意义的行显示；静态人物、衣着、车辆颜色与型号不显示）。
-    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 渲染端读它
+    #[allow(dead_code)] // 旧文本组合器的兼容字段；渲染层已改吃显示模型
     pub shows_time: bool,
 }
 

@@ -213,3 +213,23 @@
 | D18 | 全部事实类别走结构化有效性 | `keys::has_renderable_payload` 覆盖衣着/外貌/威胁/追踪/嫌疑人/部署/重大事件/通缉阶段/目视/搜寻；`merge_common_fact` 改用同一判定 | 本机 425 lib 全绿 |
 
 批次 1 不改卡面长相；显示层的结构化改造在批次 2（D01 / D02 / D06 / D17）。
+
+## v2.10.0 · 方案 V3 批次 2–4（显示模型、渲染层、片段动画）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| D01 | 组合器不再从 `CardField.value` 反解语义 | `composer::heading` / `compose(&[FactView])`；`Intelligence::display_card` 只产出 `DisplayCard` | 八组数据快照 |
+| D02 | 位置按主体与槽位各自取最新 | `fact_view` 槽位化 + `composer` 主体分桶 | `a_place_reconfirmation_does_not_revive_the_direction` |
+| D06 | 标题取最后有效通报并区分「正在 / 上次通报」 | `composer::heading` + `Heading::last_report_at` | 状态历史化快照 |
+| D17 | 行级时间只给位置 / 警力 / 追踪 | `composer::line_of` 的 `time` 参数 + `overlay::CardLayout` 时间列 | 行级时间槽快照 |
+| D10 | 语义色而非关键字染红 | `display_model::tone_rgb` + `settings::police_ink`（唯一 RGB→BGRA 边界） | `police_palette_bytes_are_bgra` |
+| D11 | 多色换行保色、不截断、标点不落行首 | `overlay::CardText::measure_spans`（逐字贪心 + `is_closing_punctuation`） | `an_oversized_report_carries_its_full_text_to_additional_rows` |
+| D16 | 超高时全部事实可见 | 按优先级排到 420 上限，剩余折叠成「还有 N 条」；按操作者要求不设详情键/翻页 | 卡片高度与页数测试 |
+| D19 | 透明度契约 + 不做二次衰减 | `settings::scale_opacity`（调色板分支也乘 `opacity`）；渲染端不再 `row_fade` 压暗，历史用语气色 | `police_ink_honours_the_global_opacity` |
+| D12 | 片段稳定 ID | `display_model` 的 `id`（块+行+片段序号）+ `semantic_revision` 指纹 | `content_signature` 忽略时间桶 |
+| D13 | 片段级动画 | `overlay` 的 `motion`/`row_revision`：新增淡入、语义变更高亮、删除原位淡出 | 见 §09 动画测试 |
+| D14 | 双主体并列与未归属 | `CardLayout` 的两列人物分支（窄屏回落单列）；`BlockKind::Unassigned` 单块 | 两人卡快照 |
+| D15 | 未归属统一标题、威胁单独归属 | `composer::unassigned_block` / `threat_block` | 目击者报告持械快照 |
+
+D16 与需求原文的差异：操作者明确「配置键不需要了，全显示就可以了，如果高度不够显示到有的位置就可以了」，
+因此不提供手动详情键与分页，只保留底部纯文字计数。

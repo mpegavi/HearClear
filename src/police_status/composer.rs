@@ -13,6 +13,8 @@
 //! 准确性、归属和生命周期完全由 `police_status` 主体决定，这一层拿到的已经是
 //! 过滤干净的最后一版情报。
 
+#![allow(dead_code)] // 旧「Card 文本组合器」兼容路径，随 `Status::card` 在批次 5 一起删除。
+
 use std::collections::BTreeMap;
 
 use super::{Card, CardField, CardFieldKind, CardLine, CardSection, CardSectionKind, CardSpan};
