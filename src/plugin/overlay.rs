@@ -804,7 +804,9 @@ impl Window {
                 .as_ref()
                 .and_then(|card| {
                     card.fields.iter().find(|field| {
-                        field.kind == CardFieldKind::Event && field.age.is_some_and(|age| age < 10)
+                        // 重大事件提醒只在事发后 6 秒内单独弹出（需求 §9：3～6 秒）；
+                        // 同一句重复播报文字不变，窗口内容不变，不会再弹一次。
+                        field.kind == CardFieldKind::Event && field.age.is_some_and(|age| age < 6)
                     })
                 })
                 .cloned();

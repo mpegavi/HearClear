@@ -110,6 +110,117 @@ mod tests {
         json!({ "confirmed": { "native_rule_hashes": hashes } })
     }
 
+    /// Offline cross-check of the exported table: every recipe has to stay inside
+    /// the vocabulary `facts_from_effect` and `bind` actually accept. A recipe
+    /// using a new target, operation or transform would otherwise be dropped
+    /// silently at runtime, which is exactly the failure this port fixes.
+    #[test]
+    fn every_ported_recipe_is_inside_the_supported_vocabulary() {
+        const TARGETS: [&str; 12] = [
+            "visual",
+            "wantedPhase",
+            "search",
+            "location",
+            "mobility",
+            "appearance",
+            "clothing",
+            "threat",
+            "suspects",
+            "deployment",
+            "majorEvent",
+            "tracker",
+        ];
+        const OPERATIONS: [&str; 3] = ["set", "replace", "extract_native_clothing"];
+        const TRANSFORMS: [&str; 5] = [
+            "identity",
+            "place_name",
+            "strip_article",
+            "vehicle_name",
+            "color_key",
+        ];
+        const SCOPES: [&str; 6] = [
+            "current",
+            "historical",
+            "future",
+            "event_time",
+            "unspecified",
+            "recent",
+        ];
+        const CERTAINTY: [&str; 3] = ["asserted", "possible", "confirmed"];
+        let data = data().expect("the recipe asset parses");
+        let mut transforms = Vec::new();
+        for (index, recipe) in data.recipes.iter().enumerate() {
+            assert!(
+                matches!(
+                    recipe["ui_relevance"].as_str(),
+                    Some("update" | "ignore" | "clear")
+                ),
+                "recipe {index} has an unknown ui_relevance"
+            );
+            for effect in recipe["effects"].as_array().unwrap() {
+                let target = effect["target"].as_str().unwrap_or_default();
+                assert!(TARGETS.contains(&target), "recipe {index} targets {target}");
+                let operation = effect["operation"].as_str().unwrap_or("set");
+                assert!(
+                    OPERATIONS.contains(&operation),
+                    "recipe {index} uses {operation}"
+                );
+                let qualifiers = &effect["qualifiers"];
+                if let Some(scope) = qualifiers["time_scope"].as_str() {
+                    assert!(SCOPES.contains(&scope), "recipe {index} scope {scope}");
+                }
+                if let Some(certainty) = qualifiers["certainty"].as_str() {
+                    assert!(
+                        CERTAINTY.contains(&certainty),
+                        "recipe {index} certainty {certainty}"
+                    );
+                }
+                collect_transforms(&effect["values"], &mut transforms);
+            }
+        }
+        for transform in transforms {
+            assert!(
+                TRANSFORMS.contains(&transform.as_str()),
+                "transform {transform} is not implemented by `bind`"
+            );
+        }
+    }
+
+    fn collect_transforms(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(transform) = map.get("transform").and_then(Value::as_str) {
+                    out.push(transform.to_owned());
+                }
+                for child in map.values() {
+                    collect_transforms(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_transforms(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_branch_points_at_a_real_recipe() {
+        let data = data().expect("the recipe asset parses");
+        let mut branches = 0;
+        for (_, rules) in data.branches.as_object().unwrap() {
+            for (_, lines) in rules.as_object().unwrap() {
+                for (_, index) in lines.as_object().unwrap() {
+                    let index = index.as_u64().unwrap() as usize;
+                    assert!(index < data.recipes.len(), "branch points past the table");
+                    branches += 1;
+                }
+            }
+        }
+        assert!(branches >= 90, "only {branches} branches resolved");
+    }
+
     #[test]
     fn the_table_loads() {
         let data = data().expect("the recipe asset parses");
