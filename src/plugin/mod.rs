@@ -710,25 +710,8 @@ fn match_audio(
             card_at = now + Duration::from_millis(100);
             Some({
                 stream.set_wanted_stars(crate::wanted::player_stars());
-                // 只报「本帧真正在屏上的那几句」。以前这里把
-                // `police_broadcasts` 里所有未到 show_until 的句子都拿来续期，
-                // 而那个窗口是 24 小时，等于把开服以来的每一条警频都算成
-                // 「还在播」——事实于是永远新鲜，卡片永远显示「刚刚」。
-                let mut active = Vec::new();
-                for entry in broadcast.iter().chain(partner.iter()) {
-                    if entry.caption.audio_id.is_empty() {
-                        continue;
-                    }
-                    let onset = entry.onset();
-                    let ends_at =
-                        entry.started_at + (entry.caption.cue.end - entry.caption.cue.start);
-                    active.push(crate::police_status::ActiveSpeech {
-                        audio_id: entry.caption.audio_id.clone(),
-                        onset,
-                        ends_at,
-                    });
-                }
-                stream.note_active_police(&active, audio_now);
+                // 方案 V2 §5.2 / D17：字幕不再参与事实的寿命推导。警频在屏上多久、
+                // 重播几遍都只影响字幕本身，卡片只跟随事实自己的生命周期。
                 stream.police_card(audio_now)
             })
         } else {

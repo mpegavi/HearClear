@@ -29,19 +29,23 @@ const FOLLOWUP_LIFE: f64 = 5.0;
 /// Upstream gives it 6.5 seconds before a single-unit notice may replace it,
 /// so a routine "helicopter unavailable" cannot hide a person on the ground.
 const OFFICER_ALERT_PRIORITY: f64 = 6.5;
+#[allow(dead_code)] // 上游表里保留的数值，本端已改用生命周期规则
 const SUPPORT_LIFE: f64 = 20.0;
 #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
+#[allow(dead_code)] // 上游表里保留的数值，本端已改用生命周期规则
 const SUPPORT_TAIL: f64 = 5.0;
 /// 支援行的绝对上限（秒，自句首起算）。
 ///
 /// 字幕续期只允许把窗口做长到「阅读窗口」和「句尾 + 5 秒」里较大的那个；如果
 /// 一条播报在音频里被反复续帧，或者下游把同一句的 `ends_at` 算错，这个上限保证
 /// 支援行不会永远挂在卡上。65 秒够读完最长的一句警频，再长就没有信息意义了。
+#[allow(dead_code)] // 上游表里保留的数值，本端已改用生命周期规则
 const SUPPORT_HARD_CAP: f64 = 65.0;
 /// 判定「同一条播报实例」时句首允许的误差（秒）。
 ///
 /// 事实的 `observed_at` 取的是句首，字幕这一侧按 `started_at - cue.start` 反推
 /// 句首，两边差几帧是正常的；差出一大截说明是另一次播放，不能算续期。
+#[allow(dead_code)] // 上游表里保留的数值，本端已改用生命周期规则
 const SPEECH_ONSET_SLACK: f64 = 0.16;
 const VISUAL_STALE_AFTER: f64 = 30.0;
 const FACT_HISTORY: f64 = 90.0;
@@ -1000,10 +1004,28 @@ fn common_facts(left: &[Fact], right: &[Fact]) -> Vec<Fact> {
             continue;
         }
         if matches!(fact.target.as_str(), "mobility" | "location") {
-            if let Some(index) = available
-                .iter()
-                .position(|other| other.is_some_and(|item| merge_common_fact(fact, item).is_some()))
-            {
+            // 方案 V2 §D19：多个候选都能部分配对时，取「合出来字段最多」的那条；
+            // 并列第一说明两条说法一样不完备，属于歧义，宁可这次不合并，
+            // 也不要按数组顺序猜一条（那会让同一份警频的两次识别给出不同结论）。
+            let mut best: Option<(usize, usize)> = None;
+            let mut tied = false;
+            for (index, other) in available.iter().enumerate() {
+                let Some(item) = other else { continue };
+                let Some(merged) = merge_common_fact(fact, item) else {
+                    continue;
+                };
+                let score = merged.values.len();
+                match best {
+                    None => best = Some((index, score)),
+                    Some((_, current)) if score > current => {
+                        best = Some((index, score));
+                        tied = false;
+                    }
+                    Some((_, current)) if score == current => tied = true,
+                    _ => {}
+                }
+            }
+            if let Some((index, _)) = best.filter(|_| !tied) {
                 let other = available[index].take().unwrap();
                 if let Some(merged) = merge_common_fact(fact, other) {
                     out.push(merged);
@@ -1179,20 +1201,6 @@ fn clean(value: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// 一条正在播放（或刚播完仍在屏上）的已确认警频实例。
-///
-/// 只带三样东西：它播的是哪条音频、句首在音频时钟上的时刻、这句话什么时候
-/// 播完。`plugin` 每帧从字幕流里现取，不缓存历史——事实的寿命只能由「这一次
-/// 播报」决定，缓存下来的旧实例会把已经过期的线索无限续命。
-#[derive(Clone, Debug, PartialEq)]
-pub struct ActiveSpeech {
-    pub audio_id: String,
-    /// 句首（音频时钟秒），与 `KnownField::observed_at` 同一坐标系。
-    pub onset: f64,
-    /// 这句话结束播放的音频时刻。
-    pub ends_at: f64,
-}
-
 #[derive(Default)]
 pub struct Status {
     recent: VecDeque<(String, f64)>,
@@ -1205,8 +1213,6 @@ pub struct Status {
     wanted_stars: Option<u8>,
     /// Audio time of a wasted or busted stinger. Reports that started at or before it stay out.
     pursuit_boundary: Option<f64>,
-    /// Support lines already extended by a subtitle that has since left the screen.
-    support_until: BTreeMap<String, f64>,
 }
 
 /// 一次警情的生命周期。
@@ -1495,25 +1501,6 @@ fn sighting(detail: &str) -> bool {
     matches!(detail, "known" | "possible" | "historical" | "incident")
 }
 
-fn support_hold_key(unit: &str, observed_at: f64) -> String {
-    format!("{unit}:{}", (observed_at * 1_000_000.0).round() as i64)
-}
-
-/// 支援行是否仍属于本轮警情。
-///
-/// 需求 §5.4：支援单位的最后有效阶段常驻，不因「20 秒无更新」从卡上消失。
-/// 收口只由新状态（到场 / 撤离 / 撤回）或明确的 clear 事实触发，时间不再是
-/// 收口的依据；时间只用来算「最后通报于 N 秒前」。`holds` 保留给字幕续期，
-/// 语义上不再影响可见性。
-fn support_line_open(
-    _key: &FieldKey,
-    _field: &KnownField,
-    _now: f64,
-    _holds: &BTreeMap<String, f64>,
-) -> bool {
-    true
-}
-
 /// Fold full-width characters to their half-width forms.
 ///
 /// A place can bind as `１２号公路` in one alias and `12号公路` in another; they
@@ -1725,7 +1712,6 @@ impl Status {
     /// - `checkpoint` / `checkpoint_at`：已经结算的旧事实快照，是上面重放的起点。
     /// - `facts`：当前显示的事实本体。
     /// - `pursuit_boundary`：追捕结束的时间线，属于上一段音频。
-    /// - `support_until`：支援条的续时期限，同样对应已经作废的字幕。
     /// - `wanted_stars`：星级是每帧重读的，清掉让下一份报告重新写入。
     ///
     /// **`idle_seconds` 故意不清**：那是用户设置（警情卡翻页时长），不是情报。
@@ -1737,7 +1723,6 @@ impl Status {
         self.checkpoint_at = None;
         self.facts = Intelligence::default();
         self.pursuit_boundary = None;
-        self.support_until.clear();
         self.wanted_stars = None;
     }
 
@@ -1836,38 +1821,6 @@ impl Status {
         }
     }
 
-    /// 这条已确认警频正在播放（或刚播完仍在屏上）。它的支援行至少要留到最后
-    /// 五秒之后。
-    ///
-    /// 关键在于期限**只由这一次播报实例本身推导**：句首时刻决定基础窗口，句尾
-    /// 决定字幕续期，两者都是音频时钟上的常量。重复渲染、回看、改行数、翻页都
-    /// 只是把同一条实例再报一遍，算出来的期限一模一样，不会越推越远（需求
-    /// §04 的「不要用时间重置」）。同一 `audio_id` 若在不同句首再次播放，就是
-    /// 另一条实例，各自有各自的窗口。
-    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
-    pub(crate) fn note_active_broadcasts(&mut self, active: &[ActiveSpeech], now: f64) {
-        for (key, field) in &self.facts.fields {
-            if key.target != "deployment" || field.source.is_empty() {
-                continue;
-            }
-            let Some(speech) = active.iter().find(|speech| {
-                speech.audio_id == field.source
-                    && (field.observed_at - speech.onset).abs() < SPEECH_ONSET_SLACK
-            }) else {
-                continue;
-            };
-            let until = (field.observed_at + SUPPORT_LIFE)
-                .max(speech.ends_at + SUPPORT_TAIL)
-                .min(field.observed_at + SUPPORT_HARD_CAP);
-            let hold = support_hold_key(&key.subject, field.observed_at);
-            self.support_until
-                .entry(hold)
-                .and_modify(|old| *old = (*old).max(until))
-                .or_insert(until);
-        }
-        self.support_until.retain(|_, until| *until > now);
-    }
-
     pub fn card(&self, now: f64) -> Option<Card> {
         let mut card = self.build_card(now)?;
         // 边框的两种状态：通缉等级（越高越红）与「已失去目视」（呼吸）。
@@ -1884,8 +1837,8 @@ impl Status {
         // 已经没地方看了；这一条跟警频字幕的 `PERSIST_LINE` 是同一个决定。
         //
         // 长会话不会因此堆事实：`fields` 是按 `FieldKey` 归并的 map（同一目标、
-        // 同一主体、同一细节只会被新值覆盖），部署行由 `support_line_open`
-        // 按阶段收口，所以留下来的永远是「最后一版」而不是历史全量。
+        // 同一主体、同一细节只会被新值覆盖），部署行由自己的阶段寿命收口，
+        // 所以留下来的永远是「最后一版」而不是历史全量。
         if let Some(card) = self.facts.ending(now) {
             // 结束通告一直留到下一轮的第一条有效事实（`Intelligence::apply`
             // 已经在那一刻清掉了 `terminal`）。一句无关播报不会把它洗掉。
@@ -1894,8 +1847,7 @@ impl Status {
         let hold = true;
         // 方案 V2 §3.6 / D12：没有有效事实的播报不该单独撑出一张「收到警频通报」。
         // 卡上只显示真正读出来的情报，以及上一轮留下的结束摘要。
-        self.facts
-            .card(now, self.idle_timeout(), hold, &self.support_until)
+        self.facts.card(now, self.idle_timeout(), hold)
     }
 }
 
@@ -1910,52 +1862,6 @@ impl Intelligence {
             .filter(|(key, _)| key.target == "visual")
             .max_by(|(_, left), (_, right)| left.observed_at.total_cmp(&right.observed_at))
             .is_some_and(|(_, field)| field.value("state") == "lost")
-    }
-
-    /// 已经收口的部署行（`support_line_open` 为 false）。
-    ///
-    /// 它们只在「卡上别的内容都收完了」时被取出来顶住空卡片：内容照旧带
-    /// 年龄，视觉上比新鲜事实暗，玩家一眼能看出这是之前派的。
-    fn closed_support_fields(&self, now: f64, holds: &BTreeMap<String, f64>) -> Vec<CardField> {
-        let mut fields: Vec<(CardField, i64)> = self
-            .fields
-            .iter()
-            .filter(|(key, _)| key.target == "deployment")
-            .filter(|(key, field)| !support_line_open(key, field, now, holds))
-            .filter_map(|(key, field)| {
-                let value = field_text(key, &field.values)?;
-                let priority = match field.value("stage") {
-                    "on_scene" | "deployed" | "set" | "arrived" => 0,
-                    "en_route" | "responding" | "arriving" | "deploying" => 1,
-                    "requested" | "ordered" | "authorized" | "dispatched" | "expected" => 2,
-                    _ => 3,
-                };
-                Some((
-                    CardField {
-                        kind: CardFieldKind::Support,
-                        value,
-                        age: Some(age_seconds(now, field.observed_at)),
-                        subject: None,
-                        slot: String::new(),
-                        observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
-                        reported: field.value("actionPhase") == "reported",
-                        muted: field.value("evidenceCertainty") == "possible",
-                        stale: lifecycle::view(
-                            &key.target,
-                            &key.detail,
-                            &field.values,
-                            field.observed_at,
-                            now,
-                        )
-                        .state
-                        .dimmed(),
-                    },
-                    priority,
-                ))
-            })
-            .collect();
-        fields.sort_by_key(|(field, priority)| (field.kind as u8, *priority, field.age));
-        fields.into_iter().map(|(field, _)| field).collect()
     }
 
     fn ending(&self, now: f64) -> Option<Card> {
@@ -2768,13 +2674,7 @@ impl Intelligence {
         })
     }
 
-    fn card(
-        &self,
-        now: f64,
-        idle_timeout: f64,
-        hold: bool,
-        support_until: &BTreeMap<String, f64>,
-    ) -> Option<Card> {
+    fn card(&self, now: f64, idle_timeout: f64, hold: bool) -> Option<Card> {
         // 星级还在（正在追捕 / 跟丢 1..=6 星）就不按无更新寿命收起，
         // 保留到星级消失为止。
         let hold = hold || self.star_hold();
@@ -2795,9 +2695,8 @@ impl Intelligence {
         let entries: Vec<_> = self
             .fields
             .iter()
-            .filter(|(key, value)| {
-                (hold || self.pursuit_active || now - value.observed_at < FACT_HISTORY)
-                    && support_line_open(key, value, now, support_until)
+            .filter(|(_key, value)| {
+                hold || self.pursuit_active || now - value.observed_at < FACT_HISTORY
             })
             .filter_map(|(key, field)| {
                 // 字段级寿命 + 组件级寿命：方向、瞬时动作这类信息过了自己的窗口
@@ -3028,14 +2927,7 @@ impl Intelligence {
             })
             .collect();
         fields.sort_by_key(|(field, priority)| (field.kind as u8, *priority, field.age));
-        let mut fields: Vec<_> = fields.into_iter().map(|(field, _)| field).collect();
-        if fields.is_empty() {
-            // 部署行按 SUPPORT_LIFE 收口（上游：派完就算过去）。但如果卡上
-            // 最后剩下的只有这些收口的部署行，整张卡就会空掉、面板淡出——
-            // 玩家刚要确认「刚才派了谁」已经没地方看了。所以收口后的部署行
-            // 仍然留在卡上：年龄与亮度照旧显示它已经过去，卡片却不会自己消失。
-            fields = self.closed_support_fields(now, support_until);
-        }
+        let fields: Vec<_> = fields.into_iter().map(|(field, _)| field).collect();
         // 方案 V2 §7.1 / D05：卡头时间是「最后一次被接受的有效情报通报」，
         // 不是某条阶段事实自己的观察时间（阶段行会更旧）。
         let heading_age = self.updated.map(|time| age_seconds(now, time));
@@ -7546,74 +7438,75 @@ mod tests {
         assert_ne!(card.heading, "警方发现目标");
     }
 
+    fn fact(target: &str, pairs: &[(&str, &str)]) -> Fact {
+        Fact {
+            target: target.into(),
+            operation: "set".into(),
+            values: pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
+
+    /// D19：两条候选各自只对上半个载具时不能凭顺序挑一条——这是歧义。
     #[test]
-    fn a_support_line_is_extended_only_by_the_broadcast_instance_still_playing() {
+    fn two_half_matching_vehicles_are_not_guessed() {
+        let left = [fact(
+            "mobility",
+            &[("model", "轿车"), ("colorLabel", "蓝色")],
+        )];
+        let right = [
+            fact("mobility", &[("model", "轿车")]),
+            fact("mobility", &[("colorLabel", "蓝色")]),
+        ];
+        assert!(common_facts(&left, &right).is_empty());
+    }
+
+    /// 只有一个候选能配对时照旧合并：只保留两边同值的字段。
+    #[test]
+    fn the_single_matching_candidate_still_merges() {
+        let left = [fact(
+            "mobility",
+            &[("model", "轿车"), ("colorLabel", "蓝色")],
+        )];
+        let right = [fact(
+            "mobility",
+            &[
+                ("model", "轿车"),
+                ("colorLabel", "蓝色"),
+                ("mode", "vehicle"),
+            ],
+        )];
+        let merged = common_facts(&left, &right);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].value("model"), "轿车");
+        assert_eq!(merged[0].value("colorLabel"), "蓝色");
+        // 只在一侧出现的字段不算共识。
+        assert!(merged[0].value("mode").is_empty());
+    }
+
+    /// D17：警频字幕不再给事实续期。一条播报在屏上多久、重播几遍，
+    /// 都不改变事实的年龄——卡片只跟着事实自己的生命周期走。
+    #[test]
+    fn an_active_broadcast_no_longer_extends_any_fact() {
         let mut status = Status::default();
         let mut report = reviewed(json!([
             {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}}
         ]));
         report.asset_id = "a1".into();
         status.apply(report, 100.0, 100.0);
-        let source = status
-            .facts
-            .fields
-            .iter()
-            .find(|(key, _)| key.target == "deployment")
-            .map(|(_, field)| field.source.clone())
-            .expect("deployment fact");
-        let speech = ActiveSpeech {
-            audio_id: source.clone(),
-            onset: 100.0,
-            ends_at: 105.0,
-        };
-        // 基础窗口 20 秒、句尾续期 5 秒，取大的那个。
-        status.note_active_broadcasts(&[speech.clone()], 106.0);
-        let window = *status.support_until.values().next().expect("window");
-        assert!(window >= 120.0, "window was {window}");
-        // 每帧重复渲染只是再报同一条实例，窗口不能往前挪。
-        for now in [107.0, 108.0, 109.0, 110.0] {
-            status.note_active_broadcasts(&[speech.clone()], now);
-        }
-        assert_eq!(*status.support_until.values().next().unwrap(), window);
-        // 同一个 audio_id 换个句首就是另一次播放，不算续期。
-        status.support_until.clear();
-        status.note_active_broadcasts(
-            &[ActiveSpeech {
-                audio_id: source,
-                onset: 200.0,
-                ends_at: 205.0,
-            }],
-            300.0,
+        let before = status.card(101.0).expect("card");
+        // 同一条播报一直"在屏上"：没有任何接口可以拿它去改事实的年龄了。
+        let later = status.card(140.0).expect("card");
+        assert_eq!(before.fields.len(), later.fields.len());
+        assert!(
+            later
+                .fields
+                .iter()
+                .all(|field| field.age.is_some_and(|age| age >= 39)),
+            "support rows age with their own clock"
         );
-        assert!(status.support_until.is_empty());
-    }
-
-    #[test]
-    fn a_support_line_never_outlives_the_hard_cap() {
-        let mut status = Status::default();
-        let mut report = reviewed(json!([
-            {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}
-        ]));
-        report.asset_id = "b1".into();
-        status.apply(report, 100.0, 100.0);
-        let source = status
-            .facts
-            .fields
-            .iter()
-            .find(|(key, _)| key.target == "deployment")
-            .map(|(_, field)| field.source.clone())
-            .expect("deployment fact");
-        // 一条异常长的播报想把它续到几百秒，上限必须兜住。
-        status.note_active_broadcasts(
-            &[ActiveSpeech {
-                audio_id: source,
-                onset: 100.0,
-                ends_at: 400.0,
-            }],
-            101.0,
-        );
-        let window = *status.support_until.values().next().expect("window");
-        assert!(window <= 100.0 + SUPPORT_HARD_CAP, "window was {window}");
     }
 
     #[test]

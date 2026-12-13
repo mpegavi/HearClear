@@ -175,3 +175,10 @@
 | D13 | 时间列右对齐、多行只首行带时间 | `overlay::CardText::draw`（`RIGHT | SINGLE`） | Windows CI 编译 + 既有布局测试 |
 | D16 | 不设配置键，全显示到可用高度，剩余计数 | `overlay::draw_card_dim` 的页脚「还有 N 条」 | — |
 | D18 | 历史情报只轻微变淡（下限 200） | `overlay::row_fade` | `an_older_broadcast_row_is_dimmed_but_keeps_its_colours` |
+
+## v2.7.0 · 警频解耦与共识歧义（D17 / D19）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| D17 | 字幕/播报不再给事实续期，清死链路 | 删除 `Status.support_until`、`support_hold_key`、`support_line_open`、`closed_support_fields`、`Status::note_active_broadcasts`、`ActiveSpeech`、`radio::note_active_police`、`plugin` 每帧回灌；`Intelligence::card(now, idle_timeout, hold)` 三参 | `an_active_broadcast_no_longer_extends_any_fact` |
+| D19 | 候选合并取字段最多者，并列不猜 | `common_facts`（`best`/`tied` 打分） | `two_half_matching_vehicles_are_not_guessed`、`the_single_matching_candidate_still_merges` |

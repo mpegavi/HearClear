@@ -7165,17 +7165,6 @@ impl Stream {
         self.radio.police.as_ref()?.status.card(now)
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))] // 由 Windows 运行时的字幕上屏回调调用
-    pub(crate) fn note_active_police(
-        &mut self,
-        active: &[crate::police_status::ActiveSpeech],
-        now: f64,
-    ) {
-        if let Some(police) = &mut self.radio.police {
-            police.status.note_active_broadcasts(active, now);
-        }
-    }
-
     #[cfg(windows)]
     pub(crate) fn set_wanted_stars(&mut self, stars: Option<u8>) {
         if let Some(police) = &mut self.radio.police {
