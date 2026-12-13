@@ -182,3 +182,13 @@
 | --- | --- | --- | --- |
 | D17 | 字幕/播报不再给事实续期，清死链路 | 删除 `Status.support_until`、`support_hold_key`、`support_line_open`、`closed_support_fields`、`Status::note_active_broadcasts`、`ActiveSpeech`、`radio::note_active_police`、`plugin` 每帧回灌；`Intelligence::card(now, idle_timeout, hold)` 三参 | `an_active_broadcast_no_longer_extends_any_fact` |
 | D19 | 候选合并取字段最多者，并列不猜 | `common_facts`（`best`/`tied` 打分） | `two_half_matching_vehicles_are_not_guessed`、`the_single_matching_candidate_still_merges` |
+
+## 五批发布的 Windows CI 与资产证据
+
+| 版本 | CI run | 发布 run | 资产大小 (B) | sha256 |
+| --- | --- | --- | --- | --- |
+| v2.4.0 | 49123475894 | 49124052145 | 31 052 240 | `ec0b557f301d2591400a2e8def289c7ca8eea04b5de3ce3e9b3adf7352ecd1df` |
+| v2.4.1 | 49124642879 | 49125190125 | — | — |
+| v2.5.0 | 49126076689 | 49126719883 | 31 061 259 | `f88ed8622497125524627881376d01de9dc7971936f3397af68957ebf1c0092a` |
+| v2.6.0 | 49127390542 | 49127961022 | 31 060 745 | `04f415e60a6033c07c59cf7a936e5c21a57361cfcdb56160658e375be3a227e1` |
+| v2.7.0 | 49128853034 | 49129470452 | 31 059 315 | `91aaadb84fffc4c9782817dfcfb96772c228cf7b7ddcf66ccd85c74dfa0b9aa4` |
