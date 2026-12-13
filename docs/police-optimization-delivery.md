@@ -131,4 +131,6 @@
 | §07.3 时间桶 | 刚刚 / 每 5s / 每 10s / 每 20s / 整分 / 整时 | `lifecycle::format_age` 重写，`overlay::age_label` 委托它 | `lifecycle` 时间桶边界断言 |
 | §05 可覆盖寿命表 | 内置默认表 + 可选 `police_lifecycle.json`，校验 `fresh ≤ stale ≤ hide`，坏配置告警回退 | `lifecycle::set_overrides/load`（`Mutex<Vec<Override>>`，`rule()` 先查覆盖）；`settings.police_lifecycle` 文件名；`plugin/mod.rs` 启动装载 | `a_lifecycle_override_replaces_only_the_entry_it_names`、`malformed_override_entries_are_skipped_one_by_one` |
 
+发布：v2.3.12（run `49094069093`，406 lib + 10 bin，0 warning，资产 31 047 178 B，sha256 `bbd4d68a…89b2`）、v2.3.13（run `49095125769`，407 + 10，0 warning，资产 31 047 375 B，sha256 `fd4f824b…117e`），公开更新源已连续同步。
+
 已知偏差：设置界面暂未给这两个键做控件，只支持 JSON（`docs/settings.md` 已写格式与示例）；`police_idle_seconds` 仍保留为旧键（不再控制清除，只作兼容读入）。
