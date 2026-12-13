@@ -53,6 +53,7 @@
 | 纯文字、无图标 / 通缉星 / 支援 chip / 徽章框 / 大面积描边 / 呼吸闪烁 | `CardBody` 只有 `Line`，卡面无描边绘制；`stars`/`lost`/`reported` 只参与颜色，不再画星、不再呼吸 |
 | 背景 RGB 18,18,20、不透明度 55% | `draw_card_dim` 里 `surface.fill([0,0,w,bottom],[18,18,20,alpha])`，alpha 取用户颜色的 140/255 |
 | 标题下分隔线 1px | `surface.fill([padding,y,right,y+1],[112,104,94,alpha/2])` |
+| 圆角 4px（1080p，随字号等比） | `rounded_fill()`：中间整段填充 + 四角逐行按圆弧内缩，角上留空即透明 |
 | 高度随内容自适应、无自动翻页 | `Card::sections` → `CardLayout::pages`，放不下折叠「还有 N 条」，不再定时翻页 |
 | 无新信息时不自动展开/收缩 | 高度只在内容变化时过渡，`CARD_GROW = 190ms` |
 | 首次出现整卡淡入、新增淡入、修改高亮 600～800ms、重复不播动画 | `card_since` 淡入 + `CardLine::revision` + `CARD_HIGHLIGHT = 700ms` |
@@ -66,7 +67,6 @@
 
 | 要求 | 现状 | 原因 / 计划 |
 |---|---|---|
-| 圆角 4px | 现在是直角 | `Surface` 只有矩形 `fill`，没有像素级 alpha 遮罩，圆角要给 DIB 加 corner mask，属独立改造 |
 | 标题颜色随警情状态变化 | 已按「目视追捕 / 失去目视」两态给白 / 琥珀，但「明确危险 #EF7777」尚未接 | 需要把 threat=confirmed 的语义带到 `Card` 上 |
 | 未确认信息 #BFC4CC | 仍走正文色 | 与上一条同批做（需要逐字段的确认度着色） |
 | 取消冗余字段名称（标签列） | 仍保留左侧缩进段名列 | §7.2 示例是行内前缀；要改成行内需要改 composer 的模板文案，属文案层改造 |

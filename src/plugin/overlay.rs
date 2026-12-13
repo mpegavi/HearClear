@@ -2330,6 +2330,37 @@ fn draw_card(
     draw_card_dim(surface, style, card, elapsed, review_window, 255, motion)
 }
 
+/// 用矩形行拼出圆角矩形：中间整段填充，四个圆角逐行按圆弧内缩。
+fn rounded_fill(
+    surface: &mut Surface,
+    [left, top, right, bottom]: [i32; 4],
+    color: [u8; 4],
+    radius: i32,
+) {
+    let radius = radius
+        .min((bottom - top) / 2)
+        .min((right - left) / 2)
+        .max(0);
+    if radius <= 0 {
+        surface.fill([left, top, right, bottom], color);
+        return;
+    }
+    for row in 0..radius {
+        let dy = f64::from(radius - row) - 0.5;
+        let span = f64::from(radius) * f64::from(radius) - dy * dy;
+        let inset = (f64::from(radius) - span.max(0.0).sqrt()).round() as i32;
+        surface.fill(
+            [left + inset, top + row, right - inset, top + row + 1],
+            color,
+        );
+        surface.fill(
+            [left + inset, bottom - row - 1, right - inset, bottom - row],
+            color,
+        );
+    }
+    surface.fill([left, top + radius, right, bottom - radius], color);
+}
+
 /// 画卡片；`dim` 是整体亮度上限（255 为满亮），退出动画用它整体淡出。
 fn draw_card_dim(
     surface: &mut Surface,
@@ -2364,7 +2395,15 @@ fn draw_card_dim(
     let prefix = scale_alpha(style.paint.prefix.bgra(INK_DEPLOY, 232), dim);
     let background_alpha = scale_alpha(style.paint.prefix.bgra(AMBER, 140), dim)[3]
         .max(scale_alpha(style.paint.body.bgra(WHITE, 140), dim)[3]);
-    surface.fill([0, 0, width, bottom], [18, 18, 20, background_alpha]);
+    // 需求 §7.6：圆角 4px（按正文字号等比）。Surface 只有矩形填充，这里把
+    // 四条圆角的每一行按圆弧向内收一点，拼出圆角；角上留空即透明。
+    let radius = (style.font_size * 4 / 15).max(2);
+    rounded_fill(
+        surface,
+        [0, 0, width, bottom],
+        [18, 18, 20, background_alpha],
+        radius,
+    );
 
     let title_end = (padding + layout.heading.height).min(bottom);
     layout.heading.draw(
