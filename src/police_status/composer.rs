@@ -13,13 +13,12 @@
 //! 准确性、归属和生命周期完全由 `police_status` 主体决定，这一层拿到的已经是
 //! 过滤干净的最后一版情报。
 
-#![allow(dead_code)] // 旧「Card 文本组合器」兼容路径，随 `Status::card` 在批次 5 一起删除。
-
 use std::collections::BTreeMap;
 
 use super::{Card, CardField, CardFieldKind, CardLine, CardSection, CardSectionKind, CardSpan};
 
 /// 不同阶段词说明这是「移动方式」而不是「车辆名词」，遇到就不要和颜色直接粘。
+#[cfg(test)]
 const MODE_WORDS: [&str; 8] = [
     "乘车",
     "徒步",
@@ -32,8 +31,10 @@ const MODE_WORDS: [&str; 8] = [
 ];
 
 /// 衣着类事实的前缀段名，属于需求里要取消的「冗余字段名称」。
+#[cfg(test)]
 const CLOTHING_PARTS: [&str; 4] = ["上装", "下装", "头饰", "连身装"];
 
+#[cfg(test)]
 pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
     use CardFieldKind::*;
     use CardSectionKind::{Deployments, Scene, Subject, Suspects, Unassigned};
@@ -124,6 +125,7 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
         .collect()
 }
 
+#[cfg(test)]
 fn plain_line(text: &str, age: Option<u32>) -> CardLine {
     CardLine {
         key: String::new(),
@@ -133,6 +135,7 @@ fn plain_line(text: &str, age: Option<u32>) -> CardLine {
     }
 }
 
+#[cfg(test)]
 fn phrase_for(kind: CardFieldKind, value: &str) -> String {
     match kind {
         CardFieldKind::Clothing => clothing_phrase(value),
@@ -146,6 +149,7 @@ fn phrase_for(kind: CardFieldKind, value: &str) -> String {
 /// 方案 V2 §6.4 / D09：位置按「角色槽位」各自保留最新一条——最后目击地点不会
 /// 覆盖警方的搜寻范围，方向也不会挤掉地点；载具只和一条地点行合并成
 /// 「驾驶黑色轿车」，其余角色各占一行。
+#[cfg(test)]
 fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
     // 方案 V3 §D09：载具按主体各留最新的一条——不同嫌犯各有一辆车时，
     // 不能只留第一条。
@@ -282,6 +286,7 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
 }
 
 /// 载具显示文字：颜色与型号直接粘成「蓝色轿车」，带移动方式词时保留原样。
+#[cfg(test)]
 fn vehicle_text(value: &str) -> String {
     let tokens = split_tokens(value);
     if tokens.len() <= 1 || tokens.iter().any(|token| MODE_WORDS.contains(token)) {
@@ -291,6 +296,7 @@ fn vehicle_text(value: &str) -> String {
 }
 
 /// 载具分段：第一段（颜色）用强调色，其余平色；分段拼起来必须等于显示文字。
+#[cfg(test)]
 fn vehicle_spans(value: &str) -> Vec<CardSpan> {
     let tokens = split_tokens(value);
     if tokens.len() <= 1 || tokens.iter().any(|token| MODE_WORDS.contains(token)) {
@@ -309,6 +315,7 @@ fn vehicle_spans(value: &str) -> Vec<CardSpan> {
 }
 
 /// 警方行动区：同一时刻通报的部署点连成一行，支援单位并成一句「空中一号在途、特警已到场」。
+#[cfg(test)]
 fn deployment_lines(fields: &[&CardField]) -> Vec<CardLine> {
     let mut lines: Vec<CardLine> = Vec::new();
     let mut support: Vec<(Option<u32>, String)> = Vec::new();
@@ -344,6 +351,7 @@ fn deployment_lines(fields: &[&CardField]) -> Vec<CardLine> {
 }
 
 /// 单个嫌疑人的情报：外貌一行、衣着一行、威胁一行，前面可选一行姓名。
+#[cfg(test)]
 fn subject_lines(
     subject: &super::CardSubject,
     fields: &[&CardField],
@@ -422,6 +430,7 @@ fn subject_lines(
 }
 
 /// 衣着：丢掉「上装/下装/头饰/连身装」这种段名，颜色与类型直接粘成「黑色夹克」。
+#[cfg(test)]
 fn clothing_phrase(value: &str) -> String {
     let tokens = split_tokens(value);
     let mut kept: Vec<&str> = tokens
@@ -439,6 +448,7 @@ fn clothing_phrase(value: &str) -> String {
 
 /// 外貌：需求 §6.2 要求「男性 · 高个子 · 短发」读成「高个子男性，短发」——
 /// 体貌/身高词先和性别连成一个名词短语，其余特征再用逗号接在后面。
+#[cfg(test)]
 fn appearance_phrase(value: &str) -> String {
     const BUILD_WORDS: [&str; 9] = [
         "高个子",
@@ -481,12 +491,14 @@ fn appearance_phrase(value: &str) -> String {
 }
 
 /// 支援单位：去掉「 · 」分隔，「空中一号 · 返航中」读成「空中一号返航中」。
+#[cfg(test)]
 fn support_phrase(value: &str) -> String {
     value.split(" · ").collect::<Vec<_>>().join("")
 }
 
 /// 把若干片段拼成一行：文字用分隔符连接，同时给出逐段 span，
 /// 让渲染端能给「未确认」的片段单独上色（需求 §7.6）。
+#[cfg(test)]
 fn join_spans(parts: &[(String, bool)], separator: &str) -> (String, Vec<CardSpan>) {
     let mut text = String::new();
     let mut spans = Vec::new();
@@ -505,6 +517,7 @@ fn join_spans(parts: &[(String, bool)], separator: &str) -> (String, Vec<CardSpa
     (text, spans)
 }
 
+#[cfg(test)]
 fn split_tokens(value: &str) -> Vec<&str> {
     value
         .split(" · ")

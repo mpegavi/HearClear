@@ -1,3 +1,4 @@
+#[cfg(test)]
 pub use crate::police_status::Card as PoliceCard;
 use crate::{
     fingerprint::{
@@ -7161,6 +7162,7 @@ impl Stream {
         self.radio.lyrics(now, lead)
     }
 
+    #[cfg(test)]
     pub fn police_card(&self, now: f64) -> Option<PoliceCard> {
         self.radio.police.as_ref()?.status.card(now)
     }

@@ -61,6 +61,7 @@ pub(crate) fn card_review_window(idle_seconds: u8) -> Duration {
 // 保留给「手动翻页 / 分页计算」；当前卡片不再自动翻页，故暂未调用。
 #[cfg(any(windows, test))]
 #[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn card_page(elapsed: Duration, page_count: usize, review_window: Duration) -> usize {
     if page_count <= 1 {
         return 0;
@@ -83,6 +84,7 @@ pub(crate) fn elapsed_for_page(
     Duration::from_millis((page as u128 * page_ms) as u64)
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     pub heading: String,
@@ -115,6 +117,7 @@ pub enum CardFieldKind {
     Clothing,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CardField {
     pub kind: CardFieldKind,
@@ -137,6 +140,7 @@ pub struct CardField {
     pub(crate) slot: String,
 }
 
+#[cfg(test)]
 impl Card {
     fn new(heading: impl Into<String>, heading_age: Option<u32>) -> Self {
         Self {
@@ -196,7 +200,7 @@ enum CardSectionKind<'a> {
     Unassigned,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) struct CardSection<'a> {
     #[allow(dead_code)] // 旧文本组合器的兼容字段
     pub label: &'a str,
@@ -207,7 +211,7 @@ pub(crate) struct CardSection<'a> {
     pub shows_time: bool,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct CardLine {
     pub text: String,
@@ -223,7 +227,7 @@ pub(crate) struct CardLine {
     pub spans: Vec<CardSpan>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 impl CardLine {
     /// Stable identity of the visible text, for fragment-level change detection.
     ///
@@ -253,7 +257,7 @@ impl CardLine {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct CardSpan {
     #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
@@ -267,6 +271,7 @@ pub(crate) struct CardSpan {
 }
 
 #[cfg(any(windows, test))]
+#[cfg(test)]
 impl CardSpan {
     fn plain(text: impl Into<String>) -> Self {
         Self {
@@ -1878,6 +1883,7 @@ impl Status {
         }
     }
 
+    #[cfg(test)]
     pub fn card(&self, now: f64) -> Option<Card> {
         let mut card = self.build_card(now)?;
         // 边框的两种状态：通缉等级（越高越红）与「已失去目视」（呼吸）。
@@ -1898,6 +1904,7 @@ impl Status {
         self.facts.display_card(now)
     }
 
+    #[cfg(test)]
     fn build_card(&self, now: f64) -> Option<Card> {
         // 卡片保留到下一次更新：不再按「无更新寿命」收起，也不再因为星级归零
         // 就直接消失。警情本身就是低频信息，收起之后玩家再想确认「刚才说谁」
@@ -2061,6 +2068,7 @@ impl Intelligence {
         format!("incident-{:.3}", self.incident_start.unwrap_or_default())
     }
 
+    #[cfg(test)]
     fn ending(&self, now: f64) -> Option<Card> {
         let (label, time) = self.terminal?;
         // 结束通告（追捕已结束 / 各单位撤回）保留到下一轮的第一条事实。
@@ -2854,6 +2862,7 @@ impl Intelligence {
         })
     }
 
+    #[cfg(test)]
     fn card(&self, now: f64, idle_timeout: f64, hold: bool) -> Option<Card> {
         // 星级还在（正在追捕 / 跟丢 1..=6 星）就不按无更新寿命收起，
         // 保留到星级消失为止。
