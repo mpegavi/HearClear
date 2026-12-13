@@ -4179,6 +4179,50 @@ mod tests {
         assert!(text.contains("已到场") && text.contains("在途"), "{text}");
     }
 
+    /// 需求 §7.6：未确认信息用 #BFC4CC 单独着色，逐字段生效，不影响已确认字段。
+    #[test]
+    fn unconfirmed_facts_are_marked_muted() {
+        let field = |kind: CardFieldKind, value: &str, muted: bool| CardField {
+            kind,
+            value: value.into(),
+            age: Some(1),
+            subject: None,
+            observed_at_us: 0,
+            reported: false,
+            muted,
+        };
+        let card = Card {
+            heading: "警情动态".into(),
+            heading_age: Some(1),
+            stars: None,
+            lost: false,
+            reported: false,
+            fields: vec![
+                field(CardFieldKind::Appearance, "高个子 · 男性", true),
+                field(CardFieldKind::Threat, "确认持械", false),
+            ],
+        };
+        let lines = card
+            .sections()
+            .into_iter()
+            .flat_map(|section| section.lines.into_iter())
+            .collect::<Vec<_>>();
+        let appearance = lines
+            .iter()
+            .find(|line| line.text.starts_with("未归属："))
+            .expect("归属不明的外貌行");
+        // 「未归属：」本身用正文色，后面的未确认片段才上未确认色。
+        assert_eq!(appearance.spans[0].text, "未归属：");
+        assert!(!appearance.spans[0].muted);
+        assert!(appearance.spans[1].muted, "未确认的外貌片段应当标记 muted");
+        // 已确认的威胁不受影响。
+        let threat = lines
+            .iter()
+            .find(|line| line.text.contains("确认持械"))
+            .expect("威胁行");
+        assert!(threat.spans.iter().all(|span| !span.muted));
+    }
+
     #[test]
     fn composer_follows_the_requirement_six_composition_rules() {
         let field = |kind: CardFieldKind, value: &str, subject: Option<&str>| CardField {

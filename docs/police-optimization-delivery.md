@@ -83,11 +83,17 @@
 | §6.4 不虚构关联 | 位置/载具跨时间不合并 | 两条事实时间不同就拆两行，且「最后已知载具：」而非「驾驶」 | `keeps_sightings_together_...` |
 | §6.5 片段独立刷新 | 只更新裤子不重高亮上衣 | `CardSpan` + `CardLine::revision()`（见 ⑦） | `a_line_revision_ignores_the_clock_and_tracks_the_text` |
 
-**还没照做（已知偏差）**
+**本轮（v2.3.9）补齐的三项**
 
-| 要求 | 现状 | 原因 / 计划 |
+| 要求 | 实现 | 位置 |
 |---|---|---|
-| 标题颜色随警情状态变化 | 已按「目视追捕 / 失去目视」两态给白 / 琥珀，但「明确危险 #EF7777」尚未接 | 需要把 threat=confirmed 的语义带到 `Card` 上 |
-| 未确认信息 #BFC4CC | 仍走正文色 | 与上一条同批做（需要逐字段的确认度着色） |
-| 双人并列两列（§7.4） | 未实现，双人目前按行并列 | `CardSection` 只有单列行，双列要在布局层加两列排版 |
-| 删除事实淡出 | 直接消失 | 需要为消失片段保留一帧快照做淡出 |
+| 标题颜色随警情状态变化（含明确危险 #EF7777） | 标题取白 / 琥珀（失去目视）/ `#EF7777`（卡面存在「确认持械」或「重武器」）三种；分隔线跟随标题色 | `overlay.rs::draw_card_dim` 的 `title_ink` |
+| 未确认信息 #BFC4CC | `CardField.muted`（= `evidenceCertainty == "possible"`）逐字段标记；`CardSpan.muted` 传到渲染端，外貌/衣着/威胁的未确认片段单独上 `#BFC4CC` | `police_status.rs`（`CardField`/`CardSpan`）、`composer.rs`（`join_spans`）、`overlay.rs`（`CardRun.muted`） |
+| 删除事实淡出 | 记录上一帧每行的（指纹、文字、纵坐标），消失的行在原位按 220ms 线性淡出；同时补上「新增事实 150ms 淡入」「整卡首次出现 150ms 淡入」 | `overlay.rs`（`last_rows`/`ghost_rows`/`CARD_EXIT_FADE`/`CARD_APPEAR`/`CARD_FADE_IN`） |
+
+**已知偏差（用户已确认可接受）**
+
+| 要求 | 现状 | 说明 |
+|---|---|---|
+| 双人并列两列（§7.4） | 双人按行上下排 | 用户明确同意上下排即可；`CardSection` 目前是单列行模型，两列要改布局层 |
+| 边框着色 | 卡面无描边绘制 | 上游的通缉描边色在本项目没有对应物，语义改由标题色 + 分隔线色承担 |
