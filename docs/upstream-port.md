@@ -171,4 +171,6 @@ Rust 侧 `src/police_status/scope.rs`：
 - `draw_card_dim` 按 `revision` 查年龄：700ms 内亮度 `+60` 线性回落（`CARD_HIGHLIGHT`），
   其余行仍走 `row_fade(age)`。首次出现的整卡淡入、退出淡出沿用原有 `card_since` / `CARD_EXIT`。
 
-尚未做：高度变化 150–220ms 过渡（当前版面是即时重排）、删除事实的淡出（行直接消失）。
+高度过渡（需求 §8.3）：`CaptionWindow.card_height` 记住上一帧目标高度，`card_size_from`
+存「原高度 + 起变时刻」，`CARD_GROW = 190ms` 内用 smoothstep 插值返回，窗口随内容平滑长/缩，
+行不会被硬切。尚未做：删除事实的淡出（行直接消失）。
