@@ -101,6 +101,9 @@ pub struct CardField {
     /// 这条事实只是「转述/未确认」（`actionPhase == reported`）。
     /// 渲染端据此把边框画成虚线，与上游「已通报但未目视确认」的虚线框一致。
     pub(crate) reported: bool,
+    /// 这条事实是「可能」级别（`certainty == possible`）。渲染端用未确认色
+    /// #BFC4CC 画这段文字（需求 §7.6 的「未确认信息」）。
+    pub(crate) muted: bool,
 }
 
 impl Card {
@@ -212,6 +215,9 @@ pub(crate) struct CardSpan {
     /// true = 用强调色画（渲染端的 `inks[1]`）。
     #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
     pub alert: bool,
+    /// true = 这段只是「可能 / 转述」，用未确认色 #BFC4CC 画（需求 §7.6）。
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
+    pub muted: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -220,6 +226,7 @@ impl CardSpan {
         Self {
             text: text.into(),
             alert: false,
+            muted: false,
         }
     }
 }
@@ -1844,6 +1851,7 @@ impl Intelligence {
                         subject: None,
                         observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
                         reported: field.value("actionPhase") == "reported",
+                        muted: field.value("evidenceCertainty") == "possible",
                     },
                     priority,
                 ))
@@ -2881,6 +2889,7 @@ impl Intelligence {
                         subject,
                         observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
                         reported: field.value("actionPhase") == "reported",
+                        muted: field.value("evidenceCertainty") == "possible",
                     },
                     priority,
                 ))
@@ -3863,6 +3872,7 @@ mod tests {
                 subject: None,
                 observed_at_us: 1_000_000,
                 reported: false,
+                muted: false,
             }],
         };
         let mut later = current.clone();
@@ -4181,6 +4191,7 @@ mod tests {
             }),
             observed_at_us: 0,
             reported: false,
+            muted: false,
         };
         let flat = |card: &Card| {
             card.sections()
@@ -4255,6 +4266,7 @@ mod tests {
             subject: None,
             observed_at_us: 0,
             reported: false,
+            muted: false,
         };
         // 故意打乱送入顺序：上游 `PoliceChannelOverlay.qml` 画的是
         // header（目视/搜索/action）→ mobility → location → appearance 区
@@ -7092,6 +7104,7 @@ mod tests {
                 subject: None,
                 observed_at_us: 2_000_000,
                 reported: false,
+                muted: false,
             }]
         );
     }

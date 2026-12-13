@@ -61,7 +61,14 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                 Deployments => deployment_lines(&fields),
                 Suspects => fields
                     .iter()
-                    .map(|field| plain_line(&field.value, field.age))
+                    .map(|field| {
+                        let (text, spans) = join_spans(&[(field.value.clone(), field.muted)], "");
+                        CardLine {
+                            text,
+                            age: field.age,
+                            spans,
+                        }
+                    })
                     .collect(),
                 Subject(subject) => subject_lines(subject, &fields, subject_count > 1),
                 Unassigned => fields
@@ -69,7 +76,21 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                     .map(|field| {
                         let phrase = phrase_for(field.kind, &field.value);
                         // 需求 §6.3：归属不明的特征必须显式写成「未归属」，不能默认挂到某人身上。
-                        plain_line(&format!("未归属：{phrase}"), field.age)
+                        let (text, spans) = join_spans(&[(phrase, field.muted)], "");
+                        let mut spans = spans;
+                        spans.insert(
+                            0,
+                            CardSpan {
+                                text: "未归属：".to_owned(),
+                                alert: false,
+                                muted: false,
+                            },
+                        );
+                        CardLine {
+                            text: format!("未归属：{text}"),
+                            age: field.age,
+                            spans,
+                        }
                     })
                     .collect(),
             };
@@ -191,6 +212,7 @@ fn vehicle_spans(value: &str) -> Vec<CardSpan> {
     let mut spans = vec![CardSpan {
         text: tokens[0].to_owned(),
         alert: true,
+        muted: false,
     }];
     let rest = tokens[1..].concat();
     if !rest.is_empty() {
@@ -247,9 +269,9 @@ fn subject_lines(
     if show_header {
         lines.push(plain_line(&subject.label, None));
     }
-    let mut appearance: Vec<String> = Vec::new();
+    let mut appearance: Vec<(String, bool)> = Vec::new();
     let mut appearance_age: Option<u32> = None;
-    let mut clothing: Vec<String> = Vec::new();
+    let mut clothing: Vec<(String, bool)> = Vec::new();
     let mut clothing_age: Option<u32> = None;
     for field in fields {
         match field.kind {
@@ -257,9 +279,9 @@ fn subject_lines(
                 // 需求 §7.2：外貌读成一句「一名白人男性，短发，金色」，不再一条一行。
                 let text = appearance_phrase(&field.value);
                 if !text.is_empty() {
-                    let repeated = appearance.last().is_some_and(|last| *last == text);
+                    let repeated = appearance.last().is_some_and(|(last, _)| *last == text);
                     if !repeated {
-                        appearance.push(text);
+                        appearance.push((text, field.muted));
                     }
                     appearance_age = match (appearance_age, field.age) {
                         (Some(a), Some(b)) => Some(a.min(b)),
@@ -271,7 +293,7 @@ fn subject_lines(
             CardFieldKind::Clothing => {
                 let text = clothing_phrase(&field.value);
                 if !text.is_empty() {
-                    clothing.push(text);
+                    clothing.push((text, field.muted));
                     clothing_age = match (clothing_age, field.age) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (None, b) => b,
@@ -282,24 +304,31 @@ fn subject_lines(
             CardFieldKind::Threat => {
                 let text = field.value.trim();
                 if !text.is_empty() {
-                    lines.push(plain_line(text, field.age));
+                    let (text, spans) = join_spans(&[(text.to_owned(), field.muted)], "");
+                    lines.push(CardLine {
+                        text,
+                        age: field.age,
+                        spans,
+                    });
                 }
             }
             _ => {}
         }
     }
     if !appearance.is_empty() {
+        let (text, spans) = join_spans(&appearance, "，");
         lines.push(CardLine {
-            text: appearance.join("，"),
+            text,
             age: appearance_age,
-            spans: Vec::new(),
+            spans,
         });
     }
     if !clothing.is_empty() {
+        let (text, spans) = join_spans(&clothing, "、");
         lines.push(CardLine {
-            text: clothing.join("、"),
+            text,
             age: clothing_age,
-            spans: Vec::new(),
+            spans,
         });
     }
     lines
@@ -367,6 +396,26 @@ fn appearance_phrase(value: &str) -> String {
 /// 支援单位：去掉「 · 」分隔，「空中一号 · 返航中」读成「空中一号返航中」。
 fn support_phrase(value: &str) -> String {
     value.split(" · ").collect::<Vec<_>>().join("")
+}
+
+/// 把若干片段拼成一行：文字用分隔符连接，同时给出逐段 span，
+/// 让渲染端能给「未确认」的片段单独上色（需求 §7.6）。
+fn join_spans(parts: &[(String, bool)], separator: &str) -> (String, Vec<CardSpan>) {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    for (index, (part, muted)) in parts.iter().enumerate() {
+        if index > 0 {
+            text.push_str(separator);
+            spans.push(CardSpan::plain(separator));
+        }
+        text.push_str(part);
+        spans.push(CardSpan {
+            text: part.clone(),
+            alert: false,
+            muted: *muted,
+        });
+    }
+    (text, spans)
 }
 
 fn split_tokens(value: &str) -> Vec<&str> {

@@ -1728,10 +1728,12 @@ struct CardText {
     runs: Vec<CardRun>,
 }
 
-/// 一行里的一段文字。`alert` 为真时用强调色（`inks[1]`）画。
+/// 一行里的一段文字。`alert` 为真时用强调色（`inks[1]`）画；
+/// `muted` 为真时用未确认色（`inks[2]`，#BFC4CC）画（需求 §7.6）。
 struct CardRun {
     text: Vec<u16>,
     alert: bool,
+    muted: bool,
     width: i32,
 }
 
@@ -1795,6 +1797,7 @@ impl CardText {
             runs.push(CardRun {
                 text,
                 alert: span.alert,
+                muted: span.muted,
                 width: span_width,
             });
         }
@@ -1903,7 +1906,7 @@ impl CardText {
         [left, top, right, bottom]: [i32; 4],
         [font, age_size]: [i32; 2],
         bold: bool,
-        [text_ink, age_ink]: [[u8; 4]; 2],
+        [text_ink, age_ink, muted_ink]: [[u8; 4]; 3],
         gap: i32,
     ) {
         let text_right = right - self.age_column;
@@ -1927,7 +1930,13 @@ impl CardText {
                     font,
                     bold,
                     LEFT | SINGLE,
-                    if run.alert { age_ink } else { text_ink },
+                    if run.alert {
+                        age_ink
+                    } else if run.muted {
+                        muted_ink
+                    } else {
+                        text_ink
+                    },
                 );
                 x += run.width;
             }
@@ -2379,7 +2388,16 @@ fn draw_card_dim(
     const INK_BODY: [u8; 3] = [0xEE, 0xEE, 0xEE];
     const INK_SECONDARY: [u8; 3] = [0xB0, 0xB4, 0xBB];
     const INK_DEPLOY: [u8; 3] = [0x9B, 0xBB, 0xD0];
-    let title_ink: [u8; 3] = if card.lost {
+    // 需求 §7.6：「未确认信息」用 #BFC4CC，「明确危险」用 #EF7777。
+    const INK_MUTED: [u8; 3] = [0xBF, 0xC4, 0xCC];
+    const INK_DANGER: [u8; 3] = [0xEF, 0x77, 0x77];
+    let danger = card.fields.iter().any(|field| {
+        field.kind == CardFieldKind::Threat
+            && (field.value.contains("确认持械") || field.value.contains("重武器"))
+    });
+    let title_ink: [u8; 3] = if danger {
+        INK_DANGER
+    } else if card.lost {
         [0xE8, 0xB6, 0x6A]
     } else {
         [0xFF, 0xFF, 0xFF]
@@ -2388,6 +2406,7 @@ fn draw_card_dim(
     let meta = scale_alpha(style.paint.body.bgra(INK_SECONDARY, 191), dim);
     let title = scale_alpha(style.paint.body.bgra(title_ink, 255), dim);
     let prefix = scale_alpha(style.paint.prefix.bgra(INK_DEPLOY, 232), dim);
+    let muted = scale_alpha(style.paint.body.bgra(INK_MUTED, 255), dim);
     let background_alpha = scale_alpha(style.paint.prefix.bgra(AMBER, 140), dim)[3]
         .max(scale_alpha(style.paint.body.bgra(WHITE, 140), dim)[3]);
     // 需求 §7.6：圆角 4px（按正文字号等比）。Surface 只有矩形填充，这里把
@@ -2406,7 +2425,7 @@ fn draw_card_dim(
         [padding, padding, right, title_end],
         [layout.title_size, style.secondary_size],
         true,
-        [title, meta],
+        [title, meta, muted],
         layout.gap,
     );
     if layout.heading.height > 0 && !layout.rows.is_empty() {
@@ -2465,7 +2484,11 @@ fn draw_card_dim(
                 [padding + offset, top, right, end],
                 [style.font_size, style.secondary_size],
                 false,
-                [scale_alpha(body, fade), scale_alpha(meta, fade)],
+                [
+                    scale_alpha(body, fade),
+                    scale_alpha(meta, fade),
+                    scale_alpha(muted, fade),
+                ],
                 layout.gap,
             ),
         }
