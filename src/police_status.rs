@@ -27,6 +27,7 @@ use std::{
 };
 
 const CARD_LIFE: f64 = 18.0;
+#[cfg(test)]
 const FOLLOWUP_LIFE: f64 = 5.0;
 /// How long an officer-down alert holds the notice slot.
 ///
@@ -1347,6 +1348,7 @@ impl KnownField {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn definite_current_report(&self) -> bool {
         self.value("evidenceCertainty") != "possible"
             && !matches!(self.value("timeScope"), "future" | "historical")
@@ -3226,6 +3228,7 @@ fn visual_age_label(text: &str, now: f64, observed_at: f64) -> String {
     }
 }
 
+#[cfg(test)]
 fn wanted_stars(values: &BTreeMap<String, String>) -> Option<u8> {
     values
         .get("level")
