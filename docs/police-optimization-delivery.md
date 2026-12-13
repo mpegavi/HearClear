@@ -127,6 +127,7 @@
 | §06.2 右侧时间保留 | 约 60–76 px，变化不引起正文重排 | `CardLayout::measure` 恢复年龄列：`minimum.max(age_size*5)` 封顶 `content_width/3`，仅当有行带时间时非 0 | Windows 端渲染；`CardText::measure` 既有分列测试 |
 | §06.1 A 标题时间 | 标题右侧「最后有效通报时间」 | `heading` 传 `card.heading_age` | 同上 |
 | §07.2 哪些行显示时间 | 位置 / 支援 / 追踪；静态人物与衣着不显示 | `CardSection.shows_time`（composer 里 `Scene`/`Deployments` 为真），行级取 `line.age` | `composer` 既有用例 |
+| §06.2 高度上限 | 内容自适应，最高 420 | PoliceStatus 默认矩形 `card_height = 420 * height / 1080` 处夹取（v2.3.13） | `hud_layout::the_police_card_never_grows_past_420_at_1080p` |
 | §07.3 时间桶 | 刚刚 / 每 5s / 每 10s / 每 20s / 整分 / 整时 | `lifecycle::format_age` 重写，`overlay::age_label` 委托它 | `lifecycle` 时间桶边界断言 |
 | §05 可覆盖寿命表 | 内置默认表 + 可选 `police_lifecycle.json`，校验 `fresh ≤ stale ≤ hide`，坏配置告警回退 | `lifecycle::set_overrides/load`（`Mutex<Vec<Override>>`，`rule()` 先查覆盖）；`settings.police_lifecycle` 文件名；`plugin/mod.rs` 启动装载 | `a_lifecycle_override_replaces_only_the_entry_it_names`、`malformed_override_entries_are_skipped_one_by_one` |
 

@@ -226,10 +226,12 @@ impl HudPanel {
                     let gap = (width * 2 / 100).max(8);
                     let room = width - (radio_x + radio_width + gap);
                     let stacked = recent_police && styles.blocks.police_radio.position.is_none();
-                    // 方案 §06.2：默认卡宽 320（1080p 基准），按窗口高度等比缩放。
+                    // 方案 §06.2：默认卡宽 320（1080p 基准），按窗口高度等比缩放；
+                    // 卡片高度内容自适应，但最高 420（同样按基准换算）。
                     let card_width = (f64::from(styles.police_card_width()) * f64::from(height)
                         / DESIGN_HEIGHT)
                         .round() as i32;
+                    let card_height = f64::from(height) * 420.0 / DESIGN_HEIGHT;
                     // 列表的高度按文字行数量体，静态布局算不出它的真实高度：
                     // 卡片压在列表下面时，列表长到 6 条就会被盖住两行（现场表现
                     // 就是「设置 6 条只看到 4 条」）。所以列表与卡片改成并排：
@@ -239,7 +241,7 @@ impl HudPanel {
                             radio_x + radio_width + gap,
                             radio_y,
                             card_width.max(font_size * 4).min(room),
-                            (height - radio_y).min(font_size * 22),
+                            ((height - radio_y) as f64).min(card_height) as i32,
                         ]
                     } else {
                         let top = if stacked {
@@ -251,7 +253,7 @@ impl HudPanel {
                             width * 3 / 100,
                             top,
                             card_width,
-                            (height - top).min(font_size * 22),
+                            ((height - top) as f64).min(card_height) as i32,
                         ]
                     }
                 }
@@ -455,6 +457,20 @@ mod tests {
             assert!(card.bounds[0] + card.bounds[2] <= width);
             assert!(card.bounds[1] + card.bounds[3] <= height);
         }
+    }
+
+    #[test]
+    fn the_police_card_never_grows_past_420_at_1080p() {
+        // 方案 §06.2：高度内容自适应，但 1080p 基准下最高 420；字号再大也只多折行。
+        let mut settings = Settings::default();
+        settings.subtitle_styles.blocks.police_status.text_size =
+            Some(crate::settings::MAX_FONT_SIZE);
+        let card = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
+        assert!(
+            card.bounds[3] <= 420,
+            "card height {} must stay within 420",
+            card.bounds[3]
+        );
     }
 
     #[test]
