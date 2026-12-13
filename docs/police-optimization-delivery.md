@@ -103,5 +103,5 @@
 | # | 项 | 状态 | 落点与证据 |
 |---|---|---|---|
 | 3 | 生命周期「去时间重置」 | **补强** | 上一版只有 `Incident` 三态；本次修掉真正的重置源：支援行续期不再吃 24 小时窗口里的历史警频，改由「仍在播放的那条实例」推导（`plugin/mod.rs`、`radio.rs::note_active_police`、`police_status.rs::note_active_broadcasts` + `SPEECH_ONSET_SLACK`/`SUPPORT_HARD_CAP`） |
-| 5 | 事实寿命与四个时钟 | **新增基础** | `KnownField` 拆 `first_seen_at` / `last_reported_at` / `last_changed_at` / `revision`；新增 `src/police_status/lifecycle.rs`（字段级 `Rule` 表 + `Freshness` + `format_age`，11 条单测）。**尚未接入 `Intelligence::card`**，下一版接 |
-| 9 | 离线对照 + Windows 验证 | **更新** | lib 测试 376 → **391** 全绿；`cargo check --all-targets` 0 warning；`cargo fmt --check` 通过（本轮 CI 见上游对照 §2026-12-13 v2.3.10） |
+| 5 | 事实寿命与四个时钟 | **新增基础** | `KnownField` 拆 `first_seen_at` / `last_reported_at` / `last_changed_at` / `revision`；新增 `src/police_status/lifecycle.rs`（字段级 `Rule` 表 + `Freshness` + `format_age`，11 条单测）。已接进 `Intelligence::card` 的条目过滤（`lifecycle::view().visible()`），并有卡面级回归测试 |
+| 9 | 离线对照 + Windows 验证 | **更新** | lib 测试 376 → **392** 全绿；`cargo check --all-targets` 0 warning；`cargo fmt --check` 通过（本轮 CI 见上游对照 §2026-12-13 v2.3.10） |

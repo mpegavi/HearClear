@@ -236,8 +236,9 @@ Rust 侧 `src/police_status/scope.rs`：
 - 不知道的 target / stage 一律走 `Rule::NEVER`（不收起、不冒充新鲜）——安全默认。
 - `format_age()` 提供「刚刚 / N 秒前 / N 分钟前 / N 小时前」的文案桶；`age_seconds()`
   的排版取整保持原样不动。
-- 本模块暂以 `#![allow(dead_code)]` 落地（只接单测、未接渲染），下一版接进
-  `Intelligence::card` 后去掉。
+- 已接进 `Intelligence::card` 的条目过滤：`lifecycle::view(...).visible()` 为假的事实
+  不再出现在卡上（方向/瞬时动作/计划阶段各自按窗口退场，身份与案发地永不收起）。
+  回归测试 `a_travel_direction_leaves_the_card_when_its_window_closes`。
 
 **验证**：`cargo test --lib` 391 passed（新增 3 条：实例匹配与幂等续期、65 秒硬上限、
 同值复报不改 revision；另 `lifecycle` 11 条规则/边界/文案单测）；`cargo check --all-targets`

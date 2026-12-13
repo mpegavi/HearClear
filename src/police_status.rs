@@ -2756,6 +2756,16 @@ impl Intelligence {
             .filter(|(key, value)| {
                 (hold || self.pursuit_active || now - value.observed_at < FACT_HISTORY)
                     && support_line_open(key, value, now, support_until)
+                    // 字段级寿命：方向、瞬时动作、计划阶段这类信息过了自己的窗口
+                    // 就不再出现在卡上；身份、案发地永不收起（`Rule::NEVER`）。
+                    && lifecycle::view(
+                        &key.target,
+                        &key.detail,
+                        &value.values,
+                        value.observed_at,
+                        now,
+                    )
+                    .visible()
             })
             .filter_map(|(key, field)| {
                 let mut text = field_text(key, &field.values)?;
@@ -7517,5 +7527,42 @@ mod tests {
         let changed = status.facts.fields[&key].clone();
         assert_eq!(changed.revision, first.revision + 1);
         assert_eq!(changed.last_changed_at, 120.0);
+    }
+
+    #[test]
+    fn a_travel_direction_leaves_the_card_when_its_window_closes() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"location","values":{"place":"北桥","role":"suspect_travel_direction"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let early = status.card(110.0).expect("card while the lead is fresh");
+        assert!(
+            early
+                .fields
+                .iter()
+                .any(|field| field.value.contains("北桥")),
+            "a 10-second-old travel direction is still worth showing: {:?}",
+            early
+                .fields
+                .iter()
+                .map(|field| &field.value)
+                .collect::<Vec<_>>()
+        );
+        let late = status
+            .card(125.0)
+            .expect("card stays up while the pursuit is on");
+        assert!(
+            !late.fields.iter().any(|field| field.value.contains("北桥")),
+            "a 25-second-old travel direction should be gone: {:?}",
+            late.fields
+                .iter()
+                .map(|field| &field.value)
+                .collect::<Vec<_>>()
+        );
     }
 }

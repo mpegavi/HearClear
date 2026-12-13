@@ -16,8 +16,6 @@
 //! 不知道的 target / 子类型一律走 `Rule::NEVER`（不收起、不冒充新鲜），宁可多留
 //! 一条也不要把真信息按错误的寿命删掉——安全默认，见方案 §05.4。
 
-#![allow(dead_code)] // 下一轮接进 `Intelligence::card`；先落规则表与单测
-
 /// 一条事实在「现在」看来处于哪一档。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Freshness {
@@ -40,6 +38,7 @@ impl Freshness {
     }
 
     /// 是否应该用弱化（历史）样式绘制。
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 渲染端会问
     pub fn dimmed(self) -> bool {
         matches!(self, Freshness::Stale | Freshness::Historical)
     }
@@ -216,7 +215,7 @@ fn location_rule(detail: &str, values: &std::collections::BTreeMap<String, Strin
         return Rule::aged(15.0, 45.0);
     }
     // 方向/路线是瞬时的：说「往北走」只在那一刻有意义。
-    if matches!(role, "travel_direction" | "direction" | "lane" | "route") {
+    if role.contains("direction") || matches!(role, "lane" | "route") {
         return Rule::fading(8.0, 15.0, 20.0);
     }
     match role {
@@ -264,6 +263,7 @@ pub fn view(
 ///
 /// 与 `age_seconds`（整卡按 5 秒 / 60 秒取整）分开：那个是排版用的粗粒度，这个
 /// 是文案用的桶，边界按方案 §07.3。
+#[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 渲染端会问
 pub fn format_age(seconds: f64) -> String {
     let seconds = seconds.max(0.0);
     if seconds < 5.0 {
