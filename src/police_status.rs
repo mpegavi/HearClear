@@ -15,7 +15,9 @@ mod parity;
 mod scope;
 mod support;
 
-use crate::{sqlite::Db, Result, DEFAULT_POLICE_IDLE_SECONDS};
+#[cfg(test)]
+use crate::DEFAULT_POLICE_IDLE_SECONDS;
+use crate::{sqlite::Db, Result};
 use serde_json::Value;
 #[cfg(any(windows, test))]
 use std::time::Duration;
@@ -283,7 +285,7 @@ impl CardSpan {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 impl Card {
     #[allow(dead_code)] // 旧 `Card` 兼容路径，批次 5 删除
     pub(crate) fn sections(&self) -> Vec<CardSection<'_>> {
@@ -1229,6 +1231,7 @@ pub struct Status {
     checkpoint: Intelligence,
     checkpoint_at: Option<f64>,
     facts: Intelligence,
+    #[allow(dead_code)] // 只在旧 `card()` 的翻页寿命里读；设置写入仍然保留
     idle_seconds: Option<u8>,
     /// Live wanted stars from the game. `None` means the level could not be read.
     wanted_stars: Option<u8>,
