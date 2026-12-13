@@ -1432,7 +1432,7 @@ mod tests {
             let police = PolicePage::create(parent, module, &initial.subtitle_styles)?;
             let mut police_styles = styles.values()?;
             assert_eq!(entered(police.recent_lines), "6");
-            assert_eq!(entered(police.idle_seconds), "25");
+            assert_eq!(entered(police.idle_seconds), "45");
             set_text(police.recent_lines, "9");
             set_text(police.idle_seconds, "35");
             police.apply(&mut police_styles)?;
