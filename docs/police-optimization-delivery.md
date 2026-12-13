@@ -43,3 +43,32 @@
 - 新增：`assets/police_scope_recipes.json`、`tools/export_scope_recipes.py`、`src/police_status/scope.rs`、`docs/police-hud-requirements.md`、`docs/police-optimization-delivery.md`
 - 修改：`src/police_status.rs`（`CardLine::revision`、生命周期/共同事实）、`src/police_status/metadata.rs`（配方回退）、`src/police_status/composer.rs`、`src/plugin/overlay.rs`（纯文字卡、片段高亮、事件提醒门限）、`docs/upstream-port.md`
 - 未动：配置编号与默认值、`hearclear.json` 格式、既有测试基线
+
+## 六、对照需求 §7～§9 的逐条自查（2026-12-13）
+
+**已照做**
+
+| 要求 | 实现 |
+|---|---|
+| 纯文字、无图标 / 通缉星 / 支援 chip / 徽章框 / 大面积描边 / 呼吸闪烁 | `CardBody` 只有 `Line`，卡面无描边绘制；`stars`/`lost`/`reported` 只参与颜色，不再画星、不再呼吸 |
+| 背景 RGB 18,18,20、不透明度 55% | `draw_card_dim` 里 `surface.fill([0,0,w,bottom],[18,18,20,alpha])`，alpha 取用户颜色的 140/255 |
+| 标题下分隔线 1px | `surface.fill([padding,y,right,y+1],[112,104,94,alpha/2])` |
+| 高度随内容自适应、无自动翻页 | `Card::sections` → `CardLayout::pages`，放不下折叠「还有 N 条」，不再定时翻页 |
+| 无新信息时不自动展开/收缩 | 高度只在内容变化时过渡，`CARD_GROW = 190ms` |
+| 首次出现整卡淡入、新增淡入、修改高亮 600～800ms、重复不播动画 | `card_since` 淡入 + `CardLine::revision` + `CARD_HIGHLIGHT = 700ms` |
+| 高度变化 150～220ms | `CardLayout` 高度 smoothstep 插值 190ms |
+| 亮度分档：刚更新 100%、正常 90~100%、历史 75~85% | `row_fade()`：3s 内 255，3→120s 降到 200（78%） |
+| 重大事件 3~6s、重复不重弹、不清主卡 | `police_alert` 门限 `age < 6`，独立窗口 |
+| 内边距 12 / 区域间距 8 / 行间距 4（1080p） | `CardLayout::measure` 按正文字号等比：`font*4/5`、`font*8/15`、`font*4/15` |
+| 正文 #EEEEEE / 次要 #B0B4BB / 标题按状态 / 部署 #9BBBD0 | `draw_card_dim` 的兜底色（用户改色仍优先） |
+
+**还没照做（已知偏差）**
+
+| 要求 | 现状 | 原因 / 计划 |
+|---|---|---|
+| 圆角 4px | 现在是直角 | `Surface` 只有矩形 `fill`，没有像素级 alpha 遮罩，圆角要给 DIB 加 corner mask，属独立改造 |
+| 标题颜色随警情状态变化 | 已按「目视追捕 / 失去目视」两态给白 / 琥珀，但「明确危险 #EF7777」尚未接 | 需要把 threat=confirmed 的语义带到 `Card` 上 |
+| 未确认信息 #BFC4CC | 仍走正文色 | 与上一条同批做（需要逐字段的确认度着色） |
+| 取消冗余字段名称（标签列） | 仍保留左侧缩进段名列 | §7.2 示例是行内前缀；要改成行内需要改 composer 的模板文案，属文案层改造 |
+| 双人并列两列（§7.4） | 未实现，双人目前按行并列 | `CardSection` 只有单列行，双列要在布局层加两列排版 |
+| 删除事实淡出 | 直接消失 | 需要为消失片段保留一帧快照做淡出 |
