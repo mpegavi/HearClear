@@ -171,7 +171,7 @@ pub const MAX_FONT_SIZE: i32 = 80;
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<i32> = MIN_FONT_SIZE..=MAX_FONT_SIZE;
 pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
 pub const MAX_POLICE_RECENT_LINES: u8 = 12;
-pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 25;
+pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 45;
 pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
 /// 警情卡正文字号的百分比。卡片的所有尺寸都从字号派生，所以一个比例就够。
 pub const DEFAULT_POLICE_CARD_SCALE: u8 = 100;

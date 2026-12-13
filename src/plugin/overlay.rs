@@ -6,9 +6,7 @@ use crate::{
     hotkey::{KeyPress, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
     police_feed::{complete_rows, FeedEntry},
-    police_status::{
-        card_page, card_review_window, elapsed_for_page, CardField, CardFieldKind, CardSubject,
-    },
+    police_status::{card_review_window, CardField, CardFieldKind, CardSubject},
     radio::{Caption, Channel, PoliceCard},
     runtime_status::{HudStatus, Report},
     Channels, LyricsMode, PoliceFeedMode, Result,
@@ -506,10 +504,9 @@ impl CaptionWindow {
                                 surface,
                                 style,
                                 &previous,
-                                elapsed_for_page(page, pages, review_window),
+                                Duration::ZERO,
                                 review_window,
                                 dim,
-                                1.0,
                             );
                         },
                     );
@@ -544,17 +541,8 @@ impl CaptionWindow {
             Duration::ZERO
         };
         let mut pages = self.card_pages;
-        let page = card_page(elapsed, pages, review_window);
-        // 目标跟丢时边框呼吸：1.6 秒一个来回，让「已失去目视」在余光里也能被看见。
-        let lost = card.as_ref().is_some_and(|card| card.lost);
-        let pulse = if lost {
-            let phase = elapsed.as_secs_f32() * std::f32::consts::TAU / 1.6;
-            phase.sin() * 0.5 + 0.5
-        } else {
-            1.0
-        };
-        // 呼吸是逐帧变化的，面板没变也得重画。
-        let changed = card != self.card || page != self.card_page || lost;
+        // 不再按时间自动翻页：卡片始终显示第一页，剩下的折叠成「还有 N 条」。
+        let changed = card != self.card || self.card_page != 0;
         self.render_content(
             panel.filter(|_| card.is_some()),
             font_family,
@@ -565,23 +553,14 @@ impl CaptionWindow {
             },
             |surface, style| {
                 if let Some(card) = &card {
-                    pages = draw_card(surface, style, card, elapsed, review_window, pulse);
+                    pages = draw_card(surface, style, card, elapsed, review_window);
                 }
             },
         );
         self.card = card;
         self.card_pages = pages;
-        // 页号只由「这张卡出现到现在过了多久」决定：换内容时 `card_since`
-        // 已经被重置为 `now`（上面 `content_changed` 分支），于是第一页先显示。
-        // 以前这里会把 `card_since` 倒拨到最后一页的起点，新卡先闪一下末页再
-        // 跳回第一页——现场看着就是「翻页时突然闪一下」。
-        self.card_page = card_page(
-            self.card_since
-                .map(|since| now.saturating_duration_since(since))
-                .unwrap_or(elapsed),
-            pages,
-            review_window,
-        );
+        // 纯文字卡不分页：页号恒为第一页。
+        self.card_page = 0;
     }
 }
 
@@ -2000,48 +1979,16 @@ struct CardRow {
     body: CardBody,
 }
 
-/// 一行正文：普通文字行，或者一排 chip。
+/// 一行正文。纯文字卡：只有文字行，不再画 chip 小方块。
 enum CardBody {
     Line(CardText),
-    Chips(Vec<CardChip>, i32),
 }
 
 impl CardBody {
     fn height(&self) -> i32 {
         match self {
             Self::Line(value) => value.height,
-            Self::Chips(_, height) => *height,
         }
-    }
-}
-
-/// 部署段的一个 chip：单位名与阶段，`已到场` 用红底红框标出来。
-///
-/// 尺寸照上游支援 chip 的比例：文字用次要字号，横向内缩半个字号、
-/// 纵向四分之一，chip 之间三分之一字号，一行最多四枚（上游同样封顶四枚，
-/// 多出来的单位留在下一行）。
-struct CardChip {
-    text: Vec<u16>,
-    arrived: bool,
-    width: i32,
-    pad_x: i32,
-    /// 与前一枚举 chip 的间隔；行首为 0。
-    gap: i32,
-}
-
-/// 部署段一行最多画几枚 chip（上游 `GtaSub.cs:4762` 的 `<= 4`）。
-const CARD_CHIP_LIMIT: usize = 4;
-
-/// chip 的紧急度：已到场 → 在途 → 其余。
-fn chip_rank(text: &str) -> u8 {
-    if text.contains("已到场") {
-        0
-    } else if text.contains("在途") {
-        1
-    } else if text.contains("部署") {
-        2
-    } else {
-        3
     }
 }
 
@@ -2137,14 +2084,6 @@ impl CardLayout {
             } else {
                 content_width
             };
-            if section.chips {
-                let mut produced = chip_rows(surface, index, &section.lines, first_width, age_size);
-                if let Some(row) = produced.first_mut() {
-                    row.label = narrow;
-                }
-                rows.extend(produced);
-                continue;
-            }
             let mut first = true;
             for line in &section.lines {
                 let width = if first && narrow {
@@ -2278,70 +2217,18 @@ impl CardLayout {
     }
 }
 
-/// 把部署段排成若干排 chip，每排是一条 `CardRow`。
-fn chip_rows(
-    surface: &mut Surface,
-    section: usize,
-    lines: &[crate::police_status::CardLine],
-    content_width: i32,
-    age_size: i32,
-) -> Vec<CardRow> {
-    let size = age_size.max(1);
-    let pad_x = (size / 2).max(2);
-    let pad_y = (size / 4).max(1);
-    let gap = (size / 3).max(2);
-    let height = size + 2 * pad_y;
-    let mut rows = Vec::new();
-    let mut current: Vec<CardChip> = Vec::new();
-    let mut used = 0;
-    // 按阶段排：已到场的往前放，在途其次，其余按原序。上游同样按紧急度排序，
-    // 好处是「谁已经在现场」永远落在第一排第一枚。
-    let mut ordered: Vec<&crate::police_status::CardLine> = lines.iter().collect();
-    ordered.sort_by_key(|line| chip_rank(&line.text));
-    for line in ordered.into_iter().take(CARD_CHIP_LIMIT) {
-        let text = encode(&line.text);
-        let width = surface.text_width(&text, size, false) + 2 * pad_x;
-        if !current.is_empty() && used + gap + width > content_width {
-            rows.push(CardRow {
-                section,
-                age: None,
-                label: false,
-                body: CardBody::Chips(std::mem::take(&mut current), height),
-            });
-            used = 0;
-        }
-        let start = if current.is_empty() { 0 } else { used + gap };
-        current.push(CardChip {
-            text,
-            arrived: line.text.contains("已到场"),
-            width,
-            pad_x,
-            gap: start - used,
-        });
-        used = start + width;
-    }
-    if !current.is_empty() {
-        rows.push(CardRow {
-            section,
-            age: None,
-            label: false,
-            body: CardBody::Chips(current, height),
-        });
-    }
-    rows
-}
-
 fn card_height(surface: &mut Surface, style: HudPanel, card: &PoliceCard) -> i32 {
     CardLayout::measure(surface, style, card).height()
 }
 
-/// 行亮度系数：3 秒内满亮，3→45 秒线性压暗到下限 70，
-/// 45 秒以后保持下限。对应上游警报横幅 45 秒过期期内的新旧强调，
-/// 但保留较低底亮以适配本项目更长的保留窗（FACT_HISTORY=90s）。
+/// 行亮度系数：3 秒内满亮，3→120 秒线性压到下限 200（约 78%）。
+///
+/// 纯文字卡不再靠「越旧越淡」暗示紧急度：历史情报只轻微变淡，仍保证可读
+/// （需求要求历史情报保持 75%~85% 亮度），避免旧线索在余光里彻底消失。
 fn row_fade(age: Option<u32>) -> u8 {
     const FADE_START: u32 = 3;
-    const FADE_END: u32 = 45;
-    const FLOOR: u32 = 70;
+    const FADE_END: u32 = 120;
+    const FLOOR: u32 = 200;
     match age {
         Some(age) if age > FADE_START => {
             let span = FADE_END - FADE_START;
@@ -2375,9 +2262,8 @@ fn draw_card(
     card: &PoliceCard,
     elapsed: Duration,
     review_window: Duration,
-    pulse: f32,
 ) -> usize {
-    draw_card_dim(surface, style, card, elapsed, review_window, 255, pulse)
+    draw_card_dim(surface, style, card, elapsed, review_window, 255)
 }
 
 /// 画卡片；`dim` 是整体亮度上限（255 为满亮），退出动画用它整体淡出。
@@ -2385,10 +2271,9 @@ fn draw_card_dim(
     surface: &mut Surface,
     style: HudPanel,
     card: &PoliceCard,
-    elapsed: Duration,
-    review_window: Duration,
+    _elapsed: Duration,
+    _review_window: Duration,
     dim: u8,
-    pulse: f32,
 ) -> usize {
     let [width, height] = surface.size();
     let layout = CardLayout::measure(surface, style, card);
@@ -2396,7 +2281,7 @@ fn draw_card_dim(
     let right = width - padding;
     let bottom = layout.height().min(height);
     let pages = layout.pages(bottom);
-    let page = card_page(elapsed, pages.len(), review_window);
+    let page = 0;
     let body = scale_alpha(style.paint.body.bgra(WHITE, 255), dim);
     let meta = scale_alpha(style.paint.body.bgra(ORIGINAL, 191), dim);
     let title = scale_alpha(style.paint.body.bgra(AMBER, 255), dim);
@@ -2407,9 +2292,9 @@ fn draw_card_dim(
             .bgra(Module::PoliceStatus.default_inks()[0], 232),
         dim,
     );
-    let background_alpha = scale_alpha(style.paint.prefix.bgra(AMBER, 148), dim)[3]
-        .max(scale_alpha(style.paint.body.bgra(WHITE, 148), dim)[3]);
-    surface.fill([0, 0, width, bottom], [31, 25, 21, background_alpha]);
+    let background_alpha = scale_alpha(style.paint.prefix.bgra(AMBER, 140), dim)[3]
+        .max(scale_alpha(style.paint.body.bgra(WHITE, 140), dim)[3]);
+    surface.fill([0, 0, width, bottom], [18, 18, 20, background_alpha]);
 
     let title_end = (padding + layout.heading.height).min(bottom);
     layout.heading.draw(
@@ -2471,45 +2356,17 @@ fn draw_card_dim(
                 [scale_alpha(body, fade), scale_alpha(meta, fade)],
                 layout.gap,
             ),
-            CardBody::Chips(chips, _) => {
-                let size = style.secondary_size.max(1);
-                let mut x = padding + offset;
-                for chip in chips {
-                    x += chip.gap;
-                    let chip_right = (x + chip.width).min(right);
-                    if chip_right <= x {
-                        break;
-                    }
-                    // 已到场：红底红框；在途/部署中：白 6% 底、白 20% 框。
-                    let (fill, edge, ink) = if chip.arrived {
-                        ([18, 74, 168, 34], [60, 214, 219, 150], [118, 120, 233])
-                    } else {
-                        ([255, 255, 255, 15], [255, 255, 255, 51], [200, 200, 200])
-                    };
-                    surface.fill([x, top, chip_right, end], scale_alpha(fill, dim));
-                    let edge = scale_alpha(edge, dim);
-                    surface.fill([x, top, chip_right, top + 1], edge);
-                    surface.fill([x, end - 1, chip_right, end], edge);
-                    surface.fill([x, top, x + 1, end], edge);
-                    surface.fill([chip_right - 1, top, chip_right, end], edge);
-                    surface.text(
-                        &chip.text,
-                        [x + chip.pad_x, top, chip_right - chip.pad_x, end],
-                        size,
-                        false,
-                        LEFT | SINGLE | MIDDLE,
-                        scale_alpha([ink[0], ink[1], ink[2], 255], dim),
-                    );
-                    x = chip_right;
-                }
-            }
         }
         previous = Some(row.section);
         top = end;
     }
     if footer > 0 {
+        // 不自动翻页：高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
+        let shown = layout.rows[pages[page].clone()].len();
+        let total: usize = layout.rows.iter().map(Vec::len).sum();
+        let remaining = total.saturating_sub(shown);
         surface.text(
-            &encode(&format!("{}/{}", page + 1, pages.len())),
+            &encode(&format!("还有 {remaining} 条")),
             [padding, limit + layout.gap, right, bottom - padding],
             style.secondary_size,
             false,
@@ -2517,55 +2374,7 @@ fn draw_card_dim(
             meta,
         );
     }
-    draw_tone_border(surface, card, width, bottom, dim, pulse);
     pages.len()
-}
-
-/// 卡片外框：一圈 2 px 虚线，语义只体现在颜色和亮度上。
-///
-/// 上游 `PoliceChannelOverlay` 的外框按星星数加红、`lost` 时整圈呼吸、
-/// `reported` 用虚线框表示「已通报但没有目视确认」。同一块屏上虚线/实线/无框
-/// 三种混用时，同一张卡在不同时刻看起来像三套样式——这里统一成「每张卡都有
-/// 框、都是同一圈虚线」，强弱只调颜色：
-///
-/// * 有悬赏：红色，1 星 ~94、6 星 ~214，跟丢目标时在 0.55..1 之间呼吸；
-/// * 只是通报、没有悬赏：低亮琥珀；
-/// * 纯目击事实：中性灰，最弱的一档，但框仍然在。
-fn draw_tone_border(
-    surface: &mut Surface,
-    card: &PoliceCard,
-    width: i32,
-    bottom: i32,
-    dim: u8,
-    pulse: f32,
-) {
-    if width < 4 || bottom < 4 {
-        return;
-    }
-    let colour = match card.stars.filter(|level| *level > 0) {
-        Some(stars) => {
-            let level = f32::from(stars.min(6));
-            let alpha = (70.0 + 24.0 * level) * (0.55 + 0.45 * pulse);
-            scale_alpha([40, 40, 190, alpha.clamp(0.0, 255.0) as u8], dim)
-        }
-        None if card.reported => scale_alpha([40, 150, 190, 110], dim),
-        None => scale_alpha([112, 104, 94, 90], dim),
-    };
-    let (dash, step) = (6, 11);
-    let mut x = 0;
-    while x < width {
-        let end = (x + dash).min(width);
-        surface.fill([x, 0, end, 2], colour);
-        surface.fill([x, bottom - 2, end, bottom], colour);
-        x += step;
-    }
-    let mut y = 0;
-    while y < bottom {
-        let end = (y + dash).min(bottom);
-        surface.fill([0, y, 2, end], colour);
-        surface.fill([width - 2, y, width, end], colour);
-        y += step;
-    }
 }
 
 /// Renders the layout editor's sample content with the same painter as the HUD.
@@ -2755,7 +2564,6 @@ fn draw_sample(
                 &card,
                 Duration::ZERO,
                 card_review_window(settings.subtitle_styles.police_idle_seconds()),
-                1.0,
             );
         }
         Module::Lyrics => {

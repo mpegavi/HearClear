@@ -1,5 +1,7 @@
 //! Project verified GameSub radio metadata onto the in-game status card.
 
+#[cfg(any(windows, test))]
+mod composer;
 mod metadata;
 mod support;
 
@@ -145,8 +147,6 @@ pub(crate) struct CardSubject {
 /// 上游没有「警情提醒」这种置顶块，`majorEvent` 是独立于卡片的横幅
 /// （`majorPresence`，`:254`），所以它仍然排在最前。
 enum CardSectionKind<'a> {
-    Alert,
-    Header,
     Scene,
     Suspects,
     Subject(&'a CardSubject),
@@ -199,194 +199,10 @@ impl CardSpan {
     }
 }
 
-/// 把 `颜色 · 型号` 拆成两段，颜色词用强调色。
-///
-/// 单个词（只有型号或只有颜色）时不分段：分不清是颜色还是型号的内容
-/// 标红反而会误导。
-#[cfg(any(windows, test))]
-fn mobility_spans(value: &str) -> Vec<CardSpan> {
-    match value.split_once(" · ") {
-        Some((color, rest)) => vec![
-            CardSpan {
-                text: color.into(),
-                alert: true,
-            },
-            CardSpan::plain(format!(" · {rest}")),
-        ],
-        None => Vec::new(),
-    }
-}
-
 #[cfg(any(windows, test))]
 impl Card {
     pub(crate) fn sections(&self) -> Vec<CardSection<'_>> {
-        use CardFieldKind::*;
-        use CardSectionKind::{Alert, Deployments, Header, Scene, Subject, Unassigned};
-
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for field in &self.fields {
-            let group = match (field.kind, field.subject.as_ref()) {
-                (Event, _) | (Threat, None) => Alert,
-                (Phase | Visual | Search, _) => Header,
-                (Location | Mobility | Tracker, _) => Scene,
-                (PoliceLocation | Support, _) => Deployments,
-                (_, Some(subject)) => Subject(subject),
-                (Appearance | Clothing, None) => Unassigned,
-                _ => CardSectionKind::Suspects,
-            };
-            groups.entry(group).or_default().push(field);
-        }
-        groups
-            .into_iter()
-            .map(|(group, fields)| {
-                let chips = group == Deployments;
-                let label = match group {
-                    Alert => "警情提醒",
-                    Header => "警方行动",
-                    Scene => "现场线索",
-                    Deployments => "警方部署",
-                    CardSectionKind::Suspects => "嫌疑人",
-                    // 嫌疑人姓名折进行首（`嫌疑人 A · …`），不再单占一行标题。
-                    Subject(_) => "",
-                    Unassigned => "未归属特征",
-                };
-                let mut lines: Vec<CardLine> = Vec::new();
-                match group {
-                    // 目标只占一行：把载具并到最新/主位置那行，其余位置各自成行，
-                    // 定位信号单列。这样「位置 + 载具」是一条完整信息，而不是碎行。
-                    Scene => {
-                        let mut mobility: Option<&CardField> = None;
-                        let mut tracker_line: Option<CardLine> = None;
-                        let mut location_lines: Vec<CardLine> = Vec::new();
-                        for field in &fields {
-                            match field.kind {
-                                Mobility if mobility.is_none() => mobility = Some(*field),
-                                Mobility => {}
-                                Location => location_lines.push(CardLine {
-                                    text: field.value.clone(),
-                                    age: field.age,
-                                    spans: Vec::new(),
-                                }),
-                                Tracker => {
-                                    tracker_line = Some(CardLine {
-                                        text: format!("定位 · {}", field.value),
-                                        age: field.age,
-                                        spans: Vec::new(),
-                                    });
-                                }
-                                _ => location_lines.push(CardLine {
-                                    text: field.value.clone(),
-                                    age: field.age,
-                                    spans: Vec::new(),
-                                }),
-                            }
-                        }
-                        if let Some(mob) = mobility {
-                            if !mob.value.trim().is_empty() {
-                                let spans = mobility_spans(&mob.value);
-                                match location_lines.first_mut() {
-                                    Some(first) if !first.text.contains(mob.value.as_str()) => {
-                                        // 载具并到这一行，颜色词单独一段交给渲染端标红。
-                                        let mut merged =
-                                            vec![CardSpan::plain(format!("{} · ", first.text))];
-                                        if spans.is_empty() {
-                                            merged.push(CardSpan::plain(&mob.value));
-                                        } else {
-                                            merged.extend(spans);
-                                        }
-                                        first.text.push_str(" · ");
-                                        first.text.push_str(&mob.value);
-                                        first.spans = merged;
-                                    }
-                                    Some(_) => {}
-                                    None => location_lines.push(CardLine {
-                                        text: mob.value.clone(),
-                                        age: mob.age,
-                                        spans,
-                                    }),
-                                }
-                            }
-                        }
-                        lines.extend(location_lines);
-                        if let Some(tracker) = tracker_line {
-                            lines.push(tracker);
-                        }
-                    }
-                    // 一个嫌疑人一行：外貌（姓名/年龄/身高/外观）与着装全部拼进同
-                    // 一行，多人即多行。时间取该人最新一条（最小 age），表示这份
-                    // 描述最近一次更新距今多久。
-                    Subject(subject) => {
-                        let mut text = String::new();
-                        let mut age: Option<u32> = None;
-                        for field in &fields {
-                            let part = field.value.trim();
-                            if part.is_empty() {
-                                continue;
-                            }
-                            if !text.is_empty() {
-                                text.push_str(" · ");
-                            }
-                            text.push_str(part);
-                            age = match (age, field.age) {
-                                (Some(a), Some(b)) => Some(a.min(b)),
-                                (None, b) => b,
-                                (a, None) => a,
-                            };
-                        }
-                        // 姓名折进行首，整行即「嫌疑人 A · 约30岁 · 高个子 · 上装 · …」。
-                        let text = if text.is_empty() {
-                            subject.label.clone()
-                        } else {
-                            format!("{} · {text}", subject.label)
-                        };
-                        lines.push(CardLine {
-                            text,
-                            age,
-                            spans: Vec::new(),
-                        });
-                    }
-                    _ => {
-                        let mut available = BTreeMap::<_, usize>::new();
-                        for field in fields {
-                            let text = if field.kind == Tracker {
-                                format!("定位 · {}", field.value)
-                            } else {
-                                field.value.clone()
-                            };
-                            // 同一更新时间的几项并成一句，时间用这个时间。
-                            // 这里用 `get` 而不是 `remove`：一条通报可能同时给出搜寻范围、
-                            // 路障、封路三项，取走记录会让第三项找不到前面那句，另起一行。
-                            // 只认 `PoliceLocation`，别的事实各占一行。
-                            let stamp = field.observed_at_us;
-                            let joinable = field.kind == PoliceLocation;
-                            let line = if joinable {
-                                available.get(&stamp).copied()
-                            } else {
-                                None
-                            };
-                            if let Some(index) = line {
-                                lines[index].text.push_str(" / ");
-                                lines[index].text.push_str(&text);
-                            } else {
-                                if joinable {
-                                    available.insert(stamp, lines.len());
-                                }
-                                lines.push(CardLine {
-                                    text,
-                                    age: field.age,
-                                    spans: Vec::new(),
-                                });
-                            }
-                        }
-                    }
-                }
-                CardSection {
-                    label,
-                    lines,
-                    chips,
-                }
-            })
-            .collect()
+        composer::sections(self)
     }
 }
 
@@ -525,18 +341,11 @@ impl Catalog {
             let Some(next) = self.read(id)? else {
                 return Ok(None);
             };
-            // Shared audio can represent multiple rules; use only common facts.
-            let mut remaining = next.facts;
-            result.facts.retain(|fact| {
-                let key = fact_signature(fact);
-                remaining
-                    .iter()
-                    .position(|other| fact_signature(other) == key)
-                    .is_some_and(|index| {
-                        remaining.swap_remove(index);
-                        true
-                    })
-            });
+            // Shared audio can represent multiple rules; keep only what every
+            // alias supports. Mobility/location merge at field level so a
+            // disagreement about the model does not throw away the shared
+            // colour and movement kind (需求 §4.1).
+            result.facts = common_facts(&result.facts, &next.facts);
             if result.terminal != next.terminal {
                 result.terminal = None;
             }
@@ -1024,30 +833,12 @@ fn facts_common_to_all(per_rule: &[Vec<Fact>]) -> Vec<Fact> {
         }
         fact
     };
-    let count = |facts: &[Fact], wanted: &Fact| {
-        facts
-            .iter()
-            .filter(|fact| comparable(fact) == *wanted)
-            .count()
-    };
-    let mut out: Vec<Fact> = Vec::new();
-    let mut handled: Vec<Fact> = Vec::new();
-    for fact in first {
-        let shape = comparable(fact);
-        if handled.contains(&shape) {
-            continue;
-        }
-        handled.push(shape.clone());
-        // 这条事实在每条规则里各出现几次，取最小值：一条给两份、另一条给一份，
-        // 结果就只留一份。
-        let shared = per_rule
-            .iter()
-            .map(|other| count(other, &shape))
-            .min()
-            .unwrap_or(0);
-        for _ in 0..shared {
-            out.push(shape.clone());
-        }
+    // 逐条规则折进去做共识：完全一致的事实按重复计数保留，mobility/location
+    // 还能做字段级合并（需求 §4.2）。
+    let mut out: Vec<Fact> = first.iter().map(comparable).collect();
+    for other in &per_rule[1..] {
+        let stripped: Vec<Fact> = other.iter().map(comparable).collect();
+        out = common_facts(&out, &stripped);
     }
     // 所有规则都读到同一个星级时才写回去。读不到一致的值就只写阶段，
     // 不猜一个数字。这里必须逐条规则收集：只看第一条的话，
@@ -1065,6 +856,94 @@ fn facts_common_to_all(per_rule: &[Vec<Fact>]) -> Vec<Fact> {
     {
         for fact in out.iter_mut().filter(|fact| fact.target == "wantedPhase") {
             fact.values.insert("level".into(), level.to_string());
+        }
+    }
+    out
+}
+
+/// 一条事实「归谁」的键：同一主体、同一时间/确信/来源/观察范围，才允许互相合并。
+fn consensus_scope(fact: &Fact) -> (String, String, String, String, String, String, String) {
+    (
+        fact.target.clone(),
+        fact.operation.clone(),
+        fact.value("subjectId").to_string(),
+        fact.value("timeScope").to_string(),
+        fact.value("evidenceCertainty").to_string(),
+        fact.value("source").to_string(),
+        fact.value("observerScope").to_string(),
+    )
+}
+
+/// 只对 mobility / location 做字段级交集（需求 §4.2 第一版范围）。
+fn merge_common_fact(left: &Fact, right: &Fact) -> Option<Fact> {
+    if left.target != right.target || left.operation != "set" || right.operation != "set" {
+        return None;
+    }
+    if !matches!(left.target.as_str(), "mobility" | "location") {
+        return None;
+    }
+    if consensus_scope(left) != consensus_scope(right) {
+        return None;
+    }
+    if left.target == "location" {
+        if location_role(left.value("role"))? != location_role(right.value("role"))? {
+            return None;
+        }
+        let left_key = place_key(left.value("place"));
+        let right_key = place_key(right.value("place"));
+        if left_key.is_empty() || right_key.is_empty() || left_key != right_key {
+            return None;
+        }
+    }
+    // 只在一边出现的字段一律丢掉：没有第二条候选支持它，就不能写进共识。
+    let mut values = BTreeMap::new();
+    for (name, value) in &left.values {
+        let Some(other) = right.values.get(name) else {
+            continue;
+        };
+        if other == value {
+            values.insert(name.clone(), value.clone());
+        } else if matches!(name.as_str(), "model" | "modelKey") {
+            // 型号冲突：保留共同的颜色与移动方式，不替它选一个型号。
+            continue;
+        } else {
+            return None;
+        }
+    }
+    let merged = Fact {
+        target: left.target.clone(),
+        operation: left.operation.clone(),
+        values,
+    };
+    let key = merged.key()?;
+    field_text(&key, &merged.values)?;
+    Some(merged)
+}
+
+/// 两组事实的共识：先按事实签名逐一配对，再对剩下的 mobility/location 做字段级合并。
+fn common_facts(left: &[Fact], right: &[Fact]) -> Vec<Fact> {
+    let mut available: Vec<Option<&Fact>> = right.iter().map(Some).collect();
+    let mut out = Vec::new();
+    for fact in left {
+        let signature = fact_signature(fact);
+        if let Some(index) = available
+            .iter()
+            .position(|other| other.is_some_and(|item| fact_signature(item) == signature))
+        {
+            available[index] = None;
+            out.push(fact.clone());
+            continue;
+        }
+        if matches!(fact.target.as_str(), "mobility" | "location") {
+            if let Some(index) = available
+                .iter()
+                .position(|other| other.is_some_and(|item| merge_common_fact(fact, item).is_some()))
+            {
+                let other = available[index].take().unwrap();
+                if let Some(merged) = merge_common_fact(fact, other) {
+                    out.push(merged);
+                }
+            }
         }
     }
     out
@@ -1252,11 +1131,31 @@ pub struct Status {
     support_until: BTreeMap<String, f64>,
 }
 
+/// 一次警情的生命周期。
+///
+/// 时间流逝不是结束的理由：只有明确的边界（撤回 / 追捕结束 / 疑似归零）或
+/// 下一轮的第一条有效事实才会切换状态。写成显式状态机，是为了让「卡片一直
+/// 挂着」变成结构上的保证，而不是靠某个 `hold` 布尔量在卡面那层兜住。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Incident {
+    /// 还没听到过任何有效警情。
+    #[default]
+    Idle,
+    /// 正在归并并展示本轮警情。
+    Active,
+    /// 本轮已结束，保留结束摘要，直到下一轮的第一条事实到来。
+    Ended,
+}
+
 #[derive(Clone, Default)]
 struct Intelligence {
     fields: BTreeMap<FieldKey, KnownField>,
     terminal: Option<(&'static str, f64)>,
     updated: Option<f64>,
+    /// 本轮警情的生命周期状态。
+    incident: Incident,
+    /// 本轮警情第一条事实的时刻；只用于「最后通报」这类措辞，不上界面。
+    incident_start: Option<f64>,
     last_contact: Option<f64>,
     pursuit_active: bool,
     /// Once two people, or a split, have been reported, later anonymous facts stay anonymous.
@@ -1470,21 +1369,19 @@ fn support_hold_key(unit: &str, observed_at: f64) -> String {
     format!("{unit}:{}", (observed_at * 1_000_000.0).round() as i64)
 }
 
+/// 支援行是否仍属于本轮警情。
+///
+/// 需求 §5.4：支援单位的最后有效阶段常驻，不因「20 秒无更新」从卡上消失。
+/// 收口只由新状态（到场 / 撤离 / 撤回）或明确的 clear 事实触发，时间不再是
+/// 收口的依据；时间只用来算「最后通报于 N 秒前」。`holds` 保留给字幕续期，
+/// 语义上不再影响可见性。
 fn support_line_open(
-    key: &FieldKey,
-    field: &KnownField,
-    now: f64,
-    holds: &BTreeMap<String, f64>,
+    _key: &FieldKey,
+    _field: &KnownField,
+    _now: f64,
+    _holds: &BTreeMap<String, f64>,
 ) -> bool {
-    if key.target != "deployment" {
-        return true;
-    }
-    let until = field.observed_at + SUPPORT_LIFE;
-    let held = holds
-        .get(&support_hold_key(&key.subject, field.observed_at))
-        .copied()
-        .unwrap_or(until);
-    now <= until.max(held)
+    true
 }
 
 /// Fold full-width characters to their half-width forms.
@@ -1751,10 +1648,8 @@ impl Status {
         self.checkpoint = Intelligence::default();
         self.checkpoint_at = Some(stamp);
         self.facts = Intelligence::default();
-        let idle = self.idle_timeout();
-        let hold = self.stars_hold();
         for (time, report) in &self.reports {
-            self.facts.apply(report, *time, idle, hold);
+            self.facts.apply(report, *time);
         }
         self.last_activity = self.reports.last().map(|(time, _)| (*time, *time));
         true
@@ -1763,10 +1658,6 @@ impl Status {
     #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
     pub fn set_wanted_stars(&mut self, stars: Option<u8>) {
         self.wanted_stars = stars.filter(|level| *level <= 6);
-    }
-
-    fn stars_hold(&self) -> bool {
-        matches!(self.wanted_stars, Some(1..=6))
     }
 
     pub fn observe(
@@ -1814,8 +1705,6 @@ impl Status {
         {
             return;
         }
-        let idle_timeout = self.idle_timeout();
-        let hold = self.stars_hold();
         let index = self.reports.partition_point(|(time, _)| *time <= onset);
         self.reports.insert(index, (onset, report));
         let settled = self
@@ -1823,14 +1712,14 @@ impl Status {
             .partition_point(|(time, _)| now - time >= FACT_HISTORY)
             .max(self.reports.len().saturating_sub(REPORT_LIMIT));
         for (time, report) in self.reports.drain(..settled) {
-            self.checkpoint.apply(&report, time, idle_timeout, hold);
+            self.checkpoint.apply(&report, time);
             self.checkpoint_at = Some(time);
         }
         // Recognition may finish out of order when several units are speaking.
         // Replay bounded recent reports so each field follows the audio timeline.
         self.facts.clone_from(&self.checkpoint);
         for (time, report) in &self.reports {
-            self.facts.apply(report, *time, idle_timeout, hold);
+            self.facts.apply(report, *time);
         }
     }
 
@@ -1873,14 +1762,9 @@ impl Status {
         // 同一主体、同一细节只会被新值覆盖），部署行由 `support_line_open`
         // 按阶段收口，所以留下来的永远是「最后一版」而不是历史全量。
         if let Some(card) = self.facts.ending(now) {
-            // 结束通告留着，除非之后又有新的警频进来——那时玩家要看的已经是
-            // 「听到一句新的」，而不是几分钟前的「各单位撤回」。
-            let superseded = self
-                .last_activity
-                .is_some_and(|(onset, _)| self.facts.terminal.is_some_and(|(_, end)| onset > end));
-            if !superseded {
-                return Some(card);
-            }
+            // 结束通告一直留到下一轮的第一条有效事实（`Intelligence::apply`
+            // 已经在那一刻清掉了 `terminal`）。一句无关播报不会把它洗掉。
+            return Some(card);
         }
         let hold = true;
         self.facts
@@ -1946,21 +1830,24 @@ impl Intelligence {
 
     fn ending(&self, now: f64) -> Option<Card> {
         let (label, time) = self.terminal?;
-        // 结束通告（追捕已结束 / 各单位撤回）同样保留到下一次更新，不再按
-        // `FOLLOWUP_LIFE` 收起：收起之后卡片会空白几分钟，而这段时间里玩家
-        // 最想确认的正是「刚刚是不是结束了」。新的事实进来会清掉 `terminal`
-        // （`apply` 里 `self.terminal = None`），所以这里不必再拿时间兜底。
-        (true).then(|| Card::new(label, Some(age_seconds(now, time))))
+        // 结束通告（追捕已结束 / 各单位撤回）保留到下一轮的第一条事实。
+        (self.incident == Incident::Ended).then(|| Card::new(label, Some(age_seconds(now, time))))
     }
 
-    fn apply(&mut self, report: &Report, onset: f64, idle_timeout: f64, hold: bool) {
-        if !hold
-            && self
-                .updated
-                .is_some_and(|time| onset - time >= self.life(idle_timeout))
-        {
-            *self = Self::default();
-        }
+    /// 开启新一轮之前清场：活动事实、摘要、主体归并状态全部重置。
+    fn reset_incident(&mut self, onset: f64) {
+        self.fields.clear();
+        self.terminal = None;
+        self.updated = None;
+        self.last_contact = None;
+        self.pursuit_active = false;
+        self.several_people = false;
+        self.sole_person = None;
+        self.incident = Incident::Active;
+        self.incident_start = Some(onset);
+    }
+
+    fn apply(&mut self, report: &Report, onset: f64) {
         let terminal = report.terminal.or_else(|| {
             report
                 .facts
@@ -1969,14 +1856,29 @@ impl Intelligence {
                 .then_some("各单位撤回")
         });
         if let Some(label) = terminal {
+            // 结束：清掉活动事实，留下结束摘要。摘要一直显示到下一轮。
             self.fields.clear();
             self.terminal = Some((label, onset));
             self.updated = Some(onset);
+            self.incident = Incident::Ended;
+            self.incident_start = Some(onset);
             self.last_contact = None;
             self.pursuit_active = false;
             self.several_people = false;
             self.sole_person = None;
             return;
+        }
+        if report.facts.is_empty() {
+            return;
+        }
+        // 先留一份快照：若这条播报一条有效事实都落不下（全被作用域/白名单
+        // 过滤掉），就把状态整份还原——一句无关播报不能把上一轮的结束摘要
+        // 或已掌握的情报洗掉（需求 §5.2）。
+        let before = self.clone();
+        // 上一轮已结束，这一条就是新一轮的第一条事实：先清场，绝不继承上一轮
+        // 的无关事实（需求 §5.2「新一轮警情不继承上一轮无关事实」）。
+        if self.incident == Incident::Ended {
+            self.reset_incident(onset);
         }
         if report.facts.iter().any(Fact::starts_pursuit) {
             self.pursuit_active = true;
@@ -1985,8 +1887,10 @@ impl Intelligence {
         if let Some(subject) = self.sole_person.clone() {
             self.bind_anonymous(&subject);
         }
+        let mut touched = false;
         for fact in &report.facts {
             if self.apply_fact(fact, onset, &report.asset_id) {
+                touched = true;
                 self.terminal = None;
                 self.updated = Some(onset);
             }
@@ -2001,9 +1905,16 @@ impl Intelligence {
                 &report.asset_id,
             )
         {
+            touched = true;
             self.terminal = None;
             self.updated = Some(onset);
         }
+        if !touched {
+            *self = before;
+            return;
+        }
+        self.incident = Incident::Active;
+        self.incident_start.get_or_insert(onset);
         // Seeing the person (a visual of a person, or a visual plus on-foot in
         // the same report) is what makes the appearance "known" upstream
         // (`police_ui_metadata.py:524-527`), which lights the heat card's
@@ -2671,10 +2582,9 @@ impl Intelligence {
             .into_iter()
             .chain(visual_loss)
             .max_by(|(_, a), (_, b)| a.observed_at.total_cmp(&b.observed_at))?;
-        if now - loss.observed_at >= FACT_HISTORY
-            || self
-                .last_contact
-                .is_some_and(|time| time > search.observed_at || time > loss.observed_at)
+        if self
+            .last_contact
+            .is_some_and(|time| time > search.observed_at || time > loss.observed_at)
             || self.fields.iter().any(|(key, field)| {
                 key.target == "visual"
                     && field.observed_at >= loss.observed_at
@@ -3666,6 +3576,66 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_vehicle_keeps_the_common_colour_when_the_model_differs() {
+        let one = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","colorKey":"black","colorLabel":"黑色","model":"轿车"}}
+        ]));
+        let two = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","colorKey":"black","colorLabel":"黑色","model":"跑车"}}
+        ]));
+        let facts = facts_common_to_all(&[one.facts, two.facts]);
+        assert_eq!(facts.len(), 1, "conflated into one shared fact");
+        assert_eq!(facts[0].value("mode"), "car");
+        assert_eq!(facts[0].value("colorLabel"), "黑色");
+        assert_eq!(facts[0].value("model"), "", "the model must not be guessed");
+        assert!(facts[0].value("model").is_empty());
+    }
+
+    #[test]
+    fn a_shared_vehicle_with_a_different_kind_is_not_merged() {
+        let one = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","vehicleClass":"轿车","colorKey":"black"}}
+        ]));
+        let two = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","vehicleClass":"摩托","colorKey":"black"}}
+        ]));
+        assert!(facts_common_to_all(&[one.facts, two.facts]).is_empty());
+    }
+
+    #[test]
+    fn two_locations_that_disagree_on_role_or_place_do_not_merge() {
+        let role_a = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","role":"last_seen"}}
+        ]));
+        let role_b = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","role":"police_destination"}}
+        ]));
+        assert!(facts_common_to_all(&[role_a.facts, role_b.facts]).is_empty());
+
+        let place_a = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","role":"last_seen"}}
+        ]));
+        let place_b = reviewed(json!([
+            {"target":"location","values":{"place":"东站","role":"last_seen"}}
+        ]));
+        assert!(facts_common_to_all(&[place_a.facts, place_b.facts]).is_empty());
+    }
+
+    #[test]
+    fn one_sided_fields_are_dropped_from_a_shared_location() {
+        let one = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","role":"last_seen","direction":"North"}}
+        ]));
+        let two = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","role":"last_seen"}}
+        ]));
+        let facts = facts_common_to_all(&[one.facts, two.facts]);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].value("place"), "市中心");
+        assert!(facts[0].value("direction").is_empty());
+    }
+
+    #[test]
     fn a_level_every_rule_agrees_on_is_kept() {
         // 两条规则读到同一个星级，那就是可靠的，要写出来。
         let same_level = json!({
@@ -3902,10 +3872,11 @@ mod tests {
             .any(|field| { field.value == "空中一号 · 返航中" }));
         let card = status.card(144.0).unwrap();
         assert!(card.fields.iter().any(|field| field.value == "北桥"));
+        // 支援行常驻：24 秒之后仍在，只由新阶段更新（需求 §5.4）。
         assert!(card
             .fields
             .iter()
-            .all(|field| field.value != "空中一号 · 返航中"));
+            .any(|field| field.value == "空中一号 · 返航中"));
 
         // 星级还在（level 3）就一直保留，不按无更新寿命收起，直到星级消失。
         assert!(status.card(145.0).is_some());
@@ -4040,10 +4011,10 @@ mod tests {
                 .iter()
                 .map(|section| section.label)
                 .collect::<Vec<_>>(),
-            ["现场线索", "嫌疑人", "", "", "警方部署"]
+            ["", "", "", "", ""]
         );
-        assert!(sections[2].lines[0].text.starts_with("嫌疑人 A · "));
-        assert!(sections[3].lines[0].text.starts_with("嫌疑人 B · "));
+        assert_eq!(sections[2].lines[0].text, "嫌疑人 A");
+        assert_eq!(sections[3].lines[0].text, "嫌疑人 B");
         assert!(sections[2]
             .lines
             .iter()
@@ -4131,19 +4102,12 @@ mod tests {
         );
         let card = status.card(12.0).unwrap();
         let sections = card.sections();
-        let chips: Vec<bool> = sections.iter().map(|section| section.chips).collect();
-        assert_eq!(chips.iter().filter(|chip| **chip).count(), 1);
-        let deployment = sections
-            .iter()
-            .find(|section| section.chips)
-            .expect("部署段应该存在");
-        assert_eq!(deployment.label, "警方部署");
-        assert_eq!(deployment.lines.len(), 2);
-        // 「已到场」是渲染端标红底判据，改文案要一起改 `chip_rank`。
-        assert!(deployment
-            .lines
-            .iter()
-            .any(|line| line.text.contains("已到场")));
+        // 纯文字卡：任何段都不再画 chip 小方块。
+        assert!(sections.iter().all(|section| !section.chips));
+        let deployment = sections.last().expect("部署段应该存在");
+        assert_eq!(deployment.lines.len(), 1);
+        let text = &deployment.lines[0].text;
+        assert!(text.contains("已到场") && text.contains("在途"), "{text}");
     }
 
     #[test]
@@ -4180,17 +4144,8 @@ mod tests {
             .iter()
             .map(|section| section.label)
             .collect();
-        assert_eq!(
-            labels,
-            [
-                "警情提醒",
-                "警方行动",
-                "现场线索",
-                "嫌疑人",
-                "警方部署",
-                "未归属特征"
-            ]
-        );
+        // 结构化组合层不再画区段名称：四个区段各自以事实短语开头。
+        assert_eq!(labels, ["", "", "", ""]);
     }
 
     #[test]
@@ -4225,33 +4180,31 @@ mod tests {
                 .map(|line| line.text.clone())
                 .collect::<Vec<_>>()
         };
-        // 目标合成一行：主位置 + 载具。
-        assert_eq!(values(&sections[0]), ["疑似地点 · 东站 · 蓝色 · 轿车"]);
-        // 载具颜色单独一段，渲染端才好标红；拼起来必须还是整行文字。
+        // 位置与载具合成一行；颜色段单独成段供渲染端标红，拼起来等于整行文字。
+        assert_eq!(values(&sections[0]), ["疑似地点 · 东站 · 蓝色轿车"]);
         let spans = &sections[0].lines[0].spans;
         assert_eq!(
             spans
                 .iter()
                 .map(|span| span.text.as_str())
                 .collect::<String>(),
-            "疑似地点 · 东站 · 蓝色 · 轿车"
+            "疑似地点 · 东站 · 蓝色轿车"
         );
         assert_eq!(spans.len(), 3);
         assert!(spans[1].alert && spans[1].text == "蓝色");
         assert!(!spans[0].alert && !spans[2].alert);
-        // 一人一行：姓名折进行首，外貌 + 着装并成一行。
+        // 多人时每人一段：姓名一行，外貌与衣着各自成句。
         assert_eq!(
             values(&sections[1]),
-            ["嫌疑人 A · 约 30 岁 · 高个子 · 上装 · 灰色 · 夹克"]
+            ["嫌疑人 A", "约 30 岁，高个子", "灰色夹克"]
         );
-        assert_eq!(values(&sections[2]), ["嫌疑人 B · 戴眼镜 · 下装 · 长裤"]);
-        // 部署在最后一段，与上游 `appearanceBlock` 之后的部署行同序。
+        assert_eq!(values(&sections[2]), ["嫌疑人 B", "戴眼镜", "长裤"]);
+        // 部署在最后一段；同一通报的部署点连成一行，支援单位并成一句。
         assert_eq!(
             values(&sections[3]),
             [
                 "警方搜寻范围 · 港区 / 封路地点 · 西桥",
-                "地面二组 · 已到场",
-                "空中一号 · 在途",
+                "地面二组已到场、空中一号在途",
             ]
         );
     }
@@ -4311,18 +4264,21 @@ mod tests {
         assert!(sections.iter().all(|section| section.label != "未归属特征"));
         let person = sections
             .iter()
-            .find(|section| {
-                section.lines.len() == 1 && section.lines[0].text.starts_with("嫌疑人 A · ")
-            })
+            .find(|section| section.lines.iter().any(|line| line.text.contains("杰森")))
             .expect("the named person line");
-        // 一人一行：外貌与着装并入同一行，时间取该人最新一条（5 秒前）。
-        let merged = &person.lines[0];
-        assert!(merged.text.contains("杰森"));
-        assert!(merged.text.contains("身份已确认"));
-        assert!(merged.text.contains("高个子"));
-        assert!(merged.text.contains("白衬衫"));
-        assert!(merged.text.contains("黑帽"));
-        assert_eq!(merged.age, Some(5));
+        // 单人不再画「嫌疑人 A」表头；外貌与衣着各自成句，但都归到这个人。
+        let joined = person
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(joined.contains("杰森"));
+        assert!(joined.contains("身份已确认"));
+        assert!(joined.contains("高个子"));
+        assert!(joined.contains("白衬衫"));
+        assert!(joined.contains("黑帽"));
+        assert!(person.lines.iter().all(|line| line.text != "嫌疑人 A"));
     }
 
     #[test]
@@ -6326,12 +6282,7 @@ mod tests {
         );
         let person = sections
             .iter()
-            .find(|section| {
-                section
-                    .lines
-                    .iter()
-                    .any(|line| line.text.starts_with("嫌疑人 A · "))
-            })
+            .find(|section| section.lines.iter().any(|line| line.text.contains("杰森")))
             .expect("named person line");
         assert!(person.lines.iter().any(|line| line.text.contains("杰森")));
         assert!(person.lines.iter().any(|line| line.text.contains("短发")));
@@ -6357,19 +6308,20 @@ mod tests {
             .into_iter()
             .map(|section| (section.label.to_string(), section.lines))
             .collect();
-        let unassigned = labels
-            .iter()
-            .find(|(label, _)| label == "未归属特征")
-            .unwrap();
+        let unassigned = labels.last().expect("未归属特征段");
         assert!(unassigned.1.iter().any(|line| line.text.contains("夹克")));
-        // 嫌疑人 A 那一行不应吞掉属于未归属的夹克。
-        let person_a: Vec<_> = labels
+        // 两个已命名的人各自一段，都不应吞掉属于未归属的夹克。
+        let named: Vec<_> = labels
             .iter()
+            .filter(|(_, lines)| {
+                lines
+                    .first()
+                    .is_some_and(|line| line.text.starts_with("嫌疑人 "))
+            })
             .flat_map(|(_, lines)| lines.iter())
-            .filter(|line| line.text.starts_with("嫌疑人 A · "))
             .collect();
-        assert!(!person_a.is_empty(), "the named person line");
-        assert!(person_a.iter().all(|line| !line.text.contains("夹克")));
+        assert!(!named.is_empty(), "the named person lines");
+        assert!(named.iter().all(|line| !line.text.contains("夹克")));
     }
 
     #[test]
@@ -6399,17 +6351,22 @@ mod tests {
         );
         let card = status.card(14.0).unwrap();
         let sections = card.sections();
-        assert!(sections.iter().any(|section| {
-            section
-                .lines
-                .iter()
-                .any(|line| line.text.starts_with("嫌疑人 A · ") && line.text.contains("夹克"))
-        }));
-        assert!(sections.iter().any(|section| {
-            section.label == "未归属特征"
-                && section.lines.iter().any(|line| line.text.contains("长裤"))
-                && section.lines.iter().all(|line| !line.text.contains("夹克"))
-        }));
+        // 嫌疑人 A 那一段吞下夹克（只有一个人时不再画「嫌疑人 A」表头）。
+        let person_a = sections
+            .iter()
+            .find(|section| section.lines.iter().any(|line| line.text.contains("短发")))
+            .expect("person A section");
+        assert!(person_a.lines.iter().any(|line| line.text.contains("夹克")));
+        // 分散之后到达的长裤属于「未归属」，单独成段，且不混进 A。
+        let unassigned = sections.last().expect("unassigned section");
+        assert!(unassigned
+            .lines
+            .iter()
+            .any(|line| line.text.contains("长裤")));
+        assert!(unassigned
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("夹克")));
     }
 
     #[test]
@@ -6426,16 +6383,14 @@ mod tests {
         let card = status.card(12.0).unwrap();
         let sections = card.sections();
         assert!(sections.iter().all(|section| section.label != "警情提醒"));
-        assert!(sections.iter().any(|section| {
-            section
-                .lines
-                .iter()
-                .any(|line| line.text.starts_with("嫌疑人 A · ") && line.text.contains("持械"))
-        }));
+        assert!(sections
+            .iter()
+            .flat_map(|section| section.lines.iter())
+            .any(|line| line.text.contains("持械")));
     }
 
     #[test]
-    fn support_leaves_on_its_own_and_a_visible_subtitle_holds_it() {
+    fn a_support_row_stays_until_a_new_stage_replaces_it() {
         let mut status = Status::default();
         let mut report = reviewed(json!([
             {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
@@ -6463,11 +6418,29 @@ mod tests {
         assert!(shows(&status, 29.0, "南门"));
         assert!(!shows(&status, 29.0, "旧码头"));
         assert!(!shows(&status, 29.0, "东站"));
-        assert!(!shows(&status, 31.0, "空中一号"));
-        assert!(shows(&status, 31.0, "夹克"));
-        status.note_visible_audio(&["air".into()], 30.0);
+        // 支援行常驻：20 秒、5 分钟之后都还在，只是时间列更旧（需求 §5.4）。
+        assert!(shows(&status, 31.0, "空中一号"));
         assert!(shows(&status, 34.0, "空中一号"));
-        assert!(!shows(&status, 36.0, "空中一号"));
+        assert!(shows(&status, 300.0, "空中一号"));
+        // 收到新阶段才更新那一行。
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"空中一号","stage":"on_scene"}}
+            ])),
+            301.0,
+            301.0,
+        );
+        assert!(shows(&status, 302.0, "空中一号 · 已到场"));
+        // 明确撤回才把它从活动部署里移除。
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"空中一号","stage":"withdrawn"}}
+            ])),
+            303.0,
+            303.0,
+        );
+        assert!(!shows(&status, 304.0, "空中一号 · 已到场"));
+        assert!(shows(&status, 304.0, "空中一号 · 已撤离"));
     }
 
     #[test]
@@ -6905,7 +6878,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_audio_does_not_extend_pursuit_or_reopen_a_completed_card() -> Result<()> {
+    fn generic_audio_does_not_extend_pursuit_or_clear_a_completed_card() -> Result<()> {
         let mut status = Status::default();
         status.observe(None, "unknown-report", 1.0, 1.2, || unreachable!())?;
         assert_eq!(status.card(1.2).unwrap().heading, "收到警频通报");
@@ -6941,7 +6914,8 @@ mod tests {
         assert_eq!(status.card(33.2).unwrap().heading, "各单位撤回");
         status.observe(None, "another-report", 34.0, 34.2, || unreachable!())?;
         status.observe(None, "delayed-old-report", 27.0, 35.0, || unreachable!())?;
-        assert_eq!(status.card(36.0).unwrap().heading, "收到警频通报");
+        // 一句没有有效事实的播报不会把结束摘要洗掉（需求 §5.2）。
+        assert_eq!(status.card(36.0).unwrap().heading, "各单位撤回");
         Ok(())
     }
 
