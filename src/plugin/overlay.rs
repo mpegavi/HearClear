@@ -2067,9 +2067,10 @@ impl CardLayout {
     fn measure(surface: &mut Surface, style: HudPanel, card: &PoliceCard) -> Self {
         let width = surface.size()[0];
         let font = style.font_size;
-        let padding = (font / 2).max(6).min((width / 8).max(1));
-        let gap = (font / 4).max(3);
-        let line_gap = (gap / 2).max(2);
+        // 需求 §7.6：1080p 下内边距 12、区域间距 8、行间距 4，随正文字号等比缩放。
+        let padding = (font * 4 / 5).max(6).min((width / 6).max(1));
+        let gap = (font * 8 / 15).max(4);
+        let line_gap = (font * 4 / 15).max(2);
         let content_width = (width - 2 * padding).max(1);
         // 段名字号用「前缀字号」，只按卡片宽度收一收，免得撑破缩进列。
         let label_size = style.prefix_size.min((content_width / 2).max(1));
@@ -2346,16 +2347,21 @@ fn draw_card_dim(
     let bottom = layout.height().min(height);
     let pages = layout.pages(bottom);
     let page = 0;
-    let body = scale_alpha(style.paint.body.bgra(WHITE, 255), dim);
-    let meta = scale_alpha(style.paint.body.bgra(ORIGINAL, 191), dim);
-    let title = scale_alpha(style.paint.body.bgra(AMBER, 255), dim);
-    let prefix = scale_alpha(
-        style
-            .paint
-            .prefix
-            .bgra(Module::PoliceStatus.default_inks()[0], 232),
-        dim,
-    );
+    // 需求 §7.6 的配色只作为「用户没改过颜色」时的兜底：
+    // 正文 #EEEEEE、次要 #B0B4BB、标题按状态（目视追捕 #FFFFFF / 失去目视 #E8B66A）、
+    // 段名与部署 #9BBBD0。用户在外观页改过的颜色仍然优先。
+    const INK_BODY: [u8; 3] = [0xEE, 0xEE, 0xEE];
+    const INK_SECONDARY: [u8; 3] = [0xB0, 0xB4, 0xBB];
+    const INK_DEPLOY: [u8; 3] = [0x9B, 0xBB, 0xD0];
+    let title_ink: [u8; 3] = if card.lost {
+        [0xE8, 0xB6, 0x6A]
+    } else {
+        [0xFF, 0xFF, 0xFF]
+    };
+    let body = scale_alpha(style.paint.body.bgra(INK_BODY, 255), dim);
+    let meta = scale_alpha(style.paint.body.bgra(INK_SECONDARY, 191), dim);
+    let title = scale_alpha(style.paint.body.bgra(title_ink, 255), dim);
+    let prefix = scale_alpha(style.paint.prefix.bgra(INK_DEPLOY, 232), dim);
     let background_alpha = scale_alpha(style.paint.prefix.bgra(AMBER, 140), dim)[3]
         .max(scale_alpha(style.paint.body.bgra(WHITE, 140), dim)[3]);
     surface.fill([0, 0, width, bottom], [18, 18, 20, background_alpha]);
