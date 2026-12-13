@@ -141,6 +141,119 @@ impl View {
 ///
 /// 只读 `values` 里渲染层本来就要用的键（`state` / `stage` / `role` /
 /// `certainty` 等），不引入新数据。
+/// 一条来自 `police_lifecycle.json` 的覆盖项：命中 target（+可选 detail）就用它
+/// 替代内置规则表。方案 §05 要求「内置默认表 + 可选 JSON 覆盖」，且覆盖坏掉时
+/// 安全回退到默认值，所以这里只在解析成功时写入。
+#[derive(Clone, Debug, PartialEq)]
+struct Override {
+    target: String,
+    detail: Option<String>,
+    rule: Rule,
+}
+
+static OVERRIDES: std::sync::Mutex<Vec<Override>> = std::sync::Mutex::new(Vec::new());
+
+fn overrides() -> std::sync::MutexGuard<'static, Vec<Override>> {
+    match OVERRIDES.lock() {
+        Ok(guard) => guard,
+        // 锁中毒时沿用已装载的内容，绝不让渲染线程 panic。
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))] // Windows 启动时装载覆盖
+fn finite_seconds(value: &serde_json::Value) -> Option<f64> {
+    value.as_f64().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// 校验一条覆盖项：`fresh <= stale <= hide`（存在时），时间必须是非负有限数。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn checked_rule(entry: &serde_json::Value) -> Result<Rule, String> {
+    let fresh = entry
+        .get("fresh")
+        .and_then(finite_seconds)
+        .ok_or_else(|| "fresh 缺失或不是非负有限数".to_string())?;
+    let stale = match entry.get("stale") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            Some(finite_seconds(value).ok_or_else(|| "stale 不是非负有限数".to_string())?)
+        }
+    };
+    let hide = match entry.get("hide") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            Some(finite_seconds(value).ok_or_else(|| "hide 不是非负有限数".to_string())?)
+        }
+    };
+    if let Some(stale) = stale {
+        if fresh > stale {
+            return Err(format!("fresh {fresh} 大于 stale {stale}"));
+        }
+    }
+    if let Some(hide) = hide {
+        let floor = stale.unwrap_or(fresh);
+        if floor > hide {
+            return Err(format!("stale/fresh {floor} 大于 hide {hide}"));
+        }
+    }
+    Ok(Rule {
+        fresh,
+        stale,
+        historical: stale,
+        hide,
+    })
+}
+
+/// 用一份 JSON 覆盖内置规则表，返回生效的条目数。
+///
+/// 形如 `{"rules":[{"target":"location","detail":"known","fresh":30,"stale":60,"hide":120}]}`；
+/// 单条不合格只跳过这一条并记录告警，其余照常生效。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn set_overrides(json: &str) -> Result<usize, String> {
+    let document: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| format!("不是合法 JSON：{error}"))?;
+    let entries = document
+        .get("rules")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "缺少 rules 数组".to_string())?;
+    let mut loaded = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let target = match entry.get("target").and_then(serde_json::Value::as_str) {
+            Some(target) if !target.is_empty() => target.to_owned(),
+            _ => {
+                eprintln!("police_lifecycle.json 第 {index} 条缺少 target，跳过");
+                continue;
+            }
+        };
+        let detail = entry
+            .get("detail")
+            .and_then(serde_json::Value::as_str)
+            .filter(|detail| !detail.is_empty())
+            .map(str::to_owned);
+        match checked_rule(entry) {
+            Ok(rule) => loaded.push(Override {
+                target,
+                detail,
+                rule,
+            }),
+            Err(reason) => eprintln!("police_lifecycle.json 第 {index} 条无效（{reason}），跳过"),
+        }
+    }
+    let count = loaded.len();
+    *overrides() = loaded;
+    Ok(count)
+}
+
+/// 从配置文件装载覆盖表；文件不存在就保持内置默认。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn load(path: &std::path::Path) -> Result<usize, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => set_overrides(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(format!("读取 {} 失败：{error}", path.display())),
+    }
+}
+
 pub fn rule(
     target: &str,
     detail: &str,
@@ -148,6 +261,19 @@ pub fn rule(
 ) -> Rule {
     let value = |name: &str| values.get(name).map(String::as_str).unwrap_or("");
     let state = value("state");
+    if let Some(rule) = overrides()
+        .iter()
+        .find(|entry| {
+            entry.target == target
+                && match &entry.detail {
+                    None => true,
+                    Some(want) => want == detail,
+                }
+        })
+        .map(|entry| entry.rule)
+    {
+        return rule;
+    }
     match target {
         // 通缉阶段的总体状态：追捕中一直在动，失去目视是「最近的旧闻」。
         "wantedPhase" => match state {
@@ -259,24 +385,40 @@ pub fn view(
     }
 }
 
-/// 把「多少秒前」格式化成上游那种时间桶：刚刚 / N 秒前 / N 分钟前 / N 小时前。
-///
-/// 与 `age_seconds`（整卡按 5 秒 / 60 秒取整）分开：那个是排版用的粗粒度，这个
-/// 是文案用的桶，边界按方案 §07.3。
-/// 现在卡片不再给每条事实显示秒数（需求 §8.2），这个格式化只留给测试与将来的
-/// 时间标记文案，故只在测试构建里编译。
-#[cfg(test)]
+/// 方案 §07.3 的时间桶：0–4.999「刚刚」；5–29.999 每 5 秒向下取整；
+/// 30–59.999 每 10 秒；60–299.999 每 20 秒（`1分20秒前`）；300 秒以上按整分钟，
+/// 一小时以上按整小时。负数按 0 处理（调用方保证时间有效，未知则不调用）。
+/// 现在卡片只在「位置 / 支援 / 追踪」这类有独立时效意义的行上显示它（§07.2）。
+#[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 渲染端会调
 pub fn format_age(seconds: f64) -> String {
-    let seconds = seconds.max(0.0);
-    if seconds < 5.0 {
-        "刚刚".to_string()
-    } else if seconds < 60.0 {
-        format!("{}秒前", seconds.floor() as u64)
-    } else if seconds < 3600.0 {
-        format!("{}分钟前", (seconds / 60.0).floor() as u64)
+    let seconds = if seconds.is_finite() {
+        seconds.max(0.0)
     } else {
-        format!("{}小时前", (seconds / 3600.0).floor() as u64)
+        0.0
+    };
+    if seconds < 5.0 {
+        return "刚刚".to_string();
     }
+    if seconds < 30.0 {
+        return format!("{}秒前", (seconds / 5.0).floor() as i64 * 5);
+    }
+    if seconds < 60.0 {
+        return format!("{}秒前", (seconds / 10.0).floor() as i64 * 10);
+    }
+    if seconds < 300.0 {
+        let bucket = (seconds / 20.0).floor() as i64 * 20;
+        let minutes = bucket / 60;
+        let rest = bucket % 60;
+        return if rest == 0 {
+            format!("{minutes}分钟前")
+        } else {
+            format!("{minutes}分{rest}秒前")
+        };
+    }
+    if seconds < 3600.0 {
+        return format!("{}分钟前", (seconds / 60.0).floor() as i64);
+    }
+    format!("{}小时前", (seconds / 3600.0).floor() as i64)
 }
 
 #[cfg(test)]
@@ -289,6 +431,40 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
             .collect()
+    }
+
+    /// 覆盖项必须真的改到 `rule()`，而且只改命中的 target/detail。
+    #[test]
+    fn a_lifecycle_override_replaces_only_the_entry_it_names() {
+        let json = r#"{"rules":[
+            {"target":"location","detail":"known","fresh":10,"stale":20,"hide":40},
+            {"target":"tracker","fresh":5,"hide":9}
+        ]}"#;
+        assert_eq!(set_overrides(json).unwrap(), 2);
+        let known = values(&[("role", "known")]);
+        assert_eq!(rule("location", "known", &known).hide, Some(40.0));
+        assert_eq!(rule("location", "historical", &known).hide, None);
+        assert_eq!(rule("tracker", "", &known).hide, Some(9.0));
+        // 清空后回到内置表。
+        assert_eq!(set_overrides("{}").unwrap_err().contains("rules"), true);
+        set_overrides(r#"{"rules":[]}"#).unwrap();
+        assert!(rule("location", "known", &known).hide.is_none());
+    }
+
+    /// 坏的条目（缺 fresh、fresh > stale、负数）整条跳过，好的照常生效。
+    #[test]
+    fn malformed_override_entries_are_skipped_one_by_one() {
+        let json = r#"{"rules":[
+            {"target":"visual","fresh":40,"stale":10},
+            {"target":"visual","fresh":-1},
+            {"detail":"known","fresh":3},
+            {"target":"search","fresh":12,"stale":30,"hide":60}
+        ]}"#;
+        assert_eq!(set_overrides(json).unwrap(), 1);
+        let empty = values(&[]);
+        assert_eq!(rule("search", "", &empty).hide, Some(60.0));
+        assert_eq!(rule("visual", "", &empty).hide, None);
+        set_overrides(r#"{"rules":[]}"#).unwrap();
     }
 
     #[test]
@@ -376,11 +552,18 @@ mod tests {
 
     #[test]
     fn ages_read_in_human_buckets() {
+        // §07.3：0–4.999 刚刚；5–29.999 每 5 秒；30–59.999 每 10 秒；
+        // 60–299.999 每 20 秒；300 以上整分钟；一小时以上整小时。
         assert_eq!(format_age(0.0), "刚刚");
         assert_eq!(format_age(4.9), "刚刚");
         assert_eq!(format_age(5.0), "5秒前");
-        assert_eq!(format_age(59.9), "59秒前");
+        assert_eq!(format_age(29.9), "25秒前");
+        assert_eq!(format_age(30.0), "30秒前");
+        assert_eq!(format_age(59.9), "50秒前");
         assert_eq!(format_age(60.0), "1分钟前");
+        assert_eq!(format_age(80.0), "1分20秒前");
+        assert_eq!(format_age(299.0), "4分40秒前");
+        assert_eq!(format_age(300.0), "5分钟前");
         assert_eq!(format_age(3_599.0), "59分钟前");
         assert_eq!(format_age(3_600.0), "1小时前");
         assert_eq!(format_age(-3.0), "刚刚");

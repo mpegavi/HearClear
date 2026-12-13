@@ -1770,13 +1770,9 @@ fn police_label(speaker: &str) -> (&str, [u8; 3]) {
     }
 }
 
+/// 方案 §07.3 的时间桶（刚刚 / N 秒前 / N分M秒前 / N 分钟前 / N 小时前）。
 fn age_label(seconds: u32) -> String {
-    match seconds {
-        0 => "刚刚".into(),
-        1..=59 => format!("{seconds} 秒前"),
-        60..=5999 => format!("{} 分钟前", seconds / 60),
-        _ => "99 分钟以上".into(),
-    }
+    crate::police_status::lifecycle::format_age(f64::from(seconds))
 }
 
 struct CardText {
@@ -2152,9 +2148,21 @@ impl CardLayout {
         // 段名字号用「前缀字号」，只按卡片宽度收一收，免得撑破缩进列。
         let label_size = style.prefix_size.min((content_width / 2).max(1));
         let age_size = style.secondary_size;
-        // 需求 §8.2：不再给每条事实显示「7 分钟前」这种持续递增的年龄，
-        // 时间语义交给「早前位置 / 最后目击」这类文字标记，所以年龄列宽恒为 0。
-        let age_column = |_minimum: i32| 0;
+        // 方案 §07.2：只有「位置 / 支援 / 追踪」这类有独立时效意义的行显示时间，
+        // 静态人物、衣着、载具颜色与型号不逐行显示。列宽按最长标签预留，大小
+        // 变化不会让正文重排（§07.3）。
+        let sections = card.sections();
+        let timed = card.heading_age.is_some()
+            || sections.iter().any(|section| {
+                section.shows_time && section.lines.iter().any(|line| line.age.is_some())
+            });
+        let age_column = move |minimum: i32| {
+            if timed {
+                minimum.max(age_size * 5).min((content_width / 3).max(1))
+            } else {
+                0
+            }
+        };
         // 标题跟着 `heading_size` 走（没填时由正文字号推出），不再自己封顶：
         // 放不下就折行，字号是用户说了算。
         let title_size = style.heading_size.min(content_width.max(font)).max(1);
@@ -2166,7 +2174,7 @@ impl CardLayout {
         let heading = CardText::measure(
             surface,
             title,
-            None,
+            card.heading_age,
             content_width,
             [title_size, age_size],
             true,
@@ -2185,7 +2193,6 @@ impl CardLayout {
         // 段名不再单占一行：先量出最宽的段名，留一条缩进列，段名画在每段
         // 第一行的左侧，正文从列后开始折行。这样每段省下一整行，页面上能多
         // 放一条事实，而「哪个字段属于哪一段」仍然一眼可读。
-        let sections = card.sections();
         let mut labels = Vec::new();
         let mut widest = 0;
         for section in &sections {
@@ -2221,11 +2228,12 @@ impl CardLayout {
                     content_width
                 };
                 let mark = first && narrow;
+                let time = if section.shows_time { line.age } else { None };
                 if !line.spans.is_empty() {
                     if let Some(value) = CardText::measure_spans(
                         surface,
                         &line.spans,
-                        None,
+                        time,
                         width,
                         [font, age_size],
                         age_column(font * 6),
@@ -2244,7 +2252,7 @@ impl CardLayout {
                 let fragments = CardText::measure_rows(
                     surface,
                     &line.text,
-                    None,
+                    time,
                     width,
                     [font, age_size],
                     age_column(font * 6),

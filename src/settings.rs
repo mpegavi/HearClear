@@ -176,6 +176,10 @@ pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
 /// 警情卡正文字号的百分比。卡片的所有尺寸都从字号派生，所以一个比例就够。
 pub const DEFAULT_POLICE_CARD_SCALE: u8 = 100;
 pub const POLICE_CARD_SCALE_RANGE: std::ops::RangeInclusive<u8> = 30..=250;
+/// 警情卡宽度（1080p 设计基准的像素）。方案 §06.2 默认 320，可配 260–420，
+/// 同一设置下固定；一旦用户在布局里固定了模块尺寸，以用户固定值为准。
+pub const DEFAULT_POLICE_CARD_WIDTH: u16 = 320;
+pub const POLICE_CARD_WIDTH_RANGE: std::ops::RangeInclusive<u16> = 260..=420;
 /// 警频字幕默认前移（毫秒）。识别有半拍延迟，前移锚点把它抵消。
 pub const DEFAULT_POLICE_OFFSET_MS: i32 = 1200;
 
@@ -375,6 +379,13 @@ pub struct SubtitleStyles {
     /// 没给警情卡单独设正文字号时才生效；设了绝对字号就以它为准。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_card_scale: Option<u8>,
+    /// 警情卡宽度（1080p 基准像素，260–420，默认 320）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub police_card_width: Option<u16>,
+    /// 可选的报警情寿命覆盖文件（`police_lifecycle.json`），相对配置目录。
+    /// 读不出来或条目非法时逐条跳过并告警，不影响启动。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub police_lifecycle: Option<String>,
 }
 
 impl Default for SubtitleStyles {
@@ -399,6 +410,8 @@ impl Default for SubtitleStyles {
             police_recent_lines: None,
             police_idle_seconds: None,
             police_card_scale: None,
+            police_card_width: None,
+            police_lifecycle: None,
         }
     }
 }
@@ -417,6 +430,18 @@ impl SubtitleStyles {
     /// 警情卡正文字号百分比，`100` 表示和现在一样大。
     pub fn police_card_scale(&self) -> u8 {
         self.police_card_scale.unwrap_or(DEFAULT_POLICE_CARD_SCALE)
+    }
+
+    /// 警情卡宽度（1080p 基准像素）。
+    pub fn police_card_width(&self) -> u16 {
+        self.police_card_width.unwrap_or(DEFAULT_POLICE_CARD_WIDTH)
+    }
+
+    /// 可选的寿命覆盖文件名（相对配置目录），没配就是 `None`。
+    pub fn police_lifecycle(&self) -> Option<&str> {
+        self.police_lifecycle
+            .as_deref()
+            .filter(|name| !name.is_empty())
     }
 
     pub fn channel(&self, channel: Channel) -> ChannelStyle {
@@ -690,6 +715,14 @@ impl Settings {
         if !POLICE_IDLE_SECONDS_RANGE.contains(&self.subtitle_styles.police_idle_seconds()) {
             return Err("警情卡翻页时长请输入 10 到 90 秒。".into());
         }
+        if !POLICE_CARD_WIDTH_RANGE.contains(&self.subtitle_styles.police_card_width()) {
+            return Err(format!(
+                "警情卡宽度请输入 {} 到 {}（1080p 基准像素）。",
+                POLICE_CARD_WIDTH_RANGE.start(),
+                POLICE_CARD_WIDTH_RANGE.end()
+            )
+            .into());
+        }
         if !POLICE_CARD_SCALE_RANGE.contains(&self.subtitle_styles.police_card_scale()) {
             return Err(format!(
                 "配置文件里的 police_card_scale（警情卡整卡百分比，旧字段）\
@@ -763,6 +796,30 @@ mod tests {
             Settings::read(&file).is_err(),
             "out-of-range scale must be rejected"
         );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn the_police_card_width_defaults_to_320_and_stays_inside_its_range() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("gamesub-width-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, "{}")?;
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.police_card_width(),
+            DEFAULT_POLICE_CARD_WIDTH
+        );
+        assert_eq!(DEFAULT_POLICE_CARD_WIDTH, 320);
+        fs::write(&file, r#"{"subtitle_styles":{"police_card_width":380}}"#)?;
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.police_card_width(),
+            380
+        );
+        fs::write(&file, r#"{"subtitle_styles":{"police_card_width":200}}"#)?;
+        assert!(Settings::read(&file).is_err(), "比 260 窄的卡宽必须被拒绝");
+        fs::write(&file, r#"{"subtitle_styles":{"police_card_width":500}}"#)?;
+        assert!(Settings::read(&file).is_err(), "比 420 宽的卡宽必须被拒绝");
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

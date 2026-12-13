@@ -3,11 +3,11 @@
 #[cfg(any(windows, test))]
 mod composer;
 
+pub(crate) mod lifecycle;
+mod metadata;
 #[cfg(test)]
 #[cfg(test)]
 mod parity;
-mod lifecycle;
-mod metadata;
 mod scope;
 mod support;
 
@@ -185,6 +185,10 @@ enum CardSectionKind<'a> {
 pub(crate) struct CardSection<'a> {
     pub label: &'a str,
     pub lines: Vec<CardLine>,
+    /// 这一段的行要不要在右侧显示时间桶（方案 §07.2：只有位置 / 支援 / 追踪
+    /// 这类有独立时效意义的行显示；静态人物、衣着、车辆颜色与型号不显示）。
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 渲染端读它
+    pub shows_time: bool,
 }
 
 #[cfg(any(windows, test))]

@@ -200,6 +200,15 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     initialize_hud_fonts(directory);
     let settings = Settings::read(&directory.join("hearclear.json"))?;
+    // 方案 §05：可选的 `police_lifecycle.json` 覆盖内置寿命表；读不出来或条目
+    // 非法时逐条跳过并告警，不影响启动（安全回退到默认表）。
+    if let Some(name) = settings.subtitle_styles.police_lifecycle() {
+        match crate::police_status::lifecycle::load(&directory.join(name)) {
+            Ok(0) => {}
+            Ok(count) => eprintln!("police_lifecycle.json：{} 条寿命覆盖已生效", count),
+            Err(reason) => eprintln!("police_lifecycle.json 忽略：{reason}"),
+        }
+    }
     let root = settings.resource_root(directory);
     let shared = Arc::new(Mutex::new(Hud::default()));
     let controls = Arc::new(LiveControls::new(&settings));

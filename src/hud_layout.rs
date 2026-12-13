@@ -226,6 +226,10 @@ impl HudPanel {
                     let gap = (width * 2 / 100).max(8);
                     let room = width - (radio_x + radio_width + gap);
                     let stacked = recent_police && styles.blocks.police_radio.position.is_none();
+                    // 方案 §06.2：默认卡宽 320（1080p 基准），按窗口高度等比缩放。
+                    let card_width = (f64::from(styles.police_card_width()) * f64::from(height)
+                        / DESIGN_HEIGHT)
+                        .round() as i32;
                     // 列表的高度按文字行数量体，静态布局算不出它的真实高度：
                     // 卡片压在列表下面时，列表长到 6 条就会被盖住两行（现场表现
                     // 就是「设置 6 条只看到 4 条」）。所以列表与卡片改成并排：
@@ -234,7 +238,7 @@ impl HudPanel {
                         [
                             radio_x + radio_width + gap,
                             radio_y,
-                            (width * 23 / 100).max(font_size * 8).min(room),
+                            card_width.max(font_size * 4).min(room),
                             (height - radio_y).min(font_size * 22),
                         ]
                     } else {
@@ -246,7 +250,7 @@ impl HudPanel {
                         [
                             width * 3 / 100,
                             top,
-                            width * 23 / 100,
+                            card_width,
                             (height - top).min(font_size * 22),
                         ]
                     }
@@ -308,7 +312,13 @@ impl HudPanel {
             panel_height =
                 panel_height.max((font_size * (3 * rows / 2 + 2)).min(height * 52 / 100));
         } else if module == Module::PoliceStatus {
-            panel_width = panel_width.max(font_size * 8);
+            // 方案 §06.2：卡宽默认 320（1080p 基准），可配 260–420，按当前窗口高度
+            // 等比缩放；用户在布局里固定过模块尺寸时（下面的 `block.size`）仍以用户为准。
+            let card_width = (f64::from(styles.police_card_width()) * f64::from(height)
+                / DESIGN_HEIGHT)
+                .round() as i32;
+            // 卡宽由设置决定（不随字号膨胀），字大了就多折几行、卡片变高。
+            panel_width = panel_width.max(card_width);
         } else if block.text_size.is_some() {
             panel_height = panel_height.max(font_size * 5);
         }
@@ -445,6 +455,20 @@ mod tests {
             assert!(card.bounds[0] + card.bounds[2] <= width);
             assert!(card.bounds[1] + card.bounds[3] <= height);
         }
+    }
+
+    #[test]
+    fn the_police_card_is_320_wide_at_1080p_and_follows_the_setting() {
+        // 方案 §06.2：1080p 基准 320px，1440p 等比约 427px；设置里填的数按高度缩放。
+        let settings = Settings::default();
+        let card = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
+        assert_eq!(card.bounds[2], 320);
+        let card = HudPanel::place(Module::PoliceStatus, [2560, 1440], &settings, None);
+        assert_eq!(card.bounds[2], 427);
+        let mut narrow = Settings::default();
+        narrow.subtitle_styles.police_card_width = Some(260);
+        let card = HudPanel::place(Module::PoliceStatus, [1920, 1080], &narrow, None);
+        assert_eq!(card.bounds[2], 260);
     }
 
     #[test]

@@ -96,7 +96,12 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                     .collect(),
             };
             // 标题区（`Phase`/`Visual`/`Search`）由 `Card.heading` 单独画，这里不再重复。
-            CardSection { label: "", lines }
+            // 时间桶只给现场与警方行动两段（位置 / 支援 / 追踪），人物特征不带时间。
+            CardSection {
+                label: "",
+                lines,
+                shows_time: matches!(group, Scene | Deployments),
+            }
         })
         .filter(|section| !section.lines.is_empty())
         .collect()

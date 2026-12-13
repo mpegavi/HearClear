@@ -113,19 +113,40 @@ const UNKNOWN_SHOOTER: [&str; 3] = ["speech:000551", "speech:021844", "speech:02
 
 /// Rules that report a melee scuffle, which implies a confirmed weapon.
 const MELEE_RULES: [&str; 10] = [
-    "2fc5c9b8", "51c895a1", "73ec6e80", "59e083fc", "6a9e92d1", "7311ddbc", "8c5aee90",
-    "9a388664", "c99bcd0c", "e76fb975",
+    "2fc5c9b8", "51c895a1", "73ec6e80", "59e083fc", "6a9e92d1", "7311ddbc", "8c5aee90", "9a388664",
+    "c99bcd0c", "e76fb975",
 ];
 
 /// Places too small to be worth a HUD line.
 const MICRO_LOCATIONS: [&str; 15] = [
-    "草丛", "灌木丛", "树林", "屋顶", "电梯内", "楼下", "楼上", "楼梯", "车后", "车道", "水里",
-    "水中", "草地", "死胡同", "高架下",
+    "草丛",
+    "灌木丛",
+    "树林",
+    "屋顶",
+    "电梯内",
+    "楼下",
+    "楼上",
+    "楼梯",
+    "车后",
+    "车道",
+    "水里",
+    "水中",
+    "草地",
+    "死胡同",
+    "高架下",
 ];
 
 /// Units the HUD can display; anything else is dropped.
 const SUPPORT_UNITS: [&str; 10] = [
-    "空中单位", "特警", "战术单位", "国安局", "军方", "坦克", "路障", "警犬", "水上单位",
+    "空中单位",
+    "特警",
+    "战术单位",
+    "国安局",
+    "军方",
+    "坦克",
+    "路障",
+    "警犬",
+    "水上单位",
     "海岸警卫队",
 ];
 
@@ -201,11 +222,7 @@ fn effect_key(value: &Value) -> String {
             format!("{{{body}}}")
         }
         Value::Array(items) => {
-            let body = items
-                .iter()
-                .map(effect_key)
-                .collect::<Vec<_>>()
-                .join(",");
+            let body = items.iter().map(effect_key).collect::<Vec<_>>().join(",");
             format!("[{body}]")
         }
         other => serde_json::to_string(other).unwrap_or_default(),
@@ -214,7 +231,10 @@ fn effect_key(value: &Value) -> String {
 
 /// The qualifiers of an effect with the reporting verb folded together.
 fn merged_qualifiers(effect: &Value) -> Value {
-    let mut qualifiers = effect["qualifiers"].as_object().cloned().unwrap_or_default();
+    let mut qualifiers = effect["qualifiers"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let phase = qualifiers
         .get("action_phase")
         .and_then(Value::as_str)
@@ -306,7 +326,9 @@ fn common_effects(projections: Vec<Vec<Value>>) -> Vec<Value> {
                     .iter()
                     .all(|phase| phase == "reported" || phase == "observed")
             {
-                if let Some(qualifiers) = shared.get_mut("qualifiers").and_then(Value::as_object_mut) {
+                if let Some(qualifiers) =
+                    shared.get_mut("qualifiers").and_then(Value::as_object_mut)
+                {
                     qualifiers.insert("action_phase".into(), Value::String("reported".into()));
                 }
             }
@@ -339,7 +361,10 @@ fn common_effects(projections: Vec<Vec<Value>>) -> Vec<Value> {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                let first_role = first["values"]["role"].as_str().unwrap_or("reported").to_string();
+                let first_role = first["values"]["role"]
+                    .as_str()
+                    .unwrap_or("reported")
+                    .to_string();
                 options.retain(|effect| {
                     !place.is_empty()
                         && effect["values"]["placeKey"].as_str() == Some(place.as_str())
@@ -389,9 +414,10 @@ fn common_effects(projections: Vec<Vec<Value>>) -> Vec<Value> {
                 }
             }
             let first_role = first["values"]["role"].as_str().unwrap_or("reported");
-            if selected[1..].iter().any(|effect| {
-                effect["values"]["role"].as_str().unwrap_or("reported") != first_role
-            }) {
+            if selected[1..]
+                .iter()
+                .any(|effect| effect["values"]["role"].as_str().unwrap_or("reported") != first_role)
+            {
                 values.insert("role".into(), Value::String("reported".into()));
             }
         } else if ![
@@ -451,8 +477,7 @@ fn branch_consensus_allowed(doc: &Value, annotation: &Value, refs: &BTreeSet<&st
         return false;
     }
     refs.iter().all(|reference| {
-        scope::standalone(reference)
-            && (exact || scope::hash_verified(doc, reference))
+        scope::standalone(reference) && (exact || scope::hash_verified(doc, reference))
     })
 }
 
@@ -471,7 +496,9 @@ fn branch_alternatives(doc: &Value, annotation: &Value, refs: &BTreeSet<&str>) -
             .cloned()
             .collect()];
     }
-    let utterance = doc["confirmed"]["utterance_en"].as_str().unwrap_or_default();
+    let utterance = doc["confirmed"]["utterance_en"]
+        .as_str()
+        .unwrap_or_default();
     let mut slots = Vec::new();
     verified_slots(&doc["confirmed"]["parameters"], false, &mut slots);
     let mut alternatives = Vec::new();
@@ -645,7 +672,11 @@ fn enrich_effect(effect: &mut Value, item: &Value, rows: &[&Value]) {
     };
     match target.as_str() {
         "mobility" => {
-            let mode = match values.get("mode").and_then(Value::as_str).unwrap_or_default() {
+            let mode = match values
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
                 "on_foot" => "foot".to_string(),
                 "parachuting" => "parachute".to_string(),
                 other => other.to_string(),
@@ -662,16 +693,16 @@ fn enrich_effect(effect: &mut Value, item: &Value, rows: &[&Value]) {
                 let key = format!("{field}Key");
                 if values.contains_key(field) && !values.contains_key(&key) {
                     let spec = &item["values"][field];
-                    let text = if spec
-                        .as_object()
-                        .is_some_and(|map| map.contains_key("slot"))
-                    {
+                    let text = if spec.as_object().is_some_and(|map| map.contains_key("slot")) {
                         let mut english = spec.as_object().cloned().unwrap_or_default();
                         english.insert("language".into(), Value::String("en".into()));
                         bind(&Value::Object(english), rows)
                             .and_then(|value| value.as_str().map(str::to_lowercase))
                     } else {
-                        values.get(field).and_then(Value::as_str).map(str::to_lowercase)
+                        values
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .map(str::to_lowercase)
                     };
                     if let Some(text) = text {
                         values.insert(key, Value::String(text));
@@ -798,7 +829,10 @@ fn normalize_reviewed_effects(
             object.insert("qualifiers".into(), Value::Object(Map::new()));
         }
         let mut values = object["values"].as_object().cloned().unwrap_or_default();
-        let mut qualifiers = object["qualifiers"].as_object().cloned().unwrap_or_default();
+        let mut qualifiers = object["qualifiers"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
         if refs.iter().any(|item| UNKNOWN_SHOOTER.contains(item))
             && (target == "visual" || target == "threat")
         {
@@ -807,7 +841,10 @@ fn normalize_reviewed_effects(
         if native.contains("a6a3d11a")
             && matches!(target.as_str(), "visual" | "appearance" | "clear")
         {
-            qualifiers.insert("subject_scope".into(), Value::String("unidentified_driver".into()));
+            qualifiers.insert(
+                "subject_scope".into(),
+                Value::String("unidentified_driver".into()),
+            );
         }
         if refs.len() == 1 && refs.contains("speech:000525") && target == "visual" {
             values.insert("observerId".into(), Value::String("air_1".into()));
@@ -912,7 +949,10 @@ pub(super) fn reviewed_effects(doc: &Value, annotation: &Value) -> Vec<Value> {
     }
     // A named-identity event confirms its own subject even when the annotation
     // carries other effects and no refs to point at the rule.
-    if annotation["review_refs"].as_array().is_none_or(Vec::is_empty) {
+    if annotation["review_refs"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+    {
         if let Some(identity) = named_identity(doc, annotation) {
             if !items.contains(identity) {
                 items.push(identity.clone());
@@ -930,7 +970,9 @@ pub(super) fn reviewed_effects(doc: &Value, annotation: &Value) -> Vec<Value> {
 
 /// Legacy replay: rebuild a schema-1 record from the ported recipe table.
 fn recipe_effects(doc: &Value, annotation: &Value) -> Vec<Value> {
-    let utterance = doc["confirmed"]["utterance_en"].as_str().unwrap_or_default();
+    let utterance = doc["confirmed"]["utterance_en"]
+        .as_str()
+        .unwrap_or_default();
     for reference in annotation["review_refs"]
         .as_array()
         .into_iter()
@@ -1022,7 +1064,10 @@ fn native_hashes(doc: &Value, annotation: &Value) -> BTreeSet<String> {
 fn sighted(effects: &[Value]) -> bool {
     effects.iter().any(|effect| {
         effect["target"] == "visual"
-            && matches!(effect["values"]["state"].as_str(), Some("visual" | "regained"))
+            && matches!(
+                effect["values"]["state"].as_str(),
+                Some("visual" | "regained")
+            )
     })
 }
 
@@ -1061,16 +1106,30 @@ fn player_effects(doc: &Value, annotation: &Value, effects: Vec<Value>) -> Vec<V
         .to_lowercase()
         .replace('’', "'");
     let mut result = effects;
-    let lost = refs.iter().any(|reference| UNKNOWN_SHOOTER.contains(reference))
-        || ["can't see", "cannot see", "lost visual", "no visual", "lost sight"]
-            .iter()
-            .any(|needle| text.contains(needle))
+    let lost = refs
+        .iter()
+        .any(|reference| UNKNOWN_SHOOTER.contains(reference))
+        || [
+            "can't see",
+            "cannot see",
+            "lost visual",
+            "no visual",
+            "lost sight",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
         || lost_visual(&result);
-    let melee = !native.is_empty() && native.iter().all(|hash| MELEE_RULES.contains(&hash.as_str()));
+    let melee = !native.is_empty()
+        && native
+            .iter()
+            .all(|hash| MELEE_RULES.contains(&hash.as_str()));
     let vehicle_found = names
         .iter()
         .any(|name| name == "commentary: update - found suspect in a new vehicle");
-    if (melee || refs.iter().any(|reference| UNKNOWN_SHOOTER.contains(reference)))
+    if (melee
+        || refs
+            .iter()
+            .any(|reference| UNKNOWN_SHOOTER.contains(reference)))
         && !result.iter().any(|effect| {
             effect["target"] == "threat" && effect["values"]["certainty"] == "confirmed"
         })
@@ -1106,11 +1165,10 @@ fn player_effects(doc: &Value, annotation: &Value, effects: Vec<Value>) -> Vec<V
         "commentary: suspect using a parachute",
     ];
     if !result.is_empty() && !lost && annotation["ui_relevance"] == "update" {
-        if names.iter().any(|name| {
-            SCENE_ACTIONS
-                .iter()
-                .any(|action| name.starts_with(action))
-        }) {
+        if names
+            .iter()
+            .any(|name| SCENE_ACTIONS.iter().any(|action| name.starts_with(action)))
+        {
             ensure_visual(&mut result, Some("person"));
         }
     }
@@ -1154,7 +1212,10 @@ fn player_effects(doc: &Value, annotation: &Value, effects: Vec<Value>) -> Vec<V
         .any(|name| name.contains("suspect abandoned vehicle"))
     {
         result.retain(|effect| effect["target"] != "mobility");
-        result.push(synthesized("mobility", serde_json::json!({ "mode": "foot" })));
+        result.push(synthesized(
+            "mobility",
+            serde_json::json!({ "mode": "foot" }),
+        ));
     }
     if names
         .iter()
@@ -1215,7 +1276,10 @@ fn sanitize_player_effects(effects: Vec<Value>, names: &[String]) -> Vec<Value> 
         if target == "deployment" {
             let unit = effect["values"]["unit"].as_str().unwrap_or_default();
             let unit = if unit.starts_with("空中")
-                || unit.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| word == "air")
+                || unit
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word == "air")
             {
                 "空中单位".to_string()
             } else {
@@ -1247,12 +1311,12 @@ fn sanitize_player_effects(effects: Vec<Value>, names: &[String]) -> Vec<Value> 
     }
     result.retain(|effect| {
         let dropped = match effect["target"].as_str() {
-            Some("deployment") => !SUPPORT_UNITS.contains(
-                &effect["values"]["unit"].as_str().unwrap_or_default(),
-            ),
-            Some("location") => MICRO_LOCATIONS.contains(
-                &effect["values"]["place"].as_str().unwrap_or_default(),
-            ),
+            Some("deployment") => {
+                !SUPPORT_UNITS.contains(&effect["values"]["unit"].as_str().unwrap_or_default())
+            }
+            Some("location") => {
+                MICRO_LOCATIONS.contains(&effect["values"]["place"].as_str().unwrap_or_default())
+            }
             Some("mobility") => names.iter().any(|name| {
                 name.contains("vehicle badly damaged")
                     || name.contains("suspect driving recklessly")

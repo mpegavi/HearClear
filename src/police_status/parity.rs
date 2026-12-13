@@ -78,7 +78,9 @@ fn expected_facts(effect: &Value) -> (String, String, BTreeMap<String, String>) 
     let mut values = scalars(&effect["values"]);
     for (source, name) in RENAME {
         if let Some(text) = effect["qualifiers"][source].as_str() {
-            values.entry(name.to_string()).or_insert_with(|| text.to_string());
+            values
+                .entry(name.to_string())
+                .or_insert_with(|| text.to_string());
         }
     }
     (target, operation, values)
@@ -133,9 +135,10 @@ fn compare(case: &Value, player: bool) -> Differences {
     }
     for (index, fact) in ours.iter().enumerate() {
         if !used[index] {
-            differences
-                .extra
-                .push(format!("{}/{} {:?}", fact.target, fact.operation, fact.values));
+            differences.extra.push(format!(
+                "{}/{} {:?}",
+                fact.target, fact.operation, fact.values
+            ));
         }
     }
     differences
@@ -211,7 +214,11 @@ fn compare_effects(case: &Value, player: bool) -> Differences {
     differences
 }
 
-fn report(_name: &str, differences: Differences, allowed: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn report(
+    _name: &str,
+    differences: Differences,
+    allowed: &[String],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let keep = |lines: Vec<String>| -> Vec<String> {
         lines
             .iter()
@@ -242,12 +249,34 @@ fn every_upstream_effect_survives_our_port() {
         for case in dump["cases"].as_array().into_iter().flatten() {
             let id = case["id"].as_str().unwrap_or_default();
             let differences = compare_effects(case, name.ends_with("_lp.json"));
-            missing.extend(differences.missing.iter().map(|line| format!("{name} {id}: {line}")));
-            changed.extend(differences.changed.iter().map(|line| format!("{name} {id}: {line}")));
-            extra.extend(differences.extra.iter().map(|line| format!("{name} {id}: {line}")));
+            missing.extend(
+                differences
+                    .missing
+                    .iter()
+                    .map(|line| format!("{name} {id}: {line}")),
+            );
+            changed.extend(
+                differences
+                    .changed
+                    .iter()
+                    .map(|line| format!("{name} {id}: {line}")),
+            );
+            extra.extend(
+                differences
+                    .extra
+                    .iter()
+                    .map(|line| format!("{name} {id}: {line}")),
+            );
         }
-        let (unexpected_missing, unexpected_changed, unexpected_extra) =
-            report(name, Differences { missing, changed, extra }, &allowed);
+        let (unexpected_missing, unexpected_changed, unexpected_extra) = report(
+            name,
+            Differences {
+                missing,
+                changed,
+                extra,
+            },
+            &allowed,
+        );
         assert!(
             unexpected_missing.is_empty(),
             "{name}: upstream effects our port does not produce:\n{}",
@@ -282,12 +311,34 @@ fn every_upstream_fact_survives_our_port() {
         for case in dump["cases"].as_array().into_iter().flatten() {
             let id = case["id"].as_str().unwrap_or_default();
             let differences = compare(case, name.ends_with("_lp.json"));
-            missing.extend(differences.missing.iter().map(|line| format!("{name} {id}: {line}")));
-            changed.extend(differences.changed.iter().map(|line| format!("{name} {id}: {line}")));
-            extra.extend(differences.extra.iter().map(|line| format!("{name} {id}: {line}")));
+            missing.extend(
+                differences
+                    .missing
+                    .iter()
+                    .map(|line| format!("{name} {id}: {line}")),
+            );
+            changed.extend(
+                differences
+                    .changed
+                    .iter()
+                    .map(|line| format!("{name} {id}: {line}")),
+            );
+            extra.extend(
+                differences
+                    .extra
+                    .iter()
+                    .map(|line| format!("{name} {id}: {line}")),
+            );
         }
-        let (unexpected_missing, unexpected_changed, unexpected_extra) =
-            report(name, Differences { missing, changed, extra }, &allowed);
+        let (unexpected_missing, unexpected_changed, unexpected_extra) = report(
+            name,
+            Differences {
+                missing,
+                changed,
+                extra,
+            },
+            &allowed,
+        );
         assert!(
             unexpected_missing.is_empty(),
             "{name}: upstream facts our port does not produce:\n{}",
@@ -316,13 +367,34 @@ fn diagnose_cases() {
             let annotation = &document["ui_annotation"];
             let ours = reviewed_facts(document, annotation);
             println!("=== {id}");
-            println!("  upstream effects: {}", serde_json::to_string(&case["upstream_effects"]).unwrap_or_default());
-            println!("  our facts: {:?}", ours.iter().map(|f| (f.target.clone(), f.operation.clone(), f.values.clone())).collect::<Vec<_>>());
-            println!("  annotation keys: {:?}", annotation.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()));
-            println!("  effects inline: {}", serde_json::to_string(&annotation["effects"]).unwrap_or_default());
-            println!("  contextual: {}", serde_json::to_string(&annotation["contextual_effects"]).unwrap_or_default());
-            println!("  review_refs: {}", serde_json::to_string(&annotation["review_refs"]).unwrap_or_default());
+            println!(
+                "  upstream effects: {}",
+                serde_json::to_string(&case["upstream_effects"]).unwrap_or_default()
+            );
+            println!(
+                "  our facts: {:?}",
+                ours.iter()
+                    .map(|f| (f.target.clone(), f.operation.clone(), f.values.clone()))
+                    .collect::<Vec<_>>()
+            );
+            println!(
+                "  annotation keys: {:?}",
+                annotation
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect::<Vec<_>>())
+            );
+            println!(
+                "  effects inline: {}",
+                serde_json::to_string(&annotation["effects"]).unwrap_or_default()
+            );
+            println!(
+                "  contextual: {}",
+                serde_json::to_string(&annotation["contextual_effects"]).unwrap_or_default()
+            );
+            println!(
+                "  review_refs: {}",
+                serde_json::to_string(&annotation["review_refs"]).unwrap_or_default()
+            );
         }
     }
 }
-

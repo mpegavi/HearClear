@@ -272,8 +272,7 @@ mod tests {
         let expected = &data.recipes[index];
         let recipe = recipe("native:data.rpf@1ad43000:04e24135:1").expect("a recipe");
         assert_eq!(
-            recipe["effects"],
-            expected["effects"],
+            recipe["effects"], expected["effects"],
             "the fallback must return the reviewed effects untouched"
         );
     }

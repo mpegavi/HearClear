@@ -117,3 +117,17 @@
 | 3 | 生命周期「去时间重置」 | **补强** | 上一版只有 `Incident` 三态；本次修掉真正的重置源：支援行续期不再吃 24 小时窗口里的历史警频，改由「仍在播放的那条实例」推导（`plugin/mod.rs`、`radio.rs::note_active_police`、`police_status.rs::note_active_broadcasts` + `SPEECH_ONSET_SLACK`/`SUPPORT_HARD_CAP`） |
 | 5 | 事实寿命与四个时钟 | **新增基础** | `KnownField` 拆 `first_seen_at` / `last_reported_at` / `last_changed_at` / `revision`；新增 `src/police_status/lifecycle.rs`（字段级 `Rule` 表 + `Freshness` + `format_age`，11 条单测）。已接进 `Intelligence::card` 的条目过滤（`lifecycle::view().visible()`），并有卡面级回归测试 |
 | 9 | 离线对照 + Windows 验证 | **更新** | lib 测试 376 → **393** 全绿；`cargo check --all-targets` 0 warning；`cargo fmt --check` 通过（本轮 CI 见上游对照 §2026-12-13 v2.3.10） |
+
+## 六、v2.3.12：方案 §06/§07 渲染层与可覆盖寿命表
+
+| 需求条款 | 原文要求 | 实现 | 测试 |
+|---|---|---|---|
+| §06.2 卡宽 | 默认 320，可配 260–420，同一设置下固定 | `settings.rs` 新增 `police_card_width`（`DEFAULT_POLICE_CARD_WIDTH=320`、区间 260–420、越界 `validate()` 报错）；`hud_layout.rs` 的 PoliceStatus 默认矩形与 `place()` 都用它按 `height/1080` 缩放 | `settings::the_police_card_width_defaults_to_320_and_stays_inside_its_range`、`hud_layout::the_police_card_is_320_wide_at_1080p_and_follows_the_setting` |
+| §06.2 宽度不受字号影响 | 字号放大只重排、不改卡宽 | PoliceStatus 分支去掉 `font_size*8` 的下限，改由设置值决定 | 同上（测试里用默认字体仍是 320） |
+| §06.2 右侧时间保留 | 约 60–76 px，变化不引起正文重排 | `CardLayout::measure` 恢复年龄列：`minimum.max(age_size*5)` 封顶 `content_width/3`，仅当有行带时间时非 0 | Windows 端渲染；`CardText::measure` 既有分列测试 |
+| §06.1 A 标题时间 | 标题右侧「最后有效通报时间」 | `heading` 传 `card.heading_age` | 同上 |
+| §07.2 哪些行显示时间 | 位置 / 支援 / 追踪；静态人物与衣着不显示 | `CardSection.shows_time`（composer 里 `Scene`/`Deployments` 为真），行级取 `line.age` | `composer` 既有用例 |
+| §07.3 时间桶 | 刚刚 / 每 5s / 每 10s / 每 20s / 整分 / 整时 | `lifecycle::format_age` 重写，`overlay::age_label` 委托它 | `lifecycle` 时间桶边界断言 |
+| §05 可覆盖寿命表 | 内置默认表 + 可选 `police_lifecycle.json`，校验 `fresh ≤ stale ≤ hide`，坏配置告警回退 | `lifecycle::set_overrides/load`（`Mutex<Vec<Override>>`，`rule()` 先查覆盖）；`settings.police_lifecycle` 文件名；`plugin/mod.rs` 启动装载 | `a_lifecycle_override_replaces_only_the_entry_it_names`、`malformed_override_entries_are_skipped_one_by_one` |
+
+已知偏差：设置界面暂未给这两个键做控件，只支持 JSON（`docs/settings.md` 已写格式与示例）；`police_idle_seconds` 仍保留为旧键（不再控制清除，只作兼容读入）。
