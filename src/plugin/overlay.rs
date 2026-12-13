@@ -143,6 +143,10 @@ struct CaptionWindow {
     broadcast_paginated: bool,
     card: Option<PoliceCard>,
     card_since: Option<Instant>,
+    /// 上一帧画过的行（指纹、文字、纵坐标）。事实被删除时用它在原位淡出。
+    last_rows: Vec<(u64, String, i32)>,
+    /// 正在淡出的已删除行（文字、纵坐标、出现时刻）。
+    ghost_rows: Vec<(String, i32, Instant)>,
     /// 每个文字片段指纹第一次出现的时刻；用于局部淡入/高亮，卡片清空时一并清掉。
     line_since: std::collections::HashMap<u64, Instant>,
     /// 上一帧目标的卡片高度，以及高度开始变化时的「原高度 + 时刻」。
@@ -212,6 +216,8 @@ impl CaptionWindow {
             broadcast_paginated: false,
             card: None,
             card_since: None,
+            last_rows: Vec::new(),
+            ghost_rows: Vec::new(),
             line_since: std::collections::HashMap::new(),
             card_height: None,
             card_size_from: None,
@@ -506,6 +512,7 @@ impl CaptionWindow {
                         true,
                         |surface, style| card_height(surface, style, &previous),
                         |surface, style| {
+                            let mut discarded = Vec::new();
                             draw_card_dim(
                                 surface,
                                 style,
@@ -514,6 +521,9 @@ impl CaptionWindow {
                                 review_window,
                                 dim,
                                 &std::collections::HashMap::new(),
+                                now,
+                                &[],
+                                &mut discarded,
                             );
                         },
                     );
@@ -567,6 +577,10 @@ impl CaptionWindow {
         } else {
             self.line_since.clear();
         }
+        // 删除的事实先记成「幽灵行」，下一帧起在原位淡出 220ms。
+        let mut ghosts = std::mem::take(&mut self.ghost_rows);
+        ghosts.retain(|(_, _, since)| now.saturating_duration_since(*since) < CARD_EXIT_FADE);
+        let mut drawn_rows: Vec<(u64, String, i32)> = Vec::new();
         let mut pages = self.card_pages;
         // 高度过渡：内容变多/变少时窗口高度在 190ms 内平滑长/缩，行不会被硬切。
         let grow = self.card_size_from;
@@ -598,10 +612,30 @@ impl CaptionWindow {
             },
             |surface, style| {
                 if let Some(card) = &card {
-                    pages = draw_card(surface, style, card, elapsed, review_window, &motion);
+                    pages = draw_card(
+                        surface,
+                        style,
+                        card,
+                        elapsed,
+                        review_window,
+                        &motion,
+                        now,
+                        &ghosts,
+                        &mut drawn_rows,
+                    );
                 }
             },
         );
+        // 被删掉的事实在原位淡出（需求 §7.7）：上一帧有、这一帧没有的行，
+        // 保留文字和纵坐标，交给下一帧按 220ms 淡出。
+        let live_rows: Vec<u64> = drawn_rows.iter().map(|(revision, _, _)| *revision).collect();
+        for (revision, text, y) in self.last_rows.drain(..) {
+            if !live_rows.contains(&revision) {
+                ghosts.push((text, y, now));
+            }
+        }
+        self.last_rows = drawn_rows;
+        self.ghost_rows = ghosts;
         if let Some(target) = target_height {
             if self.card_height != Some(target) {
                 self.card_size_from = self.card_height.map(|height| (height, now));
@@ -2049,6 +2083,13 @@ enum CardBody {
     Line(CardText),
 }
 
+/// 取一行的纯文字（渲染端存的是 UTF-16）。
+fn row_text(row: &CardRow) -> String {
+    match &row.body {
+        CardBody::Line(value) => String::from_utf16_lossy(&value.text),
+    }
+}
+
 impl CardBody {
     fn height(&self) -> i32 {
         match self {
@@ -2315,6 +2356,8 @@ const CARD_EXIT: Duration = Duration::from_millis(180);
 const CARD_HIGHLIGHT: Duration = Duration::from_millis(700);
 /// 卡片内容高度变化时的过渡时长（需求 §8.3：150～220ms）。
 const CARD_GROW: Duration = Duration::from_millis(190);
+/// 事实被删除后，在原位淡出的时长（需求 §7.7）。
+const CARD_EXIT_FADE: Duration = Duration::from_millis(220);
 
 /// 退出动画的亮度系数：180ms 内从满亮线性降到 0。
 fn exit_dim(elapsed: Duration) -> u8 {
@@ -2330,8 +2373,22 @@ fn draw_card(
     elapsed: Duration,
     review_window: Duration,
     motion: &std::collections::HashMap<u64, Duration>,
+    now: Instant,
+    ghosts: &[(String, i32, Instant)],
+    out_rows: &mut Vec<(u64, String, i32)>,
 ) -> usize {
-    draw_card_dim(surface, style, card, elapsed, review_window, 255, motion)
+    draw_card_dim(
+        surface,
+        style,
+        card,
+        elapsed,
+        review_window,
+        255,
+        motion,
+        now,
+        ghosts,
+        out_rows,
+    )
 }
 
 /// 用矩形行拼出圆角矩形：中间整段填充，四个圆角逐行按圆弧内缩。
@@ -2374,6 +2431,9 @@ fn draw_card_dim(
     _review_window: Duration,
     dim: u8,
     motion: &std::collections::HashMap<u64, Duration>,
+    now: Instant,
+    ghosts: &[(String, i32, Instant)],
+    out_rows: &mut Vec<(u64, String, i32)>,
 ) -> usize {
     let [width, height] = surface.size();
     let layout = CardLayout::measure(surface, style, card);
@@ -2444,6 +2504,10 @@ fn draw_card_dim(
     let mut top = layout.rows_top();
     let mut previous = None;
     for row in &layout.rows[pages[page].clone()] {
+        let text = row_text(row);
+        if !text.is_empty() && !out_rows.iter().any(|(revision, _, _)| *revision == row.revision) {
+            out_rows.push((row.revision, text, top));
+        }
         top += layout.before_row(row.section, previous);
         let end = (top + row.body.height()).min(limit);
         if end <= top {
@@ -2494,6 +2558,24 @@ fn draw_card_dim(
         }
         previous = Some(row.section);
         top = end;
+    }
+    // 需求 §7.7：被删除的事实在原位淡出，而不是瞬间消失。
+    for (text, y, since) in ghosts {
+        let age = now.saturating_duration_since(*since);
+        let fade = CARD_EXIT_FADE.saturating_sub(age);
+        if fade.is_zero() {
+            continue;
+        }
+        let ratio = fade.as_secs_f32() / CARD_EXIT_FADE.as_secs_f32();
+        let alpha = (255.0 * ratio) as u8;
+        surface.text(
+            &encode(text),
+            [padding, *y, right, (*y + style.font_size).min(limit)],
+            style.font_size,
+            false,
+            LEFT | SINGLE,
+            scale_alpha(body, alpha),
+        );
     }
     if footer > 0 {
         // 不自动翻页：高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
@@ -2686,6 +2768,7 @@ fn draw_sample(
                         subject: subject.cloned(),
                         observed_at_us: i64::from(30 - age) * 1_000_000,
                         reported: false,
+                        muted: false,
                     })
                     .collect(),
                 stars: Some(3),
@@ -2699,6 +2782,9 @@ fn draw_sample(
                 Duration::ZERO,
                 card_review_window(settings.subtitle_styles.police_idle_seconds()),
                 &std::collections::HashMap::new(),
+                Instant::now(),
+                &[],
+                &mut Vec::new(),
             );
         }
         Module::Lyrics => {
