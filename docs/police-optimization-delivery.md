@@ -46,7 +46,7 @@
 
 - 本机：`cargo test --lib` **398 passed / 0 failed**（含 `police_status::parity` 的 4 个用例）。
 - 离线逐条对照（新增）：`scripts/upstream_effects_dump.py` 让**上游自己的 Python** 跑完 `police_metadata.project()`，把 2.2.5 与 LocalizationPlus 两个分支的 fixture 各导出一份 `tests/data/upstream_effects_*.json`（含 `allowed_differences`）；`src/police_status/parity.rs` 用我们的移植重放同一批文档，按 **effect 层**与 **fact 层**双向比对。当前两个分支两层都只剩 1 条已登记的允许差异（`subject_scope=shooter` 的 visual 被我们的主体守卫丢弃）。
-- Windows CI（`build-windows.yml`，compile_only=false）：编译 + 全量测试 + `Verify settings round-trip` + `Verify radio resource installation` + 打包全绿，日志 **0 warning**。
+- Windows CI（`build-windows.yml`，compile_only=false）：run `49092559035`（分支 `task/police-full-plan`，`f8193f4`）编译 + **402 lib + 10 bin** 测试 + `Verify settings round-trip` + `Verify radio resource installation` + `Stage download` + 打包全绿，日志 **0 warning**；发布 run `49092947298`（tag `v2.3.11`）success，资产 `HearClear-v2.3.11-windows-x64.zip` 31 034 290 B，公开更新源已同步（sha256 `7f095fb2647bb4b16e03f9ac72f1781ce018018fc397df8fc0874639ddcd9f40`）。
 - 配方资产与上游一致性：`python3 tools/export_scope_recipes.py --source ../reference/Veyra-2.2.5/scripts/gamesub/python/gamesub/police_scope_recipes.py --semantics ../reference/Veyra-2.2.5/scripts/gamesub/python/gamesub/police_semantics.py --out assets/police_scope_recipes.json --check` 输出 `up to date`。
 - 离线对照可复跑：`python3 scripts/upstream_effects_dump.py --upstream ../reference/Veyra-2.2.5/scripts/gamesub --out tests/data/upstream_effects_2_2_5.json --branch 2.2.5 --allow "audio_6306f0000_02074f84: visual/set"`（LP 同理换 `--upstream ../reference/Veyra-LocalizationPlus-main/scripts/gamesub --branch lp`），重跑后 `tests/data` 与仓库内文件逐字节一致。
 
