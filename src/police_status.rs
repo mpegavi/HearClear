@@ -165,6 +165,7 @@ pub(crate) struct CardSection<'a> {
 }
 
 #[cfg(any(windows, test))]
+#[derive(Clone)]
 pub(crate) struct CardLine {
     pub text: String,
     pub age: Option<u32>,
@@ -177,6 +178,34 @@ pub(crate) struct CardLine {
 }
 
 #[cfg(any(windows, test))]
+impl CardLine {
+    /// Stable identity of the visible text, for fragment-level change detection.
+    ///
+    /// Age ticks and a repeat of the same report leave it unchanged, so the HUD
+    /// keeps the line still; a new or edited line gets a new value and can fade
+    /// in or highlight once. It is derived from what is on screen, never from
+    /// the clock and never from the underlying fact, so composed lines that
+    /// merge several facts still compare correctly.
+    #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
+    pub(crate) fn revision(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        eat(self.text.as_bytes());
+        for span in &self.spans {
+            eat(&[u8::from(span.alert)]);
+            eat(span.text.as_bytes());
+        }
+        hash
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone)]
 pub(crate) struct CardSpan {
     #[cfg_attr(not(windows), allow(dead_code))] // 只有渲染端（Windows）读它
     pub text: String,
@@ -3474,6 +3503,42 @@ pub(crate) fn speaker_kind(speaker: &str) -> SpeakerKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_revision_ignores_the_clock_and_tracks_the_text() {
+        let first = CardLine {
+            text: "黑色夹克".into(),
+            age: Some(0),
+            spans: Vec::new(),
+        };
+        let later = CardLine {
+            text: "黑色夹克".into(),
+            age: Some(45),
+            spans: Vec::new(),
+        };
+        assert_eq!(
+            first.revision(),
+            later.revision(),
+            "age ticks are not an edit"
+        );
+        let other = CardLine {
+            text: "白色夹克".into(),
+            age: Some(0),
+            spans: Vec::new(),
+        };
+        assert_ne!(
+            first.revision(),
+            other.revision(),
+            "a new line is a new fragment"
+        );
+        let mut split = first.clone();
+        split.spans.push(CardSpan::plain("蓝"));
+        assert_ne!(
+            split.revision(),
+            first.revision(),
+            "a split colour is an edit"
+        );
+    }
 
     #[test]
     fn the_card_turns_one_page_at_a_time_and_wraps() {

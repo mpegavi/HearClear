@@ -6,7 +6,7 @@ use crate::{
     hotkey::{KeyPress, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
     police_feed::{complete_rows, FeedEntry},
-    police_status::{card_review_window, CardField, CardFieldKind, CardSubject},
+    police_status::{card_review_window, CardField, CardFieldKind, CardLine, CardSubject},
     radio::{Caption, Channel, PoliceCard},
     runtime_status::{HudStatus, Report},
     Channels, LyricsMode, PoliceFeedMode, Result,
@@ -143,6 +143,8 @@ struct CaptionWindow {
     broadcast_paginated: bool,
     card: Option<PoliceCard>,
     card_since: Option<Instant>,
+    /// 每个文字片段指纹第一次出现的时刻；用于局部淡入/高亮，卡片清空时一并清掉。
+    line_since: std::collections::HashMap<u64, Instant>,
     card_page: usize,
     card_pages: usize,
     /// 卡片输入消失后，退出淡出动画的起始时刻。
@@ -207,6 +209,7 @@ impl CaptionWindow {
             broadcast_paginated: false,
             card: None,
             card_since: None,
+            line_since: std::collections::HashMap::new(),
             card_page: 0,
             card_pages: 1,
             card_exit_started: None,
@@ -505,6 +508,7 @@ impl CaptionWindow {
                                 Duration::ZERO,
                                 review_window,
                                 dim,
+                                &std::collections::HashMap::new(),
                             );
                         },
                     );
@@ -538,6 +542,23 @@ impl CaptionWindow {
             self.card_since = None;
             Duration::ZERO
         };
+        // 片段级变化检测：先按指纹登记首次出现时刻，再算每个片段的年龄。
+        // 只保留当前卡面还存在的指纹，避免长期运行时表无限增长。
+        let mut motion = std::collections::HashMap::new();
+        if let Some(next) = &card {
+            let live: Vec<u64> = next
+                .sections()
+                .iter()
+                .flat_map(|section| section.lines.iter().map(CardLine::revision))
+                .collect();
+            self.line_since.retain(|key, _| live.contains(key));
+            for key in live {
+                let since = *self.line_since.entry(key).or_insert(now);
+                motion.insert(key, now.saturating_duration_since(since));
+            }
+        } else {
+            self.line_since.clear();
+        }
         let mut pages = self.card_pages;
         // 不再按时间自动翻页：卡片始终显示第一页，剩下的折叠成「还有 N 条」。
         let changed = card != self.card || self.card_page != 0;
@@ -551,7 +572,7 @@ impl CaptionWindow {
             },
             |surface, style| {
                 if let Some(card) = &card {
-                    pages = draw_card(surface, style, card, elapsed, review_window);
+                    pages = draw_card(surface, style, card, elapsed, review_window, &motion);
                 }
             },
         );
@@ -1970,6 +1991,9 @@ mod police_card_text_tests {
 
 struct CardRow {
     section: usize,
+    /// 这一行可见文字的稳定指纹（`CardLine::revision`）。用于「只有真正变化的
+    /// 文字才淡入/高亮」，年龄增长与重复播报都不算变化。
+    revision: u64,
     /// 该行的年龄（秒）。用于按新旧做亮度渐隐，与上游 `factExpireSec` 的新旧强调一致。
     age: Option<u32>,
     /// 这一段的名字画在这一行左边的缩进列里（每段只有第一行带）。
@@ -2101,6 +2125,7 @@ impl CardLayout {
                     ) {
                         rows.push(CardRow {
                             section: index,
+                            revision: line.revision(),
                             age: line.age,
                             label: mark,
                             body: CardBody::Line(value),
@@ -2121,6 +2146,7 @@ impl CardLayout {
                 for (part, value) in fragments.into_iter().enumerate() {
                     rows.push(CardRow {
                         section: index,
+                        revision: line.revision(),
                         age: line.age,
                         label: mark && part == 0,
                         body: CardBody::Line(value),
@@ -2246,6 +2272,8 @@ fn scale_alpha(ink: [u8; 4], factor: u8) -> [u8; 4] {
 
 /// 卡片退出动画时长：卡片内容消失后，保留最后一帧并整体淡出这么久。
 const CARD_EXIT: Duration = Duration::from_millis(180);
+/// 一条新出现/被改写的文字片段高亮多久（需求 §8.1：600～800ms）。
+const CARD_HIGHLIGHT: Duration = Duration::from_millis(700);
 
 /// 退出动画的亮度系数：180ms 内从满亮线性降到 0。
 fn exit_dim(elapsed: Duration) -> u8 {
@@ -2260,8 +2288,9 @@ fn draw_card(
     card: &PoliceCard,
     elapsed: Duration,
     review_window: Duration,
+    motion: &std::collections::HashMap<u64, Duration>,
 ) -> usize {
-    draw_card_dim(surface, style, card, elapsed, review_window, 255)
+    draw_card_dim(surface, style, card, elapsed, review_window, 255, motion)
 }
 
 /// 画卡片；`dim` 是整体亮度上限（255 为满亮），退出动画用它整体淡出。
@@ -2272,6 +2301,7 @@ fn draw_card_dim(
     _elapsed: Duration,
     _review_window: Duration,
     dim: u8,
+    motion: &std::collections::HashMap<u64, Duration>,
 ) -> usize {
     let [width, height] = surface.size();
     let layout = CardLayout::measure(surface, style, card);
@@ -2344,7 +2374,15 @@ fn draw_card_dim(
                 prefix,
             );
         }
-        let fade = row_fade(row.age);
+        // 刚出现/刚改写的片段亮一档，700ms 内线性回落，之后与普通行同亮度。
+        let fade = match motion.get(&row.revision) {
+            Some(age) if *age < CARD_HIGHLIGHT => {
+                let span = CARD_HIGHLIGHT.as_millis() as u32;
+                let left = span.saturating_sub(age.as_millis() as u32);
+                row_fade(row.age).saturating_add((60 * left / span) as u8)
+            }
+            _ => row_fade(row.age),
+        };
         match &row.body {
             CardBody::Line(value) => value.draw(
                 surface,
@@ -2561,6 +2599,7 @@ fn draw_sample(
                 &card,
                 Duration::ZERO,
                 card_review_window(settings.subtitle_styles.police_idle_seconds()),
+                &std::collections::HashMap::new(),
             );
         }
         Module::Lyrics => {

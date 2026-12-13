@@ -157,3 +157,18 @@ Rust 侧 `src/police_status/scope.rs`：
 | `STANDALONE_NATIVE_BRANCHES` | 未移植 | 上游用于「整段独立成句、无 UI 绑定」的分支表 |
 | 配方覆盖 | 196/488 条接受配方 | 其余 292 条为被否/重复分支，按上游口径不移植 |
 | 旧版本 `ui_annotation` 兼容 | `schema_version < 2` 走配方回退 | `schema_version` 缺失 + `issues` 非空的组合未覆盖 |
+
+## 2026-12-13 · 片段级变化检测（需求 §8）
+
+上游靠 `structureKeys()` + `FactMotion` 只给变化过的事实播动画。HUD 是即时重绘，
+没法照搬 QML 的动画树，改用「可见文字指纹」：
+
+- `CardLine::revision()`（`src/police_status.rs`）对**最终上屏的文字**做 FNV-1a：
+  整行文本 + 每个 span 的 `alert` 标记与文字。年龄增长、同一句重复播报都不改指纹；
+  换字、加颜色分段、合并行变化都会改指纹。用例 `a_line_revision_ignores_the_clock_and_tracks_the_text` 钉住。
+- 渲染端 `CaptionWindow` 维护 `line_since: HashMap<u64, Instant>`：每帧把当前卡面的
+  指纹登记首次出现时刻，并清掉已消失的指纹（防止长会话涨表）。
+- `draw_card_dim` 按 `revision` 查年龄：700ms 内亮度 `+60` 线性回落（`CARD_HIGHLIGHT`），
+  其余行仍走 `row_fade(age)`。首次出现的整卡淡入、退出淡出沿用原有 `card_since` / `CARD_EXIT`。
+
+尚未做：高度变化 150–220ms 过渡（当前版面是即时重排）、删除事实的淡出（行直接消失）。
