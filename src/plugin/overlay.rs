@@ -2818,6 +2818,7 @@ fn draw_sample(
                         observed_at_us: i64::from(30 - age) * 1_000_000,
                         reported: false,
                         muted: false,
+                        stale: false,
                     })
                     .collect(),
                 stars: Some(3),
