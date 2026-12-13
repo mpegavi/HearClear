@@ -240,6 +240,10 @@ Rust 侧 `src/police_status/scope.rs`：
   不再出现在卡上（方向/瞬时动作/计划阶段各自按窗口退场，身份与案发地永不收起）。
   回归测试 `a_travel_direction_leaves_the_card_when_its_window_closes`。
 
-**验证**：`cargo test --lib` 391 passed（新增 3 条：实例匹配与幂等续期、65 秒硬上限、
-同值复报不改 revision；另 `lifecycle` 11 条规则/边界/文案单测）；`cargo check --all-targets`
+**渲染侧弱化**：`CardField.stale` 标出「已过新鲜窗口」的事实（`Freshness::Stale`
+及以后），composer 把它和「可能」一起交给弱化色（#BFC4CC）；语义上仍分开记：
+`muted` = 不确定，`stale` = 不新。
+
+**验证**：`cargo test --lib` 393 passed（新增 3 条：实例匹配与幂等续期、65 秒硬上限、
+同值复报不改 revision；另 `lifecycle` 11 条规则/边界/文案单测与 2 条卡面级回归（方向退场、老事实标 stale））；`cargo check --all-targets`
 0 warning；`cargo fmt --check` 通过。

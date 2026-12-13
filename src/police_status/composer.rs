@@ -62,7 +62,8 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                 Suspects => fields
                     .iter()
                     .map(|field| {
-                        let (text, spans) = join_spans(&[(field.value.clone(), field.muted)], "");
+                        let (text, spans) =
+                            join_spans(&[(field.value.clone(), field.muted || field.stale)], "");
                         CardLine {
                             text,
                             age: field.age,
@@ -76,7 +77,7 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                     .map(|field| {
                         let phrase = phrase_for(field.kind, &field.value);
                         // 需求 §6.3：归属不明的特征必须显式写成「未归属」，不能默认挂到某人身上。
-                        let (text, spans) = join_spans(&[(phrase, field.muted)], "");
+                        let (text, spans) = join_spans(&[(phrase, field.muted || field.stale)], "");
                         let mut spans = spans;
                         spans.insert(
                             0,

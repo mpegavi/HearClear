@@ -116,6 +116,10 @@ pub struct CardField {
     /// 这条事实是「可能」级别（`certainty == possible`）。渲染端用未确认色
     /// #BFC4CC 画这段文字（需求 §7.6 的「未确认信息」）。
     pub(crate) muted: bool,
+    /// 这条事实已经过了自己的「新鲜」窗口（`Freshness::Stale` 及以后）。
+    /// 与 `muted` 分开记：一个说的是「不确定」，一个说的是「不新」；渲染端
+    /// 两者都画弱化色，但语义不能混。
+    pub(crate) stale: bool,
 }
 
 impl Card {
@@ -1941,6 +1945,15 @@ impl Intelligence {
                         observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
                         reported: field.value("actionPhase") == "reported",
                         muted: field.value("evidenceCertainty") == "possible",
+                        stale: lifecycle::view(
+                            &key.target,
+                            &key.detail,
+                            &field.values,
+                            field.observed_at,
+                            now,
+                        )
+                        .state
+                        .dimmed(),
                     },
                     priority,
                 ))
@@ -2976,6 +2989,15 @@ impl Intelligence {
                         observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
                         reported: field.value("actionPhase") == "reported",
                         muted: field.value("evidenceCertainty") == "possible",
+                        stale: lifecycle::view(
+                            &key.target,
+                            &key.detail,
+                            &field.values,
+                            field.observed_at,
+                            now,
+                        )
+                        .state
+                        .dimmed(),
                     },
                     priority,
                 ))
@@ -3952,6 +3974,7 @@ mod tests {
             lost: false,
             reported: false,
             fields: vec![CardField {
+                stale: false,
                 kind: CardFieldKind::Location,
                 value: "旧码头".into(),
                 age: Some(3),
@@ -4269,6 +4292,7 @@ mod tests {
     #[test]
     fn unconfirmed_facts_are_marked_muted() {
         let field = |kind: CardFieldKind, value: &str, muted: bool| CardField {
+            stale: false,
             kind,
             value: value.into(),
             age: Some(1),
@@ -4312,6 +4336,7 @@ mod tests {
     #[test]
     fn composer_follows_the_requirement_six_composition_rules() {
         let field = |kind: CardFieldKind, value: &str, subject: Option<&str>| CardField {
+            stale: false,
             kind,
             value: value.into(),
             age: Some(1),
@@ -4390,6 +4415,7 @@ mod tests {
     #[test]
     fn the_card_reads_in_the_order_the_upstream_overlay_draws_it() {
         let field = |kind: CardFieldKind, value: &str| CardField {
+            stale: false,
             kind,
             value: value.into(),
             age: Some(1),
@@ -7228,6 +7254,7 @@ mod tests {
         assert_eq!(
             card.fields,
             [CardField {
+                stale: false,
                 kind: CardFieldKind::Location,
                 value: "旧码头".into(),
                 age: Some(0),
@@ -7560,6 +7587,35 @@ mod tests {
             !late.fields.iter().any(|field| field.value.contains("北桥")),
             "a 25-second-old travel direction should be gone: {:?}",
             late.fields
+                .iter()
+                .map(|field| &field.value)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_aged_fact_is_marked_stale_while_a_fresh_one_is_not() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"location","values":{"place":"北桥","role":"reported"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let fresh = status.card(110.0).expect("card");
+        assert!(
+            !fresh.fields.iter().any(|field| field.stale),
+            "a ten-second-old place is not history yet"
+        );
+        let old = status
+            .card(140.0)
+            .expect("card stays while the pursuit is on");
+        assert!(
+            old.fields.iter().any(|field| field.stale),
+            "a forty-second-old place is history: {:?}",
+            old.fields
                 .iter()
                 .map(|field| &field.value)
                 .collect::<Vec<_>>()
