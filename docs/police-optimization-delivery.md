@@ -155,3 +155,14 @@
 | D11 覆盖优先级 | 细选择器 > 通用；重复固定首值；`historical` 独立解析与校验 | `lifecycle::set_overrides`（去重告警）、`rule`（`max_by_key(detail.is_some())`）、`checked_rule`（`historical` + `fresh≤stale≤historical≤hide`） | `a_target_only_override_does_not_shadow_a_narrower_one`、`historical_is_parsed_on_its_own_and_must_follow_stale`、`a_duplicate_override_keeps_the_first_one` |
 | D12 结束边界 | 结束音先写 `Ended` 快照再重放 | `Status::end_pursuit`（terminal/incident/updated/incident_start + 重放 `onset > stamp`） | `a_wasted_stinger_drops_the_old_pursuit_and_keeps_a_later_one` |
 | D12 无事实播报 | 删除「收到警频通报」回退 | `Intelligence::last_activity` 字段与其写入点删除、`build_card` 去掉 `or_else` | `generic_audio_does_not_extend_pursuit_or_clear_a_completed_card` |
+
+## v2.5.0 · 结构化组合与显示模型（D01 / D04 / D05 / D06 / D09 / D14）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| D01 载具前缀 | 不靠时间比较反解「驾驶/最后已知」 | `composer::scene_lines`（`stale`/`muted`/`MODE_WORDS` 判定前缀） | `keeps_sightings_together_and_police_locations_separate` |
+| D01 位置分角色 | 每个角色保留各自最新一条 | `CardField.slot`（`key.detail`）+ `scene_lines` 的 `best` 槽位表 | `case_b_a_bare_direction_leaves_before_the_place_and_the_vehicle` |
+| D05 标题时间 | 取最后一条有效通报 | `Intelligence::card`（`self.updated` → `heading_age`），删 `SearchHeading.observed_at` | `an_aged_fact_is_marked_stale_while_a_fresh_one_is_not` 等 |
+| D09 目视 | 不再隐藏全部 Location | `card()` 删除 `direct_visual && kind == Location` 分支 | `a_direct_visual_no_longer_hides_the_known_place_and_an_on_scene_unit_stays` |
+| D06 支援 | 按单位/阶段分行，时间各自独立 | `composer::deployment_lines` | `only_the_deployment_section_is_drawn_as_chips` |
+| D14 显示模型 | 稳定片段 ID、不形成第二套事实 | 新增 `src/police_status/display_model.rs`（`DisplayCard/Block/Line/Span` + `build(&Card)`） | `span_ids_ignore_the_time_bucket`、`spans_always_cover_the_whole_line` |

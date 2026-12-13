@@ -123,20 +123,29 @@ fn phrase_for(kind: CardFieldKind, value: &str) -> String {
     }
 }
 
-/// 场景区：位置与载具。多条位置播报只保留最新的一条（旧的「疑似地点」不会和
-/// 新的「最后目击」并列），载具若有就并进同一行，颜色词单独成段供渲染端标红。
+/// 场景区：位置与载具。
+///
+/// 方案 V2 §6.4 / D09：位置按「角色槽位」各自保留最新一条——最后目击地点不会
+/// 覆盖警方的搜寻范围，方向也不会挤掉地点；载具只和一条地点行合并成
+/// 「驾驶黑色轿车」，其余角色各占一行。
 fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
     let mut mobility: Option<&CardField> = None;
-    let mut place: Option<&CardField> = None;
     let mut extras: Vec<CardLine> = Vec::new();
+    // 槽位 → 该槽位最新的一条位置事实；顺序沿用 `Card::fields` 的稳定排序。
+    let mut best: BTreeMap<&str, &CardField> = BTreeMap::new();
     for field in fields {
         match field.kind {
             CardFieldKind::Mobility if mobility.is_none() => mobility = Some(field),
             CardFieldKind::Mobility => {}
             CardFieldKind::Location => {
-                if place.is_none_or(|current| field.observed_at_us >= current.observed_at_us) {
-                    place = Some(field);
-                }
+                let slot = field.slot.as_str();
+                best.entry(slot)
+                    .and_modify(|current| {
+                        if field.observed_at_us >= current.observed_at_us {
+                            *current = field;
+                        }
+                    })
+                    .or_insert(field);
             }
             CardFieldKind::Tracker => {
                 extras.push(plain_line(&format!("定位 · {}", field.value), field.age))
@@ -144,8 +153,16 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
             _ => extras.push(plain_line(&field.value, field.age)),
         }
     }
+    let mut places: Vec<&CardField> = fields
+        .iter()
+        .filter(|field| field.kind == CardFieldKind::Location)
+        .filter(|field| {
+            best.get(field.slot.as_str())
+                .is_some_and(|chosen| std::ptr::eq(*chosen, **field))
+        })
+        .copied()
+        .collect();
 
-    let mut lines = Vec::new();
     let vehicle = mobility
         .filter(|field| !field.value.trim().is_empty())
         .map(|field| {
@@ -156,15 +173,29 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
             )
         });
 
-    // 需求 §7.2：位置一行、载具一行，读成「最后已知位置：市中心」「驾驶黑色运动型轿车」，
-    // 不再用「·」把两件事挤在半句里。
-    match (place, vehicle) {
-        (Some(place), Some((mob, text, spans))) => {
+    let mut lines = Vec::new();
+    // 载具挂在第一条「地点类」角色上（方向/路线行不参与载具组合）。
+    let anchor = places
+        .iter()
+        .position(|field| !matches!(field.slot.as_str(), "travel_direction" | "travel_route"));
+    match (anchor, vehicle) {
+        (Some(index), Some((mob, text, spans))) => {
+            let place = places.remove(index);
             lines.push(plain_line(&place.value, place.age));
-            let prefix = if mob.observed_at_us >= place.observed_at_us {
-                "驾驶"
-            } else {
+            // 方案 V2 §6.3 / D01：状态来自事实本身（历史化 / 疑似 / 明确的驾驶关系），
+            // 不再拿载具与位置的观察时间互相比较来反推语义。
+            let prefix = if mob.stale {
                 "最后已知载具："
+            } else if mob.muted {
+                "疑似载具："
+            } else if split_tokens(&mob.value)
+                .iter()
+                .any(|token| MODE_WORDS.contains(token))
+            {
+                // 「徒步 / 游泳 / 跳伞」这类移动方式没有驾驶关系，直接读原文。
+                ""
+            } else {
+                "驾驶"
             };
             let full = format!("{prefix}{text}");
             let mut line_spans = vec![CardSpan::plain(prefix)];
@@ -188,13 +219,15 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
                 spans: line_spans,
             });
         }
-        (Some(place), None) => lines.push(plain_line(&place.value, place.age)),
-        (None, Some((mob, text, spans))) => lines.push(CardLine {
+        (_, Some((mob, text, spans))) => lines.push(CardLine {
             text,
             age: mob.age,
             spans,
         }),
-        (None, None) => {}
+        _ => {}
+    }
+    for place in places {
+        lines.push(plain_line(&place.value, place.age));
     }
     lines.extend(extras);
     lines
@@ -249,13 +282,9 @@ fn deployment_lines(fields: &[&CardField]) -> Vec<CardLine> {
             }
         }
     }
-    if !support.is_empty() {
-        let age = support.iter().filter_map(|(age, _)| *age).min();
-        let text = support
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>()
-            .join("、");
+    // 方案 V2 §6.7 / D06：每个单位、每个阶段各自一行、各自一个时钟，不合并成
+    // 一句再取最小年龄（那会让「刚到场」和「两分钟前在途」看起来一样新）。
+    for (age, text) in support {
         lines.push(CardLine {
             text,
             age,

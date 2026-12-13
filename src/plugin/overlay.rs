@@ -2827,6 +2827,7 @@ fn draw_sample(
                         reported: false,
                         muted: false,
                         stale: false,
+                        slot: String::new(),
                     })
                     .collect(),
                 stars: Some(3),

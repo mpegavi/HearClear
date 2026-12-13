@@ -296,3 +296,11 @@ Rust 侧 `src/police_status/scope.rs`：
 另：`KnownField::renewed` 现在按 `keys::semantic_values`（剔除 `*UpdatedAt`/`audioId`/`reportTime` 等 12 个非语义键）判语义变化，`Card::same_facts` 比 `muted`/`stale` 而不再比 `observed_at_us`——上游没有 revision 概念，这两条是我们的实现约束（方案 D08）。
 
 离线对照仍然通过：`src/police_status/parity.rs` 对 2.2.5 与 LocalizationPlus 两支、reviewed/player 两层逐条比对，白名单外零差异（上表四处都在效果层之前或之后，不改变效果到事实的映射）。
+
+## 2026-12-13 · 显示层的两处有意差异
+
+- 方向与地点：上游在 `police_ui_metadata.py` 里把「只有方向」的嫌疑方向并进上一条 location 的
+  `direction` 字段显示；我们按方案 V2 §3.3 把方向归一成独立事实键（`travel_direction`），
+  卡上单独一行「通报方向：向北」，并用自己的 8/15/20 秒窗口收口（上游跟着地点一起过期）。
+- 直接目视：上游在直接目视时会让部分地点投影提前退出；我们保留所有位置角色（§6.4），
+  只在措辞上区分「最后已知位置 / 警方搜寻范围 / 事发地」。

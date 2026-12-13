@@ -2,11 +2,12 @@
 
 #[cfg(any(windows, test))]
 mod composer;
+#[cfg(any(windows, test))]
+pub(crate) mod display_model;
 
 mod keys;
 pub(crate) mod lifecycle;
 mod metadata;
-#[cfg(test)]
 #[cfg(test)]
 mod parity;
 mod scope;
@@ -125,6 +126,9 @@ pub struct CardField {
     /// 与 `muted` 分开记：一个说的是「不确定」，一个说的是「不新」；渲染端
     /// 两者都画弱化色，但语义不能混。
     pub(crate) stale: bool,
+    /// 位置事实归一后的角色槽位（`known` / `travel_direction` / `search_area` …），
+    /// 组合层按它给每个角色保留各自最新的一条；非位置事实为空。
+    pub(crate) slot: String,
 }
 
 impl Card {
@@ -1321,7 +1325,6 @@ impl KnownField {
 
 struct SearchHeading<'a> {
     text: String,
-    observed_at: f64,
     included: [Option<&'a FieldKey>; 3],
 }
 
@@ -1933,6 +1936,7 @@ impl Intelligence {
                         value,
                         age: Some(age_seconds(now, field.observed_at)),
                         subject: None,
+                        slot: String::new(),
                         observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
                         reported: field.value("actionPhase") == "reported",
                         muted: field.value("evidenceCertainty") == "possible",
@@ -2756,7 +2760,6 @@ impl Intelligence {
         let text = text.to_owned();
         Some(SearchHeading {
             text,
-            observed_at: search.observed_at.max(loss.observed_at),
             included: [
                 Some(search_key),
                 visual_loss.map(|(key, _)| key),
@@ -2853,7 +2856,7 @@ impl Intelligence {
             })
             .map(|(_, field, _)| field.observed_at)
             .reduce(f64::max);
-        let direct_visual = entries.iter().any(|(key, field, _)| {
+        let _direct_visual = entries.iter().any(|(key, field, _)| {
             key.target == "visual"
                 && matches!(
                     field.values.get("state").map(String::as_str),
@@ -2923,9 +2926,6 @@ impl Intelligence {
                     "deployment" => CardFieldKind::Support,
                     _ => return None,
                 };
-                if direct_visual && kind == CardFieldKind::Location {
-                    return None;
-                }
                 // 上游 `police_metadata.py:604-608`：`suspect_c` 是六星通缉那一栏，
                 // 不是人物描述，从外观/衣着里剔除，免得渲染出「嫌疑人 C」占位行。
                 if matches!(kind, CardFieldKind::Appearance | CardFieldKind::Clothing)
@@ -3005,6 +3005,11 @@ impl Intelligence {
                         value,
                         age: Some(age_seconds(now, field.observed_at)),
                         subject,
+                        slot: if key.target == "location" {
+                            key.detail.clone()
+                        } else {
+                            String::new()
+                        },
                         observed_at_us: (field.observed_at * 1_000_000.0).round() as i64,
                         reported: field.value("actionPhase") == "reported",
                         muted: field.value("evidenceCertainty") == "possible",
@@ -3031,11 +3036,11 @@ impl Intelligence {
             // 仍然留在卡上：年龄与亮度照旧显示它已经过去，卡片却不会自己消失。
             fields = self.closed_support_fields(now, support_until);
         }
+        // 方案 V2 §7.1 / D05：卡头时间是「最后一次被接受的有效情报通报」，
+        // 不是某条阶段事实自己的观察时间（阶段行会更旧）。
+        let heading_age = self.updated.map(|time| age_seconds(now, time));
         if let Some(heading) = search_heading {
-            return Some(
-                Card::new(heading.text, Some(age_seconds(now, heading.observed_at)))
-                    .with_fields(fields),
-            );
+            return Some(Card::new(heading.text, heading_age).with_fields(fields));
         }
         if phase.is_none() && fields.is_empty() {
             return None;
@@ -3043,10 +3048,8 @@ impl Intelligence {
         Some(
             Card::new(
                 phase.map_or_else(|| "警情动态".into(), |(_, _, text)| text.clone()),
-                phase
-                    .map(|(_, field, _)| age_seconds(now, field.observed_at))
-                    // 没有阶段行时（只剩收口的部署行），卡头的时间取最新一条
-                    // 事实的年龄：卡头不再是「不知道多久以前」，而是跟着内容走。
+                heading_age
+                    // 没有任何有效通报时间时（只剩收口的部署行），退回内容里最新的年龄。
                     .or_else(|| fields.iter().filter_map(|field| field.age).min()),
             )
             .with_fields(fields),
@@ -4051,6 +4054,7 @@ mod tests {
             reported: false,
             fields: vec![CardField {
                 stale: false,
+                slot: String::new(),
                 kind: CardFieldKind::Location,
                 value: "旧码头".into(),
                 age: Some(3),
@@ -4359,9 +4363,18 @@ mod tests {
         let sections = card.sections();
         // 纯文字卡：任何段都不再画 chip 小方块。
         let deployment = sections.last().expect("部署段应该存在");
-        assert_eq!(deployment.lines.len(), 1);
-        let text = &deployment.lines[0].text;
-        assert!(text.contains("已到场") && text.contains("在途"), "{text}");
+        // 方案 V2 §6.7 / D06：不同单位、不同阶段各自一行，只合并同阶段同来源同时间桶。
+        let lines = deployment
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("已到场")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("在途")), "{lines:?}");
     }
 
     /// 需求 §7.6：未确认信息用 #BFC4CC 单独着色，逐字段生效，不影响已确认字段。
@@ -4369,6 +4382,7 @@ mod tests {
     fn unconfirmed_facts_are_marked_muted() {
         let field = |kind: CardFieldKind, value: &str, muted: bool| CardField {
             stale: false,
+            slot: String::new(),
             kind,
             value: value.into(),
             age: Some(1),
@@ -4413,6 +4427,7 @@ mod tests {
     fn composer_follows_the_requirement_six_composition_rules() {
         let field = |kind: CardFieldKind, value: &str, subject: Option<&str>| CardField {
             stale: false,
+            slot: String::new(),
             kind,
             value: value.into(),
             age: Some(1),
@@ -4492,6 +4507,7 @@ mod tests {
     fn the_card_reads_in_the_order_the_upstream_overlay_draws_it() {
         let field = |kind: CardFieldKind, value: &str| CardField {
             stale: false,
+            slot: String::new(),
             kind,
             value: value.into(),
             age: Some(1),
@@ -4561,17 +4577,14 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // 位置与载具跨报告时不合并（需求 §6.4）；颜色段单独成段供渲染端标红，拼起来等于整行文字。
-        assert_eq!(
-            values(&sections[0]),
-            ["疑似地点：东站", "最后已知载具：蓝色轿车"]
-        );
+        assert_eq!(values(&sections[0]), ["疑似地点：东站", "驾驶蓝色轿车"]);
         let spans = &sections[0].lines[1].spans;
         assert_eq!(
             spans
                 .iter()
                 .map(|span| span.text.as_str())
                 .collect::<String>(),
-            "最后已知载具：蓝色轿车"
+            "驾驶蓝色轿车"
         );
         assert!(spans.len() >= 2);
         assert!(spans[1].alert && spans[1].text == "蓝色");
@@ -4582,18 +4595,20 @@ mod tests {
             ["嫌疑人 A", "约 30 岁，高个子", "灰色夹克"]
         );
         assert_eq!(values(&sections[2]), ["嫌疑人 B", "戴眼镜", "长裤"]);
-        // 部署在最后一段；同一通报的部署点连成一行，支援单位并成一句。
+        // 部署在最后一段；同一通报的部署点连成一行（地点可合并），
+        // 支援单位按单位与阶段各自成行（方案 V2 §6.7 / D06）。
         assert_eq!(
             values(&sections[3]),
             [
                 "警方搜寻范围：港区 / 封路地点：西桥",
-                "特警已到场、空中单位在途",
+                "特警已到场",
+                "空中单位在途",
             ]
         );
     }
 
     #[test]
-    fn direct_visual_hides_the_known_place_and_an_on_scene_unit_stays() {
+    fn a_direct_visual_no_longer_hides_the_known_place_and_an_on_scene_unit_stays() {
         let mut status = Status::default();
         status.apply(
             reviewed(json!([
@@ -4619,7 +4634,10 @@ mod tests {
             .map(|line| line.text)
             .collect::<Vec<_>>();
         assert!(text.iter().any(|line| line.contains("已到场")));
-        assert!(text.iter().all(|line| !line.contains("旧码头")));
+        // 方案 V2 §6.4 / D09：看见目标不等于「警察掌握的地点作废」——地点按角色保留。
+        assert!(text
+            .iter()
+            .any(|line| line.contains("最后已知位置：旧码头")));
         assert!(text.iter().all(|line| !line.contains("请求支援")));
     }
 
@@ -7330,6 +7348,7 @@ mod tests {
             card.fields,
             [CardField {
                 stale: false,
+                slot: "known".into(),
                 kind: CardFieldKind::Location,
                 value: "旧码头".into(),
                 age: Some(0),
@@ -7737,6 +7756,59 @@ mod tests {
             .cloned()
             .expect("one field");
         assert_eq!(changed.revision, first.revision + 1);
+    }
+
+    /// 方案 V2 §10 案例 B：只通报方向也能单独成行；方向先过期，
+    /// 地点和载具继续留着（方向不该绑住它们，也不该被地点刷新带长）。
+    #[test]
+    fn case_b_a_bare_direction_leaves_before_the_place_and_the_vehicle() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"显化水库"}},
+                {"target":"mobility","values":{"colorLabel":"深蓝色","model":"绝致刺刑官"}},
+                {"target":"location","values":{"role":"suspect_travel_direction","direction":"向北"}}
+            ])),
+            5.0,
+            5.0,
+        );
+        let early = status.card(10.0).unwrap();
+        let text = early
+            .sections()
+            .into_iter()
+            .flat_map(|section| section.lines)
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line == "通报方向：向北"), "{text:?}");
+        assert!(
+            text.iter().any(|line| line.contains("显化水库")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("绝致刺刑官")),
+            "{text:?}"
+        );
+
+        // t=26：方向已经过了 20 秒的收口窗口，地点与载具仍在。
+        let late = status.card(26.0).unwrap();
+        let text = late
+            .sections()
+            .into_iter()
+            .flat_map(|section| section.lines)
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert!(
+            text.iter().all(|line| !line.contains("通报方向")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("显化水库")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("绝致刺刑官")),
+            "{text:?}"
+        );
     }
 
     #[test]
