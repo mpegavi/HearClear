@@ -12,7 +12,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{BOOL, HWND, LPARAM},
-    Graphics::Gdi::{CreateFontW, DeleteObject, GetStockObject, HGDIOBJ, HFONT, DEFAULT_GUI_FONT},
+    Graphics::Gdi::{CreateFontW, DeleteObject, GetStockObject, DEFAULT_GUI_FONT, HFONT, HGDIOBJ},
     UI::{
         HiDpi::{
             GetDpiForSystem, SetProcessDpiAwarenessContext,
@@ -153,7 +153,6 @@ pub fn apply_layout(parent: HWND) {
     }
 }
 
-
 unsafe extern "system" fn apply_font_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     apply_font(hwnd);
     1
@@ -166,7 +165,10 @@ fn rebuild_font() {
     }
     let font = build_font(true);
     if font == 0 {
-        FONT.store(unsafe { GetStockObject(DEFAULT_GUI_FONT) }, Ordering::Relaxed);
+        FONT.store(
+            unsafe { GetStockObject(DEFAULT_GUI_FONT) },
+            Ordering::Relaxed,
+        );
         return;
     }
     FONT.store(font, Ordering::Relaxed);
@@ -212,8 +214,16 @@ fn build_font(scaled: bool) -> HFONT {
     } else {
         face[face.len() - 1] = 0;
     }
-    let height = if scaled { scale(log.lfHeight) } else { log.lfHeight };
-    let width = if scaled { scale(log.lfWidth) } else { log.lfWidth };
+    let height = if scaled {
+        scale(log.lfHeight)
+    } else {
+        log.lfHeight
+    };
+    let width = if scaled {
+        scale(log.lfWidth)
+    } else {
+        log.lfWidth
+    };
     unsafe {
         CreateFontW(
             height,

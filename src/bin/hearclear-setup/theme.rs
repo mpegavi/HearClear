@@ -31,8 +31,8 @@ use windows_sys::Win32::{
             InitCommonControlsEx, SetWindowTheme, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
         },
         WindowsAndMessaging::{
-            EnumChildWindows, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
-            WM_CTLCOLORLISTBOX, WM_CTLCOLORSCROLLBAR, WM_CTLCOLORSTATIC,
+            EnumChildWindows, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+            WM_CTLCOLORSCROLLBAR, WM_CTLCOLORSTATIC,
         },
     },
 };

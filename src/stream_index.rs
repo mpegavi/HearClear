@@ -196,8 +196,12 @@ impl PackedIndex {
         if map.len() < HEADER_BYTES || &map[..8] != PACKED_MAGIC {
             return None;
         }
-        let word = |at: usize| -> Option<u32> { Some(u32::from_le_bytes(map.get(at..at + 4)?.try_into().ok()?)) };
-        let wide = |at: usize| -> Option<u64> { Some(u64::from_le_bytes(map.get(at..at + 8)?.try_into().ok()?)) };
+        let word = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(map.get(at..at + 4)?.try_into().ok()?))
+        };
+        let wide = |at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(map.get(at..at + 8)?.try_into().ok()?))
+        };
         if word(8)? != PACKED_VERSION {
             return None;
         }
@@ -255,9 +259,11 @@ impl PackedIndex {
         let mask = (1u64 << self.anchor_bits) - 1;
         for row in first..first + count {
             let at = self.postings_offset + row * 4;
-            let packed =
-                u64::from(u32::from_le_bytes(self.map[at..at + 4].try_into().unwrap()));
-            output.push((self.track((packed >> self.anchor_bits) as u32), (packed & mask) as i64));
+            let packed = u64::from(u32::from_le_bytes(self.map[at..at + 4].try_into().unwrap()));
+            output.push((
+                self.track((packed >> self.anchor_bits) as u32),
+                (packed & mask) as i64,
+            ));
         }
     }
 }
@@ -329,7 +335,9 @@ impl PackedWriter {
         std::fs::create_dir_all(directory)?;
         let mut buckets = Vec::with_capacity(BUCKETS);
         for bucket in 0..BUCKETS {
-            buckets.push(BufWriter::new(File::create(directory.join(format!("bucket-{bucket:03}")))?));
+            buckets.push(BufWriter::new(File::create(
+                directory.join(format!("bucket-{bucket:03}")),
+            )?));
         }
         Ok(Self {
             directory: directory.to_path_buf(),
@@ -590,14 +598,16 @@ mod tests {
             return;
         };
         let root = std::path::PathBuf::from(root);
-        let library = crate::library::Library::open(&root, "zh-Hans", crate::radio::Channel::Police)
-            .expect("open pack");
+        let library =
+            crate::library::Library::open(&root, "zh-Hans", crate::radio::Channel::Police)
+                .expect("open pack");
         let total_tracks = library.tracks.len();
         let total_seconds: f64 = library.tracks.values().map(|info| info.duration).sum();
         let path = library.waveform_path.clone().expect("waveform bank");
         let (resource, revision, fingerprint) = library.waveform_binding().unwrap();
-        let mut bank = crate::police_waveform::Bank::open(&path, &resource, &revision, &fingerprint)
-            .expect("open bank");
+        let mut bank =
+            crate::police_waveform::Bank::open(&path, &resource, &revision, &fingerprint)
+                .expect("open bank");
         let mut ids: Vec<(i64, f64)> = library
             .tracks
             .iter()
@@ -628,4 +638,3 @@ mod tests {
         );
     }
 }
-

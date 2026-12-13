@@ -27,7 +27,7 @@
 | `police_semantics.py` | 363 | police_status.rs | 部分 | 句式作用域修正 |
 | `police_metadata.py` | 652 | police_status.rs | 部分 | 载具/移动/重要度投影 |
 | `police_ui_metadata.py` | 972 | police_status.rs | 部分 | 事实→HUD 绑定 |
-| `police_scope_recipes.py` | 3,324 | — | 数据未抄 | 488 条人工配方；不是算法 |
+| `police_scope_recipes.py` | 3,324 | `police_status/scope.rs` + `assets/police_scope_recipes.json` | 已 | 196 条审核配方 + 分支索引 + 参数回收全部导出；`tools/export_scope_recipes.py` 可复现 |
 | `police_clothing.py` | 79 | police_status.rs | 已 | 衣着部位局部更新 |
 | `police_support.py` | 105 | police_status.rs | 已 | 支援阶段词 |
 | `police_discovery_process.py` | 299 | radio.rs 发现线程 | 等价 | 我们用线程而不是子进程 |
@@ -121,3 +121,39 @@
 - 未做「最后已知位置/载具」的固定前缀模板：位置/载具沿用 `field_text()` 已有的「角色 · 地点（来源）」
   措辞（如「最后目击 · 市中心（警员）」），信息量更大，也避免展示层再判一次时间语义。
 - 未做事实白闪（700 ms）：与「取消描边/呼吸/自动翻页」的整卡静态化目标冲突。
+
+## 2026-12-13 · 语义配方表移植（police_scope_recipes.py）
+
+上游 3 324 行 Python 里没有算法，只有人工审核过的事实配方。以前它是「数据未抄」，
+schema-1 目录里的老记录因此只剩标题、没有事实。本轮把数据整体搬进仓库：
+
+| 上游对象 | 落地 | 说明 |
+|---|---|---|
+| `RECIPES`（196 条） | `assets/police_scope_recipes.json` `recipes[]` | `ui_relevance` + `effects`，slot/transform 原样保留 |
+| `BRANCH_RECIPES`（2 个 archive / 96 条 rule） | 同文件 `branches` | `archive@hash → rule_hash → {line: recipe_index}` |
+| `RECOVERED_PARAMETERS`（10 组） | 同文件 `recovered[]` | `{references, text, parameters}`，按分支引用 + 原文绑定 |
+| 转换脚本 | `tools/export_scope_recipes.py` | `--check` 可做陈旧校验；重跑即复现，不手抄 |
+
+Rust 侧 `src/police_status/scope.rs`：
+
+- `effects(doc, reference)`：把 `native:archive@rule:line` 解析成三个键，先要求
+  该 rule 在报告的 `confirmed.native_rule_hashes` 里（大小写不敏感），再查表，
+  只接受 `ui_relevance == "update"` 的配方。
+- `recovered_slots(reference, utterance)`：槽位回收必须同时命中分支引用和
+  **逐字原文**（`confirmed.utterance_en`），否则不返回。
+- 配方里的 `{slot:[...], transform}` / `join_slots` 不走第二套解析，直接交给
+  `metadata.rs::bind()`——和 inline effect 同一条绑定路径，端口不会漂。
+
+接入点 `metadata.rs::reviewed_facts()`：**只有**在 inline `effects` /
+`contextual_effects` 一条都没产出时才查配方表；有 inline 事实时配方一律不参与
+（`an_inline_annotation_outranks_the_recipe_table` 用例钉住这一点）。
+
+### 剩余差异（①仍未做完的部分）
+
+| 项 | 现状 | 还差什么 |
+|---|---|---|
+| `normalize_player_effects` | 部分（目视补条目已在 `police_status.rs`） | `sanitize_player_effects` 的逐条边界未对照 |
+| `normalize_reviewed_effects` | 部分（inline + 配方两条路都在） | `police_semantics.py` 里 `VERIFIED` 白名单之外的降级分支未逐条核对 |
+| `STANDALONE_NATIVE_BRANCHES` | 未移植 | 上游用于「整段独立成句、无 UI 绑定」的分支表 |
+| 配方覆盖 | 196/488 条接受配方 | 其余 292 条为被否/重复分支，按上游口径不移植 |
+| 旧版本 `ui_annotation` 兼容 | `schema_version < 2` 走配方回退 | `schema_version` 缺失 + `issues` 非空的组合未覆盖 |

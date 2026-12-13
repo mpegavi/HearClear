@@ -16,10 +16,8 @@ fn a_finished_police_search_reaches_the_player() {
     // Generous on purpose: a loaded CI box may take seconds on a cold start,
     // and this asserts "the result is delivered", not "it is delivered fast".
     const PATIENCE: f64 = 14.0;
-    let dir = std::env::temp_dir().join(format!(
-        "hearclear-police-discovery-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("hearclear-police-discovery-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     write_channel_fixture(&dir, Channel::Police, 4, 3.0).expect("fixture builds");
 
@@ -70,12 +68,17 @@ fn a_finished_police_search_reaches_the_player() {
     );
     // The search side must actually have run, otherwise "delivered" would only
     // mean the in-thread fallback did the work.
-    assert!(detail.contains("discovery"), "search thread missing: {detail}");
+    assert!(
+        detail.contains("discovery"),
+        "search thread missing: {detail}"
+    );
     // Falling back to landmark-only has to be announced: the police channel is
     // supposed to confirm against a waveform reference, and a user whose bank
     // failed to load needs to see the difference in the log.
     assert!(
-        notices.iter().any(|notice| notice.contains("landmark only")),
+        notices
+            .iter()
+            .any(|notice| notice.contains("landmark only")),
         "silent degradation, notices were {notices:?}"
     );
 }

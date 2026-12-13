@@ -224,11 +224,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // Per-track rows in (frame, hash) ascending order.
-        let tracks: Vec<Vec<(u32, u32)>> = vec![
-            vec![(0, 7), (2, 11)],
-            vec![(1, 3), (1, 9), (5, 4)],
-            vec![],
-        ];
+        let tracks: Vec<Vec<(u32, u32)>> =
+            vec![vec![(0, 7), (2, 11)], vec![(1, 3), (1, 9), (5, 4)], vec![]];
         let mut packed = Vec::new();
         let mut offsets = vec![0u32];
         let mut expected = Vec::new();
@@ -375,7 +372,10 @@ mod tests {
             ),
         )
         .unwrap();
-        write_npy(&dir.join("track.track-postings.offsets.npy"), &[0, packed.len() as u32]);
+        write_npy(
+            &dir.join("track.track-postings.offsets.npy"),
+            &[0, packed.len() as u32],
+        );
         write_npy(&dir.join("track.track-postings.packed.npy"), &packed);
         let (offsets, packed_path) = TrackPostings::sibling_paths(&index).unwrap();
         let mut reader = TrackPostings::open(&index, &offsets, &packed_path).unwrap();
@@ -476,7 +476,8 @@ mod tests {
         ) else {
             return;
         };
-        let index = std::path::PathBuf::from(&root).join("police/unified.track-postings.index.json");
+        let index =
+            std::path::PathBuf::from(&root).join("police/unified.track-postings.index.json");
         let (offsets, packed) = TrackPostings::sibling_paths(&index).unwrap();
         let mut reader = TrackPostings::open(&index, &offsets, &packed).unwrap();
         for track in tracks.split(',') {

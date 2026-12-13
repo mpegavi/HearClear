@@ -3,9 +3,7 @@ use super::{
     window::{control, set_text},
 };
 use hearclear::{
-    hud_layout::{
-        footprint, scale_after_drag, wrap_after_drag, HudLayout, HudPanel, Module,
-    },
+    hud_layout::{footprint, scale_after_drag, wrap_after_drag, HudLayout, HudPanel, Module},
     HudPosition, HudSize, PreviewPainter, Result, Settings, SubtitleStyles,
 };
 use std::{cell::RefCell, mem::zeroed};
@@ -391,10 +389,8 @@ impl State {
     /// 位移先换回 1920×1080 上的像素，再按名义尺寸投影。自由矩形会被清掉，
     /// 否则旧的宽高会继续盖住这次缩放。
     fn resize_layout(&mut self, module: Module, drag: Drag, dx: f64, dy: f64) {
-        let Some((file_x, file_y, file_scale, file_wrap)) = self
-            .layout
-            .as_ref()
-            .map(|layout| layout.anchor(module))
+        let Some((file_x, file_y, file_scale, file_wrap)) =
+            self.layout.as_ref().map(|layout| layout.anchor(module))
         else {
             return;
         };

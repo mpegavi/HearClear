@@ -170,13 +170,7 @@ fn cache_archive(
     if let Some(size) = item.size {
         if size >= SEGMENT_THRESHOLD {
             fetched = download_segmented(
-                &item.url,
-                &partial,
-                size,
-                cancel,
-                status,
-                progress,
-                SEGMENTS,
+                &item.url, &partial, size, cancel, status, progress, SEGMENTS,
             )?;
         }
     }
@@ -240,7 +234,10 @@ fn cache_archive(
             format!(" / {} MiB", total / 1_048_576)
         };
         progress(read, total);
-        status(format!("正在校验{label}… {} MiB{total_text}", read / 1_048_576));
+        status(format!(
+            "正在校验{label}… {} MiB{total_text}",
+            read / 1_048_576
+        ));
     })? {
         let _ = fs::remove_file(&partial);
         return Err(format!("{label}的文件大小或 SHA-256 与发布记录不符。").into());

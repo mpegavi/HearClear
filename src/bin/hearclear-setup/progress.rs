@@ -7,11 +7,7 @@
 //! 总量未知的时候（比如正在解包、正在校验缓存）走一条来回滑的短条，那一段
 //! 看起来像“还在动”，比一个卡住不动的条更让人放心。
 
-use std::{
-    mem::zeroed,
-    ptr::null,
-    sync::OnceLock,
-};
+use std::{mem::zeroed, ptr::null, sync::OnceLock};
 
 use windows_sys::{
     core::w,
@@ -170,17 +166,15 @@ unsafe extern "system" fn progress_proc(
             unsafe { paint(hwnd) };
             0
         }
-        WM_NCDESTROY => {
-            unsafe {
-                KillTimer(hwnd, TIMER);
-                let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
-                if !pointer.is_null() {
-                    drop(Box::from_raw(pointer));
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                }
-                DefWindowProcW(hwnd, message, wparam, lparam)
+        WM_NCDESTROY => unsafe {
+            KillTimer(hwnd, TIMER);
+            let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+            if !pointer.is_null() {
+                drop(Box::from_raw(pointer));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
-        }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        },
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
@@ -207,9 +201,8 @@ unsafe fn paint(hwnd: HWND) {
         return;
     }
     unsafe { fill(dc, 0, 0, width, height, theme::track()) };
-    let (done, total, busy) = unsafe { state_of(hwnd) }.map_or((0, 0, false), |state| {
-        (state.done, state.total, state.busy)
-    });
+    let (done, total, busy) = unsafe { state_of(hwnd) }
+        .map_or((0, 0, false), |state| (state.done, state.total, state.busy));
     if busy {
         let (left, right) = if total == 0 {
             // 总量未知：一块来回滑的短条。

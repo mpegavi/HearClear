@@ -29,16 +29,21 @@ fn the_baked_fixture_scores_cleanly_through_the_matcher() {
     let mut wrong = 0u64;
     let mut locked_at: Vec<Option<f64>> = vec![None; labels.regions.len()];
     loop {
-        wav.read(&mut samples, (wav.rate / 20).max(1) as usize).unwrap();
+        wav.read(&mut samples, (wav.rate / 20).max(1) as usize)
+            .unwrap();
         if samples.is_empty() {
             break;
         }
         cursor += samples.len() as u64;
         let time = cursor as f64 / f64::from(wav.rate);
         stream.push(&samples, time).unwrap();
-        let Some(index) = labels.at(time) else { continue };
+        let Some(index) = labels.at(time) else {
+            continue;
+        };
         let locked = stream.locked(time);
-        let observed = locked.as_ref().map(|(id, position)| (id.as_str(), *position));
+        let observed = locked
+            .as_ref()
+            .map(|(id, position)| (id.as_str(), *position));
         match score_at(&labels.regions[index], time, observed) {
             Outcome::Correct => {
                 correct += 1;

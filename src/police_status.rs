@@ -3,6 +3,7 @@
 #[cfg(any(windows, test))]
 mod composer;
 mod metadata;
+mod scope;
 mod support;
 
 use crate::{sqlite::Db, Result, DEFAULT_POLICE_IDLE_SECONDS};

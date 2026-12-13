@@ -9,7 +9,9 @@ fn noise(seed: u64) -> Vec<f32> {
     let mut state = seed | 1;
     let mut out = Vec::new();
     while out.len() < 25909 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let value = ((state >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0;
         // A little structure so the peak picker has something to pick.
         let tone = (out.len() as f32 * 0.05).sin() * 0.3;
@@ -46,7 +48,11 @@ fn measure_the_library_sweep() {
     let cold = noise(9);
     let started = Instant::now();
     let cold_hashes = crate::fingerprint::shared_hashes(&cold, density);
-    eprintln!("cold hashes: {} in {:?}", cold_hashes.len(), started.elapsed());
+    eprintln!(
+        "cold hashes: {} in {:?}",
+        cold_hashes.len(),
+        started.elapsed()
+    );
 
     let mut postings = Vec::new();
     let started = Instant::now();
@@ -107,10 +113,7 @@ fn measure_the_sqlite_sweep() {
             library.postings(hash, &mut postings).expect("postings");
             rows += postings.len();
         }
-        eprintln!(
-            "{label}: {rows} rows in {:?}",
-            started.elapsed()
-        );
+        eprintln!("{label}: {rows} rows in {:?}", started.elapsed());
     }
 }
 

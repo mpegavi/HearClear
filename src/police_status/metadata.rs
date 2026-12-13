@@ -1,4 +1,4 @@
-use super::{clean, Fact};
+use super::{clean, scope, Fact};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -101,6 +101,37 @@ pub(super) fn reviewed_facts(doc: &Value, annotation: &Value) -> Vec<Fact> {
             }
         }
     }
+    // Reviewed recipes: a record built before schema 2 keeps only the native
+    // branch reference. Consult the ported recipe table only when the inline
+    // annotation produced nothing, and only for a hash the report verified.
+    let mut owned: Vec<Value> = Vec::new();
+    let mut recovered: Vec<Value> = Vec::new();
+    if items.is_empty() {
+        let utterance = doc["confirmed"]["utterance_en"]
+            .as_str()
+            .unwrap_or_default();
+        for reference in annotation["review_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let Some(effects) = scope::effects(doc, reference) else {
+                continue;
+            };
+            if slots.is_empty() {
+                recovered = scope::recovered_slots(reference, utterance);
+            }
+            owned = effects;
+            break;
+        }
+        items.extend(owned.iter());
+    }
+    let slots: Vec<&Value> = if recovered.is_empty() {
+        slots
+    } else {
+        recovered.iter().collect()
+    };
     for branch in annotation["conditional_effects"]
         .as_array()
         .into_iter()
@@ -921,7 +952,69 @@ fn flatten(values: &Map<String, Value>) -> BTreeMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::vehicle_name;
+    use super::{reviewed_facts, vehicle_name};
+    use serde_json::json;
+
+    fn legacy_report() -> serde_json::Value {
+        json!({
+            "metadata_status": "verified_event",
+            "confirmed": {
+                "native_rule_hashes": ["04e24135"],
+                "utterance_en": "",
+                "parameters": [{
+                    "slot_name": "street",
+                    "value_zh": "市中心",
+                    "value_en": "Downtown",
+                    "value_basis": "verified_original_grammar_expansion",
+                    "children": []
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn a_legacy_record_recovers_its_reviewed_recipe() {
+        // Schema-1 catalogs keep only the branch ref; the recipe table has to
+        // supply the effects, otherwise the card is a title with no facts.
+        let doc = legacy_report();
+        let annotation = json!({
+            "schema_version": 1,
+            "review_refs": ["native:data.rpf@1ad43000:04e24135:1"]
+        });
+        let facts = reviewed_facts(&doc, &annotation);
+        let place = facts
+            .iter()
+            .find(|fact| fact.target == "location")
+            .and_then(|fact| fact.values.get("place"))
+            .cloned();
+        assert_eq!(place.as_deref(), Some("市中心"));
+        assert_eq!(
+            facts
+                .iter()
+                .find(|fact| fact.target == "location")
+                .unwrap()
+                .values["role"],
+            "abandoned_vehicle_site"
+        );
+    }
+
+    #[test]
+    fn an_inline_annotation_outranks_the_recipe_table() {
+        let doc = legacy_report();
+        let annotation = json!({
+            "schema_version": 1,
+            "review_refs": ["native:data.rpf@1ad43000:04e24135:1"],
+            "effects": [{
+                "target": "search",
+                "operation": "set",
+                "values": {"state": "searching"},
+                "qualifiers": {"time_scope": "current", "certainty": "asserted"}
+            }]
+        });
+        let facts = reviewed_facts(&doc, &annotation);
+        assert!(facts.iter().any(|fact| fact.target == "search"));
+        assert!(!facts.iter().any(|fact| fact.target == "location"));
+    }
 
     #[test]
     fn a_vehicle_name_keeps_only_the_name() {

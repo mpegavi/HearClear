@@ -13,7 +13,10 @@ use std::{ffi::OsString, path::Path, process::ExitCode, time::Instant};
 fn run() -> Result<(), String> {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.is_empty() {
-        return Err("Usage: hearclear-index <pack directory> [--language zh-Hans] [--limit N] [--force]".into());
+        return Err(
+            "Usage: hearclear-index <pack directory> [--language zh-Hans] [--limit N] [--force]"
+                .into(),
+        );
     }
     let root = Path::new(&args.remove(0)).to_path_buf();
     let mut language = "zh-Hans".to_string();
@@ -59,7 +62,11 @@ fn run() -> Result<(), String> {
         if last.elapsed().as_secs() >= 10 {
             last = Instant::now();
             let elapsed = started.elapsed().as_secs_f64();
-            let rate = if done == 0 { 0.0 } else { done as f64 / elapsed };
+            let rate = if done == 0 {
+                0.0
+            } else {
+                done as f64 / elapsed
+            };
             let eta = if rate > 0.0 {
                 (total - done) as f64 / rate
             } else {
@@ -67,9 +74,7 @@ fn run() -> Result<(), String> {
             };
             println!(
                 "{done}/{total} tracks, {:.0} tracks/s, elapsed {:.0}s, eta {:.0}s",
-                rate,
-                elapsed,
-                eta
+                rate, elapsed, eta
             );
         }
     });
