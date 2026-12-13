@@ -3,8 +3,9 @@
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use hearclear::release_feed::{self, Manifest};
@@ -115,10 +116,13 @@ fn sha256_of(path: &Path) -> Result<String, String> {
 }
 
 /// 下载安装包到 `cache`，长度与 sha256 都对得上才算成功。
+///
+/// 下载的同时盯着文件大小报进度：包里三十兆，界面上要看得见它一点点长大。
 pub fn download(
     manifest: &Manifest,
     cache: &Path,
     status: &dyn Fn(String),
+    progress: &dyn Fn(u64, u64),
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(cache).map_err(|error| error.to_string())?;
     let target = cache.join(format!("HearClear-v{}-windows-x64.zip", manifest.version));
@@ -138,7 +142,7 @@ pub fn download(
     let mut fetched = false;
     for url in &urls {
         status(format!("正在下载 v{}…", manifest.version));
-        let status_line = curl_command()
+        let mut child = curl_command()
             .args([
                 "--disable",
                 "--fail",
@@ -163,8 +167,28 @@ pub fn download(
                 &target.to_string_lossy(),
             ])
             .arg(url)
-            .status()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|error| format!("调用 curl 失败：{error}"))?;
+        let outcome = loop {
+            match child.try_wait() {
+                Ok(Some(exit)) => break Ok(exit),
+                Ok(None) => {
+                    let done = std::fs::metadata(&target).map_or(0, |meta| meta.len());
+                    progress(done, manifest.size.unwrap_or(0));
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Err(error) => break Err(format!("等待下载进程出错：{error}")),
+            }
+        };
+        let status_line = match outcome {
+            Ok(exit) => exit,
+            Err(error) => {
+                let _ = std::fs::remove_file(&target);
+                return Err(error);
+            }
+        };
         if status_line.success() {
             fetched = true;
             break;
@@ -210,6 +234,7 @@ pub fn check_and_prepare(
     exe_dir: &Path,
     cancel: &AtomicBool,
     status: &dyn Fn(String),
+    progress: &dyn Fn(u64, u64),
 ) -> Result<String, String> {
     let manifest = match check()? {
         Some(manifest) => manifest,
@@ -219,9 +244,12 @@ pub fn check_and_prepare(
         "发现新版本 v{}（当前 {CURRENT}），正在下载…",
         manifest.version
     ));
-    let zip = download(&manifest, &cache_dir(exe_dir), status)?;
+    let zip = download(&manifest, &cache_dir(exe_dir), status, progress)?;
     status("正在展开更新包…".to_owned());
-    resources::stage_app_update(&zip, exe_dir, cancel, &|_| {})
+    // 展开阶段没有字节数可报，进度条走「总量未知」的那条动画。
+    progress(0, 0);
+    resources::stage_app_update(&zip, exe_dir, cancel, &|line| status(line))
         .map_err(|error| error.to_string())?;
+    progress(1, 1);
     Ok(manifest.version)
 }

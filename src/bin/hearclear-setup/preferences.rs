@@ -82,9 +82,9 @@ impl Preferences {
             module,
             controls: Vec::new(),
         };
-        form.group([20, 54, 521, 120], "字幕显示")?;
-        form.group([20, 187, 521, 168], "资源与布局")?;
-        form.group([20, 366, 521, 93], "全局快捷键")?;
+        form.group([20, 54, 521, 116], "字幕显示")?;
+        form.group([20, 185, 521, 168], "资源与布局")?;
+        form.group([20, 368, 521, 82], "全局快捷键")?;
         let show_subtitles = form.checkbox(
             [34, 76, 475, 23],
             0,
@@ -107,25 +107,25 @@ impl Preferences {
         )?;
 
         form.label(
-            [34, settings_layout::combo_label_y(211), 113, 22],
+            [34, settings_layout::combo_label_y(209), 113, 22],
             "数据库语言",
         )?;
         let language = form.combo(
-            [163, 211, 362, 100],
+            [163, 209, 362, 100],
             &["简体中文", "繁體中文"],
             usize::from(settings.language == "zh-Hant"),
         )?;
         form.label(
-            [34, settings_layout::field_label_y(242), 113, 22],
+            [34, settings_layout::field_label_y(241), 113, 22],
             "GameSub 目录",
         )?;
         let resource_dir = form.edit(
-            [163, 242, 271, 24],
+            [163, 241, 271, 24],
             &settings.resource_dir.to_string_lossy(),
         )?;
-        form.button([445, 241, 81, 26], BROWSE_RESOURCES, "浏览…")?;
+        form.button([445, 240, 81, 26], BROWSE_RESOURCES, "浏览…")?;
         let use_layout = form.checkbox(
-            [34, 268, 490, 22],
+            [34, 266, 490, 22],
             USE_LAYOUT,
             "使用导入的 HUD 布局",
             settings.use_custom_layout,
@@ -135,23 +135,23 @@ impl Preferences {
             .as_deref()
             .map(|path| path.to_string_lossy())
             .unwrap_or_default();
-        let layout_file = form.edit([34, 291, 400, 24], &layout_text)?;
+        let layout_file = form.edit([34, 289, 400, 24], &layout_text)?;
         set_cue(layout_file, "自动查找 hud-layout.json");
-        form.button([445, 290, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
-        let layout_hint = form.label([34, 320, 487, 28], "")?;
+        form.button([445, 288, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
+        let layout_hint = form.label([34, 318, 487, 28], "")?;
 
         form.label(
-            [34, settings_layout::field_label_y(390), 122, 22],
+            [34, settings_layout::field_label_y(388), 122, 22],
             "打开设置",
         )?;
-        let settings_hotkey = form.hotkey([163, 390, 134, 24], settings.settings_hotkey)?;
+        let settings_hotkey = form.hotkey([163, 388, 134, 24], settings.settings_hotkey)?;
         form.label(
-            [319, settings_layout::field_label_y(390), 75, 22],
+            [319, settings_layout::field_label_y(388), 75, 22],
             "切换字幕",
         )?;
-        let toggle_hotkey = form.hotkey([400, 390, 126, 24], settings.toggle_hotkey)?;
+        let toggle_hotkey = form.hotkey([400, 388, 126, 24], settings.toggle_hotkey)?;
         form.label(
-            [34, 426, 490, 22],
+            [34, 420, 490, 22],
             "点击输入框后按组合键。退格或 Delete 清空。",
         )?;
 
@@ -414,7 +414,7 @@ impl StylesPage {
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
         form.group([20, 54, 521, 266], "分频道字体与语言")?;
-        form.group([20, 330, 521, 82], "歌词")?;
+        form.group([20, 335, 521, 82], "歌词")?;
         form.label([34, 78, 86, 22], "区域")?;
         form.label([126, 78, 140, 22], "字体")?;
         form.label([272, 78, 56, 22], "字间距")?;

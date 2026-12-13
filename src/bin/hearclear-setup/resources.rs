@@ -83,6 +83,7 @@ pub fn fetch(
     root: &Path,
     cancel: &AtomicBool,
     status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
 ) -> Result<String> {
     check_cancel(cancel)?;
     if let Some(version) =
@@ -90,7 +91,9 @@ pub fn fetch(
     {
         return Ok(format!("{}已安装 {}。", pack.label(), version));
     }
-    let destination = cache_archive(download, cache, cancel, pack.label(), status)?;
+    let destination = cache_archive(download, cache, cancel, pack.label(), status, progress)?;
+    // 解包阶段没有字节数可报，进度条走「总量未知」的那条动画。
+    progress(0, 0);
     status(format!(
         "正在解包并安装{} {}…",
         pack.label(),
@@ -119,6 +122,7 @@ fn cache_archive(
     cancel: &AtomicBool,
     label: &str,
     status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
 ) -> Result<PathBuf> {
     use std::{process::Stdio, thread, time::Duration};
 
@@ -134,7 +138,9 @@ fn cache_archive(
     let stamp = cache.join(format!("{}.verified", item.filename));
     let valid_cache = if destination.try_exists()? {
         status(format!("正在检查已下载的{label}…"));
-        verified_download(&destination, &stamp, &item, cancel, &|_, _| {})?
+        verified_download(&destination, &stamp, &item, cancel, &|read, total| {
+            progress(read, total)
+        })?
     } else {
         false
     };
@@ -163,7 +169,15 @@ fn cache_archive(
     let mut fetched = false;
     if let Some(size) = item.size {
         if size >= SEGMENT_THRESHOLD {
-            fetched = download_segmented(&item.url, &partial, size, cancel, status, SEGMENTS)?;
+            fetched = download_segmented(
+                &item.url,
+                &partial,
+                size,
+                cancel,
+                status,
+                progress,
+                SEGMENTS,
+            )?;
         }
     }
     if !fetched {
@@ -210,6 +224,7 @@ fn cache_archive(
             let size = item
                 .size
                 .map_or_else(String::new, |size| format!(" / {} MiB", size / 1_048_576));
+            progress(bytes, item.size.unwrap_or(0));
             status(format!("正在下载{label}… {} MiB{size}", bytes / 1_048_576));
             thread::sleep(Duration::from_millis(400));
         };
@@ -219,12 +234,13 @@ fn cache_archive(
         }
     }
     if !matches_download(&partial, &item, cancel, &|read, total| {
-        let total = if total == 0 {
+        let total_text = if total == 0 {
             String::new()
         } else {
             format!(" / {} MiB", total / 1_048_576)
         };
-        status(format!("正在校验{label}… {} MiB{total}", read / 1_048_576));
+        progress(read, total);
+        status(format!("正在校验{label}… {} MiB{total_text}", read / 1_048_576));
     })? {
         let _ = fs::remove_file(&partial);
         return Err(format!("{label}的文件大小或 SHA-256 与发布记录不符。").into());
@@ -290,6 +306,7 @@ fn download_segmented(
     size: u64,
     cancel: &AtomicBool,
     status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
     segments: usize,
 ) -> Result<bool> {
     use std::{process::Stdio, thread, time::Duration};
@@ -371,6 +388,7 @@ fn download_segmented(
             bytes / 1_048_576,
             size / 1_048_576
         ));
+        progress(bytes, size);
         thread::sleep(Duration::from_millis(400));
     };
     if !complete {
@@ -611,6 +629,7 @@ pub fn fetch_upgrade(
     directory: &Path,
     cancel: &AtomicBool,
     status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
 ) -> Result<String> {
     let root = hearclear::configured_resource_directory(directory)?;
     let marker = cache.join(format!("{}.applied", upgrade.filename));
@@ -634,7 +653,9 @@ pub fn fetch_upgrade(
         url: upgrade.url.clone(),
         published: upgrade.published.clone(),
     };
-    let package = cache_archive(&item, cache, cancel, "增量更新包", status)?;
+    let package = cache_archive(&item, cache, cancel, "增量更新包", status, progress)?;
+    // 解包阶段没有字节数可报，进度条走「总量未知」的那条动画。
+    progress(0, 0);
     let summary = apply_upgrade(&package, directory, None, cancel, status)?;
     if let Some(installed) = installed_version(&root, Channel::Police)? {
         let _ = fs::write(&marker, installed.to_string());

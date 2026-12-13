@@ -2,6 +2,7 @@ use super::{
     app_update,
     layout_preview::LayoutPreview,
     preferences::{self, AppearancePage, PolicePage, Preferences, StylesPage},
+    progress,
     release_catalog::{Catalog, LIST_FRESHNESS},
     resources::{self, Pack},
     theme, ui,
@@ -72,6 +73,8 @@ const CHANNEL_HINT: &str = "勾选设置默认开关。「游戏内状态」会�
 
 enum Update {
     Status(String),
+    /// 下载进度：已完成字节、总量（0 表示总量未知）。
+    Progress(u64, u64),
     Installed(Pack),
     Upgraded,
     Finished(Result<String>),
@@ -85,6 +88,8 @@ struct Job {
 /// 「检查新版本」跑在后台线程里，消息走这里回主线程。
 enum AppUpdate {
     Status(String),
+    /// 下载进度：已完成字节、总量（0 表示总量未知）。
+    Progress(u64, u64),
     Done(std::result::Result<String, String>),
 }
 
@@ -121,7 +126,7 @@ struct SetupWindow {
     subtitles_tab: HWND,
     downloads_tab: HWND,
     about_tab: HWND,
-    about_controls: [HWND; 6],
+    about_controls: [HWND; 7],
     channels_tab: HWND,
     page: Page,
     channel_checks: [HWND; 4],
@@ -138,7 +143,7 @@ struct SetupWindow {
     npc_mode: HWND,
     next_status: Instant,
     language: String,
-    download_controls: [HWND; 12],
+    download_controls: [HWND; 13],
     channel_groups: [HWND; 2],
     download_hint: HWND,
     download_selection: HWND,
@@ -154,6 +159,10 @@ struct SetupWindow {
     status: HWND,
     download: HWND,
     close: HWND,
+    /// 「资源下载」页的进度条：整包与增量包共用一条。
+    download_progress: HWND,
+    /// 「关于」页的进度条：更新包下载时用。
+    about_progress: HWND,
     job: Option<Job>,
     update_lookup: Option<mpsc::Receiver<AppUpdate>>,
     /// 更新已备好：等当前下载收尾后就退出窗口。
@@ -319,7 +328,9 @@ impl SetupWindow {
 警频数据：© Veyra-LocalizationPlus 各贡献者。",
         )?;
         let about_check = button([20, 440, 140, 28], ABOUT_CHECK, "检查新版本")?;
-        let about_status = text([170, 438, 351, 50], "")?;
+        let about_status = text([170, 434, 351, 40], "")?;
+        // 更新包下载时，这条进度条显示它有多大、下了多少。
+        let about_progress = progress::create(hwnd, module, [20, 478, 521, 8])?;
         let about_controls = [
             about_name,
             about_version,
@@ -327,6 +338,7 @@ impl SetupWindow {
             about_links,
             about_check,
             about_status,
+            about_progress,
         ];
         let styles = StylesPage::create(hwnd, module, settings, &directory)?;
         let appearance = AppearancePage::create(hwnd, module, settings, &directory)?;
@@ -346,7 +358,7 @@ impl SetupWindow {
 
         let channel_groups = [
             group([20, 54, 521, 258], "频道")?,
-            group([20, 320, 521, 126], "其他显示选项")?,
+            group([20, 327, 521, 119], "其他显示选项")?,
         ];
         let channel_hint = text([34, 76, 493, 34], CHANNEL_HINT)?;
         let default_display_heading = text([34, 118, 110, 22], "默认开启")?;
@@ -384,20 +396,20 @@ impl SetupWindow {
             channel_live[i] = text([396, y + 4, 120, 22], "")?;
         }
         let steady_lyrics = checkbox(
-            [34, 342, 493, 28],
+            [34, 345, 493, 28],
             "减少歌词动态效果（换句时直接切换）",
             settings.steady_lyrics,
         )?;
         let media_stereo_filter = checkbox(
-            [34, 376, 493, 28],
+            [34, 379, 493, 28],
             "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
-        let npc_mode_hint = text([34, 410, 110, 22], "路人对白模式")?;
+        let npc_mode_hint = text([34, 413, 110, 22], "路人对白模式")?;
         let npc_mode = preferences::dropdown(
             hwnd,
             module,
-            [149, 406, 377, 120],
+            [149, 409, 377, 120],
             &[
                 "补全下一句（听不清时按对白目录补）",
                 "只显示有音频依据的句子（可能漏句）",
@@ -442,6 +454,8 @@ impl SetupWindow {
         let open_resources = button([20, 300, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
         let download_selection = text([153, 302, 388, 22], "")?;
         let status = text([20, 356, 521, 92], "")?;
+        // 整包与增量包共用这一条进度条：下载时看它一点点长满，装完就清空。
+        let download_progress = progress::create(hwnd, module, [20, 456, 521, 10])?;
         let apply = button([301, 492, 125, 30], preferences::SAVE, "保存设置")?;
         let download = button([301, 492, 125, 30], DOWNLOAD, "下载／更新所选")?;
         let refresh_releases = button([20, 492, 125, 30], REFRESH_RELEASES, "检查更新")?;
@@ -510,6 +524,7 @@ impl SetupWindow {
                 status,
                 download,
                 refresh_releases,
+                download_progress,
             ],
             resource_label,
             resource_dir,
@@ -519,6 +534,8 @@ impl SetupWindow {
             status,
             download,
             close,
+            download_progress,
+            about_progress,
             job: None,
             update_lookup: None,
             exit_when_idle: false,
@@ -639,14 +656,22 @@ impl SetupWindow {
             return;
         };
         set_text(status, "正在检查新版本…");
+        progress::clear(self.about_progress);
         let (sender, receiver) = mpsc::channel();
         let cancel = AtomicBool::new(false);
         match thread::Builder::new()
             .name("HearClear app update".into())
             .spawn(move || {
-                let result = app_update::check_and_prepare(&exe_dir, &cancel, &|line| {
-                    let _ = sender.send(AppUpdate::Status(line));
-                });
+                let result = app_update::check_and_prepare(
+                    &exe_dir,
+                    &cancel,
+                    &|line| {
+                        let _ = sender.send(AppUpdate::Status(line));
+                    },
+                    &|done, total| {
+                        let _ = sender.send(AppUpdate::Progress(done, total));
+                    },
+                );
                 let _ = sender.send(AppUpdate::Done(result.map_err(|error| error.to_string())));
             }) {
             Ok(_) => self.update_lookup = Some(receiver),
@@ -667,6 +692,10 @@ impl SetupWindow {
                     set_text(status, &line);
                     continue;
                 }
+                Ok(AppUpdate::Progress(done, total)) => {
+                    progress::set(self.about_progress, done, total);
+                    continue;
+                }
                 Ok(AppUpdate::Done(result)) => {
                     done = Some(result);
                     break;
@@ -676,6 +705,8 @@ impl SetupWindow {
             }
         }
         self.update_lookup = None;
+        // 无论成没成，这条进度条都不再需要了。
+        progress::clear(self.about_progress);
         match done {
             Some(Ok(version)) if version.is_empty() => set_text(
                 status,
@@ -1226,12 +1257,23 @@ impl SetupWindow {
                 let status = |message| {
                     let _ = sender.send(Update::Status(message));
                 };
+                // 下载进度回主线程画进度条：字节数从哪来就报哪来，没有总量就报 0。
+                let progress = |done, total| {
+                    let _ = sender.send(Update::Progress(done, total));
+                };
                 let result = (|| {
                     let mut installed = Vec::new();
                     let mut failed = Vec::new();
                     for (pack, asset) in selected {
-                        match resources::fetch(pack, &asset, &cache, &root, &worker_cancel, &status)
-                        {
+                        match resources::fetch(
+                            pack,
+                            &asset,
+                            &cache,
+                            &root,
+                            &worker_cancel,
+                            &status,
+                            &progress,
+                        ) {
                             Ok(message) => {
                                 installed.push(message);
                                 let _ = sender.send(Update::Installed(pack));
@@ -1251,6 +1293,7 @@ impl SetupWindow {
                             &mods,
                             &worker_cancel,
                             &status,
+                            &progress,
                         ) {
                             Ok(message) => {
                                 installed.push(message);
@@ -1276,6 +1319,8 @@ impl SetupWindow {
         }
         self.job = Some(Job { updates, cancel });
         self.set_busy(true);
+        // 新任务开始，先把上一条进度清掉。
+        progress::clear(self.download_progress);
         set_text(self.status, "正在准备下载…");
     }
 
@@ -1285,6 +1330,10 @@ impl SetupWindow {
             let result = match job.updates.try_recv() {
                 Ok(Update::Status(message)) => {
                     set_text(self.status, &message);
+                    continue;
+                }
+                Ok(Update::Progress(done, total)) => {
+                    progress::set(self.download_progress, done, total);
                     continue;
                 }
                 Ok(Update::Installed(pack)) => {
@@ -1304,6 +1353,8 @@ impl SetupWindow {
             let cancelled = job.cancel.load(Ordering::Relaxed);
             self.job = None;
             self.set_busy(false);
+            // 任务结束，进度条不留着半满的样子。
+            progress::clear(self.download_progress);
             if self.exit_when_idle {
                 self.exit_when_idle = false;
                 unsafe { DestroyWindow(owner) };
@@ -1572,10 +1623,14 @@ fn exe_dir() -> Option<PathBuf> {
 /// 起替换脚本并提示用户关窗口。
 fn launch_replace(dir: &Path, hwnd: HWND, status: HWND, note: &str) {
     // 替换脚本没有控制台窗口：它等本进程退出后再覆盖文件并重启程序。
+    //
+    // 这里不能写成 `cmd /C start "" apply-hearclear-update.cmd`：`start` 会另开
+    // 一个控制台，脚本跑多久那个黑窗口就开多久，用户看着像程序崩了。直接让
+    // cmd 执行脚本，配 `CREATE_NO_WINDOW`，就一个控制台都不出现。
     let mut command = Command::new("cmd");
     command
         .current_dir(dir)
-        .args(["/C", "start", "", "apply-hearclear-update.cmd"])
+        .args(["/C", "apply-hearclear-update.cmd"])
         .creation_flags(CREATE_NO_WINDOW);
     let _ = command.spawn();
     set_text(status, &format!("{note}"));

@@ -11,6 +11,8 @@ mod layout_preview;
 #[cfg(windows)]
 mod preferences;
 #[cfg(windows)]
+mod progress;
+#[cfg(windows)]
 mod theme;
 #[cfg(windows)]
 mod ui;
@@ -76,6 +78,7 @@ fn run() -> Result<()> {
                     &root,
                     &std::sync::atomic::AtomicBool::new(false),
                     &|status| println!("{status}"),
+                    &|done, total| println!("{} / {}", done, total),
                 )?;
                 Ok(())
             }

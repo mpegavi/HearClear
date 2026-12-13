@@ -58,19 +58,25 @@ const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
 }
 
 /// 深色配色：整窗一个底色，输入框略亮，正文接近白。
-const DARK: (COLORREF, COLORREF, COLORREF, COLORREF) = (
+///
+/// 依次是：底色、输入框底色、文字色、次要文字色、进度条底槽色、强调色。
+const DARK: (COLORREF, COLORREF, COLORREF, COLORREF, COLORREF, COLORREF) = (
     rgb(0x1b, 0x1a, 0x18),
     rgb(0x2d, 0x2b, 0x28),
     rgb(0xf1, 0xec, 0xe6),
     rgb(0xa6, 0x9d, 0x93),
+    rgb(0x3a, 0x37, 0x33),
+    rgb(0xf9, 0x73, 0x16),
 );
 
 /// 浅色配色：深色控件拿不到时用。同样只有输入框比底色亮。
-const LIGHT: (COLORREF, COLORREF, COLORREF, COLORREF) = (
+const LIGHT: (COLORREF, COLORREF, COLORREF, COLORREF, COLORREF, COLORREF) = (
     rgb(0xfa, 0xf8, 0xf5),
     rgb(0xff, 0xff, 0xff),
     rgb(0x1f, 0x1d, 0x1a),
     rgb(0x6b, 0x66, 0x5f),
+    rgb(0xe2, 0xdc, 0xd4),
+    rgb(0xc2, 0x53, 0x0b),
 );
 
 struct Look {
@@ -78,6 +84,8 @@ struct Look {
     page: COLORREF,
     field: COLORREF,
     ink: COLORREF,
+    track: COLORREF,
+    accent: COLORREF,
     page_brush: HBRUSH,
     field_brush: HBRUSH,
 }
@@ -90,12 +98,14 @@ static CONTEXT: Mutex<Option<(isize, PathBuf)>> = Mutex::new(None);
 pub fn install() {
     let themed = act_context();
     let dark = themed;
-    let (page, field, ink, _) = if dark { DARK } else { LIGHT };
+    let (page, field, ink, _, track, accent) = if dark { DARK } else { LIGHT };
     let look = Look {
         dark,
         page,
         field,
         ink,
+        track,
+        accent,
         page_brush: unsafe { CreateSolidBrush(page) },
         field_brush: unsafe { CreateSolidBrush(field) },
     };
@@ -111,6 +121,16 @@ pub fn background_brush() -> HBRUSH {
     // 拿不到配色时退回系统底色，Windows 自己会画背景。
     LOOK.get()
         .map_or((COLOR_WINDOW + 1) as HBRUSH, |look| look.page_brush)
+}
+
+/// 进度条的填充色：深色底上是暖橙，浅色底上是压深一档的橙。
+pub fn accent() -> COLORREF {
+    LOOK.get().map_or(rgb(0xf9, 0x73, 0x16), |look| look.accent)
+}
+
+/// 进度条的底槽色：比窗口底色亮一点，空的时候也看得出进度条在哪。
+pub fn track() -> COLORREF {
+    LOOK.get().map_or(rgb(0x3a, 0x37, 0x33), |look| look.track)
 }
 
 /// 窗口建好后调用：标题栏跟配色，子控件换成对应的主题外观。
