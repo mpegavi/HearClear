@@ -145,6 +145,9 @@ struct CaptionWindow {
     card_since: Option<Instant>,
     /// 每个文字片段指纹第一次出现的时刻；用于局部淡入/高亮，卡片清空时一并清掉。
     line_since: std::collections::HashMap<u64, Instant>,
+    /// 上一帧目标的卡片高度，以及高度开始变化时的「原高度 + 时刻」。
+    card_height: Option<i32>,
+    card_size_from: Option<(i32, Instant)>,
     card_page: usize,
     card_pages: usize,
     /// 卡片输入消失后，退出淡出动画的起始时刻。
@@ -210,6 +213,8 @@ impl CaptionWindow {
             card: None,
             card_since: None,
             line_since: std::collections::HashMap::new(),
+            card_height: None,
+            card_size_from: None,
             card_page: 0,
             card_pages: 1,
             card_exit_started: None,
@@ -518,6 +523,9 @@ impl CaptionWindow {
                 self.card = None;
                 self.card_pages = 1;
                 self.card_page = 0;
+                self.card_height = None;
+                self.card_size_from = None;
+                self.line_since.clear();
                 self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
                 return;
             }
@@ -560,6 +568,9 @@ impl CaptionWindow {
             self.line_since.clear();
         }
         let mut pages = self.card_pages;
+        // 高度过渡：内容变多/变少时窗口高度在 190ms 内平滑长/缩，行不会被硬切。
+        let grow = self.card_size_from;
+        let mut target_height: Option<i32> = None;
         // 不再按时间自动翻页：卡片始终显示第一页，剩下的折叠成「还有 N 条」。
         let changed = card != self.card || self.card_page != 0;
         self.render_content(
@@ -567,8 +578,23 @@ impl CaptionWindow {
             font_family,
             changed,
             |surface, style| {
-                card.as_ref()
-                    .map_or(0, |card| card_height(surface, style, card))
+                let target = card
+                    .as_ref()
+                    .map_or(0, |card| card_height(surface, style, card));
+                target_height = Some(target);
+                match grow {
+                    Some((from, start)) if card.is_some() => {
+                        let elapsed = now.saturating_duration_since(start);
+                        if elapsed >= CARD_GROW {
+                            target
+                        } else {
+                            let t = elapsed.as_secs_f32() / CARD_GROW.as_secs_f32();
+                            let eased = t * t * (3.0 - 2.0 * t);
+                            (f32::from(from as i16) + (target - from) as f32 * eased).round() as i32
+                        }
+                    }
+                    _ => target,
+                }
             },
             |surface, style| {
                 if let Some(card) = &card {
@@ -576,6 +602,12 @@ impl CaptionWindow {
                 }
             },
         );
+        if let Some(target) = target_height {
+            if self.card_height != Some(target) {
+                self.card_size_from = self.card_height.map(|height| (height, now));
+                self.card_height = Some(target);
+            }
+        }
         self.card = card;
         self.card_pages = pages;
         // 纯文字卡不分页：页号恒为第一页。
@@ -2276,6 +2308,8 @@ fn scale_alpha(ink: [u8; 4], factor: u8) -> [u8; 4] {
 const CARD_EXIT: Duration = Duration::from_millis(180);
 /// 一条新出现/被改写的文字片段高亮多久（需求 §8.1：600～800ms）。
 const CARD_HIGHLIGHT: Duration = Duration::from_millis(700);
+/// 卡片内容高度变化时的过渡时长（需求 §8.3：150～220ms）。
+const CARD_GROW: Duration = Duration::from_millis(190);
 
 /// 退出动画的亮度系数：180ms 内从满亮线性降到 0。
 fn exit_dim(elapsed: Duration) -> u8 {
