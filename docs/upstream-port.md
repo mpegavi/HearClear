@@ -173,4 +173,31 @@ Rust 侧 `src/police_status/scope.rs`：
 
 高度过渡（需求 §8.3）：`CaptionWindow.card_height` 记住上一帧目标高度，`card_size_from`
 存「原高度 + 起变时刻」，`CARD_GROW = 190ms` 内用 smoothstep 插值返回，窗口随内容平滑长/缩，
-行不会被硬切。尚未做：删除事实的淡出（行直接消失）。
+行不会被硬切。
+
+## 2026-12-13 · 需求 §6 组合规则 / §7.6 语义配色 / §8 删除淡出（v2.3.9）
+
+这一版把上条末尾的「尚未做：删除事实的淡出」补上，并按需求原文复核了组合与配色。
+
+**§6 组合规则（`src/police_status/composer.rs`）** —— 上游是「一行一个事实槽」，
+我们按需求表把同一主体的多个事实合成一句（体貌、衣着、威胁、支援），因此多了一层拼装：
+- 体貌：`appearance_phrase` 把体貌词（高个子/健壮/瘦削…）并进性别名词 →「高个子男性，短发」，
+  其余特征仍按原顺序逗号分隔；衣着丢掉「上装/下装/头饰/连身装」段名 →「黑色夹克」。
+- 载具：`mobility.observed_at_us >= place.observed_at_us` 判「同一条报告」→ 行内「驾驶X」，
+  跨报告 → 独立行「最后已知载具：X」（上游没有这条时间语义，是需求 §6.4 加的）。
+- 分区：`tracker` 从 Scene 挪到 Deployments（对齐上游 `policeStatus` 模块分区）；
+  归属不明的外貌/衣着/威胁统一前缀「未归属：」，不默认挂到某个嫌疑人。
+
+**§7.6 语义配色（逐字段）** —— 上游用 `wantedTone` / `cInkPrimary` 一套固定色，
+我们把「未确认」标记一路传到渲染端：
+- `CardField.muted`（= `evidenceCertainty == "possible"`）→ `CardSpan.muted` → 渲染端 `CardRun.muted`
+  → 该片段单独上 `#BFC4CC`；标题按「目视追捕 `#FFFFFF` / 失去目视 `#E8B66A` /
+  明确危险 `#EF7777`（卡面有确认持械或重武器）」取色，分隔线跟随标题色。
+- 仍是兜底：用户自己改过的颜色优先。
+
+**§8 删除事实淡出** —— 上游是 QML 的 `LayoutShift` + 行淡出动画树，HUD 即时重绘没有动画树，
+改成「上一帧快照 + 原位淡出」：
+- `CaptionWindow.last_rows` 记上一帧每行的（指纹、文字、纵坐标），`draw_card_dim` 往 `out_rows` 里写本帧行。
+- 两份对不上的行（指纹消失）进 `ghost_rows`，在原位按 `CARD_EXIT_FADE = 220ms` 线性淡出。
+- 同时补齐「新增事实 150ms 淡入」（`CARD_APPEAR`）与「整卡首次出现 150ms 淡入」
+  （`card_first_shown` + `CARD_FADE_IN`，内容变化不重放）。
