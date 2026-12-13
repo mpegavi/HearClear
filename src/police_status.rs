@@ -2,6 +2,10 @@
 
 #[cfg(any(windows, test))]
 mod composer;
+
+#[cfg(test)]
+#[cfg(test)]
+mod parity;
 mod lifecycle;
 mod metadata;
 mod scope;
@@ -4038,7 +4042,7 @@ mod tests {
         assert_eq!(status.card(119.0).unwrap().heading, "目视追捕");
         status.apply(
             reviewed(json!([
-                {"target":"deployment","values":{"unit":"空中一号","stage":"returning"}}
+                {"target":"deployment","values":{"unit":"空中单位","stage":"returning"}}
             ])),
             120.0,
             121.0,
@@ -4048,14 +4052,14 @@ mod tests {
             .unwrap()
             .fields
             .iter()
-            .any(|field| { field.value == "空中一号 · 返航中" }));
+            .any(|field| { field.value == "空中单位 · 返航中" }));
         let card = status.card(144.0).unwrap();
         assert!(card.fields.iter().any(|field| field.value == "北桥"));
         // 支援行常驻：24 秒之后仍在，只由新阶段更新（需求 §5.4）。
         assert!(card
             .fields
             .iter()
-            .any(|field| field.value == "空中一号 · 返航中"));
+            .any(|field| field.value == "空中单位 · 返航中"));
 
         // 星级还在（level 3）就一直保留，不按无更新寿命收起，直到星级消失。
         assert!(status.card(145.0).is_some());
@@ -4149,8 +4153,8 @@ mod tests {
             {"target":"location","values":{"place":"北桥","role":"last_seen"},"qualifiers":{"evidence_source":"witness","certainty":"possible"}},
             {"target":"location","values":{"place":"西门","role":"police_search_area"},"qualifiers":{"evidence_source":"officer"}},
             {"target":"tracker","values":{"state":"lost","active":false,"trackedObject":"vehicle"}},
-            {"target":"deployment","values":{"unit":"空中一号","stage":"returning"}},
-            {"target":"deployment","values":{"unit":"地面二组","stage":"withdrawn"}}
+            {"target":"deployment","values":{"unit":"空中单位","stage":"returning"}},
+            {"target":"deployment","values":{"unit":"特警","stage":"withdrawn"}}
         ])), 10.0, 10.3);
         let card = status.card(16.0).unwrap();
         assert_eq!(card.heading, "失去目视 · 正在搜寻");
@@ -4171,8 +4175,8 @@ mod tests {
             (CardFieldKind::Location, "疑似地点：北桥（目击者）"),
             (CardFieldKind::PoliceLocation, "警方搜寻范围：西门（警员）"),
             (CardFieldKind::Tracker, "载具 · 信号丢失"),
-            (CardFieldKind::Support, "空中一号 · 返航中"),
-            (CardFieldKind::Support, "地面二组 · 已撤离"),
+            (CardFieldKind::Support, "空中单位 · 返航中"),
+            (CardFieldKind::Support, "特警 · 已撤离"),
         ] {
             assert!(
                 card.fields
@@ -4273,8 +4277,8 @@ mod tests {
             reviewed(json!([
                 {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
                 {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
-                {"target":"deployment","values":{"unit":"地面二组","stage":"on_scene"}},
-                {"target":"deployment","values":{"unit":"空中一号","stage":"en_route"}}
+                {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}},
+                {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}}
             ])),
             10.0,
             10.0,
@@ -4435,7 +4439,7 @@ mod tests {
             lost: false,
             reported: false,
             fields: vec![
-                field(CardFieldKind::Support, "地面二组 · 在途"),
+                field(CardFieldKind::Support, "特警 · 在途"),
                 field(CardFieldKind::Appearance, "短发"),
                 field(CardFieldKind::Suspects, "嫌疑人已分散 · 2 人"),
                 field(CardFieldKind::Location, "疑似地点 · 北桥"),
@@ -4460,7 +4464,7 @@ mod tests {
             {"target":"mobility","values":{"colorLabel":"蓝色","model":"轿车"}},
             {"target":"location","values":{"role":"police_search_area","place":"港区"}},
             {"target":"location","values":{"role":"police_road_closure","place":"西桥"}},
-            {"target":"deployment","values":{"unit":"空中一号","stage":"en_route"}},
+            {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}},
             {"target":"appearance","values":{"subjectId":"first","age":"约 30 岁","height":"高个子"}},
             {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","colorLabel":"灰色"}}}},
             {"target":"appearance","values":{"subjectId":"second","description":"戴眼镜"}},
@@ -4468,7 +4472,7 @@ mod tests {
         status.apply(
             reviewed(json!([
                 {"target":"location","values":{"role":"possible_location","place":"东站"}},
-                {"target":"deployment","values":{"unit":"地面二组","stage":"on_scene"}},
+                {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}},
                 {"target":"clothing","values":{"subjectId":"second","parts":{"bottom":"长裤"}}}
             ])),
             11.0,
@@ -4511,7 +4515,7 @@ mod tests {
             values(&sections[3]),
             [
                 "警方搜寻范围：港区 / 封路地点：西桥",
-                "地面二组已到场、空中一号在途",
+                "特警已到场、空中单位在途",
             ]
         );
     }
@@ -4523,14 +4527,14 @@ mod tests {
             reviewed(json!([
                 {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
                 {"target":"visual","values":{"state":"visual","observerId":"air_1"}},
-                {"target":"deployment","values":{"unit":"地面二组","stage":"on_scene"}}
+                {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}
             ])),
             10.0,
             10.0,
         );
         status.apply(
             reviewed(json!([
-                {"target":"deployment","values":{"unit":"地面二组","stage":"requested"}}
+                {"target":"deployment","values":{"unit":"特警","stage":"requested"}}
             ])),
             12.0,
             12.0,
@@ -6701,7 +6705,7 @@ mod tests {
         let mut status = Status::default();
         let mut report = reviewed(json!([
             {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
-            {"target":"deployment","values":{"unit":"空中一号","stage":"en_route"}},
+            {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}},
             {"target":"clothing","values":{"subjectId":"first","parts":{"top":"夹克"}}},
             {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
             {"target":"location","values":{"role":"possible_location","place":"东站"}}
@@ -6720,34 +6724,34 @@ mod tests {
                 .card(now)
                 .is_some_and(|card| card.fields.iter().any(|field| field.value.contains(text)))
         };
-        assert!(shows(&status, 29.0, "空中一号"));
+        assert!(shows(&status, 29.0, "空中单位"));
         assert!(shows(&status, 29.0, "夹克"));
         assert!(shows(&status, 29.0, "南门"));
         assert!(!shows(&status, 29.0, "旧码头"));
         assert!(!shows(&status, 29.0, "东站"));
         // 支援行常驻：20 秒、5 分钟之后都还在，只是时间列更旧（需求 §5.4）。
-        assert!(shows(&status, 31.0, "空中一号"));
-        assert!(shows(&status, 34.0, "空中一号"));
-        assert!(shows(&status, 300.0, "空中一号"));
+        assert!(shows(&status, 31.0, "空中单位"));
+        assert!(shows(&status, 34.0, "空中单位"));
+        assert!(shows(&status, 300.0, "空中单位"));
         // 收到新阶段才更新那一行。
         status.apply(
             reviewed(json!([
-                {"target":"deployment","values":{"unit":"空中一号","stage":"on_scene"}}
+                {"target":"deployment","values":{"unit":"空中单位","stage":"on_scene"}}
             ])),
             301.0,
             301.0,
         );
-        assert!(shows(&status, 302.0, "空中一号 · 已到场"));
+        assert!(shows(&status, 302.0, "空中单位 · 已到场"));
         // 明确撤回才把它从活动部署里移除。
         status.apply(
             reviewed(json!([
-                {"target":"deployment","values":{"unit":"空中一号","stage":"withdrawn"}}
+                {"target":"deployment","values":{"unit":"空中单位","stage":"withdrawn"}}
             ])),
             303.0,
             303.0,
         );
-        assert!(!shows(&status, 304.0, "空中一号 · 已到场"));
-        assert!(shows(&status, 304.0, "空中一号 · 已撤离"));
+        assert!(!shows(&status, 304.0, "空中单位 · 已到场"));
+        assert!(shows(&status, 304.0, "空中单位 · 已撤离"));
     }
 
     #[test]
@@ -6886,12 +6890,12 @@ mod tests {
             {"target":"tracker","values":{"trackerId":"car","state":"active","trackedObject":"vehicle"}},
             {"target":"tracker","values":{"trackerId":"person","state":"restored","trackedObject":"person"}},
             {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket"},"bottom":"长裤"}}},
-            {"target":"deployment","values":{"unit":"空中一号","stage":"on_scene"}}
+            {"target":"deployment","values":{"unit":"空中单位","stage":"on_scene"}}
         ])), 10.0, 10.0);
         status.apply(reviewed(json!([
             {"target":"mobility","operation":"replace","values":{"mode":"foot"}},
             {"target":"clothing","operation":"clear","values":{"subjectId":"first","parts":["top"],"removedItemKey":"jacket"}},
-            {"target":"deployment","values":{"unit":"空中一号","stage":"ordered","action":"return_to_base"},"qualifiers":{"time_scope":"future"}}
+            {"target":"deployment","values":{"unit":"空中单位","stage":"ordered","action":"return_to_base"},"qualifiers":{"time_scope":"future"}}
         ])), 20.0, 20.0);
         status.apply(reviewed(json!([
             {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","typeKey":"jacket","colorLabel":"红色"}}}},
@@ -6907,8 +6911,8 @@ mod tests {
         assert!(has("人物 · 信号恢复", 10));
         assert!(has("长裤", 10));
         assert!(has("北桥（警员）", 5));
-        assert!(has("空中一号 · 已到场", 10));
-        assert!(has("空中一号 · 奉命返航", 0));
+        assert!(has("空中单位 · 已到场", 10));
+        assert!(has("空中单位 · 奉命返航", 0));
         assert!(!card
             .fields
             .iter()
@@ -7155,7 +7159,7 @@ mod tests {
         let mut status = Status::default();
         status.apply(
             reviewed(json!([
-                {"target":"deployment","values":{"unit":"空中一号","stage":"returning"}}
+                {"target":"deployment","values":{"unit":"空中单位","stage":"returning"}}
             ])),
             10.0,
             10.0,
@@ -7456,7 +7460,7 @@ mod tests {
     fn a_support_line_is_extended_only_by_the_broadcast_instance_still_playing() {
         let mut status = Status::default();
         let mut report = reviewed(json!([
-            {"target":"deployment","values":{"unit":"空中一号","stage":"en_route"}}
+            {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}}
         ]));
         report.asset_id = "a1".into();
         status.apply(report, 100.0, 100.0);
@@ -7498,7 +7502,7 @@ mod tests {
     fn a_support_line_never_outlives_the_hard_cap() {
         let mut status = Status::default();
         let mut report = reviewed(json!([
-            {"target":"deployment","values":{"unit":"地面二组","stage":"on_scene"}}
+            {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}
         ]));
         report.asset_id = "b1".into();
         status.apply(report, 100.0, 100.0);

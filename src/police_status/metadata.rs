@@ -69,69 +69,1239 @@ fn named_identity<'a>(doc: &'a Value, annotation: &'a Value) -> Option<&'a Value
         })
 }
 
-pub(super) fn reviewed_facts(doc: &Value, annotation: &Value) -> Vec<Fact> {
+/// Reviewed utterances that report an ongoing visual pursuit in words.
+const VISIBLE_FOLLOWING: [&str; 5] = [
+    "speech:035162",
+    "speech:030177",
+    "speech:030470",
+    "speech:030807",
+    "speech:002158",
+];
+
+/// The subset of `VISIBLE_FOLLOWING` that talks about a person, not a vehicle.
+const PERSON_FOLLOWING: [&str; 4] = [
+    "speech:035162",
+    "speech:030177",
+    "speech:030470",
+    "speech:030807",
+];
+
+/// Reviewed utterances that report a contact with a person.
+const PERSON_CONTACT: [&str; 18] = [
+    "speech:000459",
+    "speech:003655",
+    "speech:005031",
+    "speech:005676",
+    "speech:015124",
+    "speech:019944",
+    "speech:021104",
+    "speech:022847",
+    "speech:023591",
+    "speech:029471",
+    "speech:029476",
+    "speech:029485",
+    "speech:029490",
+    "speech:029496",
+    "speech:032841",
+    "speech:032854",
+    "speech:032860",
+    "speech:021105",
+];
+
+/// Reviewed utterances whose subject is an unidentified shooter.
+const UNKNOWN_SHOOTER: [&str; 3] = ["speech:000551", "speech:021844", "speech:023096"];
+
+/// Rules that report a melee scuffle, which implies a confirmed weapon.
+const MELEE_RULES: [&str; 10] = [
+    "2fc5c9b8", "51c895a1", "73ec6e80", "59e083fc", "6a9e92d1", "7311ddbc", "8c5aee90",
+    "9a388664", "c99bcd0c", "e76fb975",
+];
+
+/// Places too small to be worth a HUD line.
+const MICRO_LOCATIONS: [&str; 15] = [
+    "草丛", "灌木丛", "树林", "屋顶", "电梯内", "楼下", "楼上", "楼梯", "车后", "车道", "水里",
+    "水中", "草地", "死胡同", "高架下",
+];
+
+/// Units the HUD can display; anything else is dropped.
+const SUPPORT_UNITS: [&str; 10] = [
+    "空中单位", "特警", "战术单位", "国安局", "军方", "坦克", "路障", "警犬", "水上单位",
+    "海岸警卫队",
+];
+
+/// The rule hash and line index of a native branch reference.
+fn native_branch(reference: &str) -> Option<(&str, u64)> {
+    let rest = reference.strip_prefix("native:")?;
+    let (archive_and_rule, line) = rest.rsplit_once(':')?;
+    let (_, rule) = archive_and_rule.rsplit_once(':')?;
+    Some((rule, line.parse::<u64>().ok()?))
+}
+
+/// A value that still points at a slot instead of naming one.
+fn unbound(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key("slot") || map.values().any(unbound),
+        Value::Array(items) => items.iter().any(unbound),
+        Value::String(text) => text == "inherit_composed_subject",
+        _ => false,
+    }
+}
+
+/// The place text without its leading preposition and article.
+fn strip_preposition(value: &str) -> String {
+    let trimmed = value.trim();
+    let mut rest = trimmed;
+    for preposition in ["in ", "on ", "at ", "near "] {
+        if rest.len() >= preposition.len()
+            && rest[..preposition.len()].eq_ignore_ascii_case(preposition)
+        {
+            rest = rest[preposition.len()..].trim_start();
+            break;
+        }
+    }
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("the ") {
+        rest = rest[4..].trim_start();
+    }
+    rest.to_string()
+}
+
+/// An effect the reviewed utterances imply on their own.
+fn observed(target: &str, values: Value) -> Value {
+    serde_json::json!({
+        "target": target,
+        "operation": "set",
+        "values": values,
+        "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "subject_scope": "suspect",
+            "action_phase": "observed"
+        }
+    })
+}
+
+/// A stable key for one effect: the upstream `_key` of a JSON value.
+fn effect_key(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let body = keys
+                .into_iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_default(),
+                        effect_key(&map[key])
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
+        Value::Array(items) => {
+            let body = items
+                .iter()
+                .map(effect_key)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{body}]")
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// The qualifiers of an effect with the reporting verb folded together.
+fn merged_qualifiers(effect: &Value) -> Value {
+    let mut qualifiers = effect["qualifiers"].as_object().cloned().unwrap_or_default();
+    let phase = qualifiers
+        .get("action_phase")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if phase == "reported" || phase == "observed" {
+        qualifiers.insert("action_phase".into(), Value::String("reported".into()));
+    }
+    Value::Object(qualifiers)
+}
+
+/// The upstream `signature`: two effects that differ only in the spelling of a
+/// place or in the reporting verb are the same fact.
+fn effect_signature(effect: &Value) -> String {
+    let mut value = effect.clone();
+    if let Some(object) = value.as_object_mut() {
+        object
+            .entry("operation")
+            .or_insert_with(|| Value::String("set".into()));
+    }
+    if value["target"].as_str() == Some("location") {
+        if let Some(label) = value["values"]["placeLabelEn"].as_str() {
+            value["values"]["placeLabelEn"] = Value::String(label.to_lowercase());
+        }
+    }
+    if let Some(qualifiers) = value.get_mut("qualifiers").and_then(Value::as_object_mut) {
+        let phase = qualifiers
+            .get("action_phase")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if phase == "reported" || phase == "observed" {
+            qualifiers.insert("action_phase".into(), Value::String("reported".into()));
+        }
+    }
+    effect_key(&value)
+}
+
+/// The upstream `common_effects`: keep only the facts every branch supports.
+///
+/// A branch that disagrees on a field does not win: the shared fields survive
+/// and the disputed ones are dropped, unless the branches name different places
+/// or different vehicles, in which case the fact is dropped entirely.
+fn common_effects(projections: Vec<Vec<Value>>) -> Vec<Value> {
+    if projections.is_empty() {
+        return Vec::new();
+    }
+    if projections.len() == 1 {
+        return projections.into_iter().next().unwrap_or_default();
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for effect in &projections[0] {
+        *counts.entry(effect_signature(effect)).or_insert(0) += 1;
+    }
+    for effects in projections.iter().skip(1) {
+        let mut other: BTreeMap<String, usize> = BTreeMap::new();
+        for effect in effects {
+            *other.entry(effect_signature(effect)).or_insert(0) += 1;
+        }
+        let mut shared: BTreeMap<String, usize> = BTreeMap::new();
+        for (key, count) in &counts {
+            if let Some(other_count) = other.get(key) {
+                shared.insert(key.clone(), (*count).min(*other_count));
+            }
+        }
+        counts = shared;
+    }
+    let mut result = Vec::new();
+    let mut unmatched = Vec::new();
+    for effect in &projections[0] {
+        let key = effect_signature(effect);
+        if counts.get(&key).copied().unwrap_or(0) > 0 {
+            if let Some(count) = counts.get_mut(&key) {
+                *count -= 1;
+            }
+            let mut shared = effect.clone();
+            let mut phases: BTreeSet<String> = BTreeSet::new();
+            for effects in &projections {
+                for other in effects {
+                    if effect_signature(other) == key {
+                        if let Some(phase) = other["qualifiers"]["action_phase"].as_str() {
+                            phases.insert(phase.to_string());
+                        }
+                    }
+                }
+            }
+            if phases.len() > 1
+                && phases
+                    .iter()
+                    .all(|phase| phase == "reported" || phase == "observed")
+            {
+                if let Some(qualifiers) = shared.get_mut("qualifiers").and_then(Value::as_object_mut) {
+                    qualifiers.insert("action_phase".into(), Value::String("reported".into()));
+                }
+            }
+            result.push(shared);
+        } else {
+            unmatched.push(effect.clone());
+        }
+    }
+    for first in unmatched {
+        let target = first["target"].as_str().unwrap_or_default().to_string();
+        if target != "mobility" && target != "location" {
+            continue;
+        }
+        let mut selected = vec![first.clone()];
+        let mut broken = false;
+        for effects in projections.iter().skip(1) {
+            let mut options: Vec<Value> = effects
+                .iter()
+                .filter(|effect| {
+                    effect["target"].as_str() == Some(target.as_str())
+                        && effect["operation"].as_str().unwrap_or("set")
+                            == first["operation"].as_str().unwrap_or("set")
+                        && merged_qualifiers(effect) == merged_qualifiers(&first)
+                        && effect["values"]["subjectId"] == first["values"]["subjectId"]
+                })
+                .cloned()
+                .collect();
+            if target == "location" {
+                let place = first["values"]["placeKey"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let first_role = first["values"]["role"].as_str().unwrap_or("reported").to_string();
+                options.retain(|effect| {
+                    !place.is_empty()
+                        && effect["values"]["placeKey"].as_str() == Some(place.as_str())
+                        && matches!(
+                            effect["values"]["role"].as_str().unwrap_or("reported"),
+                            "reported" | "observed"
+                        )
+                        && matches!(first_role.as_str(), "reported" | "observed")
+                });
+            } else if let Some(mode) = first["values"]["mode"].as_str() {
+                options.retain(|effect| effect["values"]["mode"].as_str() == Some(mode));
+            }
+            if options.len() != 1 {
+                broken = true;
+                break;
+            }
+            selected.push(options[0].clone());
+        }
+        if broken || selected.len() < 2 {
+            continue;
+        }
+        let mut values = Map::new();
+        for (key, value) in first["values"].as_object().into_iter().flatten() {
+            if selected[1..]
+                .iter()
+                .all(|effect| effect["values"][key] == *value)
+            {
+                values.insert(key.clone(), value.clone());
+            }
+        }
+        if target == "location" {
+            if values.get("placeKey").is_none() {
+                continue;
+            }
+            if values.get("place").is_none() {
+                let fallback = first["values"]["placeLabelEn"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        values
+                            .get("placeKey")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                if let Some(fallback) = fallback {
+                    values.insert("place".into(), Value::String(fallback));
+                }
+            }
+            let first_role = first["values"]["role"].as_str().unwrap_or("reported");
+            if selected[1..].iter().any(|effect| {
+                effect["values"]["role"].as_str().unwrap_or("reported") != first_role
+            }) {
+                values.insert("role".into(), Value::String("reported".into()));
+            }
+        } else if ![
+            "mode",
+            "model",
+            "vehicleClass",
+            "colorKey",
+            "description",
+            "modifier",
+            "era",
+        ]
+        .iter()
+        .any(|key| {
+            values
+                .get(*key)
+                .is_some_and(|value| !value.is_null() && value != &Value::String(String::new()))
+        }) {
+            continue;
+        }
+        let mut effect = Map::new();
+        effect.insert("target".into(), Value::String(target.clone()));
+        effect.insert(
+            "operation".into(),
+            Value::String(first["operation"].as_str().unwrap_or("set").to_string()),
+        );
+        effect.insert("values".into(), Value::Object(values));
+        effect.insert("qualifiers".into(), merged_qualifiers(&first));
+        result.push(Value::Object(effect));
+    }
+    result
+}
+
+/// Whether the reviewed branches may be rebound on their own.
+///
+/// Upstream only does this for a complete proposition whose annotation is
+/// accepted, has no open issue and whose branches are either linked by a rule
+/// hash or tied to the source text exactly.
+fn branch_consensus_allowed(doc: &Value, annotation: &Value, refs: &BTreeSet<&str>) -> bool {
+    if refs.is_empty() || annotation["ui_relevance"].as_str() != Some("update") {
+        return false;
+    }
+    let verified = super::verified_status(doc);
+    let exact = scope::exact_source(annotation);
+    if !(verified || exact) {
+        return false;
+    }
+    if annotation["contextual_effects"]
+        .as_array()
+        .is_none_or(|rows| rows.is_empty())
+    {
+        return false;
+    }
+    if annotation["issues"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        return false;
+    }
+    refs.iter().all(|reference| {
+        scope::standalone(reference)
+            && (exact || scope::hash_verified(doc, reference))
+    })
+}
+
+/// The facts of every reviewed branch, bound on its own.
+///
+/// A branch that cannot be bound without guessing contributes nothing, exactly
+/// like an upstream binding issue.
+fn branch_alternatives(doc: &Value, annotation: &Value, refs: &BTreeSet<&str>) -> Vec<Vec<Value>> {
+    let exact = scope::exact_source(annotation);
+    if exact && refs.len() == 1 {
+        return vec![annotation["contextual_effects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|effect| !unbound(&effect["values"]))
+            .cloned()
+            .collect()];
+    }
+    let utterance = doc["confirmed"]["utterance_en"].as_str().unwrap_or_default();
     let mut slots = Vec::new();
     verified_slots(&doc["confirmed"]["parameters"], false, &mut slots);
-    let mut items: Vec<_> = annotation["effects"]
+    let mut alternatives = Vec::new();
+    for reference in refs.iter().copied() {
+        let mut facts = Vec::new();
+        let Some(recipe) = scope::recipe(reference) else {
+            alternatives.push(facts);
+            continue;
+        };
+        let recovered = scope::recovered_slots(reference, utterance);
+        let rows: Vec<&Value> = if recovered.is_empty() {
+            slots.iter().copied().collect()
+        } else {
+            recovered.iter().collect()
+        };
+        let mut items: Vec<&Value> = recipe["effects"].as_array().into_iter().flatten().collect();
+        for branch in recipe["conditional_effects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let condition = &branch["when"]["slot_equals"];
+            let actual: BTreeSet<String> = rows
+                .iter()
+                .filter(|row| row["slot_name"] == condition["slot"])
+                .filter_map(|row| row["value_en"].as_str())
+                .map(normalize)
+                .collect();
+            if actual.len() == 1
+                && condition["values"].as_array().is_some_and(|allowed| {
+                    allowed
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(normalize)
+                        .any(|value| actual.contains(&value))
+                })
+            {
+                items.extend(branch["effects"].as_array().into_iter().flatten());
+            }
+        }
+        let mut broken = false;
+        for item in items {
+            if item["target"] == "clothing"
+                && item["operation"].as_str() == Some("extract_native_clothing")
+            {
+                // The reviewed record only says "read the native clothing"; the
+                // garment text comes from the verified slots the same way the
+                // upstream `clothing_update` reads them.
+                let parts = native_parts(&doc["confirmed"], &rows);
+                if parts.is_empty() {
+                    broken = true;
+                    break;
+                }
+                let mut effect = item.clone();
+                effect["operation"] = Value::String("set".into());
+                effect["values"] = serde_json::json!({
+                    "parts": Value::Object(parts),
+                    "subjectId": subject_from_slots(&rows).unwrap_or("unattributed"),
+                });
+                facts.push(effect);
+                continue;
+            }
+            let Some(values) = bind(&item["values"], &rows) else {
+                broken = true;
+                break;
+            };
+            let mut effect = item.clone();
+            effect["values"] = values;
+            if unbound(&effect["values"]) {
+                continue;
+            }
+            if item["target"] == "location" {
+                let spec = &item["values"]["place"];
+                let named = spec
+                    .as_object()
+                    .is_some_and(|map| map.contains_key("slot") || map.contains_key("join_slots"));
+                if named {
+                    let mut english = spec.as_object().cloned().unwrap_or_default();
+                    english.insert("language".into(), Value::String("en".into()));
+                    if let Some(Value::String(label)) = bind(&Value::Object(english), &rows) {
+                        let label = strip_preposition(&label);
+                        if let Some(values) = effect["values"].as_object_mut() {
+                            values.insert("placeKey".into(), Value::String(normalize(&label)));
+                            values.insert("placeLabelEn".into(), Value::String(label));
+                        }
+                    }
+                }
+            }
+            enrich_effect(&mut effect, item, &rows);
+            facts.push(effect);
+        }
+        alternatives.push(if broken { Vec::new() } else { facts });
+    }
+    alternatives
+}
+
+/// The vehicle mode a slot name stands for, when it names one.
+fn vehicle_slot_mode(name: &str) -> Option<&'static str> {
+    match name {
+        "automobile class" | "a automobile class" | "automobile model" | "a automobile model" => {
+            Some("car")
+        }
+        "bicycle class" | "a bicycle class" => Some("bicycle"),
+        "motorcycle class" | "a motorcycle class" => Some("motorcycle"),
+        "aircraft class" | "a aircraft class" => Some("aircraft"),
+        "boat class" | "a boat class" => Some("boat"),
+        _ => None,
+    }
+}
+
+/// The native vehicle leaf of one parameter, when it is unambiguous.
+fn vehicle_leaf(row: &Value) -> Option<&Value> {
+    fn visit<'a>(row: &'a Value, leaves: &mut Vec<&'a Value>) {
+        let children = row["children"].as_array();
+        let leaf = children.is_none_or(Vec::is_empty);
+        if leaf && vehicle_slot_mode(row["slot_name"].as_str().unwrap_or_default()).is_some() {
+            leaves.push(row);
+        }
+        for child in children.into_iter().flatten() {
+            visit(child, leaves);
+        }
+    }
+    let mut leaves = Vec::new();
+    visit(row, &mut leaves);
+    let identities: BTreeSet<(String, String)> = leaves
+        .iter()
+        .map(|leaf| {
+            (
+                leaf["slot_name"].as_str().unwrap_or_default().to_string(),
+                leaf["value_en"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    if identities.len() > 1 {
+        return None;
+    }
+    leaves.first().copied()
+}
+
+/// The mode a bound `vehicleClass`/`model` slot names, when it names one mode.
+fn vehicle_mode(spec: &Value, rows: &[&Value]) -> Option<&'static str> {
+    let spec = if spec["vehicleClass"].is_object() {
+        &spec["vehicleClass"]
+    } else {
+        &spec["model"]
+    };
+    let names: Vec<&str> = slot_names(&spec["slot"]).collect();
+    let mut modes = BTreeSet::new();
+    for row in rows
+        .iter()
+        .filter(|row| names.iter().any(|name| row["slot_name"] == *name))
+    {
+        if let Some(mode) = vehicle_leaf(row)
+            .and_then(|leaf| vehicle_slot_mode(leaf["slot_name"].as_str().unwrap_or_default()))
+        {
+            modes.insert(mode);
+        }
+    }
+    if modes.len() == 1 {
+        modes.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// The upstream `materialize_effects` value repairs, applied after binding.
+fn enrich_effect(effect: &mut Value, item: &Value, rows: &[&Value]) {
+    let target = item["target"].as_str().unwrap_or_default().to_string();
+    let Some(values) = effect["values"].as_object_mut() else {
+        return;
+    };
+    match target.as_str() {
+        "mobility" => {
+            let mode = match values.get("mode").and_then(Value::as_str).unwrap_or_default() {
+                "on_foot" => "foot".to_string(),
+                "parachuting" => "parachute".to_string(),
+                other => other.to_string(),
+            };
+            if !mode.is_empty() {
+                values.insert("mode".into(), Value::String(mode.clone()));
+            }
+            if matches!(mode.as_str(), "" | "unknown" | "vehicle") {
+                if let Some(found) = vehicle_mode(&item["values"], rows) {
+                    values.insert("mode".into(), Value::String(found.to_string()));
+                }
+            }
+            for field in ["model", "vehicleClass"] {
+                let key = format!("{field}Key");
+                if values.contains_key(field) && !values.contains_key(&key) {
+                    let spec = &item["values"][field];
+                    let text = if spec
+                        .as_object()
+                        .is_some_and(|map| map.contains_key("slot"))
+                    {
+                        let mut english = spec.as_object().cloned().unwrap_or_default();
+                        english.insert("language".into(), Value::String("en".into()));
+                        bind(&Value::Object(english), rows)
+                            .and_then(|value| value.as_str().map(str::to_lowercase))
+                    } else {
+                        values.get(field).and_then(Value::as_str).map(str::to_lowercase)
+                    };
+                    if let Some(text) = text {
+                        values.insert(key, Value::String(text));
+                    }
+                }
+            }
+        }
+        "majorEvent" => {
+            if !values.contains_key("kind") {
+                let state = values
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(state) = state.filter(|state| {
+                    matches!(
+                        state.as_str(),
+                        "officer_down"
+                            | "officer_injured"
+                            | "officer_killed"
+                            | "radio_report"
+                            | "unit_report"
+                    )
+                }) {
+                    values.remove("state");
+                    values.insert("kind".into(), Value::String(state));
+                }
+            }
+        }
+        "clothing" => {
+            let spec = item["values"]["removedItem"]
+                .as_object()
+                .filter(|map| map.contains_key("slot"))
+                .cloned();
+            if let Some(mut spec) = spec {
+                spec.insert("language".into(), Value::String("en".into()));
+                spec.insert("transform".into(), Value::String("strip_article".into()));
+                if let Some(Value::String(key)) = bind(&Value::Object(spec), rows) {
+                    values.insert("removedItemKey".into(), Value::String(key.to_lowercase()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The reviewed branches, bound and intersected, when the record may use them.
+fn branch_consensus(doc: &Value, annotation: &Value) -> Vec<Value> {
+    let refs: BTreeSet<&str> = annotation["review_refs"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter_map(Value::as_str)
         .collect();
-    let legacy_target = legacy_sentence_target(doc, annotation);
-    items.extend(
-        annotation["contextual_effects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|effect| {
-                effect["target"]
-                    .as_str()
-                    .is_some_and(|target| Some(target) == legacy_target)
-            }),
-    );
+    if !branch_consensus_allowed(doc, annotation, &refs) {
+        return Vec::new();
+    }
+    common_effects(branch_alternatives(doc, annotation, &refs))
+}
+
+/// The upstream `normalize_reviewed_effects`.
+///
+/// The reviewed annotations carry a few facts that only exist once the branches
+/// are read together: who was seen, who was contacted, what the unit is doing.
+fn normalize_reviewed_effects(
+    _doc: &Value,
+    annotation: &Value,
+    mut result: Vec<Value>,
+    consensus: Vec<Value>,
+) -> Vec<Value> {
+    let refs: BTreeSet<&str> = annotation["review_refs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for item in consensus {
+        if !result.contains(&item) {
+            result.push(item);
+        }
+    }
+    if matches!(
+        annotation["ui_relevance"].as_str(),
+        Some("update" | "caption_only")
+    ) {
+        if !refs.is_empty() && refs.iter().all(|item| VISIBLE_FOLLOWING.contains(item)) {
+            let lost = result
+                .iter()
+                .any(|effect| effect["target"] == "visual" && effect["values"]["state"] == "lost");
+            if !lost {
+                let mut values = serde_json::json!({ "state": "visual" });
+                if refs.iter().any(|item| PERSON_FOLLOWING.contains(item)) {
+                    values["targetKind"] = Value::String("person".into());
+                }
+                result.push(observed("visual", values));
+            }
+        }
+        if !refs.is_empty() && refs.iter().all(|item| PERSON_CONTACT.contains(item)) {
+            result.push(observed(
+                "appearance",
+                serde_json::json!({
+                    "subjectId": "unattributed",
+                    "known": true,
+                    "knowledgeKind": "person_contact"
+                }),
+            ));
+        }
+    }
+    let native: BTreeSet<String> = refs
+        .iter()
+        .filter_map(|reference| native_branch(reference).map(|(rule, _)| rule.to_string()))
+        .collect();
+    let global_heat = result
+        .iter()
+        .any(|effect| effect["target"] == "wantedPhase" && effect["values"]["state"] == "heat");
+    for item in result.iter_mut() {
+        let target = item["target"].as_str().unwrap_or_default().to_string();
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        if !object.get("values").is_some_and(Value::is_object) {
+            object.insert("values".into(), Value::Object(Map::new()));
+        }
+        if !object.get("qualifiers").is_some_and(Value::is_object) {
+            object.insert("qualifiers".into(), Value::Object(Map::new()));
+        }
+        let mut values = object["values"].as_object().cloned().unwrap_or_default();
+        let mut qualifiers = object["qualifiers"].as_object().cloned().unwrap_or_default();
+        if refs.iter().any(|item| UNKNOWN_SHOOTER.contains(item))
+            && (target == "visual" || target == "threat")
+        {
+            qualifiers.insert("subject_scope".into(), Value::String("shooter".into()));
+        }
+        if native.contains("a6a3d11a")
+            && matches!(target.as_str(), "visual" | "appearance" | "clear")
+        {
+            qualifiers.insert("subject_scope".into(), Value::String("unidentified_driver".into()));
+        }
+        if refs.len() == 1 && refs.contains("speech:000525") && target == "visual" {
+            values.insert("observerId".into(), Value::String("air_1".into()));
+        }
+        if global_heat
+            && target == "visual"
+            && values.get("state").and_then(Value::as_str) == Some("lost")
+            && !values.contains_key("observerId")
+            && !qualifiers.contains_key("observer_id")
+        {
+            qualifiers.insert("observer_scope".into(), Value::String("all".into()));
+        }
+        if target == "deployment" {
+            let label = values
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if native.len() == 1 && native.contains("0a4bfc64") {
+                values.insert("additional".into(), Value::Bool(true));
+            }
+            if (native.len() == 1 && native.contains("f9868186"))
+                || label == "空中单位奉命返航"
+                || label == "空中单位奉命停止行动"
+            {
+                let stand_down = refs
+                    .iter()
+                    .any(|reference| native_branch(reference) == Some(("f9868186", 2)))
+                    || label == "空中单位奉命停止行动";
+                values.insert("direction".into(), Value::String("outbound".into()));
+                values.insert(
+                    "action".into(),
+                    Value::String(
+                        if stand_down {
+                            "stand_down"
+                        } else {
+                            "return_to_base"
+                        }
+                        .into(),
+                    ),
+                );
+            } else if (native.len() == 1 && native.contains("0c365c72"))
+                || label == "准许脱离追捕"
+                || label == "命令脱离追捕"
+            {
+                values.insert("direction".into(), Value::String("outbound".into()));
+                values.insert("action".into(), Value::String("stand_down".into()));
+            } else if matches!(
+                values.get("stage").and_then(Value::as_str),
+                Some("returning" | "withdrawing" | "withdrawn")
+            ) {
+                values.insert("direction".into(), Value::String("outbound".into()));
+            }
+        }
+        if target == "tracker" && native.len() == 1 && native.contains("07f42b49") {
+            values.insert("trackedObject".into(), Value::String("vehicle".into()));
+        }
+        if let Some(object) = item.as_object_mut() {
+            object.insert("values".into(), Value::Object(values));
+            object.insert("qualifiers".into(), Value::Object(qualifiers));
+        }
+    }
+    // A request to confirm an action is not an order and not proof it happened.
+    if !refs.is_empty()
+        && refs
+            .iter()
+            .all(|reference| native_branch(reference) == Some(("f9868186", 4)))
+    {
+        result.retain(|effect| effect["target"] != "deployment");
+    }
+    result
+}
+
+/// The reviewed effects of a document, before they are bound and filtered.
+pub(super) fn normalized_effects(doc: &Value, annotation: &Value) -> Vec<Value> {
+    player_effects(doc, annotation, reviewed_effects(doc, annotation))
+}
+
+/// The reviewed-effects layer both upstream branches share. LocalizationPlus
+/// adds a player-vocabulary projection on top (`player_effects`).
+pub(super) fn reviewed_effects(doc: &Value, annotation: &Value) -> Vec<Value> {
+    let mut items: Vec<Value> = annotation["effects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    let consensus = branch_consensus(doc, annotation);
+    if !consensus.is_empty() {
+        items.extend(consensus);
+    } else if let Some(target) = legacy_sentence_target(doc, annotation) {
+        // Schema-1 catalogs without a usable recipe keep sentence-level entries
+        // that only a complete reviewed statement may recover.
+        items.extend(
+            annotation["contextual_effects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|effect| effect["target"].as_str() == Some(target))
+                .cloned(),
+        );
+    }
     // A named-identity event confirms its own subject even when the annotation
     // carries other effects and no refs to point at the rule.
-    if annotation["review_refs"]
-        .as_array()
-        .is_none_or(Vec::is_empty)
-    {
+    if annotation["review_refs"].as_array().is_none_or(Vec::is_empty) {
         if let Some(identity) = named_identity(doc, annotation) {
-            if !items.contains(&identity) {
-                items.push(identity);
+            if !items.contains(identity) {
+                items.push(identity.clone());
             }
         }
     }
-    // Reviewed recipes: a record built before schema 2 keeps only the native
-    // branch reference. Consult the ported recipe table only when the inline
-    // annotation produced nothing, and only for a hash the report verified.
-    let mut owned: Vec<Value> = Vec::new();
-    let mut recovered: Vec<Value> = Vec::new();
+    // A record built before schema 2 keeps only its branch reference. Replay the
+    // ported recipe for a hash the report verified, so the card is not a title
+    // with no facts.
     if items.is_empty() {
-        let utterance = doc["confirmed"]["utterance_en"]
-            .as_str()
-            .unwrap_or_default();
-        for reference in annotation["review_refs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            let Some(effects) = scope::effects(doc, reference) else {
+        items = recipe_effects(doc, annotation);
+    }
+    normalize_reviewed_effects(doc, annotation, items, Vec::new())
+}
+
+/// Legacy replay: rebuild a schema-1 record from the ported recipe table.
+fn recipe_effects(doc: &Value, annotation: &Value) -> Vec<Value> {
+    let utterance = doc["confirmed"]["utterance_en"].as_str().unwrap_or_default();
+    for reference in annotation["review_refs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !scope::hash_verified(doc, reference) {
+            continue;
+        }
+        let Some(recipe) = scope::recipe(reference) else {
+            continue;
+        };
+        let mut slots = Vec::new();
+        verified_slots(&doc["confirmed"]["parameters"], false, &mut slots);
+        let recovered;
+        let rows: Vec<&Value> = if slots.is_empty() {
+            recovered = scope::recovered_slots(reference, utterance);
+            recovered.iter().collect()
+        } else {
+            slots.iter().copied().collect()
+        };
+        let mut effects = Vec::new();
+        for item in recipe["effects"].as_array().into_iter().flatten() {
+            let Some(values) = bind(&item["values"], &rows) else {
                 continue;
             };
-            if slots.is_empty() {
-                recovered = scope::recovered_slots(reference, utterance);
+            let mut effect = item.clone();
+            effect["values"] = values;
+            if unbound(&effect["values"]) {
+                continue;
             }
-            owned = effects;
-            break;
+            enrich_effect(&mut effect, item, &rows);
+            effects.push(effect);
         }
-        items.extend(owned.iter());
+        return effects;
     }
-    let slots: Vec<&Value> = if recovered.is_empty() {
-        slots
-    } else {
-        recovered.iter().collect()
-    };
+    Vec::new()
+}
+
+/// A synthesized fact with the upstream's five-key qualifier block and no
+/// action phase (the player layer never claims to have observed anything).
+fn synthesized(target: &str, values: Value) -> Value {
+    serde_json::json!({
+        "target": target,
+        "operation": "set",
+        "values": values,
+        "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "subject_scope": "suspect",
+        },
+    })
+}
+
+/// The native rule names the record carries, lowercased.
+fn native_names(doc: &Value) -> Vec<String> {
+    let confirmed = &doc["confirmed"];
+    ["events", "grammar_expansions"]
+        .iter()
+        .flat_map(|key| confirmed[*key].as_array().into_iter().flatten())
+        .filter_map(|item| item["native_rule_name"].as_str())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The native rule hashes the record carries: from its references and its
+/// confirmed list.
+fn native_hashes(doc: &Value, annotation: &Value) -> BTreeSet<String> {
+    let mut hashes = BTreeSet::new();
+    for reference in annotation["review_refs"].as_array().into_iter().flatten() {
+        if let Some((rule, _)) = reference.as_str().and_then(native_branch) {
+            hashes.insert(rule.to_lowercase());
+        }
+    }
+    for hash in doc["confirmed"]["native_rule_hashes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(hash) = hash.as_str() {
+            hashes.insert(hash.to_lowercase());
+        }
+    }
+    hashes
+}
+
+/// Whether any effect already reports an ongoing sighting.
+fn sighted(effects: &[Value]) -> bool {
+    effects.iter().any(|effect| {
+        effect["target"] == "visual"
+            && matches!(effect["values"]["state"].as_str(), Some("visual" | "regained"))
+    })
+}
+
+fn lost_visual(effects: &[Value]) -> bool {
+    effects
+        .iter()
+        .any(|effect| effect["target"] == "visual" && effect["values"]["state"] == "lost")
+}
+
+fn ensure_visual(effects: &mut Vec<Value>, kind: Option<&str>) {
+    if sighted(effects) {
+        return;
+    }
+    let mut values = serde_json::json!({ "state": "visual" });
+    if let Some(kind) = kind {
+        values["targetKind"] = Value::String(kind.into());
+    }
+    effects.push(synthesized("visual", values));
+}
+
+/// LocalizationPlus `normalize_player_effects`: turn accepted combat reports
+/// into the player HUD vocabulary. Never invents a fact the record lacks; it
+/// only drops, renames and completes what the reviewed effects already say.
+fn player_effects(doc: &Value, annotation: &Value, effects: Vec<Value>) -> Vec<Value> {
+    let names = native_names(doc);
+    let refs: Vec<&str> = annotation["review_refs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let native = native_hashes(doc, annotation);
+    let text = doc["confirmed"]["utterance_en"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase()
+        .replace('’', "'");
+    let mut result = effects;
+    let lost = refs.iter().any(|reference| UNKNOWN_SHOOTER.contains(reference))
+        || ["can't see", "cannot see", "lost visual", "no visual", "lost sight"]
+            .iter()
+            .any(|needle| text.contains(needle))
+        || lost_visual(&result);
+    let melee = !native.is_empty() && native.iter().all(|hash| MELEE_RULES.contains(&hash.as_str()));
+    let vehicle_found = names
+        .iter()
+        .any(|name| name == "commentary: update - found suspect in a new vehicle");
+    if (melee || refs.iter().any(|reference| UNKNOWN_SHOOTER.contains(reference)))
+        && !result.iter().any(|effect| {
+            effect["target"] == "threat" && effect["values"]["certainty"] == "confirmed"
+        })
+    {
+        result.push(synthesized(
+            "threat",
+            serde_json::json!({ "certainty": "confirmed", "label": "确认持械" }),
+        ));
+    }
+    if !result.is_empty() && !lost && vehicle_found {
+        // The sighting is of the vehicle, not of the person inside it.
+        for effect in result.iter_mut() {
+            if effect["target"] == "visual" {
+                effect["values"]["targetKind"] = Value::String("vehicle".into());
+            }
+        }
+        ensure_visual(&mut result, Some("vehicle"));
+    }
+    const SCENE_ACTIONS: [&str; 14] = [
+        "commentary: update found suspect in a new look",
+        "commentary: suspect put on a ",
+        "commentary: suspect took off a ",
+        "commentary: suspect has drawn ",
+        "commentary: suspect has equipped heavy weapon",
+        "commentary: suspect now using weapon",
+        "commentary: suspect is aiming firearm",
+        "commentary: suspect is firing at",
+        "commentary: suspect is shooting at",
+        "commentary: suspect throwing ",
+        "commentary: suspect climbing ",
+        "commentary: suspect jumped the fence",
+        "commentary: suspect running across ",
+        "commentary: suspect using a parachute",
+    ];
+    if !result.is_empty() && !lost && annotation["ui_relevance"] == "update" {
+        if names.iter().any(|name| {
+            SCENE_ACTIONS
+                .iter()
+                .any(|action| name.starts_with(action))
+        }) {
+            ensure_visual(&mut result, Some("person"));
+        }
+    }
+    if melee && !lost {
+        ensure_visual(&mut result, Some("person"));
+    }
+    if !result.is_empty()
+        && !lost
+        && names
+            .iter()
+            .any(|name| name.contains("transition from heat to wanted"))
+    {
+        result.retain(|effect| {
+            !(effect["target"] == "visual"
+                && matches!(
+                    effect["values"]["state"].as_str(),
+                    Some("reported" | "suspected")
+                ))
+        });
+        ensure_visual(&mut result, None);
+    }
+    if !lost
+        && !vehicle_found
+        && result.iter().any(|effect| {
+            matches!(
+                effect["target"].as_str(),
+                Some("appearance" | "clothing" | "threat")
+            ) && !matches!(
+                effect["qualifiers"]["subject_scope"].as_str(),
+                Some("shooter" | "unidentified_driver")
+            ) && effect["qualifiers"]["evidence_source"] == "officer"
+                && effect["qualifiers"]["action_phase"] == "observed"
+                && effect["qualifiers"]["time_scope"] == "current"
+                && effect["qualifiers"]["certainty"] == "asserted"
+        })
+    {
+        ensure_visual(&mut result, Some("person"));
+    }
+    if names
+        .iter()
+        .any(|name| name.contains("suspect abandoned vehicle"))
+    {
+        result.retain(|effect| effect["target"] != "mobility");
+        result.push(synthesized("mobility", serde_json::json!({ "mode": "foot" })));
+    }
+    if names
+        .iter()
+        .any(|name| name.contains("suspect runs through roadblock"))
+    {
+        result.push(serde_json::json!({
+            "target": "deployment",
+            "operation": "clear",
+            "values": { "unit": "路障" },
+            "qualifiers": {},
+        }));
+    }
+    sanitize_player_effects(result, &names)
+}
+
+/// LocalizationPlus `sanitize_player_effects`: enforce the HUD display
+/// vocabulary and drop what the HUD cannot show.
+fn sanitize_player_effects(effects: Vec<Value>, names: &[String]) -> Vec<Value> {
+    let mut result = effects;
+    for effect in result.iter_mut() {
+        let target = effect["target"].as_str().unwrap_or_default().to_string();
+        if target == "appearance" {
+            if let Some(name) = effect["values"]["name"].as_str() {
+                let name = name.trim();
+                if !name.is_empty() {
+                    let short = match name.to_lowercase().as_str() {
+                        "杰森·杜瓦尔" | "jason duval" => Some("杰森"),
+                        "露西娅·卡米诺斯" | "lucia caminos" => Some("露西娅"),
+                        _ => None,
+                    };
+                    if let Some(short) = short {
+                        effect["values"]["name"] = Value::String(short.into());
+                    }
+                }
+            }
+        }
+        if target == "threat" && effect["operation"].as_str().unwrap_or("set") != "clear" {
+            let label = effect["values"]["label"].as_str().unwrap_or_default();
+            let heavy = ["重武", "RPG", "榴弹", "爆炸", "手雷", "燃烧瓶"]
+                .iter()
+                .any(|word| label.contains(word));
+            effect["values"]["label"] = Value::String(if heavy {
+                "重武器".into()
+            } else if effect["values"]["certainty"] == "confirmed" {
+                "确认持械".into()
+            } else {
+                "疑似持械".into()
+            });
+        }
+        if target == "appearance"
+            && effect["values"]["marking"]
+                .as_str()
+                .is_some_and(|marking| marking.contains("染料"))
+        {
+            effect["values"]["dyeMarked"] = Value::Bool(true);
+            effect["values"]["marking"] = Value::String("染料包墨迹".into());
+        }
+        if target == "deployment" {
+            let unit = effect["values"]["unit"].as_str().unwrap_or_default();
+            let unit = if unit.starts_with("空中")
+                || unit.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| word == "air")
+            {
+                "空中单位".to_string()
+            } else {
+                match unit {
+                    "军方增援" => "军方",
+                    "坦克支援" => "坦克",
+                    "警犬单位" => "警犬",
+                    "绳降单位" | "狙击单位" => "战术单位",
+                    other => other,
+                }
+                .to_string()
+            };
+            effect["values"]["unit"] = Value::String(unit);
+            if matches!(
+                effect["values"]["stage"].as_str(),
+                Some("returning" | "withdrawing" | "withdrawn")
+            ) {
+                effect["values"]["direction"] = Value::String("outbound".into());
+            }
+        }
+        if target == "location" {
+            if let Some(place) = effect["values"]["place"].as_str() {
+                let place = strip_place_prefix(place);
+                if !place.is_empty() {
+                    effect["values"]["place"] = Value::String(place);
+                }
+            }
+        }
+    }
+    result.retain(|effect| {
+        let dropped = match effect["target"].as_str() {
+            Some("deployment") => !SUPPORT_UNITS.contains(
+                &effect["values"]["unit"].as_str().unwrap_or_default(),
+            ),
+            Some("location") => MICRO_LOCATIONS.contains(
+                &effect["values"]["place"].as_str().unwrap_or_default(),
+            ),
+            Some("mobility") => names.iter().any(|name| {
+                name.contains("vehicle badly damaged")
+                    || name.contains("suspect driving recklessly")
+                    || name.contains("suspect driving against traffic")
+            }),
+            _ => false,
+        };
+        !dropped
+    });
+    let mut unique: Vec<Value> = Vec::new();
+    for effect in result {
+        if !unique.contains(&effect) {
+            unique.push(effect);
+        }
+    }
+    unique
+}
+
+/// Strip the leading preposition or locative the HUD does not show.
+fn strip_place_prefix(place: &str) -> String {
+    let lower = place.to_lowercase();
+    for prefix in ["at the ", "at ", "在", "位于"] {
+        if lower.starts_with(prefix) {
+            return place[prefix.len()..].trim().to_string();
+        }
+    }
+    place.trim().to_string()
+}
+
+pub(super) fn reviewed_facts(doc: &Value, annotation: &Value) -> Vec<Fact> {
+    facts_from_effects(doc, annotation, normalized_effects(doc, annotation))
+}
+
+/// The 2.2.5 branch stops at the reviewed layer, without the player projection.
+#[cfg(test)]
+pub(super) fn reviewed_facts_2_2_5(doc: &Value, annotation: &Value) -> Vec<Fact> {
+    facts_from_effects(doc, annotation, reviewed_effects(doc, annotation))
+}
+
+fn facts_from_effects(doc: &Value, annotation: &Value, effects: Vec<Value>) -> Vec<Fact> {
+    let mut slots = Vec::new();
+    verified_slots(&doc["confirmed"]["parameters"], false, &mut slots);
+    let rows: Vec<&Value> = slots.iter().copied().collect();
+    let mut facts: Vec<Fact> = effects
+        .iter()
+        .flat_map(|item| facts_from_effect(item, doc, &rows))
+        .collect();
+    // A reviewed branch may only state a fact when the slot it depends on says
+    // so; the condition is checked against the same verified rows.
     for branch in annotation["conditional_effects"]
         .as_array()
         .into_iter()
@@ -153,13 +1323,16 @@ pub(super) fn reviewed_facts(doc: &Value, annotation: &Value) -> Vec<Fact> {
                     .any(|v| actual.contains(&v))
             })
         {
-            items.extend(branch["effects"].as_array().into_iter().flatten());
+            facts.extend(
+                branch["effects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|item| facts_from_effect(item, doc, &rows)),
+            );
         }
     }
-    items
-        .into_iter()
-        .flat_map(|item| facts_from_effect(item, doc, &slots))
-        .collect()
+    facts
 }
 
 fn legacy_sentence_target(doc: &Value, annotation: &Value) -> Option<&'static str> {

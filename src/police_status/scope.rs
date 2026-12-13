@@ -27,6 +27,7 @@ const ASSET: &str = include_str!(concat!(
 struct Data {
     recipes: Vec<Value>,
     branches: Value,
+    standalone: Value,
     recovered: Vec<Value>,
 }
 
@@ -37,6 +38,7 @@ fn data() -> Option<&'static Data> {
         Some(Data {
             recipes: parsed["recipes"].as_array()?.clone(),
             branches: parsed["branches"].clone(),
+            standalone: parsed["standalone"].clone(),
             recovered: parsed["recovered"].as_array()?.clone(),
         })
     })
@@ -52,30 +54,63 @@ fn split_reference(reference: &str) -> Option<(&str, &str, &str)> {
     Some((archive, rule, line))
 }
 
-/// The reviewed effects for a report that carries only a native branch key.
+/// Whether the annotation ties the record to the native text by an exact
+/// resource-text match instead of by a rule hash.
 ///
-/// Returns `None` unless the branch resolves to an `update` recipe and the
-/// report's verified hashes agree with the reference. Every effect is returned
-/// as an owned copy, ready for `facts_from_effect`.
-pub(super) fn effects(doc: &Value, reference: &str) -> Option<Vec<Value>> {
+/// Upstream trusts this basis without a hash check (`police_semantics.py`), and
+/// the records it describes carry no `native_rule_hashes` at all.
+pub(super) fn exact_source(annotation: &Value) -> bool {
+    annotation["association_basis"].as_str() == Some("exact_resource_text_native_grammar_match")
+}
+
+/// Whether the branch is a standalone proposition.
+///
+/// Upstream only rebinds a branch that states a complete proposition; a
+/// fragment never gets promoted on its own.
+pub(super) fn standalone(reference: &str) -> bool {
+    let Some(data) = data() else {
+        return false;
+    };
+    let Some((archive, rule, line)) = split_reference(reference) else {
+        return false;
+    };
+    let Ok(line) = line.parse::<u64>() else {
+        return false;
+    };
+    data.standalone[archive][rule]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row.as_u64() == Some(line)))
+}
+
+/// The reviewed effects of a branch, without the hash check.
+///
+/// The recipe table is the reviewed ground truth for a branch; whether the
+/// record may use it is decided by the caller.
+pub(super) fn recipe(reference: &str) -> Option<&'static Value> {
     let data = data()?;
     let (archive, rule, line) = split_reference(reference)?;
-    let verified = doc["confirmed"]["native_rule_hashes"]
+    let index = data.branches[archive][rule][line].as_u64()? as usize;
+    let recipe = data.recipes.get(index)?;
+    (recipe["ui_relevance"].as_str() == Some("update")).then_some(recipe)
+}
+
+/// The rule hash a branch reference names.
+pub(super) fn rule_hash(reference: &str) -> Option<&str> {
+    let (_, rule, _) = split_reference(reference)?;
+    Some(rule)
+}
+
+/// Whether the report's verified hashes agree with the branch reference.
+pub(super) fn hash_verified(doc: &Value, reference: &str) -> bool {
+    let Some(rule) = rule_hash(reference) else {
+        return false;
+    };
+    doc["confirmed"]["native_rule_hashes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .any(|hash| hash.eq_ignore_ascii_case(rule));
-    if !verified {
-        return None;
-    }
-    let index = data.branches[archive][rule][line].as_u64()? as usize;
-    let recipe = data.recipes.get(index)?;
-    if recipe["ui_relevance"].as_str() != Some("update") {
-        return None;
-    }
-    let effects = recipe["effects"].as_array()?;
-    (!effects.is_empty()).then(|| effects.to_vec())
+        .any(|hash| hash.eq_ignore_ascii_case(rule))
 }
 
 /// Slot rows recovered for a branch whose record dropped the parameters.
@@ -235,10 +270,9 @@ mod tests {
         let rule = "04e24135";
         let index = data.branches[archive][rule]["1"].as_u64().unwrap() as usize;
         let expected = &data.recipes[index];
-        let doc = doc_with_hashes(&[rule]);
-        let effects = effects(&doc, "native:data.rpf@1ad43000:04e24135:1").expect("a recipe");
+        let recipe = recipe("native:data.rpf@1ad43000:04e24135:1").expect("a recipe");
         assert_eq!(
-            Value::Array(effects),
+            recipe["effects"],
             expected["effects"],
             "the fallback must return the reviewed effects untouched"
         );
@@ -247,14 +281,28 @@ mod tests {
     #[test]
     fn an_unverified_hash_is_refused() {
         let doc = doc_with_hashes(&["ffffffff"]);
-        assert!(effects(&doc, "native:data.rpf@1ad43000:04e24135:1").is_none());
+        assert!(!hash_verified(&doc, "native:data.rpf@1ad43000:04e24135:1"));
+        let doc = doc_with_hashes(&["04e24135"]);
+        assert!(hash_verified(&doc, "native:data.rpf@1ad43000:04e24135:1"));
+    }
+
+    #[test]
+    fn an_exact_source_annotation_needs_no_hash() {
+        let annotation = json!({ "association_basis": "exact_resource_text_native_grammar_match" });
+        assert!(exact_source(&annotation));
+        assert!(!exact_source(&json!({})));
     }
 
     #[test]
     fn a_missing_branch_is_refused() {
-        let doc = doc_with_hashes(&["04e24135"]);
-        assert!(effects(&doc, "native:data.rpf@1ad43000:04e24135:99").is_none());
-        assert!(effects(&doc, "data.rpf@1ad43000:04e24135:1").is_none());
+        assert!(recipe("native:data.rpf@1ad43000:04e24135:99").is_none());
+        assert!(recipe("data.rpf@1ad43000:04e24135:1").is_none());
+    }
+
+    #[test]
+    fn a_standalone_branch_is_recognised() {
+        assert!(standalone("native:data.rpf@1ad43000:20aa4f5a:3"));
+        assert!(!standalone("native:data.rpf@1ad43000:20aa4f5a:9"));
     }
 
     #[test]

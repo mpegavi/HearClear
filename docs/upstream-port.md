@@ -24,9 +24,9 @@
 | `npc_native.py` | 218 | library.rs | 等价 | 路人的整库查询在 Rust 里 |
 | `priority_verify.py` | 266 | radio.rs::nomination_votes / police_pass | 已 | 候选上限 3、票数门、fresh、position 门 |
 | `police_sequence.py` | 463 | police_sequence.rs | 已 | 因果假设、续跟、优先确认 |
-| `police_semantics.py` | 363 | police_status.rs | 部分 | 句式作用域修正 |
-| `police_metadata.py` | 652 | police_status.rs | 部分 | 载具/移动/重要度投影 |
-| `police_ui_metadata.py` | 972 | police_status.rs | 部分 | 事实→HUD 绑定 |
+| `police_semantics.py` | 363 | `police_status/metadata.rs` | 已 | 句式作用域修正 + LP 的 `normalize_player_effects`/`sanitize_player_effects` 逐条移植 |
+| `police_metadata.py` | 652 | `police_status/metadata.rs` | 已 | 载具/移动/重要度投影；`project()` 各阶段逐条对齐 |
+| `police_ui_metadata.py` | 972 | `police_status/metadata.rs` | 已 | `materialize_effects`/`common_effects` 逐条移植；`apply_reviewed_effects` 的 HUD 侧由我们的 `Status` 承担 |
 | `police_scope_recipes.py` | 3,324 | `police_status/scope.rs` + `assets/police_scope_recipes.json` | 已 | 196 条审核配方 + 分支索引 + 参数回收全部导出；`tools/export_scope_recipes.py` 可复现 |
 | `police_clothing.py` | 79 | police_status.rs | 已 | 衣着部位局部更新 |
 | `police_support.py` | 105 | police_status.rs | 已 | 支援阶段词 |
@@ -247,3 +247,37 @@ Rust 侧 `src/police_status/scope.rs`：
 **验证**：`cargo test --lib` 393 passed（新增 3 条：实例匹配与幂等续期、65 秒硬上限、
 同值复报不改 revision；另 `lifecycle` 11 条规则/边界/文案单测与 2 条卡面级回归（方向退场、老事实标 stale））；`cargo check --all-targets`
 0 warning；`cargo fmt --check` 通过。
+
+## 2026-12-13 · 语义层补全：reviewed / player 两层 + 上游离线逐条对照
+
+这一轮把 ① 从“主体完成”推到“分层对齐”，并给出一份可复跑的上游对照。
+
+### 上游的两层结构（这轮之前我们只有一层）
+
+上游 `police_metadata.project()` 对 `ui_annotation` 文档走的是：
+
+1. `police_semantics.normalize_reviewed_effects()` —— **两分支共用**：分支共识（`RECIPES` + `common_effects`）、`observed()` 目视补条目、`UNKNOWN_SHOOTER`/`a6a3d11a`/`000525`/`global_heat`/`tracker`/`deployment` 的作用域修补；末尾调 `normalize_player_effects()`。
+2. `normalize_player_effects()` → `sanitize_player_effects()` —— **仅 LocalizationPlus**：把战斗播报投影成播放器 HUD 词汇。
+
+我们此前只有第一层的 inline 效果，没有分支共识的完整接线，也没有第二层。这轮补齐：
+
+- `metadata.rs::reviewed_effects()` = 上游第 1 层；`normalized_effects()` = 第 1 层 + `player_effects()`（第 2 层）。
+- `player_effects()`：`visual` 的 `targetKind`（`found suspect in a new vehicle` ⇒ vehicle；场景动作/近战/目击衣着 ⇒ person）、`transition from heat to wanted` 清目视、`suspect abandoned vehicle` ⇒ `mobility{mode:foot}`、`suspect runs through roadblock` ⇒ `deployment{clear,unit:路障}`、近战规则 ⇒ `threat{confirmed,确认持械}`。
+- `sanitize_player_effects()`：威胁措辞归一（疑似持械／确认持械／重武器）、`染料`⇒`dyeMarked`、部署单位归一到 `SUPPORT_UNITS` 词汇、地点去 `at the`/`在`/`位于` 前缀、微地点过滤、名字缩短（杰森·杜瓦尔⇒杰森）、去重。
+- `enrich_effect()`：`extract_native_clothing`、`vehicleClassKey`/`modelKey`、`majorEvent.state→kind`、`removedItemKey`、`placeKey`/`placeLabelEn`。
+
+### 离线逐条对照（新增，可复跑）
+
+- `scripts/upstream_effects_dump.py`：直接 `import` 上游 `gamesub.police_metadata`，对 `--branch 2.2.5|lp` 的 fixture 目录跑 `project()`，导出 `tests/data/upstream_effects_<branch>.json`（每例含文档原文与上游效果）。
+- `src/police_status/parity.rs`：`every_upstream_effect_survives_our_port`（effect 层）、`every_upstream_fact_survives_our_port`（fact 层）。按分支选层：2.2.5 只比 reviewed 层（该分支没有 player 层），LP 比两层；允许差异写在 JSON 的 `allowed_differences` 里，其余任何缺失/改变/多余都判失败。
+- 当前结论：两个分支、两层，唯一允许差异是 `subject_scope=shooter` 的 visual 事实——上游各阶段都不做主体过滤，我们在 fact 层沿用 `apply_reviewed_effects` 的守卫丢弃它（`audio_6306f0000_02074f84`）。
+
+### 这轮的行为变化（用户可见）
+
+- 部署行只显示上游 `SUPPORT_UNITS` 词汇；`空中一号` → `空中单位`，`地面二组`/`2-9-1` 这类非支援单位不再进部署行（与上游一致）。
+- 命中「发现嫌犯换了辆新车」的播报，卡上会给目视条补 `targetKind=vehicle`；衣着/场景动作补 `person`。
+- 威胁行措辞统一为「疑似持械／确认持械／重武器」。
+
+### 测试
+
+`cargo test --lib` 398 passed / 0 failed。新增 `parity` 4 例；原 9 例支援/部署用例的 fixture 单位改为真实支援单位（`特警`/`空中单位`），断言与预期输出同步。

@@ -6,6 +6,8 @@ Source of truth:
     RECIPES           196 accepted recipes (ui_relevance + effects)
     BRANCH_RECIPES    archive@hash -> rule_hash -> {line_index: recipe_index}
     RECOVERED_PARAMETERS  {(branch_refs, text): {branch_ref: [slot rows]}}
+  reference/Veyra-2.2.5/scripts/gamesub/python/gamesub/police_semantics.py
+    STANDALONE_NATIVE_BRANCHES  archive@hash -> rule_hash -> {line indexes}
 
 The export keeps slots/transforms untouched: the Rust side binds them with the
 same `bind()` used for inline effects, so a ported recipe cannot drift from the
@@ -29,7 +31,7 @@ def load(path: pathlib.Path):
     return module
 
 
-def build(module) -> dict:
+def build(module, semantics=None) -> dict:
     recipes = [dict(recipe) for recipe in module.RECIPES]
     branches = {
         archive: {
@@ -38,6 +40,15 @@ def build(module) -> dict:
         }
         for archive, rules in sorted(module.BRANCH_RECIPES.items())
     }
+    standalone = {}
+    if semantics is not None:
+        standalone = {
+            archive: {
+                rule: sorted(set(lines))
+                for rule, lines in sorted(rules.items())
+            }
+            for archive, rules in sorted(semantics.STANDALONE_NATIVE_BRANCHES.items())
+        }
     recovered = []
     for (refs, text), params in sorted(module.RECOVERED_PARAMETERS.items(), key=lambda item: (item[0][0], item[0][1])):
         recovered.append(
@@ -50,16 +61,33 @@ def build(module) -> dict:
     for index, recipe in enumerate(recipes):
         if not recipe.get("effects"):
             raise SystemExit(f"recipe {index} has no effects")
-    return {"version": 1, "recipes": recipes, "branches": branches, "recovered": recovered}
+    return {
+        "version": 2,
+        "recipes": recipes,
+        "branches": branches,
+        "standalone": standalone,
+        "recovered": recovered,
+    }
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", required=True)
+    parser.add_argument(
+        "--semantics",
+        help="police_semantics.py with STANDALONE_NATIVE_BRANCHES (defaults to the source directory)",
+    )
     parser.add_argument("--out", required=True)
     parser.add_argument("--check", action="store_true", help="fail when the output file is stale")
     args = parser.parse_args(argv)
-    payload = build(load(pathlib.Path(args.source)))
+    source = pathlib.Path(args.source)
+    semantics_path = (
+        pathlib.Path(args.semantics)
+        if args.semantics
+        else source.with_name("police_semantics.py")
+    )
+    semantics = load(semantics_path) if semantics_path.exists() else None
+    payload = build(load(source), semantics)
     text = json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=False) + "\n"
     out = pathlib.Path(args.out)
     if args.check:
