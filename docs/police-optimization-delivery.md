@@ -65,12 +65,29 @@
 | 内边距 12 / 区域间距 8 / 行间距 4（1080p） | `CardLayout::measure` 按正文字号等比：`font*4/5`、`font*8/15`、`font*4/15` |
 | 正文 #EEEEEE / 次要 #B0B4BB / 标题按状态 / 部署 #9BBBD0 | `draw_card_dim` 的兜底色（用户改色仍优先） |
 
+**§6 组合规则逐条落实（v2.3.9 按需求原文复核后补齐）**
+
+| 需求条款 | 原文示例 | 现状实现 | 测试 |
+|---|---|---|---|
+| §6.2 目视丢失 + 搜寻中 | 失去目视 · 正在搜寻 | 标题文案改为「失去目视 · 正在搜寻」/「正在搜寻 · 此前失去目视」 | `every_lost_context_prefix_reads_as_lost`、`old_loss_is_marked_and_tentative_search_stays_separate` |
+| §6.2 颜色 + 车辆 | 黑色轿车 | 载具词按「颜色+型号」直接拼接（`MODE_WORDS` 兜底避免「乘车黑色轿车」） | `displays_distinct_suspects_...` |
+| §6.2 / §6.4 当前驾驶 | 驾驶黑色轿车 | 载具与位置同一报告 → 行内「驾驶X」；跨报告 → 独立行「最后已知载具：X」 | `keeps_sightings_together_and_police_locations_separate`、`composer_follows_the_requirement_six_composition_rules` |
+| §6.2 已知位置 | 最后已知位置：市中心 | 位置前缀统一「最后已知位置：」「事发地：」「疑似地点：」，不再用「·」分隔 | `the_card_reads_in_the_order_the_upstream_overlay_draws_it` |
+| §6.2 男性 + 高个子 + 短发 | 高个子男性，短发 | `appearance_phrase`：体貌词与性别词先连成名词短语，其余特征用逗号 | `composer_follows_the_requirement_six_composition_rules` |
+| §6.2 上衣 + 黑色 + 夹克 | 黑色夹克 | `clothing_phrase` 丢掉「上装/下装/头饰/连身装」段名后直接拼接 | 同上 |
+| §6.2 武器 + 可能 / 确认 | 疑似持械 / 确认持械 | `field_text` 的 threat 分支：`certainty=="confirmed"`→「确认持械」，否则「疑似持械」，重武器→「重武器」 | `police_status::tests` 威胁相关 |
+| §6.2 空中单位 + 特警 | 空中支援、特警在途 | `support_phrase` 去掉「 · 」后按「、」串成一句 | `displays_distinct_suspects_...` |
+| §6.1 区域划分 | 标题/现场/嫌疑人/警方行动/重大事件 | `sections()`：Scene = Event/Location/Mobility；Deployments = PoliceLocation/Support/**Tracker**（v2.3.9 修：tracker 从现场移到警方行动）；Subject/Unassigned = 外貌/衣着/威胁 | `composer_follows_...` |
+| §6.3 单人不出「嫌疑人 A」 | — | `subject_count > 1` 才出姓名行 | `composer_follows_...` |
+| §6.3 归属不明 | 未归属特征 | 无主体的外貌/衣着/威胁写「未归属：…」 | `composer_follows_...` |
+| §6.4 不虚构关联 | 位置/载具跨时间不合并 | 两条事实时间不同就拆两行，且「最后已知载具：」而非「驾驶」 | `keeps_sightings_together_...` |
+| §6.5 片段独立刷新 | 只更新裤子不重高亮上衣 | `CardSpan` + `CardLine::revision()`（见 ⑦） | `a_line_revision_ignores_the_clock_and_tracks_the_text` |
+
 **还没照做（已知偏差）**
 
 | 要求 | 现状 | 原因 / 计划 |
 |---|---|---|
 | 标题颜色随警情状态变化 | 已按「目视追捕 / 失去目视」两态给白 / 琥珀，但「明确危险 #EF7777」尚未接 | 需要把 threat=confirmed 的语义带到 `Card` 上 |
 | 未确认信息 #BFC4CC | 仍走正文色 | 与上一条同批做（需要逐字段的确认度着色） |
-| 取消冗余字段名称（标签列） | 仍保留左侧缩进段名列 | §7.2 示例是行内前缀；要改成行内需要改 composer 的模板文案，属文案层改造 |
 | 双人并列两列（§7.4） | 未实现，双人目前按行并列 | `CardSection` 只有单列行，双列要在布局层加两列排版 |
 | 删除事实淡出 | 直接消失 | 需要为消失片段保留一帧快照做淡出 |

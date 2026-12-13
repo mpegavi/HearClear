@@ -41,8 +41,8 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
         let group = match (field.kind, field.subject.as_ref()) {
             (Appearance | Clothing | Threat, Some(subject)) => Subject(subject),
             (Appearance | Clothing | Threat, None) => Unassigned,
-            (Location | Mobility | Tracker | Event, _) => Scene,
-            (PoliceLocation | Support, _) => Deployments,
+            (Location | Mobility | Event, _) => Scene,
+            (PoliceLocation | Support | Tracker, _) => Deployments,
             _ => Suspects,
         };
         groups.entry(group).or_default().push(field);
@@ -66,7 +66,11 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                 Subject(subject) => subject_lines(subject, &fields, subject_count > 1),
                 Unassigned => fields
                     .iter()
-                    .map(|field| plain_line(&phrase_for(field.kind, &field.value), field.age))
+                    .map(|field| {
+                        let phrase = phrase_for(field.kind, &field.value);
+                        // 需求 §6.3：归属不明的特征必须显式写成「未归属」，不能默认挂到某人身上。
+                        plain_line(&format!("未归属：{phrase}"), field.age)
+                    })
                     .collect(),
             };
             // 标题区（`Phase`/`Visual`/`Search`）由 `Card.heading` 单独画，这里不再重复。
@@ -130,8 +134,13 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
     match (place, vehicle) {
         (Some(place), Some((mob, text, spans))) => {
             lines.push(plain_line(&place.value, place.age));
-            let full = format!("驾驶{text}");
-            let mut line_spans = vec![CardSpan::plain("驾驶")];
+            let prefix = if mob.observed_at_us >= place.observed_at_us {
+                "驾驶"
+            } else {
+                "最后已知载具："
+            };
+            let full = format!("{prefix}{text}");
+            let mut line_spans = vec![CardSpan::plain(prefix)];
             if spans.is_empty() {
                 // 整段没有分段（颜色词单独成一个 token）时，补一整段纯文字，
                 // 保证「分段拼起来 == 整行文字」这个渲染端不变式仍然成立。
@@ -312,13 +321,47 @@ fn clothing_phrase(value: &str) -> String {
     kept.concat()
 }
 
-/// 外貌：按逗号串起短句，避免「男性 · 高个子 · 短发」这种机械分隔。
+/// 外貌：需求 §6.2 要求「男性 · 高个子 · 短发」读成「高个子男性，短发」——
+/// 体貌/身高词先和性别连成一个名词短语，其余特征再用逗号接在后面。
 fn appearance_phrase(value: &str) -> String {
+    const BUILD_WORDS: [&str; 9] = [
+        "高个子",
+        "中等身材",
+        "矮个子",
+        "健壮",
+        "强壮",
+        "瘦削",
+        "瘦弱",
+        "偏瘦",
+        "肥胖",
+    ];
     let tokens = split_tokens(value);
     if tokens.len() <= 1 {
         return value.trim().to_owned();
     }
-    tokens.join("，")
+    let gender = tokens
+        .iter()
+        .position(|token| token.contains('男') || token.contains('女'));
+    let build = tokens.iter().position(|token| BUILD_WORDS.contains(token));
+    // 只有「体貌 + 性别」同时出现才重排成「高个子男性」；否则保持原始顺序。
+    if gender.is_none() || build.is_none() {
+        return tokens.join("，");
+    }
+    let mut head = String::new();
+    let mut rest: Vec<&str> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if Some(index) == build || Some(index) == gender {
+            head.push_str(token);
+        } else {
+            rest.push(token);
+        }
+    }
+    if head.is_empty() {
+        return tokens.join("，");
+    }
+    let mut out: Vec<&str> = vec![head.as_str()];
+    out.extend(rest);
+    out.join("，")
 }
 
 /// 支援单位：去掉「 · 」分隔，「空中一号 · 返航中」读成「空中一号返航中」。
