@@ -492,8 +492,6 @@ impl CaptionWindow {
                 if elapsed < CARD_EXIT {
                     let dim = exit_dim(elapsed);
                     let last_panel = self.panel;
-                    let pages = self.card_pages.max(1);
-                    let page = self.card_page.min(pages - 1);
                     self.render_content(
                         last_panel,
                         font_family,
@@ -2362,9 +2360,8 @@ fn draw_card_dim(
     }
     if footer > 0 {
         // 不自动翻页：高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
-        let shown = layout.rows[pages[page].clone()].len();
-        let total: usize = layout.rows.iter().map(Vec::len).sum();
-        let remaining = total.saturating_sub(shown);
+        let shown = pages[page].len();
+        let remaining = layout.rows.len().saturating_sub(shown);
         surface.text(
             &encode(&format!("还有 {remaining} 条")),
             [padding, limit + layout.gap, right, bottom - padding],
