@@ -151,6 +151,12 @@ impl View {
 struct Override {
     target: String,
     detail: Option<String>,
+    /// 组件选择器（方案 V3 §06.3）：`mobility.action`、`location.direction` 等。
+    component: Option<String>,
+    /// 动态状态选择器，例如 `visual` 的 `state`。
+    state: Option<String>,
+    /// 部署阶段选择器，例如 `deployment` 的 `stage`。
+    stage: Option<String>,
     rule: Rule,
 }
 
@@ -245,10 +251,34 @@ pub fn set_overrides(json: &str) -> Result<usize, String> {
             .and_then(serde_json::Value::as_str)
             .filter(|detail| !detail.is_empty())
             .map(str::to_owned);
-        if loaded
-            .iter()
-            .any(|existing: &Override| existing.target == target && existing.detail == detail)
-        {
+        // 方案 V3 §06.3：可选的 component / state / stage 选择器。
+        let mut selector_bad = false;
+        let mut selector = |name: &str| -> Option<String> {
+            match entry.get(name) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text.clone()),
+                Some(_) => {
+                    selector_bad = true;
+                    None
+                }
+            }
+        };
+        let component = selector("component");
+        let state = selector("state");
+        let stage = selector("stage");
+        if selector_bad {
+            eprintln!(
+                "police_lifecycle.json 第 {index} 条的 component/state/stage 不是非空字符串，跳过"
+            );
+            continue;
+        }
+        if loaded.iter().any(|existing: &Override| {
+            existing.target == target
+                && existing.detail == detail
+                && existing.component == component
+                && existing.state == state
+                && existing.stage == stage
+        }) {
             eprintln!(
                 "police_lifecycle.json 第 {index} 条与前面的 {target}/{} 重复，保留前一条",
                 detail.as_deref().unwrap_or("*")
@@ -259,6 +289,9 @@ pub fn set_overrides(json: &str) -> Result<usize, String> {
             Ok(rule) => loaded.push(Override {
                 target,
                 detail,
+                component,
+                state,
+                stage,
                 rule,
             }),
             Err(reason) => eprintln!("police_lifecycle.json 第 {index} 条无效（{reason}），跳过"),
@@ -279,6 +312,53 @@ pub fn load(path: &std::path::Path) -> Result<usize, String> {
     }
 }
 
+/// 覆盖表查找（方案 V3 §06.3）。
+///
+/// 优先级：选择器越具体越优先——`target+detail+component+state/stage` 高于
+/// 仅组件/子类型，高于 `target+detail`，高于只有 `target`。同一级重复的
+/// 条目在装载时就告警并保留第一条，所以这里取最大的特异度即可，顺序不依赖
+/// 数组下标。
+fn override_rule(
+    target: &str,
+    detail: &str,
+    component: Option<&str>,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Option<Rule> {
+    let value = |name: &str| values.get(name).map(String::as_str).unwrap_or("");
+    overrides()
+        .iter()
+        .filter(|entry| {
+            entry.target == target
+                && entry
+                    .detail
+                    .as_deref()
+                    .map(|want| want == detail)
+                    .unwrap_or(true)
+                && entry
+                    .component
+                    .as_deref()
+                    .map(|want| Some(want) == component)
+                    .unwrap_or(true)
+                && entry
+                    .state
+                    .as_deref()
+                    .map(|want| want == value("state"))
+                    .unwrap_or(true)
+                && entry
+                    .stage
+                    .as_deref()
+                    .map(|want| want == value("stage"))
+                    .unwrap_or(true)
+        })
+        .max_by_key(|entry| {
+            usize::from(entry.detail.is_some())
+                + usize::from(entry.component.is_some())
+                + usize::from(entry.state.is_some())
+                + usize::from(entry.stage.is_some())
+        })
+        .map(|entry| entry.rule)
+}
+
 pub fn rule(
     target: &str,
     detail: &str,
@@ -286,19 +366,7 @@ pub fn rule(
 ) -> Rule {
     let value = |name: &str| values.get(name).map(String::as_str).unwrap_or("");
     let state = value("state");
-    if let Some(rule) = overrides()
-        .iter()
-        .filter(|entry| {
-            entry.target == target
-                && match &entry.detail {
-                    None => true,
-                    Some(want) => want == detail,
-                }
-        })
-        // 方案 V2 §4.3：更细的选择器优先，「target 通配」不能遮住「target+detail」。
-        .max_by_key(|entry| entry.detail.is_some())
-        .map(|entry| entry.rule)
-    {
+    if let Some(rule) = override_rule(target, detail, None, values) {
         return rule;
     }
     match target {
@@ -402,10 +470,15 @@ pub fn component_rule(
     detail: &str,
     values: &std::collections::BTreeMap<String, String>,
 ) -> Rule {
+    // 方案 V3 §D05：组件规则和事实规则走同一条覆盖表，不能各走一套。
+    if let Some(rule) = override_rule(target, detail, Some(component), values) {
+        return rule;
+    }
     match (target, component) {
         ("mobility", "action") => Rule::fading(10.0, 20.0, 20.0),
-        ("mobility", _) => Rule::aged(30.0, 60.0),
-        ("clothing", _) => Rule::aged(60.0, 120.0),
+        // 载具的其余组件跟随事实级规则（其中含徒步等特殊分支）。
+        ("mobility", _) => rule(target, detail, values),
+        ("clothing", _) => rule(target, detail, values),
         ("location", "direction") => Rule::fading(8.0, 15.0, 20.0),
         ("location", "place") => location_rule(detail, values),
         _ => rule(target, detail, values),
@@ -585,6 +658,63 @@ mod tests {
         ]}"#;
         assert_eq!(set_overrides(json).unwrap(), 1);
         assert_eq!(rule("tracker", "", &values(&[])).hide, Some(2.0));
+        set_overrides(r#"{"rules":[]}"#).unwrap();
+    }
+
+    /// 方案 V3 §D05：组件选择器比 target 通配更细，组件规则真的生效。
+    #[test]
+    fn a_component_override_beats_the_target_wide_rule() {
+        let _guard = override_lock();
+        let json = r#"{"rules":[
+            {"target":"mobility","fresh":90,"stale":120,"hide":150},
+            {"target":"mobility","component":"action","fresh":1,"stale":2,"hide":3}
+        ]}"#;
+        assert_eq!(set_overrides(json).unwrap(), 2);
+        let empty = values(&[]);
+        // 组件级规则更细：瞬时动作按 3 秒收起。
+        assert_eq!(
+            component_rule("mobility", "action", "", &empty).hide,
+            Some(3.0)
+        );
+        // 其它组件跟随 target 级规则。
+        assert_eq!(
+            component_rule("mobility", "model", "", &empty).hide,
+            Some(150.0)
+        );
+        // 事实级规则仍然只吃 target 级覆盖：组件选择器不该改整条事实。
+        assert_eq!(rule("mobility", "", &empty).hide, Some(150.0));
+        set_overrides(r#"{"rules":[]}"#).unwrap();
+    }
+
+    /// 方案 V3 §06.3：`stage` 选择器只命中自己的阶段。
+    #[test]
+    fn a_stage_selector_only_matches_its_own_stage() {
+        let _guard = override_lock();
+        let json = r#"{"rules":[
+            {"target":"deployment","stage":"on_scene","fresh":5,"stale":6,"hide":7}
+        ]}"#;
+        assert_eq!(set_overrides(json).unwrap(), 1);
+        let on_scene = values(&[("stage", "on_scene")]);
+        let dispatched = values(&[("stage", "dispatched")]);
+        assert_eq!(rule("deployment", "", &on_scene).hide, Some(7.0));
+        assert_eq!(
+            rule("deployment", "", &dispatched).hide,
+            Rule::aged(20.0, 45.0).hide,
+            "another stage keeps the built-in rule"
+        );
+        set_overrides(r#"{"rules":[]}"#).unwrap();
+    }
+
+    /// 方案 V3 §06.3：选择器不是非空字符串就整条跳过，不影响其它条目。
+    #[test]
+    fn a_broken_selector_skips_only_its_own_entry() {
+        let _guard = override_lock();
+        let json = r#"{"rules":[
+            {"target":"mobility","component":7,"fresh":1,"hide":2},
+            {"target":"tracker","fresh":3,"hide":4}
+        ]}"#;
+        assert_eq!(set_overrides(json).unwrap(), 1);
+        assert_eq!(rule("tracker", "", &values(&[])).hide, Some(4.0));
         set_overrides(r#"{"rules":[]}"#).unwrap();
     }
 

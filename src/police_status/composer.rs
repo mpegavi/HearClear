@@ -145,14 +145,25 @@ fn phrase_for(kind: CardFieldKind, value: &str) -> String {
 /// 覆盖警方的搜寻范围，方向也不会挤掉地点；载具只和一条地点行合并成
 /// 「驾驶黑色轿车」，其余角色各占一行。
 fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
-    let mut mobility: Option<&CardField> = None;
+    // 方案 V3 §D09：载具按主体各留最新的一条——不同嫌犯各有一辆车时，
+    // 不能只留第一条。
+    let mut mobility: BTreeMap<&str, &CardField> = BTreeMap::new();
     let mut extras: Vec<CardLine> = Vec::new();
     // 槽位 → 该槽位最新的一条位置事实；顺序沿用 `Card::fields` 的稳定排序。
     let mut best: BTreeMap<&str, &CardField> = BTreeMap::new();
     for field in fields {
         match field.kind {
-            CardFieldKind::Mobility if mobility.is_none() => mobility = Some(field),
-            CardFieldKind::Mobility => {}
+            CardFieldKind::Mobility => {
+                let subject = field.subject.as_ref().map(|subject| subject.id.as_str());
+                mobility
+                    .entry(subject.unwrap_or(""))
+                    .and_modify(|current| {
+                        if field.observed_at_us >= current.observed_at_us {
+                            *current = field;
+                        }
+                    })
+                    .or_insert(field);
+            }
             CardFieldKind::Location => {
                 let slot = field.slot.as_str();
                 best.entry(slot)
@@ -179,7 +190,9 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
         .copied()
         .collect();
 
-    let vehicle = mobility
+    let mut vehicles = mobility
+        .values()
+        .copied()
         .filter(|field| !field.value.trim().is_empty())
         .map(|field| {
             (
@@ -187,14 +200,20 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
                 vehicle_text(&field.value),
                 vehicle_spans(&field.value),
             )
-        });
+        })
+        .collect::<Vec<_>>();
+    let first_vehicle = if vehicles.is_empty() {
+        None
+    } else {
+        Some(vehicles.remove(0))
+    };
 
     let mut lines = Vec::new();
     // 载具挂在第一条「地点类」角色上（方向/路线行不参与载具组合）。
     let anchor = places
         .iter()
         .position(|field| !matches!(field.slot.as_str(), "travel_direction" | "travel_route"));
-    match (anchor, vehicle) {
+    match (anchor, first_vehicle) {
         (Some(index), Some((mob, text, spans))) => {
             let place = places.remove(index);
             lines.push(plain_line(&place.value, place.age));
@@ -243,6 +262,15 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
             spans,
         }),
         _ => {}
+    }
+    // 其它主体的载具各占一行（方案 V3 §D09）。
+    for (mob, text, spans) in vehicles {
+        lines.push(CardLine {
+            key: String::new(),
+            text,
+            age: mob.age,
+            spans,
+        });
     }
     for place in places {
         lines.push(plain_line(&place.value, place.age));

@@ -199,3 +199,17 @@
 | 项 | 目标 | 落点 | 测试 |
 | --- | --- | --- | --- |
 | D14 | 片段 ID 取语义而非纯文字，跨时间桶稳定 | `CardLine.key`（`composer::sections` 按区段/主体/序号赋值）、`CardLine::revision` 先吃 key | `two_lines_with_the_same_text_keep_separate_identities` |
+
+## v2.9.0 · 方案 V3 批次 1（D03 / D04 / D05 / D07 / D08 / D09 / D18）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| D03 | 组件时钟写入与读取对称，别名键回退 | `keys::component_clock` / `component_present` / `component_value_keys`；`apply_fact` 按组件写 `<component>UpdatedAt`；`mobility_clock` 取「仍在显示的最旧组件」 | `an_instant_action_leaves_the_car_alone` |
+| D04 | 地点附带方向拆成两条投影，共享同一次播报 | `split_location`（`reportOccurrence`）、`card()` 的方向合并 | `a_direction_expires_on_its_own_clock`、`a_place_reconfirmation_does_not_revive_the_direction` |
+| D05 | 组件规则与事实规则走同一张覆盖表 | `lifecycle::override_rule`（`component`/`state`/`stage` 选择器 + 特异度排序）、`component_rule` 先查覆盖表、`component_slice` 不再让事实级 hide 抢先 | `a_component_override_beats_the_target_wide_rule`、`a_stage_selector_only_matches_its_own_stage`、`a_broken_selector_skips_only_its_own_entry` |
+| D07 | 结束摘要进检查点，重放不洗掉结束语 | `Status::end_pursuit` 写 `checkpoint`/`checkpoint_at` 并重放 | `the_end_of_a_pursuit_keeps_its_summary` |
+| D08 | 播报实例与证据来源分开 | `KnownField.source` 只存音频实例 ID，证据来源留在 `values["source"]` | `a_reconfirmation_without_a_change_keeps_the_revision` |
+| D09 | 位置按主体取最新，载具按主体各留一条 | `card()` 的 `newest_by_subject`、`composer::scene_lines` 的主体分桶 | `a_reconfirmation_without_a_change_keeps_the_revision` |
+| D18 | 全部事实类别走结构化有效性 | `keys::has_renderable_payload` 覆盖衣着/外貌/威胁/追踪/嫌疑人/部署/重大事件/通缉阶段/目视/搜寻；`merge_common_fact` 改用同一判定 | 本机 425 lib 全绿 |
+
+批次 1 不改卡面长相；显示层的结构化改造在批次 2（D01 / D02 / D06 / D17）。

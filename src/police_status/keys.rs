@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 ///
 /// 这些键不能参与「内容变了吗」的判断：上游每次重算 effect 都会刷新它们，
 /// 拿它们比 revision 会让同一件事反复高亮。
-const NOISE_KEYS: [&str; 12] = [
+const NOISE_KEYS: [&str; 13] = [
     "*UpdatedAt",
     "updatedAt",
     "UpdatedAt",
@@ -29,6 +29,9 @@ const NOISE_KEYS: [&str; 12] = [
     "captionId",
     "schemaVersion",
     "reportId",
+    // 报告实例标记：只说明「这条地点和这条方向来自同一次播报」，
+    // 不承载情报含义，不该影响内容修订号。
+    "reportOccurrence",
 ];
 
 /// 语义内容：去掉非语义键后的值集合。
@@ -136,10 +139,13 @@ pub(super) fn direction_of(values: &BTreeMap<String, String>) -> Option<String> 
         .map(str::to_owned)
 }
 
-/// 结构化有效性（方案 V2 §3.4）。
+/// 结构化有效性（方案 V2 §3.4，方案 V3 §04.6 / D18）。
 ///
 /// 返回 `None` 表示「这一类事实仍旧按原来的文本判断」，返回 `Some(bool)` 表示
 /// 这一类已经改用结构化判断。方向可以单独成立，地点类仍需要真实地点。
+///
+/// 方案 V3 起这里覆盖全部会显示的事实类别：判定只看「这条事实带了哪些
+/// 语义字段」，不再靠中文串拼不拼得出来——共识合并路径也走同一张表。
 pub(super) fn has_renderable_payload(
     target: &str,
     detail: &str,
@@ -152,20 +158,93 @@ pub(super) fn has_renderable_payload(
             .map(str::trim)
             .is_some_and(|value| !value.is_empty())
     };
+    let any = |names: &[&str]| names.iter().any(|name| text(name));
     match target {
         "location" => Some(match detail {
             "travel_direction" => direction_of(values).is_some(),
             "travel_route" => place_of(values).is_some(),
             _ => place_of(values).is_some(),
         }),
-        "mobility" => Some(
-            text("mode")
-                || text("model")
-                || text("vehicleClass")
-                || text("colorKey")
-                || text("colorLabel")
-                || text("movementDetail")
-                || text("actionDescription"),
+        "mobility" => Some(any(&[
+            "mode",
+            "reportedMode",
+            "model",
+            "modelKey",
+            "vehicleClass",
+            "vehicleClassKey",
+            "colorKey",
+            "colorLabel",
+            "movementDetail",
+            "actionDescription",
+            "movement",
+            "modifier",
+            "era",
+            "description",
+            "name",
+        ])),
+        "clothing" => Some(any(&[
+            "colorLabel",
+            "colorKey",
+            "type",
+            "typeKey",
+            "description",
+            "pattern",
+            "label",
+        ])),
+        "appearance" => Some(any(&[
+            "name",
+            "description",
+            "demographics",
+            "gender",
+            "sex",
+            "build",
+            "age",
+            "height",
+            "descriptor",
+            "marking",
+            "dyeMarked",
+            "identityConfirmed",
+            "identityCandidate",
+            "known",
+        ])),
+        "threat" => Some(any(&[
+            "label",
+            "weapon",
+            "weaponLabel",
+            "description",
+            "armed",
+        ])),
+        "tracker" => Some(any(&[
+            "state",
+            "active",
+            "trackedObject",
+            "hasNewLocation",
+            "label",
+        ])),
+        "suspects" => Some(any(&[
+            "state", "count", "label", "name", "names", "group", "groups",
+        ])),
+        // 部署必须同时有单位和阶段：只有单位不知道在干什么，只有阶段不知道是谁。
+        "deployment" => Some((text("unitLabel") || text("unit")) && text("stage")),
+        "majorEvent" => Some(matches!(
+            values.get("kind").map(String::as_str),
+            Some(
+                "officer_down"
+                    | "officer_injured"
+                    | "officer_killed"
+                    | "radio_report"
+                    | "unit_report"
+            )
+        )),
+        "wantedPhase" => Some(matches!(
+            values.get("state").map(String::as_str),
+            Some("reported" | "responding" | "pursuit" | "visual_lost" | "heat")
+        )),
+        "visual" | "search" => Some(
+            values
+                .get("state")
+                .and_then(|state| super::action_label(target, state))
+                .is_some(),
         ),
         _ => None,
     }
@@ -240,9 +319,12 @@ pub(super) fn component_names(
 }
 
 /// 组件对应的值键：某个组件过期时要从显示值里去掉哪些键。
+///
+/// 方案 V3 §04.3 把别名补齐了：写时钟与读时钟必须用同一张表，否则
+/// 「只报了颜色」会被当成「整辆车重新确认」。
 pub(super) fn component_value_keys(target: &str, component: &str) -> &'static [&'static str] {
     match (target, component) {
-        ("mobility", "mode") => &["mode"],
+        ("mobility", "mode") => &["mode", "reportedMode"],
         ("mobility", "model") => &["model", "modelKey"],
         ("mobility", "vehicleClass") => &["vehicleClass", "vehicleClassKey"],
         ("mobility", "color") => &["colorKey", "colorLabel"],
@@ -251,9 +333,68 @@ pub(super) fn component_value_keys(target: &str, component: &str) -> &'static [&
         ("mobility", "action") => &["movementDetail", "actionDescription", "movement"],
         ("clothing", "type") => &["type", "typeKey"],
         ("clothing", "color") => &["colorKey", "colorLabel"],
-        ("clothing", "description") => &["description"],
+        ("clothing", "description") => &["description", "pattern"],
         ("location", "place") => &["place", "placeKey", "placeLabelEn"],
         ("location", "direction") => &["direction", "heading"],
         _ => &[],
     }
+}
+
+/// 组件的规范时钟键（方案 V3 §04.2）。
+///
+/// 新记录一律写这个规范键；旧记录里写的是别名键（`modelUpdatedAt`、
+/// `colorKeyUpdatedAt` 之类），读取时按同一张别名表回退一次。
+pub(super) fn component_clock_key(component: &str) -> String {
+    format!("{component}UpdatedAt")
+}
+
+/// 组件时钟：先看规范键，再按别名回退旧记录（方案 V3 §04.3c）。
+pub(super) fn component_clock(
+    target: &str,
+    values: &BTreeMap<String, String>,
+    component: &str,
+    fallback: f64,
+) -> f64 {
+    let parse = |text: &str| {
+        text.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|time| time.is_finite())
+    };
+    if let Some(time) = values
+        .get(&component_clock_key(component))
+        .and_then(|t| parse(t))
+    {
+        return time;
+    }
+    for alias in component_value_keys(target, component) {
+        let key = format!("{alias}UpdatedAt");
+        if let Some(time) = values.get(&key).and_then(|t| parse(t)) {
+            return time;
+        }
+    }
+    fallback
+}
+
+/// 组件是否在这条事实里出现过（按别名表判定，方案 V3 §04.3a）。
+pub(super) fn component_present(
+    target: &str,
+    values: &BTreeMap<String, String>,
+    component: &str,
+) -> bool {
+    component_value_keys(target, component).iter().any(|name| {
+        values
+            .get(*name)
+            .map(String::as_str)
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
+/// 位置角色是不是「嫌犯侧」——只有这类角色的方向才能提升为嫌犯方向
+/// （方案 V3 §04.4：警方前往某地的方向不是嫌犯方向）。
+///
+/// 案发地点（`incident`）不算：那是案发地的方位，不是嫌犯的移动方向。
+pub(super) fn is_suspect_side_slot(slot: &str) -> bool {
+    matches!(slot, "known" | "historical" | "possible" | "travel_route")
 }
