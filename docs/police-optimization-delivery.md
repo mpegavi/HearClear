@@ -134,3 +134,15 @@
 发布：v2.3.12（run `49094069093`，406 lib + 10 bin，0 warning，资产 31 047 178 B，sha256 `bbd4d68a…89b2`）、v2.3.13（run `49095125769`，407 + 10，0 warning，资产 31 047 375 B，sha256 `fd4f824b…117e`），公开更新源已连续同步。
 
 已知偏差：设置界面暂未给这两个键做控件，只支持 JSON（`docs/settings.md` 已写格式与示例）；`police_idle_seconds` 仍保留为旧键（不再控制清除，只作兼容读入）。
+
+## v2.4.0 · 事实层 P0（D02 / D03 / D08 / D10）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| D02 | 方向/路线独立事实键，方向不要求 place | `src/police_status/keys.rs`（`location_slot`/`place_of`/`direction_of`/`has_renderable_payload`）、`police_status.rs::split_location`、`field_text` 的「通报方向：…」分支 | `a_travel_direction_leaves_the_card_when_its_window_closes`、`a_direction_still_shows_beside_a_place_whose_lead_was_dropped` |
+| D03 | 移动描述只过期动作组件 | `lifecycle::component_rule`、`police_status.rs::component_slice`、`mobility` 字段规则去掉动作 fading | `an_instant_movement_note_disappears_but_a_vehicle_description_does_not`、`a_movement_note_expires_before_the_vehicle_it_belongs_to` |
+| D08 | 语义 revision 与显示状态分离 | `KnownField::renewed`（`semantic_values` 比较）、`Card::same_facts`（比 `muted`/`stale`） | `restating_the_same_thing_moves_the_report_clock_but_not_the_change_clock` |
+| D10 | `evidence_source` 与 `values.source` 分离 | `metadata.rs` 的限定词改名 `evidenceSource` + 缺 source 回退 | `a_reported_source_does_not_overwrite_who_saw_it`、`a_missing_raw_source_falls_back_to_the_evidence_source` |
+| UI 决策 | 取消手动详情键：全部事实进排版，超高显示到可用高度，底部「还有 N 条」只计数 | 方案 `docs/police-card-v2-requirements.md` §9.3 重写；渲染沿用 v2.3.13 的 420 高度上限 | `hud_layout::the_police_card_never_grows_past_420_at_1080p` |
+
+验证：`cargo test --lib` 407 passed / 0 failed；`cargo check --all-targets` 0 warning；`cargo fmt` 通过；上游离线对照零非白名单差异。

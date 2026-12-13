@@ -281,3 +281,18 @@ Rust 侧 `src/police_status/scope.rs`：
 ### 测试
 
 `cargo test --lib` 398 passed / 0 failed。新增 `parity` 4 例；原 9 例支援/部署用例的 fixture 单位改为真实支援单位（`特警`/`空中单位`），断言与预期输出同步。
+
+## 2026-12-13 · 事实层 P0（v2.4.0）：四处与上游的有意差异
+
+这一轮改的是事实的语义与寿命，没有改绘制。逐条对照上游（`police_ui_metadata.py`、`police_metadata.py`）：
+
+| 主题 | 上游 | 我们（有意差异 / 对齐） | 理由 |
+| --- | --- | --- | --- |
+| 纯方向播报（place 为空） | `police_ui_metadata.py:703-712`：把这些值并进**上一条** location 的 `direction`/`directionUpdatedAt`/`directionFact`，不单独成行 | 归一成独立的 `travel_direction` 事实键，卡上单独一行「通报方向：北向」 | 方案 §3.3「方向不要求 place、方向与地点各自键」；上游并入旧行会让「换个方向」覆盖上一条地点的时间语义 |
+| 地点 + 方向同一条 effect | 写入同一条 location（`place` + `direction`） | **与上游一致**：仍是一条事实，方向作为字段内组件（`directionUpdatedAt`） | 拆分只在纯方向时发生；避免把一条播报拆成两行 |
+| 移动描述（「沿街步行」）的过期 | `police_metadata.py:469-490`：`fact['updatedAt'] = min(model 时钟, 颜色/修饰/年代时钟)`，整行按最老组件算年龄，动作和车型一起走 | `lifecycle::component_rule` + `component_slice`：**瞬时动作 20 秒只删动作片段**，车型/颜色/方式到 60 秒才历史化 | 方案 D03 / §4.2；整行过期会把「车还在」的信息一起吞掉 |
+| 来源字段 | `police_ui_metadata.py:493-505`：`value["source"] = q.get("evidence_source")` 仅在 `source` 为空/unknown 时回填 | 限定词落 `evidenceSource`，raw `values.source` 保留；缺 raw source 时同样回退 | 方案 D10；上游单字段混装，无法同时表达「谁看到的」和「哪来的」 |
+
+另：`KnownField::renewed` 现在按 `keys::semantic_values`（剔除 `*UpdatedAt`/`audioId`/`reportTime` 等 12 个非语义键）判语义变化，`Card::same_facts` 比 `muted`/`stale` 而不再比 `observed_at_us`——上游没有 revision 概念，这两条是我们的实现约束（方案 D08）。
+
+离线对照仍然通过：`src/police_status/parity.rs` 对 2.2.5 与 LocalizationPlus 两支、reviewed/player 两层逐条比对，白名单外零差异（上表四处都在效果层之前或之后，不改变效果到事实的映射）。
