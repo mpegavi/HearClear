@@ -146,3 +146,12 @@
 | UI 决策 | 取消手动详情键：全部事实进排版，超高显示到可用高度，底部「还有 N 条」只计数 | 方案 `docs/police-card-v2-requirements.md` §9.3 重写；渲染沿用 v2.3.13 的 420 高度上限 | `hud_layout::the_police_card_never_grows_past_420_at_1080p` |
 
 验证：`cargo test --lib` 407 passed / 0 failed；`cargo check --all-targets` 0 warning；`cargo fmt` 通过；上游离线对照零非白名单差异。
+
+## v2.4.1 · 寿命规则与结束边界（D11 / D12）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| D11 规则表 | 默认档位对齐方案 §4.2；`NEVER` 不再永远 Fresh | `lifecycle::rule`（wantedPhase/visual/search/heat）、`deployment_rule` 11 档、`location_rule` 走 `keys::location_slot` | `the_default_rules_follow_the_published_table`、`identity_facts_never_expire` |
+| D11 覆盖优先级 | 细选择器 > 通用；重复固定首值；`historical` 独立解析与校验 | `lifecycle::set_overrides`（去重告警）、`rule`（`max_by_key(detail.is_some())`）、`checked_rule`（`historical` + `fresh≤stale≤historical≤hide`） | `a_target_only_override_does_not_shadow_a_narrower_one`、`historical_is_parsed_on_its_own_and_must_follow_stale`、`a_duplicate_override_keeps_the_first_one` |
+| D12 结束边界 | 结束音先写 `Ended` 快照再重放 | `Status::end_pursuit`（terminal/incident/updated/incident_start + 重放 `onset > stamp`） | `a_wasted_stinger_drops_the_old_pursuit_and_keeps_a_later_one` |
+| D12 无事实播报 | 删除「收到警频通报」回退 | `Intelligence::last_activity` 字段与其写入点删除、`build_card` 去掉 `or_else` | `generic_audio_does_not_extend_pursuit_or_clear_a_completed_card` |

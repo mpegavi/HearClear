@@ -57,9 +57,12 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// 永远新鲜：身份、人数、案发地这类「一旦知道就一直成立」的事实。
+    /// 永不收起：身份、人数、案发地这类「一旦知道就一直成立」的事实。
+    ///
+    /// 方案 V2 §4.1 要求 `NEVER` 不能永远算「刚刚」——刚知道的那几秒是新鲜的，
+    /// 之后一直停在「已知」，既不弱化也不消失。
     pub const NEVER: Rule = Rule {
-        fresh: f64::INFINITY,
+        fresh: 5.0,
         stale: None,
         historical: None,
         hide: None,
@@ -185,21 +188,33 @@ fn checked_rule(entry: &serde_json::Value) -> Result<Rule, String> {
             Some(finite_seconds(value).ok_or_else(|| "hide 不是非负有限数".to_string())?)
         }
     };
+    // `historical` 独立解析：不跟着 `stale` 走，缺省就是「没有这一档」。
+    let historical = match entry.get("historical") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            Some(finite_seconds(value).ok_or_else(|| "historical 不是非负有限数".to_string())?)
+        }
+    };
     if let Some(stale) = stale {
         if fresh > stale {
             return Err(format!("fresh {fresh} 大于 stale {stale}"));
         }
     }
+    if let (Some(stale), Some(historical)) = (stale, historical) {
+        if stale > historical {
+            return Err(format!("stale {stale} 大于 historical {historical}"));
+        }
+    }
     if let Some(hide) = hide {
-        let floor = stale.unwrap_or(fresh);
+        let floor = historical.or(stale).unwrap_or(fresh);
         if floor > hide {
-            return Err(format!("stale/fresh {floor} 大于 hide {hide}"));
+            return Err(format!("historical/stale/fresh {floor} 大于 hide {hide}"));
         }
     }
     Ok(Rule {
         fresh,
         stale,
-        historical: stale,
+        historical,
         hide,
     })
 }
@@ -230,6 +245,16 @@ pub fn set_overrides(json: &str) -> Result<usize, String> {
             .and_then(serde_json::Value::as_str)
             .filter(|detail| !detail.is_empty())
             .map(str::to_owned);
+        if loaded
+            .iter()
+            .any(|existing: &Override| existing.target == target && existing.detail == detail)
+        {
+            eprintln!(
+                "police_lifecycle.json 第 {index} 条与前面的 {target}/{} 重复，保留前一条",
+                detail.as_deref().unwrap_or("*")
+            );
+            continue;
+        }
         match checked_rule(entry) {
             Ok(rule) => loaded.push(Override {
                 target,
@@ -263,13 +288,15 @@ pub fn rule(
     let state = value("state");
     if let Some(rule) = overrides()
         .iter()
-        .find(|entry| {
+        .filter(|entry| {
             entry.target == target
                 && match &entry.detail {
                     None => true,
                     Some(want) => want == detail,
                 }
         })
+        // 方案 V2 §4.3：更细的选择器优先，「target 通配」不能遮住「target+detail」。
+        .max_by_key(|entry| entry.detail.is_some())
         .map(|entry| entry.rule)
     {
         return rule;
@@ -281,16 +308,22 @@ pub fn rule(
             "visual_lost" => Rule::aged(15.0, 30.0),
             "responding" => Rule::aged(30.0, 60.0),
             "reported" => Rule::aged(30.0, 60.0),
-            // heat 是「区域警戒」，属于布置层面的持续信息。
+            // heat 是「区域警戒」，属于布置层面的持续信息，但也要按 §4.2 老化。
+            "heat" => Rule::aged(60.0, 120.0),
             _ => Rule::NEVER,
         },
         "visual" => match state {
-            "lost" => Rule::aged(15.0, 30.0),
-            _ => Rule::aged(30.0, 60.0),
+            // §4.2：目视 15/30、重新看到 5/30、失去目视 30/60、通报/疑似 15/30。
+            "regained" => Rule::aged(5.0, 30.0),
+            "lost" => Rule::aged(30.0, 60.0),
+            "reported" | "suspected" => Rule::aged(15.0, 30.0),
+            _ => Rule::aged(15.0, 30.0),
         },
         "search" => match state {
-            // 已经下达的搜索指令是持续状态，不会自己消失。
-            "ordered" | "standdown" => Rule::aged(30.0, 90.0),
+            "active" => Rule::aged(30.0, 90.0),
+            "ordered" => Rule::aged(30.0, 60.0),
+            "requested" => Rule::fading(15.0, 30.0, 30.0),
+            "standdown" => Rule::fading(5.0, 10.0, 30.0),
             _ => Rule::NEVER,
         },
         "location" => location_rule(detail, values),
@@ -342,16 +375,18 @@ fn location_rule(detail: &str, values: &std::collections::BTreeMap<String, Strin
     if detail.contains("possible") || role == "possible" {
         return Rule::aged(15.0, 45.0);
     }
-    // 方向/路线是瞬时的：说「往北走」只在那一刻有意义。
-    if role.contains("direction") || matches!(role, "lane" | "route") {
-        return Rule::fading(8.0, 15.0, 20.0);
-    }
-    match role {
-        "incident" => Rule::NEVER,
-        "search_area" => Rule::aged(30.0, 90.0),
-        "deployment" => Rule::aged(20.0, 45.0),
-        "roadblock" | "road_closure" => Rule::aged(60.0, 120.0),
-        "destination" => Rule::aged(15.0, 45.0),
+    // 方案 V2 §4.3：按归一后的槽位匹配，不再拿上游原始 role 字符串逐个比对。
+    match super::keys::location_slot(role) {
+        // 方向/路线是瞬时的：说「往北走」只在那一刻有意义。
+        Some("travel_direction") => Rule::fading(8.0, 15.0, 20.0),
+        Some("travel_route") => Rule::aged(15.0, 30.0),
+        Some("possible") => Rule::aged(15.0, 45.0),
+        // 案发地与「最后已知位置」一旦成立就是身份级信息。
+        Some("incident") | Some("historical") => Rule::known_after(5.0),
+        Some("search_area") => Rule::aged(30.0, 90.0),
+        Some("deployment") => Rule::aged(20.0, 45.0),
+        Some("roadblock") | Some("road_closure") => Rule::aged(60.0, 120.0),
+        Some("destination") => Rule::aged(15.0, 45.0),
         _ => Rule::aged(15.0, 30.0),
     }
 }
@@ -378,15 +413,19 @@ pub fn component_rule(
 }
 
 fn deployment_rule(stage: &str) -> Rule {
+    // 方案 V2 §4.2 的部署阶段表；同一行只有同阶段、同来源、同时间桶才合并。
     match stage {
-        // 「已到场」是支援的终点：写在卡上就一直有效。
-        "on_scene" | "reported" => Rule::aged(60.0, 120.0),
-        // 「在途 / 已派 / 即将到达」是过程信息，会自然过期。
-        "dispatched" | "en_route" | "arriving" => Rule::aged(20.0, 45.0),
-        "withdrawing" => Rule::aged(15.0, 45.0),
+        "requested" | "plan" => Rule::fading(15.0, 30.0, 30.0),
+        "ordered" | "authorized" => Rule::aged(20.0, 45.0),
+        // 「在途 / 已派」是过程信息，会自然过期。
+        "dispatched" | "en_route" => Rule::aged(30.0, 60.0),
+        "arriving" | "deploying" => Rule::aged(30.0, 60.0),
+        // 「已到场 / 已布好」是支援的终点：写在卡上就一直有效。
+        "on_scene" | "arrived" | "deployed" | "set" | "reported" => Rule::aged(60.0, 120.0),
+        "withdrawing" | "returning" => Rule::aged(15.0, 30.0),
+        "withdrawn" => Rule::fading(5.0, 10.0, 10.0),
+        "unavailable" => Rule::fading(15.0, 30.0, 30.0),
         "standdown" => Rule::aged(30.0, 90.0),
-        // 计划阶段还没发生，太早写上去反而会误导。
-        "plan" => Rule::fading(15.0, 30.0, 30.0),
         _ => Rule::aged(30.0, 90.0),
     }
 }
@@ -449,6 +488,15 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// 覆盖表是进程级全局状态，这些用例必须串行跑，否则互相清表。
+    fn override_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        match LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
             .iter()
@@ -459,6 +507,7 @@ mod tests {
     /// 覆盖项必须真的改到 `rule()`，而且只改命中的 target/detail。
     #[test]
     fn a_lifecycle_override_replaces_only_the_entry_it_names() {
+        let _guard = override_lock();
         let json = r#"{"rules":[
             {"target":"location","detail":"known","fresh":10,"stale":20,"hide":40},
             {"target":"tracker","fresh":5,"hide":9}
@@ -477,6 +526,7 @@ mod tests {
     /// 坏的条目（缺 fresh、fresh > stale、负数）整条跳过，好的照常生效。
     #[test]
     fn malformed_override_entries_are_skipped_one_by_one() {
+        let _guard = override_lock();
         let json = r#"{"rules":[
             {"target":"visual","fresh":40,"stale":10},
             {"target":"visual","fresh":-1},
@@ -487,6 +537,54 @@ mod tests {
         let empty = values(&[]);
         assert_eq!(rule("search", "", &empty).hide, Some(60.0));
         assert_eq!(rule("visual", "", &empty).hide, None);
+        set_overrides(r#"{"rules":[]}"#).unwrap();
+    }
+
+    /// 方案 V2 §4.3：更细的选择器优先，通配的 target 覆盖不能遮住 target+detail。
+    #[test]
+    fn a_target_only_override_does_not_shadow_a_narrower_one() {
+        let _guard = override_lock();
+        let json = r#"{"rules":[
+            {"target":"location","fresh":99,"stale":100,"hide":101},
+            {"target":"location","detail":"known","fresh":3,"stale":6,"hide":9}
+        ]}"#;
+        assert_eq!(set_overrides(json).unwrap(), 2);
+        let known = values(&[("role", "known")]);
+        assert_eq!(rule("location", "known", &known).hide, Some(9.0));
+        assert_eq!(rule("location", "possible", &known).hide, Some(101.0));
+        set_overrides(r#"{"rules":[]}"#).unwrap();
+    }
+
+    /// 方案 V2 §4.3：`historical` 独立解析，不再跟着 `stale` 一起写。
+    #[test]
+    fn historical_is_parsed_on_its_own_and_must_follow_stale() {
+        let _guard = override_lock();
+        let json = r#"{"rules":[
+            {"target":"visual","fresh":10,"stale":20,"historical":30,"hide":40},
+            {"target":"threat","fresh":10,"stale":20,"historical":15}
+        ]}"#;
+        assert_eq!(set_overrides(json).unwrap(), 1);
+        let empty = values(&[]);
+        let visual = rule("visual", "", &empty);
+        assert_eq!(visual.historical, Some(30.0));
+        assert_eq!(visual.at(25.0), Freshness::Stale);
+        assert_eq!(visual.at(35.0), Freshness::Historical);
+        // stale > historical 的那条整条跳过，回落到内置表。
+        let confirmed = values(&[("certainty", "confirmed")]);
+        assert_eq!(rule("threat", "", &confirmed).historical, None);
+        set_overrides(r#"{"rules":[]}"#).unwrap();
+    }
+
+    /// 同等特异性的重复条目保留第一条，不依赖数组顺序漂移。
+    #[test]
+    fn a_duplicate_override_keeps_the_first_one() {
+        let _guard = override_lock();
+        let json = r#"{"rules":[
+            {"target":"tracker","fresh":1,"hide":2},
+            {"target":"tracker","fresh":3,"hide":4}
+        ]}"#;
+        assert_eq!(set_overrides(json).unwrap(), 1);
+        assert_eq!(rule("tracker", "", &values(&[])).hide, Some(2.0));
         set_overrides(r#"{"rules":[]}"#).unwrap();
     }
 
@@ -514,7 +612,9 @@ mod tests {
     fn identity_facts_never_expire() {
         let rule = Rule::NEVER;
         assert_eq!(rule.at(0.0), Freshness::Fresh);
-        assert_eq!(rule.at(86_400.0), Freshness::Fresh);
+        // 方案 V2 §4.1：身份事实只在刚获得时短暂新鲜，之后一直「已知」。
+        assert_eq!(rule.at(4.999), Freshness::Fresh);
+        assert_eq!(rule.at(86_400.0), Freshness::Known);
         assert!(rule.at(86_400.0).visible());
     }
 
@@ -525,7 +625,7 @@ mod tests {
         assert_eq!(rule("location", "", &direction).at(21.0), Freshness::Hidden);
         assert_eq!(
             rule("location", "", &incident).at(86_400.0),
-            Freshness::Fresh
+            Freshness::Known
         );
     }
 
@@ -560,11 +660,35 @@ mod tests {
         );
     }
 
+    /// 方案 V2 §4.2 的默认表：几处最容易写错的档位各抽一条。
+    #[test]
+    fn the_default_rules_follow_the_published_table() {
+        assert_eq!(
+            rule("search", "", &values(&[("state", "active")])).at(40.0),
+            Freshness::Known
+        );
+        assert_eq!(
+            rule("search", "", &values(&[("state", "standdown")])).at(31.0),
+            Freshness::Hidden
+        );
+        assert_eq!(
+            rule("visual", "", &values(&[("state", "regained")])).at(6.0),
+            Freshness::Known
+        );
+        assert_eq!(
+            rule("wantedPhase", "", &values(&[("state", "heat")])).at(121.0),
+            Freshness::Stale
+        );
+        assert_eq!(deployment_rule("withdrawn").at(11.0), Freshness::Hidden);
+        assert_eq!(deployment_rule("ordered").at(21.0), Freshness::Known);
+        assert_eq!(deployment_rule("set").at(119.0), Freshness::Known);
+    }
+
     #[test]
     fn unknown_targets_fall_back_to_never_hiding() {
         let empty = BTreeMap::new();
         assert_eq!(rule("mystery", "", &empty), Rule::NEVER);
-        assert_eq!(rule("mystery", "", &empty).at(9_999.0), Freshness::Fresh);
+        assert_eq!(rule("mystery", "", &empty).at(9_999.0), Freshness::Known);
     }
 
     #[test]

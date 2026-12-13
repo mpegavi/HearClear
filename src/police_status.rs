@@ -1196,7 +1196,6 @@ pub struct Status {
     checkpoint: Intelligence,
     checkpoint_at: Option<f64>,
     facts: Intelligence,
-    last_activity: Option<(f64, f64)>,
     idle_seconds: Option<u8>,
     /// Live wanted stars from the game. `None` means the level could not be read.
     wanted_stars: Option<u8>,
@@ -1722,7 +1721,6 @@ impl Status {
     ///   在断线后被当成「已经见过」，也可能让它们重新参与重放。
     /// - `checkpoint` / `checkpoint_at`：已经结算的旧事实快照，是上面重放的起点。
     /// - `facts`：当前显示的事实本体。
-    /// - `last_activity`：没有新情报时用来撑一句「收到警频通报」的时间。
     /// - `pursuit_boundary`：追捕结束的时间线，属于上一段音频。
     /// - `support_until`：支援条的续时期限，同样对应已经作废的字幕。
     /// - `wanted_stars`：星级是每帧重读的，清掉让下一份报告重新写入。
@@ -1735,7 +1733,6 @@ impl Status {
         self.checkpoint = Intelligence::default();
         self.checkpoint_at = None;
         self.facts = Intelligence::default();
-        self.last_activity = None;
         self.pursuit_boundary = None;
         self.support_until.clear();
         self.wanted_stars = None;
@@ -1757,11 +1754,17 @@ impl Status {
         self.reports.retain(|(onset, _)| *onset > stamp);
         self.checkpoint = Intelligence::default();
         self.checkpoint_at = Some(stamp);
+        // 方案 V2 §3.6：结束先落一份 `Ended` 快照——卡上留一句「追捕已结束」，
+        // 而不是清空之后看运气等下一句无关播报来顶住空卡。之后再重放结束时刻
+        // 之后才到达的报告（它们属于下一轮）。
         self.facts = Intelligence::default();
+        self.facts.terminal = Some(("追捕已结束", stamp));
+        self.facts.incident = Incident::Ended;
+        self.facts.updated = Some(stamp);
+        self.facts.incident_start = Some(stamp);
         for (time, report) in &self.reports {
             self.facts.apply(report, *time);
         }
-        self.last_activity = self.reports.last().map(|(time, _)| (*time, *time));
         true
     }
 
@@ -1786,9 +1789,6 @@ impl Status {
                 .any(|(seen, time)| seen == id && (onset - time).abs() < 0.65)
         {
             return Ok(());
-        }
-        if self.last_activity.is_none_or(|(last, _)| onset >= last) {
-            self.last_activity = Some((onset, now));
         }
         let report = match catalog {
             Some(catalog) => catalog.resolve(&aliases()?)?,
@@ -1889,16 +1889,10 @@ impl Status {
             return Some(card);
         }
         let hold = true;
+        // 方案 V2 §3.6 / D12：没有有效事实的播报不该单独撑出一张「收到警频通报」。
+        // 卡上只显示真正读出来的情报，以及上一轮留下的结束摘要。
         self.facts
             .card(now, self.idle_timeout(), hold, &self.support_until)
-            .or_else(|| {
-                let (onset, time) = self.last_activity?;
-                let after_end = self.facts.terminal.is_none_or(|(_, end)| onset > end);
-                // 卡片不再按「无更新寿命」消失：这一条警频之后没有新事实时，
-                // 保留「收到警频通报」并让时间列继续走，直到下一条警频到来。
-                // 收起之后玩家再想确认「刚才警频说了什么」已经没地方看了。
-                (after_end).then(|| Card::new("收到警频通报", Some(age_seconds(now, time))))
-            })
     }
 }
 
@@ -6844,7 +6838,8 @@ mod tests {
         );
         assert!(status.card(10.0).is_some());
         assert!(status.end_pursuit(12.0));
-        assert!(status.card(12.2).is_none());
+        // 方案 V2 §3.6：结束音先落一份 Ended 快照，卡上留「追捕已结束」。
+        assert_eq!(status.card(12.2).unwrap().heading, "追捕已结束");
         status.apply(
             reviewed(json!([
                 {"target":"location","values":{"place":"旧码头","role":"last_seen"}}
@@ -6852,7 +6847,9 @@ mod tests {
             11.0,
             12.5,
         );
-        assert!(status.card(12.5).is_none());
+        // 结束时刻之前的报告（onset 11.0 <= boundary 12.0）整条丢弃，卡片继续
+        // 停在「追捕已结束」，不会被一句迟到的旧报告顶回新一轮。
+        assert_eq!(status.card(12.5).unwrap().heading, "追捕已结束");
         status.apply(
             reviewed(json!([
                 {"target":"mobility","values":{"mode":"foot"}}
@@ -7264,13 +7261,9 @@ mod tests {
     fn generic_audio_does_not_extend_pursuit_or_clear_a_completed_card() -> Result<()> {
         let mut status = Status::default();
         status.observe(None, "unknown-report", 1.0, 1.2, || unreachable!())?;
-        assert_eq!(status.card(1.2).unwrap().heading, "收到警频通报");
-        // 卡片不再按无更新寿命消失：它留在屏上，内容按时间变化（时间列继续走）。
-        let stale = status
-            .card(12.0)
-            .expect("the card stays on screen until the next police line");
-        assert_eq!(stale.heading, "收到警频通报");
-        assert_eq!(stale.heading_age, Some(10));
+        // 方案 V2 §5.2 / D12：一句没有有效事实的播报不撑卡，也不占时间列。
+        assert!(status.card(1.2).is_none());
+        assert!(status.card(12.0).is_none());
 
         status.set_idle_seconds(12);
         status.apply(
