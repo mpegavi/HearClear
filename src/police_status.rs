@@ -192,6 +192,7 @@ pub(crate) struct CardSubject {
 /// 表头里，外观/衣着在下面的 `peopleGrid`）→ 部署行 → tracker（`:1046`）。
 /// 上游没有「警情提醒」这种置顶块，`majorEvent` 是独立于卡片的横幅
 /// （`majorPresence`，`:254`），所以它仍然排在最前。
+#[cfg(test)]
 enum CardSectionKind<'a> {
     Scene,
     Suspects,
@@ -1349,6 +1350,7 @@ impl KnownField {
     }
 }
 
+#[cfg(test)]
 struct SearchHeading<'a> {
     text: String,
     included: [Option<&'a FieldKey>; 3],
@@ -1757,6 +1759,7 @@ impl Fact {
 }
 
 impl Status {
+    #[cfg(test)]
     fn idle_timeout(&self) -> f64 {
         f64::from(self.idle_seconds.unwrap_or(DEFAULT_POLICE_IDLE_SECONDS))
     }
@@ -1930,6 +1933,7 @@ impl Intelligence {
     ///
     /// 再看到目标会写一条新的 `visual` 事实，这条自然翻回 false——所以它不需要
     /// 额外的过期时间，事实表里留下的永远是最后一版。
+    #[cfg(test)]
     fn sight_lost(&self) -> bool {
         self.fields
             .iter()
@@ -2188,6 +2192,7 @@ impl Intelligence {
             .insert(key, KnownField::new(values, onset, String::new(), onset));
     }
 
+    #[cfg(test)]
     fn life(&self, idle_timeout: f64) -> f64 {
         if self.pursuit_active {
             idle_timeout
@@ -2204,6 +2209,7 @@ impl Intelligence {
     /// 正常的无更新寿命。之所以从情报里取而不是读游戏实时星级，是因为音频线程
     /// 不能安全调用游戏的 wanted 原生（见 `wanted::player_stars`），实时读数暂时
     /// 拿不到，而警频广播本身就带着「N 星」。
+    #[cfg(test)]
     fn star_hold(&self) -> bool {
         self.fields.iter().any(|(key, field)| {
             key.target == "wantedPhase"
@@ -2805,6 +2811,7 @@ impl Intelligence {
         changed
     }
 
+    #[cfg(test)]
     fn search_heading(&self, now: f64, life: f64, hold: bool) -> Option<SearchHeading<'_>> {
         let general = |target: &str| {
             self.fields.iter().find(|(key, field)| {
@@ -3207,6 +3214,7 @@ impl Intelligence {
     }
 }
 
+#[cfg(test)]
 fn visual_age_label(text: &str, now: f64, observed_at: f64) -> String {
     if now - observed_at >= VISUAL_STALE_AFTER {
         format!("上次通报 · {text}")
@@ -3390,6 +3398,7 @@ fn traits_known(fields: &BTreeMap<FieldKey, KnownField>) -> bool {
 ///
 /// 方向是独立事实，显示时再合回同主体的地点行；插在来源括号之前，
 /// 读起来还是「地点 · 向北（目击者）」。
+#[cfg(test)]
 fn insert_direction(text: &str, direction: &str) -> String {
     let direction = direction.trim();
     if direction.is_empty() {

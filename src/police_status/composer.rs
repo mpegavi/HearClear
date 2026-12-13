@@ -15,7 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use super::{Card, CardField, CardFieldKind, CardLine, CardSection, CardSectionKind, CardSpan};
+use super::CardFieldKind;
+#[cfg(test)]
+use super::{Card, CardField, CardLine, CardSection, CardSectionKind, CardSpan};
 
 /// 不同阶段词说明这是「移动方式」而不是「车辆名词」，遇到就不要和颜色直接粘。
 #[cfg(test)]
