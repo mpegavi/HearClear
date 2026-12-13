@@ -143,6 +143,8 @@ struct CaptionWindow {
     broadcast_paginated: bool,
     card: Option<PoliceCard>,
     card_since: Option<Instant>,
+    /// 整卡第一次出现的时刻（需求 §8：首次出现 → 整卡淡入）。
+    card_first_shown: Option<Instant>,
     /// 上一帧画过的行（指纹、文字、纵坐标）。事实被删除时用它在原位淡出。
     last_rows: Vec<(u64, String, i32)>,
     /// 正在淡出的已删除行（文字、纵坐标、出现时刻）。
@@ -216,6 +218,7 @@ impl CaptionWindow {
             broadcast_paginated: false,
             card: None,
             card_since: None,
+            card_first_shown: None,
             last_rows: Vec::new(),
             ghost_rows: Vec::new(),
             line_since: std::collections::HashMap::new(),
@@ -522,6 +525,7 @@ impl CaptionWindow {
                                 dim,
                                 &std::collections::HashMap::new(),
                                 now,
+                                255,
                                 &[],
                                 &mut discarded,
                             );
@@ -577,6 +581,25 @@ impl CaptionWindow {
         } else {
             self.line_since.clear();
         }
+        // 整卡淡入（需求 §8）：只在卡第一次出现时做，内容变化不重放。
+        match (&self.card, &card) {
+            (None, Some(_)) => {
+                self.card_first_shown = Some(now);
+            }
+            (Some(_), None) => {
+                self.card_first_shown = None;
+            }
+            _ => {}
+        }
+        let fade_in = match self.card_first_shown {
+            Some(since) => {
+                let elapsed = now.saturating_duration_since(since);
+                let span = CARD_FADE_IN.as_millis().max(1) as u32;
+                let done = elapsed.as_millis().min(span as u128) as u32;
+                (255u32 * done / span) as u8
+            }
+            None => 255,
+        };
         // 删除的事实先记成「幽灵行」，下一帧起在原位淡出 220ms。
         let mut ghosts = std::mem::take(&mut self.ghost_rows);
         ghosts.retain(|(_, _, since)| now.saturating_duration_since(*since) < CARD_EXIT_FADE);
@@ -620,6 +643,7 @@ impl CaptionWindow {
                         review_window,
                         &motion,
                         now,
+                        fade_in,
                         &ghosts,
                         &mut drawn_rows,
                     );
@@ -2356,8 +2380,12 @@ const CARD_EXIT: Duration = Duration::from_millis(180);
 const CARD_HIGHLIGHT: Duration = Duration::from_millis(700);
 /// 卡片内容高度变化时的过渡时长（需求 §8.3：150～220ms）。
 const CARD_GROW: Duration = Duration::from_millis(190);
-/// 事实被删除后，在原位淡出的时长（需求 §7.7）。
+/// 事实被删除后，在原位淡出的时长（需求 §8 表：删除事实 → 对应文字淡出）。
 const CARD_EXIT_FADE: Duration = Duration::from_millis(220);
+/// 整卡首次出现时的淡入时长（需求 §8 表：首次出现 → 整卡淡入）。
+const CARD_FADE_IN: Duration = Duration::from_millis(150);
+/// 新增事实的文字淡入时长（需求 §8 表：新增事实 → 对应文字淡入）。
+const CARD_APPEAR: Duration = Duration::from_millis(150);
 
 /// 退出动画的亮度系数：180ms 内从满亮线性降到 0。
 fn exit_dim(elapsed: Duration) -> u8 {
@@ -2374,6 +2402,7 @@ fn draw_card(
     review_window: Duration,
     motion: &std::collections::HashMap<u64, Duration>,
     now: Instant,
+    fade_in: u8,
     ghosts: &[(String, i32, Instant)],
     out_rows: &mut Vec<(u64, String, i32)>,
 ) -> usize {
@@ -2386,6 +2415,7 @@ fn draw_card(
         255,
         motion,
         now,
+        fade_in,
         ghosts,
         out_rows,
     )
@@ -2432,9 +2462,11 @@ fn draw_card_dim(
     dim: u8,
     motion: &std::collections::HashMap<u64, Duration>,
     now: Instant,
+    fade_in: u8,
     ghosts: &[(String, i32, Instant)],
     out_rows: &mut Vec<(u64, String, i32)>,
 ) -> usize {
+    let dim = (u16::from(dim) * u16::from(fade_in) / 255) as u8;
     let [width, height] = surface.size();
     let layout = CardLayout::measure(surface, style, card);
     let padding = layout.padding;
@@ -2492,7 +2524,7 @@ fn draw_card_dim(
         let y = (title_end + layout.gap).min(bottom - 1);
         surface.fill(
             [padding, y, right, y + 1],
-            [112, 104, 94, background_alpha / 2],
+            scale_alpha(style.paint.body.bgra(title_ink, 90), dim),
         );
     }
     let footer = if pages.len() > 1 {
@@ -2533,14 +2565,24 @@ fn draw_card_dim(
                 prefix,
             );
         }
+        // 新增事实：对应文字在 150ms 内淡入（需求 §8 表）。
+        let appear = match motion.get(&row.revision) {
+            Some(age) => {
+                let span = CARD_APPEAR.as_millis() as u32;
+                let done = age.as_millis().min(span as u128) as u32;
+                (255u32 * done / span) as u8
+            }
+            None => 255,
+        };
         // 刚出现/刚改写的片段亮一档，700ms 内线性回落，之后与普通行同亮度。
         let fade = match motion.get(&row.revision) {
             Some(age) if *age < CARD_HIGHLIGHT => {
                 let span = CARD_HIGHLIGHT.as_millis() as u32;
                 let left = span.saturating_sub(age.as_millis() as u32);
-                row_fade(row.age).saturating_add((60 * left / span) as u8)
+                let base = (u16::from(row_fade(row.age)) * u16::from(appear) / 255) as u8;
+                base.saturating_add((60 * left / span) as u8)
             }
-            _ => row_fade(row.age),
+            _ => (u16::from(row_fade(row.age)) * u16::from(appear) / 255) as u8,
         };
         match &row.body {
             CardBody::Line(value) => value.draw(
@@ -2783,6 +2825,7 @@ fn draw_sample(
                 card_review_window(settings.subtitle_styles.police_idle_seconds()),
                 &std::collections::HashMap::new(),
                 Instant::now(),
+                255,
                 &[],
                 &mut Vec::new(),
             );
