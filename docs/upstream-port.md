@@ -201,3 +201,44 @@ Rust 侧 `src/police_status/scope.rs`：
 - 两份对不上的行（指纹消失）进 `ghost_rows`，在原位按 `CARD_EXIT_FADE = 220ms` 线性淡出。
 - 同时补齐「新增事实 150ms 淡入」（`CARD_APPEAR`）与「整卡首次出现 150ms 淡入」
   （`card_first_shown` + `CARD_FADE_IN`，内容变化不重放）。
+
+## 2026-12-13 · 需求 §04 警频联动 / §05 事实寿命与四个时钟（v2.3.10）
+
+这一版修的是「卡片上永远写着『刚刚』」的根因，并把寿命从「一张卡活多久」拆到「每个字段活多久」。
+
+**§04 续期只能由「仍在播放的那一条」决定（`src/plugin/mod.rs`、`src/radio.rs`、`src/police_status.rs`）**
+- 旧实现：`plugin` 每帧把 `hud.police_broadcasts` 里所有 `now < entry.show_until` 的句子
+  收集成 id 列表交给 `note_visible_audio`；而 `POLICE_FEED::PERSIST_LINE = 24h`，等于
+  「开服以来播过的每一条警频都还在播」。支援行的期限于是被不断用 `now + 5s` 往前推，
+  一条十年前的部署也能显示成「刚刚上报」。这是「时间重置」的具体形态。
+- 现在：只由本帧真正在屏的 `broadcast` / `partner` 构造 `ActiveSpeech { audio_id, onset, ends_at }`。
+  `onset = started_at - cue.start`（句首的音频时刻，与事实的 `observed_at` 同一坐标系），
+  `ends_at = started_at + (cue.end - cue.start)`。
+- `Status::note_active_broadcasts`：按 `audio_id` 加句首误差 `SPEECH_ONSET_SLACK = 0.16s`
+  认实例；期限 `until = (observed_at + SUPPORT_LIFE).max(ends_at + SUPPORT_TAIL)
+  .min(observed_at + SUPPORT_HARD_CAP)`，其中 `SUPPORT_HARD_CAP = 65s`。**全部由实例自身
+  推导，不含 `now`** —— 重复渲染、回看、改行数、翻页只是把同一条再报一遍，算出来一模一样。
+  同一 `audio_id` 换个句首就是另一次播放，各自独立计时。
+
+**§05 一条事实四个时钟（`KnownField`）**
+- `first_seen_at`：第一次被通报；`last_reported_at`：最近一次被通报确认（提醒某地点也算
+  通报，但**不**把那地点的 `observed_at` 变新）；`last_changed_at` 与 `revision`：只有内容
+  真的变了才动，同一件事再说一遍只推 `last_reported_at`。这样「这条多久没变」与「这条
+  多久没被提到」是两件事，渲染层才能分别决定「弱化」与「闪一下」。
+
+**§05 字段级寿命规则表（新增 `src/police_status/lifecycle.rs`）**
+- `Freshness{Fresh, Known, Stale, Historical, Hidden}`；`Rule{fresh, stale, historical, hide}`
+  全部是「自 `observed_at` 起的秒数」，边界用 `>=`（19.999 仍是 Fresh，20.0 进 Known）。
+- `rule(target, detail, values)` 按上游各字段的寿命编码：追捕 30/60、失去目视 15/30、
+  已下达搜索 30/90、方向/路线 8/15/20 收起、可能地点 15/45、案发地永不老化、
+  瞬时动作 10/20 收起、载具 30/60、衣着 60/120、身份与人数永不老化、
+  已到场 60/120、在途 20/45、计划 15/30 收起、重大事件 6.5/20/30。
+- 不知道的 target / stage 一律走 `Rule::NEVER`（不收起、不冒充新鲜）——安全默认。
+- `format_age()` 提供「刚刚 / N 秒前 / N 分钟前 / N 小时前」的文案桶；`age_seconds()`
+  的排版取整保持原样不动。
+- 本模块暂以 `#![allow(dead_code)]` 落地（只接单测、未接渲染），下一版接进
+  `Intelligence::card` 后去掉。
+
+**验证**：`cargo test --lib` 391 passed（新增 3 条：实例匹配与幂等续期、65 秒硬上限、
+同值复报不改 revision；另 `lifecycle` 11 条规则/边界/文案单测）；`cargo check --all-targets`
+0 warning；`cargo fmt --check` 通过。
