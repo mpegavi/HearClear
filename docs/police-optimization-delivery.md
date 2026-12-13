@@ -192,3 +192,9 @@
 | v2.5.0 | 49126076689 | 49126719883 | 31 061 259 | `f88ed8622497125524627881376d01de9dc7971936f3397af68957ebf1c0092a` |
 | v2.6.0 | 49127390542 | 49127961022 | 31 060 745 | `04f415e60a6033c07c59cf7a936e5c21a57361cfcdb56160658e375be3a227e1` |
 | v2.7.0 | 49128853034 | 49129470452 | 31 059 315 | `91aaadb84fffc4c9782817dfcfb96772c228cf7b7ddcf66ccd85c74dfa0b9aa4` |
+
+## v2.8.0 · 片段语义身份（D14）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| D14 | 片段 ID 取语义而非纯文字，跨时间桶稳定 | `CardLine.key`（`composer::sections` 按区段/主体/序号赋值）、`CardLine::revision` 先吃 key | `two_lines_with_the_same_text_keep_separate_identities` |

@@ -56,7 +56,15 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
     groups
         .into_iter()
         .map(|(group, fields)| {
-            let lines = match group {
+            // 方案 V2 §7 / D14：给每行一个语义身份，同文不同角色不会共用动画 ID。
+            let tag = match &group {
+                Scene => "scene".to_owned(),
+                Deployments => "deploy".to_owned(),
+                Subject(subject) => format!("subject/{}", subject.label),
+                Unassigned => "unassigned".to_owned(),
+                Suspects => "suspects".to_owned(),
+            };
+            let mut lines = match group {
                 Scene => scene_lines(&fields),
                 Deployments => deployment_lines(&fields),
                 Suspects => fields
@@ -65,6 +73,7 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                         let (text, spans) =
                             join_spans(&[(field.value.clone(), field.muted || field.stale)], "");
                         CardLine {
+                            key: String::new(),
                             text,
                             age: field.age,
                             spans,
@@ -88,6 +97,7 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                             },
                         );
                         CardLine {
+                            key: String::new(),
                             text: format!("未归属：{text}"),
                             age: field.age,
                             spans,
@@ -95,6 +105,11 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
                     })
                     .collect(),
             };
+            for (index, line) in lines.iter_mut().enumerate() {
+                if line.key.is_empty() {
+                    line.key = format!("{tag}#{index}");
+                }
+            }
             // 标题区（`Phase`/`Visual`/`Search`）由 `Card.heading` 单独画，这里不再重复。
             // 时间桶只给现场与警方行动两段（位置 / 支援 / 追踪），人物特征不带时间。
             CardSection {
@@ -109,6 +124,7 @@ pub(crate) fn sections(card: &Card) -> Vec<CardSection<'_>> {
 
 fn plain_line(text: &str, age: Option<u32>) -> CardLine {
     CardLine {
+        key: String::new(),
         text: text.to_owned(),
         age,
         spans: Vec::new(),
@@ -214,12 +230,14 @@ fn scene_lines(fields: &[&CardField]) -> Vec<CardLine> {
                 full
             );
             lines.push(CardLine {
+                key: String::new(),
                 text: full,
                 age: mob.age,
                 spans: line_spans,
             });
         }
         (_, Some((mob, text, spans))) => lines.push(CardLine {
+            key: String::new(),
             text,
             age: mob.age,
             spans,
@@ -286,6 +304,7 @@ fn deployment_lines(fields: &[&CardField]) -> Vec<CardLine> {
     // 一句再取最小年龄（那会让「刚到场」和「两分钟前在途」看起来一样新）。
     for (age, text) in support {
         lines.push(CardLine {
+            key: String::new(),
             text,
             age,
             spans: Vec::new(),
@@ -341,6 +360,7 @@ fn subject_lines(
                 if !text.is_empty() {
                     let (text, spans) = join_spans(&[(text.to_owned(), field.muted)], "");
                     lines.push(CardLine {
+                        key: String::new(),
                         text,
                         age: field.age,
                         spans,
@@ -353,6 +373,7 @@ fn subject_lines(
     if !appearance.is_empty() {
         let (text, spans) = join_spans(&appearance, "，");
         lines.push(CardLine {
+            key: String::new(),
             text,
             age: appearance_age,
             spans,
@@ -361,6 +382,7 @@ fn subject_lines(
     if !clothing.is_empty() {
         let (text, spans) = join_spans(&clothing, "、");
         lines.push(CardLine {
+            key: String::new(),
             text,
             age: clothing_age,
             spans,

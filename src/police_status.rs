@@ -208,6 +208,9 @@ pub(crate) struct CardSection<'a> {
 #[derive(Clone)]
 pub(crate) struct CardLine {
     pub text: String,
+    /// 语义身份（方案 V2 §7 / D14）：由「区段 + 主体 + 槽位」决定，
+    /// 同一句话在不同角色下不会共用动画 ID；为空时退回按文字计算。
+    pub key: String,
     pub age: Option<u32>,
     /// 需要多种颜色时按段给出；空表示整行同色，用 `text` 画。
     ///
@@ -235,6 +238,9 @@ impl CardLine {
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
+        if !self.key.is_empty() {
+            eat(self.key.as_bytes());
+        }
         eat(self.text.as_bytes());
         for span in &self.spans {
             eat(&[u8::from(span.alert)]);
@@ -3594,11 +3600,13 @@ mod tests {
     #[test]
     fn a_line_revision_ignores_the_clock_and_tracks_the_text() {
         let first = CardLine {
+            key: String::new(),
             text: "黑色夹克".into(),
             age: Some(0),
             spans: Vec::new(),
         };
         let later = CardLine {
+            key: String::new(),
             text: "黑色夹克".into(),
             age: Some(45),
             spans: Vec::new(),
@@ -3609,6 +3617,7 @@ mod tests {
             "age ticks are not an edit"
         );
         let other = CardLine {
+            key: String::new(),
             text: "白色夹克".into(),
             age: Some(0),
             spans: Vec::new(),
@@ -4234,6 +4243,57 @@ mod tests {
             12.0,
         );
         assert!(!status.card(13.0).unwrap().reported);
+    }
+
+    /// 方案 V2 §7 / D14：片段身份取「区段 + 槽位」，同一句话在不同角色下
+    /// 不是同一个片段；而同一事实只变年龄时身份不变。
+    #[test]
+    fn two_lines_with_the_same_text_keep_separate_identities() {
+        let make = |age: u32| Card {
+            heading: "警情动态".into(),
+            heading_age: Some(age),
+            fields: vec![
+                CardField {
+                    stale: false,
+                    slot: "travel_direction".into(),
+                    kind: CardFieldKind::Location,
+                    value: "向北".into(),
+                    age: Some(age),
+                    subject: None,
+                    observed_at_us: 1_000_000,
+                    reported: false,
+                    muted: false,
+                },
+                CardField {
+                    stale: false,
+                    slot: "known".into(),
+                    kind: CardFieldKind::Location,
+                    value: "向北".into(),
+                    age: Some(age),
+                    subject: None,
+                    observed_at_us: 1_000_000,
+                    reported: false,
+                    muted: false,
+                },
+            ],
+            stars: None,
+            lost: false,
+            reported: false,
+        };
+        let revisions = |card: &Card| {
+            card.sections()
+                .into_iter()
+                .flat_map(|section| section.lines)
+                .map(|line| line.revision())
+                .collect::<Vec<_>>()
+        };
+        let early = revisions(&make(3));
+        let late = revisions(&make(30));
+        assert_eq!(early, late, "age must not change a fragment identity");
+        assert_ne!(
+            early[0], early[1],
+            "same text in two roles is two fragments"
+        );
     }
 
     #[test]
