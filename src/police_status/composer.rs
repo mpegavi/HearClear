@@ -563,8 +563,15 @@ fn time_of(reference_at: f64, now: f64, kind: TimeKind) -> DisplayTime {
 }
 
 /// 一条事实 → 一个片段。语气由确定度与生命周期决定，修订号跟着事实走。
+///
+/// U04：带组件的事实按组件内容算修订号（组件身份 + 组件修订号），
+/// 时钟刷新、重新通报同样内容、老化都不变；没有组件的事实继续用事实修订号。
 #[allow(dead_code)]
 fn span_of(view: &FactView, text: &str, id: String, tone: Tone) -> DisplaySpan {
+    let (component, component_revision) = match view.whole_component_scope() {
+        Some((component, revision)) => (component, revision),
+        None => (String::new(), 0),
+    };
     DisplaySpan {
         id,
         fact_refs: vec![view.fact_id()],
@@ -573,8 +580,73 @@ fn span_of(view: &FactView, text: &str, id: String, tone: Tone) -> DisplaySpan {
         freshness: view.freshness,
         certainty: view.certainty_profile.evidence,
         semantic_revision: view.revision,
+        component,
+        component_revision,
         last_changed_at: view.last_changed_at,
     }
+}
+
+/// 一条只由某些组件决定的片段（U04）：带上实际组件身份与该组件的修订号。
+#[allow(dead_code)]
+fn span_of_scope(
+    view: &FactView,
+    components: &[&str],
+    text: &str,
+    id: String,
+    tone: Tone,
+) -> DisplaySpan {
+    let mut span = span_of(view, text, id, tone);
+    if let Some((component, revision)) = view.component_scope(components) {
+        span.component = component;
+        span.component_revision = revision;
+    } else {
+        span.component = components.join("+");
+        span.component_revision = 0;
+    }
+    span
+}
+
+/// 一行里的一个片段：来自哪条事实、覆盖哪些组件（空 = 整条事实级）。
+struct SpanPiece<'a> {
+    view: &'a FactView,
+    text: String,
+    tone: Tone,
+    components: Option<&'static [&'static str]>,
+}
+
+/// 多事实、多组件片段拼成一行（U03/U04）：每个片段回溯自己的事实，
+/// 动画键用自己组件的身份与修订号。
+#[allow(dead_code)]
+fn line_of_pieces(
+    id: String,
+    age_view: &FactView,
+    pieces: Vec<SpanPiece<'_>>,
+    priority: u8,
+    time: Option<DisplayTime>,
+) -> Option<DisplayLine> {
+    if pieces.is_empty() {
+        return None;
+    }
+    let spans = pieces
+        .into_iter()
+        .enumerate()
+        .map(|(index, piece)| {
+            let span_id = format!("{}/{}/s{index}", piece.view.fact_id(), piece.view.slot);
+            match piece.components {
+                Some(components) => {
+                    span_of_scope(piece.view, components, &piece.text, span_id, piece.tone)
+                }
+                None => span_of(piece.view, &piece.text, span_id, piece.tone),
+            }
+        })
+        .collect();
+    Some(DisplayLine {
+        id,
+        spans,
+        time,
+        age: age_view.age_seconds,
+        priority,
+    })
 }
 
 /// 一行 = 一个或多个片段。`parts` 为空时用事实本身的一句话。
@@ -705,19 +777,29 @@ fn threat_view(view: &FactView) -> (String, Tone) {
     let (text, tone) = if negated {
         ("未发现武器".to_owned(), Tone::Secondary)
     } else if witness {
+        // 监控与目击者是两种来源，不能都写成「目击者报告」。
+        let who = if matches!(source, super::ReportSource::Monitor) {
+            "监控报告"
+        } else {
+            "目击者报告"
+        };
         (
             if confirmed {
-                "目击者报告持械".to_owned()
+                format!("{who}持械")
             } else {
-                "目击者报告疑似持械".to_owned()
+                format!("{who}疑似持械")
             },
             Tone::ThreatPossible,
         )
-    } else if heavy {
-        ("重武装嫌犯".to_owned(), Tone::ThreatConfirmed)
     } else if confirmed && !view.certainty_profile.is_possible() {
-        ("确认持械".to_owned(), Tone::ThreatConfirmed)
-    } else if view.certainty_profile.is_possible() {
+        // 只有确认过才允许写「重武装」；疑似命中「重武」词表仍是疑似。
+        if heavy {
+            ("重武装嫌犯".to_owned(), Tone::ThreatConfirmed)
+        } else {
+            ("确认持械".to_owned(), Tone::ThreatConfirmed)
+        }
+    } else if view.certainty_profile.is_possible() || heavy {
+        // 没有确认的重型武器报告只能停在疑似，颜色跟着降。
         ("疑似持械".to_owned(), Tone::ThreatPossible)
     } else {
         // 来源不明但有明确报告：保守写「通报持械」，不冒充警方结论。
@@ -783,8 +865,70 @@ fn direction_of(view: &FactView) -> Option<&str> {
 
 /// 现场块：位置一行、载具一行。方向不跟载具硬拼（§07.2：只有同主体、同一移动
 /// 关系且来源与时间相容才组合），否则分开写。
+const MOBILITY_TEXT_COMPONENTS: &[&str] = &[
+    "mode",
+    "model",
+    "vehicleClass",
+    "color",
+    "modifier",
+    "era",
+    "action",
+];
+const VEHICLE_PREFIX_COMPONENTS: &[&str] = &["mode", "model", "vehicleClass"];
+const LOCATION_TEXT_COMPONENTS: &[&str] = &["place", "direction"];
+
+/// U03：两条事实是否可被认定为同一份报告里的组合关系。
+///
+/// 必须同明确主体、有可信报告关系（同一播报实例或同一 `reportOccurrence`）、
+/// 同一轮通报时间，并且时态、确定程度、转述/执行与来源相容；空主体、空来源
+/// 或仅「碰巧同一秒」都不算。
+fn same_report(left: &FactView, right: &FactView) -> bool {
+    if left.subject_id.is_empty() || left.subject_id != right.subject_id {
+        return false;
+    }
+    let shared_source = !left.report_source.is_empty() && left.report_source == right.report_source;
+    let shared_occurrence = match (
+        left.value("reportOccurrence"),
+        right.value("reportOccurrence"),
+    ) {
+        (Some(a), Some(b)) => {
+            let a = a.trim();
+            let b = b.trim();
+            !a.is_empty() && a == b
+        }
+        _ => false,
+    };
+    if !(shared_source || shared_occurrence) {
+        return false;
+    }
+    left.last_reported_at == right.last_reported_at
+        && report_scope(left) == report_scope(right)
+        && left.is_possible() == right.is_possible()
+        && left.reported == right.reported
+        && (left.evidence_source.is_empty()
+            || right.evidence_source.is_empty()
+            || left.evidence_source == right.evidence_source)
+}
+
+fn report_scope(view: &FactView) -> &str {
+    let scope = view.time_scope.trim();
+    if scope.is_empty() {
+        "current"
+    } else {
+        scope
+    }
+}
+
 fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
     let mut lines = Vec::new();
+    // 空主体的事实没有可配对的身份，每条各自成行（用事实 ID 隔离，避免合并）。
+    let subject_key = |view: &FactView| -> String {
+        if view.subject_id.is_empty() {
+            view.fact_id()
+        } else {
+            view.subject_id.clone()
+        }
+    };
     // 位置：同一主体同一槽位只留最新一条。
     let mut places: BTreeMap<(String, String), &FactView> = BTreeMap::new();
     let mut vehicles: BTreeMap<String, &FactView> = BTreeMap::new();
@@ -792,7 +936,7 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
         match view.kind {
             CardFieldKind::Location => {
                 places
-                    .entry((view.subject_id.clone(), view.slot.clone()))
+                    .entry((subject_key(view), view.slot.clone()))
                     .and_modify(|current| {
                         if view.observed_at >= current.observed_at {
                             *current = view;
@@ -802,7 +946,7 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
             }
             CardFieldKind::Mobility => {
                 vehicles
-                    .entry(view.subject_id.clone())
+                    .entry(subject_key(view))
                     .and_modify(|current| {
                         if view.observed_at >= current.observed_at {
                             *current = view;
@@ -842,14 +986,14 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
     // 宁可两行也不把别人的方向按到这辆车上。
     let mut paired: BTreeMap<String, &FactView> = BTreeMap::new();
     let mut consumed: Vec<&FactView> = Vec::new();
-    for vehicle in vehicles.values() {
+    for (vehicle_key, vehicle) in &vehicles {
         if dimmed(vehicle) {
             continue;
         }
         let candidate = ordered.iter().find(|other| {
             !consumed.iter().any(|used| std::ptr::eq(*used, **other))
                 && direction_of(other).is_some()
-                && other.subject_id == vehicle.subject_id
+                && same_report(vehicle, other)
                 && !dimmed(other)
                 // 方向有自己的组件时钟（§04.2 / E12）：方向过期后单独写
                 // 「最后通报向北」，不会因为车型还在就把旧方向说成现在时。
@@ -858,17 +1002,13 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
         });
         if let Some(direction) = candidate {
             consumed.push(direction);
-            paired.insert(vehicle.subject_id.clone(), direction);
+            paired.insert(vehicle_key.clone(), direction);
         }
     }
     for view in ordered
         .iter()
         .filter(|view| !consumed.iter().any(|used| std::ptr::eq(*used, **view)))
     {
-        let mut parts = Vec::new();
-        if let Some(tag) = subject_tag(view) {
-            parts.push((tag, Tone::Secondary));
-        }
         // §07.2 / E03：方向过期后写「最后通报向北」，不再用现在时。
         let text = match direction_of(view) {
             Some(direction) if dimmed(view) || view.component_dimmed("direction") => {
@@ -876,37 +1016,82 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
             }
             _ => fact_text(view),
         };
-        parts.push((text, tone_for(view)));
-        if let Some(line) = try_line(
+        let components: &'static [&'static str] =
+            match (direction_of(view).is_some(), view.value("place").is_some()) {
+                (true, true) => LOCATION_TEXT_COMPONENTS,
+                (true, false) => &["direction"],
+                _ => &["place"],
+            };
+        let mut pieces: Vec<SpanPiece> = Vec::new();
+        if let Some(tag) = subject_tag(view) {
+            pieces.push(SpanPiece {
+                view,
+                text: tag,
+                tone: Tone::Secondary,
+                components: Some(&["subject"]),
+            });
+        }
+        pieces.push(SpanPiece {
             view,
-            format!("scene/loc/{}/{}", view.subject_id, view.slot),
-            &parts,
+            text,
+            tone: tone_for(view),
+            components: Some(components),
+        });
+        if let Some(line) = line_of_pieces(
+            format!("scene/loc/{}/{}", subject_key(view), view.slot),
+            view,
+            pieces,
             location_priority(view),
             Some(time_of(view.observed_at, now, TimeKind::LastObservation)),
         ) {
             lines.push(line);
         }
     }
-    for view in vehicles.values() {
+    for (vehicle_key, view) in &vehicles {
         let (prefix, tone) = vehicle_prefix(view);
-        let mut parts = Vec::new();
+        let mut pieces: Vec<SpanPiece> = Vec::new();
         if let Some(tag) = subject_tag(view) {
-            parts.push((tag, Tone::Secondary));
+            pieces.push(SpanPiece {
+                view,
+                text: tag,
+                tone: Tone::Secondary,
+                components: Some(&["subject"]),
+            });
         }
         if !prefix.is_empty() {
-            parts.push((prefix, tone));
+            pieces.push(SpanPiece {
+                view,
+                text: prefix,
+                tone,
+                components: Some(VEHICLE_PREFIX_COMPONENTS),
+            });
         }
-        parts.push((vehicle_fact_text(view), tone));
-        let mut id = format!("scene/veh/{}", view.subject_id);
-        if let Some(direction) = paired.get(&view.subject_id) {
+        pieces.push(SpanPiece {
+            view,
+            text: vehicle_fact_text(view),
+            tone,
+            components: Some(MOBILITY_TEXT_COMPONENTS),
+        });
+        let mut id = format!("scene/veh/{vehicle_key}");
+        if let Some(direction) = paired.get(vehicle_key) {
             if let Some(word) = direction_of(direction) {
-                parts.push((" · ".to_owned(), Tone::Secondary));
-                parts.push((format!("{word}行驶"), tone_for(direction)));
-                id = format!("scene/veh/{}/dir", view.subject_id);
+                pieces.push(SpanPiece {
+                    view,
+                    text: " · ".to_owned(),
+                    tone: Tone::Secondary,
+                    components: Some(&["separator"]),
+                });
+                pieces.push(SpanPiece {
+                    view: direction,
+                    text: format!("{word}行驶"),
+                    tone: tone_for(direction),
+                    components: Some(&["direction"]),
+                });
+                id = format!("scene/veh/{vehicle_key}/dir");
             }
         }
-        if let Some(line) = try_line(
-            view, id, &parts, 1,
+        if let Some(line) = line_of_pieces(
+            id, view, pieces, 1,
             // §07.8：载具默认不显示时间（颜色、型号、方向都不带时间）。
             None,
         ) {
@@ -1031,6 +1216,27 @@ fn tone_for(view: &FactView) -> Tone {
     }
 }
 
+/// 过期事实的行内读法（U01）：文字也要历史化，不能只换颜色。
+/// 已经带「上次通报 / 最后通报 / 最后已知」前缀的保持原样。
+fn aged_line(view: &FactView, text: String, tone: Tone) -> (String, Tone) {
+    if !dimmed(view) {
+        return (text, tone);
+    }
+    let text = if text.starts_with("上次通报")
+        || text.starts_with("最后通报")
+        || text.starts_with("最后已知")
+    {
+        text
+    } else {
+        format!("上次通报：{text}")
+    };
+    let tone = match tone {
+        Tone::Historical | Tone::ThreatHistorical => tone,
+        _ => Tone::Historical,
+    };
+    (text, tone)
+}
+
 /// 人物行的文字：表头已经写了确认过的名字时，不再在下一行重复一遍。
 fn person_line_text(view: &FactView, label: &str) -> String {
     let text = person_text(view);
@@ -1129,7 +1335,11 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
             if let Some(line) = try_line(
                 view,
                 format!("person/{subject_id}/{}", view.fact_id()),
-                &[(person_line_text(view, &label), tone_for(view))],
+                &[aged_line(
+                    view,
+                    person_line_text(view, &label),
+                    tone_for(view),
+                )],
                 person_priority(view),
                 None,
             ) {
@@ -1318,7 +1528,7 @@ fn support_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
             try_line(
                 view,
                 format!("support/{}", view.fact_id()),
-                &[(fact_text(view), tone_for(view))],
+                &[aged_line(view, fact_text(view), tone_for(view))],
                 support_priority(view),
                 Some(time_of(view.observed_at, now, TimeKind::LastReport)),
             )
@@ -1363,7 +1573,7 @@ fn tracker_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
             try_line(
                 view,
                 format!("tracker/{}", view.fact_id()),
-                &[(fact_text(view), Tone::Tracker)],
+                &[aged_line(view, fact_text(view), tone_for(view))],
                 0,
                 Some(time_of(view.observed_at, now, TimeKind::LastReport)),
             )
@@ -1547,6 +1757,8 @@ pub(crate) fn compose(
         freshness: lifecycle::Freshness::Fresh,
         certainty: Certainty::Unknown,
         semantic_revision: 0,
+        component: String::new(),
+        component_revision: 0,
         last_changed_at: heading.last_report_at.unwrap_or_default(),
     }];
     DisplayCard {
@@ -1596,7 +1808,7 @@ fn threat_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
             try_line(
                 view,
                 format!("threat/{}", view.fact_id()),
-                &[(fact_text(view), tone_for(view))],
+                &[aged_line(view, fact_text(view), tone_for(view))],
                 0,
                 None,
             )
@@ -1657,14 +1869,14 @@ pub(crate) fn heading(
             if search.is_stale() {
                 return heading("上次通报：区域搜寻".to_owned(), Tone::Historical);
             }
-            if loss.is_stale() {
-                return heading("正在搜寻 · 此前失去目视".to_owned(), Tone::Search);
-            }
-            let text = if search.state == "active" {
-                "失去目视 · 正在搜寻"
-            } else {
+            // 命令态（ordered/requested）不等于执行态：旧跟丢不能把新下达的
+            // 搜寻命令写成「正在搜寻」。
+            let text = match (search.state.as_str(), loss.is_stale()) {
+                ("active", true) => "正在搜寻 · 此前失去目视",
+                ("active", false) => "失去目视 · 正在搜寻",
+                (_, true) => "已下令搜寻 · 此前失去目视",
                 // 独立的下达命令不得写成正在搜寻（§06.5）。
-                "失去目视 · 已下令搜寻"
+                (_, false) => "失去目视 · 已下令搜寻",
             };
             return heading(text.to_owned(), Tone::Search);
         }

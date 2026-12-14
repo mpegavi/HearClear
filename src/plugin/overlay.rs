@@ -169,6 +169,8 @@ struct CaptionWindow {
     /// 这一版卡片到货的时刻。用来判断"卡片说的下一次时间变化"是不是已经到了
     /// （音频时钟与渲染时钟不直接相减，只比时长，方案 V4 §04.4）。
     card_arrived: Option<Instant>,
+    /// 动画终态帧的待提交状态：上一帧上屏时动画没结束，动画走完后还要再提交一帧。
+    animation_settlement: render_policy::AnimationSettlement,
     panel: Option<HudPanel>,
     visible: bool,
 }
@@ -240,6 +242,7 @@ impl CaptionWindow {
             card_pages: 1,
             card_exit_started: None,
             card_arrived: None,
+            animation_settlement: render_policy::AnimationSettlement::default(),
             panel: None,
             visible: false,
         })
@@ -567,10 +570,12 @@ impl CaptionWindow {
                 // 下一张卡重新出现时不会复用上一张的残影（方案 V4 §04.3）。
                 self.last_rows.clear();
                 self.ghost_rows.clear();
+                self.animation_settlement = render_policy::AnimationSettlement::default();
                 self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
                 return;
             }
             self.card_exit_started = None;
+            self.animation_settlement = render_policy::AnimationSettlement::default();
             self.render_content(None, font_family, false, |_, _| 0, |_, _| {});
             return;
         }
@@ -664,7 +669,9 @@ impl CaptionWindow {
             .any(|since| now.saturating_duration_since(*since) < CARD_HIGHLIGHT);
         reasons.animation_active =
             line_animating || !ghosts.is_empty() || transition.is_some() || fade_in < 255;
-        let dirty = reasons.needs_redraw();
+        // 上一帧仍在动画、这一帧已到终点时，强制画一次终态帧；提交成功后恢复按需重绘。
+        let animation_active = reasons.animation_active;
+        let dirty = self.animation_settlement.redraw(reasons);
         // 片段级变化检测：先按指纹登记首次出现时刻，再算每个片段的年龄。
         // 只保留当前卡面还存在的指纹，避免长期运行时表无限增长。
         // 没打算重画的时候别登记：登记了就等于"这一行刚出现"，
@@ -806,6 +813,7 @@ impl CaptionWindow {
             // 这一帧没画：上一帧的快照原样留着（行、幽灵、动画时刻都不动）。
             render_policy::SnapshotAction::Keep => {}
         }
+        self.animation_settlement.after(outcome, animation_active);
     }
 }
 
@@ -2309,6 +2317,8 @@ mod police_card_text_tests {
             freshness: Freshness::Fresh,
             certainty: crate::police_status::fact_view::Certainty::Confirmed,
             semantic_revision: 0,
+            component: String::new(),
+            component_revision: 0,
             last_changed_at: 0.0,
         };
         let lines = (0..count)
@@ -2544,17 +2554,24 @@ fn fragment_key(span: &DisplaySpan) -> u64 {
     row_revision(std::slice::from_ref(span))
 }
 
-/// 片段动画键：事实身份 + 语义修订号。
+/// 片段动画键：事实身份 + 语义修订号 + 组件身份 + 组件修订号。
 ///
 /// 事实内容被改写时修订号会变，键就变，这一段重新走一次淡入和高亮；只是年龄
 /// 增长、只是时间桶走动，键不变，不会重播动画（方案 V4 §04.2 / E17）。
+/// U04：同一事实的不同组件片段各带自己的组件身份与修订号，只让真正变化的那
+/// 一段重播，不再让整行跟着一起动。
 fn row_revision(spans: &[DisplaySpan]) -> u64 {
-    let mut facts: Vec<(&str, u32)> = spans
+    let mut facts: Vec<(&str, u32, &str)> = spans
         .iter()
         .flat_map(|span| {
+            let revision = if span.component.is_empty() {
+                span.semantic_revision
+            } else {
+                span.component_revision
+            };
             span.fact_refs
                 .iter()
-                .map(|fact| (fact.as_str(), span.semantic_revision))
+                .map(move |fact| (fact.as_str(), revision, span.component.as_str()))
         })
         .collect();
     facts.sort_unstable();
@@ -2563,12 +2580,19 @@ fn row_revision(spans: &[DisplaySpan]) -> u64 {
     if facts.is_empty() {
         for span in spans {
             hash_bytes(&mut hash, span.id.as_bytes());
-            hash_bytes(&mut hash, &span.semantic_revision.to_le_bytes());
+            let revision = if span.component.is_empty() {
+                span.semantic_revision
+            } else {
+                span.component_revision
+            };
+            hash_bytes(&mut hash, &revision.to_le_bytes());
+            hash_bytes(&mut hash, span.component.as_bytes());
         }
     } else {
-        for (fact, revision) in facts {
+        for (fact, revision, component) in facts {
             hash_bytes(&mut hash, fact.as_bytes());
             hash_bytes(&mut hash, &revision.to_le_bytes());
+            hash_bytes(&mut hash, component.as_bytes());
         }
     }
     hash
@@ -2965,6 +2989,8 @@ fn sample_display_card() -> DisplayCard {
         freshness,
         certainty: crate::police_status::fact_view::Certainty::Confirmed,
         semantic_revision: 0,
+        component: String::new(),
+        component_revision: 0,
         last_changed_at: 0.0,
     };
     let line = |id: &str,
@@ -3165,6 +3191,8 @@ fn simple_card(text: String) -> DisplayCard {
                 freshness: crate::police_status::lifecycle::Freshness::Fresh,
                 certainty: crate::police_status::fact_view::Certainty::Confirmed,
                 semantic_revision: 0,
+                component: String::new(),
+                component_revision: 0,
                 last_changed_at: 0.0,
             }],
             tone: Tone::Primary,

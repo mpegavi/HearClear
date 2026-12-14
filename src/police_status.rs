@@ -2138,6 +2138,7 @@ impl Intelligence {
                     last_reported_at: field.last_reported_at,
                     last_changed_at: field.last_changed_at,
                     revision: field.revision,
+                    report_source: field.source.clone(),
                     freshness: freshness.state,
                     certainty_profile: fact_view::certainty_profile(&slice),
                     evidence_source: fact_view::certainty_profile(&slice).source,
@@ -2146,6 +2147,7 @@ impl Intelligence {
                     reported: slice.get("actionPhase").map(String::as_str) == Some("reported"),
                     age_seconds: Some(age_seconds(now, field.observed_at)),
                     components: component_states(key, &field.values, field.observed_at, now),
+                    component_revisions: component_revisions(key, &field.values),
                 })
             })
             .collect()
@@ -3590,6 +3592,26 @@ fn component_states(
             let stamp = keys::component_clock(&key.target, values, component, observed_at);
             let rule = lifecycle::component_rule(&key.target, component, &key.detail, values);
             Some((component.to_owned(), rule.at((now - stamp).max(0.0))))
+        })
+        .collect()
+}
+
+/// 每个组件的内容修订号（U04）：只看组件值键的语义内容，不含组件时钟。
+///
+/// 时钟刷新、同一内容重新通报、老化都不改变指纹；只有组件值真的变化才变。
+fn component_revisions(key: &FieldKey, values: &BTreeMap<String, String>) -> Vec<(String, u32)> {
+    keys::component_names(&key.target, values)
+        .into_iter()
+        .map(|component| {
+            let mut hash: u32 = 0x811c_9dc5;
+            for name in keys::component_value_keys(&key.target, component) {
+                let value = values.get(*name).map(String::as_str).unwrap_or("");
+                for byte in name.as_bytes().iter().chain(value.as_bytes()) {
+                    hash ^= u32::from(*byte);
+                    hash = hash.wrapping_mul(0x0100_0193);
+                }
+            }
+            (component.to_owned(), hash.max(1))
         })
         .collect()
 }
@@ -8684,14 +8706,18 @@ mod tests {
 
     fn display_of(effects: serde_json::Value, now: f64) -> String {
         let mut status = Status::default();
-        status.apply(reviewed(effects), 100.0, 100.0);
+        let mut report = reviewed(effects);
+        report.asset_id = "display_of".to_owned();
+        status.apply(report, 100.0, 100.0);
         let card = status.display_card(now).expect("display card");
         snapshot(&card)
     }
 
     fn card_of(effects: serde_json::Value, now: f64) -> display_model::DisplayCard {
         let mut status = Status::default();
-        status.apply(reviewed(effects), 100.0, 100.0);
+        let mut report = reviewed(effects);
+        report.asset_id = "display_of".to_owned();
+        status.apply(report, 100.0, 100.0);
         status.display_card(now).expect("display card")
     }
 
@@ -9060,6 +9086,144 @@ mod tests {
     }
 
     #[test]
+    fn a_vehicle_and_direction_from_different_reports_stay_apart() {
+        let mut status = Status::default();
+        let mut vehicle = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","colorLabel":"红色","subjectId":"first"}}
+        ]));
+        vehicle.asset_id = "air-1".to_owned();
+        let mut direction = reviewed(json!([
+            {"target":"location","values":{"role":"suspect_travel_direction","direction":"向北","subjectId":"first"}}
+        ]));
+        direction.asset_id = "air-2".to_owned();
+        status.apply(vehicle, 100.0, 100.0);
+        status.apply(direction, 100.0, 100.0);
+        let text = snapshot(&status.display_card(105.0).expect("display card"));
+        assert!(!text.contains("·"), "{text}");
+        assert!(text.contains("驾驶红色经典跑车"), "{text}");
+        assert!(text.contains("向北"), "{text}");
+    }
+
+    #[test]
+    fn a_paired_direction_keeps_its_own_fact_reference() {
+        let card = card_of(
+            json!([
+                {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","colorLabel":"红色","subjectId":"first"}},
+                {"target":"location","values":{"role":"suspect_travel_direction","direction":"向北","subjectId":"first"}}
+            ]),
+            105.0,
+        );
+        let spans = all_spans(&card);
+        let direction = spans
+            .iter()
+            .find(|span| span.text.contains("向北"))
+            .expect("direction span");
+        assert!(
+            direction
+                .fact_refs
+                .iter()
+                .any(|reference| reference.starts_with("location/")),
+            "{:?}",
+            direction.fact_refs
+        );
+        assert!(
+            !direction
+                .fact_refs
+                .iter()
+                .any(|reference| reference.starts_with("mobility/")),
+            "{:?}",
+            direction.fact_refs
+        );
+    }
+
+    #[test]
+    fn a_possible_direction_does_not_pair_with_a_confirmed_vehicle() {
+        let mut status = Status::default();
+        let mut report = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","subjectId":"first"}},
+            {"target":"location","values":{"role":"suspect_travel_direction","direction":"向北","subjectId":"first","evidenceCertainty":"possible"}}
+        ]));
+        report.asset_id = "air-1".to_owned();
+        status.apply(report, 100.0, 100.0);
+        let text = snapshot(&status.display_card(105.0).expect("display card"));
+        assert!(!text.contains("·"), "{text}");
+    }
+
+    #[test]
+    fn a_component_change_only_moves_its_own_fragment() {
+        let mut status = Status::default();
+        let mut first = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"经典跑车","colorLabel":"红色","subjectId":"first"}}
+        ]));
+        first.asset_id = "air-1".to_owned();
+        status.apply(first, 100.0, 100.0);
+        let before = status.display_card(105.0).expect("display card");
+        let mut second = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"经典跑车","colorLabel":"蓝色","subjectId":"first"}}
+        ]));
+        second.asset_id = "air-2".to_owned();
+        status.apply(second, 105.0, 105.0);
+        let after = status.display_card(106.0).expect("display card");
+        let before_spans = all_spans(&before);
+        let after_spans = all_spans(&after);
+        let prefix_before = before_spans
+            .iter()
+            .find(|span| span.text == "驾驶")
+            .expect("prefix before");
+        let prefix_after = after_spans
+            .iter()
+            .find(|span| span.text == "驾驶")
+            .expect("prefix after");
+        assert_eq!(prefix_before.component, prefix_after.component);
+        assert_eq!(
+            prefix_before.component_revision,
+            prefix_after.component_revision
+        );
+        let text_before = before_spans
+            .iter()
+            .find(|span| span.text.contains("跑车"))
+            .expect("text before");
+        let text_after = after_spans
+            .iter()
+            .find(|span| span.text.contains("跑车"))
+            .expect("text after");
+        assert!(text_after.component.contains("color"));
+        assert_ne!(
+            text_before.component_revision,
+            text_after.component_revision
+        );
+        assert_ne!(before.semantic_signature(), after.semantic_signature());
+    }
+
+    #[test]
+    fn a_reconfirmed_component_and_aging_keep_the_component_revision() {
+        let mut status = Status::default();
+        let mut first = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"经典跑车","colorLabel":"红色","subjectId":"first"}}
+        ]));
+        first.asset_id = "air-1".to_owned();
+        status.apply(first, 100.0, 100.0);
+        let fresh = status.display_card(105.0).expect("fresh card");
+        let aged = status.display_card(180.0).expect("aged card");
+        let mut again = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"经典跑车","colorLabel":"红色","colorLabelUpdatedAt":180,"subjectId":"first"}}
+        ]));
+        again.asset_id = "air-2".to_owned();
+        status.apply(again, 180.0, 180.0);
+        let renewed = status.display_card(181.0).expect("renewed card");
+        let revision_of = |card: &display_model::DisplayCard| -> u32 {
+            all_spans(card)
+                .into_iter()
+                .find(|span| span.text.contains("跑车"))
+                .expect("vehicle text")
+                .component_revision
+        };
+        let revision = revision_of(&fresh);
+        assert_eq!(revision, revision_of(&aged));
+        assert_eq!(revision, revision_of(&renewed));
+    }
+
+    #[test]
     fn snapshot_three_an_officer_is_down() {
         let text = display_of(
             json!([{"target":"majorEvent","values":{"kind":"officer_down","label":"警员倒地"}}]),
@@ -9076,6 +9240,79 @@ mod tests {
             105.0,
         );
         assert_eq!(text, "标题：警情动态 [5秒前]\n[威胁]\n  目击者报告持械\n");
+    }
+
+    #[test]
+    fn a_monitor_weapon_report_names_the_monitor_as_its_source() {
+        let card = card_of(
+            json!([{
+                "target":"threat",
+                "values":{"armed":"true","certainty":"confirmed","source":"cctv"}
+            }]),
+            105.0,
+        );
+        assert!(has_span(
+            &card,
+            "监控报告持械",
+            display_model::Tone::ThreatPossible
+        ));
+        assert!(!has_span(
+            &card,
+            "目击者报告持械",
+            display_model::Tone::ThreatPossible
+        ));
+    }
+
+    #[test]
+    fn a_suspected_heavy_weapon_is_still_suspected() {
+        let card = card_of(
+            json!([{
+                "target":"threat",
+                "values":{"armed":"true","certainty":"possible","label":"重武装嫌犯"}
+            }]),
+            105.0,
+        );
+        assert!(has_span(&card, "疑似持械", display_model::Tone::Uncertain));
+        assert!(!has_span(
+            &card,
+            "重武装嫌犯",
+            display_model::Tone::ThreatConfirmed
+        ));
+    }
+
+    #[test]
+    fn a_stale_tracker_line_is_written_as_a_last_report() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{"target":"tracker","values":{"state":"active"}}])),
+            100.0,
+            100.0,
+        );
+        let fresh = status.display_card(105.0).expect("fresh card");
+        assert!(has_span(&fresh, "信号正常", display_model::Tone::Tracker));
+        let stale = status.display_card(250.0).expect("stale card");
+        assert!(has_span(
+            &stale,
+            "上次通报：信号正常",
+            display_model::Tone::Historical
+        ));
+    }
+
+    #[test]
+    fn a_stale_support_line_is_written_as_a_last_report() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let fresh = snapshot(&status.display_card(105.0).expect("fresh card"));
+        assert!(!fresh.contains("上次通报"), "{fresh}");
+        let stale = snapshot(&status.display_card(250.0).expect("stale card"));
+        assert!(stale.contains("上次通报："), "{stale}");
+        assert!(stale.contains("特警"), "{stale}");
     }
 
     #[test]
@@ -9248,8 +9485,8 @@ mod tests {
         // 寿命决定，不再读固定的 30 秒常量（§06.6 / E14）。
         let later = snapshot(&status.display_card(135.0).expect("card"));
         assert!(
-            later.starts_with("标题：正在搜寻 · 此前失去目视"),
-            "跟丢旧了要退成此前失去目视: {later}"
+            later.starts_with("标题：已下令搜寻 · 此前失去目视"),
+            "跟丢旧了仍要保留命令态，不写成正在搜寻: {later}"
         );
         let oldest = snapshot(&status.display_card(165.0).expect("card"));
         assert!(

@@ -103,6 +103,12 @@ pub(crate) struct FactView {
     pub last_changed_at: f64,
     /// 语义修订号。
     pub revision: u32,
+    /// 本条事实出自哪一次播报（音频实例 ID）。
+    ///
+    /// 只有同一次播报里的两条事实才可能互为同一份报告的组成部分；
+    /// 同一个音频实例被重新应用时也保持相同，用于把同报告关系与
+    /// 「碰巧在同一秒被观察到」区分开（U03）。
+    pub report_source: String,
     /// 生命周期状态。
     pub freshness: Freshness,
     /// 确定程度与时态（四个维度独立）。
@@ -123,6 +129,9 @@ pub(crate) struct FactView {
     /// 衣着的一个部位也不该跟着另一个部位一起变旧（§04.2 / E12）。组合器
     /// 用这张表决定某个部件还能不能写、要不要改写成「最后通报…」。
     pub components: Vec<(String, Freshness)>,
+    /// 每个组件的内容修订号：组件语义值变了才变，时钟刷新、重新通报同样
+    /// 内容和老化都不变（U04）。没有组件的目标为空。
+    pub component_revisions: Vec<(String, u32)>,
 }
 
 impl FactView {
@@ -150,6 +159,50 @@ impl FactView {
         self.component_state(name)
             .map(Freshness::dimmed)
             .unwrap_or_else(|| self.freshness.dimmed())
+    }
+
+    /// 某个组件的内容修订号；没有登记组件的事实返回 `None`。
+    pub(crate) fn component_revision(&self, name: &str) -> Option<u32> {
+        self.component_revisions
+            .iter()
+            .find(|(component, _)| component == name)
+            .map(|(_, revision)| *revision)
+    }
+
+    /// 覆盖若干组件的合成身份与修订号（显示片段合并多个组件时使用）。
+    ///
+    /// 身份取实际存在的组件名排序后以 `+` 连接；只有其中任一组件的语义
+    /// 内容变化，修订号才变化。
+    pub(crate) fn component_scope(&self, names: &[&str]) -> Option<(String, u32)> {
+        let mut present: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| self.component_revision(name).is_some())
+            .collect();
+        present.sort_unstable();
+        present.dedup();
+        if present.is_empty() {
+            return None;
+        }
+        let mut hash: u32 = 0x811c_9dc5;
+        for name in &present {
+            let revision = self.component_revision(name).unwrap_or(0);
+            for byte in name.as_bytes().iter().chain(revision.to_le_bytes().iter()) {
+                hash ^= u32::from(*byte);
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+        }
+        Some((present.join("+"), hash.max(1)))
+    }
+
+    /// 所有已登记组件的合成身份与修订号（整条事实文本片段使用）。
+    pub(crate) fn whole_component_scope(&self) -> Option<(String, u32)> {
+        let names: Vec<&str> = self
+            .component_revisions
+            .iter()
+            .map(|(component, _)| component.as_str())
+            .collect();
+        self.component_scope(&names)
     }
 
     /// 是否只是「可能」。

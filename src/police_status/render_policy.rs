@@ -80,6 +80,40 @@ pub fn snapshot_action(outcome: RenderOutcome) -> SnapshotAction {
     }
 }
 
+/// 动画终态帧的调度状态。
+///
+/// 上一帧上屏时若动画还没结束，下一帧即使动画已经走完、内容也没有变化，
+/// 也要再成功提交一次终态画面，之后才恢复按需重绘。失败或跳过的尝试不
+/// 清除待提交状态，下一帧继续重试；隐藏窗口时随视觉状态一起清掉。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AnimationSettlement {
+    pending: bool,
+}
+
+impl AnimationSettlement {
+    /// 是否还欠一帧动画终态。
+    pub fn pending(self) -> bool {
+        self.pending
+    }
+
+    /// 这一帧要不要画：任何重绘原因成立，或者还欠一帧动画终态。
+    pub fn redraw(self, reasons: RedrawReasons) -> bool {
+        reasons.needs_redraw() || self.pending
+    }
+
+    /// 一次绘制尝试之后更新状态。
+    ///
+    /// 提交成功时按本帧的动画运行状态更新；失败或跳过时保留待提交的终态帧，
+    /// 隐藏窗口时清掉。
+    pub fn after(&mut self, outcome: RenderOutcome, animation_active: bool) {
+        match snapshot_action(outcome) {
+            SnapshotAction::Commit => self.pending = animation_active,
+            SnapshotAction::Reset => self.pending = false,
+            SnapshotAction::Keep => {}
+        }
+    }
+}
+
 /// 重绘原因。四类变化互相独立，动画状态另算。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct RedrawReasons {
@@ -222,6 +256,73 @@ pub fn active_ghosts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_animation_presents_the_terminal_frame_once() {
+        let mut settlement = AnimationSettlement::default();
+        let start = Instant::now();
+        // 动画第一帧：上屏时动画仍在跑。
+        let running = RedrawReasons {
+            animation_active: true,
+            ..RedrawReasons::default()
+        };
+        assert!(settlement.redraw(running));
+        settlement.after(RenderOutcome::Presented, true);
+        assert!(settlement.pending());
+        // 时钟跳到动画结束之后：没有任何内容变化，也要再提交一帧终态。
+        let now = start + Duration::from_millis(2_000);
+        assert!(now.duration_since(start) > Duration::from_millis(700));
+        let finished = RedrawReasons::default();
+        assert!(settlement.redraw(finished));
+        settlement.after(RenderOutcome::Presented, false);
+        assert!(!settlement.pending());
+        // 终态提交之后恢复按需重绘，不会永久重绘。
+        for _ in 0..32 {
+            assert!(!settlement.redraw(finished));
+            settlement.after(RenderOutcome::Skipped, false);
+            assert!(!settlement.pending());
+        }
+    }
+
+    #[test]
+    fn a_failed_terminal_frame_is_retried_until_it_is_presented() {
+        let mut settlement = AnimationSettlement::default();
+        let running = RedrawReasons {
+            animation_active: true,
+            ..RedrawReasons::default()
+        };
+        settlement.after(RenderOutcome::Presented, running.animation_active);
+        let finished = RedrawReasons::default();
+        // 终态那一帧 present 失败：下一帧仍要画。
+        assert!(settlement.redraw(finished));
+        settlement.after(RenderOutcome::Failed, false);
+        assert!(settlement.pending());
+        assert!(settlement.redraw(finished));
+        settlement.after(RenderOutcome::Failed, false);
+        assert!(settlement.pending());
+        settlement.after(RenderOutcome::Presented, false);
+        assert!(!settlement.pending());
+        assert!(!settlement.redraw(finished));
+    }
+
+    #[test]
+    fn a_failed_frame_mid_animation_keeps_the_settlement_pending() {
+        let mut settlement = AnimationSettlement::default();
+        let running = RedrawReasons {
+            animation_active: true,
+            ..RedrawReasons::default()
+        };
+        settlement.after(RenderOutcome::Presented, true);
+        settlement.after(RenderOutcome::Failed, true);
+        assert!(settlement.pending());
+        settlement.after(RenderOutcome::Skipped, true);
+        assert!(settlement.pending());
+        // 隐藏窗口清掉视觉状态，不留下待提交帧。
+        settlement.after(RenderOutcome::Hidden, true);
+        assert!(!settlement.pending());
+        assert!(!settlement.redraw(RedrawReasons::default()));
+        assert!(settlement.redraw(running));
+    }
 
     #[test]
     fn only_a_presented_frame_commits_the_snapshot() {

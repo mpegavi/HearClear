@@ -140,6 +140,10 @@ pub struct DisplaySpan {
     pub certainty: Certainty,
     /// 语义修订号：同一句话重新确认不会涨。
     pub semantic_revision: u32,
+    /// 片段对应的语义组件身份（如 `mode` / `model` / `direction`；整条事实级片段为空）。
+    pub component: String,
+    /// 组件内的内容修订号：组件值变了才涨，时钟刷新与老化不变（U04）。
+    pub component_revision: u32,
     /// 最近一次语义变化时间。
     pub last_changed_at: f64,
 }
@@ -462,6 +466,8 @@ mod tests {
             freshness: Freshness::Fresh,
             certainty: Certainty::Confirmed,
             semantic_revision: revision,
+            component: String::new(),
+            component_revision: 0,
             last_changed_at: 0.0,
         }
     }
@@ -476,6 +482,8 @@ mod tests {
                 freshness: Freshness::Fresh,
                 certainty: Certainty::Unknown,
                 semantic_revision: 0,
+                component: String::new(),
+                component_revision: 0,
                 last_changed_at: 0.0,
             }],
             tone: Tone::Visual,
