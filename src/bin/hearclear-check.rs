@@ -11,9 +11,32 @@ use hearclear::{
 use serde::Serialize;
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
+/// The usage of the tool, shown when the arguments do not fit.
+const USAGE: &str = r#"Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]
+       hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]
+       hearclear-check --score-multi [--pace realtime|offline] [--interval <seconds>] [--single-push] [--speed <x>]
+                         [--mix <WAV> [--mix-offset <seconds>] [--mix-gain <x>] [--mix-channel police|npc|music|radio] [--mix-lane main|second]]...
+                         <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]
+       hearclear-check --layout <hud-layout.json> [width height]
+       hearclear-check --fixture <directory> [tracks] [seconds]
+
+--mix folds a second recording into one channel of the replay, the way two
+lines share one channel: the recording itself stays the "main" lane of that
+channel and the mixed one is the "second" lane, so the label file gives the
+two instances on that channel a "lane" of "main" and "second". The
+--mix-offset, --mix-gain, --mix-channel and --mix-lane options belong to the
+--mix they follow; --mix may be given more than once."#;
+
 fn run() -> Result<()> {
-    let usage = "Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]\n       hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]\n       hearclear-check --score-multi [--pace realtime|offline] [--interval <seconds>] [--single-push] [--speed <x>] <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]";
+    let usage = USAGE;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
+        println!("{USAGE}");
+        return Ok(());
+    }
     if args.first().is_some_and(|arg| arg == "--layout") {
         return inspect_layout(&args[1..]);
     }
@@ -69,68 +92,22 @@ fn run() -> Result<()> {
 /// Unlike `--score`, which asks a per-tick question about one region, this
 /// scores a whole session: the same recording can start again later, two
 /// lanes can carry it at once, and a stretch of silence is a label too.
+///
+/// A `--mix` folds a second recording into one channel, so the same channel
+/// carries two lanes at once: the recording itself on the main lane and the
+/// mixed one on the second lane. The label file says which is which with the
+/// "lane" of the instance.
 fn score_multi_recording(args: &[OsString]) -> Result<()> {
-    let usage = "Usage: hearclear-check --score-multi [--pace realtime|offline] [--interval <seconds>] [--single-push] [--speed <x>] <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]";
-    let text = |value: &OsString| -> Result<String> {
-        value
-            .to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| usage.into())
-    };
-    let mut pace: Option<Pace> = None;
-    let mut interval: Option<f64> = None;
-    let mut single_push = false;
-    let mut speed = 1.0f64;
-    let mut positional: Vec<&OsString> = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        let next = || args.get(index + 1);
-        match arg.to_str() {
-            Some("--pace") => {
-                pace = Some(match next().and_then(|value| value.to_str()) {
-                    Some("realtime") | Some("live") => Pace::Realtime,
-                    Some("offline") | Some("fast") => Pace::Offline,
-                    _ => return Err(usage.into()),
-                });
-                index += 2;
-            }
-            Some("--interval") => {
-                interval = Some(
-                    next()
-                        .and_then(|value| value.to_str())
-                        .and_then(|value| value.parse::<f64>().ok())
-                        .filter(|&value| value > 0.0)
-                        .ok_or(usage)?,
-                );
-                index += 2;
-            }
-            Some("--single-push") => {
-                single_push = true;
-                index += 1;
-            }
-            Some("--speed") => {
-                speed = next()
-                    .and_then(|value| value.to_str())
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|&value| value > 0.0)
-                    .ok_or(usage)?;
-                index += 2;
-            }
-            _ => {
-                positional.push(arg);
-                index += 1;
-            }
-        }
-    }
-    if !(3..=4).contains(&positional.len()) {
+    let usage = USAGE;
+    let parsed = parse_multi_args(args)?;
+    if !(3..=4).contains(&parsed.positional.len()) {
         return Err(usage.into());
     }
-    let root = text(positional[0])?;
-    let wav_path = text(positional[1])?;
-    let labels_path = text(positional[2])?;
-    let language = match positional.get(3) {
-        Some(value) => text(value)?,
+    let root = parsed.positional[0].clone();
+    let wav_path = parsed.positional[1].clone();
+    let labels_path = parsed.positional[2].clone();
+    let language = match parsed.positional.get(3) {
+        Some(value) => value.clone(),
         None => "zh-Hans".into(),
     };
     if !matches!(language.as_str(), "zh-Hans" | "zh-Hant") {
@@ -142,12 +119,13 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
     )
     .map_err(|error| format!("{labels_path}: {error}"))?;
 
-    let pace = pace.or(labels.pace).unwrap_or_default();
-    let interval = if single_push {
+    let pace = parsed.pace.or(labels.pace).unwrap_or_default();
+    let interval = if parsed.single_push {
         None
     } else {
         Some(
-            interval
+            parsed
+                .interval
                 .or(labels.interval)
                 .unwrap_or(replay::DEFAULT_INTERVAL),
         )
@@ -155,7 +133,8 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
     let plan = Plan {
         pace,
         interval,
-        speed,
+        speed: parsed.speed,
+        mix: parsed.mix,
     };
     let report = replay::replay(
         Path::new(&root),
@@ -164,8 +143,169 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
         &labels,
         plan,
     )?;
+    if !report.channels.iter().any(|channel| channel.opened) {
+        let detail = report
+            .channels
+            .iter()
+            .map(|channel| {
+                format!(
+                    "{}: {}",
+                    channel.channel,
+                    channel.error.as_deref().unwrap_or("unknown")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        // The report says what each channel answered, so it is printed before
+        // the failure is reported.
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Err(format!("No channel could be opened in {root} ({detail})").into());
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+/// What `--score-multi` was asked to do.
+struct MultiArgs {
+    /// The rhythm the caller asked for.
+    pace: Option<Pace>,
+    /// The slice length the caller asked for.
+    interval: Option<f64>,
+    /// Whether the whole recording is handed over in one push.
+    single_push: bool,
+    /// How fast the wall clock runs against the audio.
+    speed: f64,
+    /// The recordings folded into the channels.
+    mix: Vec<replay::Mix>,
+    /// The paths that are not options.
+    positional: Vec<String>,
+}
+
+/// Read the options of `--score-multi`.
+///
+/// The `--mix-*` options belong to the `--mix` they follow, so `--mix` may be
+/// given more than once: one recording folded in per `--mix`.
+fn parse_multi_args(args: &[OsString]) -> Result<MultiArgs> {
+    let usage = USAGE;
+    let text = |value: &OsString| -> Result<String> {
+        value
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| usage_error(usage))
+    };
+    let mut parsed = MultiArgs {
+        pace: None,
+        interval: None,
+        single_push: false,
+        speed: 1.0,
+        mix: Vec::new(),
+        positional: Vec::new(),
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let next = || args.get(index + 1);
+        match arg.to_str() {
+            Some("--pace") => {
+                parsed.pace = Some(match next().and_then(|value| value.to_str()) {
+                    Some("realtime") | Some("live") => Pace::Realtime,
+                    Some("offline") | Some("fast") => Pace::Offline,
+                    _ => return Err(usage.into()),
+                });
+                index += 2;
+            }
+            Some("--interval") => {
+                parsed.interval = Some(
+                    next()
+                        .and_then(|value| value.to_str())
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .filter(|&value| value > 0.0)
+                        .ok_or(usage)?,
+                );
+                index += 2;
+            }
+            Some("--single-push") => {
+                parsed.single_push = true;
+                index += 1;
+            }
+            Some("--speed") => {
+                parsed.speed = next()
+                    .and_then(|value| value.to_str())
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|&value| value > 0.0)
+                    .ok_or(usage)?;
+                index += 2;
+            }
+            Some("--mix") => {
+                let path = text(next().ok_or_else(|| usage_error(usage))?)?;
+                parsed.mix.push(replay::Mix {
+                    path: path.into(),
+                    offset: 0.0,
+                    gain: 1.0,
+                    channel: None,
+                    lane: None,
+                });
+                index += 2;
+            }
+            Some("--mix-offset") => {
+                let offset = next()
+                    .and_then(|value| value.to_str())
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|&value| value >= 0.0)
+                    .ok_or_else(|| usage_error(usage))?;
+                last_mix(&mut parsed.mix)
+                    .ok_or_else(|| usage_error(usage))?
+                    .offset = offset;
+                index += 2;
+            }
+            Some("--mix-gain") => {
+                let gain = next()
+                    .and_then(|value| value.to_str())
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .ok_or_else(|| usage_error(usage))?;
+                last_mix(&mut parsed.mix)
+                    .ok_or_else(|| usage_error(usage))?
+                    .gain = gain;
+                index += 2;
+            }
+            Some("--mix-channel") => {
+                let name = text(next().ok_or_else(|| usage_error(usage))?)?;
+                if replay::channel_by_name(&name).is_none() {
+                    return Err(format!("Unknown channel for --mix-channel: {name}").into());
+                }
+                last_mix(&mut parsed.mix)
+                    .ok_or_else(|| usage_error(usage))?
+                    .channel = Some(name);
+                index += 2;
+            }
+            Some("--mix-lane") => {
+                let lane = text(next().ok_or_else(|| usage_error(usage))?)?;
+                if !matches!(lane.as_str(), "main" | "second") {
+                    return Err(format!("Unknown lane for --mix-lane: {lane}").into());
+                }
+                last_mix(&mut parsed.mix)
+                    .ok_or_else(|| usage_error(usage))?
+                    .lane = Some(lane);
+                index += 2;
+            }
+            _ => {
+                parsed.positional.push(text(arg)?);
+                index += 1;
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// The mix the `--mix-*` options belong to: the last `--mix` on the command
+/// line.
+fn last_mix(mixes: &mut [replay::Mix]) -> Option<&mut replay::Mix> {
+    mixes.last_mut()
+}
+
+/// The usage as an error, for the places where the type has to be named.
+fn usage_error(usage: &str) -> Box<dyn std::error::Error + Send + Sync> {
+    usage.into()
 }
 
 #[derive(Serialize)]
@@ -322,7 +462,7 @@ fn make_fixture(args: &[OsString]) -> Result<()> {
                 .to_str()
                 .and_then(|value| value.parse().ok())
                 .filter(|&value: &f64| value > 0.0)
-                .ok_or_else(|| usage.into()),
+                .ok_or_else(|| usage_error(usage)),
         }
     };
     let (dir, count, seconds) = match args {
@@ -360,7 +500,7 @@ fn inspect_layout(args: &[OsString]) -> Result<()> {
             .to_str()
             .and_then(|value| value.parse().ok())
             .filter(|&value| value > 0)
-            .ok_or_else(|| usage.into())
+            .ok_or_else(|| usage_error(usage))
     };
     let (path, width, height) = match args {
         [path] => (path, 1920, 1080),
@@ -383,5 +523,97 @@ fn main() -> ExitCode {
             eprintln!("HearClear: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_mix_options_belong_to_the_mix_they_follow() {
+        let parsed = parse_multi_args(&args(&[
+            "--mix",
+            "one.wav",
+            "--mix-offset",
+            "1.5",
+            "--mix-gain",
+            "0.5",
+            "--mix-channel",
+            "police",
+            "--mix",
+            "two.wav",
+            "--mix-offset",
+            "2.5",
+            "--mix-lane",
+            "main",
+            "root",
+            "recording.wav",
+            "labels.json",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.mix.len(), 2);
+        assert_eq!(parsed.mix[0].path, PathBuf::from("one.wav"));
+        assert_eq!(parsed.mix[0].offset, 1.5);
+        assert_eq!(parsed.mix[0].gain, 0.5);
+        assert_eq!(parsed.mix[0].channel.as_deref(), Some("police"));
+        assert_eq!(parsed.mix[0].lane, None);
+        assert_eq!(parsed.mix[1].path, PathBuf::from("two.wav"));
+        assert_eq!(parsed.mix[1].offset, 2.5);
+        assert_eq!(parsed.mix[1].gain, 1.0);
+        assert_eq!(parsed.mix[1].channel, None);
+        assert_eq!(parsed.mix[1].lane.as_deref(), Some("main"));
+        assert_eq!(
+            parsed.positional,
+            vec!["root", "recording.wav", "labels.json"]
+        );
+    }
+
+    #[test]
+    fn a_mix_option_without_a_mix_is_refused() {
+        assert!(parse_multi_args(&args(&["--mix-offset", "1.0"])).is_err());
+        assert!(parse_multi_args(&args(&["--mix-gain", "2.0"])).is_err());
+        assert!(parse_multi_args(&args(&["--mix-channel", "radio"])).is_err());
+        assert!(parse_multi_args(&args(&["--mix-lane", "second"])).is_err());
+    }
+
+    #[test]
+    fn an_unknown_channel_or_lane_for_a_mix_is_refused() {
+        assert!(parse_multi_args(&args(&["--mix", "one.wav", "--mix-channel", "tv"])).is_err());
+        assert!(parse_multi_args(&args(&["--mix", "one.wav", "--mix-lane", "third"])).is_err());
+    }
+
+    #[test]
+    fn the_pace_and_the_rhythm_are_read() {
+        let parsed = parse_multi_args(&args(&[
+            "--pace",
+            "realtime",
+            "--interval",
+            "0.5",
+            "--speed",
+            "4",
+            "root",
+            "recording.wav",
+            "labels.json",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.pace, Some(Pace::Realtime));
+        assert_eq!(parsed.interval, Some(0.5));
+        assert_eq!(parsed.speed, 4.0);
+        assert!(!parsed.single_push);
+
+        let parsed = parse_multi_args(&args(&[
+            "--single-push",
+            "root",
+            "recording.wav",
+            "labels.json",
+        ]))
+        .unwrap();
+        assert!(parsed.single_push);
     }
 }

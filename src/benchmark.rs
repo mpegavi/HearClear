@@ -726,17 +726,135 @@ pub mod replay {
     use super::{score_truths, Detection, MultiLabels, MultiScore, Pace, MAIN_LANE, SECOND_LANE};
     use crate::{
         radio::{Channel, Radio, Stream},
-        wav::Wav,
+        wav::{Wav, WavViews},
         Result,
     };
     use serde::Serialize;
-    use std::path::Path;
+    use std::{
+        path::{Path, PathBuf},
+        rc::Rc,
+        time::{Duration, Instant},
+    };
 
     /// The slice length a replay uses when the caller does not say.
     pub const DEFAULT_INTERVAL: f64 = 0.5;
 
+    /// The channel a mixed-in recording is folded into when the caller does
+    /// not name one: the police line.
+    pub const DEFAULT_MIX_CHANNEL: &str = "police";
+
+    /// The lane a mixed-in recording is reported on when the caller does not
+    /// name one: the second lane.
+    pub const DEFAULT_MIX_LANE: &str = SECOND_LANE;
+
+    /// A recording folded into one channel of a replay.
+    ///
+    /// The mixed recording is heard on one channel together with the main
+    /// recording, the way two lines share one channel. In the label file the
+    /// main recording is the main lane ("main") of that channel and the mixed
+    /// one is the second lane ("second"), so one channel can carry two
+    /// instances at the same time.
+    #[derive(Clone, Debug)]
+    pub struct Mix {
+        /// The recording to fold in.
+        pub path: PathBuf,
+        /// Where it starts, in seconds from the start of the main recording.
+        pub offset: f64,
+        /// How loud it is next to the main recording.
+        pub gain: f64,
+        /// The channel that hears it: "radio", "music", "npc" or "police".
+        /// `None` means the police channel.
+        pub channel: Option<String>,
+        /// The lane the matcher reports it on: "main" or "second". `None`
+        /// means the second lane.
+        pub lane: Option<String>,
+    }
+
+    impl Mix {
+        /// The channel this mix is folded into.
+        pub fn channel(&self) -> Result<Channel> {
+            let name = self.channel.as_deref().unwrap_or(DEFAULT_MIX_CHANNEL);
+            channel_by_name(name).ok_or_else(|| format!("Unknown channel for a mix: {name}").into())
+        }
+
+        /// The lane the matcher reports this mix on.
+        pub fn lane(&self) -> String {
+            self.lane
+                .clone()
+                .unwrap_or_else(|| DEFAULT_MIX_LANE.to_string())
+        }
+    }
+
+    /// The channel a name refers to.
+    ///
+    /// Both the short names the command line uses and the ids the radio uses
+    /// are accepted.
+    pub fn channel_by_name(name: &str) -> Option<Channel> {
+        match name {
+            "radio" => Some(Channel::Radio),
+            "music" => Some(Channel::Music),
+            "npc" => Some(Channel::Npc),
+            "police" | "police_unified" => Some(Channel::Police),
+            _ => None,
+        }
+    }
+
+    /// A mixed-in recording, already read.
+    #[derive(Clone, Debug)]
+    pub struct Mixed {
+        /// The recording it was read from.
+        pub path: PathBuf,
+        /// The channel that hears it.
+        pub channel: Channel,
+        /// Where it starts, in seconds from the start of the main recording.
+        pub offset: f64,
+        /// How loud it is next to the main recording.
+        pub gain: f64,
+        /// The lane the matcher reports it on.
+        pub lane: String,
+        /// The recording itself.
+        pub views: WavViews,
+    }
+
+    impl Mixed {
+        /// How long the mixed recording plays, in seconds.
+        pub fn seconds(&self) -> f64 {
+            self.views.frames as f64 / f64::from(self.views.rate)
+        }
+
+        /// Whether the mixed recording is playing at `time`.
+        pub fn covers(&self, time: f64) -> bool {
+            time >= self.offset && time < self.offset + self.seconds()
+        }
+    }
+
+    /// The audio every channel is fed.
+    ///
+    /// The channels a mix names hear the main recording with the mixed one
+    /// folded in; the other channels keep the main recording as it is. Only
+    /// the mixed channels need a copy of the audio, so the rest share one.
+    pub fn channel_views(base: &WavViews, mixes: &[Mixed]) -> Vec<(Channel, Rc<WavViews>)> {
+        let shared = Rc::new(base.clone());
+        let mut views: Vec<(Channel, Rc<WavViews>)> = Channel::ALL
+            .iter()
+            .map(|channel| (*channel, Rc::clone(&shared)))
+            .collect();
+        for mix in mixes {
+            let Some((_, audio)) = views
+                .iter_mut()
+                .find(|(channel, _)| *channel == mix.channel)
+            else {
+                continue;
+            };
+            let mut own = (**audio).clone();
+            own.mix(&mix.views, mix.offset, mix.gain);
+            *audio = Rc::new(own);
+        }
+        views
+    }
+
     /// How a recording is fed to the matcher.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     pub struct Plan {
         /// The rhythm: a live feed or a fast replay.
         pub pace: Pace,
@@ -746,6 +864,8 @@ pub mod replay {
         /// How fast the wall clock runs against the audio in the live pace.
         /// `0.0` does not wait at all.
         pub speed: f64,
+        /// The recordings folded into the channels.
+        pub mix: Vec<Mix>,
     }
 
     impl Default for Plan {
@@ -754,6 +874,7 @@ pub mod replay {
                 pace: Pace::Offline,
                 interval: Some(DEFAULT_INTERVAL),
                 speed: 1.0,
+                mix: Vec::new(),
             }
         }
     }
@@ -766,6 +887,23 @@ pub mod replay {
         pub error: Option<String>,
     }
 
+    /// What was folded into which channel.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct MixReport {
+        /// The recording that was folded in.
+        pub path: String,
+        /// The channel that heard it.
+        pub channel: String,
+        /// Where it starts, in seconds from the start of the main recording.
+        pub offset: f64,
+        /// How loud it was next to the main recording.
+        pub gain: f64,
+        /// The lane the matcher reports it on.
+        pub lane: String,
+        /// How long it plays, in seconds.
+        pub seconds: f64,
+    }
+
     /// Everything a replay produced.
     #[derive(Clone, Debug, Serialize)]
     pub struct Replay {
@@ -774,9 +912,11 @@ pub mod replay {
         pub audio_seconds: f64,
         /// Wall-clock seconds the replay took.
         pub wall_seconds: f64,
-        /// How many observations were taken over the channels.
+        /// How many observations were taken: one per channel and tick.
         pub observations: u64,
         pub channels: Vec<ChannelReport>,
+        /// The recordings that were folded into the channels.
+        pub mixes: Vec<MixReport>,
         pub detections: Vec<Detection>,
         pub score: MultiScore,
     }
@@ -802,13 +942,37 @@ pub mod replay {
         // every raw channel, the way the capture layer hands them over.
         let wav_views = wav.read_all_views()?;
         let frames = wav_views.frames;
-        let views = wav_views.views();
         let rate = wav.rate;
 
-        let mut streams: Vec<(Channel, Stream)> = Vec::new();
+        // The mixed-in recordings are read first: each one is folded into
+        // the channel it names, together with the main recording.
+        let mut mixes = Vec::new();
+        for mix in &plan.mix {
+            let mut other = Wav::open(&mix.path)?;
+            let mut views = other.read_all_views()?;
+            // A mixed recording that starts before the main one loses what
+            // falls before it, and one that reaches past the end loses the
+            // rest: what is heard is what fits, and the lane follows.
+            let offset = mix.offset.max(0.0);
+            if mix.offset < 0.0 {
+                views.trim(-mix.offset, f64::INFINITY);
+            }
+            views.trim(0.0, (audio_seconds - offset).max(0.0));
+            mixes.push(Mixed {
+                path: mix.path.clone(),
+                channel: mix.channel()?,
+                offset,
+                gain: mix.gain,
+                lane: mix.lane(),
+                views,
+            });
+        }
+        let audio = channel_views(&wav_views, &mixes);
+
+        let mut feeds: Vec<Feed> = Vec::new();
         let mut reports: Vec<ChannelReport> = Vec::new();
-        for channel in Channel::ALL {
-            match Radio::open_channel(root, language, channel).and_then(|radio| radio.stream(rate))
+        for (channel, views) in &audio {
+            match Radio::open_channel(root, language, *channel).and_then(|radio| radio.stream(rate))
             {
                 Ok(stream) => {
                     reports.push(ChannelReport {
@@ -816,7 +980,11 @@ pub mod replay {
                         opened: true,
                         error: None,
                     });
-                    streams.push((channel, stream));
+                    feeds.push(Feed {
+                        channel: *channel,
+                        stream,
+                        views: Rc::clone(views),
+                    });
                 }
                 Err(error) => reports.push(ChannelReport {
                     channel: channel.id().to_string(),
@@ -825,42 +993,39 @@ pub mod replay {
                 }),
             }
         }
-        if streams.is_empty() {
-            return Err(format!("No channel could be opened in {}", root.display()).into());
-        }
-
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut detections: Vec<Detection> = Vec::new();
         let mut observations = 0u64;
-        match plan.interval {
-            // The whole segment in one push: the matcher jumps ahead to the
-            // best anchor, and only the state at the end is judged.
-            None => {
-                let end = frames as f64 / f64::from(rate);
-                push(&mut streams, &views, 0, frames, end)?;
-                observations += observe(&mut streams, end, &mut detections);
-            }
-            // The same segment, cut into slices, so the whole timeline can be
-            // judged. In the live pace the wall clock is kept in step with it.
-            Some(interval) => {
-                let step = ((interval * f64::from(rate)).round() as usize).max(1);
-                let mut offset = 0usize;
-                let mut time = 0.0f64;
-                while offset < frames {
-                    let take = step.min(frames - offset);
-                    let end = time + take as f64 / f64::from(rate);
-                    push(&mut streams, &views, offset, take, end)?;
-                    offset += take;
-                    time = end;
-                    observations += observe(&mut streams, time, &mut detections);
-                    if plan.pace == Pace::Realtime && plan.speed > 0.0 {
-                        let target = time / plan.speed;
-                        let elapsed = started.elapsed().as_secs_f64();
-                        if target > elapsed {
-                            std::thread::sleep(std::time::Duration::from_secs_f64(
-                                target - elapsed,
-                            ));
-                        }
+        let mut lanes = LaneState::default();
+        // A channel that could not be opened is not a reason to stop: the
+        // report says which channel failed and why, and the other channels
+        // are still scored.
+        if !feeds.is_empty() {
+            match plan.interval {
+                // The whole segment in one push: the matcher jumps ahead to
+                // the best anchor, and only the state at the end is judged.
+                None => {
+                    let end = frames as f64 / f64::from(rate);
+                    push(&mut feeds, 0, frames, end)?;
+                    observations += observe(&mut feeds, &mixes, end, &mut detections, &mut lanes);
+                    wait_for(&started, end, plan.pace, plan.speed);
+                }
+                // The same segment, cut into slices, so the whole timeline can
+                // be judged. In the live pace the wall clock is kept in step
+                // with it.
+                Some(interval) => {
+                    let step = ((interval * f64::from(rate)).round() as usize).max(1);
+                    let mut offset = 0usize;
+                    let mut time = 0.0f64;
+                    while offset < frames {
+                        let take = step.min(frames - offset);
+                        let end = time + take as f64 / f64::from(rate);
+                        push(&mut feeds, offset, take, end)?;
+                        offset += take;
+                        time = end;
+                        observations +=
+                            observe(&mut feeds, &mixes, time, &mut detections, &mut lanes);
+                        wait_for(&started, time, plan.pace, plan.speed);
                     }
                 }
             }
@@ -875,50 +1040,81 @@ pub mod replay {
             wall_seconds,
             observations,
             channels: reports,
+            mixes: mixes
+                .iter()
+                .map(|mix| MixReport {
+                    path: mix.path.display().to_string(),
+                    channel: mix.channel.id().to_string(),
+                    offset: mix.offset,
+                    gain: mix.gain,
+                    lane: mix.lane.clone(),
+                    seconds: mix.seconds(),
+                })
+                .collect(),
             detections,
             score,
         })
     }
 
+    /// One channel of a replay: the matcher and the audio it is fed.
+    struct Feed {
+        /// The channel the matcher listens on.
+        channel: Channel,
+        /// The matcher itself.
+        stream: Stream,
+        /// The audio this channel is fed: the downmix first, then the raw
+        /// channels.
+        views: Rc<WavViews>,
+    }
+
     /// Hand one slice of the recording to every channel.
-    fn push(
-        streams: &mut [(Channel, Stream)],
-        views: &[&[f32]],
-        offset: usize,
-        take: usize,
-        end: f64,
-    ) -> Result<()> {
-        let chunk: Vec<&[f32]> = views
-            .iter()
-            .map(|view| &view[offset..offset + take])
-            .collect();
-        for (_, stream) in streams.iter_mut() {
-            stream.push_views(&chunk, end)?;
+    fn push(feeds: &mut [Feed], offset: usize, take: usize, end: f64) -> Result<()> {
+        for feed in feeds.iter_mut() {
+            let views = feed.views.views();
+            let chunk: Vec<&[f32]> = views
+                .iter()
+                .map(|view| &view[offset..offset + take])
+                .collect();
+            feed.stream.push_views(&chunk, end)?;
         }
         Ok(())
     }
 
     /// Take what the matcher believes right now, on every channel.
+    ///
+    /// Returns how many channels were looked at: one observation per channel
+    /// and tick, whether or not the channel had something to say.
     fn observe(
-        streams: &mut [(Channel, Stream)],
+        feeds: &mut [Feed],
+        mixes: &[Mixed],
         time: f64,
         detections: &mut Vec<Detection>,
+        lanes: &mut LaneState,
     ) -> u64 {
         let mut count = 0;
-        for (channel, stream) in streams.iter_mut() {
-            let name = channel.id().to_string();
-            if let Some((audio_id, position)) = stream.locked(time) {
+        for feed in feeds.iter_mut() {
+            let name = feed.channel.id().to_string();
+            count += 1;
+            if let Some((audio_id, position)) = feed.stream.locked(time) {
+                let lane = lane_for(mixes, lanes, feed.channel, &audio_id, time);
+                // A recording that is heard for the first time while a mix is
+                // playing is the one the mix carried.
+                if let Some(mix) = mix_at(mixes, feed.channel, time) {
+                    if !lanes.seen(feed.channel, &audio_id) {
+                        lanes.note_mixed(feed.channel, &mix.lane, &audio_id);
+                    }
+                }
+                lanes.remember(feed.channel, &audio_id);
                 detections.push(Detection {
                     channel: name.clone(),
-                    lane: MAIN_LANE.to_string(),
+                    lane,
                     audio_id,
                     position,
                     time,
                     predicted: false,
                 });
-                count += 1;
             }
-            if let Some((audio_id, position)) = stream.partner_locked(time) {
+            if let Some((audio_id, position)) = feed.stream.partner_locked(time) {
                 detections.push(Detection {
                     channel: name.clone(),
                     lane: SECOND_LANE.to_string(),
@@ -927,26 +1123,151 @@ pub mod replay {
                     time,
                     predicted: false,
                 });
-                count += 1;
             }
             // A bridge answer is a guess, not a confirmation. It is reported
             // as a detection so the label file can say whether a guess may
             // count for an instance.
-            if let Some(caption) = stream.caption(time) {
+            if let Some(caption) = feed.stream.caption(time) {
                 if caption.predicted {
+                    let lane = lane_for(mixes, lanes, feed.channel, &caption.audio_id, time);
                     detections.push(Detection {
                         channel: name.clone(),
-                        lane: MAIN_LANE.to_string(),
+                        lane,
                         audio_id: caption.audio_id,
                         position: caption.cue.start,
                         time,
                         predicted: true,
                     });
-                    count += 1;
                 }
             }
         }
         count
+    }
+
+    /// The mix that is playing on a channel at a time.
+    pub fn mix_at(mixes: &[Mixed], channel: Channel, time: f64) -> Option<&Mixed> {
+        mixes
+            .iter()
+            .find(|mix| mix.channel == channel && mix.covers(time))
+    }
+
+    /// The lane a detection on a channel belongs to.
+    ///
+    /// A mixed-in recording is heard on the channel it was folded into, so
+    /// what the matcher reports while that recording plays belongs to the
+    /// lane of the mix.
+    pub fn lane_at(mixes: &[Mixed], channel: Channel, time: f64) -> String {
+        match mix_at(mixes, channel, time) {
+            Some(mix) => mix.lane.clone(),
+            None => MAIN_LANE.to_string(),
+        }
+    }
+
+    /// The lane a detection belongs to, mix and history taken into account.
+    ///
+    /// While a mix is playing, the channel is on the lane of the mix. The
+    /// matcher keeps reporting a line for a moment after it stopped, so a
+    /// recording a mix carried stays on the lane of the mix for as long as it
+    /// is reported.
+    fn lane_for(
+        mixes: &[Mixed],
+        lanes: &LaneState,
+        channel: Channel,
+        audio_id: &str,
+        time: f64,
+    ) -> String {
+        match mix_at(mixes, channel, time) {
+            Some(mix) => mix.lane.clone(),
+            None => lanes
+                .mixed_lane(channel, audio_id)
+                .unwrap_or(MAIN_LANE)
+                .to_string(),
+        }
+    }
+
+    /// What the matcher has reported so far, per channel.
+    ///
+    /// The ids that are heard for the first time while a mix is playing are
+    /// the ones the mix carried: they are kept with the lane of that mix, so
+    /// the reports that come after the mix ended are still judged on the lane
+    /// the recording was heard on.
+    #[derive(Default)]
+    struct LaneState {
+        /// The ids already reported on a channel.
+        seen: Vec<(Channel, Vec<String>)>,
+        /// The ids that were first heard while a mix was playing, with the
+        /// lane of that mix.
+        mixed: Vec<(Channel, String, Vec<String>)>,
+    }
+
+    impl LaneState {
+        /// Whether this recording was already reported on this channel.
+        fn seen(&self, channel: Channel, audio_id: &str) -> bool {
+            self.seen
+                .iter()
+                .find(|(other, _)| *other == channel)
+                .map(|(_, ids)| ids.iter().any(|id| id == audio_id))
+                .unwrap_or(false)
+        }
+
+        /// Remember that this recording was reported on this channel.
+        fn remember(&mut self, channel: Channel, audio_id: &str) {
+            let index = match self.seen.iter().position(|(other, _)| *other == channel) {
+                Some(index) => index,
+                None => {
+                    self.seen.push((channel, Vec::new()));
+                    self.seen.len() - 1
+                }
+            };
+            let (_, ids) = &mut self.seen[index];
+            if !ids.iter().any(|id| id == audio_id) {
+                ids.push(audio_id.to_string());
+            }
+        }
+
+        /// Remember that this recording was first heard while a mix was
+        /// playing on this channel.
+        fn note_mixed(&mut self, channel: Channel, lane: &str, audio_id: &str) {
+            let index = match self
+                .mixed
+                .iter()
+                .position(|(other, other_lane, _)| *other == channel && other_lane == lane)
+            {
+                Some(index) => index,
+                None => {
+                    self.mixed.push((channel, lane.to_string(), Vec::new()));
+                    self.mixed.len() - 1
+                }
+            };
+            let (_, _, ids) = &mut self.mixed[index];
+            if !ids.iter().any(|id| id == audio_id) {
+                ids.push(audio_id.to_string());
+            }
+        }
+
+        /// The lane a recording is heard on, when a mix carried it.
+        fn mixed_lane(&self, channel: Channel, audio_id: &str) -> Option<&str> {
+            self.mixed
+                .iter()
+                .find(|(other, _, ids)| *other == channel && ids.iter().any(|id| id == audio_id))
+                .map(|(_, lane, _)| lane.as_str())
+        }
+    }
+
+    /// Keep the wall clock in step with the audio clock in the live pace.
+    ///
+    /// The replay waits until the audio it has fed has really played: the
+    /// wall clock follows the recording, so a slow machine makes the replay
+    /// slower instead of making the matcher miss the line.
+    fn wait_for(started: &Instant, audio_time: f64, pace: Pace, speed: f64) {
+        if pace != Pace::Realtime || speed <= 0.0 {
+            return;
+        }
+        let target = audio_time / speed;
+        let elapsed = started.elapsed().as_secs_f64();
+        if target > elapsed {
+            std::thread::sleep(Duration::from_secs_f64(target - elapsed));
+        }
     }
 }
 
@@ -1389,10 +1710,14 @@ mod multi_tests {
 
 #[cfg(test)]
 mod replay_tests {
-    use super::replay::{replay, Plan};
+    use super::replay::{
+        channel_views, lane_at, replay as run, Mix, Mixed, Plan, DEFAULT_MIX_CHANNEL,
+        DEFAULT_MIX_LANE,
+    };
     use super::*;
-    use crate::builder::write_fixture;
-    use crate::wav::{write_pcm16_stereo, Wav};
+    use crate::builder::{synthesize, write_fixture};
+    use crate::radio::Channel;
+    use crate::wav::{write_pcm16, write_pcm16_stereo, Wav, WavViews};
     use std::path::{Path, PathBuf};
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1424,7 +1749,7 @@ mod replay_tests {
         write_fixture(&dir, 2, 2.0).unwrap();
         let labels = fixture_labels(&dir);
         assert_eq!(labels.instances.len(), 2);
-        let report = replay(
+        let report = run(
             &dir,
             "zh-Hans",
             &dir.join("fixture.wav"),
@@ -1433,6 +1758,7 @@ mod replay_tests {
                 pace: Pace::Offline,
                 interval: Some(0.25),
                 speed: 1.0,
+                mix: Vec::new(),
             },
         )
         .unwrap();
@@ -1456,7 +1782,7 @@ mod replay_tests {
         let dir = scratch("push");
         write_fixture(&dir, 2, 2.0).unwrap();
         let labels = fixture_labels(&dir);
-        let report = replay(
+        let report = run(
             &dir,
             "zh-Hans",
             &dir.join("fixture.wav"),
@@ -1465,6 +1791,7 @@ mod replay_tests {
                 pace: Pace::Offline,
                 interval: None,
                 speed: 1.0,
+                mix: Vec::new(),
             },
         )
         .unwrap();
@@ -1482,7 +1809,7 @@ mod replay_tests {
         write_fixture(&dir, 2, 2.0).unwrap();
         let stereo = stereo_copy(&dir);
         let labels = fixture_labels(&dir);
-        let report = replay(
+        let report = run(
             &dir,
             "zh-Hans",
             &stereo,
@@ -1491,6 +1818,7 @@ mod replay_tests {
                 pace: Pace::Offline,
                 interval: Some(0.25),
                 speed: 1.0,
+                mix: Vec::new(),
             },
         )
         .unwrap();
@@ -1505,7 +1833,7 @@ mod replay_tests {
         let dir = scratch("live");
         write_fixture(&dir, 2, 2.0).unwrap();
         let labels = fixture_labels(&dir);
-        let report = replay(
+        let report = run(
             &dir,
             "zh-Hans",
             &dir.join("fixture.wav"),
@@ -1514,11 +1842,383 @@ mod replay_tests {
                 pace: Pace::Realtime,
                 interval: Some(0.25),
                 speed: 0.0,
+                mix: Vec::new(),
             },
         )
         .unwrap();
         assert_eq!(report.pace, Pace::Realtime);
         assert_eq!(report.score.matched, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Views of `frames` frames that all carry the same sample.
+    fn flat_views(rate: u32, frames: usize, value: f32) -> WavViews {
+        WavViews {
+            rate,
+            frames,
+            channels: vec![vec![value; frames]],
+            mid: vec![value; frames],
+        }
+    }
+
+    /// A mixed recording that plays on the police line.
+    fn mixed_line(offset: f64, seconds: f64) -> Mixed {
+        Mixed {
+            path: PathBuf::from("other.wav"),
+            channel: Channel::Police,
+            offset,
+            gain: 1.0,
+            lane: DEFAULT_MIX_LANE.into(),
+            views: flat_views(8_000, (seconds * 8_000.0) as usize, 0.5),
+        }
+    }
+    /// A labelled instance on a lane.
+    fn truth(lane: &str, audio_id: &str, start: f64, end: f64) -> Truth {
+        Truth {
+            channel: "radio".into(),
+            lane: lane.into(),
+            audio_id: audio_id.into(),
+            occurrence: 1,
+            start,
+            end,
+            reference: 0.0,
+            aliases: Vec::new(),
+            allow_prediction: true,
+            negative: false,
+        }
+    }
+
+    /// The raw samples of one of the fixture's lines, written on their own.
+    ///
+    /// The samples are the ones the fixture was built from, so the matcher
+    /// knows the recording.
+    fn line_wav(dir: &Path, count: usize, seconds: f64, index: usize) -> PathBuf {
+        let (_, recordings, _) = synthesize(count, seconds, 44_100);
+        let path = dir.join(format!("line-{index}.wav"));
+        write_pcm16(&path, 44_100, &recordings[index].samples).unwrap();
+        path
+    }
+
+    /// A silent recording, so the only sound on the channel is the mix.
+    fn silence(dir: &Path, seconds: f64) -> PathBuf {
+        let path = dir.join("silence.wav");
+        let frames = (seconds * 48_000.0).round() as usize;
+        write_pcm16(&path, 48_000, &vec![0.0; frames]).unwrap();
+        path
+    }
+
+    /// A label file with the same recording on both lanes of one channel.
+    fn two_lane_labels() -> MultiLabels {
+        MultiLabels::read(
+            r#"{
+                "coverage": "full",
+                "instances": [
+                    {"channel": "radio", "lane": "main", "audio_id": "fixture-00",
+                     "start": 0.0, "end": 2.2, "reference": 0.0},
+                    {"channel": "radio", "lane": "second", "audio_id": "fixture-00",
+                     "start": 0.0, "end": 2.2, "reference": 0.0}
+                ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_mix_without_a_channel_is_folded_into_the_police_line() {
+        assert_eq!(DEFAULT_MIX_CHANNEL, "police");
+        assert_eq!(DEFAULT_MIX_LANE, SECOND_LANE);
+        let mix = Mix {
+            path: PathBuf::from("other.wav"),
+            offset: 0.0,
+            gain: 1.0,
+            channel: None,
+            lane: None,
+        };
+        assert_eq!(mix.channel().unwrap(), Channel::Police);
+        assert_eq!(mix.lane(), DEFAULT_MIX_LANE);
+        // A named channel is used as it is.
+        let mix = Mix {
+            channel: Some("npc".into()),
+            ..mix
+        };
+        assert_eq!(mix.channel().unwrap(), Channel::Npc);
+        // An unknown channel is refused.
+        let mix = Mix {
+            channel: Some("tv".into()),
+            ..mix
+        };
+        assert!(mix.channel().is_err());
+    }
+
+    #[test]
+    fn a_mixed_recording_is_folded_into_the_channel_it_names() {
+        // One second of recording at eight thousand samples a second.
+        let base = flat_views(8_000, 8_000, 1.0);
+        let audio = channel_views(&base, &[mixed_line(0.25, 0.25)]);
+        let police = audio
+            .iter()
+            .find(|(channel, _)| *channel == Channel::Police)
+            .unwrap();
+        let radio = audio
+            .iter()
+            .find(|(channel, _)| *channel == Channel::Radio)
+            .unwrap();
+        // The mixed recording starts a quarter of a second in: two thousand
+        // frames of eight thousand samples a second, and runs a quarter of a
+        // second.
+        assert_eq!(police.1.mid[0], 1.0);
+        assert_eq!(police.1.mid[1_999], 1.0);
+        assert_eq!(police.1.mid[2_000], 1.5);
+        assert_eq!(police.1.mid[3_999], 1.5);
+        assert_eq!(police.1.mid[4_000], 1.0);
+        // The other channels keep the recording as it is.
+        assert_eq!(radio.1.mid, base.mid);
+        assert_eq!(radio.1.frames, base.frames);
+    }
+
+    #[test]
+    fn a_mixed_recording_is_heard_on_its_own_lane_while_it_plays() {
+        let mixes = [mixed_line(1.0, 1.0)];
+        // While the mixed recording plays, what is heard on that channel is
+        // the second lane.
+        assert_eq!(lane_at(&mixes, Channel::Police, 1.0), DEFAULT_MIX_LANE);
+        assert_eq!(lane_at(&mixes, Channel::Police, 1.99), DEFAULT_MIX_LANE);
+        // Before and after it, the channel is back to its own recording.
+        assert_eq!(lane_at(&mixes, Channel::Police, 0.99), MAIN_LANE);
+        assert_eq!(lane_at(&mixes, Channel::Police, 2.0), MAIN_LANE);
+        // Another channel is not touched by the mix.
+        assert_eq!(lane_at(&mixes, Channel::Radio, 1.5), MAIN_LANE);
+    }
+
+    #[test]
+    fn a_detection_does_not_satisfy_an_instance_of_another_lane() {
+        let instances = vec![truth("main", "a", 0.0, 2.0), truth("second", "b", 0.0, 2.0)];
+        // An answer on the main lane naming the recording of the second lane.
+        let detection = Detection::new("radio", "main", "b", 1.0, 1.0);
+        let score = score_truths(&instances, &[detection], Coverage::Full);
+        // The second-lane instance stays missed: the answer belongs to the
+        // other lane.
+        assert!(!score.instances[1].matched);
+        assert_eq!(score.matched, 0);
+        assert_eq!(score.missed, 2);
+        // It is judged against the instance on its own lane, where the name
+        // is wrong.
+        assert_eq!(score.correct, 0);
+        assert_eq!(score.wrong_id, 1);
+        // The other way round: a second-lane answer naming the recording of
+        // the main lane leaves the main instance missed.
+        let detection = Detection::new("radio", "second", "a", 1.0, 1.0);
+        let score = score_truths(&instances, &[detection], Coverage::Full);
+        assert!(!score.instances[0].matched);
+        assert_eq!(score.matched, 0);
+        assert_eq!(score.missed, 2);
+        assert_eq!(score.wrong_id, 1);
+    }
+
+    #[test]
+    fn one_detection_satisfies_one_instance_at_most() {
+        let instances = vec![truth("main", "a", 0.0, 2.0), truth("main", "a", 0.5, 2.5)];
+        let detection = Detection::new("radio", "main", "a", 1.0, 1.0);
+        let score = score_truths(&instances, &[detection], Coverage::Full);
+        // The answer fits both instances, but it only ever satisfies one.
+        assert_eq!(score.correct, 1);
+        assert_eq!(score.matched, 1);
+        assert_eq!(score.missed, 1);
+        assert!(score.instances[0].matched);
+        assert!(!score.instances[1].matched);
+    }
+
+    #[test]
+    fn the_same_recording_twice_is_matched_by_its_own_occurrence() {
+        let mut first = truth("main", "a", 0.0, 2.0);
+        first.occurrence = 1;
+        let mut second = truth("main", "a", 4.0, 6.0);
+        second.occurrence = 2;
+        let detections = vec![
+            Detection::new("radio", "main", "a", 1.0, 1.0),
+            Detection::new("radio", "main", "a", 1.0, 5.0),
+        ];
+        let score = score_truths(&[first, second], &detections, Coverage::Full);
+        assert_eq!(score.matched, 2);
+        assert_eq!(score.missed, 0);
+        assert_eq!(score.instances[0].occurrence, 1);
+        assert_eq!(score.instances[1].occurrence, 2);
+        assert_eq!(score.instances[0].matched_at, Some(1.0));
+        assert_eq!(score.instances[1].matched_at, Some(5.0));
+    }
+
+    #[test]
+    fn a_mixed_recording_is_heard_on_the_second_lane_of_its_channel() {
+        let dir = scratch("mix");
+        write_fixture(&dir, 1, 2.0).unwrap();
+        let line = line_wav(&dir, 1, 2.0, 0);
+        let recording = silence(&dir, 2.5);
+        let labels = two_lane_labels();
+        let report = run(
+            &dir,
+            "zh-Hans",
+            &recording,
+            &labels,
+            Plan {
+                pace: Pace::Offline,
+                interval: Some(0.25),
+                speed: 1.0,
+                mix: vec![Mix {
+                    path: line,
+                    offset: 0.0,
+                    gain: 1.0,
+                    channel: Some("radio".into()),
+                    lane: None,
+                }],
+            },
+        )
+        .unwrap();
+        // The mix is reported back with the channel and the lane it was put on.
+        assert_eq!(report.mixes.len(), 1);
+        assert_eq!(report.mixes[0].channel, "radio");
+        assert_eq!(report.mixes[0].lane, DEFAULT_MIX_LANE);
+        assert_eq!(report.mixes[0].offset, 0.0);
+        assert_eq!(report.mixes[0].gain, 1.0);
+        assert!((report.mixes[0].seconds - 2.0).abs() < 0.05, "{report:?}");
+        // The channel was opened and heard.
+        assert!(report
+            .channels
+            .iter()
+            .any(|channel| channel.channel == "radio" && channel.opened));
+        assert!(report.observations > 0);
+        // The line that was mixed in is heard, on the second lane.
+        let heard: Vec<&Detection> = report
+            .detections
+            .iter()
+            .filter(|detection| detection.audio_id == "fixture-00")
+            .collect();
+        assert!(!heard.is_empty(), "detections: {:?}", report.detections);
+        assert!(
+            heard
+                .iter()
+                .all(|detection| detection.lane == DEFAULT_MIX_LANE),
+            "detections: {:?}",
+            report.detections
+        );
+        // The answer belongs to the second lane only: the main-lane instance
+        // of the very same recording stays missed.
+        assert_eq!(report.score.truths, 2);
+        assert_eq!(report.score.matched, 1);
+        assert_eq!(report.score.missed, 1);
+        assert!(report.score.instances[1].matched);
+        assert!(!report.score.instances[0].matched);
+        assert_eq!(report.score.detections, report.detections.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mixed_recording_is_folded_in_whatever_the_pace_is() {
+        let dir = scratch("mix-push");
+        write_fixture(&dir, 1, 2.0).unwrap();
+        let line = line_wav(&dir, 1, 2.0, 0);
+        let recording = silence(&dir, 2.5);
+        let labels = two_lane_labels();
+        let report = run(
+            &dir,
+            "zh-Hans",
+            &recording,
+            &labels,
+            Plan {
+                pace: Pace::Offline,
+                interval: None,
+                speed: 1.0,
+                mix: vec![Mix {
+                    path: line,
+                    offset: 0.0,
+                    gain: 1.0,
+                    channel: Some("radio".into()),
+                    lane: None,
+                }],
+            },
+        )
+        .unwrap();
+        // The whole segment is handed over in one push: the mix is still
+        // folded in and the matcher still hears the line.
+        assert_eq!(report.mixes.len(), 1);
+        assert!(report.observations > 0);
+        assert!(
+            !report.detections.is_empty(),
+            "detections: {:?}",
+            report.detections
+        );
+        assert_eq!(report.score.detections, report.detections.len() as u64);
+        assert_eq!(report.score.truths, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_replay_with_a_mix_keeps_the_wall_clock_with_the_audio() {
+        let dir = scratch("live-mix");
+        write_fixture(&dir, 1, 0.3).unwrap();
+        let line = line_wav(&dir, 1, 0.3, 0);
+        let recording = silence(&dir, 0.3);
+        let labels = MultiLabels::read(r#"{"instances":[]}"#).unwrap();
+        let plan = |speed| Plan {
+            pace: Pace::Realtime,
+            interval: Some(0.25),
+            speed,
+            mix: vec![Mix {
+                path: line.clone(),
+                offset: 0.0,
+                gain: 1.0,
+                channel: Some("radio".into()),
+                lane: None,
+            }],
+        };
+        let live = run(&dir, "zh-Hans", &recording, &labels, plan(1.0)).unwrap();
+        assert_eq!(live.pace, Pace::Realtime);
+        assert_eq!(live.mixes.len(), 1);
+        assert_eq!(live.mixes[0].lane, DEFAULT_MIX_LANE);
+        assert_eq!(live.mixes[0].channel, "radio");
+        assert!(live.observations > 0);
+        assert!((live.audio_seconds - 0.3).abs() < 0.01, "{live:?}");
+        // The wall clock followed the audio clock: the replay did not finish
+        // before the recording had played.
+        assert!(
+            live.wall_seconds >= live.audio_seconds * 0.5,
+            "wall {} for {} seconds of audio",
+            live.wall_seconds,
+            live.audio_seconds
+        );
+        // A faster pace does not wait for the whole recording.
+        let fast = run(&dir, "zh-Hans", &recording, &labels, plan(4.0)).unwrap();
+        assert!(
+            fast.wall_seconds >= live.audio_seconds / 4.0 * 0.5,
+            "wall {} for {} seconds of audio",
+            fast.wall_seconds,
+            live.audio_seconds
+        );
+        assert!(
+            fast.wall_seconds < live.audio_seconds,
+            "wall {} for {} seconds of audio",
+            fast.wall_seconds,
+            live.audio_seconds
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replay_without_any_resource_reports_the_channels_it_could_not_open() {
+        let dir = scratch("empty");
+        let recording = silence(&dir, 1.0);
+        let labels = MultiLabels::read(r#"{"instances":[]}"#).unwrap();
+        let report = run(&dir, "zh-Hans", &recording, &labels, Plan::default()).unwrap();
+        // Nothing could be played, but the report says which channel failed
+        // and why, instead of falling over.
+        assert_eq!(report.observations, 0);
+        assert!(report.detections.is_empty());
+        assert_eq!(report.channels.len(), 4);
+        assert!(report.channels.iter().all(|channel| !channel.opened));
+        assert!(report
+            .channels
+            .iter()
+            .all(|channel| channel.error.is_some()));
+        assert_eq!(report.score.detections, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

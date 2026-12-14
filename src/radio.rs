@@ -294,6 +294,16 @@ pub struct Radio {
     npc_challenge_at: Option<f64>,
     /// 上一次在警频主路确认后做残差提名（第二人）的时刻。
     residual_at: Option<f64>,
+    /// 残差后台线程（仅警频）：主线程只把有界快照交出去，不等它算完。
+    residual: Option<ResidualWorker>,
+    /// 音频段身份：每次 `reset()` 自增。上一段的残差结果不许跨段生效。
+    residual_epoch: u64,
+    /// 这一窗的窗口身份：每进一次 `analyze` 自增。
+    window_id: u64,
+    /// 最近一次交残差任务的窗口身份：同一窗口只请求一次。
+    residual_window: Option<u64>,
+    /// 这一窗当前在查的视图下标（残差任务带上的视图身份）。
+    view_probe: usize,
     /// 路人未锁定时，上一次整库查询里「票够但覆盖不足」的最佳候选。接下来的
     /// 125ms 额外探测只拿它做参考峰复核，不再整库重扫（上游 `StartupProvider`
     /// 的独立线程在这里用「独立线程 + 便宜复核」达到同样效果）。
@@ -487,6 +497,15 @@ const RESIDUAL_SECONDS: f64 = 1.0;
 fn residual_window_open(last: Option<f64>, time: f64) -> bool {
     last.is_none_or(|at| time < at || time - at >= RESIDUAL_SECONDS)
 }
+
+/// 残差后台任务的一次预算：到点就从检索循环里退出来（循环里有检查点）。
+const RESIDUAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+/// 后台回来的残差提名最多还能等多久（按请求时刻算）。
+const RESIDUAL_RESULT_TTL: f64 = 1.5;
+/// 主路实例核对的位置容差（秒）。
+const RESIDUAL_ALIGN_SECONDS: f64 = 0.3;
+/// 残差倒排的票数门槛。
+const RESIDUAL_VOTES: usize = 6;
 
 /// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」）。
 ///
@@ -952,6 +971,18 @@ struct WindowDiagnostics {
     residual_verified: u64,
     residual_rejected: u64,
     residual_published: u64,
+    /// 残差后台化（A05）的调度计数：真的试过、同窗重复抑制、最小间隔节流、
+    /// 入队、过期作废。
+    residual_attempted: u64,
+    residual_suppressed: u64,
+    residual_throttled: u64,
+    residual_queued: u64,
+    residual_expired: u64,
+    /// 最近一次残差被拒的原因：到底是哪一道门没过。
+    residual_sample: Option<String>,
+    /// 主线程取参考波形（Arc 快照）的耗时，微秒。
+    residual_ref_micros_last: u64,
+    residual_ref_micros_max: u64,
     /// 因为各视图长度不一致而退化为只用 mid 的包数（缺测，不能算 L/R）。
     view_missing: u64,
 }
@@ -987,7 +1018,7 @@ impl WindowDiagnostics {
         );
         if channel == Channel::Police {
             let police = format!(
-                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} props {} confirmed {} continued {} used {} hits {} residual req {} nom {} ver {} rej {} pub {}",
+                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} props {} confirmed {} continued {} used {} hits {} residual req {} nom {} ver {} rej {} pub {} att {} sup {} thr {} que {} exp {} ref_ms last {} max {}",
                 self.below_verify,
                 self.verify_failed,
                 self.spectral_failed,
@@ -1003,7 +1034,14 @@ impl WindowDiagnostics {
                 self.residual_nominated,
                 self.residual_verified,
                 self.residual_rejected,
-                self.residual_published
+                self.residual_published,
+                self.residual_attempted,
+                self.residual_suppressed,
+                self.residual_throttled,
+                self.residual_queued,
+                self.residual_expired,
+                self.residual_ref_micros_last / 1000,
+                self.residual_ref_micros_max / 1000
             );
             let police = match &self.confirm_sample {
                 Some(sample) => format!("{police} last confirm {sample}"),
@@ -1011,6 +1049,10 @@ impl WindowDiagnostics {
             };
             let police = match &self.sequence_sample {
                 Some(sample) => format!("{police} last seq {sample}"),
+                None => police,
+            };
+            let police = match &self.residual_sample {
+                Some(sample) => format!("{police} last residual {sample}"),
                 None => police,
             };
             return match &self.sample {
@@ -1076,6 +1118,14 @@ impl WindowDiagnostics {
             residual_verified: delta(self.residual_verified, previous.residual_verified),
             residual_rejected: delta(self.residual_rejected, previous.residual_rejected),
             residual_published: delta(self.residual_published, previous.residual_published),
+            residual_attempted: delta(self.residual_attempted, previous.residual_attempted),
+            residual_suppressed: delta(self.residual_suppressed, previous.residual_suppressed),
+            residual_throttled: delta(self.residual_throttled, previous.residual_throttled),
+            residual_queued: delta(self.residual_queued, previous.residual_queued),
+            residual_expired: delta(self.residual_expired, previous.residual_expired),
+            residual_sample: self.residual_sample.clone(),
+            residual_ref_micros_last: self.residual_ref_micros_last,
+            residual_ref_micros_max: self.residual_ref_micros_max,
             view_missing: delta(self.view_missing, previous.view_missing),
             top_track: self.top_track,
             sample: self.sample.clone(),
@@ -1132,6 +1182,20 @@ impl WindowDiagnostics {
         self.residual_verified += other.residual_verified;
         self.residual_rejected += other.residual_rejected;
         self.residual_published += other.residual_published;
+        self.residual_attempted += other.residual_attempted;
+        self.residual_suppressed += other.residual_suppressed;
+        self.residual_throttled += other.residual_throttled;
+        self.residual_queued += other.residual_queued;
+        self.residual_expired += other.residual_expired;
+        if other.residual_sample.is_some() {
+            self.residual_sample = other.residual_sample.clone();
+        }
+        self.residual_ref_micros_max = self
+            .residual_ref_micros_max
+            .max(other.residual_ref_micros_max);
+        if other.residual_ref_micros_last > 0 {
+            self.residual_ref_micros_last = other.residual_ref_micros_last;
+        }
         self.view_missing += other.view_missing;
         if other.top_votes > self.top_votes {
             self.top_votes = other.top_votes;
@@ -1662,6 +1726,11 @@ impl Radio {
         } else {
             None
         };
+        let residual = if discover && channel == Channel::Police {
+            Some(ResidualWorker::spawn(root, language, channel)?)
+        } else {
+            None
+        };
         Ok(Self {
             library,
             analyzer: Analyzer::new(),
@@ -1699,6 +1768,11 @@ impl Radio {
             startup_probe: false,
             npc_challenge_at: None,
             residual_at: None,
+            residual,
+            residual_epoch: 0,
+            window_id: 0,
+            residual_window: None,
+            view_probe: 0,
             partner: None,
             partner_cached: None,
             lane_proposal: None,
@@ -1943,6 +2017,7 @@ impl Radio {
     }
 
     fn analyze(&mut self, views: &[&[f32]], rate: u32, time: f64) -> Result<()> {
+        self.window_id = self.window_id.wrapping_add(1);
         // 上一窗的峰不能拿来解释这一窗。查询若没命中，就当这一窗测不出来。
         self.media_pairs.clear();
         self.media_queried = 0;
@@ -2039,6 +2114,7 @@ impl Radio {
                 }
             }
         }
+        self.view_probe = input_index;
         let matched = if self.channel == Channel::Music {
             let tail = (1.5 * f64::from(config.rate)).round() as usize;
             let quick = if samples.len() > tail {
@@ -2095,6 +2171,7 @@ impl Radio {
             let mut tried: Vec<usize> = vec![input_index];
             if let Some((index, _)) = hint {
                 let side_samples = shared_resample(views[index], rate, fingerprint_rate);
+                self.view_probe = index;
                 let side_hit = self.probe_channel(&side_samples, time, false)?.found();
                 tried.push(index);
                 if side_hit.is_some() && self.last_votes >= min_votes {
@@ -2114,6 +2191,7 @@ impl Radio {
                 self.view_hint = None;
                 for index in remaining_views(views.len(), input_index, &tried) {
                     let side_samples = shared_resample(views[index], rate, fingerprint_rate);
+                    self.view_probe = index;
                     let side_hit = self.probe_channel(&side_samples, time, false)?.found();
                     let hit = ViewHit::from_view(
                         index,
@@ -2175,6 +2253,7 @@ impl Radio {
         if chosen_view != input_index {
             samples = shared_resample(views[chosen_view], rate, config.rate);
         }
+        self.view_probe = chosen_view;
         if matched.is_none() && self.channel == Channel::Npc {
             // 先在候选集里做一次真实匹配（上游 context 模式）；认不出来才退回
             // 按目录文本预测一句（bridge）。`precision` 模式只保留前者：它要用
@@ -3202,6 +3281,350 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
     }
 }
 
+/// 残差后台任务（A05）：主线程交出的有界不可变快照。
+///
+/// 只带数据和身份（段 `epoch`、窗口 `window`、视图 `view`、主路实例
+/// `main_track`/`main_position`），不跨线程共享 `Radio`/`Status`/`Overlay`。
+/// 后台只回提名与耗时诊断，不改任何已发布状态。
+struct ResidualTask {
+    epoch: u64,
+    window: u64,
+    view: usize,
+    time: f64,
+    capture_start: f64,
+    capture_end: f64,
+    main: Match,
+    main_track: i64,
+    main_position: f64,
+    main_variant: i64,
+    main_id: String,
+    samples: Vec<f32>,
+    reference: Arc<[f32]>,
+    query_first: usize,
+    length: usize,
+    rate: f64,
+    density: f64,
+    deadline: std::time::Instant,
+    priority: u8,
+}
+
+/// 后台只回提名与耗时诊断。
+struct ResidualOutcome {
+    epoch: u64,
+    window: u64,
+    view: usize,
+    time: f64,
+    main_track: i64,
+    main_position: f64,
+    capture_start: f64,
+    capture_end: f64,
+    priority: u8,
+    candidate: Option<Match>,
+    reason: &'static str,
+    hashes: usize,
+    micros: u64,
+}
+
+#[derive(Default)]
+struct ResidualState {
+    job: Option<ResidualTask>,
+    result: Option<ResidualOutcome>,
+    generation: u64,
+    stop: bool,
+    submitted: usize,
+    replaced: usize,
+    superseded: usize,
+    searched: usize,
+    stale: usize,
+    micros_last: u64,
+    micros_max: u64,
+}
+
+/// 残差任务的有界邮箱：1 在途（worker 手里）+ 1 最新待处理（job 槽）。
+struct ResidualMailbox {
+    state: Mutex<ResidualState>,
+    wake: Condvar,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl ResidualMailbox {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ResidualState::default()),
+            wake: Condvar::new(),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn submit(&self, task: ResidualTask) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.stop {
+            return false;
+        }
+        if state.job.is_some() {
+            state.replaced += 1;
+        }
+        state.job = Some(task);
+        state.submitted += 1;
+        self.wake.notify_one();
+        true
+    }
+
+    fn wait(&self) -> Option<ResidualTask> {
+        let mut state = self.state.lock().unwrap();
+        while state.job.is_none() && !state.stop {
+            state = self.wake.wait(state).unwrap();
+        }
+        if state.stop {
+            return None;
+        }
+        state.job.take()
+    }
+
+    fn publish(&self, outcome: ResidualOutcome) {
+        let mut state = self.state.lock().unwrap();
+        if state.generation != outcome.epoch {
+            state.stale += 1;
+            return;
+        }
+        state.searched += 1;
+        state.micros_last = outcome.micros;
+        state.micros_max = state.micros_max.max(outcome.micros);
+        if state.result.is_some() {
+            state.superseded += 1;
+        }
+        state.result = Some(outcome);
+    }
+
+    fn take_result(&self) -> Option<ResidualOutcome> {
+        self.state.lock().unwrap().result.take()
+    }
+
+    fn reset(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.generation = generation;
+        state.job = None;
+        state.result = None;
+        self.generation
+            .store(generation, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stop = true;
+        self.wake.notify_all();
+    }
+}
+
+struct ResidualWorker {
+    mailbox: Arc<ResidualMailbox>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ResidualWorker {
+    fn spawn(root: &Path, language: &str, channel: Channel) -> Result<Self> {
+        let root = root.to_path_buf();
+        let language = language.to_string();
+        let mailbox = Arc::new(ResidualMailbox::new());
+        let worker = Arc::clone(&mailbox);
+        let (started, started_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("HearClear police residual".into())
+            .spawn(move || {
+                let searcher = match Radio::open_searcher(&root, &language, channel) {
+                    Ok(radio) => radio,
+                    Err(error) => {
+                        let _ = started.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                let _ = started.send(Ok(()));
+                residual_loop(searcher, worker);
+            })
+            .map_err(|error| format!("police residual thread did not start: {error}"))?;
+        match started_rx.recv_timeout(DISCOVERY_START) {
+            Ok(Ok(())) => Ok(Self {
+                mailbox,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error.into())
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("police residual thread did not open the library".into())
+            }
+        }
+    }
+}
+
+impl Drop for ResidualWorker {
+    fn drop(&mut self) {
+        self.mailbox.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn residual_loop(mut searcher: Radio, mailbox: Arc<ResidualMailbox>) {
+    while let Some(task) = mailbox.wait() {
+        let started = std::time::Instant::now();
+        let mut outcome = residual_search(&mut searcher, &task, &mailbox);
+        outcome.micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        mailbox.publish(outcome);
+    }
+}
+
+/// 后台：把主路参考从查询里最小二乘减掉，对残差再提一次指纹，走倒排提一名
+/// 候选。只提名，不做声学确认（那是主线程 `directed` 的事）。
+///
+/// 循环里有两道检查点：段换过（`generation` 变了）就作废，超过 `deadline`
+/// 就停——用 `Instant::now()` 对照任务自带的截止时间，不是事后看 elapsed。
+fn residual_search(
+    searcher: &mut Radio,
+    task: &ResidualTask,
+    mailbox: &ResidualMailbox,
+) -> ResidualOutcome {
+    let outcome = |candidate: Option<Match>, reason: &'static str, hashes: usize| ResidualOutcome {
+        epoch: task.epoch,
+        window: task.window,
+        view: task.view,
+        time: task.time,
+        main_track: task.main_track,
+        main_position: task.main_position,
+        capture_start: task.capture_start,
+        capture_end: task.capture_end,
+        priority: task.priority,
+        candidate,
+        reason,
+        hashes,
+        micros: 0,
+    };
+    if std::time::Instant::now() >= task.deadline {
+        return outcome(None, "deadline", 0);
+    }
+    let query = police_waveform::filter(&task.samples);
+    let query_duration = query.len() as f64 / task.rate;
+    if task.length == 0 || task.query_first + task.length > query.len() {
+        return outcome(None, "range", 0);
+    }
+    let reference = task.reference.as_ref();
+    let power: f64 = reference
+        .iter()
+        .map(|x| f64::from(*x) * f64::from(*x))
+        .sum();
+    if power < 1e-8 {
+        return outcome(None, "power", 0);
+    }
+    let present = &query[task.query_first..task.query_first + task.length];
+    let dot: f64 = present
+        .iter()
+        .zip(reference)
+        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+        .sum();
+    let mixed_power: f64 = present.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
+    if dot.abs() / (power * mixed_power).max(1e-20).sqrt() < 0.3 {
+        return outcome(None, "corr", 0);
+    }
+    let gain = dot / power;
+    let mut residual = query.clone();
+    for (index, sample) in reference.iter().enumerate() {
+        residual[task.query_first + index] -= (gain * f64::from(*sample)) as f32;
+    }
+    let residual_energy: f64 = residual.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
+    let query_energy: f64 = query.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
+    if residual_energy < 0.03 * query_energy {
+        return outcome(None, "energy", 0);
+    }
+    if std::time::Instant::now() >= task.deadline {
+        return outcome(None, "deadline", 0);
+    }
+    let mut union: HashSet<(i32, u32)> = searcher
+        .analyzer
+        .hashes(&residual, task.density)
+        .into_iter()
+        .collect();
+    if residual.len() > crate::fingerprint::HOP {
+        union.extend(
+            searcher
+                .analyzer
+                .hashes(&residual[crate::fingerprint::HOP / 2..], task.density),
+        );
+    }
+    let hashes: Vec<(i32, u32)> = union.into_iter().collect();
+    if hashes.is_empty() {
+        return outcome(None, "hash", 0);
+    }
+    let mut tally: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut postings = Vec::new();
+    for (index, (frame, hash)) in hashes.iter().enumerate() {
+        if index % 16 == 0
+            && (mailbox
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != task.epoch
+                || std::time::Instant::now() >= task.deadline)
+        {
+            return outcome(None, "deadline", hashes.len());
+        }
+        postings.clear();
+        if searcher.library.postings(*hash, &mut postings).is_err() {
+            continue;
+        }
+        for &(track, offset) in &postings {
+            if track == task.main.track {
+                continue;
+            }
+            *tally
+                .entry((track, offset - i64::from(*frame)))
+                .or_insert(0) += 1;
+        }
+    }
+    let mut per_track: HashMap<i64, (usize, i64)> = HashMap::new();
+    for ((track, shift), votes) in tally {
+        let entry = per_track.entry(track).or_insert((0, shift));
+        if votes > entry.0 {
+            *entry = (votes, shift);
+        }
+    }
+    let frame_seconds = HOP as f64 / task.rate;
+    let mut best: Option<(i64, usize, i64)> = None;
+    for (track, (votes, shift)) in per_track {
+        if votes < RESIDUAL_VOTES {
+            continue;
+        }
+        if variant_of(&searcher.library, track) == task.main_variant {
+            continue;
+        }
+        let Some(info) = searcher.library.tracks.get(&track) else {
+            continue;
+        };
+        if info.id == task.main_id {
+            continue;
+        }
+        if best.map_or(true, |(_, top, _)| votes > top) {
+            best = Some((track, votes, shift));
+        }
+    }
+    let Some((track, _, shift)) = best else {
+        return outcome(None, "votes", hashes.len());
+    };
+    outcome(
+        Some(Match {
+            track,
+            position: (shift as f64 * frame_seconds + query_duration).max(0.0),
+            observed_at: task.time,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        }),
+        "ok",
+        hashes.len(),
+    )
+}
+
 /// 换台/换曲前，新候选要拿出旧录音解释不了的近期证据。
 fn switch_needs_distinct_evidence(channel: Channel) -> bool {
     matches!(channel, Channel::Music | Channel::Radio | Channel::Npc)
@@ -4019,12 +4442,11 @@ impl Radio {
         Ok(())
     }
 
-    /// 主路确认后第二路还空着：做一次残差提名，定向声学确认，再走和真实第二路
-    /// 相同的联合检查与收纳。失败只记账，不动主路。
+    /// 主路确认后第二路还空着：先把上一窗后台交回的残差提名拿来，在原始 PCM 上
+    /// 重新做独立声学确认；再把这一窗的残差提名交给后台。
     fn residual_partner(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
         if self.channel != Channel::Police
             || self.partner.is_some()
-            || self.lane_proposal.is_some()
             || self.library.config.rate as usize != police_waveform::RATE
             || !self
                 .police
@@ -4033,13 +4455,48 @@ impl Radio {
         {
             return Ok(());
         }
-        if !residual_window_open(self.residual_at, time) {
+        self.diag.residual_attempted += 1;
+        self.take_residual(samples, time, main)?;
+        if self.lane_proposal.is_some() {
             return Ok(());
         }
-        self.residual_at = Some(time);
-        self.diag.residual_requested += 1;
-        let Some(seed) = self.police_residual_nominate(main, samples, time) else {
+        self.request_residual(samples, time, main)?;
+        Ok(())
+    }
+
+    /// 上一窗请求的残差提名回来了：先核对段/窗口/主路实例，再在原始 PCM 上走
+    /// `directed` 的定向声学确认，过了才交 `check_partner_confirmed` 登记。
+    /// 残差票数只用于提名——不能凭它直接确认警情。
+    fn take_residual(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
+        let Some(outcome) = self
+            .residual
+            .as_ref()
+            .and_then(|worker| worker.mailbox.take_result())
+        else {
+            return Ok(());
+        };
+        let aligned = outcome.main_position + (time - outcome.time);
+        if outcome.epoch != self.residual_epoch
+            || self.residual_window != Some(outcome.window)
+            || time - outcome.time > RESIDUAL_RESULT_TTL
+            || outcome.main_track != main.track
+            || (aligned - main.position_at(time)).abs() > RESIDUAL_ALIGN_SECONDS
+        {
+            self.diag.residual_expired += 1;
+            return Ok(());
+        }
+        let Some(seed) = outcome.candidate else {
             self.diag.residual_rejected += 1;
+            self.diag.residual_sample = Some(format!(
+                "{} (win {} view {} {:.2}-{:.2} pri {} hashes {})",
+                outcome.reason,
+                outcome.window,
+                outcome.view,
+                outcome.capture_start,
+                outcome.capture_end,
+                outcome.priority,
+                outcome.hashes
+            ));
             return Ok(());
         };
         if seed.track == main.track {
@@ -4057,6 +4514,91 @@ impl Radio {
         }
         self.diag.residual_verified += 1;
         self.check_partner_confirmed(samples, main, partner, true)?;
+        Ok(())
+    }
+
+    /// 把这一窗的残差提名交给后台：主线程只读一份有界的参考快照（Arc）并算好
+    /// 对齐参数，残差提取与倒排检索都在 worker 里做。同一窗口只请求一次；
+    /// 最小间隔节流沿用 `residual_window_open`。
+    fn request_residual(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
+        if self.residual_window == Some(self.window_id) {
+            self.diag.residual_suppressed += 1;
+            return Ok(());
+        }
+        if !residual_window_open(self.residual_at, time) {
+            self.diag.residual_throttled += 1;
+            return Ok(());
+        }
+        let rate = f64::from(self.library.config.rate);
+        let Some(duration) = self
+            .library
+            .tracks
+            .get(&main.track)
+            .map(|track| track.duration)
+        else {
+            return Ok(());
+        };
+        let position = main.position_at(time);
+        let query_duration = samples.len() as f64 / rate;
+        let offset = ((position - query_duration) * rate).round() as i64;
+        let query_first = (-offset).max(0) as usize;
+        let reference_first = offset.max(0) as usize;
+        let started = std::time::Instant::now();
+        let reference = self
+            .police
+            .as_mut()
+            .and_then(|police| police.bank.as_mut())
+            .and_then(|bank| bank.reference(main.track, duration).ok().flatten());
+        let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.diag.residual_ref_micros_last = elapsed;
+        self.diag.residual_ref_micros_max = self.diag.residual_ref_micros_max.max(elapsed);
+        let Some(reference) = reference else {
+            return Ok(());
+        };
+        if query_first >= samples.len() || reference_first >= reference.len() {
+            return Ok(());
+        }
+        let length = (samples.len() - query_first).min(reference.len() - reference_first);
+        if (length as f64) < 0.35 * rate {
+            return Ok(());
+        }
+        let bounded: Arc<[f32]> = Arc::from(&reference[reference_first..reference_first + length]);
+        let Some(worker) = self.residual.as_ref() else {
+            return Ok(());
+        };
+        let task = ResidualTask {
+            epoch: self.residual_epoch,
+            window: self.window_id,
+            view: self.view_probe,
+            time,
+            capture_start: time - query_duration,
+            capture_end: time,
+            main,
+            main_track: main.track,
+            main_position: position,
+            main_variant: variant_of(&self.library, main.track),
+            main_id: self
+                .library
+                .tracks
+                .get(&main.track)
+                .map(|track| track.id.clone())
+                .unwrap_or_default(),
+            samples: samples.to_vec(),
+            reference: bounded,
+            query_first,
+            length,
+            rate,
+            density: self.library.config.density,
+            deadline: std::time::Instant::now() + RESIDUAL_BUDGET,
+            priority: 1,
+        };
+        let queued = worker.mailbox.submit(task);
+        if queued {
+            self.residual_at = Some(time);
+            self.residual_window = Some(self.window_id);
+            self.diag.residual_requested += 1;
+            self.diag.residual_queued += 1;
+        }
         Ok(())
     }
 
@@ -6178,6 +6720,11 @@ impl Radio {
         self.startup_probe = false;
         self.npc_challenge_at = None;
         self.residual_at = None;
+        self.residual_epoch = self.residual_epoch.wrapping_add(1);
+        self.residual_window = None;
+        if let Some(worker) = &self.residual {
+            worker.mailbox.reset(self.residual_epoch);
+        }
         self.pending = None;
         self.locked = None;
         // 新的音频段：上一段的流式提名与证据身份不能带进来。
@@ -9009,5 +9556,205 @@ mod audio_segment {
         assert!(switch_needs_distinct_evidence(Channel::Radio));
         assert!(switch_needs_distinct_evidence(Channel::Npc));
         assert!(!switch_needs_distinct_evidence(Channel::Police));
+    }
+}
+
+/// A05：残差 nomination 的后台有界任务。
+#[cfg(test)]
+mod residual_worker {
+    use super::*;
+
+    fn task(window: u64, epoch: u64) -> ResidualTask {
+        ResidualTask {
+            epoch,
+            window,
+            view: 0,
+            time: 1.0,
+            capture_start: 0.0,
+            capture_end: 1.0,
+            main: Match {
+                track: 0,
+                position: 0.0,
+                observed_at: 1.0,
+                waveform: false,
+                alternate: false,
+                continuation: false,
+            },
+            main_track: 0,
+            main_position: 0.0,
+            main_variant: 0,
+            main_id: "0".into(),
+            samples: vec![0.0; 512],
+            reference: Arc::from(vec![0.0f32; 512]),
+            query_first: 0,
+            length: 512,
+            rate: 8000.0,
+            density: 0.5,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+            priority: 1,
+        }
+    }
+
+    fn outcome(epoch: u64, window: u64, candidate: Option<Match>) -> ResidualOutcome {
+        ResidualOutcome {
+            epoch,
+            window,
+            view: 0,
+            time: 1.0,
+            main_track: 0,
+            main_position: 0.0,
+            capture_start: 0.0,
+            capture_end: 1.0,
+            priority: 1,
+            candidate,
+            reason: "votes",
+            hashes: 0,
+            micros: 0,
+        }
+    }
+
+    /// 队列有界：待处理槽只有一个，后来的任务顶掉旧的，不是越排越长。
+    #[test]
+    fn the_residual_mailbox_keeps_one_pending_and_replaces_the_older_one() {
+        let mailbox = ResidualMailbox::new();
+        assert!(mailbox.submit(task(1, 0)));
+        assert!(mailbox.submit(task(2, 0)));
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert_eq!(state.submitted, 2);
+            assert_eq!(state.replaced, 1);
+            assert_eq!(state.job.as_ref().map(|job| job.window), Some(2));
+        }
+        let job = mailbox.wait().expect("the latest task");
+        assert_eq!(job.window, 2);
+        assert!(mailbox.state.lock().unwrap().job.is_none());
+        mailbox.stop();
+        assert!(!mailbox.submit(task(3, 0)), "停了的邮箱不再收任务");
+    }
+
+    /// 换段（`reset` 升 generation）以后，上一段还在路上的结果直接丢掉。
+    #[test]
+    fn a_residual_result_from_an_old_epoch_is_dropped() {
+        let mailbox = ResidualMailbox::new();
+        mailbox.reset(3);
+        mailbox.publish(outcome(2, 1, None));
+        assert_eq!(mailbox.state.lock().unwrap().stale, 1);
+        assert!(mailbox.take_result().is_none(), "旧段结果不能回来");
+        mailbox.publish(outcome(3, 1, None));
+        assert!(mailbox.take_result().is_some());
+        mailbox.reset(4);
+        mailbox.publish(outcome(3, 2, None));
+        assert_eq!(mailbox.state.lock().unwrap().stale, 2);
+        assert!(mailbox.take_result().is_none());
+    }
+
+    /// 残差检索的第一道检查点就是任务自带的截止时间：过期的任务不开始算。
+    #[test]
+    fn a_residual_search_stops_at_its_deadline() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-residual-deadline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Music, 2, 2.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Music).expect("opens");
+        let mailbox = ResidualMailbox::new();
+        let mut late = task(1, 0);
+        late.deadline = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let out = residual_search(&mut radio, &late, &mailbox);
+        assert_eq!(out.reason, "deadline");
+        assert!(out.candidate.is_none());
+        let out = residual_search(&mut radio, &task(1, 0), &mailbox);
+        assert_eq!(out.reason, "power", "全零参考过不了能量门");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一窗口只请求一次；最小间隔内的重复请求记 throttled 而不是排队。
+    #[test]
+    fn a_residual_request_is_suppressed_in_the_same_window_and_throttled_inside_the_gap() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-residual-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Music, 2, 2.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Music).expect("opens");
+        let main = Match {
+            track: 0,
+            position: 0.0,
+            observed_at: 1.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        radio.window_id = 7;
+        radio.residual_window = Some(7);
+        radio.request_residual(&[0.0; 16], 1.0, main).unwrap();
+        assert_eq!(radio.diag.residual_suppressed, 1);
+        radio.window_id = 8;
+        radio.residual_at = Some(10.0);
+        radio.request_residual(&[0.0; 16], 10.5, main).unwrap();
+        assert_eq!(radio.diag.residual_throttled, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回来的结果要核段 / 窗口 / 主路引用：任何一条对不上都按过期丢掉。
+    #[test]
+    fn a_residual_outcome_must_match_the_epoch_the_window_and_the_main_instance() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-residual-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Music, 2, 2.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Music).expect("opens");
+        let mailbox = Arc::new(ResidualMailbox::new());
+        radio.residual = Some(ResidualWorker {
+            mailbox: Arc::clone(&mailbox),
+            thread: None,
+        });
+        radio.residual_epoch = 4;
+        radio.window_id = 9;
+        radio.residual_window = Some(9);
+        let main = Match {
+            track: 0,
+            position: 0.0,
+            observed_at: 1.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        // epoch 对不上（上一段的结果）。
+        mailbox.reset(3);
+        mailbox.publish(outcome(3, 9, None));
+        radio.take_residual(&[0.0; 16], 1.0, main).unwrap();
+        assert_eq!(radio.diag.residual_expired, 1);
+        // window 对不上。
+        mailbox.reset(4);
+        mailbox.publish(outcome(4, 8, None));
+        radio.take_residual(&[0.0; 16], 1.0, main).unwrap();
+        assert_eq!(radio.diag.residual_expired, 2);
+        // 主路引用对不上（结果里是别的 track）。
+        let mut other = outcome(4, 9, None);
+        other.main_track = 5;
+        mailbox.publish(other);
+        radio.take_residual(&[0.0; 16], 1.0, main).unwrap();
+        assert_eq!(radio.diag.residual_expired, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只有警频、且开了发现线程时，才起残差后台线程。
+    #[test]
+    fn only_the_police_channel_spawns_a_residual_worker() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-residual-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 2.0).expect("fixture");
+        let police = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("police opens");
+        assert!(police.residual.is_some(), "警频有残差后台线程");
+        let _ = std::fs::remove_dir_all(&dir);
+        let music_dir =
+            std::env::temp_dir().join(format!("hearclear-residual-spawn-m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&music_dir);
+        crate::builder::write_channel_fixture(&music_dir, Channel::Music, 2, 2.0).expect("fixture");
+        let music = Radio::open_channel(&music_dir, "zh-Hans", Channel::Music).expect("opens");
+        assert!(music.residual.is_none(), "其它频道不起残差后台线程");
+        let _ = std::fs::remove_dir_all(&music_dir);
     }
 }
