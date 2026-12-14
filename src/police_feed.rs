@@ -217,6 +217,7 @@ mod tests {
                     speaker: String::new(),
                 },
                 podcast: false,
+                predicted: false,
             },
             started_at,
         )
@@ -275,6 +276,7 @@ mod tests {
                     speaker: String::new(),
                 },
                 podcast: false,
+                predicted: false,
             },
             1.0,
         );
@@ -379,6 +381,7 @@ mod tests {
                     speaker: String::new(),
                 },
                 podcast: false,
+                predicted: false,
             },
             1.0,
         );
@@ -396,6 +399,7 @@ mod tests {
                     speaker: String::new(),
                 },
                 podcast: false,
+                predicted: false,
             },
             1.0,
         );

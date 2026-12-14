@@ -158,6 +158,9 @@ pub struct Caption {
     pub cue: Cue,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub podcast: bool,
+    /// 目录桥接出来的补全，只用于显示；它不是声学确认，不能算进识别成功。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub predicted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +290,8 @@ pub struct Radio {
     last_runner_up_votes: usize,
     /// 这一窗是插在正常间隔中间的路人探测。弱命中不能改待确认。
     startup_probe: bool,
+    /// 上一次对锁定中的路人做新说话人挑战的时刻。
+    npc_challenge_at: Option<f64>,
     /// 路人未锁定时，上一次整库查询里「票够但覆盖不足」的最佳候选。接下来的
     /// 125ms 额外探测只拿它做参考峰复核，不再整库重扫（上游 `StartupProvider`
     /// 的独立线程在这里用「独立线程 + 便宜复核」达到同样效果）。
@@ -332,6 +337,7 @@ impl Bridge {
             audio_id: self.audio_id.clone(),
             cue: cue.clone(),
             podcast: false,
+            predicted: true,
         })
     }
 }
@@ -454,6 +460,8 @@ const SLEW_GAIN: f64 = 0.45;
 const POLICE_PENDING_SECONDS: f64 = 0.75;
 /// 路人还没锁定时，正常查询之间插入探测的间隔。
 const NPC_STARTUP_SECONDS: f64 = 0.125;
+/// 路人锁定期间，续跟一直成功时也让整库看一眼有没有新说话人的间隔。
+const NPC_CHALLENGE_SECONDS: f64 = 2.0;
 
 /// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」）。
 ///
@@ -1592,6 +1600,7 @@ impl Radio {
             last_votes: 0,
             last_runner_up_votes: 0,
             startup_probe: false,
+            npc_challenge_at: None,
             partner: None,
             partner_cached: None,
             media_gate: crate::media_balance::MediaStereoGate::default(),
@@ -3394,6 +3403,15 @@ impl Radio {
         // 跳过 probe 就没有新的左右功率样本，单边门限一旦压下去不会恢复。
         if self.channel == Channel::Npc && self.locked.is_some() {
             if let Some(continued) = self.masked(samples, time)? {
+                // 旧说话人一直对得上时也不能永远只听他的：低频让整库看一眼有没有
+                // 人接话。每个 125 ms 窗口都查整库太贵，所以先让 `masked` 通过，
+                // 隔一段时间才真的挑战一次；挑战落空就照旧续跟。
+                if !self.npc_challenge_due(time) {
+                    return Ok(Heard::Found(Some(continued)));
+                }
+                if let Some(challenger) = self.npc_challenge(samples, time)? {
+                    return Ok(Heard::Found(Some(challenger)));
+                }
                 return Ok(Heard::Found(Some(continued)));
             }
         }
@@ -3562,9 +3580,15 @@ impl Radio {
                 continuation: false,
             };
             let started = std::time::Instant::now();
-            let directed = match self.directed(samples, time, seed, PoliceStandard::Base)? {
-                Some(matched) => Some(matched),
-                None => self.landmark_only(seed, time),
+            let directed = match self.channel {
+                // 路人的落地门是参考峰对齐（`npc_startup_verify`）；警频才走
+                // DCT 波形库与地标复核。路人没有波形库时 `directed` 恒为 None，
+                // 流式提名就永远出不了结论。
+                Channel::Npc => self.npc_confirm(seed, samples, time),
+                _ => match self.directed(samples, time, seed, PoliceStandard::Base)? {
+                    Some(matched) => Some(matched),
+                    None => self.landmark_only(seed, time),
+                },
             };
             // 流式提名只是线索：锁定前要独立全库见证，且不许 session_hits 反向
             // 缩小查询范围。见证跑完把提名放回去，后续轮次照常用。
@@ -4067,6 +4091,11 @@ impl Radio {
         if self.locked.is_some() {
             return false;
         }
+        self.npc_reference_agrees(samples, track, position)
+    }
+
+    /// 一条录音的参考峰在这一窗上能不能对齐到种下的位置（路人准入门槛）。
+    fn npc_reference_agrees(&mut self, samples: &[f32], track: i64, position: f64) -> bool {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
         let frame = HOP as f64 / f64::from(config.rate);
@@ -4091,6 +4120,53 @@ impl Radio {
         count >= floor
             && age <= 0.20_f64.min(config.fresh)
             && (observed - position).abs() <= config.track_error
+    }
+
+    /// 路人锁定期间的低频挑战：整库（或当前对话范围）另一条录音能否通过参考峰复核。
+    fn npc_challenge_due(&mut self, time: f64) -> bool {
+        let due = self
+            .npc_challenge_at
+            .is_none_or(|at| time - at >= NPC_CHALLENGE_SECONDS);
+        if due {
+            self.npc_challenge_at = Some(time);
+        }
+        due
+    }
+
+    fn npc_challenge(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+        let Some(locked) = self.locked else {
+            return Ok(None);
+        };
+        let config = self.library.config.clone();
+        let waveform = OnceCell::new();
+        // 不走会话提名：这一遍是独立检索，命中后仍要过参考峰复核才算证据。
+        let found = self.probe_pass(
+            samples,
+            samples,
+            &waveform,
+            time,
+            false,
+            &SPEECH_PHASES,
+            None,
+            config.density,
+            false,
+        )?;
+        let Some(seed) = found.filter(|matched| matched.track != locked.track) else {
+            return Ok(None);
+        };
+        let position = seed.position_at(time);
+        if !self.npc_reference_agrees(samples, seed.track, position) {
+            self.diag.weak += 1;
+            return Ok(None);
+        }
+        Ok(Some(Match {
+            track: seed.track,
+            position,
+            observed_at: time,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        }))
     }
 
     fn discover(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
@@ -5695,6 +5771,7 @@ impl Radio {
                 audio_id: self.library.tracks[&partner.track].id.clone(),
                 cue: cue.clone(),
                 podcast: data.podcast,
+                predicted: false,
             },
             partner.observed_at - partner.position,
         ))
@@ -5746,6 +5823,7 @@ impl Radio {
                 audio_id: self.library.tracks[&locked.track].id.clone(),
                 cue: cue.clone(),
                 podcast: data.podcast,
+                predicted: false,
             });
         } else if self
             .shown
@@ -5831,6 +5909,7 @@ impl Radio {
 
     fn reset(&mut self) {
         self.startup_probe = false;
+        self.npc_challenge_at = None;
         self.pending = None;
         self.locked = None;
         // 新的音频段：上一段的流式提名与证据身份不能带进来。
@@ -6215,6 +6294,34 @@ mod tests {
         assert_eq!(bridge_begin(f64::NAN, 10.0, 2.0, 11025.0), None);
     }
 
+    /// 目录桥接的补全不是声学确认：字幕要带 `predicted` 标记，别和真实识别混在一起。
+    #[test]
+    fn a_catalog_bridge_caption_is_marked_predicted() {
+        let bridge = Bridge {
+            audio_id: "npc-bridge".into(),
+            cues: std::sync::Arc::from(vec![Cue {
+                start: 0.0,
+                end: 2.0,
+                source: "predicted reply".into(),
+                translation: String::new(),
+                speaker: "npc".into(),
+            }]),
+            started_at: 10.0,
+            duration: 2.0,
+        };
+        let caption = bridge.caption(0.5).expect("a cue is active");
+        assert!(caption.predicted, "目录补全要标成预测");
+        assert!(!caption.podcast);
+        // 真实识别出来的字幕默认不带这个标记。
+        let real = Caption {
+            audio_id: "real-line".into(),
+            cue: caption.cue.clone(),
+            podcast: false,
+            predicted: false,
+        };
+        assert!(!real.predicted);
+    }
+
     #[test]
     fn speech_backfills_a_recent_line_and_switches_to_the_current_one() {
         let cue = |start, end, text: &str| Cue {
@@ -6502,6 +6609,7 @@ mod tests {
                 speaker: String::new(),
             },
             podcast: false,
+            predicted: false,
         };
         let shown = Some(&caption);
         // The cue is still running, so the line is held even though the
@@ -7727,6 +7835,83 @@ mod npc_startup {
         // 锚定之后不再走确认：续跟由 `masked` 负责。
         radio.locked = Some(seed);
         assert!(radio.npc_confirm(seed, &noise, 1.0).is_none());
+    }
+
+    fn npc_library(tag: &str) -> (std::path::PathBuf, Radio, Vec<crate::builder::Recording>) {
+        let dir = std::env::temp_dir().join(format!("hearclear-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = super::EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Npc, &config, &recordings).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false).unwrap();
+        (dir, radio, recordings)
+    }
+
+    fn track_id(radio: &Radio, audio_id: &str) -> i64 {
+        radio
+            .library
+            .tracks
+            .iter()
+            .find(|(_, track)| track.id == audio_id)
+            .map(|(id, _)| *id)
+            .expect("the fixture recording is in the library")
+    }
+
+    fn window(radio: &Radio, recording: &crate::builder::Recording) -> (Vec<f32>, f64) {
+        let rate = radio.library.config.rate;
+        let audio = crate::fingerprint::resample(&recording.samples, recording.rate, rate);
+        let start = (rate / 2) as usize;
+        let window = audio[start..start + rate as usize * 2].to_vec();
+        let end = (start + window.len()) as f64 / f64::from(rate);
+        (window, end)
+    }
+
+    /// 路人的流式提名必须能落地。落地门是参考峰对齐：以前这一支只调
+    /// `directed`/`landmark_only`，路人既没有波形库也没有谱模板，提案到了也
+    /// 永远返回 None。
+    #[test]
+    fn an_npc_stream_nomination_lands_through_the_reference_gate() {
+        let (dir, mut radio, recordings) = npc_library("npc-session-landing");
+        let (window, position) = window(&radio, &recordings[0]);
+        radio.session_hits = vec![super::SessionHit {
+            votes: 30,
+            track: track_id(&radio, &recordings[0].audio_id),
+            position,
+            latest_end: 0,
+        }];
+        let time = 10.0;
+        let heard = radio
+            .probe_with_discovery(&window, time, false)
+            .expect("probing works");
+        let matched = heard.found().expect("the nomination should land");
+        assert_eq!(matched.track, track_id(&radio, &recordings[0].audio_id));
+        assert!(radio.diag.confirmed >= 1, "参考峰确认这条路必须真的被走过");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 锁定期间一直被旧说话人的 `masked` 续上，也隔一段时间挑战一次整库：
+    /// 换了人接话就得换记录，不能永远只听第一个声音。
+    #[test]
+    fn a_new_speaker_can_take_over_a_locked_npc_line() {
+        let (dir, mut radio, recordings) = npc_library("npc-challenge");
+        let first = track_id(&radio, &recordings[0].audio_id);
+        let second = track_id(&radio, &recordings[1].audio_id);
+        let (window, position) = window(&radio, &recordings[1]);
+        radio.locked = Some(Match {
+            track: first,
+            position: 0.5,
+            observed_at: 1.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        });
+        let time = 10.0 + position;
+        let heard = radio.npc_challenge(&window, time).expect("challenge runs");
+        let matched = heard.expect("a different speaker is found");
+        assert_eq!(matched.track, second);
+        assert_ne!(matched.track, first);
+        assert!(matched.waveform);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

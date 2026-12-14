@@ -3549,6 +3549,7 @@ fn sample_caption(text: &str, original: &str, speaker: &str) -> Caption {
     Caption {
         audio_id: String::new(),
         podcast: false,
+        predicted: false,
         cue: crate::radio::Cue {
             start: 0.0,
             end: 4.0,

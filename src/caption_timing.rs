@@ -124,6 +124,7 @@ mod tests {
                 speaker: String::new(),
             },
             podcast: false,
+            predicted: false,
         }
     }
 
@@ -139,6 +140,7 @@ mod tests {
                 speaker: String::new(),
             },
             podcast: false,
+            predicted: false,
         }
     }
 
