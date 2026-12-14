@@ -41,12 +41,16 @@ pub enum RenderOutcome {
 }
 
 impl RenderOutcome {
+    // 渲染端当前直接 match 四个状态，这两个判断只在测试和后续接入点使用；
+    // Windows 的 release 构建会看着它们没人调用，这里显式豁免。
     /// 只有真正把画面提交上去了，才允许更新绘制快照。
+    #[allow(dead_code)]
     pub fn commits_snapshot(self) -> bool {
         matches!(self, RenderOutcome::Presented)
     }
 
     /// 窗口不可见时要清掉视觉状态，重新显示时不能复用旧残影。
+    #[allow(dead_code)]
     pub fn resets_visual_state(self) -> bool {
         matches!(self, RenderOutcome::Hidden)
     }

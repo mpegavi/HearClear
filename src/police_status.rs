@@ -59,6 +59,9 @@ const SUPPORT_HARD_CAP: f64 = 65.0;
 /// 句首，两边差几帧是正常的；差出一大截说明是另一次播放，不能算续期。
 #[allow(dead_code)] // 上游表里保留的数值，本端已改用生命周期规则
 const SPEECH_ONSET_SLACK: f64 = 0.16;
+// 只有旧的 `search_heading` 对照路径还在用这个常量：生产标题已经改成按事实
+// 自己的生命周期判定（方案 V4 §06.6 / E14）。
+#[cfg(test)]
 const VISUAL_STALE_AFTER: f64 = 30.0;
 const FACT_HISTORY: f64 = 90.0;
 const REPORT_LIMIT: usize = 128;
