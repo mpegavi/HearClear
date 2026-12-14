@@ -2988,6 +2988,11 @@ fn discovery_loop(mut searcher: Radio, mailbox: Arc<Mailbox>) {
     }
 }
 
+/// 换台/换曲前，新候选要拿出旧录音解释不了的近期证据。
+fn switch_needs_distinct_evidence(channel: Channel) -> bool {
+    matches!(channel, Channel::Music | Channel::Radio | Channel::Npc)
+}
+
 fn switch_allowed(
     hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
     current: i64,
@@ -3995,11 +4000,12 @@ impl Radio {
         else {
             return Ok(None);
         };
-        let Some((origin, _, end)) =
-            crate::overlap::verify_rows(&self.analyzer, &rows, samples, center)
+        let Some(verified) =
+            crate::overlap::verify_rows_matched(&self.analyzer, &rows, samples, center)
         else {
             return Ok(None);
         };
+        let (origin, end) = (verified.origin, verified.end);
         let age = (duration - f64::from(end) * frame).max(0.0);
         let observed = f64::from(origin) * frame + duration;
         let track_duration = self
@@ -4009,6 +4015,7 @@ impl Radio {
             .map(|track| track.duration)
             .unwrap_or(0.0);
         if age <= 0.30_f64.min(config.fresh) && (0.0..=track_duration).contains(&observed) {
+            self.remember_matched_media_pairs(&verified.pairs, samples.len());
             return Ok(Some(Match {
                 track: locked.track,
                 position: observed,
@@ -5583,7 +5590,9 @@ impl Radio {
             return Ok(None);
         }
         if let Some(old) = self.locked.filter(|old| {
-            matches!(self.channel, Channel::Radio | Channel::Npc)
+            // 音乐也有连续确认兜底，但换曲同样要拿自己的近期证据：
+            // 旧曲还在放、只是被背景盖住时，不能凭着旧曲自己的峰换人。
+            switch_needs_distinct_evidence(self.channel)
                 && old.track != track
                 && time - old.observed_at <= config.coast
         }) {
@@ -5633,6 +5642,18 @@ impl Radio {
                 self.media_pairs.extend(list.iter().copied());
             }
         }
+    }
+
+    /// 快速续跟不走倒排查询，把这次对齐确认过的峰对直接交给媒体门控。
+    ///
+    /// 否则续跟命中的那一窗没有左右功率样本，门控一旦压成单边就永远恢复不了。
+    fn remember_matched_media_pairs(&mut self, pairs: &[(u32, i32)], queried: usize) {
+        if !matches!(self.channel, Channel::Radio | Channel::Music) {
+            return;
+        }
+        self.media_queried = queried;
+        self.media_pairs.clear();
+        self.media_pairs.extend_from_slice(pairs);
     }
 
     /// The second police line, with its own onset, while it is still fresh.
@@ -8156,5 +8177,96 @@ mod audio_segment {
             Some(9),
             "见证给了另一条录音时以见证为准"
         );
+    }
+
+    /// 快速续跟（`masked`）不走倒排查询，也得把这一窗对上的峰交给左右门控；
+    /// 否则门控压成单边后再也等不到恢复所需的观测。
+    #[test]
+    fn a_masked_continuation_feeds_the_media_gate() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-media-masked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(4, 5.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
+        let rate = radio.library.config.rate;
+        let (track, recording) = recordings
+            .iter()
+            .find_map(|recording| {
+                radio
+                    .library
+                    .tracks
+                    .iter()
+                    .find(|(_, entry)| entry.id == recording.audio_id)
+                    .map(|(&id, _)| (id, recording))
+            })
+            .expect("合成录音已进库");
+        let pcm = crate::fingerprint::resample(&recording.samples, recording.rate, rate);
+        let window = 1.0;
+        let len = (window * f64::from(rate)).round() as usize;
+        // 锁在窗口长度处：时间 t 的窗口正好对着录音的 [t, t + 1]。
+        radio.locked = Some(Match {
+            track,
+            position: window,
+            observed_at: 0.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        });
+        let interval = radio.library.config.interval;
+        let jump = radio.library.config.jump;
+        // 先压成单边：-20 dB 明显超过 8 dB 门限。
+        radio
+            .media_gate
+            .update(Some(track), Some(-window), 0.0, Some(-20.0), interval, jump);
+        assert!(radio.media_gate.blocked());
+        let mut recovered = false;
+        for step in 0..5 {
+            let time = 0.1 + f64::from(step) * interval;
+            let start = (time * f64::from(rate)).round() as usize;
+            let samples = &pcm[start..start + len];
+            let matched = radio
+                .masked(samples, time)
+                .expect("masked")
+                .expect("这条录音对得上");
+            assert_eq!(matched.track, track);
+            assert!(matched.continuation);
+            assert!(
+                !radio.media_pairs.is_empty(),
+                "续跟也要把这一窗对上的峰交出来"
+            );
+            assert_eq!(radio.media_queried, samples.len());
+            radio.observe_media(time, Some(matched), Some((samples, samples)), rate);
+            recovered = !radio.media_gate.blocked();
+        }
+        assert!(recovered, "左右均衡的续跟窗口足够后门控该恢复");
+        assert!(!radio.hides_media());
+
+        // 只有单声道可用是缺测：不能拿同一份 mid 当左右两路，解除隐藏。
+        radio.media_gate.reset();
+        radio
+            .media_gate
+            .update(Some(track), Some(-window), 0.0, Some(-20.0), interval, jump);
+        assert!(radio.media_gate.blocked());
+        let time = 0.1;
+        let start = (time * f64::from(rate)).round() as usize;
+        let samples = &pcm[start..start + len];
+        let matched = radio
+            .masked(samples, time)
+            .expect("masked")
+            .expect("这条录音对得上");
+        radio.observe_media(time, Some(matched), None, rate);
+        assert!(radio.media_gate.blocked(), "单声道是缺测，不算均衡");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 音乐换曲也要过「新候选有自己的近期证据」这道关，不是只靠连续确认。
+    #[test]
+    fn a_music_switch_needs_its_own_recent_evidence() {
+        assert!(switch_needs_distinct_evidence(Channel::Music));
+        assert!(switch_needs_distinct_evidence(Channel::Radio));
+        assert!(switch_needs_distinct_evidence(Channel::Npc));
+        assert!(!switch_needs_distinct_evidence(Channel::Police));
     }
 }

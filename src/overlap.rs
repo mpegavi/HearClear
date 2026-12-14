@@ -23,6 +23,33 @@ pub fn verify_rows(
     samples: &[f32],
     center: i32,
 ) -> Option<(i32, usize, i32)> {
+    verify_rows_matched(analyzer, rows, samples, center)
+        .map(|verified| (verified.origin, verified.hashes, verified.end))
+}
+
+/// How the rows lined up, together with the matched peak pairs in query frames.
+///
+/// The media stereo gate measures left/right balance at the peaks that actually
+/// matched a known track, not across the whole mix. The fast continuation path
+/// does not run an inverted-index query, so these pairs are the only evidence
+/// it can hand the gate without a second library search.
+pub struct VerifiedRows {
+    /// Reference frame that the first query frame maps to.
+    pub origin: i32,
+    /// Distinct reference hashes that matched.
+    pub hashes: usize,
+    /// Query frame of the last confirmed peak.
+    pub end: i32,
+    /// `(hash, query frame)` for every accepted row.
+    pub pairs: Vec<(u32, i32)>,
+}
+
+pub fn verify_rows_matched(
+    analyzer: &Analyzer,
+    rows: &[(i32, u32)],
+    samples: &[f32],
+    center: i32,
+) -> Option<VerifiedRows> {
     if samples.len() < 512 || samples.iter().all(|sample| *sample == 0.0) {
         return None;
     }
@@ -107,15 +134,19 @@ pub fn verify_rows(
             return None;
         }
     }
+    let shift = SHIFTS[best];
     let mut accepted_bins = std::collections::HashSet::new();
     let mut accepted_hashes = std::collections::HashSet::new();
     let mut ends = std::collections::BTreeSet::new();
-    for (row, &(_, end, first, _, hash, recent)) in hit.iter().zip(&kept) {
+    let mut pairs = Vec::new();
+    for (row, &(start, end, first, _, hash, recent)) in hit.iter().zip(&kept) {
         if !row[best] {
             continue;
         }
         accepted_bins.insert(first);
         accepted_hashes.insert(hash);
+        // Query frame of this reference row: `start + shift`.
+        pairs.push((hash, start + shift));
         if recent {
             ends.insert(end);
         }
@@ -123,12 +154,12 @@ pub fn verify_rows(
     if ends.len() < 3 || accepted_bins.len() < 5 {
         return None;
     }
-    let shift = SHIFTS[best];
-    Some((
-        center - shift,
-        accepted_hashes.len(),
-        *ends.iter().next_back().unwrap() + shift,
-    ))
+    Some(VerifiedRows {
+        origin: center - shift,
+        hashes: accepted_hashes.len(),
+        end: *ends.iter().next_back().unwrap() + shift,
+        pairs,
+    })
 }
 
 fn spectrogram(analyzer: &Analyzer, samples: &[f32]) -> Vec<[f64; 256]> {
@@ -263,10 +294,28 @@ mod tests {
             .map(|(known, other)| known + 3.0 * other)
             .collect();
         let center = (start / HOP) as i32;
-        let matched = verify_rows(&analyzer, &rows, &mixed, center).expect("masked reference");
+        let matched =
+            verify_rows_matched(&analyzer, &rows, &mixed, center).expect("masked reference");
         assert!(
-            (matched.0 - center).abs() <= 1,
-            "origin {matched:?} center {center}"
+            (matched.origin - center).abs() <= 1,
+            "origin {} center {center}",
+            matched.origin
+        );
+        // 对上的行要带着查询帧一起交回：媒体门控靠这批峰测左右差。
+        assert!(!matched.pairs.is_empty());
+        let frames = 1 + mixed.len() as i32 / HOP as i32;
+        assert!(
+            matched
+                .pairs
+                .iter()
+                .all(|&(_, frame)| frame >= 0 && frame < frames),
+            "峰对里的查询帧越界了"
+        );
+        let tuple = verify_rows(&analyzer, &rows, &mixed, center).expect("wrapper");
+        assert_eq!(
+            tuple,
+            (matched.origin, matched.hashes, matched.end),
+            "旧接口与新接口的结果要一致"
         );
         assert!(verify_rows(&analyzer, &rows, foreground, center).is_none());
         assert!(verify_rows(&analyzer, &rows, &mixed, center + 60).is_none());
