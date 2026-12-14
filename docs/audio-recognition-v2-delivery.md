@@ -1,6 +1,7 @@
 # 全频道音频识别收尾改造 V2 · 交付记录
 
 基线：HearClear v2.16.0（main `67630dc`）
+发布：HearClear v2.17.0
 需求与评审结论：[audio-recognition-v2-requirements.md](audio-recognition-v2-requirements.md)
 前序交付：[audio-recognition-v1-delivery.md](audio-recognition-v1-delivery.md)
 
