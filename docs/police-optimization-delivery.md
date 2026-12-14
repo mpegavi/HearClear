@@ -235,3 +235,16 @@
 
 D16 与需求原文的差异：操作者明确「配置键不需要了，全显示就可以了，如果高度不够显示到有的位置就可以了」，
 因此不提供手动详情键与分页，只保留底部纯文字计数。
+
+## v2.12.0 · 方案 V4 批次 1（E01 / E02 / E17：时间刷新与重绘状态机）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| E01 | 内容变化、可见输出、时间显示、布局四类分开判定；时间桶变化不能被当成新情报 | `DisplayCard::semantic_signature` / `visible_signature` / `temporal_signature` / `layout_signature` / `diff`；`render_policy::RedrawReasons`；`compose()` 填 `next_temporal_change_at`；`DisplayCard::built_at` + `seconds_until_temporal_change` 供渲染端兜底 | `the_card_says_when_its_text_will_change_next`、`the_next_change_moves_on_with_the_clock`、`an_aging_fact_does_not_replay_the_highlight` |
+| E02 | 绘制被跳过/失败时不能当成"内容被删" | `RenderOutcome{Skipped,Presented,Hidden,Failed}` + `render_policy::snapshot_action`；只有 `Presented` 提交快照 | `a_skipped_frame_keeps_the_previous_snapshot`、`a_failed_frame_keeps_the_previous_snapshot`、`the_same_card_drawn_ten_times_leaves_no_ghost_behind` |
+| E17 | 内容指纹不混入过期状态；人物行与普通行同口径 | 四个签名拆分；`row_revision` 改用「事实引用 + 语义修订号」；`row_identity` 用事实身份 | `a_row_that_is_still_there_is_not_removed`、`inserting_a_row_in_front_does_not_remove_the_rows_behind_it` |
+
+配套的生命周期支持：`lifecycle::next_bucket_change`（沿用 `format_age` 的分桶边界）、
+`lifecycle::next_change_from_rule`、`lifecycle::next_lifecycle_change`，
+分别由 `the_next_bucket_lands_on_the_bucket_edge`、`a_bucket_change_is_never_in_the_past`、
+`the_next_lifecycle_change_is_the_next_threshold` 覆盖。

@@ -6,6 +6,8 @@ mod composer;
 pub(crate) mod display_model;
 #[cfg(any(windows, test))]
 pub(crate) mod fact_view;
+#[cfg(any(windows, test))]
+pub(crate) mod render_policy;
 
 mod keys;
 pub(crate) mod lifecycle;
@@ -8408,6 +8410,43 @@ mod tests {
         status.apply(reviewed(effects), 100.0, 100.0);
         let card = status.display_card(now).expect("display card");
         snapshot(&card)
+    }
+
+    /// 方案 V4 §04.4：卡面要能说出"下一次什么时候会变"。
+    ///
+    /// 以前这个字段恒为 None，等于假装时间不会走；现在它要么给出下一次时间桶
+    /// 跳动、要么给出下一次生命周期变化，两者取最早。
+    #[test]
+    fn the_card_says_when_its_text_will_change_next() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","subjectId":"first"}},
+                {"target":"wantedPhase","values":{"state":"pursuit"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let card = status.display_card(105.0).expect("display card");
+        // 标题时间在 100 秒，105 秒时是「5秒前」，下一档（10秒前）在 110 秒；
+        // 事实本身 15 秒后变旧（115 秒）——取最早的那个。
+        assert_eq!(card.next_temporal_change_at, Some(110.0));
+    }
+
+    #[test]
+    fn the_next_change_moves_on_with_the_clock() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","subjectId":"first"}},
+                {"target":"wantedPhase","values":{"state":"pursuit"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        // 125 秒时，标题已经走到「10秒前」这一档，下一档是 130 秒。
+        let card = status.display_card(125.0).expect("display card");
+        assert_eq!(card.next_temporal_change_at, Some(130.0));
     }
 
     // ------------------------------------------------------------------

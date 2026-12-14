@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 
 use super::CardFieldKind;
+use super::{keys, lifecycle};
 #[cfg(test)]
 use super::{Card, CardField, CardLine, CardSection, CardSectionKind, CardSpan};
 
@@ -542,7 +543,6 @@ use super::display_model::{
     DisplayTime, Layout, TimeKind, Tone,
 };
 use super::fact_view::{Certainty, FactView};
-use super::lifecycle;
 
 /// 卡头：文字、语气、最后一次有效通报时间。
 #[allow(dead_code)]
@@ -1086,6 +1086,27 @@ pub(crate) fn compose(
     let by_kind = |predicate: fn(&FactView) -> bool| -> Vec<&FactView> {
         views.iter().filter(|view| predicate(view)).collect()
     };
+    // 下一次卡面会变的最早音频时刻（方案 V4 §04.4）：时间桶跳动、事实老化
+    // 改写、到点隐藏，都算"会变"。以前这里固定写 None，等于假装时间不会走。
+    let mut change_candidates: Vec<f64> = Vec::new();
+    for view in views {
+        if let Some(at) = lifecycle::next_lifecycle_change(
+            &view.target,
+            &view.detail,
+            &view.values,
+            view.observed_at,
+            now,
+        ) {
+            change_candidates.push(at);
+        }
+        for component in keys::component_names(&view.target, &view.values) {
+            let rule =
+                lifecycle::component_rule(&view.target, component, &view.detail, &view.values);
+            if let Some(at) = lifecycle::next_change_from_rule(&rule, view.observed_at, now) {
+                change_candidates.push(at);
+            }
+        }
+    }
     let mut blocks: Vec<DisplayBlock> = Vec::new();
     if let Some(block) = event_block(&by_kind(|view| view.kind == CardFieldKind::Event), now) {
         blocks.push(block);
@@ -1139,6 +1160,31 @@ pub(crate) fn compose(
         blocks.push(block);
     }
     blocks.sort_by_key(|block| (block.kind.order(), block.priority));
+    // 时间列每一行的桶跳动也算一次"会变"。
+    for block in &blocks {
+        for line in &block.lines {
+            if let Some(time) = &line.time {
+                if let Some(at) = lifecycle::next_bucket_change(time.reference_at, now) {
+                    change_candidates.push(at);
+                }
+            }
+        }
+        for person in &block.people {
+            for line in &person.lines {
+                if let Some(time) = &line.time {
+                    if let Some(at) = lifecycle::next_bucket_change(time.reference_at, now) {
+                        change_candidates.push(at);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(at) = heading
+        .last_report_at
+        .and_then(|at| lifecycle::next_bucket_change(at, now))
+    {
+        change_candidates.push(at);
+    }
     let heading_spans = vec![DisplaySpan {
         id: "heading/s0".to_owned(),
         fact_refs: Vec::new(),
@@ -1160,7 +1206,10 @@ pub(crate) fn compose(
         },
         blocks,
         last_effective_report_at: heading.last_report_at,
-        next_temporal_change_at: None,
+        built_at: now,
+        next_temporal_change_at: change_candidates
+            .into_iter()
+            .min_by(|left, right| left.total_cmp(right)),
     }
 }
 

@@ -15,6 +15,7 @@
 
 use super::fact_view::{Certainty, FactView};
 use super::lifecycle::Freshness;
+use super::render_policy::RedrawReasons;
 
 /// 片段的语气。上游把颜色绑在语义上，这里保留同一套语义，渲染端再映射到色值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +213,21 @@ pub struct DisplayCard {
     pub last_effective_report_at: Option<f64>,
     /// 下一个会因为时间推移而变化的时间点。
     pub next_temporal_change_at: Option<f64>,
+    /// 这张卡是在哪个音频时刻组装的。
+    ///
+    /// 渲染端用它把"下一次变化"换算成时长：两个时钟不直接相减，只比时长
+    /// （方案 V4 §04.4）。
+    pub built_at: f64,
+}
+
+impl DisplayCard {
+    /// 距离下一次时间显示变化还有多久（音频秒）。
+    ///
+    /// `None` 表示这张卡没有会随时间推移而变的显示内容。
+    pub fn seconds_until_temporal_change(&self) -> Option<f64> {
+        self.next_temporal_change_at
+            .map(|at| (at - self.built_at).max(0.0))
+    }
 }
 
 impl DisplayCard {
@@ -267,45 +283,76 @@ fn feed(hash: &mut u64, bytes: &[u8]) {
 }
 
 impl DisplayCard {
-    /// 内容指纹：只包含「说了什么、属于谁、什么语气、语义修订号」。
+    /// 语义指纹：事实身份 + 语义修订号。
     ///
-    /// 时间桶（`bucket_text`）、`reference_at` 与整卡年龄都不进指纹——时间往前走
-    /// 不是内容变化，不该触发高亮或整卡淡入（方案 §09.2 / D12）。
-    pub fn content_signature(&self) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        feed(&mut hash, self.incident_epoch.as_bytes());
+    /// 只回答"是不是同一批事实、有没有改动"，不问文字长什么样、也不问时间走到
+    /// 哪一步。事实自然老化、重新确认、时间桶变化都不会改这个指纹
+    /// （方案 V4 §04.2 / E17）。
+    ///
+    /// 指纹按「事实 → 修订号」排序去重，所以组件到期、文字改写不会误报成
+    /// 新情报；事实增删改才会变。
+    pub fn semantic_signature(&self) -> u64 {
+        let mut facts: Vec<(String, u32)> = Vec::new();
         for span in &self.heading.spans {
-            feed(&mut hash, span.id.as_bytes());
-            feed(&mut hash, span.text.as_bytes());
-            feed(&mut hash, &[span.tone as u8]);
-            feed(&mut hash, &span.semantic_revision.to_le_bytes());
+            for fact in &span.fact_refs {
+                facts.push((fact.clone(), span.semantic_revision));
+            }
         }
-        feed(&mut hash, &[self.heading.tone as u8]);
         for block in &self.blocks {
-            feed(&mut hash, block.kind.label().as_bytes());
-            feed(&mut hash, block.label.as_bytes());
-            feed(&mut hash, &[block.layout as u8]);
             for line in &block.lines {
-                feed(&mut hash, line.id.as_bytes());
-                feed(&mut hash, &[line.priority]);
                 for span in &line.spans {
-                    feed(&mut hash, span.id.as_bytes());
-                    feed(&mut hash, span.text.as_bytes());
-                    feed(&mut hash, &[span.tone as u8]);
-                    feed(&mut hash, &span.semantic_revision.to_le_bytes());
-                    feed(&mut hash, &[span.freshness as u8]);
+                    for fact in &span.fact_refs {
+                        facts.push((fact.clone(), span.semantic_revision));
+                    }
                 }
             }
             for person in &block.people {
-                feed(&mut hash, person.subject_id.as_bytes());
+                for line in &person.lines {
+                    for span in &line.spans {
+                        for fact in &span.fact_refs {
+                            facts.push((fact.clone(), span.semantic_revision));
+                        }
+                    }
+                }
+            }
+        }
+        facts.sort();
+        facts.dedup();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        feed(&mut hash, self.incident_epoch.as_bytes());
+        for (fact, revision) in facts {
+            feed(&mut hash, fact.as_bytes());
+            feed(&mut hash, &revision.to_le_bytes());
+        }
+        hash
+    }
+
+    /// 可见输出指纹：最终画出来的文字与语气。
+    ///
+    /// 不含生命周期（`freshness`）与时间桶：事实从 Fresh 走到 Known、但文字与
+    /// 颜色都没变时，不该做一次无意义重绘（方案 V4 §04.3 / E17）。
+    pub fn visible_signature(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        feed(&mut hash, self.incident_epoch.as_bytes());
+        for span in &self.heading.spans {
+            feed(&mut hash, span.text.as_bytes());
+            feed(&mut hash, &[span.tone as u8]);
+        }
+        feed(&mut hash, &[self.heading.tone as u8]);
+        for block in &self.blocks {
+            feed(&mut hash, block.label.as_bytes());
+            for line in &block.lines {
+                for span in &line.spans {
+                    feed(&mut hash, span.text.as_bytes());
+                    feed(&mut hash, &[span.tone as u8]);
+                }
+            }
+            for person in &block.people {
                 feed(&mut hash, person.label.as_bytes());
                 for line in &person.lines {
-                    feed(&mut hash, line.id.as_bytes());
                     for span in &line.spans {
-                        feed(&mut hash, span.id.as_bytes());
                         feed(&mut hash, span.text.as_bytes());
                         feed(&mut hash, &[span.tone as u8]);
-                        feed(&mut hash, &span.semantic_revision.to_le_bytes());
                     }
                 }
             }
@@ -313,9 +360,76 @@ impl DisplayCard {
         hash
     }
 
-    /// 两张卡说的是不是同一件事。时间桶变化返回 `true`（不重放动画）。
+    /// 时间显示指纹：时间列实际显示出来的桶文字。
+    ///
+    /// 时间往前走只改这里：要让时间列刷新，但不该重放"新情报"高亮。
+    pub fn temporal_signature(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        if let Some(time) = &self.heading.time {
+            feed(&mut hash, time.bucket_text.as_bytes());
+            feed(&mut hash, &[time.kind as u8]);
+        }
+        for block in &self.blocks {
+            for line in &block.lines {
+                if let Some(time) = &line.time {
+                    feed(&mut hash, line.id.as_bytes());
+                    feed(&mut hash, time.bucket_text.as_bytes());
+                    feed(&mut hash, &[time.kind as u8]);
+                }
+            }
+            for person in &block.people {
+                for line in &person.lines {
+                    if let Some(time) = &line.time {
+                        feed(&mut hash, line.id.as_bytes());
+                        feed(&mut hash, time.bucket_text.as_bytes());
+                        feed(&mut hash, &[time.kind as u8]);
+                    }
+                }
+            }
+        }
+        hash
+    }
+
+    /// 布局指纹：块种类、块标签、排版方式、行数与优先级。
+    pub fn layout_signature(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for block in &self.blocks {
+            feed(&mut hash, &[block.kind as u8]);
+            feed(&mut hash, block.label.as_bytes());
+            feed(&mut hash, &[block.layout as u8]);
+            feed(&mut hash, &[block.priority]);
+            feed(&mut hash, &(block.lines.len() as u16).to_le_bytes());
+            for line in &block.lines {
+                feed(&mut hash, &[line.priority]);
+            }
+            feed(&mut hash, &(block.people.len() as u16).to_le_bytes());
+            for person in &block.people {
+                feed(&mut hash, person.subject_id.as_bytes());
+                feed(&mut hash, &(person.lines.len() as u16).to_le_bytes());
+            }
+        }
+        hash
+    }
+
+    /// 两张卡的差异：把"事实内容 / 可见输出 / 时间显示 / 布局"分开。
+    ///
+    /// 动画状态由渲染端自己判断（淡入、淡出、高亮、高度过渡还没结束），
+    /// 所以这里不填 `animation_active`。
+    pub fn diff(&self, other: &Self) -> RedrawReasons {
+        RedrawReasons {
+            content_changed: self.semantic_signature() != other.semantic_signature(),
+            visible_changed: self.visible_signature() != other.visible_signature(),
+            temporal_changed: self.temporal_signature() != other.temporal_signature(),
+            layout_changed: self.layout_signature() != other.layout_signature(),
+            animation_active: false,
+        }
+    }
+
+    /// 两张卡说的是不是同一件事（语义一致）。
+    ///
+    /// 文字变化（例如事实老化成"最后已知…"）不算换了事实；事实增删改才算。
     pub fn same_facts(&self, other: &Self) -> bool {
-        self.content_signature() == other.content_signature()
+        self.semantic_signature() == other.semantic_signature()
     }
 }
 
@@ -332,5 +446,158 @@ pub(crate) fn tone_of(view: &FactView) -> Tone {
         super::CardFieldKind::Support | super::CardFieldKind::PoliceLocation => Tone::PoliceAction,
         super::CardFieldKind::Tracker => Tone::Tracker,
         _ => Tone::Primary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(id: &str, fact: &str, text: &str, revision: u32) -> DisplaySpan {
+        DisplaySpan {
+            id: id.to_owned(),
+            fact_refs: vec![fact.to_owned()],
+            text: text.to_owned(),
+            tone: Tone::Primary,
+            freshness: Freshness::Fresh,
+            certainty: Certainty::Confirmed,
+            semantic_revision: revision,
+            last_changed_at: 0.0,
+        }
+    }
+
+    fn heading(bucket: &str) -> DisplayHeading {
+        DisplayHeading {
+            spans: vec![DisplaySpan {
+                id: "heading/s0".to_owned(),
+                fact_refs: Vec::new(),
+                text: "目视追捕".to_owned(),
+                tone: Tone::Visual,
+                freshness: Freshness::Fresh,
+                certainty: Certainty::Unknown,
+                semantic_revision: 0,
+                last_changed_at: 0.0,
+            }],
+            tone: Tone::Visual,
+            time: Some(DisplayTime {
+                reference_at: 10.0,
+                kind: TimeKind::LastReport,
+                bucket_text: bucket.to_owned(),
+            }),
+        }
+    }
+
+    fn card(spans: Vec<DisplaySpan>, bucket: &str) -> DisplayCard {
+        DisplayCard {
+            incident_epoch: "incident-0.000".to_owned(),
+            heading: heading(bucket),
+            blocks: vec![DisplayBlock {
+                id: "b0".to_owned(),
+                kind: BlockKind::Scene,
+                label: String::new(),
+                priority: 0,
+                layout: Layout::Rows,
+                lines: vec![DisplayLine {
+                    id: "b0/l0".to_owned(),
+                    spans,
+                    time: None,
+                    age: Some(5),
+                    priority: 0,
+                }],
+                people: Vec::new(),
+            }],
+            last_effective_report_at: Some(10.0),
+            next_temporal_change_at: None,
+            built_at: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_time_bucket_change_redraws_without_replaying_the_highlight() {
+        let before = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        let after = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "10秒前");
+        let diff = after.diff(&before);
+        assert!(diff.temporal_changed);
+        assert!(!diff.content_changed);
+        assert!(!diff.visible_changed);
+        assert!(diff.needs_redraw());
+        assert!(!diff.replays_highlight());
+    }
+
+    #[test]
+    fn an_aging_fact_without_a_text_change_needs_no_redraw() {
+        let before = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        let mut aged = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        aged.blocks[0].lines[0].spans[0].freshness = Freshness::Known;
+        let diff = aged.diff(&before);
+        assert!(!diff.content_changed);
+        assert!(!diff.visible_changed);
+        assert!(!diff.temporal_changed);
+        assert!(!diff.layout_changed);
+        assert!(!diff.needs_redraw());
+    }
+
+    #[test]
+    fn an_aging_fact_that_changes_its_wording_redraws_but_does_not_highlight() {
+        let before = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        let after = card(
+            vec![span("s0", "mobility/a", "最后已知载具：红色跑车", 1)],
+            "5秒前",
+        );
+        let diff = after.diff(&before);
+        assert!(diff.visible_changed);
+        assert!(!diff.content_changed);
+        assert!(diff.needs_redraw());
+        assert!(!diff.replays_highlight());
+    }
+
+    #[test]
+    fn a_new_fact_replays_the_highlight() {
+        let before = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        let after = card(
+            vec![
+                span("s0", "mobility/a", "驾驶红色跑车", 1),
+                span("s1", "location/b", "最后已知位置：旧码头", 1),
+            ],
+            "5秒前",
+        );
+        let diff = after.diff(&before);
+        assert!(diff.content_changed);
+        assert!(diff.needs_redraw());
+        assert!(diff.replays_highlight());
+    }
+
+    #[test]
+    fn a_reconfirmed_fact_does_not_replay_the_highlight() {
+        let before = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        let after = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        let diff = after.diff(&before);
+        assert!(!diff.content_changed);
+        assert!(!diff.needs_redraw());
+        assert!(after.same_facts(&before));
+    }
+
+    #[test]
+    fn a_changed_revision_counts_as_new_content() {
+        let before = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        let after = card(vec![span("s0", "mobility/a", "驾驶蓝色跑车", 2)], "5秒前");
+        let diff = after.diff(&before);
+        assert!(diff.content_changed);
+        assert!(diff.visible_changed);
+        assert!(diff.replays_highlight());
+        assert!(!after.same_facts(&before));
+    }
+
+    #[test]
+    fn a_layout_change_is_reported_on_its_own() {
+        let before = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        let mut after = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "5秒前");
+        after.blocks[0].layout = Layout::PeopleGrid;
+        let diff = after.diff(&before);
+        assert!(diff.layout_changed);
+        assert!(!diff.content_changed);
+        assert!(!diff.visible_changed);
+        assert!(diff.needs_redraw());
+        assert!(!diff.replays_highlight());
     }
 }

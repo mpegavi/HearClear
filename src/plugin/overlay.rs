@@ -11,6 +11,7 @@ use crate::{
         display_model::{
             self, BlockKind, DisplayCard, DisplayPerson, DisplaySpan, DisplayTime, Tone,
         },
+        render_policy::{self, RedrawReasons, RenderOutcome},
     },
     radio::{Caption, Channel},
     runtime_status::{HudStatus, Report},
@@ -158,11 +159,16 @@ struct CaptionWindow {
     line_since: std::collections::HashMap<u64, Instant>,
     /// 上一帧目标的卡片高度，以及高度开始变化时的「原高度 + 时刻」。
     card_height: Option<i32>,
+    /// 上一帧测出来的目标高度（内容变多变少时会变）。
+    card_target: Option<i32>,
     card_size_from: Option<(i32, Instant)>,
     card_page: usize,
     card_pages: usize,
     /// 卡片输入消失后，退出淡出动画的起始时刻。
     card_exit_started: Option<Instant>,
+    /// 这一版卡片到货的时刻。用来判断"卡片说的下一次时间变化"是不是已经到了
+    /// （音频时钟与渲染时钟不直接相减，只比时长，方案 V4 §04.4）。
+    card_arrived: Option<Instant>,
     panel: Option<HudPanel>,
     visible: bool,
 }
@@ -228,10 +234,12 @@ impl CaptionWindow {
             ghost_rows: Vec::new(),
             line_since: std::collections::HashMap::new(),
             card_height: None,
+            card_target: None,
             card_size_from: None,
             card_page: 0,
             card_pages: 1,
             card_exit_started: None,
+            card_arrived: None,
             panel: None,
             visible: false,
         })
@@ -247,6 +255,12 @@ impl CaptionWindow {
         self.render_content(panel, font_family, dirty, |_, panel| panel.bounds[3], draw);
     }
 
+    /// 画一帧，返回这次绘制到底发生了什么（方案 V4 §04.2 / E01 / E02）。
+    ///
+    /// - `Skipped`：命中缓存，这帧没画。上一帧快照必须原样保留。
+    /// - `Presented`：新画面提交成功。只有这时才允许更新绘制快照。
+    /// - `Hidden`：窗口不可见，视觉状态要清干净。
+    /// - `Failed`：画失败，上一次成功状态要留着，下一帧重试。
     fn render_content(
         &mut self,
         panel: Option<HudPanel>,
@@ -254,7 +268,7 @@ impl CaptionWindow {
         dirty: bool,
         measure: impl FnOnce(&mut Surface, HudPanel) -> i32,
         draw: impl FnOnce(&mut Surface, HudPanel),
-    ) {
+    ) -> RenderOutcome {
         let Some(panel) =
             panel.filter(|panel| panel.paint.prefix.opacity != 0 || panel.paint.body.opacity != 0)
         else {
@@ -262,7 +276,7 @@ impl CaptionWindow {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.visible = false;
             }
-            return;
+            return RenderOutcome::Hidden;
         };
         if self.panel == Some(panel)
             && self.visible
@@ -272,7 +286,7 @@ impl CaptionWindow {
                 .as_ref()
                 .is_some_and(|surface| surface.font_family() == font_family)
         {
-            return;
+            return RenderOutcome::Skipped;
         }
         let width = panel.bounds[2];
         if self
@@ -281,12 +295,12 @@ impl CaptionWindow {
             .is_none_or(|surface| surface.size()[0] != width)
         {
             let Ok(surface) = Surface::new(width, 1) else {
-                return;
+                return RenderOutcome::Failed;
             };
             self.surface = Some(surface);
         }
         let Some(surface) = &mut self.surface else {
-            return;
+            return RenderOutcome::Failed;
         };
         surface.set_font_family(font_family);
         surface.set_letter_spacing(panel.letter_spacing);
@@ -299,7 +313,7 @@ impl CaptionWindow {
             .is_none_or(|surface| surface.size() != [width, height])
         {
             let Ok(surface) = Surface::new(width, height) else {
-                return;
+                return RenderOutcome::Failed;
             };
             self.surface = Some(surface);
         }
@@ -314,8 +328,10 @@ impl CaptionWindow {
                 }
                 self.panel = Some(panel);
                 self.visible = true;
+                return RenderOutcome::Presented;
             }
         }
+        RenderOutcome::Failed
     }
 
     fn caption(
@@ -543,8 +559,14 @@ impl CaptionWindow {
                 self.card_pages = 1;
                 self.card_page = 0;
                 self.card_height = None;
+                self.card_target = None;
                 self.card_size_from = None;
+                self.card_arrived = None;
                 self.line_since.clear();
+                // 卡片彻底退场：绘制快照和幽灵行一起清掉，
+                // 下一张卡重新出现时不会复用上一张的残影（方案 V4 §04.3）。
+                self.last_rows.clear();
+                self.ghost_rows.clear();
                 self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
                 return;
             }
@@ -554,13 +576,51 @@ impl CaptionWindow {
         }
         // 又有卡片了：取消退出计时，按正常路径绘制。
         self.card_exit_started = None;
-        let content_changed = match (&self.card, &card) {
-            (Some(previous), Some(next)) => !previous.same_facts(next),
-            (None, None) => false,
-            _ => true,
+        // 事实内容 / 可见输出 / 时间显示 / 布局，四类变化分开判定
+        // （方案 V4 §04.2 / E01 / E17）。自然老化、重新确认、时间桶变化都不算
+        // 事实内容变化，所以不会重放"新情报"高亮。
+        let mut reasons = match (&self.card, &card) {
+            (Some(previous), Some(next)) => next.diff(previous),
+            (Some(_), None) => RedrawReasons::default(),
+            (None, Some(_)) => RedrawReasons {
+                content_changed: true,
+                visible_changed: true,
+                ..RedrawReasons::default()
+            },
+            (None, None) => RedrawReasons::default(),
         };
-        if content_changed {
+        if reasons.content_changed {
             self.card_since = None;
+        }
+        // 换了一轮警情：旧卡的绘制快照、幽灵行和动画时刻全部清掉，
+        // 不让上一轮的行淡出到这一轮来（方案 V4 §04.3：跨轮不留残影）。
+        if let (Some(previous), Some(next)) = (&self.card, &card) {
+            if previous.incident_epoch != next.incident_epoch {
+                self.last_rows.clear();
+                self.ghost_rows.clear();
+                self.line_since.clear();
+                self.card_since = None;
+                self.card_first_shown = None;
+                self.card_arrived = None;
+            }
+        }
+        // 卡片自己说的"下一次时间变化"到了没有。
+        //
+        // 模型每 100ms 重建一次卡，正常情况下时间桶一变签名就跟着变；如果
+        // 这一轮模型没赶上（旧桶文字还挂在屏幕上），这里按"到货之后过了多久"
+        // 兜底强制重画。只比两个时长：卡片里剩下的音频秒、到货后过去的墙钟秒
+        // ——两种时钟不直接相减（方案 V4 §04.4）。
+        if let Some(next) = &card {
+            if reasons.content_changed || reasons.visible_changed || reasons.temporal_changed {
+                self.card_arrived = Some(now);
+            }
+            if let Some(remaining) = next.seconds_until_temporal_change() {
+                let arrived = *self.card_arrived.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(arrived).as_secs_f64();
+                if elapsed >= remaining {
+                    reasons.temporal_changed = true;
+                }
+            }
         }
         let elapsed = if card.is_some() && panel.is_some() {
             let since = *self.card_since.get_or_insert(now);
@@ -569,31 +629,6 @@ impl CaptionWindow {
             self.card_since = None;
             Duration::ZERO
         };
-        // 片段级变化检测：先按指纹登记首次出现时刻，再算每个片段的年龄。
-        // 只保留当前卡面还存在的指纹，避免长期运行时表无限增长。
-        let mut motion = std::collections::HashMap::new();
-        if let Some(next) = &card {
-            let live: Vec<u64> = next
-                .blocks
-                .iter()
-                .flat_map(|block| {
-                    block
-                        .lines
-                        .iter()
-                        .map(|line| row_revision(&line.spans))
-                        .chain(block.people.iter().flat_map(|person| {
-                            person.lines.iter().map(|line| row_revision(&line.spans))
-                        }))
-                })
-                .collect();
-            self.line_since.retain(|key, _| live.contains(key));
-            for key in live {
-                let since = *self.line_since.entry(key).or_insert(now);
-                motion.insert(key, now.saturating_duration_since(since));
-            }
-        } else {
-            self.line_since.clear();
-        }
         // 整卡淡入（需求 §8）：只在卡第一次出现时做，内容变化不重放。
         match (&self.card, &card) {
             (None, Some(_)) => {
@@ -614,41 +649,91 @@ impl CaptionWindow {
             None => 255,
         };
         // 删除的事实先记成「幽灵行」，下一帧起在原位淡出 220ms。
-        let mut ghosts = std::mem::take(&mut self.ghost_rows);
-        ghosts.retain(|(_, _, since)| now.saturating_duration_since(*since) < CARD_EXIT_FADE);
+        // 这里只读上一帧提交过的幽灵行，不提前取走：没画成功就不能改快照。
+        let ghosts: Vec<(String, i32, Instant)> =
+            render_policy::active_ghosts(&self.ghost_rows, now, CARD_EXIT_FADE);
+        // 高度过渡（内容变多/变少时在 190ms 内平滑长/缩，行不会被硬切）。
+        // 起点是"上一次真正画出来的高度"，不是上一次的目标高度（方案 V4 §04.3）。
+        let transition = self
+            .card_size_from
+            .filter(|(_, start)| now.saturating_duration_since(*start) < CARD_GROW);
+        // 动画还在跑吗：行高亮、幽灵淡出、整卡淡入、高度过渡。
+        let line_animating = self
+            .line_since
+            .values()
+            .any(|since| now.saturating_duration_since(*since) < CARD_HIGHLIGHT);
+        reasons.animation_active =
+            line_animating || !ghosts.is_empty() || transition.is_some() || fade_in < 255;
+        let dirty = reasons.needs_redraw();
+        // 片段级变化检测：先按指纹登记首次出现时刻，再算每个片段的年龄。
+        // 只保留当前卡面还存在的指纹，避免长期运行时表无限增长。
+        // 没打算重画的时候别登记：登记了就等于"这一行刚出现"，
+        // 下次真画出来时淡入会从半途开始（方案 V4 §04.3）。
+        let mut motion = std::collections::HashMap::new();
+        if dirty {
+            if let Some(next) = &card {
+                let live: Vec<u64> = next
+                    .blocks
+                    .iter()
+                    .flat_map(|block| {
+                        block
+                            .lines
+                            .iter()
+                            .map(|line| row_revision(&line.spans))
+                            .chain(block.people.iter().flat_map(|person| {
+                                person.lines.iter().map(|line| row_revision(&line.spans))
+                            }))
+                    })
+                    .collect();
+                self.line_since.retain(|key, _| live.contains(key));
+                for key in live {
+                    let since = *self.line_since.entry(key).or_insert(now);
+                    motion.insert(key, now.saturating_duration_since(since));
+                }
+            } else {
+                self.line_since.clear();
+            }
+        }
+        // 高度过渡的起点和终点都用已提交的状态算，避免闭包借用 self。
+        let committed_target = self.card_target;
+        let committed_height = self.card_height;
+        let mut pending_transition = transition;
+        let mut target_height: Option<i32> = None;
+        let mut presented_height: Option<i32> = None;
         let mut drawn_rows: Vec<(u64, String, i32)> = Vec::new();
         let mut pages = self.card_pages;
-        // 高度过渡：内容变多/变少时窗口高度在 190ms 内平滑长/缩，行不会被硬切。
-        let grow = self.card_size_from;
-        let mut target_height: Option<i32> = None;
         // 不再按时间自动翻页：卡片始终显示第一页，剩下的折叠成「还有 N 条」。
-        let changed = match (&card, &self.card) {
-            (Some(next), Some(previous)) => !next.same_facts(previous) || self.card_page != 0,
-            (None, None) => false,
-            _ => true,
-        };
-        self.render_content(
+        let outcome = self.render_content(
             panel.filter(|_| card.is_some()),
             font_family,
-            changed,
+            dirty,
             |surface, style| {
                 let target = card
                     .as_ref()
                     .map_or(0, |card| card_height(surface, style, card));
                 target_height = Some(target);
-                match grow {
-                    Some((from, start)) if card.is_some() => {
+                // 目标高度变了：从上次实际绘制的高度起步，这一帧先停在旧高度，
+                // 免得先跳到新高度再反向收缩回来。
+                if pending_transition.is_none() && committed_target != Some(target) {
+                    if let Some(from) = committed_height {
+                        pending_transition = Some((from, now));
+                    }
+                }
+                let height = match pending_transition {
+                    Some((from, start)) => {
                         let elapsed = now.saturating_duration_since(start);
                         if elapsed >= CARD_GROW {
                             target
                         } else {
                             let t = elapsed.as_secs_f32() / CARD_GROW.as_secs_f32();
                             let eased = t * t * (3.0 - 2.0 * t);
-                            (f32::from(from as i16) + (target - from) as f32 * eased).round() as i32
+                            (from as f32 + (target - from) as f32 * eased).round() as i32
                         }
                     }
-                    _ => target,
-                }
+                    None => target,
+                };
+                presented_height = Some(height);
+                height
             },
             |surface, style| {
                 if let Some(card) = &card {
@@ -667,29 +752,54 @@ impl CaptionWindow {
                 }
             },
         );
-        // 被删掉的事实在原位淡出（需求 §7.7）：上一帧有、这一帧没有的行，
-        // 保留文字和纵坐标，交给下一帧按 220ms 淡出。
-        let live_rows: Vec<u64> = drawn_rows
-            .iter()
-            .map(|(revision, _, _)| *revision)
-            .collect();
-        for (revision, text, y) in self.last_rows.drain(..) {
-            if !live_rows.contains(&revision) {
-                ghosts.push((text, y, now));
+        // 只有真正提交了画面才更新绘制快照（方案 V4 §04.3 / E02）。
+        // Skipped 保留上一帧快照（不清空、不产生幽灵行）；Failed 不提交，
+        // 下一次重试；Hidden 清掉视觉状态，重新显示时不会复用旧残影。
+        match render_policy::snapshot_action(outcome) {
+            render_policy::SnapshotAction::Commit => {
+                // 被删掉的事实在原位淡出（需求 §7.7）：上一帧有、这一帧没有的行，
+                // 保留文字和纵坐标，交给下一帧按 220ms 淡出。
+                // 判定用行的"身份"（背后的事实），不用行号：前面插入一行不会
+                // 让后面的行被误判成删除（方案 V4 §04.3 / E02）。
+                let live_rows: Vec<u64> = drawn_rows
+                    .iter()
+                    .map(|(identity, _, _)| *identity)
+                    .collect();
+                let mut ghosts = ghosts;
+                for (_, text, y) in render_policy::removed_rows(&self.last_rows, &live_rows) {
+                    ghosts.push((text, y, now));
+                }
+                self.last_rows = drawn_rows;
+                self.ghost_rows = ghosts;
+                if let Some(presented) = presented_height {
+                    self.card_height = Some(presented);
+                }
+                if let Some(target) = target_height {
+                    self.card_target = Some(target);
+                }
+                self.card_size_from = pending_transition
+                    .filter(|(_, start)| now.saturating_duration_since(*start) < CARD_GROW);
+                self.card = card;
+                self.card_pages = pages;
+                // 纯文字卡不分页：页号恒为第一页。
+                self.card_page = 0;
             }
-        }
-        self.last_rows = drawn_rows;
-        self.ghost_rows = ghosts;
-        if let Some(target) = target_height {
-            if self.card_height != Some(target) {
-                self.card_size_from = self.card_height.map(|height| (height, now));
-                self.card_height = Some(target);
+            render_policy::SnapshotAction::Reset => {
+                self.last_rows.clear();
+                self.ghost_rows.clear();
+                self.line_since.clear();
+                self.card_since = None;
+                self.card = None;
+                self.card_pages = 1;
+                self.card_page = 0;
+                self.card_height = None;
+                self.card_target = None;
+                self.card_size_from = None;
+                self.card_arrived = None;
             }
+            // 这一帧没画：上一帧的快照原样留着（行、幽灵、动画时刻都不动）。
+            render_policy::SnapshotAction::Keep => {}
         }
-        self.card = card;
-        self.card_pages = pages;
-        // 纯文字卡不分页：页号恒为第一页。
-        self.card_page = 0;
     }
 }
 
@@ -2205,6 +2315,9 @@ struct CardRow {
     block: usize,
     /// 稳定指纹：片段的稳定 ID + 语义修订号；时间桶与年龄都不参与（D12）。
     revision: u64,
+    /// 这一行的身份：背后的事实（人物行是主体）。用来判断"这一行是不是真的
+    /// 被删了"——行号会变，事实身份不会（方案 V4 §04.3 / E02）。
+    identity: u64,
     /// 段名画在本块第一行左边的缩进列里。
     label: bool,
     body: CardBody,
@@ -2257,12 +2370,58 @@ fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// 片段指纹：同一个片段重新确认（语义修订号不变）不会重新淡入。
-fn row_revision(spans: &[DisplaySpan]) -> u64 {
+/// 一行的身份：它背后是哪些事实。
+///
+/// 只看事实身份，不看修订号、不看文字、不看行号。前面插入一行、或者事实内容
+/// 被改写，这一行的身份都不变——所以"这一行是不是真的被删了"只能靠它判断，
+/// 不能靠行序号，也不能靠"上一帧有没有画出来"（方案 V4 §04.3 / E02）。
+fn row_identity(spans: &[DisplaySpan]) -> u64 {
+    let mut facts: Vec<&str> = spans
+        .iter()
+        .flat_map(|span| span.fact_refs.iter().map(String::as_str))
+        .collect();
+    facts.sort_unstable();
+    facts.dedup();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for span in spans {
-        hash_bytes(&mut hash, span.id.as_bytes());
-        hash_bytes(&mut hash, &span.semantic_revision.to_le_bytes());
+    if facts.is_empty() {
+        // 没有事实身份的行（只有标题会这样）退回用片段 ID。
+        for span in spans {
+            hash_bytes(&mut hash, span.id.as_bytes());
+        }
+    } else {
+        for fact in facts {
+            hash_bytes(&mut hash, fact.as_bytes());
+        }
+    }
+    hash
+}
+
+/// 片段动画键：事实身份 + 语义修订号。
+///
+/// 事实内容被改写时修订号会变，键就变，这一行重新走一次淡入和高亮；只是年龄
+/// 增长、只是时间桶走动，键不变，不会重播动画（方案 V4 §04.2 / E17）。
+fn row_revision(spans: &[DisplaySpan]) -> u64 {
+    let mut facts: Vec<(&str, u32)> = spans
+        .iter()
+        .flat_map(|span| {
+            span.fact_refs
+                .iter()
+                .map(|fact| (fact.as_str(), span.semantic_revision))
+        })
+        .collect();
+    facts.sort_unstable();
+    facts.dedup();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if facts.is_empty() {
+        for span in spans {
+            hash_bytes(&mut hash, span.id.as_bytes());
+            hash_bytes(&mut hash, &span.semantic_revision.to_le_bytes());
+        }
+    } else {
+        for (fact, revision) in facts {
+            hash_bytes(&mut hash, fact.as_bytes());
+            hash_bytes(&mut hash, &revision.to_le_bytes());
+        }
     }
     hash
 }
@@ -2373,7 +2532,7 @@ impl CardLayout {
                     let left = &block.people[0];
                     let right = &block.people[1];
                     let measure_person =
-                        |surface: &mut Surface, person: &DisplayPerson| -> Vec<CardText> {
+                        |surface: &mut Surface, person: &DisplayPerson| -> Vec<(CardText, u64)> {
                             person
                                 .lines
                                 .iter()
@@ -2386,6 +2545,8 @@ impl CardLayout {
                                         [font, age_size],
                                         age_column(font * 6),
                                     )
+                                    .into_iter()
+                                    .map(|text| (text, row_identity(&line.spans)))
                                 })
                                 .collect()
                         };
@@ -2394,6 +2555,10 @@ impl CardLayout {
                     rows.push(CardRow {
                         block: index,
                         revision: label_revision(&format!(
+                            "names/{}/{}",
+                            left.subject_id, right.subject_id
+                        )),
+                        identity: label_revision(&format!(
                             "names/{}/{}",
                             left.subject_id, right.subject_id
                         )),
@@ -2425,6 +2590,16 @@ impl CardLayout {
                         if next_left.is_none() && next_right.is_none() {
                             break;
                         }
+                        // 身份只跟两个人和这一行背后的事实有关，不跟行号有关。
+                        let mut identity: u64 = 0xcbf2_9ce4_8422_2325;
+                        hash_bytes(&mut identity, left.subject_id.as_bytes());
+                        hash_bytes(&mut identity, right.subject_id.as_bytes());
+                        if let Some((_, line)) = &next_left {
+                            hash_bytes(&mut identity, &line.to_le_bytes());
+                        }
+                        if let Some((_, line)) = &next_right {
+                            hash_bytes(&mut identity, &line.to_le_bytes());
+                        }
                         rows.push(CardRow {
                             block: index,
                             revision: label_revision(&format!(
@@ -2433,8 +2608,12 @@ impl CardLayout {
                                 right.subject_id,
                                 rows.len()
                             )),
+                            identity,
                             label: false,
-                            body: CardBody::Pair(next_left, next_right),
+                            body: CardBody::Pair(
+                                next_left.map(|(text, _)| text),
+                                next_right.map(|(text, _)| text),
+                            ),
                         });
                     }
                     columns = Some((column_width, column_gap));
@@ -2445,6 +2624,7 @@ impl CardLayout {
                     rows.push(CardRow {
                         block: index,
                         revision: label_revision(&format!("name/{}", person.subject_id)),
+                        identity: label_revision(&format!("name/{}", person.subject_id)),
                         label: false,
                         body: CardBody::Line(CardText::measure(
                             surface,
@@ -2468,6 +2648,7 @@ impl CardLayout {
                             rows.push(CardRow {
                                 block: index,
                                 revision: row_revision(&line.spans),
+                                identity: row_identity(&line.spans),
                                 label: false,
                                 body: CardBody::Line(text),
                             });
@@ -2498,6 +2679,7 @@ impl CardLayout {
                     rows.push(CardRow {
                         block: index,
                         revision: row_revision(&line.spans),
+                        identity: row_identity(&line.spans),
                         label: first && narrow && part == 0,
                         body: CardBody::Line(text),
                     });
@@ -2791,6 +2973,7 @@ fn sample_display_card() -> DisplayCard {
         blocks: vec![scene, threat, people, support],
         last_effective_report_at: Some(0.0),
         next_temporal_change_at: None,
+        built_at: 0.0,
     }
 }
 
@@ -2815,6 +2998,7 @@ fn simple_card(text: String) -> DisplayCard {
         blocks: Vec::new(),
         last_effective_report_at: None,
         next_temporal_change_at: None,
+        built_at: 0.0,
     }
 }
 
@@ -3010,9 +3194,11 @@ fn draw_card_dim(
         if !text.is_empty()
             && !out_rows
                 .iter()
-                .any(|(revision, _, _)| *revision == row.revision)
+                .any(|(identity, _, _)| *identity == row.identity)
         {
-            out_rows.push((row.revision, text, top));
+            // 快照记的是"这一行的身份"，不是行号：下一帧拿它判断哪一行真的
+            // 消失了，消失的才安排淡出（方案 V4 §04.3 / E02）。
+            out_rows.push((row.identity, text, top));
         }
         top += layout.before_row(row.block, previous);
         let end = (top + row.body.height()).min(limit);

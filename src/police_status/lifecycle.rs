@@ -556,6 +556,68 @@ pub fn format_age(seconds: f64) -> String {
     format!("{}小时前", (seconds / 3600.0).floor() as i64)
 }
 
+/// 下一次时间桶会变的音频时刻（方案 V4 §04.4）。
+///
+/// 时间列的文字按 `format_age` 分桶：不足 5 秒是「刚刚」，之后按 5/10/20/60/
+/// 3600 秒一档。这里算的就是"下一档在什么时候开始"，让调度端知道该在哪个
+/// 时刻之前把画面重画一次。
+///
+/// 返回的是与 `reference_at` 同一个音频时钟上的绝对时刻。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn next_bucket_change(reference_at: f64, now: f64) -> Option<f64> {
+    if !reference_at.is_finite() || !now.is_finite() {
+        return None;
+    }
+    let elapsed = (now - reference_at).max(0.0);
+    let step = if elapsed < 5.0 {
+        5.0
+    } else if elapsed < 30.0 {
+        5.0
+    } else if elapsed < 60.0 {
+        10.0
+    } else if elapsed < 300.0 {
+        20.0
+    } else if elapsed < 3600.0 {
+        60.0
+    } else {
+        3600.0
+    };
+    let next = (elapsed / step).floor() * step + step;
+    Some(reference_at + next)
+}
+
+/// 按给定的有效期规则，算"下一次状态会变的音频时刻"。
+///
+/// 阈值从事实被观察到那一刻起算（和 `view` 同一口径）。返回 None 表示这条
+/// 事实不会再变（永不收起）。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn next_change_from_rule(rule: &Rule, observed_at: f64, now: f64) -> Option<f64> {
+    if !observed_at.is_finite() || !now.is_finite() {
+        return None;
+    }
+    [Some(rule.fresh), rule.stale, rule.historical, rule.hide]
+        .into_iter()
+        .flatten()
+        .map(|threshold| observed_at + threshold)
+        .filter(|at| *at > now)
+        .min_by(|left, right| left.total_cmp(right))
+}
+
+/// 下一次可见变化的最早音频时刻（事实级规则）。
+///
+/// 方案 V4 §04.4：卡面上的文字会因为事实老化而改写（"最后已知…"），也会因为
+/// 到点而整条隐藏；这两种变化都要让渲染端知道什么时候该重画。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn next_lifecycle_change(
+    target: &str,
+    detail: &str,
+    values: &std::collections::BTreeMap<String, String>,
+    observed_at: f64,
+    now: f64,
+) -> Option<f64> {
+    next_change_from_rule(&rule(target, detail, values), observed_at, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,5 +915,43 @@ mod tests {
         assert_eq!(format_age(3_599.0), "59分钟前");
         assert_eq!(format_age(3_600.0), "1小时前");
         assert_eq!(format_age(-3.0), "刚刚");
+    }
+
+    #[test]
+    fn the_next_bucket_lands_on_the_bucket_edge() {
+        // §04.4：下一次时间桶变化就在下一档的边界上。
+        assert_eq!(next_bucket_change(100.0, 100.0), Some(105.0));
+        assert_eq!(next_bucket_change(100.0, 104.9), Some(105.0));
+        assert_eq!(next_bucket_change(100.0, 105.0), Some(110.0));
+        assert_eq!(next_bucket_change(100.0, 129.5), Some(130.0));
+        assert_eq!(next_bucket_change(100.0, 130.0), Some(140.0));
+        assert_eq!(next_bucket_change(100.0, 159.9), Some(160.0));
+        assert_eq!(next_bucket_change(100.0, 160.0), Some(180.0));
+        assert_eq!(next_bucket_change(100.0, 399.9), Some(400.0));
+        assert_eq!(next_bucket_change(100.0, 400.0), Some(460.0));
+        assert_eq!(next_bucket_change(100.0, 3_699.9), Some(3_700.0));
+    }
+
+    #[test]
+    fn a_bucket_change_is_never_in_the_past() {
+        assert_eq!(next_bucket_change(100.0, 90.0), Some(105.0));
+        assert_eq!(next_bucket_change(f64::NAN, 10.0), None);
+    }
+
+    #[test]
+    fn the_next_lifecycle_change_is_the_next_threshold() {
+        // visual.lost：30 秒新鲜、60 秒变旧（§4.2）。
+        let lost = values(&[("state", "lost")]);
+        let rule = rule("visual", "", &lost);
+        assert_eq!(next_change_from_rule(&rule, 100.0, 100.0), Some(130.0));
+        assert_eq!(next_change_from_rule(&rule, 100.0, 120.0), Some(130.0));
+        assert_eq!(next_change_from_rule(&rule, 100.0, 140.0), Some(160.0));
+        // 全部阈值都过了就没有下一次变化。
+        assert_eq!(next_change_from_rule(&rule, 100.0, 1_000.0), None);
+        // 事实级入口和规则级入口给的是同一个答案。
+        assert_eq!(
+            next_lifecycle_change("visual", "", &lost, 100.0, 140.0),
+            Some(160.0)
+        );
     }
 }
