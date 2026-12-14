@@ -65,7 +65,6 @@ fn compose_panels(
     settings: &Settings,
     layout: Option<&HudLayout>,
     active: [bool; Module::ALL.len()],
-    alert: Option<HudPanel>,
 ) -> [Option<HudPanel>; Module::ALL.len()] {
     let [x, y, width, height] = bounds;
     let mut obstacles = Vec::with_capacity(7);
@@ -76,7 +75,6 @@ fn compose_panels(
         width * 8 / 10,
         height * 10 / 100,
     ]);
-    obstacles.extend(alert.map(|panel| panel.bounds));
     let mut result = Module::ALL.map(|module| {
         let block = settings.subtitle_styles.blocks.get(module);
         let imported = layout.is_some()
@@ -119,21 +117,6 @@ fn compose_panels(
         }
     }
     result
-}
-
-fn alert_panel(bounds: [i32; 4], settings: &Settings) -> HudPanel {
-    let [x, y, width, height] = bounds;
-    let mut panel = place(Module::PoliceStatus, bounds, settings, None);
-    let banner_width = (width / 3).max(1);
-    let banner_height = (panel.font_size * 4).clamp(1, height.max(1));
-    panel.bounds = [
-        x + (width - banner_width) / 2,
-        y + height / 22,
-        banner_width,
-        banner_height,
-    ];
-    panel.top_inset = Some(0);
-    panel
 }
 
 struct CaptionWindow {
@@ -190,7 +173,6 @@ type PanelLayout = [Option<HudPanel>; Module::ALL.len()];
 struct LayoutInputs {
     viewport: [i32; 4],
     visible: [bool; Module::ALL.len()],
-    alert: Option<HudPanel>,
 }
 
 impl CaptionWindow {
@@ -826,7 +808,6 @@ impl Drop for CaptionWindow {
 pub struct Window {
     windows: Vec<CaptionWindow>,
     police_card: CaptionWindow,
-    police_alert: CaptionWindow,
     lyrics_window: CaptionWindow,
     lyrics: lyrics_view::View,
 }
@@ -846,12 +827,10 @@ impl Window {
             .map(|_| CaptionWindow::create(module))
             .collect::<Result<_>>()?;
         let police_card = CaptionWindow::create(module)?;
-        let police_alert = CaptionWindow::create(module)?;
         let lyrics_window = CaptionWindow::create(module)?;
         Ok(Self {
             windows,
             police_card,
-            police_alert,
             lyrics_window,
             lyrics: lyrics_view::View::default(),
         })
@@ -1033,46 +1012,17 @@ impl Window {
                     },
                 visible_channels.police && police_mode.shows_card() && hud.police.is_some(),
             ];
-            let alert_text = hud.police.as_ref().and_then(|card| {
-                card.blocks
-                    .iter()
-                    .find(|block| block.kind == display_model::BlockKind::Event)
-                    .and_then(|block| {
-                        // 重大事件提醒只在事发后 6 秒内单独弹出（需求 §9：3～6 秒）；
-                        // 同一句重复播报文字不变，窗口内容不变，不会再弹一次。
-                        block
-                            .lines
-                            .iter()
-                            .find(|line| line.age.is_some_and(|age| age < 6))
-                    })
-                    .map(|line| {
-                        line.spans
-                            .iter()
-                            .map(|span| span.text.as_str())
-                            .collect::<String>()
-                    })
-            });
-            let notice_panel = active_bounds
-                .filter(|_| active[4] && alert_text.is_some())
-                .map(|bounds| alert_panel(bounds, &settings));
             let [radio_panel, lyrics_panel, npc_panel, broadcast_panel, card_panel] = active_bounds
                 .map(|viewport| {
                     let inputs = LayoutInputs {
                         viewport,
                         visible: active,
-                        alert: notice_panel,
                     };
                     if last_layout
                         .as_ref()
                         .is_none_or(|(previous, _)| *previous != inputs)
                     {
-                        let panels = compose_panels(
-                            viewport,
-                            &settings,
-                            layout.as_ref(),
-                            active,
-                            notice_panel,
-                        );
+                        let panels = compose_panels(viewport, &settings, layout.as_ref(), active);
                         last_layout = Some((inputs, panels));
                     }
                     last_layout
@@ -1123,18 +1073,11 @@ impl Window {
             }
             let police_font = settings.subtitle_styles.blocks.police_status.font_family();
             let review_window = card_review_window(settings.subtitle_styles.police_idle_seconds());
-            self.police_alert.card(
-                alert_text.map(simple_card),
-                notice_panel,
-                police_font,
-                now,
-                review_window,
-            );
-            // 上面的弹窗是**同一份事实的第二个视图**，不是把事实搬走。
-            // 以前这里会把那行 `Event` 从卡片里 `retain` 掉，卡片于是只剩年龄和
-            // 种族两行（现场日志：`card 0s | 警情动态 | 30多岁 | 白人男性`）；
-            // 弹窗把那行摘走之后卡片若变空还会被置 `None`，于是「卡片没常驻」。
-            // 现在两边都显示同一行，卡片只由 `Stream::reset`（换频道、断流）清掉。
+            // 重大事件只有一个提醒来源：卡内标题下的 Event 行（需求 §9、V3 §401）。
+            // 以前这里还有一个 `police_alert` 独立窗口，把同一行当卡头标题再画一次；
+            // 它的横幅正好压在卡标题行上（banner y=154..242 对卡标题行 y=152..182），
+            // 于是屏幕上同时出现两个标题。现在不再画第二个视图：事件行留在卡里，
+            // 按 6.5 秒满亮 → 淡出 → 30 秒隐藏走完生命周期，卡只由 `Stream::reset` 清掉。
             self.police_card
                 .card(hud.police, card_panel, police_font, now, review_window);
             let view = &mut self.lyrics;
@@ -1159,9 +1102,7 @@ impl Window {
                             radio: self.windows[0].visible,
                             music: self.lyrics_window.visible,
                             npc: self.windows[1].visible,
-                            police: self.windows[2].visible
-                                || self.police_card.visible
-                                || self.police_alert.visible,
+                            police: self.windows[2].visible || self.police_card.visible,
                         },
                     };
                     let viewport = foreground.map(|[_, _, w, h]| [w, h]).or(report.viewport);
@@ -2352,6 +2293,82 @@ mod police_card_text_tests {
         }
     }
 
+    /// 一张只含重大事件的卡：标题 + 事件行。
+    fn card_with_event_line() -> DisplayCard {
+        use crate::police_status::display_model::{
+            BlockKind, DisplayBlock, DisplayHeading, DisplayLine, DisplaySpan,
+            Layout as BlockLayout,
+        };
+        use crate::police_status::lifecycle::Freshness;
+        let span = |id: &str, text: &str, tone: Tone| DisplaySpan {
+            id: id.to_string(),
+            fact_refs: Vec::new(),
+            text: text.to_string(),
+            tone,
+            freshness: Freshness::Fresh,
+            certainty: crate::police_status::fact_view::Certainty::Confirmed,
+            semantic_revision: 0,
+            component: String::new(),
+            component_revision: 0,
+            last_changed_at: 0.0,
+        };
+        DisplayCard {
+            incident_epoch: "round-1".to_string(),
+            heading: DisplayHeading {
+                spans: vec![span("heading/s0", "警情动态", Tone::Primary)],
+                tone: Tone::Primary,
+                time: None,
+            },
+            blocks: vec![DisplayBlock {
+                id: "event".to_string(),
+                kind: BlockKind::Event,
+                label: "事件".to_string(),
+                priority: 0,
+                layout: BlockLayout::Rows,
+                lines: vec![DisplayLine {
+                    id: "event/fact".to_string(),
+                    spans: vec![span("event/fact/s0", "警员倒地", Tone::ThreatConfirmed)],
+                    time: None,
+                    age: None,
+                    priority: 0,
+                }],
+                people: Vec::new(),
+            }],
+            last_effective_report_at: None,
+            next_temporal_change_at: None,
+            built_at: 0.0,
+        }
+    }
+
+    /// 重大事件只画一行，而且不会变成第二个卡头。
+    ///
+    /// 以前还有一个 `police_alert` 独立窗口，把同一行当卡头标题再画一次；
+    /// 它的横幅正好压在卡标题行上（banner y=154..242 对卡标题行 y=152..182），
+    /// 屏幕上于是同时出现两个标题。现在警情只有一个渲染窗口，事件归卡内所有。
+    #[test]
+    fn the_major_event_line_is_drawn_once_inside_the_card() -> Result<()> {
+        let mut surface = Surface::new(360, 220)?;
+        let panel = HudPanel::place(
+            Module::PoliceStatus,
+            [1920, 1080],
+            &Settings::default(),
+            None,
+        );
+        let card = card_with_event_line();
+        let layout = CardLayout::measure(&mut surface, panel, &card);
+        let (rows, _) = layout.visible(layout.height());
+        let hits = rows
+            .iter()
+            .filter(|&&index| row_text(&layout.rows[index]).contains("警员倒地"))
+            .count();
+        assert_eq!(hits, 1, "重大事件在卡内只应画一行");
+        // 事件文字不能出现在卡头：卡头是状态句，事件只做正文的第一行。
+        for text in &layout.heading {
+            assert!(!String::from_utf16_lossy(&text.text).contains("警员倒地"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn the_remaining_count_counts_facts_not_visual_rows() -> Result<()> {
         let mut surface = Surface::new(360, 220)?;
@@ -3173,33 +3190,6 @@ fn sample_display_card() -> DisplayCard {
         },
         blocks: vec![scene, threat, people, support],
         last_effective_report_at: Some(0.0),
-        next_temporal_change_at: None,
-        built_at: 0.0,
-    }
-}
-
-/// 单独弹出的重大事件提醒：一行文字，没有正文块。
-fn simple_card(text: String) -> DisplayCard {
-    DisplayCard {
-        incident_epoch: String::new(),
-        heading: crate::police_status::display_model::DisplayHeading {
-            spans: vec![crate::police_status::display_model::DisplaySpan {
-                id: "alert/s0".to_string(),
-                fact_refs: Vec::new(),
-                text,
-                tone: Tone::Primary,
-                freshness: crate::police_status::lifecycle::Freshness::Fresh,
-                certainty: crate::police_status::fact_view::Certainty::Confirmed,
-                semantic_revision: 0,
-                component: String::new(),
-                component_revision: 0,
-                last_changed_at: 0.0,
-            }],
-            tone: Tone::Primary,
-            time: None,
-        },
-        blocks: Vec::new(),
-        last_effective_report_at: None,
         next_temporal_change_at: None,
         built_at: 0.0,
     }

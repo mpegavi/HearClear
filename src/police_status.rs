@@ -9232,6 +9232,27 @@ mod tests {
         assert_eq!(text, "标题：警情动态 [5秒前]\n[事件]\n  警员倒地\n");
     }
 
+    /// 单一提醒来源：重大事件在整张卡上只出现一次。
+    ///
+    /// 渲染端以前还有一个 `police_alert` 独立窗口，把同一行当卡头标题再画一次；
+    /// 那个横幅正好压在卡标题行上（banner y=154..242 对卡标题行 y=152..182），
+    /// 屏幕上于是同时出现两个标题。现在事件只由卡内 Event 行承担（需求 §9、
+    /// V3 §401）：6.5 秒满亮 → 淡出 → 30 秒隐藏，不再另开弹窗。
+    #[test]
+    fn a_major_event_is_written_once_on_the_card() {
+        let card = card_of(
+            json!([{"target":"majorEvent","values":{"kind":"officer_down","label":"警员倒地"}}]),
+            105.0,
+        );
+        let hits = all_spans(&card)
+            .into_iter()
+            .filter(|span| span.text == "警员倒地")
+            .count();
+        assert_eq!(hits, 1, "重大事件在卡上只应出现一次");
+        // 事件行仍是最重的确认红：醒目靠颜色和位置，不靠第二个窗口。
+        assert!(has_span(&card, "警员倒地", display_model::Tone::ThreatConfirmed));
+    }
+
     /// §7.5 / E15：目击者的话不能写成「确认持械」——来源比 `certainty` 更硬。
     #[test]
     fn snapshot_four_a_witness_reports_a_weapon() {
