@@ -36,6 +36,46 @@ impl Certainty {
     }
 }
 
+/// 一条事实的确定程度与时态。四个维度各自独立，谁也不覆盖谁
+/// （方案 V4 §5.1 / E18）。
+///
+/// 旧实现把「时态是历史」直接折进 `Certainty::Historical` 就返回，于是
+/// 「历史上的一次疑似目击」既不是疑似也不是历史，两种说法都没了。现在
+/// 证据确定程度、领域确定程度、原始时态、证据来源分开存，组合出来的
+/// 显示文案再由组合器决定。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CertaintyProfile {
+    /// 证据确定程度：警方确认 / 疑似 / 未知。
+    pub evidence: Certainty,
+    /// 证据确定程度的原始取值（`asserted` / `confirmed` / `possible` …）。
+    pub evidence_raw: String,
+    /// 领域内确定程度（威胁等自带 `certainty` 的事实）。
+    pub domain: Certainty,
+    /// 领域内确定程度的原始取值。
+    pub domain_raw: String,
+    /// 原始时态（`current` / `historical` / `future` / `event_time`）。
+    pub time_scope: String,
+    /// 证据来源（警员 / 目击者 / 监控 / 追踪器 / 调度中心）。
+    pub source: String,
+}
+
+impl CertaintyProfile {
+    /// 是不是「疑似」：证据或领域任一为疑似就是疑似。
+    pub(crate) fn is_possible(&self) -> bool {
+        matches!(self.evidence, Certainty::Possible) || matches!(self.domain, Certainty::Possible)
+    }
+
+    /// 是不是「历史上说的」。
+    pub(crate) fn is_historical_scope(&self) -> bool {
+        self.time_scope == "historical"
+    }
+
+    /// 是不是「还没发生」（命令、计划）。
+    pub(crate) fn is_future(&self) -> bool {
+        self.time_scope == "future"
+    }
+}
+
 /// 一条事实的结构化视图。
 #[derive(Clone, Debug)]
 pub(crate) struct FactView {
@@ -65,8 +105,8 @@ pub(crate) struct FactView {
     pub revision: u32,
     /// 生命周期状态。
     pub freshness: Freshness,
-    /// 确定度。
-    pub certainty: Certainty,
+    /// 确定程度与时态（四个维度独立）。
+    pub certainty_profile: CertaintyProfile,
     /// 证据来源（警员 / 目击者 / 监控 / 追踪器 / 调度中心）。
     pub evidence_source: String,
     /// 时间范围（`historical` / `future` / 未指定）。
@@ -86,12 +126,17 @@ impl FactView {
 
     /// 是否只是「可能」。
     pub(crate) fn is_possible(&self) -> bool {
-        self.certainty == Certainty::Possible
+        self.certainty_profile.is_possible()
     }
 
-    /// 是否是历史叙述。
+    /// 是否是历史叙述（报告本身就是讲过去的事）。
     pub(crate) fn is_historical(&self) -> bool {
-        self.certainty == Certainty::Historical
+        self.certainty_profile.is_historical_scope()
+    }
+
+    /// 显示层要不要历史化（过期到「最后已知 / 上次通报」那一档）。
+    pub(crate) fn is_stale_view(&self) -> bool {
+        self.freshness.dimmed()
     }
 
     /// 是否已经过了新鲜窗口（文字要变淡，但内容还在）。
@@ -114,16 +159,33 @@ impl FactView {
     }
 }
 
-/// 从事实的原始值推出确定度。
-pub(crate) fn certainty_of(values: &BTreeMap<String, String>) -> Certainty {
-    let evidence = values.get("evidenceCertainty").map(String::as_str);
-    let scope = values.get("timeScope").map(String::as_str);
-    if scope == Some("historical") {
-        return Certainty::Historical;
-    }
-    match evidence {
-        Some("possible") => Certainty::Possible,
-        Some("confirmed") => Certainty::Confirmed,
+/// 从事实的原始值推出确定程度与时态（方案 V4 §5.1 / E18）。
+///
+/// 注意：这里**不**再让「时态是历史」盖掉「疑似」。历史上的一次疑似目击
+/// 同时是历史叙述和疑似，两件事都要能查得到。
+pub(crate) fn certainty_profile(values: &BTreeMap<String, String>) -> CertaintyProfile {
+    let evidence_raw = values.get("evidenceCertainty").cloned().unwrap_or_default();
+    let domain_raw = values.get("certainty").cloned().unwrap_or_default();
+    let evidence = match evidence_raw.as_str() {
+        "possible" | "suspected" => Certainty::Possible,
+        "confirmed" => Certainty::Confirmed,
         _ => Certainty::Unknown,
+    };
+    let domain = match domain_raw.as_str() {
+        "possible" | "suspected" => Certainty::Possible,
+        "confirmed" => Certainty::Confirmed,
+        _ => Certainty::Unknown,
+    };
+    CertaintyProfile {
+        evidence,
+        evidence_raw,
+        domain,
+        domain_raw,
+        time_scope: values.get("timeScope").cloned().unwrap_or_default(),
+        source: values
+            .get("evidenceSource")
+            .or_else(|| values.get("source"))
+            .cloned()
+            .unwrap_or_default(),
     }
 }

@@ -571,7 +571,7 @@ fn span_of(view: &FactView, text: &str, id: String, tone: Tone) -> DisplaySpan {
         text: text.to_owned(),
         tone,
         freshness: view.freshness,
-        certainty: view.certainty,
+        certainty: view.certainty_profile.evidence,
         semantic_revision: view.revision,
         last_changed_at: view.last_changed_at,
     }
@@ -597,6 +597,62 @@ fn line_of(
         time,
         age: view.age_seconds,
         priority,
+    }
+}
+
+/// 组装一行；没有任何可显示文字时返回 `None`。
+///
+/// 方案 V4 §5.4：允许 `FactView.text` 为空（结构化字段才是事实本体），但最终
+/// 卡面上不允许出现空行。
+#[allow(dead_code)]
+fn try_line(
+    view: &FactView,
+    id: String,
+    parts: &[(String, Tone)],
+    priority: u8,
+    time: Option<DisplayTime>,
+) -> Option<DisplayLine> {
+    let parts: Vec<(String, Tone)> = parts
+        .iter()
+        .filter(|(text, _)| !text.trim().is_empty())
+        .cloned()
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(line_of(view, id, &parts, priority, time))
+}
+
+/// 一条事实的显示文字：中文投影为空时，用已经核实过的结构化字段兜底。
+///
+/// 兜底只拼「上游确实说过」的字段，不做猜测：威胁没有 label/weapon 时宁可
+/// 返回空（那一行不出现），也不编一句「疑似持械」。
+#[allow(dead_code)]
+fn fact_text(view: &FactView) -> String {
+    let text = view.text.trim();
+    if !text.is_empty() {
+        return text.to_owned();
+    }
+    match view.kind {
+        CardFieldKind::Threat => {
+            for key in ["label", "weaponLabel", "weapon", "description"] {
+                if let Some(value) = view
+                    .value(key)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    return value.to_owned();
+                }
+            }
+            match (view.value("certainty"), view.value("armed")) {
+                (Some("confirmed"), _) => "确认持械".to_owned(),
+                (_, Some("true")) => "疑似持械".to_owned(),
+                _ => String::new(),
+            }
+        }
+        CardFieldKind::Mobility => vehicle_fact_text(view),
+        CardFieldKind::Clothing | CardFieldKind::Appearance => person_text(view),
+        _ => String::new(),
     }
 }
 
@@ -650,13 +706,15 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
             .then_with(|| left.observed_at.total_cmp(&right.observed_at))
     });
     for view in ordered {
-        lines.push(line_of(
+        if let Some(line) = try_line(
             view,
             format!("scene/loc/{}/{}", view.subject_id, view.slot),
-            &[(view.text.clone(), tone_for(view))],
+            &[(fact_text(view), tone_for(view))],
             location_priority(view),
             Some(time_of(view.observed_at, now, TimeKind::LastObservation)),
-        ));
+        ) {
+            lines.push(line);
+        }
     }
     for view in vehicles.values() {
         let (prefix, tone) = vehicle_prefix(view);
@@ -665,14 +723,16 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
             parts.push((prefix, tone));
         }
         parts.push((vehicle_fact_text(view), tone));
-        lines.push(line_of(
+        if let Some(line) = try_line(
             view,
             format!("scene/veh/{}", view.subject_id),
             &parts,
             1,
             // §07.8：载具默认不显示时间（颜色、型号、方向都不带时间）。
             None,
-        ));
+        ) {
+            lines.push(line);
+        }
     }
     lines
 }
@@ -814,13 +874,15 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
             .unwrap_or_else(|| "嫌疑人（未具名）".to_owned());
         let mut person_lines = Vec::new();
         for view in facts {
-            person_lines.push(line_of(
+            if let Some(line) = try_line(
                 view,
                 format!("person/{subject_id}/{}", view.fact_id()),
                 &[(person_text(view), tone_for(view))],
                 person_priority(view),
                 None,
-            ));
+            ) {
+                person_lines.push(line);
+            }
         }
         if two_people {
             people.push(DisplayPerson {
@@ -895,7 +957,7 @@ fn person_text(view: &FactView) -> String {
                 format!("{part} · {body}")
             }
         }
-        _ => view.text.clone(),
+        _ => fact_text(view),
     }
 }
 
@@ -930,8 +992,8 @@ fn unassigned_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
     }
     let lines = facts
         .iter()
-        .map(|view| {
-            line_of(
+        .filter_map(|view| {
+            try_line(
                 view,
                 format!("unassigned/{}", view.fact_id()),
                 &[(person_text(view), tone_for(view))],
@@ -975,11 +1037,11 @@ fn support_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
     });
     let lines = ordered
         .iter()
-        .map(|view| {
-            line_of(
+        .filter_map(|view| {
+            try_line(
                 view,
                 format!("support/{}", view.fact_id()),
-                &[(view.text.clone(), tone_for(view))],
+                &[(fact_text(view), tone_for(view))],
                 support_priority(view),
                 Some(time_of(view.observed_at, now, TimeKind::LastReport)),
             )
@@ -1020,11 +1082,11 @@ fn tracker_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
     }
     let lines = facts
         .iter()
-        .map(|view| {
-            line_of(
+        .filter_map(|view| {
+            try_line(
                 view,
                 format!("tracker/{}", view.fact_id()),
-                &[(view.text.clone(), Tone::Tracker)],
+                &[(fact_text(view), Tone::Tracker)],
                 0,
                 Some(time_of(view.observed_at, now, TimeKind::LastReport)),
             )
@@ -1054,11 +1116,11 @@ fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
     }
     let lines = facts
         .iter()
-        .map(|view| {
-            line_of(
+        .filter_map(|view| {
+            try_line(
                 view,
                 format!("event/{}", view.fact_id()),
-                &[(view.text.clone(), Tone::ThreatConfirmed)],
+                &[(fact_text(view), Tone::ThreatConfirmed)],
                 0,
                 None,
             )
@@ -1238,11 +1300,11 @@ fn threat_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
     }
     let lines = views
         .iter()
-        .map(|view| {
-            line_of(
+        .filter_map(|view| {
+            try_line(
                 view,
                 format!("threat/{}", view.fact_id()),
-                &[(view.text.clone(), tone_for(view))],
+                &[(fact_text(view), tone_for(view))],
                 0,
                 None,
             )
@@ -1265,126 +1327,109 @@ fn threat_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
 /// 「失去目视 · 正在搜寻」；搜寻命令写「已下令搜寻」；目视事实超过 30 秒就写成
 /// 「上次通报 · …」，不再说成「正在追捕」。
 #[allow(dead_code)]
+/// 标题判定（方案 V4 §06 / E04）。
+///
+/// 只用已经归并好的状态投影（`StatusContext`）和自己的生命周期，不再按类别
+/// rank 猜、也不再用固定的 30 秒阈值另起一套过期规则：
+///
+/// 1. 全局跟丢 + 搜寻：同轮、全局、之后没有再看到人；独立的下达命令不写成
+///    「正在搜寻」；
+/// 2. 警方目视：重新目视优先于旧跟丢，追捕仍在就没被跟丢；
+/// 3. 区域警戒：只有它确实是当前阶段时才出现，不无条件盖住新状态；
+/// 4. 只有目击者/监控报告、只有疑似发现；
+/// 5. 有有效情报但没有有效警情阶段：警情动态。
+///
+/// 任何一支都不修改事实，也不因为超时编造跟丢、搜寻或结束。
 pub(crate) fn heading(
-    views: &[FactView],
+    context: &super::StatusContext,
     traits_known: bool,
-    now: f64,
     last_report_at: Option<f64>,
 ) -> Heading {
-    let general = |target: &str| -> Option<&FactView> {
-        views
-            .iter()
-            .filter(|view| view.target == target && view.subject_id.is_empty())
-            .max_by(|left, right| left.observed_at.total_cmp(&right.observed_at))
-    };
-    // 区域警戒：目标特征已知与否决定后半句。
-    if general("wantedPhase").is_some_and(|view| view.value("state") == Some("heat")) {
-        return Heading {
-            text: format!(
-                "区域警戒 · {}",
-                if traits_known {
-                    "已掌握目标特征"
-                } else {
-                    "目标特征未知"
-                }
-            ),
-            tone: Tone::Search,
-            last_report_at,
-        };
-    }
-    // 失去目视 + 正在搜寻。
-    let loss = views
-        .iter()
-        .filter(|view| {
-            (view.target == "wantedPhase" && view.value("state") == Some("visual_lost"))
-                || (view.target == "visual" && view.value("state") == Some("lost"))
-        })
-        .max_by(|left, right| left.observed_at.total_cmp(&right.observed_at));
-    if let (Some(search), Some(loss)) = (general("search"), loss) {
-        if search.value("state") == Some("active") {
-            let text = if now - loss.observed_at >= super::VISUAL_STALE_AFTER {
-                "正在搜寻 · 此前失去目视"
-            } else {
-                "失去目视 · 正在搜寻"
-            };
-            return Heading {
-                text: text.to_owned(),
-                tone: Tone::Search,
-                last_report_at,
-            };
-        }
-    }
-    // 目视 + 追捕 = 目视追捕（方案 §06.2 / 案例 A）。
-    let visual = views
-        .iter()
-        .filter(|view| {
-            view.target == "visual"
-                && matches!(view.value("state"), Some("visual") | Some("regained"))
-        })
-        .max_by(|left, right| left.observed_at.total_cmp(&right.observed_at));
-    let pursuit = views
-        .iter()
-        .filter(|view| view.target == "wantedPhase" && view.value("state") == Some("pursuit"));
-    if let Some(visual) = visual {
-        if pursuit.clone().next().is_some() {
-            let mut text = "目视追捕".to_owned();
-            if now - visual.observed_at >= super::VISUAL_STALE_AFTER {
-                text = format!("上次通报 · {text}");
-            }
-            return Heading {
-                text,
-                tone: Tone::Visual,
-                last_report_at,
-            };
-        }
-    }
-    // 其余按优先级：目视（确认） > 通缉阶段 > 搜寻 > 其它目视状态。
-    let phase = views
-        .iter()
-        .filter(|view| matches!(view.target.as_str(), "visual" | "wantedPhase" | "search"))
-        .max_by(|left, right| {
-            let rank = |view: &FactView| match view.target.as_str() {
-                "visual" if matches!(view.value("state"), Some("visual" | "regained")) => 3,
-                "wantedPhase" => 2,
-                "search" => 1,
-                _ => 0,
-            };
-            rank(left)
-                .cmp(&rank(right))
-                .then_with(|| left.observed_at.total_cmp(&right.observed_at))
-        });
-    let Some(phase) = phase else {
-        return Heading {
-            text: "警情动态".to_owned(),
-            tone: Tone::Primary,
-            last_report_at,
-        };
-    };
-    let mut text = phase.text.clone();
-    let tone = match phase.target.as_str() {
-        "visual" => match phase.value("state") {
-            Some("visual") | Some("regained") => Tone::Visual,
-            Some("lost") => Tone::Secondary,
-            _ => Tone::Reported,
-        },
-        "search" => Tone::Search,
-        "wantedPhase" => match phase.value("state") {
-            Some("pursuit") => Tone::Visual,
-            Some("visual_lost") => Tone::Secondary,
-            _ => Tone::Responding,
-        },
-        _ => Tone::Primary,
-    };
-    // §06.4：目视事实超过 30 秒且没有更新的状态时，标题写成「上次通报 · …」。
-    if phase.target == "visual"
-        && matches!(phase.value("state"), Some("visual") | Some("regained"))
-        && now - phase.observed_at >= super::VISUAL_STALE_AFTER
-    {
-        text = format!("上次通报 · {text}");
-    }
-    Heading {
+    let heading = |text: String, tone: Tone| Heading {
         text,
         tone,
         last_report_at,
+    };
+    let stale = |text: String, tone: Tone, signal: &super::PhaseSignal| {
+        if signal.is_stale() {
+            heading(format!("上次通报：{text}"), Tone::Historical)
+        } else {
+            heading(text, tone)
+        }
+    };
+    // ① 全局跟丢 + 搜寻。跟丢之后又看到人就不写搜寻。
+    if let (Some(loss), Some(search)) = (context.loss.as_ref(), context.search.as_ref()) {
+        if matches!(search.state.as_str(), "active" | "ordered" | "requested")
+            && !context.sighted_after_loss()
+        {
+            if search.is_stale() {
+                return heading("上次通报：区域搜寻".to_owned(), Tone::Historical);
+            }
+            if loss.is_stale() {
+                return heading("正在搜寻 · 此前失去目视".to_owned(), Tone::Search);
+            }
+            let text = if search.state == "active" {
+                "失去目视 · 正在搜寻"
+            } else {
+                // 独立的下达命令不得写成正在搜寻（§06.5）。
+                "失去目视 · 已下令搜寻"
+            };
+            return heading(text.to_owned(), Tone::Search);
+        }
     }
+    // ② 警方目视。重新目视要新于旧的跟丢与搜寻。
+    if let Some(visual) = context.visual.as_ref() {
+        let regained = visual.state == "regained"
+            && context
+                .loss
+                .as_ref()
+                .is_none_or(|loss| visual.observed_at > loss.observed_at)
+            && context
+                .search
+                .as_ref()
+                .is_none_or(|search| visual.observed_at > search.observed_at);
+        if regained && !visual.is_stale() {
+            return heading("重新目视".to_owned(), Tone::Visual);
+        }
+        if context.pursuit.is_some() {
+            return stale("目视追捕".to_owned(), Tone::Visual, visual);
+        }
+        if !visual.text.trim().is_empty() {
+            return stale(visual.text.clone(), Tone::Visual, visual);
+        }
+    }
+    // 追捕仍在、目视已经旧：写「上次通报」，不能无依据变成跟丢。
+    if let Some(pursuit) = context.pursuit.as_ref() {
+        if !pursuit.text.trim().is_empty() {
+            return stale(pursuit.text.clone(), Tone::Visual, pursuit);
+        }
+    }
+    // ③ 区域警戒：只有确实是当前阶段才显示。
+    if let Some(heat) = context.heat.as_ref() {
+        let superseded = context
+            .pursuit
+            .as_ref()
+            .is_some_and(|pursuit| pursuit.observed_at > heat.observed_at);
+        if !superseded {
+            let traits = if traits_known {
+                "已掌握目标特征"
+            } else {
+                "目标特征未知"
+            };
+            return stale(format!("区域警戒 · {traits}"), Tone::Search, heat);
+        }
+    }
+    // ④ 只有目击者/监控的报告，或只有疑似发现。
+    if let Some(witness) = context.witness_report.as_ref() {
+        let text = match witness.source {
+            super::ReportSource::Monitor => "收到监控通报",
+            _ => "收到目击报告",
+        };
+        return stale(text.to_owned(), Tone::Reported, witness);
+    }
+    if let Some(suspected) = context.suspected.as_ref() {
+        return stale("疑似发现目标".to_owned(), Tone::Uncertain, suspected);
+    }
+    // ⑤ 有情报但没有有效警情阶段。
+    heading("警情动态".to_owned(), Tone::Primary)
 }

@@ -18,12 +18,18 @@
 
 ## 批次 2 · v2.13.0 · 过期语义与生命周期统一（E14 / E04 / E18 / E19）
 
-| 项 | 状态 |
-| --- | --- |
-| E14 | 待做 |
-| E04 | 待做 |
-| E18 | 待做 |
-| E19 | 待做 |
+| 项 | 问题 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| E14 | 标题与状态历史化读固定阈值（`VISUAL_STALE_AFTER = 30`），缓存已由 `next_temporal_change_at` 驱动但标题没跟上 | `composer::heading` 只读 `PhaseSignal.freshness`（`lifecycle::view` 现算）；`PhaseSignal::is_stale` 统一「上次通报：…」写法；旧 `search_heading` 退为测试对照 | `a_sighting_turns_into_a_last_report_once_it_is_stale`、`losing_the_sighting_while_the_search_runs_changes_the_title`、`a_search_order_is_written_as_an_order_and_turns_into_history_afterwards` |
+| E04 | 目视来源不区分（目击者的话冒充警方目视）、单个观察者的 lost 会变成全局跟丢、heat 无条件早退、possible/future/historical 也能改标题 | `ReportSource` + `report_source()`；`PhaseSignal` / `StatusContext` / `StatusContext::sighted_after_loss()`；`Intelligence::status_context()` 只收可靠、当前、可见的事实；`keep_newer` 取最新；标题七段判定（跟丢+搜寻 → 目视/重新目视 → 追捕 → 区域警戒 → 目击/监控 → 疑似 → 警情动态） | `a_single_watchers_loss_does_not_become_a_global_loss`、`an_expired_heat_does_not_cover_a_newer_sighting`、`a_witness_report_stays_a_report_beside_a_chase` |
+| E18 | 事实能否入库由中文投影（`field_text`）决定；确定度、时间范围、来源三个维度互相覆盖 | `fact_views` 顺序改为 显示类型 → 组件切片 → `keys::has_renderable_payload` → 生命周期 → 中文投影；`fact_view::CertaintyProfile` 拆开证据确定度 / 领域确定度 / 时间范围 / 来源，`FactView::is_historical()`、`is_possible()` 改读 profile；生命周期表按 §05.3 校正 `location.destination`（fading 15/45/45）、`appearance`（known_after 5）、`mobility`（徒步与乘车同为 aged 30/60） | `a_historical_possible_report_keeps_both_qualities`、`the_default_rules_follow_the_published_table`、`restating_the_same_thing_moves_the_report_clock_but_not_the_change_clock` |
+| E19 | 只上报结构化字段（例如只有 `weapon`）时容易整条消失；空片段会画出空行 | `composer::fact_text` 结构化兜底（威胁 label/weapon、载具组件、人物部位），`composer::try_line` 过滤空片段并丢弃整行 | `a_fact_with_only_structured_fields_still_renders_and_never_says_nothing`、`snapshot_two_the_vehicle_and_the_direction` |
+
+配套支持：`police_status` 增加 `cfg_attr(not(any(windows, test)), allow(dead_code))`——
+macOS 的非测试构建不编译渲染端，Windows 端仍做真实死代码检查（0 warning）。
+
+验证：`cargo test --locked --lib` 467 passed；`cargo check --all-targets` 0 warning；
+Windows CI 见交付清单。
 
 ## 批次 3 · v2.14.0 · 显示内容与语气（E03 / E05 / E06 / E07 / E08 / E15）
 

@@ -1,5 +1,10 @@
 //! Project verified GameSub radio metadata onto the in-game status card.
 
+// 卡面只剩一条生产链路：Windows 渲染端（`cfg(windows)`）与测试（`cfg(test)`）。
+// 其余构建只保留事实归并，所以显示模型、生命周期投影和中文投影在那里没有
+// 调用者——这是有意为之，不是残留代码。
+#![cfg_attr(not(any(windows, test)), allow(dead_code))]
+
 #[cfg(any(windows, test))]
 mod composer;
 #[cfg(any(windows, test))]
@@ -1268,11 +1273,138 @@ struct Intelligence {
     /// 本轮警情第一条事实的时刻；只用于「最后通报」这类措辞，不上界面。
     incident_start: Option<f64>,
     last_contact: Option<f64>,
+    /// 最近一次「可靠目视」的时刻（方案 V4 §06.3）。
+    ///
+    /// 与 `last_contact` 分开：`last_contact` 也会被追捕阶段的通报刷新，
+    /// 拿它当「又看到人了」会把一次阶段更新误当成重新目视。
+    last_sighting: Option<f64>,
     pursuit_active: bool,
     /// Once two people, or a split, have been reported, later anonymous facts stay anonymous.
     several_people: bool,
     /// The one named person anonymous appearance and clothing attach to.
     sole_person: Option<String>,
+}
+
+/// 证据来源的分类（方案 V4 §05.1 / §06）。
+///
+/// 上游的 `source` 只有 `officer` / `witness` / `cctv` / `tracker` 四个词，
+/// 标题要区分「警方目视」和「有人打电话说看见了」，所以先归类再判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReportSource {
+    /// 警员/调度：警方自己的观察。
+    Police,
+    /// 目击者、报案人。
+    Witness,
+    /// 监控、摄像。
+    Monitor,
+    /// 追踪器。
+    Tracker,
+    /// 没写来源。
+    Unknown,
+}
+
+/// 把原始来源词归类。
+pub(crate) fn report_source(raw: &str) -> ReportSource {
+    let text = raw.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return ReportSource::Unknown;
+    }
+    let hit = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if hit(&[
+        "witness",
+        "civilian",
+        "bystander",
+        "caller",
+        "目击",
+        "市民",
+        "路人",
+        "报案",
+    ]) {
+        return ReportSource::Witness;
+    }
+    if hit(&["cctv", "camera", "monitor", "surveillance", "监控", "摄像"]) {
+        return ReportSource::Monitor;
+    }
+    if hit(&["tracker", "gps", "追踪", "定位"]) {
+        return ReportSource::Tracker;
+    }
+    if hit(&[
+        "officer", "police", "unit", "dispatch", "patrol", "警员", "警方", "调度",
+    ]) {
+        return ReportSource::Police;
+    }
+    ReportSource::Unknown
+}
+
+/// 一条阶段信号：状态、观测时刻、它自己的生命周期、来源。
+#[derive(Clone, Debug)]
+pub(crate) struct PhaseSignal {
+    pub state: String,
+    pub text: String,
+    pub observed_at: f64,
+    pub freshness: lifecycle::Freshness,
+    pub source: ReportSource,
+}
+
+impl PhaseSignal {
+    /// 这条信号自己是不是已经旧了（标题要历史化）。
+    pub(crate) fn is_stale(&self) -> bool {
+        self.freshness.dimmed()
+    }
+}
+
+/// 标题判定用的状态投影（方案 V4 §06 / E04）。
+///
+/// 它不是第二套状态机：每一条都取自 `self.fields` 里已经归并好的事实，而且
+/// 都经过「可靠当前报告」过滤（排除未来、历史、疑似，以及已经收起的）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StatusContext {
+    /// 当前追捕阶段（全局）。
+    pub pursuit: Option<PhaseSignal>,
+    /// 全局跟丢：阶段级 `visual_lost` 或全局目视 `lost`。
+    pub loss: Option<PhaseSignal>,
+    /// 警方当前目视。
+    pub visual: Option<PhaseSignal>,
+    /// 警方重新目视。
+    pub regained: Option<PhaseSignal>,
+    /// 任一可靠目视（含目击者/监控），用来判断「有没有又看到人」。
+    pub sighting: Option<PhaseSignal>,
+    /// 搜寻（全局）。
+    pub search: Option<PhaseSignal>,
+    /// 区域警戒（全局）。
+    pub heat: Option<PhaseSignal>,
+    /// 只有目击者/监控的报告。
+    pub witness_report: Option<PhaseSignal>,
+    /// 只有疑似发现。
+    pub suspected: Option<PhaseSignal>,
+    /// 最近一次可靠目视的时刻。
+    pub last_sighting: Option<f64>,
+}
+
+impl StatusContext {
+    /// 跟丢之后有没有又看到人（方案 V4 §06.3）。
+    pub(crate) fn sighted_after_loss(&self) -> bool {
+        let Some(loss) = self.loss.as_ref() else {
+            return false;
+        };
+        if self
+            .last_sighting
+            .is_some_and(|time| time > loss.observed_at)
+        {
+            return true;
+        }
+        self.sighting
+            .as_ref()
+            .is_some_and(|signal| signal.observed_at > loss.observed_at)
+    }
+}
+
+/// 取更新的那条信号。
+fn keep_newer(slot: &mut Option<PhaseSignal>, signal: PhaseSignal) {
+    match slot {
+        Some(current) if current.observed_at >= signal.observed_at => {}
+        _ => *slot = Some(signal),
+    }
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -1960,15 +2092,27 @@ impl Intelligence {
         self.fields
             .iter()
             .filter_map(|(key, field)| {
+                // 方案 V4 §5.4 / E19：先定显示类别，再判断结构化有效性，
+                // 最后才生成文字。旧顺序把 `field_text` 放在最前面，中文兜底
+                // 失败就会把一条结构化完好的事实一起丢掉。
+                let kind = display_kind(key)?;
                 // 组件级寿命先裁剪：过期组件不在视图里（方案 §04.2）。
                 let slice = component_slice(key, &field.values, field.observed_at, now)?;
-                let text = field_text(key, &slice)?;
-                let kind = display_kind(key)?;
                 // 上游 `police_metadata.py:604-608`：`suspect_c` 是六星通缉那一栏，
                 // 不是人物描述，别让它占一行。
                 if matches!(kind, CardFieldKind::Appearance | CardFieldKind::Clothing)
                     && key.subject == "suspect_c"
                 {
+                    return None;
+                }
+                // 结构化有效性：有明确规则的事实由结构化字段决定生死；没有规则的
+                // 类别退回文字兜底，兜底为空就不上卡（禁止空行）。
+                let payload = keys::has_renderable_payload(&key.target, &key.detail, &slice);
+                if payload == Some(false) {
+                    return None;
+                }
+                let text = field_text(key, &slice).unwrap_or_default();
+                if payload.is_none() && text.trim().is_empty() {
                     return None;
                 }
                 let freshness =
@@ -1992,7 +2136,7 @@ impl Intelligence {
                     last_changed_at: field.last_changed_at,
                     revision: field.revision,
                     freshness: freshness.state,
-                    certainty: fact_view::certainty_of(&slice),
+                    certainty_profile: fact_view::certainty_profile(&slice),
                     evidence_source: slice.get("source").cloned().unwrap_or_default(),
                     time_scope: slice.get("timeScope").cloned().unwrap_or_default(),
                     action_phase: slice.get("actionPhase").cloned().unwrap_or_default(),
@@ -2001,6 +2145,89 @@ impl Intelligence {
                 })
             })
             .collect()
+    }
+
+    /// 标题判定用的状态投影（方案 V4 §06 / E04）。
+    ///
+    /// 只收「可靠、当前、还在显示」的事实：未来的命令、历史叙述、疑似发现和
+    /// 已经收起的事实都不参与当前状态的升级——否则一句「可能在北边」就能把
+    /// 标题改成跟丢，或者一句「已经在追捕了」永远压在「重新目视」上。
+    ///
+    /// 这里不新建状态机，也不改任何事实：全部读数都来自 `self.fields` 里已经
+    /// 归并好的字段，生命周期用 `lifecycle::view` 现算，所以自定义有效期会
+    /// 立刻反映到标题上（§06.6 / E14）。
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    pub(crate) fn status_context(&self, now: f64) -> StatusContext {
+        let mut context = StatusContext {
+            last_sighting: self.last_sighting,
+            ..StatusContext::default()
+        };
+        for (key, field) in &self.fields {
+            if matches!(field.value("timeScope"), "future" | "historical") {
+                continue;
+            }
+            let freshness = lifecycle::view(
+                &key.target,
+                &key.detail,
+                &field.values,
+                field.observed_at,
+                now,
+            )
+            .state;
+            if !freshness.visible() {
+                continue;
+            }
+            let possible = field.value("evidenceCertainty") == "possible";
+            let state = field.value("state").to_owned();
+            let signal = || PhaseSignal {
+                state: state.clone(),
+                text: field_text(key, &field.values).unwrap_or_default(),
+                observed_at: field.observed_at,
+                freshness,
+                source: report_source(field.value("source")),
+            };
+            match key.target.as_str() {
+                "visual" => match state.as_str() {
+                    "visual" | "regained" => {
+                        if possible {
+                            keep_newer(&mut context.suspected, signal());
+                            continue;
+                        }
+                        let signal = signal();
+                        keep_newer(&mut context.sighting, signal.clone());
+                        match signal.source {
+                            ReportSource::Witness | ReportSource::Monitor => {
+                                keep_newer(&mut context.witness_report, signal);
+                            }
+                            _ => {
+                                keep_newer(&mut context.visual, signal.clone());
+                                if state == "regained" {
+                                    keep_newer(&mut context.regained, signal);
+                                }
+                            }
+                        }
+                    }
+                    // 单个观察者说跟丢不算全局跟丢（§06.3）。
+                    "lost" if key.subject.is_empty() && !possible => {
+                        keep_newer(&mut context.loss, signal());
+                    }
+                    "suspected" | "reported" => keep_newer(&mut context.suspected, signal()),
+                    _ => {}
+                },
+                "wantedPhase" if key.subject.is_empty() && !possible => match state.as_str() {
+                    "pursuit" => keep_newer(&mut context.pursuit, signal()),
+                    "visual_lost" => keep_newer(&mut context.loss, signal()),
+                    "heat" => keep_newer(&mut context.heat, signal()),
+                    _ => {}
+                },
+                "search" if key.subject.is_empty() && !possible => {
+                    keep_newer(&mut context.search, signal());
+                }
+                _ => {}
+            }
+        }
+        context
     }
 
     /// 主体显示名（身份已确认的名字优先）。
@@ -2062,8 +2289,9 @@ impl Intelligence {
         if views.is_empty() {
             return None;
         }
-        let traits = traits_known(&self.fields);
-        let heading = composer::heading(&views, traits, now, self.updated);
+        let traits = traits_known(&self.fields, now);
+        let context = self.status_context(now);
+        let heading = composer::heading(&context, traits, self.updated);
         Some(composer::compose(
             &views,
             &heading,
@@ -2092,6 +2320,7 @@ impl Intelligence {
         self.terminal = None;
         self.updated = None;
         self.last_contact = None;
+        self.last_sighting = None;
         self.pursuit_active = false;
         self.several_people = false;
         self.sole_person = None;
@@ -2115,6 +2344,7 @@ impl Intelligence {
             self.incident = Incident::Ended;
             self.incident_start = Some(onset);
             self.last_contact = None;
+            self.last_sighting = None;
             self.pursuit_active = false;
             self.several_people = false;
             self.sole_person = None;
@@ -2688,6 +2918,9 @@ impl Intelligence {
         {
             self.last_contact = Some(onset);
         }
+        if key.target == "visual" && !possible && matches!(state, "visual" | "regained") {
+            self.last_sighting = Some(onset);
+        }
         // 方案 V3 §D08：`KnownField.source` 只放「这条事实出自哪一次播报」
         // （音频实例 ID）；证据来源（警员 / 目击者 / 监控）走 `values["source"]`，
         // 两者语义不同，不能互相顶替。
@@ -2894,7 +3127,7 @@ impl Intelligence {
         let search_heading = self.search_heading(now, life, hold);
         // The heat label needs the whole card, not one field: a name, a
         // description, a garment or a described vehicle all count as detail.
-        let traits = traits_known(&self.fields);
+        let traits = traits_known(&self.fields, now);
         let entries: Vec<_> = self
             .fields
             .iter()
@@ -3379,10 +3612,27 @@ fn garment_type(values: &BTreeMap<String, String>) -> &str {
 /// name, a description, a marking, a garment, or a described vehicle all count.
 /// A suspect at six stars is excluded because that entry is the wanted level,
 /// not a description.
-fn traits_known(fields: &BTreeMap<FieldKey, KnownField>) -> bool {
+fn traits_known(fields: &BTreeMap<FieldKey, KnownField>, now: f64) -> bool {
     let reliable = |field: &KnownField| field.value("evidenceCertainty") != "possible";
     fields.iter().any(|(key, field)| {
         if !reliable(field) || key.subject == "suspect_c" {
+            return false;
+        }
+        // 方案 V4 §06.4：已经失效的特征不计入「已掌握目标特征」。
+        // 失效 = 已经收起、或者讲的是未来/过去的事（那不是当前特征）。
+        if matches!(field.value("timeScope"), "future" | "historical") {
+            return false;
+        }
+        if !lifecycle::view(
+            &key.target,
+            &key.detail,
+            &field.values,
+            field.observed_at,
+            now,
+        )
+        .state
+        .visible()
+        {
             return false;
         }
         match key.target.as_str() {
@@ -8566,7 +8816,9 @@ mod tests {
         assert!(fresh.starts_with("标题：目视追捕"), "{fresh}");
         let stale = snapshot(&status.display_card(140.0).expect("card"));
         assert!(
-            stale.starts_with("标题：上次通报 · 目视追捕"),
+            // 方案 V4 §06 的状态矩阵用「上次通报：目视追捕」这一种写法，
+            // 标题历史化统一走 PhaseSignal 自己的生命周期（不再是 30 秒常量）。
+            stale.starts_with("标题：上次通报：目视追捕"),
             "a stale sighting is history, not a live chase: {stale}"
         );
     }
@@ -8594,6 +8846,186 @@ mod tests {
     // ------------------------------------------------------------------
     // 方案 V3 §07.8 / D17：行级时间槽
     // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // 方案 V4 §06 / E04：标题状态投影
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_single_watchers_loss_does_not_become_a_global_loss() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                // 目击者看到人（进「目击报告」，不是警方目视）。
+                {"target":"visual","values":{"state":"visual","subjectId":"first"},"qualifiers":{"evidence_source":"witness"}},
+                // 另一个观察者说跟丢——这是「某个人跟丢」，不是全局跟丢。
+                {"target":"visual","values":{"state":"lost","subjectId":"second"}},
+                {"target":"search","values":{"state":"active"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let text = snapshot(&status.display_card(102.0).expect("card"));
+        assert!(
+            text.starts_with("标题：收到目击报告"),
+            "一个观察者跟丢不得把标题改成全局跟丢: {text}"
+        );
+    }
+
+    #[test]
+    fn an_expired_heat_does_not_cover_a_newer_sighting() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","subjectId":"first"}}
+            ])),
+            200.0,
+            201.0,
+        );
+        let text = snapshot(&status.display_card(205.0).expect("card"));
+        assert!(
+            text.starts_with("标题：警方发现目标"),
+            "过期的区域警戒不得盖住新的目视: {text}"
+        );
+    }
+
+    #[test]
+    fn a_search_order_is_written_as_an_order_and_turns_into_history_afterwards() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"visual_lost"}},
+                {"target":"search","values":{"state":"ordered"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let fresh = snapshot(&status.display_card(105.0).expect("card"));
+        assert!(
+            fresh.starts_with("标题：失去目视 · 已下令搜寻"),
+            "独立的命令不得写成正在搜寻: {fresh}"
+        );
+        // 跟丢先旧（30 秒），搜寻命令后旧（60 秒）——档位完全由事实自己的
+        // 寿命决定，不再读固定的 30 秒常量（§06.6 / E14）。
+        let later = snapshot(&status.display_card(135.0).expect("card"));
+        assert!(
+            later.starts_with("标题：正在搜寻 · 此前失去目视"),
+            "跟丢旧了要退成此前失去目视: {later}"
+        );
+        let oldest = snapshot(&status.display_card(165.0).expect("card"));
+        assert!(
+            oldest.starts_with("标题：上次通报：区域搜寻"),
+            "两者都旧了就只剩上次通报: {oldest}"
+        );
+    }
+
+    #[test]
+    fn a_witness_report_stays_a_report_beside_a_chase() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit"}},
+                {"target":"visual","values":{"state":"visual","subjectId":"first"},"qualifiers":{"evidence_source":"witness"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let text = snapshot(&status.display_card(102.0).expect("card"));
+        assert!(
+            text.starts_with("标题：目视追捕"),
+            "目击者报告不得冒充警方目视: {text}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 方案 V4 §05.1 / E18：证据来源、时间范围与确定度各管一段
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_historical_possible_report_keeps_both_qualities() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"name":"杰森","subjectId":"first"},"qualifiers":{"time_scope":"historical","certainty":"possible"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let card = status.display_card(105.0).expect("card");
+        let span = card
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter())
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.text.contains("杰森"))
+            .expect("the reported name reaches the card");
+        assert_eq!(
+            span.certainty,
+            crate::police_status::fact_view::Certainty::Possible,
+            "确定度来自报告本身"
+        );
+        assert_eq!(
+            span.tone,
+            crate::police_status::display_model::Tone::Historical,
+            "历史叙述走历史色，两者互不覆盖"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 方案 V4 §05.4 / E19：事实本体是结构化字段，中文投影只是缓存
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_fact_with_only_structured_fields_still_renders_and_never_says_nothing() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                // 只有武器字段：中文投影会归到「确认持械 / 疑似持械」。
+                {"target":"threat","values":{"weapon":"手枪"}},
+                // 阶段词不认识：结构上有效，但没有任何可显示的句子。
+                {"target":"deployment","values":{"unit":"空中单位","stage":"unmapped_stage"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let card = status.display_card(101.0).expect("card");
+        let lines: Vec<String> = card
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            lines.iter().any(|text| text.contains("持械")),
+            "只有结构化字段也要上卡: {lines:?}"
+        );
+        for line in &lines {
+            assert!(!line.trim().is_empty(), "卡面不允许空行: {lines:?}");
+        }
+        for block in &card.blocks {
+            for line in &block.lines {
+                for span in &line.spans {
+                    assert!(
+                        !span.text.trim().is_empty(),
+                        "片段不允许空文字: {:?}",
+                        span.text
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_locations_support_and_tracking_carry_a_time_column() {

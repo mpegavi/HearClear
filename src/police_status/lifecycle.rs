@@ -396,24 +396,17 @@ pub fn rule(
         },
         "location" => location_rule(detail, values),
         "mobility" => {
-            // 方案 V2 §D03：整条移动事实不再按「有没有动作」整条收起——瞬时动作
-            // 由组件级规则（`component_rule`）单独隐藏，车型/颜色/方式继续留着。
-            if detail.contains("foot")
-                && value("model").is_empty()
-                && value("movementDetail").is_empty()
-            {
-                Rule::known_after(30.0)
-            } else {
-                Rule::aged(30.0, 60.0)
-            }
+            // 方案 V4 §5.3 D-04：车型、颜色、移动方式一律 30/60。
+            // 旧代码用 `detail.contains("foot")` 判断徒步，但归一后的键在
+            // `mode`（composer 的 `mode_word` 认 foot/on_foot），那个分支常年
+            // 不命中，徒步的移动方式因此永远不历史化。现在不再按细节猜：
+            // 移动方式也是移动事实的一部分，过期后统一写「最后已知移动方式」。
+            Rule::aged(30.0, 60.0)
         }
         "appearance" => {
-            // 已知身份永不老化；只有外貌描述会慢慢变成旧闻。
-            if !value("known").is_empty() || !value("identityConfirmed").is_empty() {
-                Rule::NEVER
-            } else {
-                Rule::aged(120.0, 240.0)
-            }
+            // 方案 V4 §5.3 D-02：基础身份与外貌是持续线索，只影响可选提示，
+            // 不因为时间过去就收起来（旧规则是 120/240）。
+            Rule::known_after(5.0)
         }
         "clothing" => Rule::aged(60.0, 120.0),
         "suspects" => match state {
@@ -454,7 +447,7 @@ fn location_rule(detail: &str, values: &std::collections::BTreeMap<String, Strin
         Some("search_area") => Rule::aged(30.0, 90.0),
         Some("deployment") => Rule::aged(20.0, 45.0),
         Some("roadblock") | Some("road_closure") => Rule::aged(60.0, 120.0),
-        Some("destination") => Rule::aged(15.0, 45.0),
+        Some("destination") => Rule::fading(15.0, 45.0, 45.0),
         _ => Rule::aged(15.0, 30.0),
     }
 }
