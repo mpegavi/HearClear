@@ -353,7 +353,7 @@ fn deployment_lines(fields: &[&CardField]) -> Vec<CardLine> {
     lines
 }
 
-/// 单个嫌疑人的情报：外貌一行、衣着一行、威胁一行，前面可选一行姓名。
+/// 单个嫌犯的情报：外貌一行、衣着一行、威胁一行，前面可选一行姓名。
 #[cfg(test)]
 fn subject_lines(
     subject: &super::CardSubject,
@@ -629,31 +629,121 @@ fn try_line(
 /// 返回空（那一行不出现），也不编一句「疑似持械」。
 #[allow(dead_code)]
 fn fact_text(view: &FactView) -> String {
+    // 威胁不看上游塞进 `label` 的中文：同一句「确认持械」既可能是警方确认，
+    // 也可能是目击者转述，只有来源和确定度能区分（§7.4 / E07）。
+    if view.kind == CardFieldKind::Threat {
+        return threat_view(view).0;
+    }
     let text = view.text.trim();
     if !text.is_empty() {
         return text.to_owned();
     }
     match view.kind {
-        CardFieldKind::Threat => {
-            for key in ["label", "weaponLabel", "weapon", "description"] {
-                if let Some(value) = view
-                    .value(key)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    return value.to_owned();
-                }
-            }
-            match (view.value("certainty"), view.value("armed")) {
-                (Some("confirmed"), _) => "确认持械".to_owned(),
-                (_, Some("true")) => "疑似持械".to_owned(),
-                _ => String::new(),
-            }
-        }
+        CardFieldKind::Threat => threat_view(view).0,
         CardFieldKind::Mobility => vehicle_fact_text(view),
         CardFieldKind::Clothing | CardFieldKind::Appearance => person_text(view),
         _ => String::new(),
     }
+}
+
+/// 这条事实现在是否该按「历史」说话。
+///
+/// 两个来源都要算：报告自己说的时态（`timeScope = historical`）以及事实已经
+/// 老化到 Stale/Historical（方案 V4 §07.2 / E03）。只看前者会让「三分钟前的
+/// 载具」继续用现在时说话。
+fn dimmed(view: &FactView) -> bool {
+    view.is_historical() || view.freshness.dimmed()
+}
+
+/// 威胁的读法与颜色（方案 V4 §07.5 / E07 / E08）。
+///
+/// 先看是否明确否定，再看来源与两个确定度：只有警方确认才写「确认持械」，
+/// 目击者的话永远是「目击者报告…」，其余按疑似处理——不能因为 label 里出现
+/// 「武器」两个字就把标题和整行染成红。
+fn threat_view(view: &FactView) -> (String, Tone) {
+    let raw = [
+        view.value("label"),
+        view.value("weaponLabel"),
+        view.value("weapon"),
+        view.value("description"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<String>();
+    let negated = view.value("armed") == Some("false")
+        || raw.contains("未发现")
+        || raw.contains("未持械")
+        || raw.contains("无武器");
+    let source = super::report_source(view.evidence_source.as_str());
+    let confirmed = view.value("certainty") == Some("confirmed")
+        || view.certainty_profile.evidence == crate::police_status::fact_view::Certainty::Confirmed;
+    let witness = matches!(
+        source,
+        super::ReportSource::Witness | super::ReportSource::Monitor
+    );
+    let heavy = ["重武", "RPG", "榴弹", "爆炸", "手雷", "燃烧瓶"]
+        .iter()
+        .any(|word| raw.contains(word));
+    let (text, tone) = if negated {
+        ("未发现武器".to_owned(), Tone::Secondary)
+    } else if witness {
+        (
+            if confirmed {
+                "目击者报告持械".to_owned()
+            } else {
+                "目击者报告疑似持械".to_owned()
+            },
+            Tone::ThreatPossible,
+        )
+    } else if heavy {
+        ("重武装嫌犯".to_owned(), Tone::ThreatConfirmed)
+    } else if confirmed && !view.certainty_profile.is_possible() {
+        ("确认持械".to_owned(), Tone::ThreatConfirmed)
+    } else if view.certainty_profile.is_possible() {
+        ("疑似持械".to_owned(), Tone::ThreatPossible)
+    } else {
+        // 来源不明但有明确报告：保守写「通报持械」，不冒充警方结论。
+        ("通报持械".to_owned(), Tone::ThreatPossible)
+    };
+    if dimmed(view) {
+        return (text, Tone::ThreatHistorical);
+    }
+    (text, tone)
+}
+
+/// `suspects` 事实的读法（方案 V4 §07.3 / E05）。
+///
+/// 人数、身份、分散都来自结构化字段；没有明确数字时只说「多名」，不推断两人。
+fn suspects_text(view: &FactView) -> Option<String> {
+    let state = view.value("state").unwrap_or_default();
+    let count = view
+        .value("count")
+        .and_then(|count| count.parse::<u8>().ok())
+        .filter(|count| *count > 1);
+    let text = match state {
+        "multiple" => Some(
+            count
+                .map(|count| format!("{count}名嫌犯"))
+                .unwrap_or_else(|| "多名嫌犯".to_owned()),
+        ),
+        "identified" => Some("身份已确认".to_owned()),
+        "split" => Some(if dimmed(view) {
+            // §07.3：超过 60 秒写「最后通报：嫌犯已分散」。
+            "最后通报：嫌犯已分散".to_owned()
+        } else {
+            "嫌犯已分散".to_owned()
+        }),
+        _ => None,
+    }?;
+    let note = view
+        .value("label")
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        .map(str::to_owned);
+    Some(match note {
+        Some(note) if !text.contains(&note) => format!("{text} · {note}"),
+        _ => text,
+    })
 }
 
 /// 位置行的优先级：确定的当前地点最前，历史地点靠后。
@@ -705,11 +795,41 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
             .cmp(&location_priority(right))
             .then_with(|| left.observed_at.total_cmp(&right.observed_at))
     });
+    // §07.2：两名以上明确目标时，每条现场行都带主体名；单人已明确时不重复。
+    let mut subjects: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for view in views {
+        if !view.subject_id.is_empty() {
+            subjects.insert(view.subject_id.as_str());
+        }
+    }
+    let multi_subject = subjects.len() > 1;
+    let subject_tag = |view: &FactView| -> Option<String> {
+        if !multi_subject || view.subject_id.is_empty() {
+            return None;
+        }
+        view.subject
+            .as_ref()
+            .map(|subject| subject.label.trim().to_owned())
+            .filter(|label| !label.is_empty())
+            .map(|label| format!("{label}："))
+    };
     for view in ordered {
+        let mut parts = Vec::new();
+        if let Some(tag) = subject_tag(view) {
+            parts.push((tag, Tone::Secondary));
+        }
+        // §07.2 / E03：方向过期后写「最后通报向北」，不再用现在时。
+        let text = match view.value("direction").map(str::trim) {
+            Some(direction) if !direction.is_empty() && dimmed(view) => {
+                format!("最后通报{direction}")
+            }
+            _ => fact_text(view),
+        };
+        parts.push((text, tone_for(view)));
         if let Some(line) = try_line(
             view,
             format!("scene/loc/{}/{}", view.subject_id, view.slot),
-            &[(fact_text(view), tone_for(view))],
+            &parts,
             location_priority(view),
             Some(time_of(view.observed_at, now, TimeKind::LastObservation)),
         ) {
@@ -719,6 +839,9 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
     for view in vehicles.values() {
         let (prefix, tone) = vehicle_prefix(view);
         let mut parts = Vec::new();
+        if let Some(tag) = subject_tag(view) {
+            parts.push((tag, Tone::Secondary));
+        }
         if !prefix.is_empty() {
             parts.push((prefix, tone));
         }
@@ -778,19 +901,17 @@ fn vehicle_fact_text(view: &FactView) -> String {
     if let Some(modifier) = text("modifier") {
         parts.push(modifier.to_owned());
     }
-    if let Some(color) = text("colorLabel").or_else(|| text("colorKey")) {
-        let repeated = name
-            .as_deref()
-            .map(|name| name.contains(color))
-            .unwrap_or(false);
-        if !repeated {
-            parts.push(color.to_owned());
-        }
-    }
-    if let Some(name) = name {
-        if !parts.iter().any(|part| part == &name) {
-            parts.push(name);
-        }
+    // §7.4：颜色直接贴在型号前面（「红色经典跑车」），不当两段用点分隔。
+    let color = text("colorLabel").or_else(|| text("colorKey"));
+    let painted = match (color, name) {
+        (Some(color), Some(name)) if name.contains(color) => name,
+        (Some(color), Some(name)) => format!("{color}{name}"),
+        (Some(color), None) => color.to_owned(),
+        (None, Some(name)) => name,
+        (None, None) => String::new(),
+    };
+    if !painted.is_empty() && !parts.iter().any(|part| part == &painted) {
+        parts.push(painted);
     }
     if parts.is_empty() {
         return view.text.clone();
@@ -801,17 +922,27 @@ fn vehicle_fact_text(view: &FactView) -> String {
 /// 载具前缀：历史、疑似、以及「有没有驾驶关系」都由结构化字段决定。
 #[allow(dead_code)]
 fn vehicle_prefix(view: &FactView) -> (String, Tone) {
-    if view.is_historical() {
-        return ("最后已知载具：".to_owned(), Tone::Historical);
+    let mode = view.value("mode").unwrap_or_default();
+    let walking = matches!(
+        mode,
+        "foot" | "on_foot" | "swimming" | "parachute" | "parachuting"
+    );
+    if dimmed(view) {
+        // §07.2：历史载具写「最后已知载具」，只有移动方式时写「最后已知移动方式」。
+        let named = view.value("model").is_some()
+            || view.value("vehicleClass").is_some()
+            || (!walking && !mode.is_empty());
+        return if named {
+            ("最后已知载具：".to_owned(), Tone::Historical)
+        } else {
+            ("最后已知移动方式：".to_owned(), Tone::Historical)
+        };
     }
     if view.is_possible() {
         return ("疑似载具：".to_owned(), Tone::Uncertain);
     }
-    let mode = view.value("mode").unwrap_or_default();
     match mode {
-        "foot" | "on_foot" | "swimming" | "parachute" | "parachuting" => {
-            (String::new(), Tone::Primary)
-        }
+        _ if walking => (String::new(), Tone::Primary),
         "car" | "vehicle" | "truck" | "bus" | "motorcycle" | "boat" | "aircraft" | "train" => {
             ("驾驶".to_owned(), Tone::Primary)
         }
@@ -822,18 +953,29 @@ fn vehicle_prefix(view: &FactView) -> (String, Tone) {
 /// 语气：确定度优先，其次是类别。
 #[allow(dead_code)]
 fn tone_for(view: &FactView) -> Tone {
-    if view.is_historical() {
+    if dimmed(view) {
         return Tone::Historical;
     }
     if view.is_possible() {
         return Tone::Uncertain;
     }
     match view.kind {
-        CardFieldKind::Threat => Tone::ThreatConfirmed,
+        CardFieldKind::Threat => threat_view(view).1,
         CardFieldKind::Support | CardFieldKind::PoliceLocation => Tone::PoliceAction,
         CardFieldKind::Tracker => Tone::Tracker,
         _ => Tone::Primary,
     }
+}
+
+/// 人物行的文字：表头已经写了确认过的名字时，不再在下一行重复一遍。
+fn person_line_text(view: &FactView, label: &str) -> String {
+    let text = person_text(view);
+    if let Some(rest) = text.strip_prefix("身份已确认 · ") {
+        if rest.trim() == label.trim() {
+            return "身份已确认".to_owned();
+        }
+    }
+    text
 }
 
 /// 人物块：按主体分组。恰好两个明确主体时用双列网格。
@@ -841,7 +983,13 @@ fn tone_for(view: &FactView) -> Tone {
 fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
     let mut subjects: BTreeMap<String, Vec<&FactView>> = BTreeMap::new();
     let mut unassigned: Vec<&FactView> = Vec::new();
+    // 人数、身份、分散是「全局摘要」，要排在每个人的信息之前（§07.3）。
+    let mut suspects: Vec<&FactView> = Vec::new();
     for view in views {
+        if view.kind == CardFieldKind::Suspects {
+            suspects.push(view);
+            continue;
+        }
         if !matches!(
             view.kind,
             CardFieldKind::Appearance | CardFieldKind::Clothing | CardFieldKind::Threat
@@ -857,31 +1005,73 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
                 .push(view);
         }
     }
-    if subjects.is_empty() {
+    let _ = unassigned;
+    if subjects.is_empty() && suspects.is_empty() {
         return None;
     }
     let named: Vec<_> = subjects.iter().filter(|(id, _)| !id.is_empty()).collect();
     let two_people = named.len() == 2;
     let mut people = Vec::new();
     let mut lines = Vec::new();
+    for view in suspects {
+        if let Some(text) = suspects_text(view) {
+            if let Some(line) = try_line(
+                view,
+                format!("people/suspects/{}", view.fact_id()),
+                &[(text, tone_for(view))],
+                0,
+                None,
+            ) {
+                lines.push(line);
+            }
+        }
+    }
     for (subject_id, facts) in &subjects {
+        let fallback = match subject_id.as_str() {
+            "suspect_a" => "嫌犯 A".to_owned(),
+            "suspect_b" => "嫌犯 B".to_owned(),
+            "suspect_c" => "嫌犯 C".to_owned(),
+            _ => "嫌犯（未具名）".to_owned(),
+        };
         let label = facts
             .iter()
             .find(|view| view.kind == CardFieldKind::Appearance)
             .and_then(|view| view.value("name"))
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| "嫌疑人（未具名）".to_owned());
+            .unwrap_or(fallback);
         let mut person_lines = Vec::new();
+        // 衣着全部过期时只说一句「衣着信息未更新」，不再逐件复述旧颜色（§07.4）。
+        let clothing: Vec<&&FactView> = facts
+            .iter()
+            .filter(|view| view.kind == CardFieldKind::Clothing)
+            .collect();
+        let clothing_stale = !clothing.is_empty() && clothing.iter().all(|view| dimmed(view));
         for view in facts {
+            if clothing_stale && view.kind == CardFieldKind::Clothing {
+                continue;
+            }
             if let Some(line) = try_line(
                 view,
                 format!("person/{subject_id}/{}", view.fact_id()),
-                &[(person_text(view), tone_for(view))],
+                &[(person_line_text(view, &label), tone_for(view))],
                 person_priority(view),
                 None,
             ) {
                 person_lines.push(line);
+            }
+        }
+        if clothing_stale {
+            if let Some(first) = clothing.first() {
+                if let Some(line) = try_line(
+                    first,
+                    format!("person/{subject_id}/clothing-stale"),
+                    &[("衣着信息未更新".to_owned(), Tone::Historical)],
+                    1,
+                    None,
+                ) {
+                    person_lines.push(line);
+                }
             }
         }
         if two_people {
@@ -891,12 +1081,11 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
                 lines: person_lines,
             });
         } else {
-            for line in person_lines {
-                lines.push(line);
-            }
+            lines.extend(person_lines);
         }
     }
-    let _ = unassigned;
+    // 摘要在前、人物在后：人数与身份先立住，再逐人展开。
+    lines.sort_by_key(|line| line.priority);
     Some(DisplayBlock {
         id: "people".to_owned(),
         kind: BlockKind::People,
@@ -919,44 +1108,47 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
 fn person_text(view: &FactView) -> String {
     match view.kind {
         CardFieldKind::Clothing => {
-            let part = match view.detail.as_str() {
-                "headgear" => "头饰",
-                "top" => "上装",
-                "bottom" => "下装",
-                "fullBody" => "连身装",
-                _ => "",
-            };
-            let mut pieces: Vec<String> = Vec::new();
-            for key in [
-                "colorLabel",
-                "colorKey",
-                "type",
-                "description",
-                "pattern",
-                "label",
-            ] {
-                let Some(value) = view.value(key) else {
-                    continue;
-                };
-                if value.is_empty() {
-                    continue;
+            // §07.4：颜色 + 款式直接连写（「棕色开衫」），不再用「上装 · 棕色 · 开衫」
+            // 这种把部位标签当内容的写法；部位本身由行身份承担。
+            let color = view
+                .value("colorLabel")
+                .or_else(|| view.value("colorKey"))
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            let garment = view
+                .value("type")
+                .or_else(|| view.value("typeKey"))
+                .or_else(|| view.value("description"))
+                .or_else(|| view.value("label"))
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            let pattern = view
+                .value("pattern")
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .filter(|text| !garment.is_some_and(|garment| garment.contains(text)));
+            let mut text = String::new();
+            if let Some(color) = color {
+                text.push_str(color);
+            }
+            if let Some(garment) = garment {
+                if !text.contains(garment) {
+                    text.push_str(garment);
                 }
-                for piece in value.split(" · ") {
-                    if !piece.is_empty() && !pieces.iter().any(|old| old == piece) {
-                        pieces.push(piece.to_owned());
-                    }
+            }
+            if let Some(pattern) = pattern {
+                if !text.contains(pattern) {
+                    text.push('（');
+                    text.push_str(pattern);
+                    text.push('）');
                 }
             }
-            if pieces.is_empty() {
-                return view.text.clone();
+            if text.is_empty() {
+                return fact_text(view);
             }
-            let body = pieces.join(" · ");
-            if part.is_empty() {
-                body
-            } else {
-                format!("{part} · {body}")
-            }
+            text
         }
+        CardFieldKind::Threat => threat_view(view).0,
         _ => fact_text(view),
     }
 }
@@ -1120,7 +1312,7 @@ fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
             try_line(
                 view,
                 format!("event/{}", view.fact_id()),
-                &[(fact_text(view), Tone::ThreatConfirmed)],
+                &[(fact_text(view), event_tone(view))],
                 0,
                 None,
             )
@@ -1135,6 +1327,18 @@ fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
         lines,
         people: Vec::new(),
     })
+}
+
+/// 重大事件的语气：只有警员伤亡这类确认事件才用最重的红，一般通报不抢标题。
+fn event_tone(view: &FactView) -> Tone {
+    if dimmed(view) {
+        return Tone::Historical;
+    }
+    match view.value("kind").unwrap_or_default() {
+        "officer_down" | "officer_killed" => Tone::ThreatConfirmed,
+        "officer_injured" => Tone::ThreatPossible,
+        _ => Tone::Reported,
+    }
 }
 
 /// 由事实视图组装整张卡的显示模型。
@@ -1189,7 +1393,10 @@ pub(crate) fn compose(
         &by_kind(|view| {
             matches!(
                 view.kind,
-                CardFieldKind::Appearance | CardFieldKind::Clothing | CardFieldKind::Threat
+                CardFieldKind::Appearance
+                    | CardFieldKind::Clothing
+                    | CardFieldKind::Threat
+                    | CardFieldKind::Suspects
             )
         }),
         now,

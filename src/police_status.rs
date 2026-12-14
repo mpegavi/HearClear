@@ -734,7 +734,7 @@ impl Report {
             }
         }
         if names.iter().any(|name| name.contains(ROADBLOCK_RULE)) {
-            // 嫌疑人已经冲过路障，那张「路障 · 已部署」的支援行该撤下。
+            // 嫌犯已经冲过路障，那张「路障 · 已部署」的支援行该撤下。
             let mut cleared = synthesized("deployment", &[("unit", "路障")]);
             cleared.operation = "clear".into();
             self.facts.push(cleared);
@@ -872,7 +872,7 @@ impl Report {
                 add(
                     "threat",
                     "set",
-                    &[("certainty", "confirmed"), ("label", "重武装嫌疑人")],
+                    &[("certainty", "confirmed"), ("label", "重武装嫌犯")],
                 );
             }
             "dispatch: suspects have split up" => add("suspects", "set", &[("state", "split")]),
@@ -1498,7 +1498,7 @@ struct SearchHeading<'a> {
     included: [Option<&'a FieldKey>; 3],
 }
 
-/// 播音没直接说「看见」，但事实本身是警员当场看到嫌疑人
+/// 播音没直接说「看见」，但事实本身是警员当场看到嫌犯
 /// （`police_semantics.py:218-253`）：这类情报上游补一条目视。
 fn visual_state(fact: &Fact) -> Option<&str> {
     fact.values.get("state").map(String::as_str)
@@ -2140,7 +2140,7 @@ impl Intelligence {
                     revision: field.revision,
                     freshness: freshness.state,
                     certainty_profile: fact_view::certainty_profile(&slice),
-                    evidence_source: slice.get("source").cloned().unwrap_or_default(),
+                    evidence_source: fact_view::certainty_profile(&slice).source,
                     time_scope: slice.get("timeScope").cloned().unwrap_or_default(),
                     action_phase: slice.get("actionPhase").cloned().unwrap_or_default(),
                     reported: slice.get("actionPhase").map(String::as_str) == Some("reported"),
@@ -2241,9 +2241,9 @@ impl Intelligence {
             return None;
         }
         let label = match key.subject.as_str() {
-            "suspect_a" => "嫌疑人 A".to_owned(),
-            "suspect_b" => "嫌疑人 B".to_owned(),
-            "suspect_c" => "嫌疑人 C".to_owned(),
+            "suspect_a" => "嫌犯 A".to_owned(),
+            "suspect_b" => "嫌犯 B".to_owned(),
+            "suspect_c" => "嫌犯 C".to_owned(),
             subject => self
                 .fields
                 .get(&FieldKey {
@@ -2261,7 +2261,7 @@ impl Intelligence {
         Some(CardSubject {
             id: key.subject.clone(),
             label: if label.is_empty() {
-                "嫌疑人（未具名）".to_owned()
+                "嫌犯（未具名）".to_owned()
             } else {
                 label
             },
@@ -2380,7 +2380,7 @@ impl Intelligence {
                 self.updated = Some(onset);
             }
         }
-        // 播音没直接说「看见」，但写着的事实是警员当场看到嫌疑人身上的东西。
+        // 播音没直接说「看见」，但写着的事实是警员当场看到嫌犯身上的东西。
         // 上游据此补一条目视（`police_semantics.py:218-253`），卡头才会写
         // 「警方发现目标」，已知位置行也才会被目视压掉。
         if implies_sighting(report)
@@ -3332,7 +3332,7 @@ impl Intelligence {
                 }
                 let kind = display_kind(key)?;
                 // 上游 `police_metadata.py:604-608`：`suspect_c` 是六星通缉那一栏，
-                // 不是人物描述，从外观/衣着里剔除，免得渲染出「嫌疑人 C」占位行。
+                // 不是人物描述，从外观/衣着里剔除，免得渲染出「嫌犯 C」占位行。
                 if matches!(kind, CardFieldKind::Appearance | CardFieldKind::Clothing)
                     && key.subject == "suspect_c"
                 {
@@ -3347,9 +3347,9 @@ impl Intelligence {
                     return None;
                 }
                 let person = match key.subject.as_str() {
-                    "suspect_a" => "嫌疑人 A",
-                    "suspect_b" => "嫌疑人 B",
-                    "suspect_c" => "嫌疑人 C",
+                    "suspect_a" => "嫌犯 A",
+                    "suspect_b" => "嫌犯 B",
+                    "suspect_c" => "嫌犯 C",
                     subject if !subject.is_empty() && key.target != "deployment" => self
                         .fields
                         .get(&FieldKey {
@@ -3371,7 +3371,7 @@ impl Intelligence {
                         CardSubject {
                             id: key.subject.clone(),
                             label: if person.is_empty() {
-                                "嫌疑人（未具名）"
+                                "嫌犯（未具名）"
                             } else {
                                 person
                             }
@@ -3957,8 +3957,8 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                     "疑似确认身份"
                 }
                 Some("identified") => "身份已确认",
-                Some("multiple") => "多名嫌疑人",
-                Some("split") => "嫌疑人已分散",
+                Some("multiple") => "多名嫌犯",
+                Some("split") => "嫌犯已分散",
                 _ => "",
             };
             let note = join(&["label", "name", "names", "group", "groups"])
@@ -4699,7 +4699,7 @@ mod tests {
             )
         }));
         for (kind, text) in [
-            (CardFieldKind::Suspects, "嫌疑人已分散 · 2 人 · 北路、南路"),
+            (CardFieldKind::Suspects, "嫌犯已分散 · 2 人 · 北路、南路"),
             (CardFieldKind::Appearance, "身份已确认 · 甲"),
             (CardFieldKind::Appearance, "短发"),
             (CardFieldKind::Clothing, "头饰 · 灰色 · 帽子"),
@@ -4719,7 +4719,7 @@ mod tests {
             );
         }
         let sections = card.sections();
-        // 嫌疑人姓名折进行首，人物 section 本身不再有标题。部署行在上游卡片里
+        // 嫌犯姓名折进行首，人物 section 本身不再有标题。部署行在上游卡片里
         // 排在人物之后（`PoliceChannelOverlay.qml` 的 `appearanceBlock` 之下），
         // 所以「警方部署」在全卡最后一段。
         assert_eq!(
@@ -4729,8 +4729,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["", "", "", "", ""]
         );
-        assert_eq!(sections[2].lines[0].text, "嫌疑人 A");
-        assert_eq!(sections[3].lines[0].text, "嫌疑人 B");
+        assert_eq!(sections[2].lines[0].text, "嫌犯 A");
+        assert_eq!(sections[3].lines[0].text, "嫌犯 B");
         assert!(sections[2]
             .lines
             .iter()
@@ -4969,7 +4969,7 @@ mod tests {
         };
         assert_eq!(flat(&card), ["信号正常", "未归属：高个子男性，短发"]);
 
-        // §6.3 双人时才出现「嫌疑人 A / B」行；单人不出姓名占位。
+        // §6.3 双人时才出现「嫌犯 A / B」行；单人不出姓名占位。
         let two = Card {
             heading: "警情动态".into(),
             heading_age: Some(1),
@@ -4977,24 +4977,18 @@ mod tests {
             lost: false,
             reported: false,
             fields: vec![
-                field(CardFieldKind::Appearance, "男性 · 短发", Some("嫌疑人 A")),
+                field(CardFieldKind::Appearance, "男性 · 短发", Some("嫌犯 A")),
                 field(
                     CardFieldKind::Clothing,
                     "上装 · 黑色 · 夹克",
-                    Some("嫌疑人 A"),
+                    Some("嫌犯 A"),
                 ),
-                field(CardFieldKind::Appearance, "女性 · 长发", Some("嫌疑人 B")),
+                field(CardFieldKind::Appearance, "女性 · 长发", Some("嫌犯 B")),
             ],
         };
         assert_eq!(
             flat(&two),
-            [
-                "嫌疑人 A",
-                "男性，短发",
-                "黑色夹克",
-                "嫌疑人 B",
-                "女性，长发"
-            ]
+            ["嫌犯 A", "男性，短发", "黑色夹克", "嫌犯 B", "女性，长发"]
         );
         let one = Card {
             heading: "警情动态".into(),
@@ -5005,7 +4999,7 @@ mod tests {
             fields: vec![field(
                 CardFieldKind::Appearance,
                 "男性 · 短发",
-                Some("嫌疑人"),
+                Some("嫌犯"),
             )],
         };
         assert_eq!(flat(&one), ["男性，短发"]);
@@ -5037,7 +5031,7 @@ mod tests {
             fields: vec![
                 field(CardFieldKind::Support, "特警 · 在途"),
                 field(CardFieldKind::Appearance, "短发"),
-                field(CardFieldKind::Suspects, "嫌疑人已分散 · 2 人"),
+                field(CardFieldKind::Suspects, "嫌犯已分散 · 2 人"),
                 field(CardFieldKind::Location, "疑似地点 · 北桥"),
                 field(CardFieldKind::Phase, "失去目视"),
                 field(CardFieldKind::Event, "军方支援已到场"),
@@ -5100,9 +5094,9 @@ mod tests {
         // 多人时每人一段：姓名一行，外貌与衣着各自成句。
         assert_eq!(
             values(&sections[1]),
-            ["嫌疑人 A", "约 30 岁，高个子", "灰色夹克"]
+            ["嫌犯 A", "约 30 岁，高个子", "灰色夹克"]
         );
-        assert_eq!(values(&sections[2]), ["嫌疑人 B", "戴眼镜", "长裤"]);
+        assert_eq!(values(&sections[2]), ["嫌犯 B", "戴眼镜", "长裤"]);
         // 部署在最后一段；同一通报的部署点连成一行（地点可合并），
         // 支援单位按单位与阶段各自成行（方案 V2 §6.7 / D06）。
         assert_eq!(
@@ -5175,7 +5169,7 @@ mod tests {
             .iter()
             .find(|section| section.lines.iter().any(|line| line.text.contains("杰森")))
             .expect("the named person line");
-        // 单人不再画「嫌疑人 A」表头；外貌与衣着各自成句，但都归到这个人。
+        // 单人不再画「嫌犯 A」表头；外貌与衣着各自成句，但都归到这个人。
         let joined = person
             .lines
             .iter()
@@ -5187,7 +5181,7 @@ mod tests {
         assert!(joined.contains("高个子"));
         assert!(joined.contains("白衬衫"));
         assert!(joined.contains("黑帽"));
-        assert!(person.lines.iter().all(|line| line.text != "嫌疑人 A"));
+        assert!(person.lines.iter().all(|line| line.text != "嫌犯 A"));
     }
 
     #[test]
@@ -7225,7 +7219,7 @@ mod tests {
             .filter(|(_, lines)| {
                 lines
                     .first()
-                    .is_some_and(|line| line.text.starts_with("嫌疑人 "))
+                    .is_some_and(|line| line.text.starts_with("嫌犯 "))
             })
             .flat_map(|(_, lines)| lines.iter())
             .collect();
@@ -7260,7 +7254,7 @@ mod tests {
         );
         let card = status.card(14.0).unwrap();
         let sections = card.sections();
-        // 嫌疑人 A 那一段吞下夹克（只有一个人时不再画「嫌疑人 A」表头）。
+        // 嫌犯 A 那一段吞下夹克（只有一个人时不再画「嫌犯 A」表头）。
         let person_a = sections
             .iter()
             .find(|section| section.lines.iter().any(|line| line.text.contains("短发")))
@@ -7551,7 +7545,7 @@ mod tests {
                 && field
                     .subject
                     .as_ref()
-                    .is_some_and(|subject| subject.label == "嫌疑人 A")));
+                    .is_some_and(|subject| subject.label == "嫌犯 A")));
         assert!(card.fields.iter().any(|field| field.value == "北区"));
     }
 
@@ -7919,7 +7913,7 @@ mod tests {
         assert_eq!(card.heading, "警方重新发现目标");
     }
 
-    /// 「嫌疑人挥刀扑上来」这类近战规则本身就说明他手上有利器。
+    /// 「嫌犯挥刀扑上来」这类近战规则本身就说明他手上有利器。
     #[test]
     fn a_melee_call_reads_as_armed_and_puts_eyes_on_the_suspect() {
         let document = json!({
@@ -7947,7 +7941,7 @@ mod tests {
         assert_eq!(card.heading, "警方发现目标");
     }
 
-    /// 嫌疑人已经冲过路障，那张「路障 · 已部署」不能再挂着。
+    /// 嫌犯已经冲过路障，那张「路障 · 已部署」不能再挂着。
     #[test]
     fn a_suspect_through_the_roadblock_clears_the_roadblock_row() {
         let mut status = Status::default();
@@ -8665,10 +8659,295 @@ mod tests {
         snapshot(&card)
     }
 
+    fn card_of(effects: serde_json::Value, now: f64) -> display_model::DisplayCard {
+        let mut status = Status::default();
+        status.apply(reviewed(effects), 100.0, 100.0);
+        status.display_card(now).expect("display card")
+    }
+
+    /// 整张卡上所有片段的（文字, 语气），按出现顺序。
+    fn span_tones(card: &display_model::DisplayCard) -> Vec<(String, display_model::Tone)> {
+        let mut spans: Vec<(String, display_model::Tone)> = Vec::new();
+        for span in &card.heading.spans {
+            spans.push((span.text.clone(), span.tone));
+        }
+        for block in &card.blocks {
+            for line in &block.lines {
+                for span in &line.spans {
+                    spans.push((span.text.clone(), span.tone));
+                }
+            }
+            for person in &block.people {
+                for line in &person.lines {
+                    for span in &line.spans {
+                        spans.push((span.text.clone(), span.tone));
+                    }
+                }
+            }
+        }
+        spans
+    }
+
+    fn has_span(card: &display_model::DisplayCard, text: &str, tone: display_model::Tone) -> bool {
+        span_tones(card)
+            .iter()
+            .any(|(found, found_tone)| found == text && *found_tone == tone)
+    }
+
+    /// 方案 V4 §7.4 / E07：目击者说的持械不能冒充警方确认，颜色也不能是确认色。
+    #[test]
+    fn a_witness_weapon_report_is_written_as_a_witness_report() {
+        let card = card_of(
+            json!([{
+                "target":"threat",
+                "values":{"armed":"true","certainty":"confirmed","source":"witness"}
+            }]),
+            105.0,
+        );
+        assert!(has_span(
+            &card,
+            "目击者报告持械",
+            display_model::Tone::ThreatPossible
+        ));
+    }
+
+    /// 同一件事由警方自己确认时才用最重的红。
+    #[test]
+    fn a_police_confirmed_weapon_report_keeps_the_red() {
+        let card = card_of(
+            json!([{
+                "target":"threat",
+                "values":{"armed":"true","certainty":"confirmed","source":"officer"}
+            }]),
+            105.0,
+        );
+        assert!(has_span(
+            &card,
+            "确认持械",
+            display_model::Tone::ThreatConfirmed
+        ));
+    }
+
+    /// §7.4：明确否定要写成「未发现武器」，不能沿用任何威胁色。
+    #[test]
+    fn a_cleared_weapon_report_says_no_weapon_was_found() {
+        let card = card_of(
+            json!([{"target":"threat","values":{"armed":"false","source":"officer"}}]),
+            105.0,
+        );
+        assert!(has_span(
+            &card,
+            "未发现武器",
+            display_model::Tone::Secondary
+        ));
+        assert!(!span_tones(&card).iter().any(|(_, tone)| matches!(
+            tone,
+            display_model::Tone::ThreatConfirmed
+                | display_model::Tone::ThreatPossible
+                | display_model::Tone::ThreatHistorical
+        )));
+    }
+
+    /// §7.4 / §06：过期不是失效——载具仍说得出型号和颜色，但改口「最后已知」。
+    #[test]
+    fn a_stale_vehicle_becomes_a_last_known_vehicle() {
+        let fresh = card_of(
+            json!([{
+                "target":"mobility",
+                "values":{"model":"经典跑车","colorLabel":"红色","mode":"car"}
+            }]),
+            105.0,
+        );
+        assert!(has_span(&fresh, "驾驶", display_model::Tone::Primary));
+
+        let stale = card_of(
+            json!([{
+                "target":"mobility",
+                "values":{"model":"经典跑车","colorLabel":"红色","mode":"car"}
+            }]),
+            165.0,
+        );
+        assert!(has_span(
+            &stale,
+            "最后已知载具：",
+            display_model::Tone::Historical
+        ));
+        assert!(has_span(
+            &stale,
+            "红色经典跑车",
+            display_model::Tone::Historical
+        ));
+    }
+
+    /// 方案 V4 §07.2 / E03：方向过期后写「最后通报向北」，不再用现在时。
+    #[test]
+    fn a_stale_direction_becomes_a_last_report() {
+        let fresh = card_of(
+            json!([{
+                "target":"location",
+                "values":{"role":"suspect_travel_direction","direction":"向北"}
+            }]),
+            105.0,
+        );
+        assert!(has_span(
+            &fresh,
+            "通报方向：向北",
+            display_model::Tone::Primary
+        ));
+
+        // fading(8, 15, 20)：16 秒时还看得见，但已经该按历史说话。
+        let stale = card_of(
+            json!([{
+                "target":"location",
+                "values":{"role":"suspect_travel_direction","direction":"向北"}
+            }]),
+            116.0,
+        );
+        assert!(has_span(
+            &stale,
+            "最后通报向北",
+            display_model::Tone::Historical
+        ));
+    }
+
+    /// §7.2 / E06：两名目标各有载具时，每行都要写清是谁的。
+    ///
+    /// 位置事实在数据模型里不按 `values.subjectId` 拆主体（同一个
+    /// `(target, subject, detail)` 会被合并成一条），所以这里用载具验证主体归属。
+    #[test]
+    fn two_subjects_get_their_name_on_each_scene_line() {
+        let card = card_of(
+            json!([
+                {"target":"mobility","values":{"mode":"car","model":"红色跑车","subjectId":"first"}},
+                {"target":"mobility","values":{"mode":"motorcycle","model":"白色摩托车","subjectId":"second"}}
+            ]),
+            105.0,
+        );
+        let text = snapshot(&card);
+        assert!(text.contains("嫌犯 A：驾驶红色跑车"), "{text}");
+        assert!(text.contains("嫌犯 B：驾驶白色摩托车"), "{text}");
+    }
+
+    /// 只有一个目标时不必在每行前面重复名字（§7.2：单人明确时可省略）。
+    #[test]
+    fn a_single_subject_does_not_repeat_its_name_on_the_scene() {
+        let card = card_of(
+            json!([
+                {"target":"location","values":{"role":"last_seen","place":"北桥"},"subjectId":"first"}
+            ]),
+            105.0,
+        );
+        let text = snapshot(&card);
+        assert!(text.contains("最后已知位置：北桥"), "{text}");
+        assert!(!text.contains("嫌犯 A："), "{text}");
+    }
+
+    /// §07.3 / E05：人数摘要排在人物信息之前，且用「嫌犯」口径。
+    #[test]
+    fn the_group_summary_precedes_the_people() {
+        let card = card_of(
+            json!([
+                {"target":"suspects","values":{"state":"multiple","count":"2"}},
+                {"target":"appearance","values":{"demographics":"身高约180厘米"},"subjectId":"first"}
+            ]),
+            105.0,
+        );
+        let block = card
+            .blocks
+            .iter()
+            .find(|block| block.kind == display_model::BlockKind::People)
+            .expect("people block");
+        let first = block
+            .lines
+            .first()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        assert_eq!(first, "2名嫌犯");
+    }
+
+    /// 只有 suspects、没有任何人物描述时，卡面也必须说得出来（§07.3）。
+    #[test]
+    fn a_group_summary_alone_still_renders() {
+        let text = display_of(
+            json!([{"target":"suspects","values":{"state":"multiple"}}]),
+            105.0,
+        );
+        assert!(text.contains("多名嫌犯"), "{text}");
+    }
+
+    /// §06：分散状态过期后说「最后通报：嫌犯已分散」，而不是沿用现在时。
+    #[test]
+    fn a_split_group_turns_into_history_after_a_minute() {
+        let fresh = display_of(
+            json!([{"target":"suspects","values":{"state":"split"}}]),
+            105.0,
+        );
+        assert!(fresh.contains("嫌犯已分散"), "{fresh}");
+        let stale = card_of(
+            json!([{"target":"suspects","values":{"state":"split"}}]),
+            165.0,
+        );
+        assert!(has_span(
+            &stale,
+            "最后通报：嫌犯已分散",
+            display_model::Tone::Historical
+        ));
+    }
+
     /// 方案 V4 §04.4：卡面要能说出"下一次什么时候会变"。
     ///
     /// 以前这个字段恒为 None，等于假装时间不会走；现在它要么给出下一次时间桶
     /// 跳动、要么给出下一次生命周期变化，两者取最早。
+    /// 方案 V4 §7.5 / E08：事件行不能一律染成确认色。
+    #[test]
+    fn an_event_is_coloured_by_what_happened() {
+        let down = card_of(
+            json!([{"target":"majorEvent","values":{"kind":"officer_down","label":"警员倒地"}}]),
+            105.0,
+        );
+        assert!(has_span(
+            &down,
+            "警员倒地",
+            display_model::Tone::ThreatConfirmed
+        ));
+
+        let injured = card_of(
+            json!([{"target":"majorEvent","values":{"kind":"officer_injured","label":"警员受伤"}}]),
+            105.0,
+        );
+        assert!(has_span(
+            &injured,
+            "警员受伤",
+            display_model::Tone::ThreatPossible
+        ));
+    }
+
+    /// 方案 V4 §7.4 / E03：衣着全部过期时只说一句「衣着信息未更新」。
+    #[test]
+    fn stale_clothing_is_replaced_by_one_line() {
+        let card = card_of(
+            json!([
+                {"target":"clothing","values":{"part":"top","colorLabel":"棕色","type":"开衫","subjectId":"first"}},
+                {"target":"clothing","values":{"part":"bottom","colorLabel":"蓝色","type":"牛仔裤","subjectId":"first"}}
+            ]),
+            400.0,
+        );
+        let text = snapshot(&card);
+        assert!(text.contains("衣着信息未更新"), "{text}");
+        assert!(!text.contains("棕色开衫"), "{text}");
+        assert!(!text.contains("蓝色牛仔裤"), "{text}");
+        assert!(has_span(
+            &card,
+            "衣着信息未更新",
+            display_model::Tone::Historical
+        ));
+    }
+
     #[test]
     fn the_card_says_when_its_text_will_change_next() {
         let mut status = Status::default();
@@ -8742,28 +9021,31 @@ mod tests {
         assert_eq!(text, "标题：警情动态 [5秒前]\n[事件]\n  警员倒地\n");
     }
 
+    /// §7.5 / E15：目击者的话不能写成「确认持械」——来源比 `certainty` 更硬。
     #[test]
     fn snapshot_four_a_witness_reports_a_weapon() {
         let text = display_of(
             json!([{"target":"threat","values":{"certainty":"confirmed","source":"witness"}}]),
             105.0,
         );
-        assert_eq!(text, "标题：警情动态 [5秒前]\n[威胁]\n  确认持械\n");
+        assert_eq!(text, "标题：警情动态 [5秒前]\n[威胁]\n  目击者报告持械\n");
     }
 
     #[test]
     fn snapshot_five_two_people() {
         let text = display_of(
             json!([
-                {"target":"appearance","values":{"name":"嫌疑人 A","identityConfirmed":"true","subjectId":"first"}},
+                {"target":"appearance","values":{"name":"马库斯","identityConfirmed":"true","subjectId":"first"}},
                 {"target":"clothing","values":{"part":"top","colorLabel":"棕色","type":"开衫","subjectId":"first"}},
-                {"target":"appearance","values":{"name":"嫌疑人 B","identityConfirmed":"true","subjectId":"second"}}
+                {"target":"appearance","values":{"name":"莉娜","identityConfirmed":"true","subjectId":"second"}}
             ]),
             105.0,
         );
         assert_eq!(
             text,
-            "标题：警情动态 [5秒前]\n[人物]\n  嫌疑人 A：\n    身份已确认 · 嫌疑人 A\n    上装 · 棕色 · 开衫\n  嫌疑人 B：\n    身份已确认 · 嫌疑人 B\n"
+            // §07.4：身份确认过的人用名字做表头，名字不再在下一行重复；
+            // 衣着按部位连写（颜色 + 款式），不再逐段用点分隔。
+            "标题：警情动态 [5秒前]\n[人物]\n  马库斯：\n    身份已确认\n    棕色开衫\n  莉娜：\n    身份已确认\n"
         );
     }
 

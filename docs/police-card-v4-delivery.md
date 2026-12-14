@@ -33,14 +33,14 @@ Windows CI 见交付清单。
 
 ## 批次 3 · v2.14.0 · 显示内容与语气（E03 / E05 / E06 / E07 / E08 / E15）
 
-| 项 | 状态 |
-| --- | --- |
-| E03 | 待做 |
-| E05 | 待做 |
-| E06 | 待做 |
-| E07 | 待做 |
-| E08 | 待做 |
-| E15 | 待做 |
+| 项 | 落点 | 测试 |
+| --- | --- | --- |
+| E03 | `composer::dimmed`（`is_historical() \|\| freshness.dimmed()`）接管 `tone_for` / `vehicle_prefix` / 方向行 / 衣着行：`最后已知载具：`、`最后已知移动方式：`、`最后通报向北`、`衣着信息未更新`（全过期时只一句） | `a_stale_vehicle_becomes_a_last_known_vehicle`、`a_stale_direction_becomes_a_last_report`、`stale_clothing_is_replaced_by_one_line` |
+| E05 | `compose` 的人物谓词补 `CardFieldKind::Suspects`；`people_block` 先出摘要（`2名嫌犯` / `多名嫌犯` / `身份已确认` / `嫌犯已分散` / `最后通报：嫌犯已分散`），摘要行 priority 0 排在人前 | `the_group_summary_precedes_the_people`、`a_group_summary_alone_still_renders`、`a_split_group_turns_into_history_after_a_minute` |
+| E06 | `scene_lines_fact` 统计非空 `subject_id`，`multi_subject` 时给位置/载具行加主体名（`嫌犯 A：`，`Tone::Secondary`） | `two_subjects_get_their_name_on_each_scene_line`、`a_single_subject_does_not_repeat_its_name_on_the_scene` |
+| E07 | `threat_view` 按来源与两个确定度产出文字与颜色（`未发现武器` / `目击者报告持械` / `目击者报告疑似持械` / `确认持械` / `重武装嫌犯` / `疑似持械` / `通报持械`，历史化改 `ThreatHistorical`）；`fact_text` 不再优先返回上游 `label`，`evidence_source` 改取 `certainty_profile.source` | `a_witness_weapon_report_is_written_as_a_witness_report`、`a_police_confirmed_weapon_report_keeps_the_red`、`a_cleared_weapon_report_says_no_weapon_was_found` |
+| E08 | `event_block` 用 `event_tone`：倒地/死亡 `ThreatConfirmed`、受伤 `ThreatPossible`、其余 `Reported`，过期转 `Historical` | `an_event_is_coloured_by_what_happened` |
+| E15 | `snapshot_four` 期望改为「目击者报告持械」；`snapshot_five` 改为真实姓名 + 「棕色开衫」+ 不重复名字；新增 12 条 DisplayCard 链路断言替代旧 Card 期望 | 上列全部 + `snapshot_four_a_witness_reports_a_weapon`、`snapshot_five_two_people` |
 
 ## 批次 4 · v2.15.0 · 片段动画、双列与计数（E09–E13 / E16）
 

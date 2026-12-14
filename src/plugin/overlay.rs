@@ -2874,7 +2874,7 @@ fn sample_display_card() -> DisplayCard {
         people: vec![
             DisplayPerson {
                 subject_id: "suspect_a".to_string(),
-                label: "嫌疑人 A".to_string(),
+                label: "嫌犯 A".to_string(),
                 lines: vec![
                     line(
                         "people/suspect_a/appearance",
@@ -2904,7 +2904,7 @@ fn sample_display_card() -> DisplayCard {
             },
             DisplayPerson {
                 subject_id: "suspect_b".to_string(),
-                label: "嫌疑人 B".to_string(),
+                label: "嫌犯 B".to_string(),
                 lines: vec![line(
                     "people/suspect_b/appearance",
                     vec![span(
