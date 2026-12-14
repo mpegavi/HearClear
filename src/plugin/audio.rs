@@ -414,6 +414,11 @@ impl Capture {
         self.channels
     }
 
+    /// Channel mask reported by the endpoint's native mix format.
+    pub fn channel_mask(&self) -> u32 {
+        self.mask
+    }
+
     /// Wait for the process-loopback stream's packet signal. The timeout also
     /// lets the caller expire old captions during gaps in audio.
     pub fn wait(&self) -> Result<()> {

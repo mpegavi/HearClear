@@ -1306,8 +1306,14 @@ pub(crate) enum ReportSource {
     Unknown,
 }
 
+/// reviewed 旧格式（没有 source 限定词）按警方现场信息处理，保持老测试与
+/// 已有人工审阅报告的行为；明确写了 unknown/witness/tracker 的来源不在此列。
+fn is_police_visual_source(fact: &Fact) -> bool {
+    fact.value("source").is_empty() || report_source(fact.value("source")) == ReportSource::Police
+}
+
 /// 把原始来源词归类。
-pub(crate) fn report_source(raw: &str) -> ReportSource {
+fn report_source(raw: &str) -> ReportSource {
     let text = raw.trim().to_ascii_lowercase();
     if text.is_empty() {
         return ReportSource::Unknown;
@@ -1378,6 +1384,10 @@ pub(crate) struct StatusContext {
     pub heat: Option<PhaseSignal>,
     /// 只有目击者/监控的报告。
     pub witness_report: Option<PhaseSignal>,
+    /// 来源不明或追踪器声称看到目标：是通报，不是警方目视。
+    pub reported_sighting: Option<PhaseSignal>,
+    /// 单位/车辆范围的跟丢：单列提示，不覆盖全局人物目视。
+    pub scoped_loss: Option<PhaseSignal>,
     /// 只有疑似发现。
     pub suspected: Option<PhaseSignal>,
     /// 最近一次可靠目视的时刻。
@@ -1500,6 +1510,28 @@ struct SearchHeading<'a> {
 
 /// 播音没直接说「看见」，但事实本身是警员当场看到嫌犯
 /// （`police_semantics.py:218-253`）：这类情报上游补一条目视。
+/// 只有经过审阅的「新事件」才开启新一轮警情。外貌补充、一般支援、追踪器、
+/// 询问、疑似报告和旧确认迟到的重放都不算。
+fn fact_starts_incident(fact: &Fact) -> bool {
+    if fact.operation == "clear"
+        || matches!(fact.value("timeScope"), "future" | "historical")
+        || fact.value("evidenceCertainty") == "possible"
+    {
+        return false;
+    }
+    match fact.target.as_str() {
+        "wantedPhase" => matches!(fact.value("state"), "pursuit" | "heat" | "visual_lost"),
+        "visual" => {
+            matches!(fact.value("state"), "visual" | "regained") && is_police_visual_source(fact)
+        }
+        "location" => {
+            keys::location_slot(fact.value("role")) == Some("incident")
+                && report_source(fact.value("source")) == ReportSource::Police
+        }
+        _ => false,
+    }
+}
+
 fn visual_state(fact: &Fact) -> Option<&str> {
     fact.values.get("state").map(String::as_str)
 }
@@ -1768,6 +1800,25 @@ fn location_role(role: &str) -> Option<&'static str> {
 ///
 /// 警方一侧的方向（`unit_*`/`police_*` 角色）留在原地，不提升为嫌犯方向；
 /// 案发地点（`incident`）带方向时也不拆——那是案发地的方位，不是嫌犯动态。
+fn direction_fact(fact: &Fact, text: String) -> Fact {
+    let mut values = fact.values.clone();
+    values.insert("direction".into(), text);
+    values.remove("place");
+    values.remove("placeKey");
+    values.remove("placeLabelEn");
+    values.insert("role".into(), "suspect_travel_direction".into());
+    // 独立方向与「地点 + 方向」不是同一次播报，不能在显示层合并。
+    // 已经带标记的（由地点拆分出来的方向）保留原标记。
+    values
+        .entry("reportOccurrence".into())
+        .or_insert_with(|| "direction".into());
+    Fact {
+        target: fact.target.clone(),
+        operation: fact.operation.clone(),
+        values,
+    }
+}
+
 fn split_location(fact: &Fact) -> Vec<Fact> {
     let Some(slot) = keys::location_slot(fact.value("role")) else {
         return vec![fact.clone()];
@@ -1778,22 +1829,7 @@ fn split_location(fact: &Fact) -> Vec<Fact> {
         else {
             return vec![fact.clone()];
         };
-        let mut values = fact.values.clone();
-        values.insert("direction".into(), text);
-        values.remove("place");
-        values.remove("placeKey");
-        values.remove("placeLabelEn");
-        values.insert("role".into(), "suspect_travel_direction".into());
-        // 独立方向与「地点 + 方向」不是同一次播报，不能在显示层合并。
-        // 已经带标记的（由地点拆分出来的方向）保留原标记。
-        values
-            .entry("reportOccurrence".into())
-            .or_insert_with(|| "direction".into());
-        return vec![Fact {
-            target: fact.target.clone(),
-            operation: fact.operation.clone(),
-            values,
-        }];
+        return vec![direction_fact(fact, text)];
     }
     if !keys::is_suspect_side_slot(slot) {
         return vec![fact.clone()];
@@ -1801,11 +1837,16 @@ fn split_location(fact: &Fact) -> Vec<Fact> {
     let Some(text) = keys::direction_of(&fact.values) else {
         return vec![fact.clone()];
     };
-    // 上游：地点为空且角色不是方向类角色时不产生地点行，只带方向的地点类
-    // 播报直接丢弃，不单独生成方向事实。
-    let Some(place_text) = keys::place_of(&fact.values) else {
+    // A route report that carries a real direction but no place is a suspect
+    // travel direction, not an empty location row. Only the explicit suspect
+    // side (route included) converts; police destinations never do.
+    if keys::place_of(&fact.values).is_none() {
+        if slot == "travel_route" {
+            return vec![direction_fact(fact, text)];
+        }
         return vec![fact.clone()];
-    };
+    }
+    let place_text = keys::place_of(&fact.values).expect("checked above");
     let occurrence = format!("inline|{place_text}");
     let mut place_values = fact.values.clone();
     place_values.remove("direction");
@@ -1843,9 +1884,13 @@ impl Fact {
     fn key(&self) -> Option<FieldKey> {
         let subject = match self.target.as_str() {
             "deployment" => self.value("unit"),
+            // A tracker's identity is the tracker id, not whichever suspect a
+            // report happened to attach it to. Same id always overwrites its
+            // previous state; different ids stay independent lines.
+            "tracker" if !self.value("trackerId").is_empty() => "",
             _ => subject_id(self.value("subjectId")),
         };
-        let detail = match self.target.as_str() {
+        let detail: String = match self.target.as_str() {
             "location" => {
                 // 方案 V2 §3.3：角色先归一到槽位，再按确定性细分。
                 let slot = keys::location_slot(self.value("role"))?;
@@ -1854,26 +1899,54 @@ impl Fact {
                         if self.value("evidenceCertainty") == "possible"
                             || self.value("role").starts_with("possible_") =>
                     {
-                        "possible"
+                        "possible".to_owned()
                     }
-                    "known" if self.value("timeScope") == "historical" => "historical",
-                    slot => slot,
+                    "known" if self.value("timeScope") == "historical" => "historical".to_owned(),
+                    slot => slot.to_owned(),
                 }
             }
-            "clothing" => self.value("part"),
-            "appearance" => self.value("attribute"),
-            "visual" => self.value("observerId"),
-            "tracker" => self.value("trackerId"),
+            "clothing" => self.value("part").to_owned(),
+            "appearance" => self.value("attribute").to_owned(),
+            "visual" => {
+                // A vehicle-scoped loss is not the person sighting: it keeps
+                // its own slot so it cannot overwrite what officers see of the
+                // suspect. An observer-scoped loss likewise stays a unit loss.
+                let detail = match self.value("subjectScope") {
+                    "suspect_vehicle" | "vehicle" => {
+                        format!("vehicle:{}", self.value("observerId"))
+                    }
+                    "" | "all" | "person" | "suspect" | "unassigned" => {
+                        self.value("observerId").to_string()
+                    }
+                    scope => format!("{scope}:{}", self.value("observerId")),
+                };
+                // A witness/monitor/tracker/unknown sighting is not the same
+                // observation stream as an officer's own eyes. Keep it in its
+                // own slot so it cannot overwrite (or erase) a police visual.
+                let source = self.value("source");
+                if source.is_empty() || report_source(source) == ReportSource::Police {
+                    detail
+                } else {
+                    let label = match report_source(source) {
+                        ReportSource::Witness => "witness",
+                        ReportSource::Monitor => "monitor",
+                        ReportSource::Tracker => "tracker",
+                        ReportSource::Unknown | ReportSource::Police => "unknown",
+                    };
+                    format!("{detail}|source={label}")
+                }
+            }
+            "tracker" => self.value("trackerId").to_owned(),
             "deployment" => match self.value("instanceScope") {
-                "single_unspecified" | "multiple_subset" => self.value("instanceScope"),
-                _ => "",
+                "single_unspecified" | "multiple_subset" => self.value("instanceScope").to_owned(),
+                _ => String::new(),
             },
-            _ => "",
+            _ => String::new(),
         };
         Some(FieldKey {
             target: self.target.clone(),
             subject: subject.into(),
-            detail: detail.into(),
+            detail,
         })
     }
 
@@ -2186,12 +2259,23 @@ impl Intelligence {
             }
             let possible = field.value("evidenceCertainty") == "possible";
             let state = field.value("state").to_owned();
-            let signal = || PhaseSignal {
-                state: state.clone(),
-                text: field_text(key, &field.values).unwrap_or_default(),
-                observed_at: field.observed_at,
-                freshness,
-                source: report_source(field.value("source")),
+            let visual_scope = key.detail.split("|source=").next().unwrap_or("");
+            let signal = || {
+                let mut text = field_text(key, &field.values).unwrap_or_default();
+                if key.target == "visual" && state == "lost" && !visual_scope.is_empty() {
+                    if visual_scope.starts_with("vehicle:") {
+                        text = "失去车辆目视".to_owned();
+                    } else {
+                        text = "单位失去目视".to_owned();
+                    }
+                }
+                PhaseSignal {
+                    state: state.clone(),
+                    text,
+                    observed_at: field.observed_at,
+                    freshness,
+                    source: report_source(field.value("source")),
+                }
             };
             match key.target.as_str() {
                 "visual" => match state.as_str() {
@@ -2200,23 +2284,46 @@ impl Intelligence {
                             keep_newer(&mut context.suspected, signal());
                             continue;
                         }
-                        let signal = signal();
-                        keep_newer(&mut context.sighting, signal.clone());
+                        // A vehicle-scoped visual is not eyes on the suspect.
+                        if visual_scope.starts_with("vehicle:") {
+                            continue;
+                        }
+                        let mut signal = signal();
+                        if field.value("source").is_empty() {
+                            signal.source = ReportSource::Police;
+                        }
                         match signal.source {
-                            ReportSource::Witness | ReportSource::Monitor => {
-                                keep_newer(&mut context.witness_report, signal);
-                            }
-                            _ => {
+                            ReportSource::Police => {
+                                keep_newer(&mut context.sighting, signal.clone());
                                 keep_newer(&mut context.visual, signal.clone());
                                 if state == "regained" {
                                     keep_newer(&mut context.regained, signal);
                                 }
                             }
+                            ReportSource::Witness | ReportSource::Monitor => {
+                                keep_newer(&mut context.witness_report, signal);
+                            }
+                            ReportSource::Tracker | ReportSource::Unknown => {
+                                keep_newer(&mut context.reported_sighting, signal);
+                            }
                         }
                     }
-                    // 单个观察者说跟丢不算全局跟丢（§06.3）。
-                    "lost" if key.subject.is_empty() && !possible => {
-                        keep_newer(&mut context.loss, signal());
+                    // 单个观察者说跟丢不算全局跟丢（§06.3）。只有全局、无主体、
+                    // 无观察者/范围限定的 lost 才是全局跟丢；车辆或单位范围的
+                    // 跟丢单独记录，绝不清除人物目视。
+                    "lost" if !possible => {
+                        if !key.subject.is_empty() {
+                            // 单个观察者跟丢：不进全局。
+                        } else if visual_scope.is_empty() {
+                            if report_source(field.value("source")) != ReportSource::Police
+                                && !field.value("source").is_empty()
+                            {
+                                continue;
+                            }
+                            keep_newer(&mut context.loss, signal());
+                        } else {
+                            keep_newer(&mut context.scoped_loss, signal());
+                        }
                     }
                     "suspected" | "reported" => keep_newer(&mut context.suspected, signal()),
                     _ => {}
@@ -2363,9 +2470,13 @@ impl Intelligence {
         // 过滤掉），就把状态整份还原——一句无关播报不能把上一轮的结束摘要
         // 或已掌握的情报洗掉（需求 §5.2）。
         let before = self.clone();
-        // 上一轮已结束，这一条就是新一轮的第一条事实：先清场，绝不继承上一轮
-        // 的无关事实（需求 §5.2「新一轮警情不继承上一轮无关事实」）。
+        // 上一轮已结束。只有可靠的新事件证据（新的追捕/警戒阶段、警方当场
+        // 目视或有现场角色的新报案）才开启新一轮；普通的外貌补充、支援、
+        // 追踪器或疑似通报留在结束摘要之外，不复活旧事实，也不继承旧轮。
         if self.incident == Incident::Ended {
+            if !report.facts.iter().any(fact_starts_incident) {
+                return;
+            }
             self.reset_incident(onset);
         }
         if report.facts.iter().any(Fact::starts_pursuit) {
@@ -2924,7 +3035,11 @@ impl Intelligence {
         {
             self.last_contact = Some(onset);
         }
-        if key.target == "visual" && !possible && matches!(state, "visual" | "regained") {
+        if key.target == "visual"
+            && !possible
+            && matches!(state, "visual" | "regained")
+            && is_police_visual_source(fact)
+        {
             self.last_sighting = Some(onset);
         }
         // 方案 V3 §D08：`KnownField.source` 只放「这条事实出自哪一次播报」
@@ -3753,6 +3868,66 @@ fn display_kind(key: &FieldKey) -> Option<CardFieldKind> {
     })
 }
 
+/// 判断 tracker label 是否只是规范 state 的同义重复。
+fn tracker_label_redundant(label: &str, lost: bool, state: &str, has_new: bool) -> bool {
+    let compact: String = label
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '·' | '，' | ',' | '。' | '；' | ';'))
+        .collect();
+    let mentions_tracker = compact.contains("追踪") || compact.contains("信号");
+    if lost
+        && mentions_tracker
+        && (compact.contains("丢失")
+            || compact.contains("中断")
+            || compact.contains("失去")
+            || compact.contains("不可用"))
+    {
+        return true;
+    }
+    if !lost && state == "restored" && mentions_tracker && compact.contains("恢复") {
+        return true;
+    }
+    if !lost
+        && (state == "active" || compact.contains("信号正常"))
+        && mentions_tracker
+        && (compact.contains("正常") || compact.contains("活跃"))
+    {
+        return true;
+    }
+    if !lost
+        && state.is_empty()
+        && (compact == "追踪器通报"
+            || compact == "收到追踪器通报"
+            || compact == "追踪器信号"
+            || compact == "追踪器")
+    {
+        return true;
+    }
+    if has_new && compact.contains("新定位") && !compact.contains("旧") {
+        return true;
+    }
+    if !lost
+        && matches!(state, "active" | "restored")
+        && mentions_tracker
+        && matches!(
+            compact.as_str(),
+            "追踪器通报" | "收到追踪器通报" | "追踪器信号" | "追踪器"
+        )
+    {
+        return true;
+    }
+    if compact == "追踪器信号恢复"
+        || compact == "追踪器信号丢失"
+        || compact == "追踪器信号正常"
+        || compact == "信号丢失"
+        || compact == "信号恢复"
+        || compact == "信号正常"
+    {
+        return true;
+    }
+    false
+}
+
 fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<String> {
     let value = |key: &str| values.get(key).map(String::as_str);
     let join = |keys: &[&str]| {
@@ -3976,32 +4151,50 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             });
         }
         "tracker" => {
-            let state = match value("state") {
-                Some("lost") => "信号丢失",
-                Some("restored") => "信号恢复",
-                Some("active") => "信号正常",
-                _ if value("active") == Some("true") => "追踪器活跃",
-                _ if value("active") == Some("false") => "信号不可用",
-                _ => "",
+            // Canonical tracker wording. `active=false` or `lost` overrides
+            // any older active/restored state for the same tracker id.
+            let state = value("state").unwrap_or_default();
+            let active = value("active");
+            let lost = state == "lost" || active == Some("false");
+            let core = if lost {
+                "追踪器信号丢失"
+            } else {
+                match state {
+                    "restored" => "追踪器信号恢复",
+                    "active" => "追踪器信号正常",
+                    _ if active == Some("true") => "追踪器信号正常",
+                    _ => "收到追踪器通报",
+                }
             };
             let object = match value("trackedObject") {
-                Some("person" | "suspect") => "人物",
-                Some("vehicle" | "car") => "载具",
+                Some("person" | "suspect") => "人物 · ",
+                Some("vehicle" | "car") => "载具 · ",
                 _ => "",
             };
-            let location = if value("hasNewLocation") == Some("true") {
-                "有新定位"
-            } else {
-                ""
-            };
-            let note = value("label").unwrap_or_default();
-            let fields = [object, state, location, note];
-            let text = fields
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            return (!text.is_empty()).then_some(text);
+            let has_new = value("hasNewLocation") == Some("true");
+            let mut text = String::from(object);
+            text.push_str(core);
+            if has_new {
+                text.push_str(" · 获得新定位");
+                if let Some(place) = value("location").or_else(|| value("place")) {
+                    let place = place.trim();
+                    if !place.is_empty() {
+                        text.push_str(" · ");
+                        text.push_str(place);
+                    }
+                }
+            }
+            // A label is only supplemental when it carries independent
+            // information; "恢复追踪器通报"/"追踪器信号中断" just repeats the
+            // canonical state and must not render a second time.
+            if let Some(label) = value("label").map(str::trim).filter(|l| !l.is_empty()) {
+                let redundant = tracker_label_redundant(label, lost, state, has_new);
+                if !redundant && !text.contains(label) {
+                    text.push_str(" · ");
+                    text.push_str(label);
+                }
+            }
+            return Some(text);
         }
         "suspects" => {
             let status = match value("state") {
@@ -4092,17 +4285,14 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             } else {
                 stage
             };
-            return Some(
-                [
-                    Some(unit),
-                    Some(stage),
-                    detail.filter(|text| *text != stage),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · "),
-            );
+            let mut text = format!("{unit}{stage}");
+            if let Some(detail) = detail.filter(|text| *text != stage) {
+                if !text.contains(detail) {
+                    text.push_str(" · ");
+                    text.push_str(detail);
+                }
+            }
+            return Some(text);
         }
         "majorEvent" => return alert_text(value),
         "wantedPhase" => {
@@ -4637,14 +4827,14 @@ mod tests {
             .unwrap()
             .fields
             .iter()
-            .any(|field| { field.value == "空中单位 · 返航中" }));
+            .any(|field| { field.value == "空中单位返航中" }));
         let card = status.card(144.0).unwrap();
         assert!(card.fields.iter().any(|field| field.value == "北桥"));
         // 支援行常驻：24 秒之后仍在，只由新阶段更新（需求 §5.4）。
         assert!(card
             .fields
             .iter()
-            .any(|field| field.value == "空中单位 · 返航中"));
+            .any(|field| field.value == "空中单位返航中"));
 
         // 星级还在（level 3）就一直保留，不按无更新寿命收起，直到星级消失。
         assert!(status.card(145.0).is_some());
@@ -4759,9 +4949,9 @@ mod tests {
             (CardFieldKind::Threat, "确认持械"),
             (CardFieldKind::Location, "疑似地点：北桥（目击者）"),
             (CardFieldKind::PoliceLocation, "警方搜寻范围：西门（警员）"),
-            (CardFieldKind::Tracker, "载具 · 信号丢失"),
-            (CardFieldKind::Support, "空中单位 · 返航中"),
-            (CardFieldKind::Support, "特警 · 已撤离"),
+            (CardFieldKind::Tracker, "载具 · 追踪器信号丢失"),
+            (CardFieldKind::Support, "空中单位返航中"),
+            (CardFieldKind::Support, "特警已撤离"),
         ] {
             assert!(
                 card.fields
@@ -5016,10 +5206,10 @@ mod tests {
             reported: false,
             fields: vec![
                 field(CardFieldKind::Appearance, "高个子 · 男性 · 短发", None),
-                field(CardFieldKind::Tracker, "信号正常", None),
+                field(CardFieldKind::Tracker, "追踪器信号正常", None),
             ],
         };
-        assert_eq!(flat(&card), ["信号正常", "未归属：高个子男性，短发"]);
+        assert_eq!(flat(&card), ["追踪器信号正常", "未归属：高个子男性，短发"]);
 
         // §6.3 双人时才出现「嫌犯 A / B」行；单人不出姓名占位。
         let two = Card {
@@ -5081,7 +5271,7 @@ mod tests {
             lost: false,
             reported: false,
             fields: vec![
-                field(CardFieldKind::Support, "特警 · 在途"),
+                field(CardFieldKind::Support, "特警在途"),
                 field(CardFieldKind::Appearance, "短发"),
                 field(CardFieldKind::Suspects, "嫌犯已分散 · 2 人"),
                 field(CardFieldKind::Location, "疑似地点 · 北桥"),
@@ -5680,7 +5870,7 @@ mod tests {
             .into_iter()
             .find(|field| field.kind == CardFieldKind::Support)
             .expect("the support row");
-        assert_eq!(row.value, "特警 · 已派遣");
+        assert_eq!(row.value, "特警已派遣");
     }
 
     #[test]
@@ -6341,8 +6531,8 @@ mod tests {
             .iter()
             .map(|field| field.value.as_str())
             .collect();
-        assert!(values.contains(&"特警 · 在途"), "{values:?}");
-        assert!(values.contains(&"特警 · 请求追加特警"), "{values:?}");
+        assert!(values.contains(&"特警在途"), "{values:?}");
+        assert!(values.contains(&"特警请求追加特警"), "{values:?}");
     }
 
     #[test]
@@ -6425,7 +6615,7 @@ mod tests {
             .iter()
             .map(|field| field.value.as_str())
             .collect();
-        assert!(values.contains(&"空中单位 · 请求支援"), "{values:?}");
+        assert!(values.contains(&"空中单位请求支援"), "{values:?}");
         assert!(
             !values.iter().any(|value| value.contains("航空搜索")),
             "{values:?}"
@@ -7376,7 +7566,8 @@ mod tests {
         // 支援行常驻：20 秒、5 分钟之后都还在，只是时间列更旧（需求 §5.4）。
         assert!(shows(&status, 31.0, "空中单位"));
         assert!(shows(&status, 34.0, "空中单位"));
-        assert!(shows(&status, 300.0, "空中单位"));
+        // 新默认：在途 30/60/180，恰好 180 秒从卡面隐藏。
+        assert!(!shows(&status, 300.0, "空中单位"));
         // 收到新阶段才更新那一行。
         status.apply(
             reviewed(json!([
@@ -7385,7 +7576,7 @@ mod tests {
             301.0,
             301.0,
         );
-        assert!(shows(&status, 302.0, "空中单位 · 已到场"));
+        assert!(shows(&status, 302.0, "空中单位已到场"));
         // 明确撤回才把它从活动部署里移除。
         status.apply(
             reviewed(json!([
@@ -7394,8 +7585,8 @@ mod tests {
             303.0,
             303.0,
         );
-        assert!(!shows(&status, 304.0, "空中单位 · 已到场"));
-        assert!(shows(&status, 304.0, "空中单位 · 已撤离"));
+        assert!(!shows(&status, 304.0, "空中单位已到场"));
+        assert!(shows(&status, 304.0, "空中单位已撤离"));
     }
 
     #[test]
@@ -7422,6 +7613,7 @@ mod tests {
         // 结束时刻之前的报告（onset 11.0 <= boundary 12.0）整条丢弃，卡片继续
         // 停在「追捕已结束」，不会被一句迟到的旧报告顶回新一轮。
         assert_eq!(status.card(12.5).unwrap().heading, "追捕已结束");
+        // 结束后的普通补充（没有可靠的新事件起点）不再重开这一轮（C04）。
         status.apply(
             reviewed(json!([
                 {"target":"mobility","values":{"mode":"foot"}}
@@ -7429,7 +7621,30 @@ mod tests {
             12.7,
             13.0,
         );
-        let card = status.card(13.0).unwrap();
+        assert_eq!(status.card(13.0).unwrap().heading, "追捕已结束");
+        let text = status
+            .card(13.0)
+            .unwrap()
+            .sections()
+            .into_iter()
+            .flat_map(|section| section.lines)
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert!(text.iter().all(|line| !line.contains("徒步")));
+        assert!(!status.end_pursuit(12.0));
+        // 只有可靠的新事件起点（追捕阶段）才开启新一轮，且不继承旧事实。
+        status.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"pursuit","level":2}}])),
+            12.9,
+            13.1,
+        );
+        status.apply(
+            reviewed(json!([{"target":"mobility","values":{"mode":"foot"}}])),
+            13.2,
+            13.3,
+        );
+        let card = status.card(13.4).unwrap();
+        assert_eq!(card.heading, "目视追捕");
         let text = card
             .sections()
             .into_iter()
@@ -7438,7 +7653,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(text.iter().any(|line| line.contains("徒步")));
         assert!(text.iter().all(|line| !line.contains("旧码头")));
-        assert!(!status.end_pursuit(12.0));
     }
 
     #[test]
@@ -7555,11 +7769,11 @@ mod tests {
                 .any(|field| field.value.contains(text) && field.age == Some(age))
         };
         assert!(has("徒步", 0));
-        assert!(has("人物 · 信号恢复", 10));
+        assert!(has("人物 · 追踪器信号恢复", 10));
         assert!(has("长裤", 10));
         assert!(has("北桥（警员）", 5));
-        assert!(has("空中单位 · 已到场", 10));
-        assert!(has("空中单位 · 奉命返航", 0));
+        assert!(has("空中单位已到场", 10));
+        assert!(has("空中单位奉命返航", 0));
         assert!(!card
             .fields
             .iter()
@@ -7686,9 +7900,10 @@ mod tests {
         let mut status = Status::default();
         status.apply(report_of(&document), 4.0, 4.0);
         let card = status.card(5.0).unwrap();
-        assert!(card.fields.iter().any(
-            |field| field.kind == CardFieldKind::Support && field.value == "空中单位 · 返航中"
-        ));
+        assert!(card
+            .fields
+            .iter()
+            .any(|field| field.kind == CardFieldKind::Support && field.value == "空中单位返航中"));
     }
 
     #[test]
@@ -9365,11 +9580,15 @@ mod tests {
             100.0,
         );
         let fresh = status.display_card(105.0).expect("fresh card");
-        assert!(has_span(&fresh, "信号正常", display_model::Tone::Tracker));
+        assert!(has_span(
+            &fresh,
+            "追踪器信号正常",
+            display_model::Tone::Tracker
+        ));
         let stale = status.display_card(250.0).expect("stale card");
         assert!(has_span(
             &stale,
-            "上次通报：信号正常",
+            "上次通报：追踪器信号正常",
             display_model::Tone::Historical
         ));
     }
@@ -9429,7 +9648,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "标题：警情动态 [5秒前]\n[警方行动]\n  空中单位 · 在途 [5秒前]\n  路障位置：西桥 [5秒前]\n"
+            "标题：警情动态 [5秒前]\n[警方行动]\n  空中单位在途 [5秒前]\n  路障位置：西桥 [5秒前]\n"
         );
     }
 
@@ -9439,7 +9658,10 @@ mod tests {
             json!([{"target":"tracker","values":{"state":"active"}}]),
             105.0,
         );
-        assert_eq!(text, "标题：警情动态 [5秒前]\n[追踪]\n  信号正常 [5秒前]\n");
+        assert_eq!(
+            text,
+            "标题：警情动态 [5秒前]\n[追踪]\n  追踪器信号正常 [5秒前]\n"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -9874,6 +10096,919 @@ mod tests {
         assert!(
             untimed.iter().any(|text| text.contains("持械")),
             "a threat does not carry a clock: {untimed:?}"
+        );
+    }
+
+    #[test]
+    fn synthetic_heading_prefers_newest_phase_and_scopes_observers_and_sources() {
+        // C01: an independent loss heading without any search.
+        let mut lost = Status::default();
+        lost.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"visual_lost"}}])),
+            10.0,
+            10.0,
+        );
+        let card = lost.card(10.5).unwrap();
+        assert_eq!(card.heading, "失去目视");
+        let context = lost.facts.status_context(10.5);
+        assert!(context.loss.is_some());
+        assert!(context.search.is_none(), "no search may be fabricated");
+
+        // C02: newest compatible phase wins; heat is not terminal.
+        let mut phases = Status::default();
+        phases.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"heat"}}])),
+            20.0,
+            20.0,
+        );
+        assert!(phases.card(21.0).unwrap().heading.contains("区域警戒"));
+        phases.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"pursuit","level":3}}])),
+            24.0,
+            24.0,
+        );
+        assert_eq!(phases.card(25.0).unwrap().heading, "目视追捕");
+        phases.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"heat"}}])),
+            28.0,
+            28.0,
+        );
+        assert!(phases.card(29.0).unwrap().heading.contains("区域警戒"));
+        phases.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"visual_lost"}}])),
+            32.0,
+            32.0,
+        );
+        assert_eq!(phases.card(33.0).unwrap().heading, "失去目视");
+
+        // C02: requested/ordered searches are not active; a late request cannot downgrade.
+        let mut search = Status::default();
+        search.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"visual_lost"}},
+                {"target":"search","values":{"state":"requested"}}
+            ])),
+            40.0,
+            40.0,
+        );
+        let heading = display_card_heading(&search.display_card(41.0).unwrap());
+        assert_eq!(heading, "失去目视 · 请求搜寻");
+        search.apply(
+            reviewed(json!([{"target":"search","values":{"state":"ordered"}}])),
+            44.0,
+            44.0,
+        );
+        assert_eq!(
+            display_card_heading(&search.display_card(45.0).unwrap()),
+            "失去目视 · 已下令搜寻"
+        );
+        search.apply(
+            reviewed(json!([{"target":"search","values":{"state":"active"}}])),
+            48.0,
+            48.0,
+        );
+        assert_eq!(
+            display_card_heading(&search.display_card(49.0).unwrap()),
+            "失去目视 · 正在搜寻"
+        );
+        search.apply(
+            reviewed(json!([{"target":"search","values":{"state":"requested"}}])),
+            46.0,
+            49.5,
+        );
+        assert_eq!(
+            display_card_heading(&search.display_card(50.0).unwrap()),
+            "失去目视 · 正在搜寻"
+        );
+        search.apply(
+            reviewed(json!([{"target":"search","values":{"state":"standdown"}}])),
+            51.0,
+            51.0,
+        );
+        assert_eq!(
+            display_card_heading(&search.display_card(52.0).unwrap()),
+            "失去目视"
+        );
+
+        // C02: observer-scoped and vehicle-scoped loss stay scoped, never global.
+        let mut scoped = Status::default();
+        scoped.apply(
+            reviewed(json!([{
+                "target":"visual",
+                "values":{"state":"visual","observerId":"A"},
+                "qualifiers":{"evidence_source":"officer"}
+            }])),
+            100.0,
+            100.0,
+        );
+        assert_eq!(
+            display_card_heading(&scoped.display_card(101.0).unwrap()),
+            "警方发现目标"
+        );
+        // Another officer still has eyes on the suspect while A loses sight.
+        scoped.apply(
+            reviewed(json!([{
+                "target":"visual",
+                "values":{"state":"visual","observerId":"B"},
+                "qualifiers":{"evidence_source":"officer"}
+            }])),
+            102.0,
+            102.0,
+        );
+        scoped.apply(
+            reviewed(json!([{
+                "target":"visual",
+                "values":{"state":"lost","observerId":"A"},
+                "qualifiers":{"evidence_source":"officer"}
+            }])),
+            104.0,
+            104.0,
+        );
+        assert_eq!(
+            display_card_heading(&scoped.display_card(105.0).unwrap()),
+            "警方发现目标"
+        );
+        let context = scoped.facts.status_context(105.0);
+        assert!(context.scoped_loss.is_some());
+        assert!(context.loss.is_none());
+        scoped.apply(
+            reviewed(json!([{
+                "target":"visual",
+                "values":{"state":"lost","subjectScope":"suspect_vehicle","observerId":"B"},
+                "qualifiers":{"evidence_source":"officer"}
+            }])),
+            108.0,
+            108.0,
+        );
+        assert_eq!(
+            display_card_heading(&scoped.display_card(107.0).unwrap()),
+            "警方发现目标"
+        );
+        let context = scoped.facts.status_context(107.0);
+        assert!(context.scoped_loss.is_some());
+        assert!(context.loss.is_none());
+        scoped.apply(
+            reviewed(json!([{
+                "target":"visual",
+                "values":{"state":"lost","subjectScope":"all"},
+                "qualifiers":{"evidence_source":"officer"}
+            }])),
+            110.0,
+            110.0,
+        );
+        assert_eq!(
+            display_card_heading(&scoped.display_card(111.0).unwrap()),
+            "失去目视"
+        );
+        assert!(scoped.facts.status_context(111.0).loss.is_some());
+
+        // C02/C06: witness/monitor/tracker/unknown never replace an officer's own sighting.
+        let mut sources = Status::default();
+        sources.apply(
+            reviewed(json!([{
+                "target":"visual",
+                "values":{"state":"visual"},
+                "qualifiers":{"evidence_source":"officer"}
+            }])),
+            200.0,
+            200.0,
+        );
+        for (at, source) in [
+            (202.0, "witness"),
+            (204.0, "monitor"),
+            (206.0, "tracker"),
+            (208.0, "unknown"),
+        ] {
+            sources.apply(
+                reviewed(json!([{
+                    "target":"visual",
+                    "values":{"state":"visual"},
+                    "qualifiers":{"evidence_source":source}
+                }])),
+                at,
+                at,
+            );
+            let text = display_card_text(&sources.display_card(at + 1.0).unwrap());
+            let context = sources.facts.status_context(at + 1.0);
+            assert!(
+                text.starts_with("警方发现目标"),
+                "{source} must not become police sighting: {text}"
+            );
+            assert!(
+                context.visual.is_some(),
+                "{source}: officer visual survives"
+            );
+            assert!(context.sighting.is_some());
+        }
+        let context = sources.facts.status_context(209.0);
+        assert!(context.witness_report.is_some());
+        assert!(context.reported_sighting.is_some());
+        for (at, source) in [(210.0, "unknown"), (212.0, "witness")] {
+            sources.apply(
+                reviewed(json!([{
+                    "target":"visual",
+                    "values":{"state":"lost"},
+                    "qualifiers":{"evidence_source":source}
+                }])),
+                at,
+                at,
+            );
+            let text = display_card_text(&sources.display_card(at + 1.0).unwrap());
+            let context = sources.facts.status_context(at + 1.0);
+            assert!(
+                text.starts_with("警方发现目标"),
+                "{source} loss must not erase officer sighting: {text}"
+            );
+            assert!(context.loss.is_none(), "{source} loss is not global");
+        }
+        let mut witness_only = Status::default();
+        witness_only.apply(
+            reviewed(json!([{
+                "target":"visual",
+                "values":{"state":"visual"},
+                "qualifiers":{"evidence_source":"witness"}
+            }])),
+            300.0,
+            300.0,
+        );
+        let text = display_card_text(&witness_only.display_card(301.0).unwrap());
+        assert!(text.starts_with("收到目击报告"), "{text}");
+        assert!(witness_only.facts.status_context(301.0).visual.is_none());
+    }
+
+    #[test]
+    fn synthetic_direction_only_route_keeps_its_own_clock_across_model_updates() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{
+                "target":"location",
+                "values":{"role":"suspect_travel_direction","direction":"向西"}
+            }])),
+            100.0,
+            100.0,
+        );
+        // A later model update must neither clear nor renew the direction.
+        status.apply(
+            reviewed(json!([{
+                "target":"mobility",
+                "values":{"mode":"car","model":"匹西亚狂热"}
+            }])),
+            103.0,
+            103.0,
+        );
+        let key = FieldKey {
+            target: "location".into(),
+            subject: String::new(),
+            detail: "travel_direction".into(),
+        };
+        assert_eq!(status.facts.fields.get(&key).unwrap().observed_at, 100.0);
+        let text = display_card_text(&status.display_card(107.9).unwrap());
+        assert!(text.contains("通报方向：向西"), "{text}");
+        assert!(text.contains("匹西亚狂热"), "{text}");
+        assert!(!text.contains("地点"), "no fake place: {text}");
+        let text = display_card_text(&status.display_card(114.9).unwrap());
+        assert!(text.contains("通报方向：向西"), "still fresh: {text}");
+        let text = display_card_text(&status.display_card(115.0).unwrap());
+        assert!(text.contains("最后通报向西"), "stale at 15s: {text}");
+        assert!(!text.contains("通报方向：向西"));
+        let text = display_card_text(&status.display_card(119.9).unwrap());
+        assert!(text.contains("最后通报向西"), "stale before 20s: {text}");
+        let text = display_card_text(&status.display_card(120.0).unwrap());
+        assert!(!text.contains("向西"), "direction hidden at 20s: {text}");
+        assert!(!text.contains("通报方向"), "{text}");
+        // A genuinely new direction replaces the old one with a new clock.
+        status.apply(
+            reviewed(json!([{
+                "target":"location",
+                "values":{"role":"suspect_travel_direction","direction":"向东"}
+            }])),
+            130.0,
+            130.0,
+        );
+        let text = display_card_text(&status.display_card(130.5).unwrap());
+        assert!(text.contains("通报方向：向东"), "{text}");
+        assert!(!text.contains("向西"), "{text}");
+    }
+
+    #[test]
+    fn synthetic_tracker_merges_state_and_suppresses_duplicate_labels() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{
+                "target":"tracker",
+                "values":{
+                    "state":"active",
+                    "trackedObject":"vehicle",
+                    "hasNewLocation":"true",
+                    "location":"北桥",
+                    "label":"收到追踪器通报"
+                }
+            }])),
+            100.0,
+            100.0,
+        );
+        let text = display_card_text(&status.display_card(101.0).unwrap());
+        assert!(
+            text.contains("载具 · 追踪器信号正常 · 获得新定位 · 北桥"),
+            "{text}"
+        );
+        assert!(!text.contains("收到追踪器通报"), "{text}");
+        assert_eq!(text.matches("追踪器信号").count(), 1, "{text}");
+        status.apply(
+            reviewed(json!([{
+                "target":"tracker",
+                "values":{
+                    "state":"lost",
+                    "trackedObject":"vehicle",
+                    "label":"追踪器信号中断 · 信号丢失"
+                }
+            }])),
+            110.0,
+            110.0,
+        );
+        let text = display_card_text(&status.display_card(111.0).unwrap());
+        assert!(text.contains("载具 · 追踪器信号丢失"), "{text}");
+        assert!(!text.contains("追踪器信号中断"), "{text}");
+        assert_eq!(text.matches("追踪器信号").count(), 1, "{text}");
+        status.apply(
+            reviewed(json!([{
+                "target":"tracker",
+                "values":{
+                    "state":"restored",
+                    "trackedObject":"vehicle",
+                    "label":"追踪器信号恢复"
+                }
+            }])),
+            120.0,
+            120.0,
+        );
+        let text = display_card_text(&status.display_card(121.0).unwrap());
+        assert!(text.contains("载具 · 追踪器信号恢复"), "{text}");
+        assert!(!text.contains("追踪器信号恢复 · 追踪器信号恢复"), "{text}");
+        assert_eq!(text.matches("追踪器信号").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn synthetic_police_deployment_dedupes_and_keeps_per_item_time() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}}
+            ])),
+            105.0,
+            105.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}
+            ])),
+            108.0,
+            108.0,
+        );
+        let card = status.card(112.0).unwrap();
+        let deployment = card
+            .sections()
+            .into_iter()
+            .find(|section| {
+                section
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("特警") || line.text.contains("空中单位"))
+            })
+            .expect("deployment section");
+        assert_eq!(deployment.lines.len(), 2);
+        let tactical = deployment
+            .lines
+            .iter()
+            .find(|line| line.text.contains("特警"))
+            .unwrap();
+        assert!(tactical.text.contains("已到场"), "{}", tactical.text);
+        assert_eq!(tactical.age, Some(0), "last report for this unit");
+        let air = deployment
+            .lines
+            .iter()
+            .find(|line| line.text.contains("空中单位"))
+            .unwrap();
+        assert!(air.text.contains("在途"), "{}", air.text);
+        assert_eq!(air.age, Some(5), "the other unit keeps its own clock");
+
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"特警","stage":"withdrawn"}}
+            ])),
+            110.0,
+            112.0,
+        );
+        let card = status.card(112.0).unwrap();
+        let deployment = card
+            .sections()
+            .into_iter()
+            .find(|section| {
+                section
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("特警") || line.text.contains("空中单位"))
+            })
+            .expect("deployment section");
+        assert_eq!(deployment.lines.len(), 2);
+        let tactical = deployment
+            .lines
+            .iter()
+            .find(|line| line.text.contains("特警"))
+            .unwrap();
+        assert!(tactical.text.contains("已撤离"), "{}", tactical.text);
+        assert!(!tactical.text.contains("已到场"), "{}", tactical.text);
+        assert_eq!(tactical.age, Some(0));
+        let air = deployment
+            .lines
+            .iter()
+            .find(|line| line.text.contains("空中单位"))
+            .unwrap();
+        assert_eq!(air.age, Some(5));
+    }
+
+    #[test]
+    fn synthetic_person_appearance_combines_naturally_with_ordered_spans() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","attribute":"age","description":"30多岁"}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"build","description":"健壮"}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"demographics","description":"白人男性"}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"hair","description":"金色短发"}}
+            ])),
+            200.0,
+            200.0,
+        );
+        let card = status.display_card(205.0).unwrap();
+        let text = display_card_text(&card);
+        assert!(text.contains("30多岁，健壮，白人男性，金色短发"), "{text}");
+        assert_eq!(text.matches("健壮").count(), 1, "{text}");
+        let person_block = card
+            .blocks
+            .iter()
+            .flat_map(|block| block.people.iter())
+            .next()
+            .expect("person block");
+        let appearance_line = person_block
+            .lines
+            .iter()
+            .find(|line| line.spans.iter().any(|span| span.text.contains("30多岁")))
+            .expect("combined appearance line");
+        assert!(
+            appearance_line.spans.len() >= 4,
+            "each attribute keeps its own stable span: {:?}",
+            appearance_line.spans
+        );
+        // Replacing one attribute updates only that attribute.
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","attribute":"build","description":"瘦削"}}
+            ])),
+            210.0,
+            210.0,
+        );
+        let text = display_card_text(&status.display_card(211.0).unwrap());
+        assert!(text.contains("30多岁，瘦削，白人男性，金色短发"), "{text}");
+        assert!(!text.contains("健壮"), "{text}");
+        assert_eq!(text.matches("白人男性").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn synthetic_incident_boundary_rejects_old_reports_and_does_not_inherit_facts() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"location","values":{"place":"旧码头","role":"last_seen"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"description":"旧风貌"}}
+            ])),
+            105.0,
+            105.0,
+        );
+        assert_eq!(status.card(106.0).unwrap().heading, "目视追捕");
+        assert!(status.end_pursuit(110.0));
+        let card = status.card(111.0).unwrap();
+        assert_eq!(card.heading, "追捕已结束");
+        assert!(!display_card_text(&status.display_card(111.0).unwrap()).contains("旧风貌"));
+
+        // A late old report (before the terminal boundary) is rejected.
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"description":"拖延的旧报告"}}
+            ])),
+            105.0,
+            112.0,
+        );
+        let card = status.card(112.0).unwrap();
+        assert_eq!(card.heading, "追捕已结束");
+        assert!(!display_card_text(&status.display_card(112.0).unwrap()).contains("拖延的旧报告"));
+
+        // A normal supplement after Ended does not open a new epoch.
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"description":"结束后的补充"}}
+            ])),
+            111.0,
+            112.0,
+        );
+        let card = status.card(112.5).unwrap();
+        assert_eq!(card.heading, "追捕已结束");
+        assert!(!display_card_text(&status.display_card(112.5).unwrap()).contains("结束后的补充"));
+
+        // Only a reliable start-of-new-incident opens a new epoch, without old facts.
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat"}}
+            ])),
+            112.0,
+            113.0,
+        );
+        let card = status.card(113.0).unwrap();
+        assert!(card.heading.contains("区域警戒"), "{}", card.heading);
+        let text = display_card_text(&status.display_card(113.0).unwrap());
+        assert!(
+            !text.contains("旧风貌"),
+            "old facts must not be inherited: {text}"
+        );
+        assert!(
+            !text.contains("旧码头"),
+            "old location must not be inherited: {text}"
+        );
+
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"description":"新风貌"}}
+            ])),
+            113.0,
+            113.0,
+        );
+        assert!(display_card_text(&status.display_card(114.0).unwrap()).contains("新风貌"));
+        // Advancing past the replay window settles the old epoch into the checkpoint.
+        status.apply(
+            reviewed(json!([
+                {"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}
+            ])),
+            204.0,
+            204.0,
+        );
+        assert!(
+            status
+                .checkpoint
+                .fields
+                .iter()
+                .any(|(key, field)| key.target == "appearance"
+                    && field.value("description") == "新风貌"),
+            "checkpoint must keep settled facts"
+        );
+        let card = status.card(204.0).unwrap();
+        let text = display_card_text(&status.display_card(204.0).unwrap());
+        assert!(card.heading.contains("区域警戒"), "{}", card.heading);
+        assert!(text.contains("新风貌"), "{text}");
+        assert!(text.contains("特警"), "{text}");
+    }
+
+    #[test]
+    fn synthetic_observe_dedupes_same_instance_and_allows_late_replay() -> Result<()> {
+        let mut status = Status::default();
+        status.observe(None, "seg-1", 100.0, 100.0, || unreachable!())?;
+        assert_eq!(status.recent.len(), 1);
+        status.observe(None, "seg-1", 100.3, 100.3, || unreachable!())?;
+        assert_eq!(
+            status.recent.len(),
+            1,
+            "same instance inside tolerance is deduped"
+        );
+        status.observe(None, "seg-1", 100.0, 101.0, || unreachable!())?;
+        assert_eq!(
+            status.recent.len(),
+            1,
+            "same instance at same onset stays deduped"
+        );
+        status.observe(None, "seg-1", 101.0, 101.0, || unreachable!())?;
+        assert_eq!(
+            status.recent.len(),
+            2,
+            "a later true replay is a new instance"
+        );
+        status.observe(None, "seg-2", 20.0, 140.1, || unreachable!())?;
+        assert_eq!(status.recent.len(), 2, "outside FACT_HISTORY is rejected");
+        Ok(())
+    }
+
+    fn display_card_text(card: &display_model::DisplayCard) -> String {
+        let mut text = card
+            .heading
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        for block in &card.blocks {
+            for line in &block.lines {
+                text.push('\n');
+                text.extend(line.spans.iter().map(|span| span.text.as_str()));
+            }
+            for person in &block.people {
+                for line in &person.lines {
+                    text.push('\n');
+                    text.extend(line.spans.iter().map(|span| span.text.as_str()));
+                }
+            }
+        }
+        text
+    }
+
+    fn display_card_heading(card: &display_model::DisplayCard) -> String {
+        card.heading
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect()
+    }
+
+    /// C11/C12：用真实 Catalog 归一化 + Status 观察回放 35 条夹具。
+    /// 需要 HEARCLEAR_POLICE_METADATA 指向真实 metadata SQLite；未设置时明确跳过。
+    #[test]
+    fn real_catalog_replays_all_35_fixture_events() {
+        let Some(db) = std::env::var_os("HEARCLEAR_POLICE_METADATA") else {
+            eprintln!(
+                "SKIP real_catalog_replays_all_35_fixture_events: \
+                 set HEARCLEAR_POLICE_METADATA to police-metadata.sqlite to enable"
+            );
+            return;
+        };
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/data/police_log_20261215.json")).unwrap();
+        let events = fixture["events"].as_array().unwrap();
+        assert_eq!(events.len(), 35, "fixture must contain all 35 events");
+        assert_eq!(fixture["event_count"], 35);
+        let catalog = Catalog::open(std::path::Path::new(&db)).unwrap();
+        let mut status = Status::default();
+        let mut resolved_some = 0usize;
+        let mut resolved_none = 0usize;
+        let mut reports_with_facts = 0usize;
+        let mut total_facts = 0usize;
+        let mut rejected_effects = 0usize;
+
+        for event in events {
+            let seq = event["seq"].as_u64().unwrap();
+            let id = event["asset_id"].as_str().unwrap();
+            let onset = event["simulated_onset_s"].as_f64().unwrap();
+            let confirmed = event["simulated_confirmed_s"].as_f64().unwrap();
+            assert_eq!(event["metadata_found"], true, "seq {seq} missing metadata");
+            status
+                .observe(Some(&catalog), id, onset, confirmed, || {
+                    Ok(vec![id.to_string()])
+                })
+                .unwrap();
+            let report = catalog.resolve(&[id.to_string()]).unwrap();
+            match &report {
+                Some(report) => {
+                    resolved_some += 1;
+                    if !report.facts.is_empty() {
+                        reports_with_facts += 1;
+                    }
+                    total_facts += report.facts.len();
+                    if report.facts.iter().any(|fact| fact.operation == "reject") {
+                        rejected_effects += 1;
+                    }
+                }
+                None => resolved_none += 1,
+            }
+
+            let card = status
+                .display_card(confirmed)
+                .unwrap_or_else(|| panic!("seq {seq} produced no card"));
+            let heading = display_card_heading(&card);
+            let text = display_card_text(&card);
+            let ctx = status.facts.status_context(confirmed);
+            match seq {
+                1 => {
+                    assert_eq!(heading, "警情动态", "seq 1");
+                    assert!(text.contains("健壮，白人男性"), "seq 1 text: {text}");
+                }
+                2 => {
+                    assert_eq!(heading, "疑似发现目标", "seq 2");
+                    assert!(text.contains("健壮，白人男性"));
+                }
+                3 | 4 => {
+                    assert_eq!(heading, "疑似发现目标", "seq {seq}");
+                    assert!(text.contains("健壮，白人男性"));
+                }
+                5 => {
+                    assert_eq!(heading, "失去目视", "seq 5 independent loss heading");
+                    assert!(ctx.search.is_none(), "loss does not imply an active search");
+                    assert_eq!(ctx.loss.as_ref().map(|s| s.text.as_str()), Some("失去目视"));
+                }
+                6 | 7 | 8 => {
+                    assert_eq!(heading, "失去目视", "seq {seq} normal report keeps loss");
+                    assert!(text.contains("健壮，白人男性"));
+                }
+                9 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征", "seq 9");
+                    assert!(ctx.heat.is_some());
+                    assert!(text.contains("健壮，白人男性"), "heat keeps appearance");
+                }
+                10 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert!(text.contains("载具 · 追踪器信号正常"), "seq 10: {text}");
+                    assert!(!text.contains("收到追踪器通报"), "seq 10 duplicate: {text}");
+                    assert!(!text.contains("追踪器通报"), "seq 10 duplicate: {text}");
+                }
+                11 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert!(text.contains("载具 · 追踪器信号正常"));
+                }
+                12 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert!(text.contains("通报方向：向西"), "seq 12: {text}");
+                    assert!(text.contains("通报载具：超级跑车"), "seq 12: {text}");
+                    assert!(!text.contains("通报地点"), "no fake place: {text}");
+                    let direction_key = FieldKey {
+                        target: "location".into(),
+                        subject: String::new(),
+                        detail: "travel_direction".into(),
+                    };
+                    let direction = status
+                        .facts
+                        .fields
+                        .get(&direction_key)
+                        .expect("direction field");
+                    assert_eq!(direction.observed_at, 45.0);
+                    assert_eq!(direction.value("direction"), "向西");
+                }
+                13 => {
+                    assert!(
+                        text.contains("通报方向：向西"),
+                        "direction persists: {text}"
+                    );
+                    assert!(text.contains("通报载具：匹西亚狂热"), "seq 13: {text}");
+                    let direction_key = FieldKey {
+                        target: "location".into(),
+                        subject: String::new(),
+                        detail: "travel_direction".into(),
+                    };
+                    let direction = status.facts.fields.get(&direction_key).unwrap();
+                    assert_eq!(
+                        direction.observed_at, 45.0,
+                        "model update must not renew direction time"
+                    );
+                }
+                14 => {
+                    assert!(text.contains("载具 · 追踪器信号恢复"), "seq 14: {text}");
+                    assert!(text.contains("通报方向：向西"));
+                    let tracker_key = FieldKey {
+                        target: "tracker".into(),
+                        subject: String::new(),
+                        detail: String::new(),
+                    };
+                    let tracker = status.facts.fields.get(&tracker_key).unwrap();
+                    assert_eq!(tracker.value("state"), "restored");
+                }
+                15 => {
+                    assert!(text.contains("载具 · 追踪器信号丢失"), "seq 15: {text}");
+                    assert!(text.contains("通报方向：向西"));
+                    let tracker_key = FieldKey {
+                        target: "tracker".into(),
+                        subject: String::new(),
+                        detail: String::new(),
+                    };
+                    let tracker = status.facts.fields.get(&tracker_key).unwrap();
+                    assert_eq!(tracker.value("state"), "lost");
+                }
+                16 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert!(text.contains("最后通报向西"), "stale direction: {text}");
+                    assert!(text.contains("通报载具：匹西亚狂热"));
+                }
+                17 | 18 | 19 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征", "seq {seq}");
+                    assert!(text.contains("通报载具：匹西亚狂热"));
+                    assert!(!text.contains("通报方向"), "direction hidden: {text}");
+                    assert!(text.contains("追踪器信号丢失"), "seq {seq}: {text}");
+                }
+                20 => {
+                    assert_eq!(
+                        heading, "警方发现目标",
+                        "unknown-source loss is not a reliable police loss; officer visual is a fresh sighting"
+                    );
+                    assert!(ctx.sighting.is_some());
+                    assert!(ctx.regained.is_none());
+                }
+                21 => {
+                    assert_eq!(
+                        heading, "警方发现目标",
+                        "unknown-source visual must not overwrite or outrank officer sighting"
+                    );
+                    assert!(!text.contains("重新目视"), "seq 21: {text}");
+                    assert!(text.contains("追踪器信号丢失"));
+                }
+                22 => {
+                    assert_eq!(heading, "警方发现目标");
+                    assert!(ctx.scoped_loss.is_some(), "vehicle loss stays scoped");
+                    assert!(ctx.visual.is_some(), "latest police visual remains");
+                    assert!(ctx.loss.is_none(), "vehicle loss is not global loss");
+                }
+                23 => {
+                    assert_eq!(heading, "失去目视", "seq 23 global loss + wantedPhase");
+                    assert!(text.contains("健壮，白人男性"));
+                    assert!(ctx.search.is_none(), "search not fabricated from heat");
+                }
+                24 => {
+                    assert_eq!(heading, "失去目视");
+                    assert!(text.contains("通报载具：匹西亚狂热"));
+                }
+                25 => {
+                    assert_eq!(
+                        heading, "重新目视",
+                        "newer officer visual beats old wantedPhase visual_lost"
+                    );
+                    assert!(text.contains("通报载具：匹西亚狂热"));
+                }
+                26 => {
+                    assert_eq!(
+                        heading, "重新目视",
+                        "newer vehicle loss does not override older police regained"
+                    );
+                    assert!(ctx.scoped_loss.is_some());
+                }
+                27 => {
+                    assert_eq!(heading, "失去目视", "seq 27 global loss");
+                    assert!(text.contains("最后已知载具：匹西亚狂热"));
+                }
+                28 | 29 | 30 => {
+                    assert_eq!(heading, "失去目视", "seq {seq}");
+                    assert!(text.contains("最后已知载具：匹西亚狂热"));
+                }
+                31 => {
+                    assert_eq!(
+                        heading, "区域警戒 · 已掌握目标特征",
+                        "new heat after loss wins heading but loss stays in context"
+                    );
+                    assert!(ctx.loss.is_some());
+                    assert!(!text.contains("通报地点"), "no fake search place");
+                }
+                32 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert!(text.contains("健壮，白人男性"));
+                }
+                33 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert!(ctx.search.is_none());
+                }
+                34 => {
+                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert!(
+                        text.contains("健壮，白人男性，金色短发"),
+                        "seq 34 combined person: {text}"
+                    );
+                }
+                35 => {
+                    assert_eq!(
+                        heading, "区域警戒 · 已掌握目标特征",
+                        "possible comment does not change heading"
+                    );
+                    assert!(text.contains("健壮，白人男性，金色短发"));
+                }
+                other => panic!("unexpected seq {other}"),
+            }
+        }
+        eprintln!(
+            "real replay: 35 events, resolved_some={resolved_some}, \
+             resolved_none={resolved_none}, reports_with_facts={reports_with_facts}, \
+             total_facts={total_facts}, rejected_effects={rejected_effects}"
+        );
+        assert_eq!(resolved_some + resolved_none, 35);
+        assert_eq!(
+            resolved_none, 0,
+            "real Catalog resolves every fixture event (13 with zero facts)"
+        );
+        assert_eq!(resolved_some, 35);
+        assert_eq!(
+            reports_with_facts, 22,
+            "22 events carry facts; 13 resolve with zero facts"
+        );
+        assert_eq!(
+            total_facts, 33,
+            "all normalized fixture facts are exercised"
+        );
+        assert_eq!(
+            rejected_effects, 0,
+            "fixture has no rejected fact effects in the current catalog"
         );
     }
 }

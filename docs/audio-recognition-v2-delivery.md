@@ -1,9 +1,11 @@
 # 全频道音频识别收尾改造 V2 · 交付记录
 
 基线：HearClear v2.16.0（main `67630dc`）
-发布：HearClear v2.18.0（上一版本 v2.17.0）
+发布：HearClear v2.19.0（上一版本 v2.18.0）
 需求与评审结论：[audio-recognition-v2-requirements.md](audio-recognition-v2-requirements.md)
 前序交付：[audio-recognition-v1-delivery.md](audio-recognition-v1-delivery.md)
+V3 联合整改（警情卡、NPC、双路警频与真实元数据回放）：
+[recognition-police-v3-delivery.md](recognition-police-v3-delivery.md)
 
 本轮做了两件事：修掉「警情卡标题出现 2 个」这个可见缺陷；把上游 V2 方案
 （A01–A13）逐条拉回 v2.16.0 源码核对，给出实施批次与取舍。

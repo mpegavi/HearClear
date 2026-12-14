@@ -1,0 +1,1678 @@
+{
+  "schema": "hearclear-police-log-replay-input-v1",
+  "source": "hearclear.log",
+  "source_sha256": "c2ff168755aeccd76608f84510e472d865dc82de1da16c821329207dc6fdd8db",
+  "source_version": "unknown; verify DLL/build/resource version",
+  "catalog_source": "police-metadata.sqlite.zst (decompressed /tmp/hcmetadata.sqlite)",
+  "catalog_user_version": 3,
+  "notes_zh": [
+    "35条是日志输出的字幕匹配记录，不保证是35个不同音频发生实例，也不代表全部警情输入。",
+    "事件顺序来自日志打印顺序；simulated_* 为人为构造的固定4秒间隔，仅用于顺序/归并回归，非真实游戏时钟，不能评估真实延迟、历史化精确时间。",
+    "原日志从会话中间开始，初始状态未知；从空状态回放只能验证可观察序列，不要求逐帧复刻全部历史卡片。",
+    "reviewed_effects_raw 是数据库原始审阅效果，可能为空但存在语义配方/事件补齐；严禁把它直接当成最终 Report 或测试正确答案。实际回放调用 Catalog::resolve / Status::observe，经生产元数据归一化。",
+    "logged_card_summary 是旧版待纠错输出，不是验收金标准。没有音频文件，不能用本夹具测声学识别率。",
+    "日志不提供 alias 集合、声道、实际 onset/confirmation、星级、结束音及所有事实输入，单 ID 是诊断测试输入；另构造别名、乱序、结束等测试。"
+  ],
+  "event_count": 35,
+  "missing_metadata_ids": [],
+  "events": [
+    {
+      "seq": 1,
+      "log_line": 4,
+      "asset_id": "audio_10947000_0e735720",
+      "simulated_onset_s": 1.0,
+      "simulated_confirmed_s": 2.0,
+      "metadata_found": true,
+      "utterance_en": "Suspect is athletic, caucasian male.",
+      "meaning_zh": "嫌犯体型健壮，为白人男性。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "4246d1af"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 274,
+          "native_rule_name": "dispatch: singular suspect description part 1"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "suspect build",
+          "value_en": "athletic",
+          "value_zh": "健壮",
+          "value_basis": "verified_original_grammar_expansion"
+        },
+        {
+          "slot_name": "ethnicity presenting gender",
+          "value_en": "caucasian male",
+          "value_zh": "白人男性",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "appearance",
+          "operation": "set",
+          "values": {
+            "subjectId": "suspect_single",
+            "attributes": {
+              "demographics": {
+                "description": "白人男性"
+              },
+              "build": {
+                "description": "健壮"
+              }
+            }
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "unknown",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "01662098305c8cb0bc14d373c16f87896082818bd217c32636350d993a65e3bc"
+    },
+    {
+      "seq": 2,
+      "log_line": 6,
+      "asset_id": "audio_46c9d000_1181fbb0",
+      "simulated_onset_s": 5.0,
+      "simulated_confirmed_s": 6.0,
+      "metadata_found": true,
+      "utterance_en": "Feels like our perp.",
+      "meaning_zh": "感觉像是我们追捕的嫌犯。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "d38f860a"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 194,
+          "native_rule_name": "commentary: could be our suspect"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "our suspect",
+          "value_en": "our perp",
+          "value_zh": "我们追捕的嫌犯",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "suspected"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "possible",
+            "evidence_source": "unknown",
+            "action_phase": "observed"
+          }
+        }
+      ],
+      "metadata_json_sha256": "846be5eef70f5f007969b2fe8f560e8eec4b8e3cf7e7e084bae8f4eccc167383"
+    },
+    {
+      "seq": 3,
+      "log_line": 17,
+      "asset_id": "audio_c2307000_04d35a99",
+      "simulated_onset_s": 9.0,
+      "simulated_confirmed_s": 10.0,
+      "metadata_found": true,
+      "utterance_en": "Any officers on scene, please radio in.",
+      "meaning_zh": "现场警员请通过无线电报到。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "754fd37b"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 417,
+          "native_rule_name": "dispatch: check in for arrival low"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "caption_only",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "0957fcccf5bab39798c722966e7e881f674d6e176830cd4f2d918cc4bf00ef9c"
+    },
+    {
+      "seq": 4,
+      "log_line": 19,
+      "asset_id": "audio_43f6a2000_10896339",
+      "simulated_onset_s": 13.0,
+      "simulated_confirmed_s": 14.0,
+      "metadata_found": true,
+      "utterance_en": "Three one three, responding right now.",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "unlinked_resource_subtitle",
+      "native_rule_hashes": [],
+      "speech_context_name": null,
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "deployment",
+          "operation": "set",
+          "values": {
+            "unit": "313",
+            "stage": "reported"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "subject_scope": "police",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "5a74863a5bbf8438b09136d3a3dddd1e60a15668b30311022b2d112ccf5dadad"
+    },
+    {
+      "seq": 5,
+      "log_line": 20,
+      "asset_id": "audio_3f8ccf000_11e22d40",
+      "simulated_onset_s": 17.0,
+      "simulated_confirmed_s": 18.0,
+      "metadata_found": true,
+      "utterance_en": "No sign of suspect. Gonna keep lookin'.",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "unlinked_resource_subtitle",
+      "native_rule_hashes": [],
+      "speech_context_name": null,
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "lost"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer"
+          }
+        }
+      ],
+      "metadata_json_sha256": "64ab15b5ed4d6af57c7f479aae0450a647601a25ac30c7a9b86dde5b76ceecd4"
+    },
+    {
+      "seq": 6,
+      "log_line": 21,
+      "asset_id": "audio_7f0c7000_176486b8",
+      "simulated_onset_s": 21.0,
+      "simulated_confirmed_s": 22.0,
+      "metadata_found": true,
+      "utterance_en": "Copy 2-8-4. Arrival.",
+      "meaning_zh": "收到，2-8-4。已到场。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "722cf3c6"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 15,
+          "native_rule_name": "dispatch: copy arrival"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "unit name",
+          "value_en": "2-8-4",
+          "value_zh": "2-8-4",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "deployment",
+          "operation": "set",
+          "values": {
+            "unit": "2-8-4",
+            "stage": "on_scene",
+            "instanceScope": "named_unit"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "unknown",
+            "action_phase": "on_scene"
+          }
+        }
+      ],
+      "metadata_json_sha256": "09899dbea82010ba22433c1128c35434795c58d4a5a7c67c38cba04eb7267ca4"
+    },
+    {
+      "seq": 7,
+      "log_line": 26,
+      "asset_id": "audio_ecdc3000_0517953e",
+      "simulated_onset_s": 25.0,
+      "simulated_confirmed_s": 26.0,
+      "metadata_found": true,
+      "utterance_en": "Units please be advised.",
+      "meaning_zh": "各单位请注意。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "972799d5"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 279,
+          "native_rule_name": "dispatch: attention all units"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "caption_only",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "b6472c19a646fe15fcb504205989c774366e60e8341a6d70d689f1d52958ddf5"
+    },
+    {
+      "seq": 8,
+      "log_line": 28,
+      "asset_id": "audio_71c48000_0a771787",
+      "simulated_onset_s": 29.0,
+      "simulated_confirmed_s": 30.0,
+      "metadata_found": true,
+      "utterance_en": "Receiving reports of an assault in the area, might be our suspect.",
+      "meaning_zh": "接报该区域发生袭击案，可能是我们追捕的嫌犯。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "e898dfa2"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 195,
+          "native_rule_name": "dispatch: receiving new reports - could be our suspect"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "a crime",
+          "value_en": "an assault",
+          "value_zh": "袭击案",
+          "value_basis": "verified_original_grammar_expansion"
+        },
+        {
+          "slot_name": "our suspect",
+          "value_en": "our suspect",
+          "value_zh": "我们追捕的嫌犯",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "suspected"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "possible",
+            "evidence_source": "unknown",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "76a928feb866f1514f8c3f0f06b3f6d93359cd7077a12ddfc1acfbff56ed42f9"
+    },
+    {
+      "seq": 9,
+      "log_line": 35,
+      "asset_id": "audio_6a2b4000_1cb36e86",
+      "simulated_onset_s": 33.0,
+      "simulated_confirmed_s": 34.0,
+      "metadata_found": true,
+      "utterance_en": "Units be advised, suspect has evaded pursuit.",
+      "meaning_zh": "各单位注意，嫌犯已摆脱追捕。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "edf57901"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 113,
+          "native_rule_name": "dispatch: transition from wanted to heat 2 stars"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "suspect has",
+          "value_en": "suspect has",
+          "value_zh": "嫌犯",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "67f11a87149c403875ffff25bdade7e27e8bd3c38954bc039a01a8bb9d52bd56"
+    },
+    {
+      "seq": 10,
+      "log_line": 57,
+      "asset_id": "audio_9d5d2000_1d93ad9f",
+      "simulated_onset_s": 37.0,
+      "simulated_confirmed_s": 38.0,
+      "metadata_found": true,
+      "utterance_en": "All units, we got a ping on a presumed stolen super car and are tracking its location. Standby for details.",
+      "meaning_zh": "各单位注意，收到一辆疑似被盗超级跑车的定位信号，正在追踪其位置。请等待详细信息。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "07f42b49"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 409,
+          "native_rule_name": "dispatch: ping from super tracker"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "automobile class",
+          "value_en": "super car",
+          "value_zh": "超级跑车",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "12e5b1564b97dd3f04c72dbec89da6caec40ba97b0b767e7f44356aca3841b03"
+    },
+    {
+      "seq": 11,
+      "log_line": 62,
+      "asset_id": "audio_84413000_148584b1",
+      "simulated_onset_s": 41.0,
+      "simulated_confirmed_s": 42.0,
+      "metadata_found": true,
+      "utterance_en": "Units be advised.",
+      "meaning_zh": "各单位注意。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "972799d5"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 279,
+          "native_rule_name": "dispatch: attention all units"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "caption_only",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "b7306790864f5e6371f5471bec7f6e294280cd81aef71937cf7ecde8df5f2caa"
+    },
+    {
+      "seq": 12,
+      "log_line": 63,
+      "asset_id": "audio_9bebe000_14b5c86b",
+      "simulated_onset_s": 45.0,
+      "simulated_confirmed_s": 46.0,
+      "metadata_found": true,
+      "utterance_en": "Suspect vehicle reported to be a super car traveling Westbound.",
+      "meaning_zh": "据报嫌犯的车辆是一辆超级跑车，向西行驶。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "a85464fb"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 431,
+          "native_rule_name": "dispatch: suspect automobile description pt 1 - direction"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "suspect",
+          "value_en": "suspect",
+          "value_zh": "嫌犯",
+          "value_basis": "verified_original_grammar_expansion"
+        },
+        {
+          "slot_name": "a automobile class",
+          "value_en": "a super car",
+          "value_zh": "一辆超级跑车",
+          "value_basis": "verified_original_grammar_expansion"
+        },
+        {
+          "slot_name": "direction bound",
+          "value_en": "Westbound",
+          "value_zh": "向西",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "mobility",
+          "operation": "set",
+          "values": {
+            "mode": "car",
+            "vehicleClass": "超级跑车",
+            "vehicleClassKey": "super car"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "unknown",
+            "action_phase": "reported"
+          }
+        },
+        {
+          "target": "location",
+          "operation": "set",
+          "values": {
+            "direction": "向西",
+            "source": "unknown",
+            "role": "route"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "unknown",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "24634fd4ed7c53dc5075e97891ebe2e57a781622ab20f4e7c35fed7f5808f5eb"
+    },
+    {
+      "seq": 13,
+      "log_line": 65,
+      "asset_id": "audio_1fb19000_1f26deee",
+      "simulated_onset_s": 49.0,
+      "simulated_confirmed_s": 50.0,
+      "metadata_found": true,
+      "utterance_en": "Reports indicate the vehicle is a Piccia Furia.",
+      "meaning_zh": "报告表明，车辆为一辆匹西亚狂热。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "95fa13f5"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 432,
+          "native_rule_name": "dispatch: suspect automobile description pt 2"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "a automobile model",
+          "value_en": "a Piccia Furia",
+          "value_zh": "一辆匹西亚狂热",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "mobility",
+          "operation": "set",
+          "values": {
+            "mode": "car",
+            "model": "匹西亚狂热",
+            "modelKey": "piccia furia"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "unknown",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "990cd50bac463284e679dcd7b551896cd2ca8581867b253c238b29def5b5f248"
+    },
+    {
+      "seq": 14,
+      "log_line": 68,
+      "asset_id": "audio_60c8d000_1d6b37aa",
+      "simulated_onset_s": 53.0,
+      "simulated_confirmed_s": 54.0,
+      "metadata_found": true,
+      "utterance_en": "Tracker signal restored, standby for further details.",
+      "meaning_zh": "追踪信号已恢复，等待进一步信息。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "b94f0c2a"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 434,
+          "native_rule_name": "dispatch: regained tracker ping"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "tracker",
+          "operation": "set",
+          "values": {
+            "active": true,
+            "state": "restored",
+            "hasNewLocation": false,
+            "label": "恢复追踪器通报"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "tracker",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "6dce271def4a32e3e24bac67a1dcb98013d8f686dba8480cab63d7bffc6f3da2"
+    },
+    {
+      "seq": 15,
+      "log_line": 70,
+      "asset_id": "audio_15520000_0af41f74",
+      "simulated_onset_s": 57.0,
+      "simulated_confirmed_s": 58.0,
+      "metadata_found": true,
+      "utterance_en": "Be advised, we've lost tracker signal on the stolen vehicle.",
+      "meaning_zh": "请注意，已失去被盗车辆的追踪器信号。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "a470f395"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 433,
+          "native_rule_name": "dispatch: lost tracker ping"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "tracker",
+          "operation": "set",
+          "values": {
+            "active": false,
+            "state": "lost",
+            "hasNewLocation": false,
+            "label": "追踪器信号中断"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "tracker",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "5a6cb6e1c06f64c2ea97745120858d7418f0e5bf1e0d0a3bdeb8dceb9da003da"
+    },
+    {
+      "seq": 16,
+      "log_line": 74,
+      "asset_id": "audio_35fbee000_10896339",
+      "simulated_onset_s": 61.0,
+      "simulated_confirmed_s": 62.0,
+      "metadata_found": true,
+      "utterance_en": "Four three nine, heading to scene.",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "unlinked_resource_subtitle",
+      "native_rule_hashes": [],
+      "speech_context_name": null,
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "deployment",
+          "operation": "set",
+          "values": {
+            "unit": "警力",
+            "stage": "en_route"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer"
+          }
+        }
+      ],
+      "metadata_json_sha256": "92a1df9e1cafc2c5ab1e3ead26b6260cb9c8fcb0888ec926f11a9938558913e2"
+    },
+    {
+      "seq": 17,
+      "log_line": 78,
+      "asset_id": "audio_f6cad000_0cf9b7f9",
+      "simulated_onset_s": 65.0,
+      "simulated_confirmed_s": 66.0,
+      "metadata_found": true,
+      "utterance_en": "Receiving reports of a stolen vehicle, could be our perp.",
+      "meaning_zh": "接报发生车辆被盗，可能是我们追捕的嫌犯。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "e898dfa2"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 195,
+          "native_rule_name": "dispatch: receiving new reports - could be our suspect"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "a crime",
+          "value_en": "a stolen vehicle",
+          "value_zh": "车辆被盗",
+          "value_basis": "verified_original_grammar_expansion"
+        },
+        {
+          "slot_name": "our suspect",
+          "value_en": "our perp",
+          "value_zh": "我们追捕的嫌犯",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "suspected"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "possible",
+            "evidence_source": "unknown",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "3a4650678afd6348ce86897312ce98bf963da936cf2fcfe96fa0490a0ecd1f24"
+    },
+    {
+      "seq": 18,
+      "log_line": 87,
+      "asset_id": "audio_57921f000_0dc3fbd9",
+      "simulated_onset_s": 69.0,
+      "simulated_confirmed_s": 70.0,
+      "metadata_found": true,
+      "utterance_en": "Seven two four on scene.",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "unlinked_resource_subtitle",
+      "native_rule_hashes": [],
+      "speech_context_name": null,
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "deployment",
+          "operation": "set",
+          "values": {
+            "unit": "警力",
+            "stage": "on_scene"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "subject_scope": "speaker_unit",
+            "action_phase": "completed"
+          }
+        }
+      ],
+      "metadata_json_sha256": "aa3439c12f496be42bf54290fc4e10599184ae53175a0171bf8d98e5e37ce036"
+    },
+    {
+      "seq": 19,
+      "log_line": 90,
+      "asset_id": "audio_bdfb9000_0d5358a9",
+      "simulated_onset_s": 73.0,
+      "simulated_confirmed_s": 74.0,
+      "metadata_found": true,
+      "utterance_en": "10-4 arrival.",
+      "meaning_zh": "收到，已到场。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "722cf3c6"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 15,
+          "native_rule_name": "dispatch: copy arrival"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "deployment",
+          "operation": "set",
+          "values": {
+            "unit": "警力",
+            "stage": "on_scene"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "unknown",
+            "action_phase": "on_scene"
+          }
+        }
+      ],
+      "metadata_json_sha256": "12c784865e69a75dcf1140edea20e7a28d9bbe88b580479c0ffec6d306ab9411"
+    },
+    {
+      "seq": 20,
+      "log_line": 96,
+      "asset_id": "audio_3635af000_1584304b",
+      "simulated_onset_s": 77.0,
+      "simulated_confirmed_s": 78.0,
+      "metadata_found": true,
+      "utterance_en": "I see the suspect!",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "unlinked_resource_subtitle",
+      "native_rule_hashes": [],
+      "speech_context_name": null,
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "visual"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer"
+          },
+          "subject": "unattributed"
+        }
+      ],
+      "metadata_json_sha256": "376525cf464078fce41edf2077dfd362751822826bd16648b0a152f352e98bd9"
+    },
+    {
+      "seq": 21,
+      "log_line": 98,
+      "asset_id": "audio_df9de000_1984cb82",
+      "simulated_onset_s": 81.0,
+      "simulated_confirmed_s": 82.0,
+      "metadata_found": true,
+      "utterance_en": "10-4, visual established. Proceed with caution.",
+      "meaning_zh": "收到，已确认目标位置。谨慎行动。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "5a36ea7c"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 165,
+          "native_rule_name": "dispatch: copy suspect spotted"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "visual"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "unknown",
+            "action_phase": "observed"
+          }
+        }
+      ],
+      "metadata_json_sha256": "a9498962dceb950bf94caf5958daa0801bd35954dfc29397d49e989b7dc900de"
+    },
+    {
+      "seq": 22,
+      "log_line": 110,
+      "asset_id": "audio_66a8e0000_056d873d",
+      "simulated_onset_s": 85.0,
+      "simulated_confirmed_s": 86.0,
+      "metadata_found": true,
+      "utterance_en": "Lost sight of perps' vehicle.",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "verified_speech_context",
+      "native_rule_hashes": [],
+      "speech_context_name": "dispatch_update_lost_vehicle",
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "lost"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "subject_scope": "suspect_vehicle"
+          }
+        }
+      ],
+      "metadata_json_sha256": "9284fd8f90bb8d3cfb80d6f5c779caeb3d0c3f15693673e1daa9bfcf26a9d07d"
+    },
+    {
+      "seq": 23,
+      "log_line": 111,
+      "asset_id": "audio_1ebb4000_1cd494da",
+      "simulated_onset_s": 89.0,
+      "simulated_confirmed_s": 90.0,
+      "metadata_found": true,
+      "utterance_en": "Copy 4-1-2. No visual. Please continue to advise.",
+      "meaning_zh": "收到，4-1-2。未看见目标，请继续通报情况。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "ad457068"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 20,
+          "native_rule_name": "dispatch: copy unit lost visual"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "unit name",
+          "value_en": "4-1-2",
+          "value_zh": "4-1-2",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "lost"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "action_phase": "observed"
+          }
+        },
+        {
+          "target": "wantedPhase",
+          "operation": "set",
+          "values": {
+            "state": "visual_lost"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "2419da585c7b33475352db5a50bd234e3a0160c3619b18b6a40a3916dd592ec9"
+    },
+    {
+      "seq": 24,
+      "log_line": 116,
+      "asset_id": "audio_66b481000_1ebaaf8d",
+      "simulated_onset_s": 93.0,
+      "simulated_confirmed_s": 94.0,
+      "metadata_found": true,
+      "utterance_en": "Two nine five. I'll keep an eye out.",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "verified_speech_context",
+      "native_rule_hashes": [],
+      "speech_context_name": "dispatch_update_lost_vehicle_followup",
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "caption_only",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "b1175fed4353fac1170bb58427234b4bb2d79057a5d973ff9b7e59ae26e2f09f"
+    },
+    {
+      "seq": 25,
+      "log_line": 121,
+      "asset_id": "audio_431803000_15636454",
+      "simulated_onset_s": 97.0,
+      "simulated_confirmed_s": 98.0,
+      "metadata_found": true,
+      "utterance_en": "Yo! I see him! I see him!",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "unlinked_resource_subtitle",
+      "native_rule_hashes": [],
+      "speech_context_name": null,
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "visual"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "subject_scope": "unassigned"
+          }
+        }
+      ],
+      "metadata_json_sha256": "ef54d1d7034d043526bcd3d76cd6216402180f4ae0375bb81001cecc6055571b"
+    },
+    {
+      "seq": 26,
+      "log_line": 127,
+      "asset_id": "audio_66aff8000_056d873d",
+      "simulated_onset_s": 101.0,
+      "simulated_confirmed_s": 102.0,
+      "metadata_found": true,
+      "utterance_en": "Don't got eyes on perp's vehicle.",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "verified_speech_context",
+      "native_rule_hashes": [],
+      "speech_context_name": "dispatch_update_lost_vehicle",
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "lost"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "subject_scope": "suspect_vehicle"
+          }
+        }
+      ],
+      "metadata_json_sha256": "569c6b9fd5514423d9fe54dc7813eef47af10a95de87db091383103ee614807f"
+    },
+    {
+      "seq": 27,
+      "log_line": 130,
+      "asset_id": "audio_5d7d8000_1b7a0025",
+      "simulated_onset_s": 105.0,
+      "simulated_confirmed_s": 106.0,
+      "metadata_found": true,
+      "utterance_en": "Copy 8-9-4. Lost visual.",
+      "meaning_zh": "收到，8-9-4。已失去目视。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "ad457068"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 20,
+          "native_rule_name": "dispatch: copy unit lost visual"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "unit name",
+          "value_en": "8-9-4",
+          "value_zh": "8-9-4",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "lost"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "action_phase": "observed"
+          }
+        },
+        {
+          "target": "wantedPhase",
+          "operation": "set",
+          "values": {
+            "state": "visual_lost"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "ede94333643d01889d58b603b9389930119d10c3284b0cd1687a61f4b247a7a8"
+    },
+    {
+      "seq": 28,
+      "log_line": 133,
+      "asset_id": "audio_3fa2f8000_1d42e262",
+      "simulated_onset_s": 109.0,
+      "simulated_confirmed_s": 110.0,
+      "metadata_found": true,
+      "utterance_en": "Anyone see him?",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "unlinked_resource_subtitle",
+      "native_rule_hashes": [],
+      "speech_context_name": null,
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "caption_only",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "cd01936d81288950692f1d805b6f63ddf87d53c284e0a32b8da6157534f4e215"
+    },
+    {
+      "seq": 29,
+      "log_line": 137,
+      "asset_id": "audio_669a90000_0473a945",
+      "simulated_onset_s": 113.0,
+      "simulated_confirmed_s": 114.0,
+      "metadata_found": true,
+      "utterance_en": "Sorry, dispatch. Perp unreachable.",
+      "meaning_zh": null,
+      "category": "police_radio",
+      "metadata_status": "verified_speech_context",
+      "native_rule_hashes": [],
+      "speech_context_name": "dispatch_update_lost_suspect_low",
+      "events": [],
+      "parameters": [],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "deployment",
+          "operation": "set",
+          "values": {
+            "unit": "警力",
+            "stage": "unavailable"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "officer",
+            "subject_scope": "speaker_unit",
+            "action_phase": "unable_to_reach"
+          }
+        }
+      ],
+      "metadata_json_sha256": "ebd048c358ad942cb8fa4e1f2bd0a89e28074a79fbe07d9c2beb7c9b80974a44"
+    },
+    {
+      "seq": 30,
+      "log_line": 139,
+      "asset_id": "audio_66672000_06fd5f7b",
+      "simulated_onset_s": 117.0,
+      "simulated_confirmed_s": 118.0,
+      "metadata_found": true,
+      "utterance_en": "All units maintain 10-3.",
+      "meaning_zh": "各单位保持10-3，无线电静默。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "7b4d8f14"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 76,
+          "native_rule_name": "dispatch: hold the air"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "caption_only",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "fabda4ce1497a2a1d6091e9f0aff48d9e375db735c150ccc3408672c4fbe4553"
+    },
+    {
+      "seq": 31,
+      "log_line": 142,
+      "asset_id": "audio_d620f000_16b17fcf",
+      "simulated_onset_s": 121.0,
+      "simulated_confirmed_s": 122.0,
+      "metadata_found": true,
+      "utterance_en": "Officers lost visual, nearby units be on the lookout for our suspect.",
+      "meaning_zh": "警员已失去目视，附近单位请留意嫌犯。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "edf57901"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 113,
+          "native_rule_name": "dispatch: transition from wanted to heat 2 stars"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "suspect",
+          "value_en": "suspect",
+          "value_zh": "嫌犯",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "dd1bedd793c0cd55f8dd4405f36867b49723708bfab5aced7592726fd064731c"
+    },
+    {
+      "seq": 32,
+      "log_line": 228,
+      "asset_id": "audio_d4af9000_062ea69d",
+      "simulated_onset_s": 125.0,
+      "simulated_confirmed_s": 126.0,
+      "metadata_found": true,
+      "utterance_en": "All units please be advised.",
+      "meaning_zh": "各单位请注意。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "972799d5"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 279,
+          "native_rule_name": "dispatch: attention all units"
+        }
+      ],
+      "parameters": [],
+      "ui_relevance": "caption_only",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "dbfbc60e1c403ea69c23afd2767e63223f2aa4b7ca96d6927391786ab5eba894"
+    },
+    {
+      "seq": 33,
+      "log_line": 230,
+      "asset_id": "audio_66e1c000_07d01f27",
+      "simulated_onset_s": 129.0,
+      "simulated_confirmed_s": 130.0,
+      "metadata_found": true,
+      "utterance_en": "Suspect is a caucasian male.",
+      "meaning_zh": "嫌犯是一名白人男性。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "4246d1af"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 274,
+          "native_rule_name": "dispatch: singular suspect description part 1"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "a ethnicity presenting gender",
+          "value_en": "a caucasian male",
+          "value_zh": "一名白人男性",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "appearance",
+          "operation": "set",
+          "values": {
+            "subjectId": "suspect_single",
+            "attributes": {
+              "demographics": {
+                "description": "一名白人男性"
+              }
+            }
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "asserted",
+            "evidence_source": "unknown",
+            "action_phase": "reported"
+          }
+        }
+      ],
+      "metadata_json_sha256": "d053c5d85d49146317476ceafeeacd045e18d983d64d44b3e71cc8105ae7368a"
+    },
+    {
+      "seq": 34,
+      "log_line": 231,
+      "asset_id": "audio_4de0b000_05023e1f",
+      "simulated_onset_s": 133.0,
+      "simulated_confirmed_s": 134.0,
+      "metadata_found": true,
+      "utterance_en": "They have short blonde hair.",
+      "meaning_zh": "嫌犯留金色短发。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "21ff50c9"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 125,
+          "native_rule_name": "dispatch: suspect hair description - short"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "hair color",
+          "value_en": "blonde",
+          "value_zh": "金色",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [],
+      "metadata_json_sha256": "49dcd8eebd2555b59d8d415bc839f9509452828d65da6f6a14314ae678ead904"
+    },
+    {
+      "seq": 35,
+      "log_line": 232,
+      "asset_id": "audio_4bf96000_128af8cf",
+      "simulated_onset_s": 137.0,
+      "simulated_confirmed_s": 138.0,
+      "metadata_found": true,
+      "utterance_en": "Be advised, might be our perp.",
+      "meaning_zh": "请注意，也许是我们追捕的嫌犯。",
+      "category": "dispatch_central",
+      "metadata_status": "verified_event",
+      "native_rule_hashes": [
+        "d38f860a"
+      ],
+      "speech_context_name": null,
+      "events": [
+        {
+          "event_id": 194,
+          "native_rule_name": "commentary: could be our suspect"
+        }
+      ],
+      "parameters": [
+        {
+          "slot_name": "our suspect",
+          "value_en": "our perp",
+          "value_zh": "我们追捕的嫌犯",
+          "value_basis": "verified_original_grammar_expansion"
+        }
+      ],
+      "ui_relevance": "update",
+      "review_status": "accepted",
+      "reviewed_effects_raw": [
+        {
+          "target": "visual",
+          "operation": "set",
+          "values": {
+            "state": "suspected"
+          },
+          "qualifiers": {
+            "time_scope": "current",
+            "certainty": "possible",
+            "evidence_source": "unknown",
+            "action_phase": "observed"
+          }
+        }
+      ],
+      "metadata_json_sha256": "3ff3a8c1691804f28e23b6ea08f6462d20bb6e78e5d407ffe21817a1bec1742e"
+    }
+  ],
+  "observed_card_snapshots": [
+    {
+      "log_line": 3,
+      "matched_records_seen": 0,
+      "logged_card_summary": "4分20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 9,
+      "matched_records_seen": 2,
+      "logged_card_summary": "5秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 13,
+      "matched_records_seen": 2,
+      "logged_card_summary": "20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 18,
+      "matched_records_seen": 3,
+      "logged_card_summary": "30秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 25,
+      "matched_records_seen": 6,
+      "logged_card_summary": "10秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 31,
+      "matched_records_seen": 8,
+      "logged_card_summary": "20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 36,
+      "matched_records_seen": 9,
+      "logged_card_summary": "刚刚 | 区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 40,
+      "matched_records_seen": 9,
+      "logged_card_summary": "15秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 44,
+      "matched_records_seen": 9,
+      "logged_card_summary": "25秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 48,
+      "matched_records_seen": 9,
+      "logged_card_summary": "30秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 52,
+      "matched_records_seen": 9,
+      "logged_card_summary": "50秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 56,
+      "matched_records_seen": 9,
+      "logged_card_summary": "1分钟前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途"
+    },
+    {
+      "log_line": 61,
+      "matched_records_seen": 10,
+      "logged_card_summary": "5秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：冒险家猛牛（2010年代） | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 载具 · 信号正常 · 收到追踪器通报"
+    },
+    {
+      "log_line": 69,
+      "matched_records_seen": 14,
+      "logged_card_summary": "刚刚 | 区域警戒 · 已掌握目标特征 | 驾驶匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 信号恢复 · 恢复追踪器通报"
+    },
+    {
+      "log_line": 76,
+      "matched_records_seen": 16,
+      "logged_card_summary": "10秒前 | 区域警戒 · 已掌握目标特征 | 驾驶匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 81,
+      "matched_records_seen": 17,
+      "logged_card_summary": "20秒前 | 区域警戒 · 已掌握目标特征 | 驾驶匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 85,
+      "matched_records_seen": 17,
+      "logged_card_summary": "30秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 驾驶匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 91,
+      "matched_records_seen": 19,
+      "logged_card_summary": "40秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 驾驶匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 95,
+      "matched_records_seen": 19,
+      "logged_card_summary": "50秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 101,
+      "matched_records_seen": 21,
+      "logged_card_summary": "5秒前 | 警方发现目标 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 105,
+      "matched_records_seen": 21,
+      "logged_card_summary": "15秒前 | 警方发现目标 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 109,
+      "matched_records_seen": 21,
+      "logged_card_summary": "30秒前 | 上次通报：警方发现目标 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 115,
+      "matched_records_seen": 23,
+      "logged_card_summary": "10秒前 | 警情动态 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 120,
+      "matched_records_seen": 24,
+      "logged_card_summary": "20秒前 | 警情动态 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 125,
+      "matched_records_seen": 25,
+      "logged_card_summary": "10秒前 | 重新目视 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 131,
+      "matched_records_seen": 27,
+      "logged_card_summary": "刚刚 | 警情动态 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 136,
+      "matched_records_seen": 28,
+      "logged_card_summary": "15秒前 | 警情动态 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 143,
+      "matched_records_seen": 31,
+      "logged_card_summary": "刚刚 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 147,
+      "matched_records_seen": 31,
+      "logged_card_summary": "15秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 151,
+      "matched_records_seen": 31,
+      "logged_card_summary": "25秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 155,
+      "matched_records_seen": 31,
+      "logged_card_summary": "40秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 159,
+      "matched_records_seen": 31,
+      "logged_card_summary": "50秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 164,
+      "matched_records_seen": 31,
+      "logged_card_summary": "1分钟前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 168,
+      "matched_records_seen": 31,
+      "logged_card_summary": "1分钟前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 172,
+      "matched_records_seen": 31,
+      "logged_card_summary": "1分20秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 176,
+      "matched_records_seen": 31,
+      "logged_card_summary": "1分40秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 180,
+      "matched_records_seen": 31,
+      "logged_card_summary": "1分40秒前 | 区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 184,
+      "matched_records_seen": 31,
+      "logged_card_summary": "2分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 188,
+      "matched_records_seen": 31,
+      "logged_card_summary": "2分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 192,
+      "matched_records_seen": 31,
+      "logged_card_summary": "2分20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 196,
+      "matched_records_seen": 31,
+      "logged_card_summary": "2分40秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 200,
+      "matched_records_seen": 31,
+      "logged_card_summary": "2分40秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 204,
+      "matched_records_seen": 31,
+      "logged_card_summary": "3分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 208,
+      "matched_records_seen": 31,
+      "logged_card_summary": "3分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 212,
+      "matched_records_seen": 31,
+      "logged_card_summary": "3分20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 216,
+      "matched_records_seen": 31,
+      "logged_card_summary": "3分40秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 220,
+      "matched_records_seen": 31,
+      "logged_card_summary": "3分40秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 224,
+      "matched_records_seen": 31,
+      "logged_card_summary": "4分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    },
+    {
+      "log_line": 229,
+      "matched_records_seen": 32,
+      "logged_card_summary": "4分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 最后已知载具：匹西亚狂热 | 30多岁 | 健壮 | 白人男性 | 上次通报：水警 · 在途 | 上次通报：信号丢失 · 追踪器信号中断"
+    }
+  ]
+}

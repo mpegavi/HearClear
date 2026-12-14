@@ -1244,6 +1244,10 @@ fn vehicle_prefix(view: &FactView) -> (String, Tone) {
         "foot" | "on_foot" | "swimming" | "parachute" | "parachuting"
     );
     if dimmed(view) {
+        if view.is_possible() {
+            // 历史 + 疑似都要保留：不能降级成确定的「最后已知载具」。
+            return ("此前通报的疑似载具：".to_owned(), Tone::Uncertain);
+        }
         // §07.2：历史载具写「最后已知载具」，只有移动方式时写「最后已知移动方式」。
         let named = view.value("model").is_some()
             || view.value("vehicleClass").is_some()
@@ -1257,10 +1261,23 @@ fn vehicle_prefix(view: &FactView) -> (String, Tone) {
     if view.is_possible() {
         return ("疑似载具：".to_owned(), Tone::Uncertain);
     }
+    // 只有警方现场观察到的载具才写成「驾驶」。来源不明/转述
+    // （reported、source=unknown、dispatch、witness 转述）只能说通报载具。
+    let source = view.evidence_source.as_str();
+    let confirmed_observation = !view.reported
+        && view.action_phase != "reported"
+        && matches!(
+            source,
+            "" | "officer" | "police" | "unit" | "swat" | "patrol" | "deputy"
+        );
     match mode {
         _ if walking => (String::new(), Tone::Primary),
         "car" | "vehicle" | "truck" | "bus" | "motorcycle" | "boat" | "aircraft" | "train" => {
-            ("驾驶".to_owned(), Tone::Primary)
+            if confirmed_observation {
+                ("驾驶".to_owned(), Tone::Primary)
+            } else {
+                ("通报载具：".to_owned(), Tone::Primary)
+            }
         }
         _ => (String::new(), Tone::Primary),
     }
@@ -1395,9 +1412,60 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
             .filter(|view| view.kind == CardFieldKind::Clothing)
             .collect();
         let clothing_stale = !clothing.is_empty() && clothing.iter().all(|view| dimmed(view));
+        // C08：同一明确人物的描述属性自然组合成一句（「30多岁，健壮，白人男性」）。
+        // 每个属性保持自己的 FactView 和稳定 span id；只更新变化的属性会涨修订号，
+        // 其他人的属性或匿名未归属属性不参与组合。
+        let mut appearance_attributes: Vec<(&FactView, String, String)> = facts
+            .iter()
+            .filter_map(|view| {
+                if view.kind != CardFieldKind::Appearance {
+                    return None;
+                }
+                let attribute = view.value("attribute")?.trim().to_owned();
+                if attribute.is_empty() {
+                    return None;
+                }
+                let text = appearance_attribute_text(view, &attribute)?;
+                Some((*view, attribute, text))
+            })
+            .collect();
+        appearance_attributes.sort_by(|left, right| {
+            appearance_attribute_rank(&left.1)
+                .cmp(&appearance_attribute_rank(&right.1))
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.0.fact_id().cmp(&right.0.fact_id()))
+        });
+        appearance_attributes.dedup_by(|left, right| left.2 == right.2);
+        let combined_appearance_texts: Vec<&str> = appearance_attributes
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect();
         for view in facts {
             if clothing_stale && view.kind == CardFieldKind::Clothing {
                 continue;
+            }
+            if view.kind == CardFieldKind::Appearance
+                && !view.value("attribute").unwrap_or("").trim().is_empty()
+                && appearance_attribute_text(view, view.value("attribute").unwrap_or("")).is_some()
+            {
+                continue;
+            }
+            // 无属性兜底事实若只是某个属性的逐字重复（例如合成的「金色」），
+            // 不另起一行重复显示；身份/名字字段仍然保留。
+            if view.kind == CardFieldKind::Appearance
+                && view.value("attribute").unwrap_or("").trim().is_empty()
+                && view.value("name").is_none()
+                && view.value("identityConfirmed") != Some("true")
+                && view.value("identityCandidate") != Some("true")
+                && view.value("known") != Some("true")
+            {
+                let text = person_text(view);
+                if combined_appearance_texts
+                    .iter()
+                    .any(|existing| existing.trim() == text.trim())
+                {
+                    continue;
+                }
             }
             if let Some(line) = try_line(
                 view,
@@ -1412,6 +1480,48 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
             ) {
                 person_lines.push(line);
             }
+        }
+        if !appearance_attributes.is_empty() {
+            let mut spans = Vec::new();
+            let count = appearance_attributes.len();
+            for (index, (view, attribute, text)) in appearance_attributes.iter().enumerate() {
+                let separator = if index + 1 == count {
+                    ""
+                } else {
+                    let next = appearance_attributes[index + 1].1.as_str();
+                    if *attribute == "hair_color" || *attribute == "hairColor" {
+                        if next == "hair" || next == "hairstyle" || next == "hair_style" {
+                            ""
+                        } else {
+                            "，"
+                        }
+                    } else {
+                        "，"
+                    }
+                };
+                let span_text = format!("{text}{separator}");
+                let tone = if dimmed(view) {
+                    Tone::Historical
+                } else {
+                    tone_for(view)
+                };
+                spans.push(span_of(
+                    view,
+                    &span_text,
+                    format!("person/{subject_id}/appearance/{}", view.fact_id()),
+                    tone,
+                ));
+            }
+            let line = DisplayLine {
+                id: format!("person/{subject_id}/appearance"),
+                spans,
+                time: None,
+                age: appearance_attributes
+                    .first()
+                    .and_then(|(view, _, _)| view.age_seconds),
+                priority: 0,
+            };
+            person_lines.push(line);
         }
         if clothing_stale {
             if let Some(first) = clothing.first() {
@@ -1462,6 +1572,117 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
         lines,
         people,
     })
+}
+
+/// 外貌描述属性的中文文本。只读取结构化值，保留原始属性；不把内部 key 当文案。
+fn appearance_attribute_text(view: &FactView, attribute: &str) -> Option<String> {
+    let raw = [
+        "description",
+        "demographics",
+        "gender",
+        "sex",
+        "build",
+        "age",
+        "height",
+        "colorLabel",
+        "colorKey",
+        "label",
+        "value",
+        "type",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        view.value(key)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    })
+    .map(str::to_owned)
+    .or_else(|| match attribute {
+        "hair_color" | "hairColor" | "color" => Some("发色".to_owned()),
+        "hair" | "hairstyle" | "hair_style" => Some("发型".to_owned()),
+        "eye_color" | "eyeColor" | "eyes" => Some("眼睛".to_owned()),
+        "facial_hair" | "facialHair" => Some("胡须".to_owned()),
+        "build" | "body" | "physique" => Some("体型".to_owned()),
+        "age" => Some("年龄".to_owned()),
+        "height" => Some("身高".to_owned()),
+        "demographics" | "race" | "ethnicity" => Some("族裔".to_owned()),
+        _ => None,
+    })?;
+    // 去掉口语量词前缀：「一名白人男性」→「白人男性」。
+    let raw = raw
+        .strip_prefix("一名")
+        .or_else(|| raw.strip_prefix("一个"))
+        .unwrap_or(&raw)
+        .trim()
+        .to_owned();
+    if raw.is_empty() {
+        return None;
+    }
+    // 原始值若只是内部英文枚举 key，映射成中文；认不出来就回退属性中文 label。
+    let mapped = match raw.as_str() {
+        "male" | "man" => "男性",
+        "female" | "woman" => "女性",
+        "caucasian" | "white" => "白人",
+        "black"
+            if attribute == "hair_color" || attribute == "hairColor" || attribute == "color" =>
+        {
+            "黑色"
+        }
+        "black" | "african_american" => "黑人",
+        "asian" => "亚裔",
+        "hispanic" | "latino" => "拉美裔",
+        "athletic" | "muscular" | "strong" => "健壮",
+        "slim" | "thin" => "瘦削",
+        "heavy" | "stocky" => "敦实",
+        "short" => {
+            if attribute == "hair" || attribute == "hairstyle" || attribute == "hair_style" {
+                "短发"
+            } else {
+                "矮"
+            }
+        }
+        "long" => {
+            if attribute == "hair" || attribute == "hairstyle" || attribute == "hair_style" {
+                "长发"
+            } else {
+                "高"
+            }
+        }
+        "blonde" | "blond" => "金色",
+        "brown" => "棕色",
+        _ => {
+            if raw
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '_' || c == '-')
+            {
+                return match attribute {
+                    "age" => Some("年龄不详".to_owned()),
+                    "hair_color" | "hairColor" | "color" => Some("发色".to_owned()),
+                    "hair" | "hairstyle" | "hair_style" => Some("发型".to_owned()),
+                    _ => None,
+                };
+            }
+            return Some(raw);
+        }
+    };
+    Some(mapped.to_owned())
+}
+
+/// 外貌自然组合的排序：年龄 → 体型 → 身高 → 性别 → 族裔 → 发色/发型。
+fn appearance_attribute_rank(attribute: &str) -> u8 {
+    match attribute {
+        "age" => 10,
+        "build" | "body" | "physique" => 20,
+        "height" => 25,
+        "gender" | "sex" => 30,
+        "demographics" | "race" | "ethnicity" => 40,
+        "hair_color" | "hairColor" | "color" => 50,
+        "hair" | "hairstyle" | "hair_style" => 51,
+        "eye_color" | "eyeColor" | "eyes" => 60,
+        "facial_hair" | "facialHair" => 61,
+        "marking" => 70,
+        _ => 80,
+    }
 }
 
 /// 人物行的文字：衣着按结构化的部位与颜色拼，不再从「上装 · 棕色 · 开衫」反解。
@@ -1928,69 +2149,118 @@ pub(crate) fn heading(
             heading(text, tone)
         }
     };
-    // ① 全局跟丢 + 搜寻。跟丢之后又看到人就不写搜寻。
-    if let (Some(loss), Some(search)) = (context.loss.as_ref(), context.search.as_ref()) {
-        if matches!(search.state.as_str(), "active" | "ordered" | "requested")
-            && !context.sighted_after_loss()
-        {
-            if search.is_stale() {
-                return heading("上次通报：区域搜寻".to_owned(), Tone::Historical);
+
+    let visual = context.visual.as_ref();
+    let loss = context.loss.as_ref();
+    let pursuit = context.pursuit.as_ref();
+    let heat = context.heat.as_ref();
+
+    // 当前主状态：在可靠的同作用域阶段/目视里取最新的一条。显式阶段与目视
+    // 同时刻时，heat 的明示阶段优先于泛化的全局 lost，警方目视优先于旧的追捕阶段。
+    #[derive(Clone, Copy)]
+    enum Core<'a> {
+        Heat(&'a super::PhaseSignal),
+        Visual(&'a super::PhaseSignal),
+        Pursuit(&'a super::PhaseSignal),
+        Loss(&'a super::PhaseSignal),
+    }
+    fn core_key<'a>(core: Core<'a>, priority: u8) -> (f64, u8) {
+        let time = match core {
+            Core::Heat(signal)
+            | Core::Visual(signal)
+            | Core::Pursuit(signal)
+            | Core::Loss(signal) => signal.observed_at,
+        };
+        (time, priority)
+    }
+    let mut winner: Option<Core<'_>> = None;
+    let mut best = (f64::NEG_INFINITY, 0u8);
+    let candidates = [
+        heat.map(|signal| (Core::Heat(signal), 4u8)),
+        visual.map(|signal| (Core::Visual(signal), 3u8)),
+        pursuit.map(|signal| (Core::Pursuit(signal), 2u8)),
+        loss.map(|signal| (Core::Loss(signal), 1u8)),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let (core, priority) = candidate;
+        let key = core_key(core, priority);
+        if key > best {
+            best = key;
+            winner = Some(core);
+        }
+    }
+    match winner {
+        Some(Core::Visual(signal)) => {
+            let regained = signal.state == "regained"
+                && loss.is_none_or(|loss| signal.observed_at >= loss.observed_at)
+                && context
+                    .search
+                    .as_ref()
+                    .is_none_or(|search| signal.observed_at > search.observed_at);
+            if regained && !signal.is_stale() {
+                return heading("重新目视".to_owned(), Tone::Visual);
             }
-            // 命令态（ordered/requested）不等于执行态：旧跟丢不能把新下达的
-            // 搜寻命令写成「正在搜寻」。
-            let text = match (search.state.as_str(), loss.is_stale()) {
-                ("active", true) => "正在搜寻 · 此前失去目视",
-                ("active", false) => "失去目视 · 正在搜寻",
-                (_, true) => "已下令搜寻 · 此前失去目视",
-                // 独立的下达命令不得写成正在搜寻（§06.5）。
-                (_, false) => "失去目视 · 已下令搜寻",
-            };
-            return heading(text.to_owned(), Tone::Search);
+            if pursuit.is_some() {
+                return stale("目视追捕".to_owned(), Tone::Visual, signal);
+            }
+            if !signal.text.trim().is_empty() {
+                return stale(signal.text.clone(), Tone::Visual, signal);
+            }
         }
-    }
-    // ② 警方目视。重新目视要新于旧的跟丢与搜寻。
-    if let Some(visual) = context.visual.as_ref() {
-        let regained = visual.state == "regained"
-            && context
-                .loss
-                .as_ref()
-                .is_none_or(|loss| visual.observed_at > loss.observed_at)
-            && context
-                .search
-                .as_ref()
-                .is_none_or(|search| visual.observed_at > search.observed_at);
-        if regained && !visual.is_stale() {
-            return heading("重新目视".to_owned(), Tone::Visual);
+        Some(Core::Loss(signal)) => {
+            // 失去目视 + 搜寻：独立的状态标题。order/request 的命令态不等于
+            // 执行态；只有 active 才写「正在搜寻」。
+            if let Some(search) = context.search.as_ref() {
+                if matches!(search.state.as_str(), "active" | "ordered" | "requested")
+                    && !context.sighted_after_loss()
+                {
+                    if search.is_stale() {
+                        return heading("上次通报：区域搜寻".to_owned(), Tone::Historical);
+                    }
+                    let text = match (search.state.as_str(), signal.is_stale()) {
+                        ("active", true) => "正在搜寻 · 此前失去目视",
+                        ("active", false) => "失去目视 · 正在搜寻",
+                        ("requested", true) => "请求搜寻 · 此前失去目视",
+                        ("requested", false) => "失去目视 · 请求搜寻",
+                        (_, true) => "已下令搜寻 · 此前失去目视",
+                        (_, false) => "失去目视 · 已下令搜寻",
+                    };
+                    return heading(text.to_owned(), Tone::Search);
+                }
+            }
+            return stale("失去目视".to_owned(), Tone::Search, signal);
         }
-        if context.pursuit.is_some() {
-            return stale("目视追捕".to_owned(), Tone::Visual, visual);
+        Some(Core::Pursuit(signal)) => {
+            if !signal.text.trim().is_empty() {
+                return stale(signal.text.clone(), Tone::Visual, signal);
+            }
         }
-        if !visual.text.trim().is_empty() {
-            return stale(visual.text.clone(), Tone::Visual, visual);
-        }
-    }
-    // 追捕仍在、目视已经旧：写「上次通报」，不能无依据变成跟丢。
-    if let Some(pursuit) = context.pursuit.as_ref() {
-        if !pursuit.text.trim().is_empty() {
-            return stale(pursuit.text.clone(), Tone::Visual, pursuit);
-        }
-    }
-    // ③ 区域警戒：只有确实是当前阶段才显示。
-    if let Some(heat) = context.heat.as_ref() {
-        let superseded = context
-            .pursuit
-            .as_ref()
-            .is_some_and(|pursuit| pursuit.observed_at > heat.observed_at);
-        if !superseded {
+        Some(Core::Heat(signal)) => {
             let traits = if traits_known {
                 "已掌握目标特征"
             } else {
                 "目标特征未知"
             };
-            return stale(format!("区域警戒 · {traits}"), Tone::Search, heat);
+            return stale(format!("区域警戒 · {traits}"), Tone::Search, signal);
+        }
+        None => {}
+    }
+
+    // 只有单位/车辆范围的跟丢：单列提示，不冒称全局失去目视。
+    if let Some(scoped) = context.scoped_loss.as_ref() {
+        let newer_than_report = [
+            context.witness_report.as_ref(),
+            context.reported_sighting.as_ref(),
+            context.suspected.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|other| scoped.observed_at >= other.observed_at);
+        if newer_than_report {
+            return stale(scoped.text.clone(), Tone::Search, scoped);
         }
     }
-    // ④ 只有目击者/监控的报告，或只有疑似发现。
+    // 只有目击者/监控的报告，或来源不明的通报、疑似发现。
     if let Some(witness) = context.witness_report.as_ref() {
         let text = match witness.source {
             super::ReportSource::Monitor => "收到监控通报",
@@ -1998,9 +2268,11 @@ pub(crate) fn heading(
         };
         return stale(text.to_owned(), Tone::Reported, witness);
     }
+    if let Some(reported) = context.reported_sighting.as_ref() {
+        return stale("通报发现目标".to_owned(), Tone::Reported, reported);
+    }
     if let Some(suspected) = context.suspected.as_ref() {
         return stale("疑似发现目标".to_owned(), Tone::Uncertain, suspected);
     }
-    // ⑤ 有情报但没有有效警情阶段。
     heading("警情动态".to_owned(), Tone::Primary)
 }

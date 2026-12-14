@@ -294,6 +294,8 @@ pub struct Radio {
     npc_challenge_at: Option<f64>,
     /// A06：上一次 NPC 挑战所在的窗口身份（同窗去重）。
     npc_challenge_window: Option<u64>,
+    /// B03：NPC 字幕当前是否真的在屏上（displayed 只在 0→1 时加一）。
+    npc_displaying: bool,
     /// A06：这一条 predicted bridge 是否已经计过一次「预测显示」。
     bridge_shown: bool,
     /// 上一次在警频主路确认后做残差提名（第二人）的时刻。
@@ -318,7 +320,7 @@ pub struct Radio {
     /// 这一窗里已经通过自己声学门的第二路提名。候选期只写这里，
     /// 不碰已提交的 `partner`：等主路这一窗确认落位时，`commit_lane` 再和
     /// 主路一起做联合拟合、车道规则与事实写入；主路没落位就随窗口丢掉。
-    lane_proposal: Option<LaneProposal>,
+    lane_proposals: Vec<LaneProposal>,
     /// 电台和音乐：左右声道差过大时只藏字幕，不解开锁定。
     media_gate: crate::media_balance::MediaStereoGate,
     /// 用户关掉过滤时仍继续记账，再次打开沿用刚才的隐藏状态。
@@ -516,6 +518,81 @@ const RESIDUAL_RESULT_TTL: f64 = 1.5;
 const RESIDUAL_ALIGN_SECONDS: f64 = 0.3;
 /// 残差倒排的票数门槛。
 const RESIDUAL_VOTES: usize = 6;
+/// B05: top-K residual nominations returned per job (each independently verified).
+const RESIDUAL_TOP_K: usize = 3;
+/// B05: distinct hash/endpoint support for one (track, shift) bin. Shifts are
+/// expressed in half-hop units so the two fingerprinter phases land on the same
+/// timeline before clustering.
+#[derive(Default)]
+struct ShiftSupport {
+    hashes: HashSet<u32>,
+    endpoints: HashSet<i64>,
+}
+
+/// One merged shift cluster; `shift_half` is the half-hop shift of the bin with
+/// the largest single-bin vote count (deterministic representative).
+struct ShiftCluster {
+    track: i64,
+    shift_half: i64,
+    best_votes: usize,
+    hashes: HashSet<u32>,
+    endpoints: HashSet<i64>,
+}
+
+/// Cluster monotonically adjacent shifts (|delta| <= 2 half-frames = one full
+/// frame), unioning distinct hash/endpoint sets. Returns the clusters and the
+/// number of raw bins merged away.
+fn cluster_shift_support(support: HashMap<(i64, i64), ShiftSupport>) -> (Vec<ShiftCluster>, usize) {
+    let mut by_track: HashMap<i64, Vec<(i64, ShiftSupport)>> = HashMap::new();
+    for ((track, shift_half), group) in support {
+        by_track.entry(track).or_default().push((shift_half, group));
+    }
+    let mut clusters: Vec<ShiftCluster> = Vec::new();
+    let mut raw_bins = 0usize;
+    for (track, mut bins) in by_track {
+        bins.sort_by_key(|(shift, _)| *shift);
+        raw_bins += bins.len();
+        let mut current: Option<ShiftCluster> = None;
+        let mut last_shift = i64::MIN;
+        for (shift_half, group) in bins {
+            let votes = group.hashes.len();
+            let can_merge = current
+                .as_ref()
+                .is_some_and(|_| shift_half - last_shift <= 2);
+            if can_merge {
+                let cluster = current.as_mut().unwrap();
+                cluster.hashes.extend(group.hashes);
+                cluster.endpoints.extend(group.endpoints);
+                if votes > cluster.best_votes {
+                    cluster.best_votes = votes;
+                    cluster.shift_half = shift_half;
+                }
+            } else {
+                if let Some(cluster) = current.take() {
+                    clusters.push(cluster);
+                }
+                current = Some(ShiftCluster {
+                    track,
+                    shift_half,
+                    best_votes: votes,
+                    hashes: group.hashes,
+                    endpoints: group.endpoints,
+                });
+            }
+            last_shift = shift_half;
+        }
+        if let Some(cluster) = current {
+            clusters.push(cluster);
+        }
+    }
+    clusters.sort_by(|left, right| {
+        left.track
+            .cmp(&right.track)
+            .then_with(|| left.shift_half.cmp(&right.shift_half))
+    });
+    let merged = raw_bins.saturating_sub(clusters.len());
+    (clusters, merged)
+}
 
 /// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」）。
 ///
@@ -546,6 +623,8 @@ const POLICE_LANES: usize = 2;
 /// 上游 `_run`：`abs(origin - lane['origin']) <= 0.16`（同一句被下一窗又
 /// 提了一次，只是拟合位置略有出入，不该在屏幕上开第二条）。
 const LANE_MERGE_SECONDS: f64 = 0.16;
+/// B06: bounded proposal pool staged per window; each independently validated.
+const LANE_PROPOSAL_LIMIT: usize = 3;
 
 /// 旧车道的结束点落进新句首前这么多，槽位才算空出来。
 ///
@@ -857,6 +936,26 @@ fn remaining_views(count: usize, primary: usize, tried: &[usize]) -> Vec<usize> 
         .collect()
 }
 
+/// B08: remaining views after the primary and already-tried ones, skipping any
+/// view whose PCM is byte-identical to one already queried in this window. This
+/// bounds work for duplicated channels and prevents counting the same PCM twice.
+fn distinct_remaining_views(views: &[&[f32]], primary: usize, tried: &[usize]) -> Vec<usize> {
+    let mut seen: Vec<usize> = vec![primary];
+    seen.extend(tried.iter().copied().filter(|index| *index < views.len()));
+    let mut out = Vec::new();
+    for index in remaining_views(views.len(), primary, tried) {
+        if seen
+            .iter()
+            .any(|&other| views.get(other).copied() == views.get(index).copied())
+        {
+            continue;
+        }
+        seen.push(index);
+        out.push(index);
+    }
+    out
+}
+
 /// 输入格式（采集率 + 视图布局）。变化即新的声学段：旧段的声学状态全部作废。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct CaptureFormat {
@@ -1003,6 +1102,60 @@ struct WindowDiagnostics {
     residual_ref_micros_max: u64,
     /// 因为各视图长度不一致而退化为只用 mid 的包数（缺测，不能算 L/R）。
     view_missing: u64,
+    // B01/B02/B03 NPC 候选与救援诊断（全部累计量，增量口径一致）。
+    npc_nominated: u64,
+    npc_reject_fresh: u64,
+    npc_reject_span: u64,
+    npc_reject_hashes: u64,
+    npc_reject_ends: u64,
+    npc_reject_coverage: u64,
+    npc_reject_age: u64,
+    npc_reject_volume: u64,
+    npc_reject_votes: u64,
+    npc_reject_text_consensus: u64,
+    npc_rescue_eligible: u64,
+    npc_rescue_attempted: u64,
+    npc_rescue_missing_reference: u64,
+    npc_rescue_decoy: u64,
+    npc_rescue_alignment: u64,
+    npc_rescue_age: u64,
+    npc_rescue_view_conflict: u64,
+    npc_rescue_accepted: u64,
+    npc_accepted_regular: u64,
+    npc_displayed: u64,
+    npc_display_suppressed: u64,
+    npc_expired: u64,
+    npc_rescue_sample: Option<String>,
+    // B04/B05/B07 残差任务身份、耗时与排序诊断。
+    residual_pending_kept: u64,
+    residual_inflight: u64,
+    residual_view_rejected: u64,
+    residual_age_rejected: u64,
+    residual_range_rejected: u64,
+    residual_queue_wait_micros_last: u64,
+    residual_queue_wait_micros_max: u64,
+    residual_compute_micros_last: u64,
+    residual_compute_micros_max: u64,
+    residual_finish_age_millis_last: u64,
+    residual_max_votes: usize,
+    residual_top_track: i64,
+    residual_top_position: f64,
+    residual_corr: f64,
+    residual_gain: f64,
+    residual_energy_ratio: f64,
+    residual_hash_count: usize,
+    residual_offset_clusters: usize,
+    residual_same_variant_filtered: u64,
+    residual_shift_merged: u64,
+    residual_reject_corr: u64,
+    residual_reject_energy: u64,
+    residual_reject_hash: u64,
+    residual_reject_votes: u64,
+    residual_reject_deadline: u64,
+    residual_reject_range: u64,
+    residual_reject_lane: u64,
+    residual_reject_fit: u64,
+    residual_sample_info: Option<String>,
 }
 
 impl WindowDiagnostics {
@@ -1092,6 +1245,34 @@ impl WindowDiagnostics {
                 self.npc_challenge_events,
                 self.display_suppressed
             ));
+            text.push_str(&format!(
+                " npc_gate nom {} rej_fresh {} rej_span {} rej_hashes {} rej_ends {} rej_cov {} rej_age {} rej_vol {} rej_votes {} rej_text {} rescue elig {} att {} miss_ref {} decoy {} align {} age {} view {} ok {} regular {} disp {} dsup {} exp {}",
+                self.npc_nominated,
+                self.npc_reject_fresh,
+                self.npc_reject_span,
+                self.npc_reject_hashes,
+                self.npc_reject_ends,
+                self.npc_reject_coverage,
+                self.npc_reject_age,
+                self.npc_reject_volume,
+                self.npc_reject_votes,
+                self.npc_reject_text_consensus,
+                self.npc_rescue_eligible,
+                self.npc_rescue_attempted,
+                self.npc_rescue_missing_reference,
+                self.npc_rescue_decoy,
+                self.npc_rescue_alignment,
+                self.npc_rescue_age,
+                self.npc_rescue_view_conflict,
+                self.npc_rescue_accepted,
+                self.npc_accepted_regular,
+                self.npc_displayed,
+                self.npc_display_suppressed,
+                self.npc_expired
+            ));
+            if let Some(sample) = &self.npc_rescue_sample {
+                text.push_str(&format!(" last rescue {sample}"));
+            }
         }
         if let Some(sample) = &self.npc_sample {
             text.push_str(&format!(" last npc {sample}"));
@@ -1172,6 +1353,100 @@ impl WindowDiagnostics {
             sample: self.sample.clone(),
             probe_micros_last: self.probe_micros_last,
             probe_micros_max: self.probe_micros_max,
+            npc_nominated: delta(self.npc_nominated, previous.npc_nominated),
+            npc_reject_fresh: delta(self.npc_reject_fresh, previous.npc_reject_fresh),
+            npc_reject_span: delta(self.npc_reject_span, previous.npc_reject_span),
+            npc_reject_hashes: delta(self.npc_reject_hashes, previous.npc_reject_hashes),
+            npc_reject_ends: delta(self.npc_reject_ends, previous.npc_reject_ends),
+            npc_reject_coverage: delta(self.npc_reject_coverage, previous.npc_reject_coverage),
+            npc_reject_age: delta(self.npc_reject_age, previous.npc_reject_age),
+            npc_reject_volume: delta(self.npc_reject_volume, previous.npc_reject_volume),
+            npc_reject_votes: delta(self.npc_reject_votes, previous.npc_reject_votes),
+            npc_reject_text_consensus: delta(
+                self.npc_reject_text_consensus,
+                previous.npc_reject_text_consensus,
+            ),
+            npc_rescue_eligible: delta(self.npc_rescue_eligible, previous.npc_rescue_eligible),
+            npc_rescue_attempted: delta(self.npc_rescue_attempted, previous.npc_rescue_attempted),
+            npc_rescue_missing_reference: delta(
+                self.npc_rescue_missing_reference,
+                previous.npc_rescue_missing_reference,
+            ),
+            npc_rescue_decoy: delta(self.npc_rescue_decoy, previous.npc_rescue_decoy),
+            npc_rescue_alignment: delta(self.npc_rescue_alignment, previous.npc_rescue_alignment),
+            npc_rescue_age: delta(self.npc_rescue_age, previous.npc_rescue_age),
+            npc_rescue_view_conflict: delta(
+                self.npc_rescue_view_conflict,
+                previous.npc_rescue_view_conflict,
+            ),
+            npc_rescue_accepted: delta(self.npc_rescue_accepted, previous.npc_rescue_accepted),
+            npc_accepted_regular: delta(self.npc_accepted_regular, previous.npc_accepted_regular),
+            npc_displayed: delta(self.npc_displayed, previous.npc_displayed),
+            npc_display_suppressed: delta(
+                self.npc_display_suppressed,
+                previous.npc_display_suppressed,
+            ),
+            npc_expired: delta(self.npc_expired, previous.npc_expired),
+            npc_rescue_sample: self.npc_rescue_sample.clone(),
+            residual_pending_kept: delta(
+                self.residual_pending_kept,
+                previous.residual_pending_kept,
+            ),
+            residual_inflight: self.residual_inflight,
+            residual_view_rejected: delta(
+                self.residual_view_rejected,
+                previous.residual_view_rejected,
+            ),
+            residual_age_rejected: delta(
+                self.residual_age_rejected,
+                previous.residual_age_rejected,
+            ),
+            residual_range_rejected: delta(
+                self.residual_range_rejected,
+                previous.residual_range_rejected,
+            ),
+            residual_queue_wait_micros_last: self.residual_queue_wait_micros_last,
+            residual_queue_wait_micros_max: self.residual_queue_wait_micros_max,
+            residual_compute_micros_last: self.residual_compute_micros_last,
+            residual_compute_micros_max: self.residual_compute_micros_max,
+            residual_finish_age_millis_last: self.residual_finish_age_millis_last,
+            residual_max_votes: self.residual_max_votes,
+            residual_top_track: self.residual_top_track,
+            residual_top_position: self.residual_top_position,
+            residual_corr: self.residual_corr,
+            residual_gain: self.residual_gain,
+            residual_energy_ratio: self.residual_energy_ratio,
+            residual_hash_count: self.residual_hash_count,
+            residual_offset_clusters: self.residual_offset_clusters,
+            residual_same_variant_filtered: delta(
+                self.residual_same_variant_filtered,
+                previous.residual_same_variant_filtered,
+            ),
+            residual_shift_merged: delta(
+                self.residual_shift_merged,
+                previous.residual_shift_merged,
+            ),
+            residual_reject_corr: delta(self.residual_reject_corr, previous.residual_reject_corr),
+            residual_reject_energy: delta(
+                self.residual_reject_energy,
+                previous.residual_reject_energy,
+            ),
+            residual_reject_hash: delta(self.residual_reject_hash, previous.residual_reject_hash),
+            residual_reject_votes: delta(
+                self.residual_reject_votes,
+                previous.residual_reject_votes,
+            ),
+            residual_reject_deadline: delta(
+                self.residual_reject_deadline,
+                previous.residual_reject_deadline,
+            ),
+            residual_reject_range: delta(
+                self.residual_reject_range,
+                previous.residual_reject_range,
+            ),
+            residual_reject_lane: delta(self.residual_reject_lane, previous.residual_reject_lane),
+            residual_reject_fit: delta(self.residual_reject_fit, previous.residual_reject_fit),
+            residual_sample_info: self.residual_sample_info.clone(),
         }
     }
 
@@ -1256,6 +1531,86 @@ impl WindowDiagnostics {
         }
         if other.sample.is_some() {
             self.sample = other.sample.clone();
+        }
+        self.npc_nominated += other.npc_nominated;
+        self.npc_reject_fresh += other.npc_reject_fresh;
+        self.npc_reject_span += other.npc_reject_span;
+        self.npc_reject_hashes += other.npc_reject_hashes;
+        self.npc_reject_ends += other.npc_reject_ends;
+        self.npc_reject_coverage += other.npc_reject_coverage;
+        self.npc_reject_age += other.npc_reject_age;
+        self.npc_reject_volume += other.npc_reject_volume;
+        self.npc_reject_votes += other.npc_reject_votes;
+        self.npc_reject_text_consensus += other.npc_reject_text_consensus;
+        self.npc_rescue_eligible += other.npc_rescue_eligible;
+        self.npc_rescue_attempted += other.npc_rescue_attempted;
+        self.npc_rescue_missing_reference += other.npc_rescue_missing_reference;
+        self.npc_rescue_decoy += other.npc_rescue_decoy;
+        self.npc_rescue_alignment += other.npc_rescue_alignment;
+        self.npc_rescue_age += other.npc_rescue_age;
+        self.npc_rescue_view_conflict += other.npc_rescue_view_conflict;
+        self.npc_rescue_accepted += other.npc_rescue_accepted;
+        self.npc_accepted_regular += other.npc_accepted_regular;
+        self.npc_displayed += other.npc_displayed;
+        self.npc_display_suppressed += other.npc_display_suppressed;
+        self.npc_expired += other.npc_expired;
+        if other.npc_rescue_sample.is_some() {
+            self.npc_rescue_sample = other.npc_rescue_sample.clone();
+        }
+        self.residual_pending_kept += other.residual_pending_kept;
+        self.residual_inflight = self.residual_inflight.max(other.residual_inflight);
+        self.residual_view_rejected += other.residual_view_rejected;
+        self.residual_age_rejected += other.residual_age_rejected;
+        self.residual_range_rejected += other.residual_range_rejected;
+        if other.residual_queue_wait_micros_max > self.residual_queue_wait_micros_max {
+            self.residual_queue_wait_micros_max = other.residual_queue_wait_micros_max;
+        }
+        if other.residual_queue_wait_micros_last > 0 {
+            self.residual_queue_wait_micros_last = other.residual_queue_wait_micros_last;
+        }
+        if other.residual_compute_micros_max > self.residual_compute_micros_max {
+            self.residual_compute_micros_max = other.residual_compute_micros_max;
+        }
+        if other.residual_compute_micros_last > 0 {
+            self.residual_compute_micros_last = other.residual_compute_micros_last;
+        }
+        if other.residual_finish_age_millis_last > 0 {
+            self.residual_finish_age_millis_last = other.residual_finish_age_millis_last;
+        }
+        if other.residual_max_votes > self.residual_max_votes {
+            self.residual_max_votes = other.residual_max_votes;
+        }
+        if other.residual_top_track != 0 {
+            self.residual_top_track = other.residual_top_track;
+        }
+        if other.residual_top_position != 0.0 {
+            self.residual_top_position = other.residual_top_position;
+        }
+        if other.residual_corr != 0.0 {
+            self.residual_corr = other.residual_corr;
+        }
+        if other.residual_gain != 0.0 {
+            self.residual_gain = other.residual_gain;
+        }
+        if other.residual_energy_ratio != 0.0 {
+            self.residual_energy_ratio = other.residual_energy_ratio;
+        }
+        self.residual_hash_count = self.residual_hash_count.max(other.residual_hash_count);
+        self.residual_offset_clusters = self
+            .residual_offset_clusters
+            .max(other.residual_offset_clusters);
+        self.residual_same_variant_filtered += other.residual_same_variant_filtered;
+        self.residual_shift_merged += other.residual_shift_merged;
+        self.residual_reject_corr += other.residual_reject_corr;
+        self.residual_reject_energy += other.residual_reject_energy;
+        self.residual_reject_hash += other.residual_reject_hash;
+        self.residual_reject_votes += other.residual_reject_votes;
+        self.residual_reject_deadline += other.residual_reject_deadline;
+        self.residual_reject_range += other.residual_reject_range;
+        self.residual_reject_lane += other.residual_reject_lane;
+        self.residual_reject_fit += other.residual_reject_fit;
+        if other.residual_sample_info.is_some() {
+            self.residual_sample_info = other.residual_sample_info.clone();
         }
     }
 }
@@ -1815,6 +2170,7 @@ impl Radio {
             startup_probe: false,
             npc_challenge_at: None,
             npc_challenge_window: None,
+            npc_displaying: false,
             bridge_shown: false,
             residual_at: None,
             residual,
@@ -1824,7 +2180,7 @@ impl Radio {
             view_probe: 0,
             partner: None,
             partner_cached: None,
-            lane_proposal: None,
+            lane_proposals: Vec::new(),
             media_gate: crate::media_balance::MediaStereoGate::default(),
             media_filter: true,
             npc_mode: NpcMode::default(),
@@ -2073,7 +2429,7 @@ impl Radio {
         self.media_pairs.clear();
         self.media_queried = 0;
         // 第二路提名只属于它被提出的那一窗：主路没能在同一窗落位就丢掉。
-        self.lane_proposal = None;
+        self.lane_proposals.clear();
         // 拷一份，避免后面 `npc_startup_verify(&mut self)` 与这里对库配置的
         // 不可变借用冲突（配置只是小结构，拷一份可以忽略）。
         let config = self.library.config.clone();
@@ -2137,6 +2493,7 @@ impl Radio {
                 (0.0..=config.coast + 0.6).contains(&(time - locked.observed_at))
             });
         if self.channel == Channel::Npc && !npc_audible(&samples, config.rate, continuing) {
+            self.diag.npc_reject_volume += 1;
             if self.locked.is_none() {
                 self.pending = None;
             }
@@ -2246,7 +2603,7 @@ impl Radio {
             }
             if !hinted {
                 self.view_hint = None;
-                for index in remaining_views(views.len(), input_index, &tried) {
+                for index in distinct_remaining_views(views, input_index, &tried) {
                     let side_samples = shared_resample(views[index], rate, fingerprint_rate);
                     self.view_probe = index;
                     let side_hit = self.probe_channel(&side_samples, time, false)?.found();
@@ -2492,9 +2849,11 @@ impl Radio {
                 self.bridge = None;
                 self.bridged = false;
                 self.bridge_plan = None;
-                // The previous second line belongs to the line that just ended.
-                self.partner = None;
-                self.partner_cached = None;
+                // B06: the previous second line stays while its own lane is
+                // still valid. If the new main is actually the partner, promote
+                // it (drop the partner slot without a duplicate publish);
+                // same-group/duplicate or expired partners are cleared.
+                self.reconcile_partner_on_main_lock(time, matched);
                 if let Some(police) = &mut self.police {
                     #[cfg(windows)]
                     {
@@ -2658,6 +3017,30 @@ impl Radio {
         if self.channel != Channel::Police || POLICE_LANES < 2 {
             return false;
         }
+        // A third lane never evicts a valid one; same-group duplicates and a
+        // copy of the main line are conflicts, not new lanes.
+        if let Some(existing) = self.partner {
+            if existing.track == candidate.track
+                && (existing.origin() - candidate.origin()).abs() > LANE_MERGE_SECONDS
+                && self.lane_end(&existing).is_some_and(|end| time <= end)
+            {
+                return false;
+            }
+            if existing.track != candidate.track
+                && variant_of(&self.library, existing.track)
+                    == variant_of(&self.library, candidate.track)
+            {
+                return false;
+            }
+        }
+        if let Some(main) = self.locked {
+            if candidate.track == main.track
+                || variant_of(&self.library, candidate.track)
+                    == variant_of(&self.library, main.track)
+            {
+                return false;
+            }
+        }
         if let Some(existing) = self.partner {
             if existing.track == candidate.track
                 && (existing.origin() - candidate.origin()).abs() <= LANE_MERGE_SECONDS
@@ -2685,10 +3068,14 @@ impl Radio {
     /// 提交前不碰车道、不写事实。同一窗里第一个提案胜出——后来的视图或
     /// 残差看到的是同一段声音，不该再改一次结论。
     fn stage_lane(&mut self, partner: Match, samples: &[f32], residual: bool) {
-        if self.lane_proposal.is_some() {
+        if self.lane_proposals.iter().any(|existing| {
+            existing.partner.track == partner.track
+                && (existing.partner.origin() - partner.origin()).abs() <= LANE_MERGE_SECONDS
+        }) || self.lane_proposals.len() >= LANE_PROPOSAL_LIMIT
+        {
             return;
         }
-        self.lane_proposal = Some(LaneProposal {
+        self.lane_proposals.push(LaneProposal {
             partner,
             samples: samples.to_vec(),
             residual,
@@ -2700,85 +3087,119 @@ impl Radio {
     /// 联合拟合用的是提交时的主路位置：提案提出时主路可能还是待确认的候选，
     /// 甚至不是最终落位的那条录音。过不了门就直接丢掉提名，车道不变。
     fn commit_lane(&mut self, time: f64, main: Match) -> Result<()> {
-        let Some(proposal) = self.lane_proposal.take() else {
-            return Ok(());
-        };
-        let residual = proposal.residual;
-        let reject = |radio: &mut Self, reason: &str| {
-            if residual {
-                radio.diag.residual_rejected += 1;
-                radio.diag.residual_sample = Some(format!("commit {reason}"));
-            }
-        };
-        if self.channel != Channel::Police
-            || POLICE_LANES < 2
-            || proposal.partner.track == main.track
-        {
-            reject(self, "lane");
-            return Ok(());
-        }
-        let Some(main_duration) = self
-            .library
-            .tracks
-            .get(&main.track)
-            .map(|track| track.duration)
-        else {
-            reject(self, "main_duration");
-            return Ok(());
-        };
-        let Some(partner_duration) = self
-            .library
-            .tracks
-            .get(&proposal.partner.track)
-            .map(|track| track.duration)
-        else {
-            reject(self, "partner_duration");
-            return Ok(());
-        };
-        let references = self
-            .police
-            .as_mut()
-            .and_then(|police| police.bank.as_mut())
-            .and_then(|bank| {
-                let first = bank.reference(main.track, main_duration).ok().flatten()?;
-                let second = bank
-                    .reference(proposal.partner.track, partner_duration)
-                    .ok()
-                    .flatten()?;
-                Some((first, second))
-            });
-        let Some(references) = references else {
-            reject(self, "no_reference");
-            return Ok(());
-        };
-        let query = police_waveform::filter(&proposal.samples);
-        let joint = police_waveform::two_sources(
-            &query,
-            &references.0,
-            &references.1,
-            main.position_at(time),
-            proposal.partner.position_at(time),
-        );
-        // 上游的双卡不要求两条参考联合拟合：每张卡有自己的 `Engine`，靠自己的
-        // 参考证据成立（`police_sequence.py:399-458`）。只有两条录音属于同一个
-        // 声学组（同一句话的不同变体）时，才必须过联合拟合——否则同一个声音
-        // 会被两张卡各念一遍。
-        let same_group = variant_of(&self.library, main.track)
-            == variant_of(&self.library, proposal.partner.track);
-        if joint || (!same_group && proposal.partner.waveform) {
-            let accepted = self.note_lane(proposal.partner, time);
-            if residual {
-                if accepted {
-                    self.diag.residual_published += 1;
-                } else {
-                    self.diag.residual_rejected += 1;
-                    self.diag.residual_sample = Some("commit lane busy".into());
+        let proposals = std::mem::take(&mut self.lane_proposals);
+        for proposal in proposals {
+            let residual = proposal.residual;
+            let reject = |radio: &mut Self, reason: &str| {
+                if residual {
+                    radio.diag.residual_rejected += 1;
+                    radio.diag.residual_sample = Some(format!("commit {reason}"));
                 }
+            };
+            if self.channel != Channel::Police
+                || POLICE_LANES < 2
+                || proposal.partner.track == main.track
+                || variant_of(&self.library, proposal.partner.track)
+                    == variant_of(&self.library, main.track)
+            {
+                reject(self, "lane");
+                continue;
             }
-        } else {
-            reject(self, "fit");
+            let Some(main_duration) = self
+                .library
+                .tracks
+                .get(&main.track)
+                .map(|track| track.duration)
+            else {
+                reject(self, "main_duration");
+                continue;
+            };
+            let Some(partner_duration) = self
+                .library
+                .tracks
+                .get(&proposal.partner.track)
+                .map(|track| track.duration)
+            else {
+                reject(self, "partner_duration");
+                continue;
+            };
+            let references = self
+                .police
+                .as_mut()
+                .and_then(|police| police.bank.as_mut())
+                .and_then(|bank| {
+                    let first = bank.reference(main.track, main_duration).ok().flatten()?;
+                    let second = bank
+                        .reference(proposal.partner.track, partner_duration)
+                        .ok()
+                        .flatten()?;
+                    Some((first, second))
+                });
+            let Some(references) = references else {
+                reject(self, "no_reference");
+                continue;
+            };
+            let query = police_waveform::filter(&proposal.samples);
+            let joint = police_waveform::two_sources(
+                &query,
+                &references.0,
+                &references.1,
+                main.position_at(time),
+                proposal.partner.position_at(time),
+            );
+            // 上游的双卡不要求两条参考联合拟合：每张卡有自己的 `Engine`，靠自己的
+            // 参考证据成立（`police_sequence.py:399-458`）。只有两条录音属于同一个
+            // 声学组（同一句话的不同变体）时，才必须过联合拟合——否则同一个声音
+            // 会被两张卡各念一遍。
+            let same_group = variant_of(&self.library, main.track)
+                == variant_of(&self.library, proposal.partner.track);
+            if joint || (!same_group && proposal.partner.waveform) {
+                let accepted = self.note_lane(proposal.partner, time);
+                if residual {
+                    if accepted {
+                        self.diag.residual_published += 1;
+                    } else {
+                        self.diag.residual_rejected += 1;
+                        self.diag.residual_sample = Some("commit lane busy".into());
+                    }
+                }
+                if accepted {
+                    break;
+                }
+            } else {
+                reject(self, "fit");
+            }
         }
         Ok(())
+    }
+
+    /// B06: reconcile a still-valid partner when the main lane switches/ends.
+    fn reconcile_partner_on_main_lock(&mut self, time: f64, main: Match) {
+        if self.channel != Channel::Police || POLICE_LANES < 2 {
+            self.partner = None;
+            self.partner_cached = None;
+            return;
+        }
+        let Some(partner) = self.partner else {
+            return;
+        };
+        // New main is the old partner (promotion) or a same-group duplicate:
+        // there is nothing left to show in the second lane.
+        if partner.track == main.track
+            || variant_of(&self.library, partner.track) == variant_of(&self.library, main.track)
+        {
+            self.partner = None;
+            self.partner_cached = None;
+            return;
+        }
+        // A partner whose own lane has not ended and whose evidence is still
+        // fresh survives the main switch; a third lane never evicts it.
+        let still_valid =
+            partner.observed_at <= time && self.lane_end(&partner).is_some_and(|end| time <= end);
+        if !still_valid {
+            self.partner = None;
+            self.partner_cached = None;
+        }
     }
 
     fn adopt_partner(&mut self, time: f64) {
@@ -3357,7 +3778,7 @@ struct ResidualTask {
     main_position: f64,
     main_variant: i64,
     main_id: String,
-    samples: Vec<f32>,
+    samples: Arc<[f32]>,
     reference: Arc<[f32]>,
     query_first: usize,
     length: usize,
@@ -3365,6 +3786,7 @@ struct ResidualTask {
     density: f64,
     deadline: std::time::Instant,
     priority: u8,
+    submitted_at: std::time::Instant,
 }
 
 /// 后台只回提名与耗时诊断。
@@ -3379,9 +3801,24 @@ struct ResidualOutcome {
     capture_end: f64,
     priority: u8,
     candidate: Option<Match>,
+    /// B05：按票数排序的有界 top-K 提名（K=3）；`candidate` 是第一名。
+    nominations: Vec<Match>,
     reason: &'static str,
     hashes: usize,
     micros: u64,
+    main_variant: i64,
+    main_id: String,
+    corr: f64,
+    gain: f64,
+    energy_ratio: f64,
+    max_votes: usize,
+    top_track: i64,
+    top_position: f64,
+    offset_clusters: usize,
+    same_variant_filtered: u64,
+    shift_merged: u64,
+    queue_wait_micros: u64,
+    finished_at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -3397,6 +3834,7 @@ struct ResidualState {
     stale: usize,
     micros_last: u64,
     micros_max: u64,
+    inflight: Option<(u64, u64, usize)>,
 }
 
 /// 残差任务的有界邮箱：1 在途（worker 手里）+ 1 最新待处理（job 槽）。
@@ -3437,11 +3875,16 @@ impl ResidualMailbox {
         if state.stop {
             return None;
         }
-        state.job.take()
+        let task = state.job.take();
+        if let Some(task) = &task {
+            state.inflight = Some((task.epoch, task.window, task.view));
+        }
+        task
     }
 
     fn publish(&self, outcome: ResidualOutcome) {
         let mut state = self.state.lock().unwrap();
+        state.inflight = None;
         if state.generation != outcome.epoch {
             state.stale += 1;
             return;
@@ -3455,8 +3898,38 @@ impl ResidualMailbox {
         state.result = Some(outcome);
     }
 
+    #[cfg(test)]
     fn take_result(&self) -> Option<ResidualOutcome> {
         self.state.lock().unwrap().result.take()
+    }
+
+    /// B07: only hand out an outcome produced for `view`. Outcomes for another
+    /// view stay pending (bounded to one) until that view asks again, the next
+    /// outcome supersedes them, or the segment resets.
+    fn take_result_for_view(&self, view: usize) -> Option<ResidualOutcome> {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .result
+            .as_ref()
+            .is_some_and(|outcome| outcome.view == view)
+        {
+            state.result.take()
+        } else {
+            None
+        }
+    }
+
+    fn pending_view(&self) -> Option<usize> {
+        self.state
+            .lock()
+            .unwrap()
+            .result
+            .as_ref()
+            .map(|outcome| outcome.view)
+    }
+
+    fn has_inflight(&self) -> bool {
+        self.state.lock().unwrap().inflight.is_some()
     }
 
     fn reset(&self, generation: u64) {
@@ -3464,6 +3937,7 @@ impl ResidualMailbox {
         state.generation = generation;
         state.job = None;
         state.result = None;
+        state.inflight = None;
         self.generation
             .store(generation, std::sync::atomic::Ordering::Relaxed);
     }
@@ -3531,7 +4005,13 @@ fn residual_loop(mut searcher: Radio, mailbox: Arc<ResidualMailbox>) {
     while let Some(task) = mailbox.wait() {
         let started = std::time::Instant::now();
         let mut outcome = residual_search(&mut searcher, &task, &mailbox);
-        outcome.micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let finished = std::time::Instant::now();
+        outcome.queue_wait_micros =
+            u64::try_from(started.duration_since(task.submitted_at).as_micros())
+                .unwrap_or(u64::MAX);
+        outcome.micros =
+            u64::try_from(finished.duration_since(started).as_micros()).unwrap_or(u64::MAX);
+        outcome.finished_at = finished;
         mailbox.publish(outcome);
     }
 }
@@ -3546,28 +4026,57 @@ fn residual_search(
     task: &ResidualTask,
     mailbox: &ResidualMailbox,
 ) -> ResidualOutcome {
-    let outcome = |candidate: Option<Match>, reason: &'static str, hashes: usize| ResidualOutcome {
-        epoch: task.epoch,
-        window: task.window,
-        view: task.view,
-        time: task.time,
-        main_track: task.main_track,
-        main_position: task.main_position,
-        capture_start: task.capture_start,
-        capture_end: task.capture_end,
-        priority: task.priority,
-        candidate,
-        reason,
-        hashes,
-        micros: 0,
-    };
+    // B04/B05 diagnostics: every early exit carries the measured reference
+    // fit and bounded counters, and nominations are the top-K clusters.
+    let mut corr = 0.0f64;
+    let mut gain = 0.0f64;
+    let mut energy_ratio = 0.0f64;
+    let mut max_votes = 0usize;
+    let mut top_track = 0i64;
+    let mut top_position = 0.0f64;
+    let mut offset_clusters = 0usize;
+    let mut same_variant_filtered = 0u64;
+    let mut shift_merged = 0u64;
+    macro_rules! finish {
+        ($candidate:expr, $nominations:expr, $reason:expr, $hashes:expr) => {{
+            return ResidualOutcome {
+                epoch: task.epoch,
+                window: task.window,
+                view: task.view,
+                time: task.time,
+                main_track: task.main_track,
+                main_position: task.main_position,
+                capture_start: task.capture_start,
+                capture_end: task.capture_end,
+                priority: task.priority,
+                candidate: $candidate,
+                nominations: $nominations,
+                reason: $reason,
+                hashes: $hashes,
+                micros: 0,
+                main_variant: task.main_variant,
+                main_id: task.main_id.clone(),
+                corr,
+                gain,
+                energy_ratio,
+                max_votes,
+                top_track,
+                top_position,
+                offset_clusters,
+                same_variant_filtered,
+                shift_merged,
+                queue_wait_micros: 0,
+                finished_at: std::time::Instant::now(),
+            };
+        }};
+    }
     if std::time::Instant::now() >= task.deadline {
-        return outcome(None, "deadline", 0);
+        finish!(None, Vec::new(), "deadline", 0);
     }
     let query = police_waveform::filter(&task.samples);
     let query_duration = query.len() as f64 / task.rate;
     if task.length == 0 || task.query_first + task.length > query.len() {
-        return outcome(None, "range", 0);
+        finish!(None, Vec::new(), "range", 0);
     }
     let reference = task.reference.as_ref();
     let power: f64 = reference
@@ -3575,7 +4084,7 @@ fn residual_search(
         .map(|x| f64::from(*x) * f64::from(*x))
         .sum();
     if power < 1e-8 {
-        return outcome(None, "power", 0);
+        finish!(None, Vec::new(), "power", 0);
     }
     let present = &query[task.query_first..task.query_first + task.length];
     let dot: f64 = present
@@ -3584,104 +4093,129 @@ fn residual_search(
         .map(|(a, b)| f64::from(*a) * f64::from(*b))
         .sum();
     let mixed_power: f64 = present.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
-    if dot.abs() / (power * mixed_power).max(1e-20).sqrt() < 0.3 {
-        return outcome(None, "corr", 0);
+    corr = dot / (power * mixed_power).max(1e-20).sqrt();
+    gain = dot / power;
+    if corr < 0.3 {
+        finish!(None, Vec::new(), "corr", 0);
     }
-    let gain = dot / power;
     let mut residual = query.clone();
     for (index, sample) in reference.iter().enumerate() {
         residual[task.query_first + index] -= (gain * f64::from(*sample)) as f32;
     }
     let residual_energy: f64 = residual.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
     let query_energy: f64 = query.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
+    energy_ratio = residual_energy / query_energy.max(1e-20);
     if residual_energy < 0.03 * query_energy {
-        return outcome(None, "energy", 0);
+        finish!(None, Vec::new(), "energy", 0);
     }
     if std::time::Instant::now() >= task.deadline {
-        return outcome(None, "deadline", 0);
+        finish!(None, Vec::new(), "deadline", 0);
     }
-    let mut union: HashSet<(i32, u32)> = searcher
-        .analyzer
-        .hashes(&residual, task.density)
-        .into_iter()
-        .collect();
-    if residual.len() > crate::fingerprint::HOP {
-        union.extend(
-            searcher
-                .analyzer
-                .hashes(&residual[crate::fingerprint::HOP / 2..], task.density),
-        );
+    let primary_hashes = searcher.analyzer.hashes(&residual, task.density);
+    let secondary_hashes = if residual.len() > crate::fingerprint::HOP {
+        searcher
+            .analyzer
+            .hashes(&residual[crate::fingerprint::HOP / 2..], task.density)
+    } else {
+        Vec::new()
+    };
+    let hash_count = primary_hashes.len() + secondary_hashes.len();
+    if hash_count == 0 {
+        finish!(None, Vec::new(), "hash", 0);
     }
-    let hashes: Vec<(i32, u32)> = union.into_iter().collect();
-    if hashes.is_empty() {
-        return outcome(None, "hash", 0);
-    }
-    let mut tally: HashMap<(i64, i64), usize> = HashMap::new();
+    // Distinct hash/endpoint support per (track, shift in half-hop units).
+    // Primary hashes use frame = sample/HOP; the half-hop pass starts HOP/2
+    // samples later, so its shift gets the -1 half-frame correction to land on
+    // the same timeline before adjacent clusters are merged.
+    let mut support: HashMap<(i64, i64), ShiftSupport> = HashMap::new();
     let mut postings = Vec::new();
-    for (index, (frame, hash)) in hashes.iter().enumerate() {
-        if index % 16 == 0
-            && (mailbox
-                .generation
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != task.epoch
-                || std::time::Instant::now() >= task.deadline)
-        {
-            return outcome(None, "deadline", hashes.len());
-        }
-        postings.clear();
-        if searcher.library.postings(*hash, &mut postings).is_err() {
-            continue;
-        }
-        for &(track, offset) in &postings {
-            if track == task.main.track {
+    let phases: [(&[(i32, u32)], i64); 2] = [(&primary_hashes, 0), (&secondary_hashes, -1)];
+    let mut processed = 0usize;
+    for (phase_hashes, phase_offset) in phases {
+        for &(frame, hash) in phase_hashes {
+            processed += 1;
+            if processed % 16 == 0
+                && (mailbox
+                    .generation
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != task.epoch
+                    || std::time::Instant::now() >= task.deadline)
+            {
+                finish!(None, Vec::new(), "deadline", hash_count);
+            }
+            postings.clear();
+            if searcher.library.postings(hash, &mut postings).is_err() {
                 continue;
             }
-            *tally
-                .entry((track, offset - i64::from(*frame)))
-                .or_insert(0) += 1;
+            for &(track, offset) in &postings {
+                if track == task.main.track {
+                    continue;
+                }
+                let shift_half = (offset - i64::from(frame)) * 2 + phase_offset;
+                let entry = support.entry((track, shift_half)).or_default();
+                if entry.hashes.insert(hash) {
+                    entry.endpoints.insert(offset + i64::from(hash & 63));
+                }
+            }
         }
     }
-    let mut per_track: HashMap<i64, (usize, i64)> = HashMap::new();
-    for ((track, shift), votes) in tally {
-        let entry = per_track.entry(track).or_insert((0, shift));
-        if votes > entry.0 {
-            *entry = (votes, shift);
-        }
-    }
+    // Cluster monotonically adjacent shifts (|Δ| <= 2 half-frames = 1 frame),
+    // unioning distinct hash/endpoint sets so no hash is counted twice.
+    let (clusters, merged) = cluster_shift_support(support);
+    offset_clusters = clusters.len();
+    shift_merged = merged as u64;
     let frame_seconds = HOP as f64 / task.rate;
-    let mut best: Option<(i64, usize, i64)> = None;
-    for (track, (votes, shift)) in per_track {
+    let mut ranked: Vec<(i64, usize, i64, f64)> = Vec::new();
+    for cluster in clusters {
+        let votes = cluster.hashes.len();
         if votes < RESIDUAL_VOTES {
             continue;
         }
-        if variant_of(&searcher.library, track) == task.main_variant {
+        if variant_of(&searcher.library, cluster.track) == task.main_variant {
+            same_variant_filtered += 1;
             continue;
         }
-        let Some(info) = searcher.library.tracks.get(&track) else {
-            continue;
-        };
-        if info.id == task.main_id {
+        if !searcher.library.tracks.contains_key(&cluster.track) {
             continue;
         }
-        if best.map_or(true, |(_, top, _)| votes > top) {
-            best = Some((track, votes, shift));
-        }
+        let position = (cluster.shift_half as f64 * 0.5 * frame_seconds + query_duration).max(0.0);
+        ranked.push((cluster.track, votes, cluster.shift_half, position));
     }
-    let Some((track, _, shift)) = best else {
-        return outcome(None, "votes", hashes.len());
-    };
-    outcome(
-        Some(Match {
+    ranked.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    if let Some((track, votes, _, position)) = ranked.first().copied() {
+        max_votes = votes;
+        top_track = track;
+        top_position = position;
+    }
+    let nominations: Vec<Match> = ranked
+        .iter()
+        .filter(|(track, _, _, _)| {
+            searcher
+                .library
+                .tracks
+                .get(track)
+                .is_some_and(|info| info.id != task.main_id)
+        })
+        .take(RESIDUAL_TOP_K)
+        .map(|&(track, _, _, position)| Match {
             track,
-            position: (shift as f64 * frame_seconds + query_duration).max(0.0),
+            position,
             observed_at: task.time,
             waveform: false,
             alternate: false,
             continuation: false,
-        }),
-        "ok",
-        hashes.len(),
-    )
+        })
+        .collect();
+    let Some(first) = nominations.first().cloned() else {
+        finish!(None, Vec::new(), "votes", hash_count);
+    };
+    finish!(Some(first), nominations, "ok", hash_count);
 }
 
 /// 换台/换曲前，新候选要拿出旧录音解释不了的近期证据。
@@ -3807,6 +4341,75 @@ impl NpcQuality {
             && self.coverage >= 0.10
             && self.span >= 0.12
             && self.age <= 0.20
+    }
+
+    /// The first failing pre-gate, in the same order the ordinary path uses.
+    fn reject_reason(&self) -> &'static str {
+        if self.hashes < 6 {
+            "hashes"
+        } else if self.ends < 3 {
+            "ends"
+        } else if self.coverage < 0.10 {
+            "coverage"
+        } else if self.span < 0.12 {
+            "span"
+        } else if self.age > 0.20 {
+            "age"
+        } else {
+            "ok"
+        }
+    }
+}
+
+/// Maximum number of rescue candidates verified per window.
+const NPC_RESCUE_TOP_K: usize = 3;
+
+/// A candidate rejected only by a shallow pre-gate, kept for bounded rescue.
+#[derive(Clone, Copy, Debug)]
+struct NpcRescueCandidate {
+    track: i64,
+    position: f64,
+    votes: usize,
+}
+
+/// Rescue is narrower than the ordinary gate: the candidate must have real
+/// fresh evidence, must not be old, and its hash/end counts must already be
+/// sound. Only fresh/span/coverage are debatable, and reference verification
+/// still has the final word on the original view PCM.
+fn npc_rescue_eligible(
+    quality: NpcQuality,
+    fresh_ends: usize,
+    votes: usize,
+    floor_votes: usize,
+) -> bool {
+    votes >= floor_votes
+        && fresh_ends >= 1
+        && quality.hashes >= 6
+        && quality.ends >= 3
+        && quality.age <= 0.20
+        && !quality.accepted()
+}
+
+/// Result of an independent reference-spectrum check for one track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NpcReferenceFailure {
+    MissingReference,
+    Alignment,
+    Age,
+    Threshold,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NpcReferenceCheck {
+    failure: Option<NpcReferenceFailure>,
+    hashes: usize,
+    age: f64,
+    observed: f64,
+}
+
+impl NpcReferenceCheck {
+    fn accepted(&self) -> bool {
+        self.failure.is_none()
     }
 }
 
@@ -4055,7 +4658,7 @@ impl Radio {
         self.quiet_since = None;
         self.partner = None;
         self.partner_cached = None;
-        self.lane_proposal = None;
+        self.lane_proposals.clear();
         self.runner_up = None;
         self.bridge = None;
         self.bridged = false;
@@ -4521,7 +5124,7 @@ impl Radio {
         }
         self.diag.residual_attempted += 1;
         self.take_residual(samples, time, main)?;
-        if self.lane_proposal.is_some() {
+        if !self.lane_proposals.is_empty() {
             return Ok(());
         }
         self.request_residual(samples, time, main)?;
@@ -4532,24 +5135,130 @@ impl Radio {
     /// `directed` 的定向声学确认，过了才交 `check_partner_confirmed` 登记。
     /// 残差票数只用于提名——不能凭它直接确认警情。
     fn take_residual(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
-        let Some(outcome) = self
-            .residual
-            .as_ref()
-            .and_then(|worker| worker.mailbox.take_result())
-        else {
+        // B07: only take an outcome produced for this exact view; an outcome
+        // for another view stays pending in the bounded mailbox (one slot) so
+        // we never verify a nomination against the wrong PCM.
+        let Some(worker) = self.residual.as_ref() else {
             return Ok(());
         };
-        let aligned = outcome.main_position + (time - outcome.time);
+        let outcome = worker.mailbox.take_result_for_view(self.view_probe);
+        if outcome.is_none() {
+            if let Some(pending) = worker.mailbox.pending_view() {
+                if pending != self.view_probe {
+                    self.diag.residual_view_rejected += 1;
+                    self.diag.residual_pending_kept += 1;
+                }
+            }
+        }
+        self.diag.residual_inflight = u64::from(worker.mailbox.has_inflight());
+        let Some(outcome) = outcome else {
+            return Ok(());
+        };
+        let age = time - outcome.time;
+        if !age.is_finite() || age < 0.0 {
+            self.diag.residual_age_rejected += 1;
+            return Ok(());
+        }
         if outcome.epoch != self.residual_epoch
             || self.residual_window != Some(outcome.window)
-            || time - outcome.time > RESIDUAL_RESULT_TTL
-            || outcome.main_track != main.track
-            || (aligned - main.position_at(time)).abs() > RESIDUAL_ALIGN_SECONDS
+            || age > RESIDUAL_RESULT_TTL
         {
             self.diag.residual_expired += 1;
             return Ok(());
         }
-        let Some(seed) = outcome.candidate else {
+        // Bind the outcome to the exact main occurrence (track, variant and id)
+        // and advance the original position by the elapsed time delta.
+        let main_variant = variant_of(&self.library, main.track);
+        let main_id = self
+            .library
+            .tracks
+            .get(&main.track)
+            .map(|track| track.id.as_str())
+            .unwrap_or("");
+        if outcome.main_track != main.track
+            || outcome.main_variant != main_variant
+            || outcome.main_id != main_id
+        {
+            self.diag.residual_expired += 1;
+            return Ok(());
+        }
+        let duration = self
+            .library
+            .tracks
+            .get(&main.track)
+            .map(|track| track.duration)
+            .unwrap_or(0.0);
+        let aligned = outcome.main_position + age;
+        let main_now = main.position_at(time);
+        if !outcome.main_position.is_finite()
+            || !main_now.is_finite()
+            || outcome.main_position < 0.0
+            || aligned < 0.0
+            || aligned > duration + 0.5
+            || (aligned - main_now).abs() > RESIDUAL_ALIGN_SECONDS
+        {
+            self.diag.residual_range_rejected += 1;
+            return Ok(());
+        }
+        // B04/B05 diagnostics from the job.
+        self.diag.residual_queue_wait_micros_last = outcome.queue_wait_micros;
+        self.diag.residual_queue_wait_micros_max = self
+            .diag
+            .residual_queue_wait_micros_max
+            .max(outcome.queue_wait_micros);
+        self.diag.residual_compute_micros_last = outcome.micros;
+        self.diag.residual_compute_micros_max =
+            self.diag.residual_compute_micros_max.max(outcome.micros);
+        let finish_age_millis = u64::try_from(
+            std::time::Instant::now()
+                .saturating_duration_since(outcome.finished_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        self.diag.residual_finish_age_millis_last = finish_age_millis;
+        self.diag.residual_max_votes = outcome.max_votes;
+        self.diag.residual_top_track = outcome.top_track;
+        self.diag.residual_top_position = outcome.top_position;
+        self.diag.residual_corr = outcome.corr;
+        self.diag.residual_gain = outcome.gain;
+        self.diag.residual_energy_ratio = outcome.energy_ratio;
+        self.diag.residual_hash_count = outcome.hashes;
+        self.diag.residual_offset_clusters = outcome.offset_clusters;
+        self.diag.residual_same_variant_filtered = outcome.same_variant_filtered;
+        self.diag.residual_shift_merged = outcome.shift_merged;
+        match outcome.reason {
+            "corr" => self.diag.residual_reject_corr += 1,
+            "energy" | "power" => self.diag.residual_reject_energy += 1,
+            "hash" => self.diag.residual_reject_hash += 1,
+            "votes" => self.diag.residual_reject_votes += 1,
+            "deadline" => self.diag.residual_reject_deadline += 1,
+            "range" => self.diag.residual_reject_range += 1,
+            _ => {}
+        }
+        self.diag.residual_sample_info = Some(format!(
+            "{} win {} view {} main {}@{} corr {:.2} gain {:.2} energy {:.2} hashes {} max {} top {}@{:.2} clusters {} merged {} same_variant {}",
+            outcome.reason,
+            outcome.window,
+            outcome.view,
+            outcome.main_track,
+            outcome.main_position,
+            outcome.corr,
+            outcome.gain,
+            outcome.energy_ratio,
+            outcome.hashes,
+            outcome.max_votes,
+            outcome.top_track,
+            outcome.top_position,
+            outcome.offset_clusters,
+            outcome.shift_merged,
+            outcome.same_variant_filtered
+        ));
+        let seeds: Vec<Match> = if outcome.nominations.is_empty() {
+            outcome.candidate.into_iter().collect()
+        } else {
+            outcome.nominations.clone()
+        };
+        if seeds.is_empty() {
             self.diag.residual_rejected += 1;
             self.diag.residual_sample = Some(format!(
                 "{} (win {} view {} {:.2}-{:.2} pri {} hashes {})",
@@ -4562,22 +5271,32 @@ impl Radio {
                 outcome.hashes
             ));
             return Ok(());
-        };
-        if seed.track == main.track {
-            self.diag.residual_rejected += 1;
-            return Ok(());
         }
-        self.diag.residual_nominated += 1;
-        let Some(partner) = self.directed(samples, time, seed, PoliceStandard::Base)? else {
-            self.diag.residual_rejected += 1;
-            return Ok(());
-        };
-        if partner.track == main.track {
-            self.diag.residual_rejected += 1;
-            return Ok(());
+        for seed in seeds {
+            if seed.track == main.track || variant_of(&self.library, seed.track) == main_variant {
+                self.diag.residual_rejected += 1;
+                self.diag.residual_reject_lane += 1;
+                continue;
+            }
+            self.diag.residual_nominated += 1;
+            // Every top-K nomination is independently verified on the original
+            // current-view PCM using the existing final waveform rules.
+            let Some(partner) = self.directed(samples, time, seed, PoliceStandard::Base)? else {
+                self.diag.residual_rejected += 1;
+                self.diag.residual_reject_fit += 1;
+                continue;
+            };
+            if partner.track == main.track
+                || variant_of(&self.library, partner.track) == main_variant
+            {
+                self.diag.residual_rejected += 1;
+                self.diag.residual_reject_lane += 1;
+                continue;
+            }
+            self.diag.residual_verified += 1;
+            self.check_partner_confirmed(samples, main, partner, true)?;
+            break;
         }
-        self.diag.residual_verified += 1;
-        self.check_partner_confirmed(samples, main, partner, true)?;
         Ok(())
     }
 
@@ -4647,7 +5366,7 @@ impl Radio {
                 .get(&main.track)
                 .map(|track| track.id.clone())
                 .unwrap_or_default(),
-            samples: samples.to_vec(),
+            samples: Arc::from(samples.to_vec()),
             reference: bounded,
             query_first,
             length,
@@ -4655,6 +5374,7 @@ impl Radio {
             density: self.library.config.density,
             deadline: std::time::Instant::now() + RESIDUAL_BUDGET,
             priority: 1,
+            submitted_at: std::time::Instant::now(),
         };
         let queued = worker.mailbox.submit(task);
         if queued {
@@ -4984,9 +5704,22 @@ impl Radio {
 
     /// 一条录音的参考峰在这一窗上能不能对齐到种下的位置（路人准入门槛）。
     fn npc_reference_agrees(&mut self, samples: &[f32], track: i64, position: f64) -> bool {
+        self.npc_reference_check(samples, track, position)
+            .accepted()
+    }
+
+    /// Independent reference-spectrum check with the exact reason on failure.
+    /// `verify_rows` already compares the aligned peak count against shifted
+    /// background copies, so decoys are statistical as well as explicit.
+    fn npc_reference_check(
+        &mut self,
+        samples: &[f32],
+        track: i64,
+        position: f64,
+    ) -> NpcReferenceCheck {
         let config = self.library.config.clone();
         let duration = samples.len() as f64 / f64::from(config.rate);
-        let frame = HOP as f64 / f64::from(config.rate);
+        let frame = HOP as f64 / f64::from(config.rate.max(1));
         let center = ((position - duration) / frame).round() as i32;
         let frames = 1 + samples.len() as i32 / HOP as i32;
         let rows = match self.library.reference_rows(
@@ -4995,19 +5728,43 @@ impl Radio {
             i64::from(center + frames - 3),
         ) {
             Ok(Some(rows)) => rows,
-            _ => return false,
+            _ => {
+                return NpcReferenceCheck {
+                    failure: Some(NpcReferenceFailure::MissingReference),
+                    hashes: 0,
+                    age: 0.0,
+                    observed: 0.0,
+                }
+            }
         };
         let Some((origin, count, end)) =
             crate::overlap::verify_rows(&self.analyzer, &rows, samples, center)
         else {
-            return false;
+            return NpcReferenceCheck {
+                failure: Some(NpcReferenceFailure::Alignment),
+                hashes: 0,
+                age: 0.0,
+                observed: 0.0,
+            };
         };
         let age = (duration - f64::from(end) * frame).max(0.0);
         let observed = f64::from(origin) * frame + duration;
         let floor = (config.min_votes + 3).max(12);
-        count >= floor
-            && age <= 0.20_f64.min(config.fresh)
-            && (observed - position).abs() <= config.track_error
+        let failure = if count < floor {
+            Some(NpcReferenceFailure::Threshold)
+        } else if age > 0.20_f64.min(config.fresh) {
+            Some(NpcReferenceFailure::Age)
+        } else if (observed - position).abs() > config.track_error {
+            Some(NpcReferenceFailure::Alignment)
+        } else {
+            None
+        };
+        NpcReferenceCheck {
+            failure,
+            hashes: count,
+            age,
+            observed,
+        }
     }
 
     /// 路人锁定期间的低频挑战：整库（或当前对话范围）另一条录音能否通过参考峰复核。
@@ -6029,6 +6786,12 @@ impl Radio {
         // 绕开混音覆盖率与票数门槛，命中即按强命中立即锁定。
         let mut startup_strong: HashSet<i64> = HashSet::new();
         let floor_votes = nomination_votes(self.channel, &config);
+        let main_view_early = std::ptr::eq(samples.as_ptr(), waveform_samples.as_ptr());
+        let mut npc_rescue_pool: Vec<NpcRescueCandidate> = Vec::new();
+        let mut npc_rescue_accepted_tracks: HashSet<i64> = HashSet::new();
+        // Distinct-variant alternatives seen in this window, used as explicit
+        // decoys for rescue verification. Bounded to a handful.
+        let mut npc_decoys: Vec<(i64, f64)> = Vec::new();
         // 排名第一的那条，不管它过不过门：这个数才是「门槛 vs 数据」的判据。
         if let Some(&((track, _), votes)) = ranked.first() {
             if votes > self.diag.top_votes {
@@ -6037,9 +6800,13 @@ impl Radio {
             }
         }
         for ((track, shift), votes) in ranked {
-            if votes < floor_votes
-                || (candidates.len() == limit && votes <= candidates[limit - 1].0)
-            {
+            if votes < floor_votes {
+                if npc {
+                    self.diag.npc_reject_votes += 1;
+                }
+                break;
+            }
+            if candidates.len() == limit && votes <= candidates[limit - 1].0 {
                 break;
             }
             if candidates
@@ -6061,6 +6828,18 @@ impl Radio {
             let position = shift as f64 * frame + duration;
             if !(0.0..=info.duration + tail).contains(&position) {
                 continue;
+            }
+            if npc {
+                self.diag.npc_nominated += 1;
+                let variant = variant_of(&self.library, track);
+                if npc_decoys.len() < 4
+                    && npc_decoys
+                        .iter()
+                        .all(|&(other, _)| variant_of(&self.library, other) != variant)
+                    && npc_decoys.iter().all(|&(other, _)| other != track)
+                {
+                    npc_decoys.push((track, position));
+                }
             }
             let mut hashes = HashSet::new();
             let mut fresh = HashSet::new();
@@ -6105,8 +6884,37 @@ impl Radio {
             } else {
                 0.22
             };
+            let npc_quality = NpcQuality {
+                hashes: recent_hashes.len(),
+                ends: recent_ends.len(),
+                coverage: recent_pairs.len() as f64 / recent_total as f64,
+                span: if recent_ends.is_empty() {
+                    0.0
+                } else {
+                    f64::from(recent_span.1 - recent_span.0) * frame
+                },
+                age: if recent_ends.is_empty() {
+                    duration
+                } else {
+                    (duration - f64::from(recent_span.1) * frame).max(0.0)
+                },
+            };
+            let rescue_ok =
+                npc && npc_rescue_eligible(npc_quality, fresh.len(), votes, floor_votes);
             if fresh.len() < 2 {
-                self.diag.rejected_fresh += 1;
+                if npc {
+                    self.diag.npc_reject_fresh += 1;
+                } else {
+                    self.diag.rejected_fresh += 1;
+                }
+                if rescue_ok {
+                    self.diag.npc_rescue_eligible += 1;
+                    npc_rescue_pool.push(NpcRescueCandidate {
+                        track,
+                        position,
+                        votes,
+                    });
+                }
                 continue;
             }
             // 混响会把哈希糊在同一小段里：票攒得起来，支撑跨度却拼不足。这类
@@ -6116,7 +6924,19 @@ impl Radio {
             let strong = votes >= floor_votes.saturating_mul(3);
             if span < minimum_span {
                 if !(strong && span >= minimum_span * 0.6) {
-                    self.diag.rejected_span += 1;
+                    if npc {
+                        self.diag.npc_reject_span += 1;
+                    } else {
+                        self.diag.rejected_span += 1;
+                    }
+                    if rescue_ok {
+                        self.diag.npc_rescue_eligible += 1;
+                        npc_rescue_pool.push(NpcRescueCandidate {
+                            track,
+                            position,
+                            votes,
+                        });
+                    }
                     continue;
                 }
             }
@@ -6151,28 +6971,34 @@ impl Radio {
                 }
             }
             if npc {
-                let quality = NpcQuality {
-                    hashes: recent_hashes.len(),
-                    ends: recent_ends.len(),
-                    coverage: recent_pairs.len() as f64 / recent_total as f64,
-                    span: if recent_ends.is_empty() {
-                        0.0
-                    } else {
-                        f64::from(recent_span.1 - recent_span.0) * frame
-                    },
-                    age: if recent_ends.is_empty() {
-                        duration
-                    } else {
-                        (duration - f64::from(recent_span.1) * frame).max(0.0)
-                    },
-                };
+                let quality = npc_quality;
                 let mut weak = false;
                 if !quality.accepted() {
+                    match quality.reject_reason() {
+                        "hashes" => self.diag.npc_reject_hashes += 1,
+                        "ends" => self.diag.npc_reject_ends += 1,
+                        "coverage" => self.diag.npc_reject_coverage += 1,
+                        "span" => self.diag.npc_reject_span += 1,
+                        "age" => self.diag.npc_reject_age += 1,
+                        _ => {}
+                    }
                     // 首次锚定前允许用参考峰强确认绕开覆盖率门槛（上游
                     // `_match_quality` 的 reference_verification）。
                     if self.npc_startup_verify(samples, track, position) {
                         startup_strong.insert(track);
                     } else {
+                        if rescue_ok {
+                            self.diag.npc_rescue_eligible += 1;
+                            npc_rescue_pool.push(NpcRescueCandidate {
+                                track,
+                                position,
+                                votes,
+                            });
+                            self.diag.npc_rescue_sample = Some(format!(
+                                "track {track} eligible {} hashes {} ends {} coverage {:.2} span {:.2} age {:.2} votes {votes} fresh_ends {}",
+                                quality.reject_reason(), quality.hashes, quality.ends, quality.coverage, quality.span, quality.age, fresh.len()
+                            ));
+                        }
                         self.diag.weak += 1;
                         self.diag.npc_sample = Some(format!(
                             "track {} hashes {} ends {} coverage {:.2} span {:.2} age {:.2}",
@@ -6195,13 +7021,108 @@ impl Radio {
             // 这条候选（对齐上游 `consensus`）。
             if npc && !self.npc_text_agrees(track)? {
                 self.diag.consensus += 1;
+                self.diag.npc_reject_text_consensus += 1;
                 continue;
+            }
+            if npc {
+                self.diag.npc_accepted_regular += 1;
             }
             candidates.push((hashes.len(), track, shift, position));
             candidates.sort_unstable_by_key(|&(votes, track, shift, _)| {
                 (std::cmp::Reverse(votes), track, shift)
             });
             candidates.truncate(limit);
+        }
+        // B01/B02: bounded rescue on the same full-library pass. Only the top
+        // K shallow-reject candidates are retried, and only on the original
+        // main-view PCM. Reference alignment plus an explicit decoy check must
+        // both agree; the ordinary path above is untouched.
+        if npc
+            && !npc_rescue_pool.is_empty()
+            && self.locked.is_none()
+            && only_track.is_none()
+            && !enhanced
+        {
+            if !main_view_early {
+                self.diag.npc_rescue_view_conflict += npc_rescue_pool.len() as u64;
+            } else {
+                npc_rescue_pool.sort_by(|left, right| {
+                    right
+                        .votes
+                        .cmp(&left.votes)
+                        .then_with(|| left.track.cmp(&right.track))
+                        .then_with(|| left.position.total_cmp(&right.position))
+                });
+                npc_rescue_pool.dedup_by(|later, earlier| {
+                    later.track == earlier.track
+                        && (later.position - earlier.position).abs() <= 0.08
+                });
+                npc_rescue_pool.truncate(NPC_RESCUE_TOP_K);
+                for rescue in npc_rescue_pool {
+                    if candidates.iter().any(|&(_, track, _, position)| {
+                        track == rescue.track
+                            || (variant_of(&self.library, track)
+                                == variant_of(&self.library, rescue.track)
+                                && (position - rescue.position).abs() <= 0.08)
+                    }) {
+                        continue;
+                    }
+                    if !self.npc_text_agrees(rescue.track)? {
+                        self.diag.npc_reject_text_consensus += 1;
+                        continue;
+                    }
+                    self.diag.npc_rescue_attempted += 1;
+                    let check =
+                        self.npc_reference_check(waveform_samples, rescue.track, rescue.position);
+                    if !check.accepted() {
+                        match check.failure {
+                            Some(NpcReferenceFailure::MissingReference) => {
+                                self.diag.npc_rescue_missing_reference += 1;
+                            }
+                            Some(NpcReferenceFailure::Age) => {
+                                self.diag.npc_rescue_age += 1;
+                            }
+                            _ => {
+                                self.diag.npc_rescue_alignment += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    let mut decoy = false;
+                    for &(other, _) in &npc_decoys {
+                        if other == rescue.track
+                            || variant_of(&self.library, other)
+                                == variant_of(&self.library, rescue.track)
+                        {
+                            continue;
+                        }
+                        if self
+                            .npc_reference_check(waveform_samples, other, rescue.position)
+                            .accepted()
+                        {
+                            decoy = true;
+                            break;
+                        }
+                    }
+                    if decoy {
+                        self.diag.npc_rescue_decoy += 1;
+                        continue;
+                    }
+                    self.diag.npc_rescue_accepted += 1;
+                    npc_rescue_accepted_tracks.insert(rescue.track);
+                    self.diag.npc_rescue_sample = Some(format!(
+                        "track {} accepted pos {:.3} hashes {} age {:.2} observed {:.3}",
+                        rescue.track, rescue.position, check.hashes, check.age, check.observed
+                    ));
+                    let shift = ((rescue.position - duration) / frame).round() as i64;
+                    candidates.push((rescue.votes, rescue.track, shift, rescue.position));
+                    candidates.sort_unstable_by_key(|&(votes, track, shift, _)| {
+                        (std::cmp::Reverse(votes), track, shift)
+                    });
+                    candidates.truncate(limit);
+                    break;
+                }
+            }
         }
         // 会话层的提名不进候选集：它来自另一套指纹（流式前端），票数口径与
         // 这里的整窗重算不同，混在一起比票会互相污染；它是线索，由各频道
@@ -6551,7 +7472,9 @@ impl Radio {
             // 上游 `conversation.py:241`：起始强确认还要求冠军票数压过亚军两倍，
             // 少一道反误锁的约束。只加这一条拒绝条件，不动已调好的其它门槛。
             && votes >= runner_up.max(1).saturating_mul(2);
+        let rescue_hit = npc && npc_rescue_accepted_tracks.contains(&track);
         if !startup_strong_hit
+            && !rescue_hit
             && (votes < floor_votes || (votes as f64) < config.margin * runner_up as f64)
         {
             if !matches!(
@@ -6631,7 +7554,7 @@ impl Radio {
                 position
             },
             observed_at: time,
-            waveform: startup_strong_hit,
+            waveform: startup_strong_hit || rescue_hit,
             alternate: false,
             continuation: false,
         }))
@@ -6728,11 +7651,19 @@ impl Radio {
         if let Some(caption) = bridge_caption {
             if self.hides_media() {
                 self.diag.display_suppressed += 1;
+                if self.channel == Channel::Npc {
+                    self.diag.npc_display_suppressed += 1;
+                }
+                self.npc_displaying = false;
                 return None;
             }
             if !self.bridge_shown {
                 self.bridge_shown = true;
                 self.diag.npc_predicted_shown += 1;
+            }
+            if self.channel == Channel::Npc && !self.npc_displaying {
+                self.npc_displaying = true;
+                self.diag.npc_displayed += 1;
             }
             return Some(caption);
         }
@@ -6743,7 +7674,12 @@ impl Radio {
         {
             self.bridge = None;
         }
-        let locked = self.locked?;
+        let Some(locked) = self.locked else {
+            if self.channel == Channel::Npc {
+                self.npc_displaying = false;
+            }
+            return None;
+        };
         let position = caption_position(locked.position_at(time), self.last_caption_position);
         self.last_caption_position = Some(position);
         let target = position + lead;
@@ -6761,9 +7697,21 @@ impl Radio {
                 // 已经超限时，句尾还没读完也不能把这句留在屏幕上。
                 if self.hides_media() {
                     self.diag.display_suppressed += 1;
+                    if self.channel == Channel::Npc {
+                        self.diag.npc_display_suppressed += 1;
+                        self.npc_displaying = false;
+                    }
                     return None;
                 }
+                if self.channel == Channel::Npc && !self.npc_displaying {
+                    self.npc_displaying = true;
+                    self.diag.npc_displayed += 1;
+                }
                 return Some(held.clone());
+            }
+            if self.channel == Channel::Npc {
+                self.diag.npc_expired += 1;
+                self.npc_displaying = false;
             }
             self.locked = None;
             self.shown = None;
@@ -6791,8 +7739,16 @@ impl Radio {
         }
         if self.hides_media() {
             self.diag.display_suppressed += 1;
+            if self.channel == Channel::Npc {
+                self.diag.npc_display_suppressed += 1;
+                self.npc_displaying = false;
+            }
             None
         } else {
+            if self.channel == Channel::Npc && self.shown.is_some() && !self.npc_displaying {
+                self.npc_displaying = true;
+                self.diag.npc_displayed += 1;
+            }
             self.shown.clone()
         }
     }
@@ -6869,6 +7825,7 @@ impl Radio {
         self.startup_probe = false;
         self.npc_challenge_at = None;
         self.npc_challenge_window = None;
+        self.npc_displaying = false;
         self.bridge_shown = false;
         self.residual_at = None;
         self.residual_epoch = self.residual_epoch.wrapping_add(1);
@@ -6891,7 +7848,7 @@ impl Radio {
         self.bridge_plan = None;
         self.partner = None;
         self.partner_cached = None;
-        self.lane_proposal = None;
+        self.lane_proposals.clear();
         self.media_gate.reset();
         self.media_pairs.clear();
         self.media_queried = 0;
@@ -9423,17 +10380,17 @@ mod police_candidates {
             .expect("stages");
         assert!(radio.partner.is_none(), "提议要等主路确认");
         assert!(radio.partner_cached.is_none());
-        assert!(radio.lane_proposal.is_some());
+        assert!(!radio.lane_proposals.is_empty());
         // 同一窗里再提一个：第一个胜出。
         radio
             .check_partner_confirmed(&samples, lane(0), lane(1), true)
             .expect("ignored");
-        let staged = radio.lane_proposal.as_ref().expect("still staged");
+        let staged = radio.lane_proposals.first().expect("still staged");
         assert!(!staged.residual, "后来的提名不该覆盖第一个");
         // 主路这一窗确认落位：没有波形库时联合拟合过不了，提议丢掉，车道不变。
         radio.commit_lane(10.0, lane(0)).expect("commits");
         assert!(radio.partner.is_none());
-        assert!(radio.lane_proposal.is_none());
+        assert!(radio.lane_proposals.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9795,6 +10752,157 @@ mod audio_segment {
         assert!(switch_needs_distinct_evidence(Channel::Npc));
         assert!(!switch_needs_distinct_evidence(Channel::Police));
     }
+
+    fn lane_match(track: i64, position: f64, observed_at: f64) -> Match {
+        Match {
+            track,
+            position,
+            observed_at,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        }
+    }
+
+    /// B01/B02: rescue is gated narrowly to candidates rejected only by a
+    /// shallow pre-gate while real fresh evidence already exists.
+    #[test]
+    fn npc_rescue_gating_keeps_its_scope_narrow() {
+        let shallow = NpcQuality {
+            hashes: 6,
+            ends: 3,
+            coverage: 0.05,
+            span: 0.05,
+            age: 0.05,
+        };
+        assert!(!shallow.accepted());
+        assert!(npc_rescue_eligible(shallow, 1, 4, 4));
+        assert!(!npc_rescue_eligible(shallow, 0, 4, 4), "no fresh evidence");
+        assert!(!npc_rescue_eligible(shallow, 2, 3, 4), "below vote floor");
+        assert!(!npc_rescue_eligible(
+            NpcQuality {
+                hashes: 5,
+                ..shallow
+            },
+            2,
+            8,
+            4
+        ));
+        assert!(!npc_rescue_eligible(
+            NpcQuality { ends: 2, ..shallow },
+            2,
+            8,
+            4
+        ));
+        assert!(!npc_rescue_eligible(
+            NpcQuality {
+                age: 0.21,
+                ..shallow
+            },
+            2,
+            8,
+            4
+        ));
+        let accepted = NpcQuality {
+            coverage: 0.5,
+            span: 0.5,
+            ..shallow
+        };
+        assert!(accepted.accepted());
+        assert!(!npc_rescue_eligible(accepted, 2, 8, 4));
+    }
+
+    /// B08: duplicate PCM views are not queried/count twice.
+    #[test]
+    fn duplicate_views_are_skipped_and_bounded() {
+        let first = [0.1f32, 0.2, 0.3];
+        let second = [0.4f32, 0.5, 0.6];
+        let views: [&[f32]; 4] = [&first, &first, &second, &second];
+        assert_eq!(distinct_remaining_views(&views, 0, &[]), vec![2]);
+        assert!(distinct_remaining_views(&views, 0, &[2]).is_empty());
+        assert_eq!(distinct_remaining_views(&views, 2, &[]), vec![0]);
+    }
+
+    /// B05: adjacent shifts (±1 frame / ±2 half-hops) merge, distinct hashes
+    /// are counted once, and shifts further apart stay separate clusters.
+    #[test]
+    fn shift_clusters_merge_adjacent_and_dedupe_hashes() {
+        let mut support: HashMap<(i64, i64), ShiftSupport> = HashMap::new();
+        let mut add = |track: i64, shift: i64, hashes: &[u32], ends: &[i64]| {
+            let entry = support.entry((track, shift)).or_default();
+            entry.hashes.extend(hashes.iter().copied());
+            entry.endpoints.extend(ends.iter().copied());
+        };
+        add(1, 2, &[10, 11], &[100]);
+        add(1, 4, &[11, 12, 13], &[100, 101]);
+        add(1, 7, &[20, 21], &[200]);
+        add(2, -3, &[30, 31, 32], &[300]);
+        let (clusters, merged) = cluster_shift_support(support);
+        assert_eq!(merged, 1);
+        assert_eq!(clusters.len(), 3);
+        let track_one: Vec<_> = clusters.iter().filter(|c| c.track == 1).collect();
+        assert_eq!(track_one.len(), 2);
+        assert_eq!(track_one[0].hashes.len(), 4, "11 must be counted once");
+        assert_eq!(track_one[0].endpoints.len(), 2);
+        assert_eq!(track_one[0].shift_half, 4, "shift with most votes wins");
+        assert_eq!(track_one[0].best_votes, 3);
+        assert_eq!(track_one[1].shift_half, 7);
+        assert_eq!(track_one[1].hashes.len(), 2);
+    }
+
+    /// B06: a still-valid partner survives a main-lane switch, a third lane
+    /// never evicts it, promotion of the partner drops the duplicate slot, and
+    /// an expired partner is cleared.
+    #[test]
+    fn main_switch_preserves_valid_partner_and_promotes_without_duplicate() {
+        let dir = std::env::temp_dir().join(format!("hearclear-b06-lanes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 4, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        let a = lane_match(0, 0.0, 10.0);
+        let b = lane_match(1, 0.0, 10.0);
+        let c = lane_match(2, 0.0, 10.5);
+        radio.locked = Some(a);
+        assert!(radio.note_lane(b, 10.0));
+        assert!(!radio.note_lane(c, 10.5), "third lane must not evict B");
+        assert_eq!(radio.partner.map(|p| p.track), Some(1));
+        // Main A ends/switches to C at 10.8; B still runs until 13.0.
+        radio.locked = Some(c);
+        radio.reconcile_partner_on_main_lock(10.8, c);
+        assert_eq!(radio.partner.map(|p| p.track), Some(1));
+        // Maintain B on its own lane after the switch.
+        assert!(radio.note_lane(lane_match(1, 0.8, 10.8), 10.8));
+        // New main is actually B: promote, no duplicate lane remains.
+        radio.locked = Some(lane_match(1, 0.9, 10.9));
+        radio.reconcile_partner_on_main_lock(10.9, lane_match(1, 0.9, 10.9));
+        assert!(radio.partner.is_none());
+        // Partner copy of the main line is rejected as duplicate.
+        assert!(!radio.note_lane(lane_match(1, 0.9, 10.9), 10.9));
+        // Re-establish B as partner then let it expire past its lane end.
+        radio.locked = Some(c);
+        assert!(radio.note_lane(b, 10.0));
+        radio.reconcile_partner_on_main_lock(13.5, a);
+        assert!(radio.partner.is_none(), "expired partner is cleared");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B04/B06: a lone main line + noise never yields a partner.
+    #[test]
+    fn single_lane_and_noise_never_create_a_partner() {
+        let dir = std::env::temp_dir().join(format!("hearclear-b07-noise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 2.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        let main = lane_match(0, 0.0, 1.0);
+        radio.locked = Some(main);
+        radio.partner = None;
+        let noise: Vec<f32> = (0..11025)
+            .map(|i| ((i as f32 * 12.9898).sin() * 43758.5453).fract() * 0.1)
+            .collect();
+        radio.residual_partner(&noise, 3.0, main).unwrap();
+        assert!(radio.partner.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A05：残差 nomination 的后台有界任务。
@@ -9822,7 +10930,7 @@ mod residual_worker {
             main_position: 0.0,
             main_variant: 0,
             main_id: "0".into(),
-            samples: vec![0.0; 512],
+            samples: Arc::from(vec![0.0f32; 512]),
             reference: Arc::from(vec![0.0f32; 512]),
             query_first: 0,
             length: 512,
@@ -9830,6 +10938,7 @@ mod residual_worker {
             density: 0.5,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
             priority: 1,
+            submitted_at: std::time::Instant::now(),
         }
     }
 
@@ -9845,9 +10954,23 @@ mod residual_worker {
             capture_end: 1.0,
             priority: 1,
             candidate,
+            nominations: candidate.into_iter().collect(),
             reason: "votes",
             hashes: 0,
             micros: 0,
+            main_variant: 0,
+            main_id: "0".into(),
+            corr: 0.0,
+            gain: 0.0,
+            energy_ratio: 0.0,
+            max_votes: 0,
+            top_track: 0,
+            top_position: 0.0,
+            offset_clusters: 0,
+            same_variant_filtered: 0,
+            shift_merged: 0,
+            queue_wait_micros: 0,
+            finished_at: std::time::Instant::now(),
         }
     }
 
@@ -9994,6 +11117,100 @@ mod residual_worker {
         let music = Radio::open_channel(&music_dir, "zh-Hans", Channel::Music).expect("opens");
         assert!(music.residual.is_none(), "其它频道不起残差后台线程");
         let _ = std::fs::remove_dir_all(&music_dir);
+    }
+
+    /// B07: an outcome produced for another view is retained pending, not
+    /// consumed against the current view; it is taken once the view matches.
+    #[test]
+    fn a_residual_outcome_is_bound_to_its_original_view() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-residual-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Music, 2, 2.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Music).expect("opens");
+        let mailbox = Arc::new(ResidualMailbox::new());
+        radio.residual = Some(ResidualWorker {
+            mailbox: Arc::clone(&mailbox),
+            thread: None,
+        });
+        radio.residual_epoch = 0;
+        radio.window_id = 1;
+        radio.residual_window = Some(1);
+        radio.view_probe = 0;
+        let main = Match {
+            track: 0,
+            position: 0.0,
+            observed_at: 1.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let mut pending = outcome(0, 1, None);
+        pending.view = 1;
+        pending.main_id = radio.library.tracks[&0].id.clone();
+        pending.main_variant = variant_of(&radio.library, 0);
+        pending.time = 1.0;
+        mailbox.publish(pending);
+        radio.take_residual(&[0.0; 16], 1.0, main).unwrap();
+        assert_eq!(radio.diag.residual_view_rejected, 1);
+        assert_eq!(radio.diag.residual_pending_kept, 1);
+        assert_eq!(
+            mailbox.pending_view(),
+            Some(1),
+            "wrong-view result stays pending"
+        );
+        radio.view_probe = 1;
+        radio.take_residual(&[0.0; 16], 1.0, main).unwrap();
+        assert_eq!(mailbox.pending_view(), None, "matching view consumes it");
+    }
+
+    /// B07: negative or out-of-range ages are rejected, never used to advance
+    /// the main position.
+    #[test]
+    fn a_residual_outcome_rejects_negative_and_out_of_range_age() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-residual-age-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Music, 2, 2.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Music).expect("opens");
+        let mailbox = Arc::new(ResidualMailbox::new());
+        radio.residual = Some(ResidualWorker {
+            mailbox: Arc::clone(&mailbox),
+            thread: None,
+        });
+        radio.residual_epoch = 0;
+        radio.window_id = 1;
+        radio.residual_window = Some(1);
+        radio.view_probe = 0;
+        let main = Match {
+            track: 0,
+            position: 0.0,
+            observed_at: 1.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let main_id = radio.library.tracks[&0].id.clone();
+        let main_variant = variant_of(&radio.library, 0);
+        let make = |main_position: f64, time: f64| {
+            let mut out = outcome(0, 1, None);
+            out.view = 0;
+            out.time = time;
+            out.main_position = main_position;
+            out.main_id = main_id.clone();
+            out.main_variant = main_variant;
+            out
+        };
+        // Negative age: outcome from the future relative to now.
+        mailbox.publish(make(0.0, 1.5));
+        radio.take_residual(&[0.0; 16], 1.0, main).unwrap();
+        assert_eq!(radio.diag.residual_age_rejected, 1);
+        assert_eq!(mailbox.pending_view(), None);
+        // Out of range: aligned position way past the recording duration.
+        mailbox.publish(make(50.0, 1.0));
+        radio.take_residual(&[0.0; 16], 1.0, main).unwrap();
+        assert_eq!(radio.diag.residual_range_rejected, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

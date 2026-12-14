@@ -87,6 +87,16 @@ unsafe extern "system" fn bootstrap(parameter: *mut c_void) -> u32 {
         };
         let log = directory.join("hearclear.log");
         record(&log, "HearClear DLL attached");
+        record(
+            &log,
+            &format!(
+                "HearClear module {} ({} bytes, modified {}, sha256 {})",
+                path.display(),
+                std::fs::metadata(&path).map(|info| info.len()).unwrap_or(0),
+                modified_time(&path),
+                file_digest(&path),
+            ),
+        );
         match run(directory, &log, module) {
             Ok(()) => 0,
             Err(error) => {
@@ -96,6 +106,24 @@ unsafe extern "system" fn bootstrap(parameter: *mut c_void) -> u32 {
         }
     });
     result.unwrap_or(1)
+}
+
+fn modified_time(path: &Path) -> String {
+    std::fs::metadata(path)
+        .and_then(|info| info.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs().to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn file_digest(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let Ok(bytes) = std::fs::read(path) else {
+        return "unknown".into();
+    };
+    let digest = Sha256::digest(&bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn module_path(module: HMODULE) -> Result<PathBuf> {
@@ -211,6 +239,25 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         }
     }
     let root = settings.resource_root(directory);
+    record(
+        log,
+        &format!(
+            "HearClear {} build {} starting: resource_root={} language={} channels={:?} npc_mode={:?} media_stereo_filter={} police_idle_seconds={} capture_rate={} downmix=channel-masked mid + raw views (one physical stream)",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("HEARCLEAR_BUILD_SHA").unwrap_or("unknown"),
+            root.display(),
+            settings.language,
+            settings.channels,
+            settings.npc_mode,
+            settings.media_stereo_filter,
+            settings.subtitle_styles.police_idle_seconds(),
+            audio::RATE,
+        ),
+    );
+    record(
+        log,
+        "recognition profile: police sequence=enabled residual=enabled; media mix fast path=enabled; reference waveform/spectrum availability is reported by each channel once it opens",
+    );
     let shared = Arc::new(Mutex::new(Hud::default()));
     let controls = Arc::new(LiveControls::new(&settings));
     let mut overlay = overlay::Window::create(module)?;
@@ -374,7 +421,16 @@ impl ChannelWorker<'_> {
                     self.publish(ChannelStatus::Ready, "", &loaded);
                     record(
                         self.log,
-                        &format!("{} resource ready ({})", self.channel.id(), self.language),
+                        &format!(
+                            "{} resource ready (language={}, version={})",
+                            self.channel.id(),
+                            self.language,
+                            if loaded.is_empty() {
+                                "unreported"
+                            } else {
+                                &loaded
+                            },
+                        ),
                     );
                     match_audio(
                         stream,
@@ -425,6 +481,11 @@ fn brief_error(error: &str) -> String {
 }
 
 fn record(path: &Path, message: &str) {
+    // Several workers (capture, each channel, overlay) append to the same file.
+    // Serialize the rotate+append so two diagnostics can never interleave into a
+    // single malformed line.
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     if std::fs::metadata(path).is_ok_and(|info| info.len() > 256 * 1024) {
         if let Ok(bytes) = std::fs::read(path) {
             let tail = bytes.len().saturating_sub(64 * 1024);
@@ -472,8 +533,10 @@ fn capture_audio(
             record(
                 log,
                 &format!(
-                    "WASAPI process loopback ready (PID {pid}, {} Hz, {} ch)",
+                    "WASAPI process loopback ready (PID {pid}, {} Hz, {} ch, mask 0x{:x}, views mid+{} raw)",
                     capture.rate(),
+                    capture.channels(),
+                    capture.channel_mask(),
                     capture.channels(),
                 ),
             );

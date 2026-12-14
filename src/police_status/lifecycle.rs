@@ -449,8 +449,24 @@ pub fn rule(
         },
         "deployment" => deployment_rule(value("stage")),
         "tracker" => match state {
-            "lost" => Rule::aged(15.0, 30.0),
-            "active" => Rule::aged(60.0, 120.0),
+            "lost" => Rule {
+                fresh: 15.0,
+                stale: Some(30.0),
+                historical: None,
+                hide: Some(120.0),
+            },
+            "restored" => Rule {
+                fresh: 15.0,
+                stale: Some(30.0),
+                historical: None,
+                hide: Some(180.0),
+            },
+            "active" => Rule {
+                fresh: 60.0,
+                stale: Some(120.0),
+                historical: None,
+                hide: Some(300.0),
+            },
             _ => Rule::aged(15.0, 30.0),
         },
         // 重大事件提醒只活几秒，由渲染层的一次性动画接管，这里只是兜底。
@@ -511,12 +527,27 @@ fn deployment_rule(stage: &str) -> Rule {
     // 方案 V2 §4.2 的部署阶段表；同一行只有同阶段、同来源、同时间桶才合并。
     match stage {
         "requested" | "plan" => Rule::fading(15.0, 30.0, 30.0),
-        "ordered" | "authorized" => Rule::aged(20.0, 45.0),
-        // 「在途 / 已派」是过程信息，会自然过期。
-        "dispatched" | "en_route" => Rule::aged(30.0, 60.0),
-        "arriving" | "deploying" => Rule::aged(30.0, 60.0),
-        // 「已到场 / 已布好」是支援的终点：写在卡上就一直有效。
-        "on_scene" | "arrived" | "deployed" | "set" | "reported" => Rule::aged(60.0, 120.0),
+        // 命令不等于执行：更早历史化并最终从卡面收起。
+        "ordered" | "authorized" => Rule {
+            fresh: 20.0,
+            stale: Some(45.0),
+            historical: None,
+            hide: Some(180.0),
+        },
+        // 「在途 / 已派 / 正在抵达」是过程信息，历史化后 180 秒收起。
+        "dispatched" | "en_route" | "arriving" | "deploying" => Rule {
+            fresh: 30.0,
+            stale: Some(60.0),
+            historical: None,
+            hide: Some(180.0),
+        },
+        // 「已到场 / 已布好」是支援的终点，仍会老化，300 秒后从卡面收起。
+        "on_scene" | "arrived" | "deployed" | "set" | "reported" => Rule {
+            fresh: 60.0,
+            stale: Some(120.0),
+            historical: None,
+            hide: Some(300.0),
+        },
         "withdrawing" | "returning" => Rule::aged(15.0, 30.0),
         "withdrawn" => Rule::fading(5.0, 10.0, 10.0),
         "unavailable" => Rule::fading(15.0, 30.0, 30.0),
@@ -782,8 +813,8 @@ mod tests {
         assert_eq!(rule("deployment", "", &on_scene).hide, Some(7.0));
         assert_eq!(
             rule("deployment", "", &dispatched).hide,
-            Rule::aged(20.0, 45.0).hide,
-            "another stage keeps the built-in rule"
+            Some(180.0),
+            "another stage keeps the built-in rule (dispatched 30/60/180)"
         );
         set_overrides(r#"{"rules":[]}"#).unwrap();
     }
