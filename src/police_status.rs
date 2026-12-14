@@ -9250,7 +9250,11 @@ mod tests {
             .count();
         assert_eq!(hits, 1, "重大事件在卡上只应出现一次");
         // 事件行仍是最重的确认红：醒目靠颜色和位置，不靠第二个窗口。
-        assert!(has_span(&card, "警员倒地", display_model::Tone::ThreatConfirmed));
+        assert!(has_span(
+            &card,
+            "警员倒地",
+            display_model::Tone::ThreatConfirmed
+        ));
     }
 
     /// §7.5 / E15：目击者的话不能写成「确认持械」——来源比 `certainty` 更硬。

@@ -301,6 +301,10 @@ pub struct Radio {
     partner: Option<Match>,
     /// Cues for the partner line, loaded when it is first adopted.
     partner_cached: Option<Playable>,
+    /// 这一窗里已经通过自己声学门的第二路提名。候选期只写这里，
+    /// 不碰已提交的 `partner`：等主路这一窗确认落位时，`commit_lane` 再和
+    /// 主路一起做联合拟合、车道规则与事实写入；主路没落位就随窗口丢掉。
+    lane_proposal: Option<LaneProposal>,
     /// 电台和音乐：左右声道差过大时只藏字幕，不解开锁定。
     media_gate: crate::media_balance::MediaStereoGate,
     /// 用户关掉过滤时仍继续记账，再次打开沿用刚才的隐藏状态。
@@ -322,6 +326,16 @@ pub struct Radio {
     /// 时打开它：宁可少开两道救援遍，也要让搜索频率跟得上采集。判据（票数门、
     /// 波形复核）不变，变的只是这一窗花多少钱。
     trim: bool,
+}
+
+/// 主路这一窗确认之前，第二路只能先停在这里。
+///
+/// 声学证据（这一窗的样本）留着，提交点要拿它对着最终的主路重做联合拟合；
+/// 车道上已经提交的那张卡在提交前不动。
+struct LaneProposal {
+    partner: Match,
+    samples: Vec<f32>,
+    residual: bool,
 }
 
 /// A catalog-constrained reply played into the gap after a known line ends.
@@ -466,6 +480,13 @@ const NPC_STARTUP_SECONDS: f64 = 0.125;
 const NPC_CHALLENGE_SECONDS: f64 = 2.0;
 /// 警频主路已确认、次路还空着时，两次残差提名尝试之间的最短间隔。
 const RESIDUAL_SECONDS: f64 = 1.0;
+
+/// 这一拍能不能做残差提名：按窗口身份节流。
+///
+/// 同一个时刻（同一窗里的多路视图各调一次）只算一次请求；时钟回跳不算重复。
+fn residual_window_open(last: Option<f64>, time: f64) -> bool {
+    last.is_none_or(|at| time < at || time - at >= RESIDUAL_SECONDS)
+}
 
 /// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」）。
 ///
@@ -1650,6 +1671,7 @@ impl Radio {
             residual_at: None,
             partner: None,
             partner_cached: None,
+            lane_proposal: None,
             media_gate: crate::media_balance::MediaStereoGate::default(),
             media_filter: true,
             npc_mode: NpcMode::default(),
@@ -1893,6 +1915,8 @@ impl Radio {
         // 上一窗的峰不能拿来解释这一窗。查询若没命中，就当这一窗测不出来。
         self.media_pairs.clear();
         self.media_queried = 0;
+        // 第二路提名只属于它被提出的那一窗：主路没能在同一窗落位就丢掉。
+        self.lane_proposal = None;
         // 拷一份，避免后面 `npc_startup_verify(&mut self)` 与这里对库配置的
         // 不可变借用冲突（配置只是小结构，拷一份可以忽略）。
         let config = self.library.config.clone();
@@ -2212,6 +2236,7 @@ impl Radio {
                 if let Some(police) = self.police.as_mut().filter(|_| !matched.continuation) {
                     police.observe(&self.library, matched);
                 }
+                self.commit_lane(time, matched)?;
                 self.observe_media(time, Some(matched), sides, rate);
                 return Ok(());
             }
@@ -2307,7 +2332,7 @@ impl Radio {
                     }
                     police.observe(&self.library, matched);
                 }
-                self.adopt_partner(time);
+                self.commit_lane(time, matched)?;
                 self.observe_media(time, Some(matched), sides, rate);
                 return Ok(());
             }
@@ -2459,9 +2484,9 @@ impl Radio {
     ///   （位置拟合更准），不在屏幕上多开一条。
     /// - 不同录音：只有旧车道已经放到结尾（`end <= 新句首 + 0.02`）才让位；
     ///   旧句还在放就把这次提名丢掉——上游也是直接丢，不排队。
-    fn note_lane(&mut self, candidate: Match, time: f64) {
+    fn note_lane(&mut self, candidate: Match, time: f64) -> bool {
         if self.channel != Channel::Police || POLICE_LANES < 2 {
-            return;
+            return false;
         }
         if let Some(existing) = self.partner {
             if existing.track == candidate.track
@@ -2471,18 +2496,117 @@ impl Radio {
                     self.partner = Some(candidate);
                 }
                 self.adopt_partner(time);
-                return;
+                return self.partner.is_some();
             }
             match self.lane_end(&existing) {
                 Some(end) if end <= candidate.origin() + LANE_FREE_SECONDS => {}
                 // 旧车道还占着屏幕：这次提名丢掉。
-                Some(_) => return,
+                Some(_) => return false,
                 // 不知道旧车道多长（录音已不在库里），让它让位。
                 None => {}
             }
         }
         self.partner = Some(candidate);
         self.adopt_partner(time);
+        self.partner.is_some()
+    }
+
+    /// 登记这一窗的第二路提名。声学门已经过了，但还没和主路一起提交：
+    /// 提交前不碰车道、不写事实。同一窗里第一个提案胜出——后来的视图或
+    /// 残差看到的是同一段声音，不该再改一次结论。
+    fn stage_lane(&mut self, partner: Match, samples: &[f32], residual: bool) {
+        if self.lane_proposal.is_some() {
+            return;
+        }
+        self.lane_proposal = Some(LaneProposal {
+            partner,
+            samples: samples.to_vec(),
+            residual,
+        });
+    }
+
+    /// 主路这一窗确认落位时，把这一窗的第二路提名和主路一起提交。
+    ///
+    /// 联合拟合用的是提交时的主路位置：提案提出时主路可能还是待确认的候选，
+    /// 甚至不是最终落位的那条录音。过不了门就直接丢掉提名，车道不变。
+    fn commit_lane(&mut self, time: f64, main: Match) -> Result<()> {
+        let Some(proposal) = self.lane_proposal.take() else {
+            return Ok(());
+        };
+        let residual = proposal.residual;
+        let reject = |radio: &mut Self| {
+            if residual {
+                radio.diag.residual_rejected += 1;
+            }
+        };
+        if self.channel != Channel::Police
+            || POLICE_LANES < 2
+            || proposal.partner.track == main.track
+        {
+            reject(self);
+            return Ok(());
+        }
+        let Some(main_duration) = self
+            .library
+            .tracks
+            .get(&main.track)
+            .map(|track| track.duration)
+        else {
+            reject(self);
+            return Ok(());
+        };
+        let Some(partner_duration) = self
+            .library
+            .tracks
+            .get(&proposal.partner.track)
+            .map(|track| track.duration)
+        else {
+            reject(self);
+            return Ok(());
+        };
+        let references = self
+            .police
+            .as_mut()
+            .and_then(|police| police.bank.as_mut())
+            .and_then(|bank| {
+                let first = bank.reference(main.track, main_duration).ok().flatten()?;
+                let second = bank
+                    .reference(proposal.partner.track, partner_duration)
+                    .ok()
+                    .flatten()?;
+                Some((first, second))
+            });
+        let Some(references) = references else {
+            reject(self);
+            return Ok(());
+        };
+        let query = police_waveform::filter(&proposal.samples);
+        let joint = police_waveform::two_sources(
+            &query,
+            &references.0,
+            &references.1,
+            main.position_at(time),
+            proposal.partner.position_at(time),
+        );
+        // 上游的双卡不要求两条参考联合拟合：每张卡有自己的 `Engine`，靠自己的
+        // 参考证据成立（`police_sequence.py:399-458`）。只有两条录音属于同一个
+        // 声学组（同一句话的不同变体）时，才必须过联合拟合——否则同一个声音
+        // 会被两张卡各念一遍。
+        let same_group = variant_of(&self.library, main.track)
+            == variant_of(&self.library, proposal.partner.track);
+        if joint || (!same_group && proposal.partner.waveform) {
+            let accepted = self.note_lane(proposal.partner, time);
+            if residual {
+                if accepted {
+                    self.diag.residual_published += 1;
+                } else {
+                    self.diag.residual_rejected += 1;
+                }
+            }
+        } else {
+            reject(self);
+        }
+        Ok(())
     }
 
     fn adopt_partner(&mut self, time: f64) {
@@ -3400,6 +3524,7 @@ impl Radio {
         self.quiet_since = None;
         self.partner = None;
         self.partner_cached = None;
+        self.lane_proposal = None;
         self.runner_up = None;
         self.bridge = None;
         self.bridged = false;
@@ -3630,8 +3755,7 @@ impl Radio {
                             None => self.landmark_only(lane, time),
                         };
                     if let Some(partner) = confirmed.filter(|partner| partner.track != main.track) {
-                        self.check_partner_confirmed(samples, time, main, partner)?;
-                        self.adopt_partner(time);
+                        self.check_partner_confirmed(samples, main, partner, false)?;
                     }
                 }
                 return finish(self, Heard::Found(Some(main)));
@@ -3703,7 +3827,6 @@ impl Radio {
                 Verification::Use => {
                     if let (Some(main), Some(partner)) = (directed, polled.partner) {
                         self.check_partner(samples, time, main, partner)?;
-                        self.adopt_partner(time);
                     }
                     return finish(self, Heard::Found(directed));
                 }
@@ -3816,7 +3939,6 @@ impl Radio {
         main: Match,
         seed: Match,
     ) -> Result<()> {
-        self.partner = None;
         if self.channel != Channel::Police
             || main.track == seed.track
             || self.library.config.rate as usize != police_waveform::RATE
@@ -3826,68 +3948,25 @@ impl Radio {
         let Some(partner) = self.directed(samples, time, seed, PoliceStandard::Base)? else {
             return Ok(());
         };
-        self.check_partner_confirmed(samples, time, main, partner)
+        self.check_partner_confirmed(samples, main, partner, false)
     }
 
-    /// 已经自己过了声学门的第二路，只需和主路联合验证再决定收不收。
+    /// 已经自己过了声学门的第二路：只登记为这一窗的提名。
+    ///
+    /// 候选期不动已提交的车道，也不写事实——主路这一窗未必落位，甚至未必是
+    /// 这一条录音。联合拟合、车道规则与事实写入都留给 `commit_lane`，
+    /// 和主路的确认一起提交。
     fn check_partner_confirmed(
         &mut self,
         samples: &[f32],
-        time: f64,
         main: Match,
         partner: Match,
+        residual: bool,
     ) -> Result<()> {
         if partner.track == main.track {
             return Ok(());
         }
-        let Some(main_duration) = self
-            .library
-            .tracks
-            .get(&main.track)
-            .map(|track| track.duration)
-        else {
-            return Ok(());
-        };
-        let Some(partner_duration) = self
-            .library
-            .tracks
-            .get(&partner.track)
-            .map(|track| track.duration)
-        else {
-            return Ok(());
-        };
-        let references = {
-            let Some(police) = self.police.as_mut() else {
-                return Ok(());
-            };
-            let Some(bank) = police.bank.as_mut() else {
-                return Ok(());
-            };
-            let (Ok(Some(first)), Ok(Some(second))) = (
-                bank.reference(main.track, main_duration),
-                bank.reference(partner.track, partner_duration),
-            ) else {
-                return Ok(());
-            };
-            (first, second)
-        };
-        let query = police_waveform::filter(samples);
-        let joint = police_waveform::two_sources(
-            &query,
-            &references.0,
-            &references.1,
-            main.position_at(time),
-            partner.position_at(time),
-        );
-        // 上游的双卡不要求两条参考联合拟合：每张卡有自己的 `Engine`，靠自己的
-        // 参考证据成立（`police_sequence.py:399-458`）。只有两条录音属于同一个
-        // 声学组（同一句话的不同变体）时，才必须过联合拟合——否则同一个声音
-        // 会被两张卡各念一遍。
-        let same_group =
-            variant_of(&self.library, main.track) == variant_of(&self.library, partner.track);
-        if joint || (!same_group && partner.waveform) {
-            self.note_lane(partner, time);
-        }
+        self.stage_lane(partner, samples, residual);
         Ok(())
     }
 
@@ -3896,6 +3975,7 @@ impl Radio {
     fn residual_partner(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
         if self.channel != Channel::Police
             || self.partner.is_some()
+            || self.lane_proposal.is_some()
             || self.library.config.rate as usize != police_waveform::RATE
             || !self
                 .police
@@ -3904,10 +3984,7 @@ impl Radio {
         {
             return Ok(());
         }
-        if self
-            .residual_at
-            .is_some_and(|at| time > at && time - at < RESIDUAL_SECONDS)
-        {
+        if !residual_window_open(self.residual_at, time) {
             return Ok(());
         }
         self.residual_at = Some(time);
@@ -3930,13 +4007,7 @@ impl Radio {
             return Ok(());
         }
         self.diag.residual_verified += 1;
-        self.check_partner_confirmed(samples, time, main, partner)?;
-        if self.partner.is_some() {
-            self.diag.residual_published += 1;
-            self.adopt_partner(time);
-        } else {
-            self.diag.residual_rejected += 1;
-        }
+        self.check_partner_confirmed(samples, main, partner, true)?;
         Ok(())
     }
 
@@ -6073,6 +6144,7 @@ impl Radio {
         self.bridge_plan = None;
         self.partner = None;
         self.partner_cached = None;
+        self.lane_proposal = None;
         self.media_gate.reset();
         self.media_pairs.clear();
         self.media_queried = 0;
@@ -8430,6 +8502,84 @@ mod police_candidates {
         // 过结尾：车道自己让位。
         assert!(radio.partner_caption(13.2, 0.0).is_none());
         assert!(radio.partner.is_none());
+    }
+
+    /// 候选期的第二路只停在提名里：不碰已提交车道，也不写第二张卡。
+    /// 主路这一窗能确认落位时再一起提交；过不了联合拟合就随窗口丢掉。
+    #[test]
+    fn a_partner_proposal_waits_for_the_main_route() {
+        let dir = std::env::temp_dir().join(format!("hearclear-lane-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        let samples = vec![0.01f32; 1600];
+        let lane = |track: i64| Match {
+            track,
+            position: 0.0,
+            observed_at: 10.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        radio
+            .check_partner_confirmed(&samples, lane(0), lane(1), false)
+            .expect("stages");
+        assert!(radio.partner.is_none(), "提议要等主路确认");
+        assert!(radio.partner_cached.is_none());
+        assert!(radio.lane_proposal.is_some());
+        // 同一窗里再提一个：第一个胜出。
+        radio
+            .check_partner_confirmed(&samples, lane(0), lane(1), true)
+            .expect("ignored");
+        let staged = radio.lane_proposal.as_ref().expect("still staged");
+        assert!(!staged.residual, "后来的提名不该覆盖第一个");
+        // 主路这一窗确认落位：没有波形库时联合拟合过不了，提议丢掉，车道不变。
+        radio.commit_lane(10.0, lane(0)).expect("commits");
+        assert!(radio.partner.is_none());
+        assert!(radio.lane_proposal.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 候选期一窗没认出来，已经提交的第二张卡不该被顺手清掉。
+    #[test]
+    fn a_failed_candidate_does_not_drop_the_committed_partner() {
+        let dir = std::env::temp_dir().join(format!("hearclear-lane-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        let lane = |track: i64, observed_at: f64| Match {
+            track,
+            position: 0.0,
+            observed_at,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        radio.note_lane(lane(1, 10.0), 10.0);
+        assert_eq!(radio.partner.map(|partner| partner.track), Some(1));
+        let samples = vec![0.01f32; 1600];
+        radio
+            .check_partner(&samples, 10.4, lane(0, 10.4), lane(1, 10.0))
+            .expect("checks");
+        assert_eq!(
+            radio.partner.map(|partner| partner.track),
+            Some(1),
+            "候选没认出来不该清掉已提交的第二张卡"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 残差提名按窗口身份节流：同一时刻（同一窗里的多路视图）只算一次请求。
+    #[test]
+    fn a_residual_request_in_the_same_window_is_not_asked_again() {
+        assert!(residual_window_open(None, 10.0));
+        assert!(residual_window_open(Some(10.0), 11.0));
+        assert!(residual_window_open(Some(10.0), 9.0), "时钟回跳不算重复");
+        assert!(
+            !residual_window_open(Some(10.0), 10.0),
+            "同一窗的 time == at 必须挡住"
+        );
+        assert!(!residual_window_open(Some(10.0), 10.5));
     }
 }
 
