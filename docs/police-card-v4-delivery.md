@@ -194,7 +194,9 @@ src/plugin/mod.rs（card_at = now + 100ms）
 | run | head | 结论 |
 | --- | --- | --- |
 | 49233229948 | `b147621`（批次 4 代码） | success：492 lib 测试 + 10 bin 测试，0 warning |
-| 49234044480 | `763df61`（批次 4 文档与版本号） | 见 `docs/releases/v2.15.0.md` |
+| 49234044480 | `763df61`（批次 4 文档与版本号） | success：492 lib + 10 bin，0 warning |
+| 49235041084 | `1a116fd`（批次 5 回归与交付） | success：492 lib + 10 bin，0 warning |
+| 49235749010 | tag `v2.15.0`（发布） | success：资产 `HearClear-v2.15.0-windows-x64.zip` 31 130 672 字节，sha256 `c7059ba5baab4a06c558146fe5e1f0a72c9b3264374b30cc043d7aa9b05e40dd` |
 | 49229918771 | 批次 3（v2.14.0） | success：483 lib + 10 bin，0 warning |
 
 **未验证（明确说明）**
