@@ -270,7 +270,7 @@ pub struct Radio {
     session_hits: Vec<SessionHit>,
     /// 已经用过的流式证据身份 `(track, latest_end)`：同一份证据不能被当成
     /// 两次连续的新确认。新声学段开始时清空。
-    session_evidence: HashSet<(i64, i64)>,
+    session_evidence: SessionEvidence,
     discovery: Option<Discovery>,
     /// 搜索线程从任务里带回来的「当时锁着谁」（播放线程恒为 None）。
     scene: Option<Match>,
@@ -292,6 +292,10 @@ pub struct Radio {
     startup_probe: bool,
     /// 上一次对锁定中的路人做新说话人挑战的时刻。
     npc_challenge_at: Option<f64>,
+    /// A06：上一次 NPC 挑战所在的窗口身份（同窗去重）。
+    npc_challenge_window: Option<u64>,
+    /// A06：这一条 predicted bridge 是否已经计过一次「预测显示」。
+    bridge_shown: bool,
     /// 上一次在警频主路确认后做残差提名（第二人）的时刻。
     residual_at: Option<f64>,
     /// 残差后台线程（仅警频）：主线程只把有界快照交出去，不等它算完。
@@ -488,6 +492,12 @@ const POLICE_PENDING_SECONDS: f64 = 0.75;
 const NPC_STARTUP_SECONDS: f64 = 0.125;
 /// 路人锁定期间，续跟一直成功时也让整库看一眼有没有新说话人的间隔。
 const NPC_CHALLENGE_SECONDS: f64 = 2.0;
+/// A06：事件触发也不能每窗都跑整库挑战，给一个最小间隔服从预算。
+const NPC_CHALLENGE_MIN_SECONDS: f64 = 0.5;
+/// A06 事件式 NPC 挑战：接近录音自然结束的窗口宽度。
+const NPC_CHALLENGE_END_SECONDS: f64 = 0.8;
+/// A06 事件式 NPC 挑战：新鲜会话候选明显竞争所需的票数。
+const NPC_CHALLENGE_RIVAL_VOTES: usize = 3;
 /// 警频主路已确认、次路还空着时，两次残差提名尝试之间的最短间隔。
 const RESIDUAL_SECONDS: f64 = 1.0;
 
@@ -908,6 +918,14 @@ struct WindowDiagnostics {
     /// 路人发现线程提上来、又被参考峰强确认落地的候选数。整库扫描搬走之后，
     /// 这是「扫描→确认」这条链真的走通的唯一直接证据。
     confirmed: u64,
+    /// A06：NPC 预测的生成 / 上屏 / 被真实音频纠正，以及 NPC 挑战与事件触发数。
+    npc_predicted_generated: u64,
+    npc_predicted_shown: u64,
+    npc_predicted_corrected: u64,
+    npc_challenges: u64,
+    npc_challenge_events: u64,
+    /// 字幕输出被媒体门（左右声道差）抑制的次数（A12 显示抑制统计）。
+    display_suppressed: u64,
     best_votes: usize,
     best_track: i64,
     /// 这一十二秒里票数最高的一条，**不管它够不够准入**。`best_*` 只在候选
@@ -1064,6 +1082,17 @@ impl WindowDiagnostics {
             " {common} weak {} consensus {} witness {} confirmed {}",
             self.weak, self.consensus, self.witness, self.confirmed
         );
+        if channel == Channel::Npc {
+            text.push_str(&format!(
+                " npc predicted gen {} shown {} corrected {} challenge {} event {} display_suppressed {}",
+                self.npc_predicted_generated,
+                self.npc_predicted_shown,
+                self.npc_predicted_corrected,
+                self.npc_challenges,
+                self.npc_challenge_events,
+                self.display_suppressed
+            ));
+        }
         if let Some(sample) = &self.npc_sample {
             text.push_str(&format!(" last npc {sample}"));
         }
@@ -1127,6 +1156,18 @@ impl WindowDiagnostics {
             residual_ref_micros_last: self.residual_ref_micros_last,
             residual_ref_micros_max: self.residual_ref_micros_max,
             view_missing: delta(self.view_missing, previous.view_missing),
+            npc_predicted_generated: delta(
+                self.npc_predicted_generated,
+                previous.npc_predicted_generated,
+            ),
+            npc_predicted_shown: delta(self.npc_predicted_shown, previous.npc_predicted_shown),
+            npc_predicted_corrected: delta(
+                self.npc_predicted_corrected,
+                previous.npc_predicted_corrected,
+            ),
+            npc_challenges: delta(self.npc_challenges, previous.npc_challenges),
+            npc_challenge_events: delta(self.npc_challenge_events, previous.npc_challenge_events),
+            display_suppressed: delta(self.display_suppressed, previous.display_suppressed),
             top_track: self.top_track,
             sample: self.sample.clone(),
             probe_micros_last: self.probe_micros_last,
@@ -1197,6 +1238,12 @@ impl WindowDiagnostics {
             self.residual_ref_micros_last = other.residual_ref_micros_last;
         }
         self.view_missing += other.view_missing;
+        self.npc_predicted_generated += other.npc_predicted_generated;
+        self.npc_predicted_shown += other.npc_predicted_shown;
+        self.npc_predicted_corrected += other.npc_predicted_corrected;
+        self.npc_challenges += other.npc_challenges;
+        self.npc_challenge_events += other.npc_challenge_events;
+        self.display_suppressed += other.display_suppressed;
         if other.top_votes > self.top_votes {
             self.top_votes = other.top_votes;
             self.top_track = other.top_track;
@@ -1755,7 +1802,7 @@ impl Radio {
             session_lookups: 0,
             session_rows: 0,
             session_hits: Vec::new(),
-            session_evidence: HashSet::new(),
+            session_evidence: SessionEvidence::default(),
             discovery,
             scene: None,
             job_scope: None,
@@ -1767,6 +1814,8 @@ impl Radio {
             last_runner_up_votes: 0,
             startup_probe: false,
             npc_challenge_at: None,
+            npc_challenge_window: None,
+            bridge_shown: false,
             residual_at: None,
             residual,
             residual_epoch: 0,
@@ -2013,6 +2062,8 @@ impl Radio {
             duration: plan.duration.max(0.8),
         });
         self.bridged = true;
+        self.bridge_shown = false;
+        self.diag.npc_predicted_generated += 1;
         Ok(())
     }
 
@@ -2136,6 +2187,12 @@ impl Radio {
                 Heard::Found(matched) => matched,
             }
         };
+        // A06：预测已经上屏后，这一窗又拿到了真实声学命中，就是「预测被真实音频
+        // 纠正」的一次记录（不计为独立声学证据：它走正常的 matched 路径）。
+        if self.bridge_shown && matched.is_some() {
+            self.diag.npc_predicted_corrected += 1;
+            self.bridge_shown = false;
+        }
         let primary = ViewHit::from_view(
             input_index,
             matched,
@@ -2647,16 +2704,17 @@ impl Radio {
             return Ok(());
         };
         let residual = proposal.residual;
-        let reject = |radio: &mut Self| {
+        let reject = |radio: &mut Self, reason: &str| {
             if residual {
                 radio.diag.residual_rejected += 1;
+                radio.diag.residual_sample = Some(format!("commit {reason}"));
             }
         };
         if self.channel != Channel::Police
             || POLICE_LANES < 2
             || proposal.partner.track == main.track
         {
-            reject(self);
+            reject(self, "lane");
             return Ok(());
         }
         let Some(main_duration) = self
@@ -2665,7 +2723,7 @@ impl Radio {
             .get(&main.track)
             .map(|track| track.duration)
         else {
-            reject(self);
+            reject(self, "main_duration");
             return Ok(());
         };
         let Some(partner_duration) = self
@@ -2674,7 +2732,7 @@ impl Radio {
             .get(&proposal.partner.track)
             .map(|track| track.duration)
         else {
-            reject(self);
+            reject(self, "partner_duration");
             return Ok(());
         };
         let references = self
@@ -2690,7 +2748,7 @@ impl Radio {
                 Some((first, second))
             });
         let Some(references) = references else {
-            reject(self);
+            reject(self, "no_reference");
             return Ok(());
         };
         let query = police_waveform::filter(&proposal.samples);
@@ -2714,10 +2772,11 @@ impl Radio {
                     self.diag.residual_published += 1;
                 } else {
                     self.diag.residual_rejected += 1;
+                    self.diag.residual_sample = Some("commit lane busy".into());
                 }
             }
         } else {
-            reject(self);
+            reject(self, "fit");
         }
         Ok(())
     }
@@ -4055,7 +4114,7 @@ impl Radio {
                 // 旧说话人一直对得上时也不能永远只听他的：低频让整库看一眼有没有
                 // 人接话。每个 125 ms 窗口都查整库太贵，所以先让 `masked` 通过，
                 // 隔一段时间才真的挑战一次；挑战落空就照旧续跟。
-                if !self.npc_challenge_due(time) {
+                if !self.npc_challenge_due(samples, time) {
                     return Ok(Heard::Found(Some(continued)));
                 }
                 if let Some(challenger) = self.npc_challenge(samples, time)? {
@@ -4086,6 +4145,14 @@ impl Radio {
             }
         }
         let found = self.discover(samples, time)?;
+        // A06：Completion 的同步 discover 路径也要过同一道参考峰准入。以前只有
+        // Precision 的发现线程提案会过 `npc_confirm`，两种模式的真实语言声学
+        // 准入不一致（这一支直接返回 discover 的原始候选）。
+        let found = if self.channel == Channel::Npc && self.locked.is_none() {
+            found.and_then(|seed| self.npc_admit(seed, samples, time))
+        } else {
+            found
+        };
         if found.is_none() {
             if let Some(continued) = self.masked(samples, time)? {
                 return Ok(Heard::Found(Some(continued)));
@@ -4260,10 +4327,7 @@ impl Radio {
             // 流式提名只是线索：锁定前要独立全库见证，且不许 session_hits 反向
             // 缩小查询范围。见证跑完把提名放回去，后续轮次照常用。
             let witness = if directed.is_some() {
-                let saved = std::mem::take(&mut self.session_hits);
-                let found = self.discover(samples, time);
-                self.session_hits = saved;
-                found?
+                self.independent_witness(samples, time)?
             } else {
                 None
             };
@@ -4858,11 +4922,21 @@ impl Radio {
     /// 强命中，这样被音乐盖住的首次对白也能在一片参考重叠上立住，而不必等
     /// 混音覆盖率达到普通准入的 10%。首次真实句锚定之后立刻不再走这条路。
     fn npc_confirm(&mut self, seed: Match, samples: &[f32], time: f64) -> Option<Match> {
-        if self.channel != Channel::Npc || self.locked.is_some() {
+        if self.locked.is_some() {
+            return None;
+        }
+        self.npc_admit(seed, samples, time)
+    }
+
+    /// A06：NPC 提名的公共准入（参考峰确认）。Precision 的发现线程提案、流式
+    /// 提名路径与 Completion 的同步 `discover` 路径共用这一道门，两种模式对
+    /// 同一段真实语音的声学准入才一致。
+    fn npc_admit(&mut self, seed: Match, samples: &[f32], time: f64) -> Option<Match> {
+        if self.channel != Channel::Npc {
             return None;
         }
         let position = seed.position_at(time);
-        if !self.npc_startup_verify(samples, seed.track, position) {
+        if !self.npc_reference_agrees(samples, seed.track, position) {
             // 提案到了、参考峰对不上：和 `probe_pass` 里那条弱候选门是同一件事，
             // 记在同一个计数上，否则「提案根本没来」和「来了全被这道门拒掉」
             // 在日志里都表现成 `confirmed 0`。
@@ -4877,6 +4951,27 @@ impl Radio {
             waveform: true,
             alternate: false,
             continuation: false,
+        })
+    }
+
+    /// A06：流式提名的独立全库见证。把提名暂时拿开、整库搜一遍、再放回去
+    /// （不许 session_hits 反向缩小查询范围）。`probe_with_discovery` 的流式
+    /// 提名路径与普通路径共用这一个入口。
+    fn independent_witness(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+        let saved = std::mem::take(&mut self.session_hits);
+        let found = self.discover(samples, time);
+        self.session_hits = saved;
+        found
+    }
+
+    /// A06：NPC 提名的作用域（任务候选集，或场景/锁定录音的同场对话集）。
+    /// `probe_pass` 的投票过滤与 `hand_off` 的任务范围都走这一份规则。
+    fn npc_scope_for_nomination(&self) -> Option<Arc<HashSet<i64>>> {
+        self.job_scope.clone().or_else(|| {
+            self.scene
+                .or(self.locked)
+                .and_then(|matched| self.library.npc_scope.get(&matched.track).cloned())
+                .map(Arc::new)
         })
     }
 
@@ -4916,14 +5011,52 @@ impl Radio {
     }
 
     /// 路人锁定期间的低频挑战：整库（或当前对话范围）另一条录音能否通过参考峰复核。
-    fn npc_challenge_due(&mut self, time: f64) -> bool {
-        let due = self
+    fn npc_challenge_due(&mut self, samples: &[f32], time: f64) -> bool {
+        if self.npc_challenge_window == Some(self.window_id) {
+            return false;
+        }
+        let after = self
+            .npc_challenge_at
+            .is_none_or(|at| time - at >= NPC_CHALLENGE_MIN_SECONDS);
+        if !after {
+            return false;
+        }
+        let periodic = self
             .npc_challenge_at
             .is_none_or(|at| time - at >= NPC_CHALLENGE_SECONDS);
-        if due {
-            self.npc_challenge_at = Some(time);
+        let event = self.npc_challenge_event(samples, time);
+        if !periodic && !event {
+            return false;
         }
-        due
+        self.npc_challenge_at = Some(time);
+        self.npc_challenge_window = Some(self.window_id);
+        self.diag.npc_challenges += 1;
+        if event {
+            self.diag.npc_challenge_events += 1;
+        }
+        true
+    }
+
+    /// A06 事件触发：旧锚点覆盖下降、接近录音自然结束、新鲜候选明显竞争。
+    fn npc_challenge_event(&mut self, samples: &[f32], time: f64) -> bool {
+        let Some(locked) = self.locked else {
+            return false;
+        };
+        let position = locked.position_at(time);
+        if let Some(track) = self.library.tracks.get(&locked.track) {
+            if position <= track.duration && track.duration - position <= NPC_CHALLENGE_END_SECONDS
+            {
+                return true;
+            }
+        }
+        if self
+            .session_hits
+            .iter()
+            .any(|hit| hit.track != locked.track && hit.votes >= NPC_CHALLENGE_RIVAL_VOTES)
+        {
+            return true;
+        }
+        !self.npc_reference_agrees(samples, locked.track, position)
     }
 
     fn npc_challenge(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
@@ -5755,12 +5888,7 @@ impl Radio {
         let mut postings = Vec::new();
         let mut upper = HashMap::<(i64, i64), usize>::new();
         let scope = if self.channel == Channel::Npc && only_track.is_none() {
-            self.job_scope.clone().or_else(|| {
-                self.scene
-                    .or(self.locked)
-                    .and_then(|matched| self.library.npc_scope.get(&matched.track).cloned())
-                    .map(Arc::new)
-            })
+            self.npc_scope_for_nomination()
         } else {
             None
         };
@@ -6589,15 +6717,31 @@ impl Radio {
     fn caption(&mut self, time: f64, lead: f64) -> Option<Caption> {
         // A catalog reply plays before the current line's own cues: it starts at
         // the observed onset and ends at its own recorded duration.
-        if let Some(bridge) = &self.bridge {
+        let bridge_caption = self.bridge.as_ref().and_then(|bridge| {
             let position = time - bridge.started_at;
-            if position >= 0.0 && position <= bridge.duration + 1.2 {
-                if let Some(caption) = bridge.caption(position) {
-                    return (!self.hides_media()).then_some(caption);
-                }
-            } else if position > bridge.duration + 1.2 {
-                self.bridge = None;
+            if (0.0..=bridge.duration + 1.2).contains(&position) {
+                bridge.caption(position)
+            } else {
+                None
             }
+        });
+        if let Some(caption) = bridge_caption {
+            if self.hides_media() {
+                self.diag.display_suppressed += 1;
+                return None;
+            }
+            if !self.bridge_shown {
+                self.bridge_shown = true;
+                self.diag.npc_predicted_shown += 1;
+            }
+            return Some(caption);
+        }
+        if self
+            .bridge
+            .as_ref()
+            .is_some_and(|bridge| time - bridge.started_at > bridge.duration + 1.2)
+        {
+            self.bridge = None;
         }
         let locked = self.locked?;
         let position = caption_position(locked.position_at(time), self.last_caption_position);
@@ -6615,7 +6759,11 @@ impl Radio {
             // the time its own cue has left. Only the cue's end stops it.
             if let Some(held) = held_past_expiry(self.shown.as_ref(), target) {
                 // 已经超限时，句尾还没读完也不能把这句留在屏幕上。
-                return (!self.hides_media()).then(|| held.clone());
+                if self.hides_media() {
+                    self.diag.display_suppressed += 1;
+                    return None;
+                }
+                return Some(held.clone());
             }
             self.locked = None;
             self.shown = None;
@@ -6642,6 +6790,7 @@ impl Radio {
             self.shown = None;
         }
         if self.hides_media() {
+            self.diag.display_suppressed += 1;
             None
         } else {
             self.shown.clone()
@@ -6719,6 +6868,8 @@ impl Radio {
     fn reset(&mut self) {
         self.startup_probe = false;
         self.npc_challenge_at = None;
+        self.npc_challenge_window = None;
+        self.bridge_shown = false;
         self.residual_at = None;
         self.residual_epoch = self.residual_epoch.wrapping_add(1);
         self.residual_window = None;
@@ -8085,6 +8236,59 @@ mod tests {
     }
 }
 
+/// A08：会话证据身份集合有界。
+///
+/// 原先是 `HashSet<(track, latest_end)>`，只在 reset 清，60 分钟会不断增长。
+/// 现在按 track 记已消费的最高 `latest_end`（高水位），并限制条目数；满时
+/// 淘汰水位最低的一轨，同时记下 `evicted_floor`——被淘汰的身份仍算「已用过」
+/// （`latest_end <= floor` 不再复消费），新播报的更高帧号照常准入。
+const SESSION_EVIDENCE_CAPACITY: usize = 256;
+
+#[derive(Default)]
+struct SessionEvidence {
+    watermarks: HashMap<i64, i64>,
+    evicted_floor: Option<i64>,
+}
+
+impl SessionEvidence {
+    fn contains(&self, key: &(i64, i64)) -> bool {
+        match self.watermarks.get(&key.0) {
+            Some(&watermark) => key.1 <= watermark,
+            None => self.evicted_floor.is_some_and(|floor| key.1 <= floor),
+        }
+    }
+
+    fn insert(&mut self, key: (i64, i64)) -> bool {
+        if self.contains(&key) {
+            return false;
+        }
+        self.watermarks.insert(key.0, key.1);
+        while self.watermarks.len() > SESSION_EVIDENCE_CAPACITY {
+            let Some((&track, &watermark)) = self.watermarks.iter().min_by_key(|(_, &w)| w) else {
+                break;
+            };
+            self.watermarks.remove(&track);
+            self.evicted_floor = Some(self.evicted_floor.unwrap_or(i64::MIN).max(watermark));
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.watermarks.clear();
+        self.evicted_floor = None;
+    }
+
+    #[allow(dead_code)]
+    fn is_empty(&self) -> bool {
+        self.watermarks.is_empty()
+    }
+
+    #[allow(dead_code)]
+    fn len(&self) -> usize {
+        self.watermarks.len()
+    }
+}
+
 /// 会话层交上来的一个流式提名。
 ///
 /// `latest_end` 是这份证据最新的帧号：同一份证据会在后续窗口被反复算出来，
@@ -8785,6 +8989,40 @@ mod npc_startup {
         // 锚定之后不再走确认：续跟由 `masked` 负责。
         radio.locked = Some(seed);
         assert!(radio.npc_confirm(seed, &noise, 1.0).is_none());
+    }
+
+    /// A06：接近录音自然结束会提前触发一次挑战，同一窗只跑一次，且事件触发
+    /// 也受最小间隔约束（不变成每窗整库扫描）。
+    #[test]
+    fn npc_challenge_fires_near_the_end_and_deduplicates_a_window() {
+        let (dir, mut radio, recordings) = npc_library("npc-challenge-event");
+        let track = track_id(&radio, &recordings[0].audio_id);
+        let duration = radio.library.tracks[&track].duration;
+        radio.locked = Some(Match {
+            track,
+            position: 0.0,
+            observed_at: 0.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        });
+        let samples = vec![0.0f32; 64];
+        let time = duration - 0.7;
+        radio.window_id = 1;
+        assert!(radio.npc_challenge_due(&samples, time));
+        assert_eq!(radio.diag.npc_challenge_events, 1);
+        assert!(!radio.npc_challenge_due(&samples, time));
+        radio.window_id = 2;
+        assert!(
+            !radio.npc_challenge_due(&samples, time + 0.1),
+            "最小间隔内不能重复挑战"
+        );
+        assert!(
+            radio.npc_challenge_due(&samples, time + 0.6),
+            "过了最小间隔，同一事件的下一窗可以再确认"
+        );
+        assert_eq!(radio.diag.npc_challenges, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn npc_library(tag: &str) -> (std::path::PathBuf, Radio, Vec<crate::builder::Recording>) {
@@ -9756,5 +9994,36 @@ mod residual_worker {
         let music = Radio::open_channel(&music_dir, "zh-Hans", Channel::Music).expect("opens");
         assert!(music.residual.is_none(), "其它频道不起残差后台线程");
         let _ = std::fs::remove_dir_all(&music_dir);
+    }
+}
+
+#[cfg(test)]
+mod session_evidence {
+    use super::*;
+
+    /// A08：证据集合有硬容量上限，按 track 高水位去重；被淘汰的身份不能重新
+    /// 当作新证据，新播报的更高帧号照常准入；跨段清空后从头计。
+    #[test]
+    fn evidence_stays_bounded_and_never_reuses_a_consumed_identity() {
+        let mut evidence = SessionEvidence::default();
+        assert!(evidence.insert((0, 2)), "首条证据要用得上");
+        assert!(!evidence.insert((0, 2)), "同一份证据只计一次");
+        assert!(!evidence.insert((0, 1)), "更低的帧号不能当新证据");
+        assert!(evidence.insert((0, 3)), "新播报的更高帧号要准入");
+
+        for track in 1..=(SESSION_EVIDENCE_CAPACITY as i64 + 100) {
+            assert!(evidence.insert((track, 10 + track)));
+        }
+        assert!(
+            evidence.len() <= SESSION_EVIDENCE_CAPACITY,
+            "容量必须有上限：{}",
+            evidence.len()
+        );
+        assert!(!evidence.insert((0, 1)), "淘汰后水位仍防止旧证据复消费");
+        assert!(evidence.insert((0, 10_000)), "新播报不受旧水位误拒");
+
+        evidence.clear();
+        assert!(evidence.is_empty());
+        assert!(evidence.insert((0, 11)), "跨段清空后重新准入");
     }
 }
