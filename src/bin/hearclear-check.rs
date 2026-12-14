@@ -1,5 +1,8 @@
 use hearclear::{
-    benchmark::{score_at, Labels, Outcome, RegionScore},
+    benchmark::{
+        replay::{self, Plan},
+        score_at, Labels, MultiLabels, Outcome, Pace, RegionScore,
+    },
     hud_layout::{HudLayout, Module},
     radio::Radio,
     wav::Wav,
@@ -9,13 +12,16 @@ use serde::Serialize;
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
 fn run() -> Result<()> {
-    let usage = "Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]\n       hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]";
+    let usage = "Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]\n       hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]\n       hearclear-check --score-multi [--pace realtime|offline] [--interval <seconds>] [--single-push] [--speed <x>] <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]";
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--layout") {
         return inspect_layout(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "--score") {
         return score_recording(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "--score-multi") {
+        return score_multi_recording(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "--fixture") {
         return make_fixture(&args[1..]);
@@ -54,6 +60,111 @@ fn run() -> Result<()> {
             last = caption;
         }
     }
+    Ok(())
+}
+
+/// Replay a WAV through the four channels on one clock and score what each
+/// channel reported against labelled instances.
+///
+/// Unlike `--score`, which asks a per-tick question about one region, this
+/// scores a whole session: the same recording can start again later, two
+/// lanes can carry it at once, and a stretch of silence is a label too.
+fn score_multi_recording(args: &[OsString]) -> Result<()> {
+    let usage = "Usage: hearclear-check --score-multi [--pace realtime|offline] [--interval <seconds>] [--single-push] [--speed <x>] <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]";
+    let text = |value: &OsString| -> Result<String> {
+        value
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| usage.into())
+    };
+    let mut pace: Option<Pace> = None;
+    let mut interval: Option<f64> = None;
+    let mut single_push = false;
+    let mut speed = 1.0f64;
+    let mut positional: Vec<&OsString> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let next = || args.get(index + 1);
+        match arg.to_str() {
+            Some("--pace") => {
+                pace = Some(match next().and_then(|value| value.to_str()) {
+                    Some("realtime") | Some("live") => Pace::Realtime,
+                    Some("offline") | Some("fast") => Pace::Offline,
+                    _ => return Err(usage.into()),
+                });
+                index += 2;
+            }
+            Some("--interval") => {
+                interval = Some(
+                    next()
+                        .and_then(|value| value.to_str())
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .filter(|&value| value > 0.0)
+                        .ok_or(usage)?,
+                );
+                index += 2;
+            }
+            Some("--single-push") => {
+                single_push = true;
+                index += 1;
+            }
+            Some("--speed") => {
+                speed = next()
+                    .and_then(|value| value.to_str())
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|&value| value > 0.0)
+                    .ok_or(usage)?;
+                index += 2;
+            }
+            _ => {
+                positional.push(arg);
+                index += 1;
+            }
+        }
+    }
+    if !(3..=4).contains(&positional.len()) {
+        return Err(usage.into());
+    }
+    let root = text(positional[0])?;
+    let wav_path = text(positional[1])?;
+    let labels_path = text(positional[2])?;
+    let language = match positional.get(3) {
+        Some(value) => text(value)?,
+        None => "zh-Hans".into(),
+    };
+    if !matches!(language.as_str(), "zh-Hans" | "zh-Hant") {
+        return Err(usage.into());
+    }
+    let labels = MultiLabels::read(
+        &std::fs::read_to_string(&labels_path)
+            .map_err(|error| format!("{labels_path}: {error}"))?,
+    )
+    .map_err(|error| format!("{labels_path}: {error}"))?;
+
+    let pace = pace.or(labels.pace).unwrap_or_default();
+    let interval = if single_push {
+        None
+    } else {
+        Some(
+            interval
+                .or(labels.interval)
+                .unwrap_or(replay::DEFAULT_INTERVAL),
+        )
+    };
+    let plan = Plan {
+        pace,
+        interval,
+        speed,
+    };
+    let report = replay::replay(
+        Path::new(&root),
+        &language,
+        Path::new(&wav_path),
+        &labels,
+        plan,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

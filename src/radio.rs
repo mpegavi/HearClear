@@ -7785,6 +7785,16 @@ impl Stream {
         Some((track.id.clone(), locked.position_at(now)))
     }
 
+    /// The second police lane and its position, for offline scoring.
+    ///
+    /// Same rule as `locked`: report what the matcher believes, independent of
+    /// whether the line would be drawn on the card.
+    pub fn partner_locked(&self, now: f64) -> Option<(String, f64)> {
+        let partner = self.radio.partner?;
+        let track = self.radio.library.tracks.get(&partner.track)?;
+        Some((track.id.clone(), partner.position_at(now)))
+    }
+
     pub fn caption_with_lead(&mut self, now: f64, lead: f64) -> Option<Caption> {
         self.radio.caption(now, lead)
     }
