@@ -742,37 +742,51 @@ fn every_view_silent(views: &[&[f32]], tail_samples: usize, block: usize, db: f6
     })
 }
 
-/// 一次测出两件事：这一窗算不算静音，以及该用哪个视图去查询。
+/// 这一窗里最响的一路视图——NPC 与警频专用。
 ///
-/// 两个答案出自同一次测量，所以不可能互相矛盾。分开写的话容易出现
-/// 「判定为非静音、却仍拿混音去查」这种组合——正是反相抵消那个问题。
-///
-/// 返回值里第二个是**最响的视图**，可能是左声道、右声道，也可能是混音。
-/// 正常立体声时通常还是混音（它能量最大），只有一侧被压低或两路反相时才会切到单声道。
-fn silence_and_view<'a>(
+/// 左右（或任意两路独立声道）明显不同、含反相时，混音代表不了任何一个干净
+/// 声源，直接从声道里挑最响的；否则连 mid 一起比。返回视图下标与切片。
+fn loudest_view<'a>(views: &[&'a [f32]], tail_samples: usize) -> (usize, &'a [f32]) {
+    let first = if views.len() > 2 && channels_differ(views[1], views[2]) {
+        1
+    } else {
+        0
+    };
+    let mut best = first;
+    for index in first + 1..views.len() {
+        if tail_energy(views[index], tail_samples) > tail_energy(views[best], tail_samples) {
+            best = index;
+        }
+    }
+    (best, views[best])
+}
+
+/// 查询输入按频道分工：广播类（音乐、电台）固定用 `views[0]` 的 mid，
+/// 绝不被最响的原始声道替换；NPC 与警频维持多视图策略，取最响的一路。
+fn query_view<'a>(
+    channel: Channel,
     views: &[&'a [f32]],
     tail_samples: usize,
-    block: usize,
-    db: f64,
-) -> (bool, &'a [f32]) {
-    let quiet = every_view_silent(views, tail_samples, block, db);
-    // 左右（或任意两路独立声道）明显不同、含反相时，混音代表不了任何一个干净
-    // 声源，直接从声道里挑最响的；否则连 mid 一起比。
-    let candidates: &[&'a [f32]] = if views.len() > 2 && channels_differ(views[1], views[2]) {
-        &views[1..]
+) -> (usize, &'a [f32]) {
+    if matches!(channel, Channel::Music | Channel::Radio) {
+        (0, views[0])
     } else {
-        views
-    };
-    let mut channels = candidates.iter().copied();
-    let first = channels.next().unwrap_or(views[0]);
-    let loudest = channels.fold(first, |loudest, view| {
-        if tail_energy(view, tail_samples) > tail_energy(loudest, tail_samples) {
-            view
-        } else {
-            loudest
-        }
-    });
-    (quiet, loudest)
+        loudest_view(views, tail_samples)
+    }
+}
+
+/// 广播类只查 mid；NPC/警频才逐声道查独立视图。
+fn probes_side_views(channel: Channel) -> bool {
+    matches!(channel, Channel::Npc | Channel::Police)
+}
+
+/// 立体声的左右视图。采集只给了 mid（单声道）或布局未知时返回 None：
+/// 那是缺测，不能把同一份 mid 拷成 L/R 后算成「均衡」。
+fn stereo_views<'a>(views: &[&'a [f32]]) -> Option<(&'a [f32], &'a [f32])> {
+    match (views.get(1), views.get(2)) {
+        (Some(left), Some(right)) => Some((*left, *right)),
+        _ => None,
+    }
 }
 
 /// A caption clock that may be pulled back slightly, but not rewound.
@@ -1819,10 +1833,6 @@ impl Radio {
         // 上一窗的峰不能拿来解释这一窗。查询若没命中，就当这一窗测不出来。
         self.media_pairs.clear();
         self.media_queried = 0;
-        let input = views[0];
-        // 单声道时 left/right 退化成 mid；立体声时是 views[1]/[2]。
-        let left = views.get(1).copied().unwrap_or(input);
-        let right = views.get(2).copied().unwrap_or(input);
         // 拷一份，避免后面 `npc_startup_verify(&mut self)` 与这里对库配置的
         // 不可变借用冲突（配置只是小结构，拷一份可以忽略）。
         let config = self.library.config.clone();
@@ -1832,11 +1842,13 @@ impl Radio {
         } else {
             block
         };
-        // 静音判定和「用哪一路去查询」是同一次测量出的两个结果。
-        // 不能用平滑混音判静音：左右两路反相时混音正好抵消成 0，
-        // 而两个声道各自都响得很清楚。返回的 input 是最响的那一路，
-        // 后面的识别全都基于它，而不是原来的混音。
-        let (quiet, input) = silence_and_view(views, tail_samples, block, config.silence_db);
+        // 静音判定覆盖所有视图：左右两路反相时混音正好抵消成 0，
+        // 而两个声道各自都响得很清楚。查询输入按频道分工：广播类固定 mid，
+        // NPC/警频取最响的那一路（见 `query_view`）。
+        let quiet = every_view_silent(views, tail_samples, block, config.silence_db);
+        let (input_index, input) = query_view(self.channel, views, tail_samples);
+        // 单声道没有左右视图：那是缺测，不能拿同一份 mid 当 L/R 去算均衡。
+        let sides = stereo_views(views);
         if quiet {
             let since = *self.quiet_since.get_or_insert(time);
             self.pending = None;
@@ -1869,7 +1881,7 @@ impl Radio {
             } else {
                 self.reset();
             }
-            self.observe_media(time, None, left, right, rate);
+            self.observe_media(time, None, sides, rate);
             return Ok(());
         }
         self.quiet_since = None;
@@ -1926,7 +1938,7 @@ impl Radio {
         } else {
             match self.probe(&samples, time)? {
                 Heard::Hold => {
-                    self.observe_media(time, None, left, right, rate);
+                    self.observe_media(time, None, sides, rate);
                     return Ok(());
                 }
                 Heard::Found(matched) => matched,
@@ -1937,13 +1949,14 @@ impl Radio {
             self.last_votes,
             std::mem::take(&mut self.media_pairs),
             self.media_queried,
-            false,
+            input_index != 0,
         );
-        // 只要还有独立的声道视图（views[1..]）和 mid 不一样，就逐声道各查一遍。
+        // 广播类（音乐、电台）只查 mid；NPC 与警频才逐声道各查一遍。
         // 上游 protocol 2 保留原生多声道、对对话/警频逐视图查询；这里用同一套
         // 逻辑处理任意路数，立体声时就是原来的「mid + 左 + 右」。
-        let has_side =
-            views.len() > 1 && views[1..].iter().any(|view| channels_differ(view, input));
+        let has_side = probes_side_views(self.channel)
+            && views.len() > 1
+            && views[1..].iter().any(|view| channels_differ(view, input));
         let mut matched = if has_side {
             let fingerprint_rate = self.library.config.rate;
             let interval = self.library.config.interval;
@@ -1951,7 +1964,7 @@ impl Radio {
             let min_votes = self.library.config.min_votes;
             let mut hits = vec![primary];
             // `view_of[i]` 记住 `hits[i]` 来自哪一路视图（0 = 混音，其余 = 声道）。
-            let mut view_of = vec![0usize];
+            let mut view_of = vec![input_index];
             let mut seed: Option<Vec<f32>> = None;
             // 上一窗成功命中的那一路独立声道，若还在 1.6×interval 以内，就先只查
             // 它：达到票数门槛就直接沿用，省掉每窗对其它视图的全量重查（上游
@@ -2080,7 +2093,7 @@ impl Radio {
                         ))
             });
         if self.startup_probe && !startup_commit {
-            self.observe_media(time, None, left, right, rate);
+            self.observe_media(time, None, sides, rate);
             return Ok(());
         }
         let config = &self.library.config;
@@ -2105,7 +2118,7 @@ impl Radio {
                     && predicted > duration
                     && (matched.position - predicted).abs() <= config.track_error
                 {
-                    self.observe_media(time, None, left, right, rate);
+                    self.observe_media(time, None, sides, rate);
                     return Ok(());
                 }
             }
@@ -2139,7 +2152,7 @@ impl Radio {
                 if let Some(police) = self.police.as_mut().filter(|_| !matched.continuation) {
                     police.observe(&self.library, matched);
                 }
-                self.observe_media(time, Some(matched), left, right, rate);
+                self.observe_media(time, Some(matched), sides, rate);
                 return Ok(());
             }
             let count = self
@@ -2235,7 +2248,7 @@ impl Radio {
                     police.observe(&self.library, matched);
                 }
                 self.adopt_partner(time);
-                self.observe_media(time, Some(matched), left, right, rate);
+                self.observe_media(time, Some(matched), sides, rate);
                 return Ok(());
             }
             self.pending = Some((matched, count));
@@ -2264,7 +2277,7 @@ impl Radio {
                 .locked
                 .is_some_and(|locked| time - locked.observed_at <= coast);
         // 还没锁定的候选不能当成已经在听的节目。已有的锁定若这一窗没有新观测，只让恢复计时自然过期。
-        self.observe_media(time, None, left, right, rate);
+        self.observe_media(time, None, sides, rate);
         Ok(())
     }
 
@@ -2273,8 +2286,7 @@ impl Radio {
         &mut self,
         time: f64,
         hit: Option<Match>,
-        left: &[f32],
-        right: &[f32],
+        sides: Option<(&[f32], &[f32])>,
         capture_rate: u32,
     ) {
         if !matches!(self.channel, Channel::Radio | Channel::Music) {
@@ -2282,6 +2294,8 @@ impl Radio {
         }
         let fresh = hit.filter(|hit| (hit.observed_at - time).abs() < 1e-3);
         let difference = fresh.and_then(|_| {
+            // 没有左右视图（单声道、布局未知）就是缺测：返回空，不算均衡。
+            let (left, right) = sides?;
             let fingerprint_rate = self.library.config.rate;
             let left = shared_resample(left, capture_rate, fingerprint_rate);
             let right = shared_resample(right, capture_rate, fingerprint_rate);
@@ -3212,11 +3226,17 @@ fn resolve_views(views: &[ViewHit], track_error: f64, margin: f64) -> Option<Vie
     // 我们之前改成「谁票高听谁」，会把「混音里是别的东西、一侧才是警频」救回来，但也
     // 会在两路都强、只是互不相同时锁错。折中：冲突时要求领先方达到 margin 的票数优势，
     // 或有一路已被波形库确认——这才算「明显更强」；否则宁可这一窗不锁，交给下一窗。
-    if let Some(rival) = views.iter().find(|view| {
-        view.matched.is_some()
-            && !std::ptr::eq(*view, best)
-            && views_conflict(&[best.matched, view.matched], track_error)
-    }) {
+    // 冲突的竞争者可能不止一条：只看「第一条」会让结果依赖视图顺序，
+    // 所以取最强的那一条（波形确认优先，其次票数）来判优势。
+    let rival = views
+        .iter()
+        .filter(|view| {
+            view.matched.is_some()
+                && !std::ptr::eq(*view, best)
+                && views_conflict(&[best.matched, view.matched], track_error)
+        })
+        .max_by(|left, right| (left.waveform(), left.votes).cmp(&(right.waveform(), right.votes)));
+    if let Some(rival) = rival {
         let vote_dominant = best.votes as f64 >= margin * rival.votes.max(1) as f64;
         let wave_dominant = best.waveform() && !rival.waveform();
         if !vote_dominant && !wave_dominant {
@@ -6589,13 +6609,18 @@ mod tests {
         // vanish before.
         assert!(every_view_silent(&[&mid], rate, block, -65.0));
 
-        // The decision the caller makes: audible, and queried on a channel that
-        // actually carries the sound rather than on the cancelled mid mix.
-        let (quiet, view) = silence_and_view(&[&mid, &tone, &inverted], rate, block, -65.0);
-        assert!(!quiet, "opposite-phase channels are audible");
+        // 静音判定覆盖所有视图：反相抵消的混音是静音，但两个声道都在响。
+        let views = [&mid[..], &tone[..], &inverted[..]];
+        assert!(!every_view_silent(&views, rate, block, -65.0));
+        // NPC/警频的最响视图选的是声道，不是抵消掉的混音。
+        let (index, view) = loudest_view(&views, rate);
         assert!(
-            view == tone || view == inverted,
+            index >= 1,
             "the query must use a channel, not the cancelled mix"
+        );
+        assert!(
+            view == &tone[..] || view == &inverted[..],
+            "the loudest view is a channel"
         );
         assert!(tail_energy(view, rate) > 1.0);
     }
@@ -6746,6 +6771,108 @@ mod tests {
         )
         .expect("waveform wins");
         assert_eq!(by_wave.matched.unwrap().track, 2);
+    }
+
+    #[test]
+    fn the_strongest_rival_decides_not_the_first_one() {
+        let left = Match {
+            track: 1,
+            position: 1.0,
+            observed_at: 4.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let right = Match { track: 2, ..left };
+        let third = Match { track: 3, ..left };
+        // 20 vs 8 过关，但真正的竞争者 19 还在：不能因为先看到弱的那条就放行。
+        let views = [
+            ViewHit::new(Some(left), 20, vec![], 0, false),
+            ViewHit::new(Some(right), 8, vec![], 0, true),
+            ViewHit::new(Some(third), 19, vec![], 0, true),
+        ];
+        assert!(
+            resolve_views(&views, 0.24, 1.55).is_none(),
+            "the strongest rival decides, not the first one"
+        );
+    }
+
+    #[test]
+    fn resolve_views_does_not_depend_on_the_view_order() {
+        let first = Match {
+            track: 1,
+            position: 1.0,
+            observed_at: 4.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let second = Match { track: 2, ..first };
+        let third = Match { track: 3, ..first };
+        let strong = [
+            ViewHit::new(Some(first), 30, vec![], 0, false),
+            ViewHit::new(Some(second), 8, vec![], 0, true),
+            ViewHit::new(Some(third), 19, vec![], 0, true),
+        ];
+        let tight = [
+            ViewHit::new(Some(first), 20, vec![], 0, false),
+            ViewHit::new(Some(second), 8, vec![], 0, true),
+            ViewHit::new(Some(third), 19, vec![], 0, true),
+        ];
+        for (a, b, c) in [
+            (0, 1, 2),
+            (0, 2, 1),
+            (1, 0, 2),
+            (1, 2, 0),
+            (2, 0, 1),
+            (2, 1, 0),
+        ] {
+            let ordered = [strong[a].clone(), strong[b].clone(), strong[c].clone()];
+            let chosen = resolve_views(&ordered, 0.24, 1.55).expect("30 is 1.55x 19");
+            assert_eq!(chosen.matched.unwrap().track, 1);
+            let ordered = [tight[a].clone(), tight[b].clone(), tight[c].clone()];
+            assert!(
+                resolve_views(&ordered, 0.24, 1.55).is_none(),
+                "20 is not 1.55x 19, whatever the view order"
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_queries_use_the_mid_while_npc_uses_the_loudest_view() {
+        let rate = 16_000usize;
+        let mid: Vec<f32> = (0..rate)
+            .map(|index| ((index as f32) * 0.01).sin() * 0.1)
+            .collect();
+        let left: Vec<f32> = (0..rate)
+            .map(|index| ((index as f32) * 0.02).sin() * 0.9)
+            .collect();
+        let right: Vec<f32> = left.iter().map(|sample| -sample).collect();
+        let views = [&mid[..], &left[..], &right[..]];
+        for channel in [Channel::Music, Channel::Radio] {
+            let (index, view) = query_view(channel, &views, rate / 8);
+            assert_eq!(index, 0, "{channel:?} queries the mid");
+            assert_eq!(view, &mid[..]);
+            assert!(!probes_side_views(channel));
+        }
+        for channel in [Channel::Npc, Channel::Police] {
+            let (index, _) = query_view(channel, &views, rate / 8);
+            assert!(index != 0, "{channel:?} picks the loudest channel");
+            assert!(probes_side_views(channel));
+        }
+    }
+
+    #[test]
+    fn a_mono_stream_has_no_stereo_measurement() {
+        let mid = vec![0.1f32; 64];
+        let left = vec![0.1f32; 64];
+        let right = vec![0.2f32; 64];
+        assert!(stereo_views(&[&mid[..]]).is_none());
+        assert!(stereo_views(&[&mid[..], &left[..]]).is_none());
+        let views = [&mid[..], &left[..], &right[..]];
+        let (l, r) = stereo_views(&views).expect("a full stereo pair");
+        assert_eq!(l, &left[..]);
+        assert_eq!(r, &right[..]);
     }
 
     #[test]
