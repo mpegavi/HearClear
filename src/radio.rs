@@ -292,6 +292,8 @@ pub struct Radio {
     startup_probe: bool,
     /// 上一次对锁定中的路人做新说话人挑战的时刻。
     npc_challenge_at: Option<f64>,
+    /// 上一次在警频主路确认后做残差提名（第二人）的时刻。
+    residual_at: Option<f64>,
     /// 路人未锁定时，上一次整库查询里「票够但覆盖不足」的最佳候选。接下来的
     /// 125ms 额外探测只拿它做参考峰复核，不再整库重扫（上游 `StartupProvider`
     /// 的独立线程在这里用「独立线程 + 便宜复核」达到同样效果）。
@@ -462,6 +464,8 @@ const POLICE_PENDING_SECONDS: f64 = 0.75;
 const NPC_STARTUP_SECONDS: f64 = 0.125;
 /// 路人锁定期间，续跟一直成功时也让整库看一眼有没有新说话人的间隔。
 const NPC_CHALLENGE_SECONDS: f64 = 2.0;
+/// 警频主路已确认、次路还空着时，两次残差提名尝试之间的最短间隔。
+const RESIDUAL_SECONDS: f64 = 1.0;
 
 /// 警频还没锁定时，比其它频道更快地重查一次（上游「快扫」）。
 ///
@@ -896,6 +900,12 @@ struct WindowDiagnostics {
     /// 上游 `broadcast_stream` 的常态就是这个形态；这个数掉到零，说明会话
     /// 没有明显领先，整库扫描又成了每拍的常态。
     led: u64,
+    /// 警频残差提名的各阶段计数：请求、提名、独立验证、拒绝、发布。
+    residual_requested: u64,
+    residual_nominated: u64,
+    residual_verified: u64,
+    residual_rejected: u64,
+    residual_published: u64,
 }
 
 impl WindowDiagnostics {
@@ -928,7 +938,7 @@ impl WindowDiagnostics {
         );
         if channel == Channel::Police {
             let police = format!(
-                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} props {} confirmed {} continued {} used {} hits {}",
+                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} props {} confirmed {} continued {} used {} hits {} residual req {} nom {} ver {} rej {} pub {}",
                 self.below_verify,
                 self.verify_failed,
                 self.spectral_failed,
@@ -939,7 +949,12 @@ impl WindowDiagnostics {
                 self.sequence_confirmed,
                 self.sequence_continued,
                 self.sequence_used,
-                self.sequence_hits
+                self.sequence_hits,
+                self.residual_requested,
+                self.residual_nominated,
+                self.residual_verified,
+                self.residual_rejected,
+                self.residual_published
             );
             let police = match &self.confirm_sample {
                 Some(sample) => format!("{police} last confirm {sample}"),
@@ -1007,6 +1022,11 @@ impl WindowDiagnostics {
             rejected_fresh: delta(self.rejected_fresh, previous.rejected_fresh),
             rejected_span: delta(self.rejected_span, previous.rejected_span),
             led: delta(self.led, previous.led),
+            residual_requested: delta(self.residual_requested, previous.residual_requested),
+            residual_nominated: delta(self.residual_nominated, previous.residual_nominated),
+            residual_verified: delta(self.residual_verified, previous.residual_verified),
+            residual_rejected: delta(self.residual_rejected, previous.residual_rejected),
+            residual_published: delta(self.residual_published, previous.residual_published),
             top_track: self.top_track,
             sample: self.sample.clone(),
             probe_micros_last: self.probe_micros_last,
@@ -1057,6 +1077,11 @@ impl WindowDiagnostics {
         self.rejected_fresh += other.rejected_fresh;
         self.rejected_span += other.rejected_span;
         self.led += other.led;
+        self.residual_requested += other.residual_requested;
+        self.residual_nominated += other.residual_nominated;
+        self.residual_verified += other.residual_verified;
+        self.residual_rejected += other.residual_rejected;
+        self.residual_published += other.residual_published;
         if other.top_votes > self.top_votes {
             self.top_votes = other.top_votes;
             self.top_track = other.top_track;
@@ -1526,13 +1551,34 @@ fn sequence_first(
     (beat, beat.map(|_| Beat::Single))
 }
 
+/// 这一窗主路之外的第二条序列结论：新确认配新确认、续接配续接，不能拿
+/// 另一类当这一类的第二路，也不能把主路本身再收一遍。
+fn partner_lane(
+    beat: Option<Beat>,
+    second: Option<Match>,
+    continued_second: Option<Match>,
+    main: Match,
+) -> Option<Match> {
+    match beat {
+        Some(Beat::Sequence) => second,
+        Some(Beat::Continuation) => continued_second,
+        _ => None,
+    }
+    .filter(|lane| lane.track != main.track)
+}
+
 /// 序列这一窗说了什么。
 #[derive(Default)]
 struct Sequenced {
     /// 序列新确认的一句（还没过 DCT 最终把关）。
     confirmed: Option<Match>,
+    /// 同一窗里序列确认的第二路（另一条录音）。它要自己过声学门，再和主路
+    /// 联合验证，不能因为主路成立就一起放行。
+    second: Option<Match>,
     /// 序列说已经确认的那一句还在放。
     continued: Option<Match>,
+    /// 同一窗里序列续跟的第二路。
+    continued_second: Option<Match>,
 }
 
 impl Radio {
@@ -1601,6 +1647,7 @@ impl Radio {
             last_runner_up_votes: 0,
             startup_probe: false,
             npc_challenge_at: None,
+            residual_at: None,
             partner: None,
             partner_cached: None,
             media_gate: crate::media_balance::MediaStereoGate::default(),
@@ -3389,7 +3436,12 @@ impl Radio {
                 let directed = self.directed(samples, time, seed, PoliceStandard::Candidate)?;
                 match verification_budget(started.elapsed(), directed.is_some()) {
                     Verification::Hold => return Ok(Heard::Hold),
-                    Verification::Use => return Ok(Heard::Found(directed)),
+                    Verification::Use => {
+                        if let Some(main) = directed {
+                            self.residual_partner(samples, time, main)?;
+                        }
+                        return Ok(Heard::Found(directed));
+                    }
                     Verification::Search => {}
                 }
             }
@@ -3450,7 +3502,10 @@ impl Radio {
         // 搜索的产物是「提名」，而这里提名已经有了。`led` 只在 `directed`
         // 真的给出结论时置位，其它路径照旧派活。
         let led = std::cell::Cell::new(false);
-        let finish = |radio: &mut Self, heard| {
+        let finish = |radio: &mut Self, heard: Heard| {
+            if let Heard::Found(Some(main)) = &heard {
+                radio.residual_partner(samples, time, *main)?;
+            }
             if submit && !led.get() {
                 radio.hand_off(samples, time, heard)
             } else {
@@ -3497,6 +3552,8 @@ impl Radio {
                 return finish(self, Heard::Hold);
             }
         }
+        let second = sequenced.second;
+        let continued_second = sequenced.continued_second;
         let (winner, beat) =
             sequence_first(sequenced, single, &|track| variant_of(&self.library, track));
         if let Some(seed) = winner {
@@ -3562,6 +3619,20 @@ impl Radio {
                         main.position
                     ));
                     self.refresh_partner(samples, time, main)?;
+                }
+                // 序列同一窗认出的第二路同样要自己过声学门，再和主路联合验证；
+                // 没有独立支撑时只发布主路，不能因为主路成立就顺手带出第二张卡。
+                let lane = partner_lane(beat, second, continued_second, main);
+                if let Some(lane) = lane {
+                    let confirmed =
+                        match self.directed(samples, time, lane, PoliceStandard::Base)? {
+                            Some(matched) => Some(matched),
+                            None => self.landmark_only(lane, time),
+                        };
+                    if let Some(partner) = confirmed.filter(|partner| partner.track != main.track) {
+                        self.check_partner_confirmed(samples, time, main, partner)?;
+                        self.adopt_partner(time);
+                    }
                 }
                 return finish(self, Heard::Found(Some(main)));
             }
@@ -3755,6 +3826,17 @@ impl Radio {
         let Some(partner) = self.directed(samples, time, seed, PoliceStandard::Base)? else {
             return Ok(());
         };
+        self.check_partner_confirmed(samples, time, main, partner)
+    }
+
+    /// 已经自己过了声学门的第二路，只需和主路联合验证再决定收不收。
+    fn check_partner_confirmed(
+        &mut self,
+        samples: &[f32],
+        time: f64,
+        main: Match,
+        partner: Match,
+    ) -> Result<()> {
         if partner.track == main.track {
             return Ok(());
         }
@@ -3805,6 +3887,55 @@ impl Radio {
             variant_of(&self.library, main.track) == variant_of(&self.library, partner.track);
         if joint || (!same_group && partner.waveform) {
             self.note_lane(partner, time);
+        }
+        Ok(())
+    }
+
+    /// 主路确认后第二路还空着：做一次残差提名，定向声学确认，再走和真实第二路
+    /// 相同的联合检查与收纳。失败只记账，不动主路。
+    fn residual_partner(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
+        if self.channel != Channel::Police
+            || self.partner.is_some()
+            || self.library.config.rate as usize != police_waveform::RATE
+            || !self
+                .police
+                .as_ref()
+                .is_some_and(|police| police.bank.is_some())
+        {
+            return Ok(());
+        }
+        if self
+            .residual_at
+            .is_some_and(|at| time > at && time - at < RESIDUAL_SECONDS)
+        {
+            return Ok(());
+        }
+        self.residual_at = Some(time);
+        self.diag.residual_requested += 1;
+        let Some(seed) = self.police_residual_nominate(main, samples, time) else {
+            self.diag.residual_rejected += 1;
+            return Ok(());
+        };
+        if seed.track == main.track {
+            self.diag.residual_rejected += 1;
+            return Ok(());
+        }
+        self.diag.residual_nominated += 1;
+        let Some(partner) = self.directed(samples, time, seed, PoliceStandard::Base)? else {
+            self.diag.residual_rejected += 1;
+            return Ok(());
+        };
+        if partner.track == main.track {
+            self.diag.residual_rejected += 1;
+            return Ok(());
+        }
+        self.diag.residual_verified += 1;
+        self.check_partner_confirmed(samples, time, main, partner)?;
+        if self.partner.is_some() {
+            self.diag.residual_published += 1;
+            self.adopt_partner(time);
+        } else {
+            self.diag.residual_rejected += 1;
         }
         Ok(())
     }
@@ -4271,15 +4402,16 @@ impl Radio {
         // 警频：命中一条、但没提出第二路时，做一次残差提名（上游 police_residual）。
         // 两名警员同时讲话、第二条被第一条掩蔽时，它只能靠残差被发现。
         if self.channel == Channel::Police
-            && raw.is_some()
             && self.runner_up.is_none()
             && self
                 .police
                 .as_ref()
                 .is_some_and(|police| police.bank.is_some())
         {
-            if let Some(partner) = self.police_residual_nominate(samples, time) {
-                self.runner_up = Some(partner);
+            if let Some(main) = raw {
+                if let Some(partner) = self.police_residual_nominate(main, samples, time) {
+                    self.runner_up = Some(partner);
+                }
             }
         }
         let can_verify = config.rate as usize == police_waveform::RATE
@@ -4406,16 +4538,20 @@ impl Radio {
     /// 残差里剩下的人声才可能被检索到。这里只产生「提名」（`runner_up`），
     /// 真正要不要显示还要过 `check_partner` 的 `two_sources` 双参考联合确认，
     /// 所以错误提名不会直接变成一条字幕。
-    fn police_residual_nominate(&mut self, samples: &[f32], time: f64) -> Option<Match> {
-        let locked = self.locked?;
+    fn police_residual_nominate(
+        &mut self,
+        main: Match,
+        samples: &[f32],
+        time: f64,
+    ) -> Option<Match> {
         let rate = f64::from(self.library.config.rate);
-        let reference_duration = self.library.tracks.get(&locked.track)?.duration;
-        let position = locked.position_at(time);
+        let reference_duration = self.library.tracks.get(&main.track)?.duration;
+        let position = main.position_at(time);
         let query = police_waveform::filter(samples);
         let reference = {
             let police = self.police.as_mut()?;
             let bank = police.bank.as_mut()?;
-            bank.reference(locked.track, reference_duration)
+            bank.reference(main.track, reference_duration)
                 .ok()
                 .flatten()?
         };
@@ -4478,7 +4614,7 @@ impl Radio {
         if hashes.is_empty() {
             return None;
         }
-        let locked_id = self.library.tracks[&locked.track].id.clone();
+        let main_id = self.library.tracks.get(&main.track)?.id.clone();
         let mut tally: HashMap<(i64, i64), usize> = HashMap::new();
         let mut postings = Vec::new();
         for (frame, hash) in hashes {
@@ -4487,7 +4623,7 @@ impl Radio {
                 continue;
             }
             for &(track, offset) in &postings {
-                if track == locked.track {
+                if track == main.track {
                     continue;
                 }
                 *tally.entry((track, offset - i64::from(frame))).or_insert(0) += 1;
@@ -4506,19 +4642,19 @@ impl Radio {
         // 上游 police_residual 按 canonical_source 排除：同一段声音的其它变体
         // 不是「第二个人」。不减掉同源变体的话，锁定位置稍有偏差时残差里会留下
         // 同一句的平移副本，被当成第二个警员报出来（幻影第二路）。
-        let locked_variant = variant_of(&self.library, locked.track);
+        let main_variant = variant_of(&self.library, main.track);
         let mut best: Option<(i64, usize, i64)> = None;
         for (track, (votes, shift)) in per_track {
             if votes < RESIDUAL_VOTES {
                 continue;
             }
-            if variant_of(&self.library, track) == locked_variant {
+            if variant_of(&self.library, track) == main_variant {
                 continue;
             }
             let Some(info) = self.library.tracks.get(&track) else {
                 continue;
             };
-            if info.id == locked_id {
+            if info.id == main_id {
                 continue;
             }
             if best.map_or(true, |(_, top, _)| votes > top) {
@@ -4730,10 +4866,9 @@ impl Radio {
             counts: &counts,
             cap,
         };
-        let confirmed = sequence
+        let confirmed_all: Vec<Match> = sequence
             .step_many(&mut source, samples, time, &arrivals, time)
             .into_iter()
-            .next()
             .map(|best| Match {
                 track: best.rid,
                 position: best.position.max(0.0),
@@ -4741,21 +4876,27 @@ impl Radio {
                 waveform: true,
                 alternate: false,
                 continuation: false,
-            });
+            })
+            .collect();
+        let mut confirmed_free = confirmed_all.into_iter();
+        let confirmed = confirmed_free.next();
+        let second = confirmed_free.next();
         diagnostics.sequence_live = sequence.live();
         if confirmed.is_some() {
+            diagnostics.sequence_confirmed += 1;
+        }
+        if second.is_some() {
             diagnostics.sequence_confirmed += 1;
         }
         // 只有没认出新的一句时才看续接：上游把 `continuations` 追加在
         // `step_many` 之后（`police_sequence.py:422-423`），新结论落地的窗口
         // 本来就不需要再刷新位置。
-        let continued = if confirmed.is_some() {
-            None
+        let (continued, continued_second) = if confirmed.is_some() {
+            (None, None)
         } else {
-            sequence
+            let mut lanes = sequence
                 .continuations(&mut source, samples, time)
                 .into_iter()
-                .next()
                 .map(|next| Match {
                     track: next.rid,
                     position: next.position.max(0.0),
@@ -4763,14 +4904,20 @@ impl Radio {
                     waveform: true,
                     alternate: false,
                     continuation: true,
-                })
+                });
+            (lanes.next(), lanes.next())
         };
         if continued.is_some() {
             diagnostics.sequence_continued += 1;
         }
+        if continued_second.is_some() {
+            diagnostics.sequence_continued += 1;
+        }
         Sequenced {
             confirmed,
+            second,
             continued,
+            continued_second,
         }
     }
 
@@ -5910,6 +6057,7 @@ impl Radio {
     fn reset(&mut self) {
         self.startup_probe = false;
         self.npc_challenge_at = None;
+        self.residual_at = None;
         self.pending = None;
         self.locked = None;
         // 新的音频段：上一段的流式提名与证据身份不能带进来。
@@ -6082,7 +6230,9 @@ mod tests {
         let (chosen, from) = sequence_first(
             Sequenced {
                 confirmed: Some(beat(9, 41.0)),
+                second: None,
                 continued: None,
+                continued_second: None,
             },
             Some(beat(7, 41.0)),
             &|id| id,
@@ -6093,7 +6243,9 @@ mod tests {
         let (chosen, from) = sequence_first(
             Sequenced {
                 confirmed: Some(beat(9, 41.0)),
+                second: None,
                 continued: None,
+                continued_second: None,
             },
             Some(beat(9, 41.02)),
             &|id| id,
@@ -6104,7 +6256,9 @@ mod tests {
         let (chosen, from) = sequence_first(
             Sequenced {
                 confirmed: None,
+                second: None,
                 continued: Some(beat(5, 60.0)),
+                continued_second: None,
             },
             Some(beat(7, 41.0)),
             &|id| id,
@@ -6118,6 +6272,71 @@ mod tests {
         // 都没有。
         let (chosen, from) = sequence_first(Sequenced::default(), None, &|id| id);
         assert!(chosen.is_none() && from.is_none());
+    }
+
+    /// 序列这一窗给出两条结论时，第二路要按来源配对，且不能把主路自己
+    /// 再当一次第二路。
+    #[test]
+    fn the_second_sequence_lane_is_paired_by_its_kind() {
+        let beat = |track: i64, position: f64| Match {
+            track,
+            position,
+            observed_at: 40.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        let main = beat(7, 1.0);
+        let second = beat(9, 2.0);
+        assert_eq!(
+            partner_lane(Some(Beat::Sequence), Some(second), None, main).map(|m| m.track),
+            Some(9)
+        );
+        assert!(partner_lane(Some(Beat::Sequence), Some(main), None, main).is_none());
+        assert!(partner_lane(Some(Beat::Continuation), Some(second), None, main).is_none());
+        assert_eq!(
+            partner_lane(Some(Beat::Continuation), None, Some(second), main).map(|m| m.track),
+            Some(9)
+        );
+        assert!(partner_lane(Some(Beat::Single), Some(second), Some(second), main).is_none());
+        assert!(partner_lane(None, Some(second), Some(second), main).is_none());
+    }
+
+    /// 没有波形库、不在警频、或者已经带着第二路时，残差提名直接放行，不记账。
+    #[test]
+    fn residual_nomination_does_nothing_where_it_cannot_run() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-residual-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Music, 2, 2.0).expect("fixture");
+        let mut music = Radio::open_channel(&dir, "zh-Hans", Channel::Music).expect("opens");
+        let main = Match {
+            track: 0,
+            position: 1.0,
+            observed_at: 3.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        music
+            .residual_partner(&[0.0; 11025], 3.0, main)
+            .expect("no-op");
+        assert_eq!(music.diag.residual_requested, 0);
+        // 警频没有波形库（合成夹具不带 bank）时同样不请求。
+        let police_dir = dir.with_file_name(format!(
+            "hearclear-residual-guard-police-{}",
+            std::process::id()
+        ));
+        crate::builder::write_channel_fixture(&police_dir, Channel::Police, 2, 2.0)
+            .expect("fixture");
+        let mut police =
+            Radio::open_channel(&police_dir, "zh-Hans", Channel::Police).expect("police opens");
+        police
+            .residual_partner(&[0.0; 11025], 3.0, main)
+            .expect("no-op");
+        assert_eq!(police.diag.residual_requested, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&police_dir);
     }
 
     /// 搜索线程算出的那一窗原料必须回到主线程并进入序列。
