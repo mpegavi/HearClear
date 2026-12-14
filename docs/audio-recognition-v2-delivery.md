@@ -190,3 +190,5 @@
 | Windows CI（`task/audio-v2-b1`） | run 49326566053 success |
 | Windows CI（`task/audio-v2-b2`） | run 49328500525 success |
 | Windows CI（`task/audio-v2-b3`） | run 49348215820 success |
+| Windows CI（v2.17.0 发布，tag） | run 49350576001 success |
+| GitHub Release v2.17.0 | `HearClear-v2.17.0-windows-x64.zip`（31,160,069 bytes） |
