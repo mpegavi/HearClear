@@ -1,13 +1,14 @@
 # 全频道音频识别收尾改造 V2 · 交付记录
 
 基线：HearClear v2.16.0（main `67630dc`）
-发布：HearClear v2.17.0
+发布：HearClear v2.18.0（上一版本 v2.17.0）
 需求与评审结论：[audio-recognition-v2-requirements.md](audio-recognition-v2-requirements.md)
 前序交付：[audio-recognition-v1-delivery.md](audio-recognition-v1-delivery.md)
 
 本轮做了两件事：修掉「警情卡标题出现 2 个」这个可见缺陷；把上游 V2 方案
 （A01–A13）逐条拉回 v2.16.0 源码核对，给出实施批次与取舍。
-识别链的 P0 改造按核对结论排批次，批次 0–3 已完成（见第三节）。
+识别链的 P0 改造按核对结论排批次，批次 0–4 与批次 6 已完成（见第三、四节）；
+批次 5 只保留基准要求，未做共享前端重构。
 
 ## 提交一览
 
@@ -18,6 +19,8 @@
 | 批次 1 · P0 | `175e36b` | A01 + A02 + A04：双路提交原子化、窗口身份节流 | `task/audio-v2-b1` | `cargo test --lib` 全绿；Windows CI run 49326566053 success |
 | 批次 2 · P0 | `5001aa4` | A03 + A07 + A10：视图计划、段重置、视图证据 | `task/audio-v2-b2` | `cargo test --lib` 546 passed；Windows CI run 49328500525 success |
 | 批次 3 · P0 | `f088ca3` | A05 残差后台有界任务；A11 双路 / 实时混音回放 | `task/audio-v2-b3` | `cargo test --lib` 568 passed；Windows CI run 49348215820 success |
+| 批次 4 · P1 | `8a99cfb` | A06 NPC 确认与动态挑战；A08 证据集合有界；A12 诊断补全 | `task/audio-v2-b4` | `cargo test --lib` 570 passed；Windows CI 待核对 |
+| 批次 6 · 独立 | `273f5ce` | A13 警情卡收尾：位置老化、威胁来源、徒步方向、车辆独立高亮 span | `task/audio-v2-b6` | `cargo test --lib` 573 passed；Windows CI 待核对 |
 
 ## 一 · 警情卡标题出现 2 个
 
@@ -169,9 +172,42 @@
 - 验证：`cargo test --lib` 568 passed / 0 failed；`cargo check --all-targets` 0 warning；
   Windows CI run 49348215820 success。
 
+## 四 · V2 批次 4–6 交付
+
+### 批次 4 · P1 —— A06 + A08 + A12（`8a99cfb`，`task/audio-v2-b4`）
+
+- A06：NPC 提名的真实语音确认走统一 `npc_admit`（参考峰确认 + 作用域检查 +
+  独立见证），正常路径与后台发现路径共用；`Completion` 不再绕过声学准入。
+  保留 2 秒周期挑战，并加入接近录音结束、旧锚点覆盖下降、新鲜候选竞争等事件触发，
+  同一窗口去重、最小间隔 0.5 秒；新增 `npc_predicted_generated` / `shown` / `corrected`
+  与 `npc_challenges` / `npc_challenge_events` 计数，预测仍不写警情事实、不计独立证据。
+- A08：`session_evidence` 改为高水位表 + 硬容量 256 的 `SessionEvidence`，
+  按轨道保留高水位、淘汰最低水位并记下淘汰下界，旧身份不会被重新当作新证据；
+  `reset` 清空全部水位。
+- A12：`residual_published` 只按 `commit_lane` 最终提交计数，拒绝原因补到
+  lane / main_duration / partner_duration / no_reference / fit / commit lane busy；
+  新增显示抑制 `display_suppressed` 与 NPC 预测/挑战统计，补齐 `since` / `merge` 增量。
+- 新测试：`npc_challenge_fires_near_the_end_and_deduplicates_a_window`、
+  `evidence_stays_bounded_and_never_reuses_a_consumed_identity` 等。
+- 验证：`cargo test --lib` 570 passed / 0 failed；`cargo check --all-targets` 0 warning。
+
+### 批次 6 · 独立 —— A13 警情卡收尾（`273f5ce`，`task/audio-v2-b6`）
+
+- 普通位置自然老化时写「最后已知位置：…」，保留已知位置的来源前缀与原有地点语义。
+- `threat_view` 的 confirmed 只在来源为 Police 时才用确认文案；未知来源 confirmed
+  改为「通报持械 / 通报重武装」并保留可能级配色。
+- 徒步（foot / on_foot）方向文案由「向北行驶」改为「向北移动」。
+- 车辆拆成颜色、型号、年代、级别、方式、修饰、动作等独立文字 span，仅对应组件
+  改色时只重画该片段；车型 span 不再因颜色变化而重画。
+- 新测试：`a_walking_direction_says_moving_not_driving`、
+  `a_confirmed_threat_without_a_police_source_is_reported_not_confirmed`、
+  `a_stale_known_location_becomes_a_last_known_position` 及组件 revision 断言更新。
+- 验证：`cargo test --lib` 573 passed / 0 failed；`cargo test` 全绿；`cargo fmt` 通过。
+
 ## 未做项
 
-- 批次 4–6 尚未开工：A06 / A08 / A12 / A09 / A10 的 P1 部分、A13 剩余四点。
+- 批次 5 未实施：A09 / A10 共享连续指纹与调度重构只保留基准要求，未在基准证明收益前
+  改动连续特征与多视图路径。
 - 真实资源回放基准：真实资源包当前不可得，基准标 BLOCKED，
   批次 0 先用合成 fixture 与注入式慢任务做端到端，不用合成结果冒充真实识别率。
 
@@ -183,6 +219,8 @@
 | `cargo test --lib`（批次 0 后） | 541 passed / 0 failed |
 | `cargo test --lib`（批次 2 后） | 546 passed / 0 failed |
 | `cargo test --lib`（批次 3 后） | 568 passed / 0 failed |
+| `cargo test --lib`（批次 4 后） | 570 passed / 0 failed |
+| `cargo test --lib`（批次 6 后） | 573 passed / 0 failed |
 | `cargo fmt` | 通过 |
 | Windows CI（`task/police-dual-title`） | run 49286937304 success |
 | Windows CI（main v2.16.0） | run 49259124486 success |
