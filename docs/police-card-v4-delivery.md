@@ -42,16 +42,22 @@ Windows CI 见交付清单。
 | E08 | `event_block` 用 `event_tone`：倒地/死亡 `ThreatConfirmed`、受伤 `ThreatPossible`、其余 `Reported`，过期转 `Historical` | `an_event_is_coloured_by_what_happened` |
 | E15 | `snapshot_four` 期望改为「目击者报告持械」；`snapshot_five` 改为真实姓名 + 「棕色开衫」+ 不重复名字；新增 12 条 DisplayCard 链路断言替代旧 Card 期望 | 上列全部 + `snapshot_four_a_witness_reports_a_weapon`、`snapshot_five_two_people` |
 
-## 批次 4 · v2.15.0 · 片段动画、双列与计数（E09–E13 / E16）
+## 批次 4 · v2.15.0 · 事实身份、片段动画与整条裁剪（E09–E13 / E16）
 
-| 项 | 状态 |
-| --- | --- |
-| E09 | 待做 |
-| E10 | 待做 |
-| E11 | 待做 |
-| E12 | 待做 |
-| E13 | 待做 |
-| E16 | 待做 |
+| 项 | 问题 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| E09 | 人物/载具/衣着按「片段 · 片段」机械拼接（`上装 · 棕色 · 开衫`） | `composer::vehicle_fact_text` / `person_text` 结构化连写：颜色贴型号、款式贴颜色、年代写成 `型号（年代）`、修饰语用「的」接到名字前 | `snapshot_five_two_people`（`棕色开衫`）、`snapshot_two_the_vehicle_and_the_direction`（`驾驶红色经典跑车 · 向北行驶`） |
+| E10 | 方向与载具从不合并，各自单列 | `scene_lines_fact` 只在「同主体 + 同一轮报告（±1 秒）+ 双方都新鲜 + 方向组件未过期」时把方向并进载具行（`驾驶红色经典跑车 · 向北行驶`），否则分行 | `snapshot_two_the_vehicle_and_the_direction` |
+| E11 | 人物身份由渲染端猜（`suspect_a` → `嫌犯 A`），两人以下被压平成正文 | `people_block` 每个主体都产出 `DisplayPerson`，称谓取事实层 `FactView.subject.label`；两人且都有名字时用双列表头，表头已写名字则正文不重复 | `two_unnamed_people_still_get_their_own_names`、`a_single_named_person_keeps_the_name_as_a_line`、`a_two_person_grid_does_not_write_the_name_twice` |
+| E12 | 组件与整条事实共用一个过期时钟；片段 ID 是行内位置序号 | `FactView.components` 逐组件算 `Freshness`（`component_visible` / `component_dimmed`）；片段 ID 改为「事实 + 槽位 + 序号」 | `an_expired_movement_action_stops_but_the_model_stays`、`a_fragment_id_survives_another_fact_being_added` |
+| E13 | 动画键是整行聚合值，一段变化整行重播 | `CardRun.motion` / `CardText.motion` 逐片段取动画键，`fragment_ink` 逐片段算淡入与高亮，动画表按片段登记 | 渲染端（Windows CI 覆盖） |
+| E16 | 「还有 N 条」数的是折行后的视觉行；裁剪忽略 `DisplayLine.priority` | `render_policy::select_visible_lines`（整条裁剪 + 跨区域按 priority 取舍）、`CardLayout::visible` 返回可见行与剩余**情报条数** | `a_line_is_kept_whole`、`the_remaining_count_counts_facts_not_visual_rows`、`a_more_important_fact_from_a_later_area_takes_the_place_of_a_less_important_one`、渲染端 `the_remaining_count_counts_facts_not_visual_rows` |
+
+配套：测试隔离——`lifecycle` 的覆盖表由进程级 `Mutex` 改为测试线程内 `RefCell`
+（`read_overrides` / `write_overrides`），并行测试不再互相污染状态。
+
+验证：`cargo test --locked --lib` 487 passed；`cargo check --all-targets` 0 warning；
+Windows CI 见交付清单。
 
 ## 批次 5 · 集成回归与交付
 

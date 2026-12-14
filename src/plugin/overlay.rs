@@ -2511,10 +2511,6 @@ fn row_identity(spans: &[DisplaySpan]) -> u64 {
     hash
 }
 
-/// 片段动画键：事实身份 + 语义修订号。
-///
-/// 事实内容被改写时修订号会变，键就变，这一行重新走一次淡入和高亮；只是年龄
-/// 增长、只是时间桶走动，键不变，不会重播动画（方案 V4 §04.2 / E17）。
 /// 片段的淡入与高亮（§09.2）：新出现的片段 150ms 淡入，刚变化的片段 700ms
 /// 亮一档。没有动画记录就按完全不透明画。
 fn fragment_ink(base: [u8; 4], age: Option<Duration>) -> [u8; 4] {
@@ -2548,6 +2544,10 @@ fn fragment_key(span: &DisplaySpan) -> u64 {
     row_revision(std::slice::from_ref(span))
 }
 
+/// 片段动画键：事实身份 + 语义修订号。
+///
+/// 事实内容被改写时修订号会变，键就变，这一段重新走一次淡入和高亮；只是年龄
+/// 增长、只是时间桶走动，键不变，不会重播动画（方案 V4 §04.2 / E17）。
 fn row_revision(spans: &[DisplaySpan]) -> u64 {
     let mut facts: Vec<(&str, u32)> = spans
         .iter()
