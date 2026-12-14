@@ -16,7 +16,7 @@
 | 批次 0 · 基础 | `d4154c9` | 回放保留原始声道 + 多实例评分（A11 前半） | `task/audio-v2-b0` | `cargo test --lib` 541 passed；Windows CI run 49327172314 success |
 | 批次 1 · P0 | `175e36b` | A01 + A02 + A04：双路提交原子化、窗口身份节流 | `task/audio-v2-b1` | `cargo test --lib` 全绿；Windows CI run 49326566053 success |
 | 批次 2 · P0 | `5001aa4` | A03 + A07 + A10：视图计划、段重置、视图证据 | `task/audio-v2-b2` | `cargo test --lib` 546 passed；Windows CI run 49328500525 success |
-| 批次 3 · P0 | `f088ca3` | A05 残差后台有界任务；A11 双路 / 实时混音回放 | `task/audio-v2-b3` | `cargo test --lib` 568 passed；Windows CI run 49348215820 queued |
+| 批次 3 · P0 | `f088ca3` | A05 残差后台有界任务；A11 双路 / 实时混音回放 | `task/audio-v2-b3` | `cargo test --lib` 568 passed；Windows CI run 49348215820 success |
 
 ## 一 · 警情卡标题出现 2 个
 
@@ -166,7 +166,7 @@
 - 新测试：`residual_worker::…` 6 个；`benchmark::replay_tests` / `wav::…` /
   `hearclear-check` 的 mix 相关测试。
 - 验证：`cargo test --lib` 568 passed / 0 failed；`cargo check --all-targets` 0 warning；
-  Windows CI run 49348215820 queued。
+  Windows CI run 49348215820 success。
 
 ## 未做项
 
@@ -188,4 +188,4 @@
 | Windows CI（`task/audio-v2-b0`） | run 49327172314 success |
 | Windows CI（`task/audio-v2-b1`） | run 49326566053 success |
 | Windows CI（`task/audio-v2-b2`） | run 49328500525 success |
-| Windows CI（`task/audio-v2-b3`） | run 49348215820 queued |
+| Windows CI（`task/audio-v2-b3`） | run 49348215820 success |
