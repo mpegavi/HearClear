@@ -672,18 +672,24 @@ impl CaptionWindow {
         let mut motion = std::collections::HashMap::new();
         if dirty {
             if let Some(next) = &card {
+                // §04.2 / E13：动画表按片段登记，一段变了只重播它自己。
                 let live: Vec<u64> = next
-                    .blocks
+                    .heading
+                    .spans
                     .iter()
-                    .flat_map(|block| {
+                    .map(fragment_key)
+                    .chain(next.blocks.iter().flat_map(|block| {
                         block
                             .lines
                             .iter()
-                            .map(|line| row_revision(&line.spans))
+                            .flat_map(|line| line.spans.iter().map(fragment_key))
                             .chain(block.people.iter().flat_map(|person| {
-                                person.lines.iter().map(|line| row_revision(&line.spans))
+                                person
+                                    .lines
+                                    .iter()
+                                    .flat_map(|line| line.spans.iter().map(fragment_key))
                             }))
-                    })
+                    }))
                     .collect();
                 self.line_since.retain(|key, _| live.contains(key));
                 for key in live {
@@ -1913,13 +1919,19 @@ struct CardText {
     runs: Vec<CardRun>,
     /// 整行的默认语气（`runs` 为空时使用）。
     tone: Tone,
+    /// 整行只有一种颜色时的动画键（`runs` 为空时用；0 表示不参与动画）。
+    motion: u64,
 }
 
 /// 一行里的一段文字。颜色只由语义语气 `tone` 决定（方案 §08.2）。
+///
+/// `motion` 是这一段自己的动画键（事实身份 + 修订号）：一段文字变了就只让
+/// 它自己淡入和高亮，同行其它段不受影响（方案 V4 §04.2 / E13）。
 struct CardRun {
     text: Vec<u16>,
     tone: Tone,
     width: i32,
+    motion: u64,
 }
 
 /// 语气 → 最终 BGRA。渲染端在画的这一层才做 RGB→BGRA（方案 §08.3）。
@@ -1968,7 +1980,13 @@ fn is_closing_punctuation(ch: char) -> bool {
 }
 
 /// 把当前缓冲收成一段，追加到最近一行。
-fn flush_run(rows: &mut Vec<Vec<CardRun>>, buffer: &[(char, i32)], tone: Tone, width: i32) {
+fn flush_run(
+    rows: &mut Vec<Vec<CardRun>>,
+    buffer: &[(char, i32)],
+    tone: Tone,
+    width: i32,
+    motion: u64,
+) {
     if buffer.is_empty() {
         return;
     }
@@ -1978,6 +1996,7 @@ fn flush_run(rows: &mut Vec<Vec<CardRun>>, buffer: &[(char, i32)], tone: Tone, w
             text: encode(&text),
             tone,
             width,
+            motion,
         });
     }
 }
@@ -2012,6 +2031,7 @@ impl CardText {
             age_column,
             runs: Vec::new(),
             tone: Tone::Primary,
+            motion: 0,
         }
     }
 
@@ -2033,6 +2053,8 @@ impl CardText {
         let mut rows: Vec<Vec<CardRun>> = vec![Vec::new()];
         let mut used = 0;
         for span in spans {
+            // 每个片段一个动画键：这一段变了才重播它自己的动画。
+            let motion = fragment_key(span);
             let mut buffer: Vec<(char, i32)> = Vec::new();
             let mut buffer_width = 0;
             for (ch, ch_width) in run_widths(surface, &span.text, font) {
@@ -2045,7 +2067,7 @@ impl CardText {
                             carry = Some(last);
                         }
                     }
-                    flush_run(&mut rows, &buffer, span.tone, buffer_width);
+                    flush_run(&mut rows, &buffer, span.tone, buffer_width, motion);
                     rows.push(Vec::new());
                     used = 0;
                     if let Some(last) = carry {
@@ -2056,7 +2078,7 @@ impl CardText {
                 buffer.push((ch, ch_width));
                 buffer_width += ch_width;
             }
-            flush_run(&mut rows, &buffer, span.tone, buffer_width);
+            flush_run(&mut rows, &buffer, span.tone, buffer_width, motion);
             used += buffer_width;
         }
         // 折行正好落在段尾时会多出一个空行，去掉它，别在卡上留一条空行。
@@ -2068,6 +2090,7 @@ impl CardText {
                 text: Vec::new(),
                 tone: Tone::Primary,
                 width: 0,
+                motion: 0,
             });
         }
         let mut output = Vec::with_capacity(rows.len());
@@ -2095,6 +2118,7 @@ impl CardText {
                 age_column: row_column,
                 runs,
                 tone,
+                motion: 0,
             });
         }
         output
@@ -2186,6 +2210,7 @@ impl CardText {
         bold: bool,
         ink: ToneInk,
         gap: i32,
+        motion: &std::collections::HashMap<u64, Duration>,
     ) {
         let text_right = right - self.age_column;
         let text_bottom = bottom.min(top + self.text_height);
@@ -2196,7 +2221,7 @@ impl CardText {
                 font,
                 bold,
                 LEFT | WRAP,
-                ink(self.tone),
+                fragment_ink(ink(self.tone), motion.get(&self.motion).copied()),
             );
         } else {
             // 分段逐段画：每段的宽度在度量时已经算好，这里只累加横坐标。
@@ -2211,7 +2236,8 @@ impl CardText {
                     font,
                     bold,
                     LEFT | SINGLE,
-                    ink(run.tone),
+                    // §04.2 / E13：动画按片段算，同一行里只有变了的那一段在闪。
+                    fragment_ink(ink(run.tone), motion.get(&run.motion).copied()),
                 );
                 x += run.width;
             }
@@ -2268,6 +2294,83 @@ mod police_card_text_tests {
         Ok(())
     }
 
+    /// 一张卡里有 `count` 条很长的事实（每条都会折行）。
+    fn card_with_long_facts(count: usize) -> DisplayCard {
+        use crate::police_status::display_model::{
+            BlockKind, DisplayBlock, DisplayHeading, DisplayLine, DisplaySpan,
+            Layout as BlockLayout,
+        };
+        use crate::police_status::lifecycle::Freshness;
+        let span = |index: usize| DisplaySpan {
+            id: format!("scene/fact/{index}/s0"),
+            fact_refs: vec![format!("fact/{index}")],
+            text: "最后目击在码头北侧穿过停车场经过旧货仓继续往东前往桥下".to_string(),
+            tone: Tone::Primary,
+            freshness: Freshness::Fresh,
+            certainty: crate::police_status::fact_view::Certainty::Confirmed,
+            semantic_revision: 0,
+            last_changed_at: 0.0,
+        };
+        let lines = (0..count)
+            .map(|index| DisplayLine {
+                id: format!("scene/fact/{index}"),
+                spans: vec![span(index)],
+                time: None,
+                age: None,
+                priority: 0,
+            })
+            .collect();
+        DisplayCard {
+            incident_epoch: "round-1".to_string(),
+            heading: DisplayHeading {
+                spans: Vec::new(),
+                tone: Tone::Primary,
+                time: None,
+            },
+            blocks: vec![DisplayBlock {
+                id: "scene".to_string(),
+                kind: BlockKind::Scene,
+                label: "现场".to_string(),
+                priority: 0,
+                layout: BlockLayout::Rows,
+                lines,
+                people: Vec::new(),
+            }],
+            last_effective_report_at: None,
+            next_temporal_change_at: None,
+            built_at: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_remaining_count_counts_facts_not_visual_rows() -> Result<()> {
+        let mut surface = Surface::new(360, 220)?;
+        let panel = HudPanel::place(
+            Module::PoliceRadio,
+            [1920, 1080],
+            &Settings::default(),
+            None,
+        );
+        let facts = 4;
+        let card = card_with_long_facts(facts);
+        let layout = CardLayout::measure(&mut surface, panel, &card);
+        // 只够放两条情报的高度：折行后的视觉行远多于两条。
+        let (rows, remaining) = layout.visible(150);
+        assert!(remaining > 0, "放不下时必须有「还有 N 条」");
+        let mut shown: std::collections::BTreeMap<u64, usize> = Default::default();
+        for &index in &rows {
+            *shown.entry(layout.rows[index].line).or_default() += 1;
+        }
+        // N 数的是情报条数：显示了几条情报，剩下就是几条。
+        assert_eq!(remaining, facts - shown.len());
+        // 整条裁剪：一条情报要么整条显示，要么整条不显示。
+        for (line, count) in &shown {
+            let total = layout.rows.iter().filter(|row| row.line == *line).count();
+            assert_eq!(*count, total, "一条情报不能只显示一半");
+        }
+        Ok(())
+    }
+
     #[test]
     fn long_bilingual_broadcast_keeps_both_languages_in_complete_pages() -> Result<()> {
         let mut surface = Surface::new(150, 108)?;
@@ -2314,13 +2417,25 @@ struct CardRow {
     /// 这一行属于哪个显示块（块间距与段名缩进都按它算）。
     block: usize,
     /// 稳定指纹：片段的稳定 ID + 语义修订号；时间桶与年龄都不参与（D12）。
-    revision: u64,
     /// 这一行的身份：背后的事实（人物行是主体）。用来判断"这一行是不是真的
     /// 被删了"——行号会变，事实身份不会（方案 V4 §04.3 / E02）。
     identity: u64,
+    /// 这行属于哪一条逻辑情报：一条 `DisplayLine` 折成几行仍然是同一条情报。
+    /// 裁剪和「还有 N 条」都按情报算，不按视觉行算（方案 V4 §04.3 / E16）。
+    line: u64,
+    /// 这条情报的重要程度（数字小的更重要）。
+    priority: u8,
     /// 段名画在本块第一行左边的缩进列里。
     label: bool,
     body: CardBody,
+}
+
+/// 一组属于同一条情报的视觉行。
+struct CardGroup {
+    line: u64,
+    priority: u8,
+    rows: Vec<usize>,
+    height: i32,
 }
 
 /// 一行正文。
@@ -2400,6 +2515,39 @@ fn row_identity(spans: &[DisplaySpan]) -> u64 {
 ///
 /// 事实内容被改写时修订号会变，键就变，这一行重新走一次淡入和高亮；只是年龄
 /// 增长、只是时间桶走动，键不变，不会重播动画（方案 V4 §04.2 / E17）。
+/// 片段的淡入与高亮（§09.2）：新出现的片段 150ms 淡入，刚变化的片段 700ms
+/// 亮一档。没有动画记录就按完全不透明画。
+fn fragment_ink(base: [u8; 4], age: Option<Duration>) -> [u8; 4] {
+    let Some(age) = age else {
+        return base;
+    };
+    let span = CARD_APPEAR.as_millis() as u32;
+    let done = age.as_millis().min(span as u128) as u32;
+    let appear = (255u32 * done / span) as u8;
+    let scaled = scale_alpha(base, appear);
+    if age >= CARD_HIGHLIGHT {
+        return scaled;
+    }
+    let span = CARD_HIGHLIGHT.as_millis() as u32;
+    let left = span.saturating_sub(age.as_millis() as u32);
+    let highlight = (60 * left / span) as u8;
+    if highlight == 0 {
+        scaled
+    } else {
+        [
+            scaled[0],
+            scaled[1],
+            scaled[2],
+            scaled[3].saturating_add(highlight),
+        ]
+    }
+}
+
+/// 单个片段的动画键（事实身份 + 修订号；没有事实身份时退回片段 ID）。
+fn fragment_key(span: &DisplaySpan) -> u64 {
+    row_revision(std::slice::from_ref(span))
+}
+
 fn row_revision(spans: &[DisplaySpan]) -> u64 {
     let mut facts: Vec<(&str, u32)> = spans
         .iter()
@@ -2554,14 +2702,16 @@ impl CardLayout {
                     let mut right_rows = measure_person(surface, right).into_iter();
                     rows.push(CardRow {
                         block: index,
-                        revision: label_revision(&format!(
-                            "names/{}/{}",
-                            left.subject_id, right.subject_id
-                        )),
+
                         identity: label_revision(&format!(
                             "names/{}/{}",
                             left.subject_id, right.subject_id
                         )),
+                        line: label_revision(&format!(
+                            "names/{}/{}",
+                            left.subject_id, right.subject_id
+                        )),
+                        priority: 0,
                         label: false,
                         body: CardBody::Pair(
                             Some(CardText::measure(
@@ -2602,13 +2752,10 @@ impl CardLayout {
                         }
                         rows.push(CardRow {
                             block: index,
-                            revision: label_revision(&format!(
-                                "pair/{}/{}/{}",
-                                left.subject_id,
-                                right.subject_id,
-                                rows.len()
-                            )),
+
                             identity,
+                            line: identity,
+                            priority: 0,
                             label: false,
                             body: CardBody::Pair(
                                 next_left.map(|(text, _)| text),
@@ -2621,21 +2768,26 @@ impl CardLayout {
                 }
                 // 放不下双列（窄屏）：按单列渲染，人名单独一行（§08.4.4）。
                 for person in &block.people {
-                    rows.push(CardRow {
-                        block: index,
-                        revision: label_revision(&format!("name/{}", person.subject_id)),
-                        identity: label_revision(&format!("name/{}", person.subject_id)),
-                        label: false,
-                        body: CardBody::Line(CardText::measure(
-                            surface,
-                            &person.label,
-                            None,
-                            content_width,
-                            [label_size, age_size],
-                            true,
-                            0,
-                        )),
-                    });
+                    // 没有名字的人不占一行（单人未具名时 `label` 是空串）。
+                    if !person.label.trim().is_empty() {
+                        rows.push(CardRow {
+                            block: index,
+
+                            identity: label_revision(&format!("name/{}", person.subject_id)),
+                            line: label_revision(&format!("name/{}", person.subject_id)),
+                            priority: 0,
+                            label: false,
+                            body: CardBody::Line(CardText::measure(
+                                surface,
+                                &person.label,
+                                None,
+                                content_width,
+                                [label_size, age_size],
+                                true,
+                                0,
+                            )),
+                        });
+                    }
                     for line in &person.lines {
                         for text in CardText::measure_spans(
                             surface,
@@ -2647,8 +2799,10 @@ impl CardLayout {
                         ) {
                             rows.push(CardRow {
                                 block: index,
-                                revision: row_revision(&line.spans),
+
                                 identity: row_identity(&line.spans),
+                                line: label_revision(&line.id),
+                                priority: line.priority,
                                 label: false,
                                 body: CardBody::Line(text),
                             });
@@ -2678,8 +2832,10 @@ impl CardLayout {
                 {
                     rows.push(CardRow {
                         block: index,
-                        revision: row_revision(&line.spans),
+
                         identity: row_identity(&line.spans),
+                        line: label_revision(&line.id),
+                        priority: line.priority,
                         label: first && narrow && part == 0,
                         body: CardBody::Line(text),
                     });
@@ -2737,41 +2893,60 @@ impl CardLayout {
         self.rows_top() + rows + self.padding
     }
 
-    /// 能放几行：放不下的部分折叠成「还有 N 条」（用户明确要求不设翻页键）。
-    fn pages(&self, height: i32) -> Vec<std::ops::Range<usize>> {
-        if self.height() <= height || self.rows.is_empty() {
-            return vec![0..self.rows.len()];
-        }
-        let capacity =
-            (height - self.rows_top() - self.footer_height - self.padding - self.gap).max(1);
-        let mut pages = Vec::new();
-        let (mut start, mut used, mut previous) = (0, 0, None);
+    /// 把视觉行按逻辑情报分组：一条情报折成几行仍然是同一条（E16）。
+    fn groups(&self) -> Vec<CardGroup> {
+        let mut groups: Vec<CardGroup> = Vec::new();
+        let mut previous_block: Option<usize> = None;
         for (index, row) in self.rows.iter().enumerate() {
-            let before = self.before_row(row.block, previous);
-            let current = before + row.body.height();
-            let keep_block_together = if previous.is_some_and(|previous| previous != row.block) {
-                let body_height = self.rows[index..]
-                    .iter()
-                    .take_while(|next| next.block == row.block)
-                    .map(|next| next.body.height() + self.line_gap)
-                    .sum::<i32>()
-                    - self.line_gap;
-                body_height + self.before_row(row.block, None) <= capacity
-                    && used + before + body_height > capacity
-            } else {
-                false
-            };
-            if index != start && (used + current > capacity || keep_block_together) {
-                pages.push(start..index);
-                start = index;
-                used = self.before_row(row.block, None) + row.body.height();
-            } else {
-                used += current;
+            let separator = self.before_row(row.block, previous_block);
+            match groups.last_mut() {
+                Some(group) if group.line == row.line => {
+                    group.height += separator + row.body.height();
+                    group.rows.push(index);
+                }
+                _ => groups.push(CardGroup {
+                    line: row.line,
+                    priority: row.priority,
+                    rows: vec![index],
+                    height: separator + row.body.height(),
+                }),
             }
-            previous = Some(row.block);
+            previous_block = Some(row.block);
         }
-        pages.push(start..self.rows.len());
-        pages
+        groups
+    }
+
+    /// 这一屏显示哪些视觉行，以及还有多少条情报没显示。
+    ///
+    /// - 整条裁剪：一条情报要么整条显示，要么整条不显示。
+    /// - 跨区域按 `priority` 取舍：后面区域里更重要的情报可以顶掉前面区域里
+    ///   不那么重要的情报。
+    /// - 「还有 N 条」数的是情报条数，不是折行后的视觉行数。
+    fn visible(&self, height: i32) -> (Vec<usize>, usize) {
+        let groups = self.groups();
+        let logical: Vec<render_policy::LogicalLine> = groups
+            .iter()
+            .map(|group| render_policy::LogicalLine {
+                id: group.line,
+                priority: group.priority,
+                height: group.height,
+            })
+            .collect();
+        // 全部放得下就全显示，不用留「还有 N 条」的位置。
+        let available = height - self.rows_top() - self.padding;
+        let total: i32 = logical.iter().map(|line| line.height.max(0)).sum();
+        if total <= available {
+            return ((0..self.rows.len()).collect(), 0);
+        }
+        // 放不下时要给「还有 N 条」留一行，剩下的情报按优先级取舍。
+        let capacity = (available - self.footer_height - self.gap).max(1);
+        let chosen = render_policy::select_visible_lines(&logical, capacity);
+        let mut rows = Vec::new();
+        for group in &chosen {
+            rows.extend_from_slice(&groups[*group].rows);
+        }
+        let remaining = render_policy::remaining_count(&logical, &chosen);
+        (rows, remaining)
     }
 }
 
@@ -3129,8 +3304,7 @@ fn draw_card_dim(
     let padding = layout.padding;
     let right = width - padding;
     let bottom = layout.height().min(height);
-    let pages = layout.pages(bottom);
-    let page = 0;
+    let (visible_rows, remaining) = layout.visible(bottom);
     // 颜色只由片段语气决定（方案 §08.2），不再按中文关键词猜危险（D10）。
     let ink = |tone: Tone| {
         scale_alpha(
@@ -3168,6 +3342,7 @@ fn draw_card_dim(
             true,
             &ink,
             layout.gap,
+            motion,
         );
         title_top = end;
     }
@@ -3181,7 +3356,7 @@ fn draw_card_dim(
             ),
         );
     }
-    let footer = if pages.len() > 1 {
+    let footer = if remaining > 0 {
         layout.footer_height + layout.gap
     } else {
         0
@@ -3189,7 +3364,7 @@ fn draw_card_dim(
     let limit = bottom - padding - footer;
     let mut top = layout.rows_top();
     let mut previous = None;
-    for row in &layout.rows[pages[page].clone()] {
+    for row in visible_rows.iter().map(|&index| &layout.rows[index]) {
         let text = row_text(row);
         if !text.is_empty()
             && !out_rows
@@ -3227,42 +3402,16 @@ fn draw_card_dim(
         // 新增事实：对应文字 150ms 淡入；刚变化的片段 700ms 亮一档（§09.2）。
         // 不再按整行年龄压暗（D19）：稳定事实一直保持可读，历史事实改用
         // Historical 语气色区分，而不是把线索在余光里渐渐抹掉。
-        let age = motion.get(&row.revision).copied();
-        let appear = match age {
-            Some(age) => {
-                let span = CARD_APPEAR.as_millis() as u32;
-                let done = age.as_millis().min(span as u128) as u32;
-                (255u32 * done / span) as u8
-            }
-            None => 255,
-        };
-        let highlight = match age {
-            Some(age) if age < CARD_HIGHLIGHT => {
-                let span = CARD_HIGHLIGHT.as_millis() as u32;
-                let left = span.saturating_sub(age.as_millis() as u32);
-                (60 * left / span) as u8
-            }
-            _ => 0,
-        };
+        // §04.2 / E13：淡入与高亮按片段算（在 `CardText::draw` 里按每个片段的
+        // 动画键取），行这一层只负责整体明暗。
         let row_ink = |tone: Tone| {
-            let base = scale_alpha(
+            scale_alpha(
                 style
                     .paint
                     .body
                     .police_ink(display_model::tone_rgb(tone), 255),
                 dim,
-            );
-            let scaled = scale_alpha(base, appear);
-            if highlight == 0 {
-                scaled
-            } else {
-                [
-                    scaled[0],
-                    scaled[1],
-                    scaled[2],
-                    scaled[3].saturating_add(highlight),
-                ]
-            }
+            )
         };
         match &row.body {
             CardBody::Line(value) => value.draw(
@@ -3272,6 +3421,7 @@ fn draw_card_dim(
                 false,
                 &row_ink,
                 layout.gap,
+                motion,
             ),
             CardBody::Pair(left, right_part) => {
                 if let Some((column, column_gap)) = layout.columns {
@@ -3283,6 +3433,7 @@ fn draw_card_dim(
                             false,
                             &row_ink,
                             layout.gap,
+                            motion,
                         );
                     }
                     if let Some(right_part) = right_part {
@@ -3293,6 +3444,7 @@ fn draw_card_dim(
                             false,
                             &row_ink,
                             layout.gap,
+                            motion,
                         );
                     }
                 }
@@ -3321,8 +3473,7 @@ fn draw_card_dim(
     }
     if footer > 0 {
         // 不翻页：高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
-        let shown = pages[page].len();
-        let remaining = layout.rows.len().saturating_sub(shown);
+        // N 是没显示的情报条数，不是折行后的视觉行数（方案 V4 §04.3 / E16）。
         surface.text(
             &encode(&format!("还有 {remaining} 条")),
             [padding, limit + layout.gap, right, bottom - padding],
@@ -3332,7 +3483,8 @@ fn draw_card_dim(
             ink(Tone::Secondary),
         );
     }
-    pages.len()
+    // 不分页：卡片只有一页，剩下的折叠成「还有 N 条」。
+    1
 }
 
 /// Renders the layout editor's sample content with the same painter as the HUD.

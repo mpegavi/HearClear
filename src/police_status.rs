@@ -2145,6 +2145,7 @@ impl Intelligence {
                     action_phase: slice.get("actionPhase").cloned().unwrap_or_default(),
                     reported: slice.get("actionPhase").map(String::as_str) == Some("reported"),
                     age_seconds: Some(age_seconds(now, field.observed_at)),
+                    components: component_states(key, &field.values, field.observed_at, now),
                 })
             })
             .collect()
@@ -3562,6 +3563,35 @@ fn component_slice(
     // 方案 V3 §D05：事实级收起不再先于组件判断——只要还有组件活着，这条
     // 事实就留着；全部组件都过期才真的收起。
     shown.then_some(slice)
+}
+
+/// 每个组件此刻的生命周期状态（§04.2 / E12）。
+///
+/// 组件时钟各自独立：`mobility.action` 20 秒就收，车型与颜色按事实级规则走，
+/// 所以「车还写着，但『正在行驶』已经不再说」是正常状态，不是矛盾。
+fn component_states(
+    key: &FieldKey,
+    values: &BTreeMap<String, String>,
+    observed_at: f64,
+    now: f64,
+) -> Vec<(String, lifecycle::Freshness)> {
+    keys::component_names(&key.target, values)
+        .into_iter()
+        .filter_map(|component| {
+            let owned = keys::component_value_keys(&key.target, component);
+            let present = owned.iter().any(|name| {
+                values
+                    .get(*name)
+                    .is_some_and(|text| !text.trim().is_empty())
+            });
+            if !present {
+                return None;
+            }
+            let stamp = keys::component_clock(&key.target, values, component, observed_at);
+            let rule = lifecycle::component_rule(&key.target, component, &key.detail, values);
+            Some((component.to_owned(), rule.at((now - stamp).max(0.0))))
+        })
+        .collect()
 }
 
 fn mobility_clock(values: &BTreeMap<String, String>, fallback: f64) -> f64 {
@@ -8665,6 +8695,22 @@ mod tests {
         status.display_card(now).expect("display card")
     }
 
+    /// 整张卡上的所有片段：标题、块内行、以及人物结构里的行（E11 之后人物也有结构）。
+    fn all_spans(card: &display_model::DisplayCard) -> Vec<&display_model::DisplaySpan> {
+        let mut spans: Vec<&display_model::DisplaySpan> = card.heading.spans.iter().collect();
+        for block in &card.blocks {
+            for line in &block.lines {
+                spans.extend(line.spans.iter());
+            }
+            for person in &block.people {
+                for line in &person.lines {
+                    spans.extend(line.spans.iter());
+                }
+            }
+        }
+        spans
+    }
+
     /// 整张卡上所有片段的（文字, 语气），按出现顺序。
     fn span_tones(card: &display_model::DisplayCard) -> Vec<(String, display_model::Tone)> {
         let mut spans: Vec<(String, display_model::Tone)> = Vec::new();
@@ -9006,9 +9052,10 @@ mod tests {
             ]),
             105.0,
         );
+        // §07.2 / E10：同一主体、同一轮报告，方向并进载具同一行。
         assert_eq!(
             text,
-            "标题：警情动态 [5秒前]\n[现场]\n  通报方向：向北 [5秒前]\n  驾驶红色经典跑车\n"
+            "标题：警情动态 [5秒前]\n[现场]\n  驾驶红色经典跑车 · 向北行驶\n"
         );
     }
 
@@ -9244,11 +9291,8 @@ mod tests {
             100.0,
         );
         let card = status.display_card(105.0).expect("card");
-        let span = card
-            .blocks
-            .iter()
-            .flat_map(|block| block.lines.iter())
-            .flat_map(|line| line.spans.iter())
+        let span = all_spans(&card)
+            .into_iter()
             .find(|span| span.text.contains("杰森"))
             .expect("the reported name reaches the card");
         assert_eq!(
@@ -9260,6 +9304,157 @@ mod tests {
             span.tone,
             crate::police_status::display_model::Tone::Historical,
             "历史叙述走历史色，两者互不覆盖"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 方案 V4 §07.3 / E11：人物始终是「一人一结构」，称谓来自事实层
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn two_unnamed_people_still_get_their_own_names() {
+        let card = card_of(
+            json!([
+                {"target":"clothing","values":{"type":"hoodie","colorKey":"brown","subjectId":"first"},"qualifiers":{"certainty":"confirmed"}},
+                {"target":"clothing","values":{"type":"jacket","colorKey":"black","subjectId":"second"},"qualifiers":{"certainty":"confirmed"}}
+            ]),
+            101.0,
+        );
+        let block = card
+            .blocks
+            .iter()
+            .find(|block| block.kind == display_model::BlockKind::People)
+            .expect("people block");
+        assert_eq!(block.people.len(), 2, "两个人各自成结构");
+        let labels: Vec<&str> = block
+            .people
+            .iter()
+            .map(|person| person.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["嫌犯 A", "嫌犯 B"], "称谓由事实层给出");
+        assert_eq!(
+            block.layout,
+            display_model::Layout::PeopleGrid,
+            "恰好两人、都有内容时用双列"
+        );
+    }
+
+    #[test]
+    fn a_single_named_person_keeps_the_name_as_a_line() {
+        let card = card_of(
+            json!([
+                {"target":"appearance","values":{"name":"杰森","subjectId":"first"},"qualifiers":{"certainty":"confirmed"}}
+            ]),
+            101.0,
+        );
+        let block = card
+            .blocks
+            .iter()
+            .find(|block| block.kind == display_model::BlockKind::People)
+            .expect("people block");
+        assert_eq!(block.layout, display_model::Layout::Rows);
+        assert_eq!(block.people.len(), 1);
+        assert!(
+            block.people[0].label.is_empty(),
+            "单列时名字是普通人物行，不再单起一行名字"
+        );
+        let texts: Vec<String> = block.people[0]
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.contains("杰森")),
+            "名字要留在正文里，带上它自己的确定度：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_two_person_grid_does_not_write_the_name_twice() {
+        let card = card_of(
+            json!([
+                {"target":"appearance","values":{"name":"陈明","subjectId":"first"},"qualifiers":{"certainty":"confirmed"}},
+                {"target":"appearance","values":{"name":"李伟","subjectId":"second"},"qualifiers":{"certainty":"confirmed"}},
+                {"target":"clothing","values":{"type":"hoodie","colorKey":"brown","subjectId":"first"},"qualifiers":{"certainty":"confirmed"}}
+            ]),
+            101.0,
+        );
+        let block = card
+            .blocks
+            .iter()
+            .find(|block| block.kind == display_model::BlockKind::People)
+            .expect("people block");
+        for person in &block.people {
+            let texts: Vec<String> = person
+                .lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect();
+            assert!(
+                !texts.iter().any(|text| text.trim() == person.label),
+                "{} 的名字只出现在列头：{texts:?}",
+                person.label
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 方案 V4 §04.2 / E12：组件各有各的时钟，片段 ID 不随别的行插入而变
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn an_expired_movement_action_stops_but_the_model_stays() {
+        let effects = json!([
+            {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","colorLabel":"红色","movementDetail":"高速行驶","subjectId":"first"},"qualifiers":{"certainty":"confirmed"}}
+        ]);
+        let fresh = display_of(effects.clone(), 105.0);
+        assert!(
+            fresh.contains("高速行驶"),
+            "刚报的时候行驶方式要说：{fresh}"
+        );
+        let later = display_of(effects, 135.0);
+        assert!(later.contains("红色经典跑车"), "车型还在：{later}");
+        assert!(
+            !later.contains("高速行驶"),
+            "动作组件过期后不再复述行驶方式：{later}"
+        );
+    }
+
+    #[test]
+    fn a_fragment_id_survives_another_fact_being_added() {
+        let base = card_of(
+            json!([
+                {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","subjectId":"first"},"qualifiers":{"certainty":"confirmed"}}
+            ]),
+            101.0,
+        );
+        let grown = card_of(
+            json!([
+                {"target":"appearance","values":{"name":"杰森","subjectId":"first"},"qualifiers":{"certainty":"confirmed"}},
+                {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","subjectId":"first"},"qualifiers":{"certainty":"confirmed"}}
+            ]),
+            101.0,
+        );
+        let ids = |card: &display_model::DisplayCard| -> Vec<String> {
+            let mut ids: Vec<String> = all_spans(card).iter().map(|span| span.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        let base_ids = ids(&base);
+        let grown_ids = ids(&grown);
+        assert!(
+            base_ids.iter().all(|id| grown_ids.contains(id)),
+            "插入一条新事实不能改掉旧片段的 ID：{base_ids:?} vs {grown_ids:?}"
         );
     }
 

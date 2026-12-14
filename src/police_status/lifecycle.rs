@@ -160,14 +160,41 @@ struct Override {
     rule: Rule,
 }
 
+/// 进程级覆盖表。生产只有启动时写一次；测试里改成线程局部，否则并行的
+/// 用例会把别的用例装好的规则当成默认表读到。
+#[cfg(not(test))]
 static OVERRIDES: std::sync::Mutex<Vec<Override>> = std::sync::Mutex::new(Vec::new());
 
-fn overrides() -> std::sync::MutexGuard<'static, Vec<Override>> {
+#[cfg(not(test))]
+fn read_overrides<R>(read: impl FnOnce(&[Override]) -> R) -> R {
     match OVERRIDES.lock() {
-        Ok(guard) => guard,
+        Ok(guard) => read(&guard),
         // 锁中毒时沿用已装载的内容，绝不让渲染线程 panic。
-        Err(poisoned) => poisoned.into_inner(),
+        Err(poisoned) => read(&poisoned.into_inner()),
     }
+}
+
+#[cfg(not(test))]
+fn write_overrides(next: Vec<Override>) {
+    match OVERRIDES.lock() {
+        Ok(mut guard) => *guard = next,
+        Err(poisoned) => *poisoned.into_inner() = next,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OVERRIDES: std::cell::RefCell<Vec<Override>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn read_overrides<R>(read: impl FnOnce(&[Override]) -> R) -> R {
+    OVERRIDES.with(|slot| read(&slot.borrow()))
+}
+
+#[cfg(test)]
+fn write_overrides(next: Vec<Override>) {
+    OVERRIDES.with(|slot| *slot.borrow_mut() = next);
 }
 
 #[cfg_attr(not(windows), allow(dead_code))] // Windows 启动时装载覆盖
@@ -298,7 +325,7 @@ pub fn set_overrides(json: &str) -> Result<usize, String> {
         }
     }
     let count = loaded.len();
-    *overrides() = loaded;
+    write_overrides(loaded);
     Ok(count)
 }
 
@@ -325,38 +352,40 @@ fn override_rule(
     values: &std::collections::BTreeMap<String, String>,
 ) -> Option<Rule> {
     let value = |name: &str| values.get(name).map(String::as_str).unwrap_or("");
-    overrides()
-        .iter()
-        .filter(|entry| {
-            entry.target == target
-                && entry
-                    .detail
-                    .as_deref()
-                    .map(|want| want == detail)
-                    .unwrap_or(true)
-                && entry
-                    .component
-                    .as_deref()
-                    .map(|want| Some(want) == component)
-                    .unwrap_or(true)
-                && entry
-                    .state
-                    .as_deref()
-                    .map(|want| want == value("state"))
-                    .unwrap_or(true)
-                && entry
-                    .stage
-                    .as_deref()
-                    .map(|want| want == value("stage"))
-                    .unwrap_or(true)
-        })
-        .max_by_key(|entry| {
-            usize::from(entry.detail.is_some())
-                + usize::from(entry.component.is_some())
-                + usize::from(entry.state.is_some())
-                + usize::from(entry.stage.is_some())
-        })
-        .map(|entry| entry.rule)
+    read_overrides(|entries| {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.target == target
+                    && entry
+                        .detail
+                        .as_deref()
+                        .map(|want| want == detail)
+                        .unwrap_or(true)
+                    && entry
+                        .component
+                        .as_deref()
+                        .map(|want| Some(want) == component)
+                        .unwrap_or(true)
+                    && entry
+                        .state
+                        .as_deref()
+                        .map(|want| want == value("state"))
+                        .unwrap_or(true)
+                    && entry
+                        .stage
+                        .as_deref()
+                        .map(|want| want == value("stage"))
+                        .unwrap_or(true)
+            })
+            .max_by_key(|entry| {
+                usize::from(entry.detail.is_some())
+                    + usize::from(entry.component.is_some())
+                    + usize::from(entry.state.is_some())
+                    + usize::from(entry.stage.is_some())
+            })
+            .map(|entry| entry.rule)
+    })
 }
 
 pub fn rule(

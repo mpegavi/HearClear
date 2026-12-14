@@ -589,7 +589,16 @@ fn line_of(
     let spans = parts
         .iter()
         .enumerate()
-        .map(|(index, (text, tone))| span_of(view, text, format!("{id}/s{index}"), *tone))
+        // §04.2 / E12：片段 ID 由「事实 + 槽位 + 本事实内部的序号」组成，
+        // 前面插入别的行不会把它改掉（位置序号会）。
+        .map(|(index, (text, tone))| {
+            span_of(
+                view,
+                text,
+                format!("{}/{}/s{index}", view.fact_id(), view.slot),
+                *tone,
+            )
+        })
         .collect::<Vec<_>>();
     DisplayLine {
         id,
@@ -634,12 +643,21 @@ fn fact_text(view: &FactView) -> String {
     if view.kind == CardFieldKind::Threat {
         return threat_view(view).0;
     }
+    // 载具与衣着由结构化字段拼（去重、不机械加点）；拼不出来才退回中文投影。
+    if matches!(view.kind, CardFieldKind::Mobility | CardFieldKind::Clothing) {
+        let structured = match view.kind {
+            CardFieldKind::Mobility => vehicle_fact_text(view),
+            _ => person_text(view),
+        };
+        if !structured.trim().is_empty() {
+            return structured;
+        }
+    }
     let text = view.text.trim();
     if !text.is_empty() {
         return text.to_owned();
     }
     match view.kind {
-        CardFieldKind::Threat => threat_view(view).0,
         CardFieldKind::Mobility => vehicle_fact_text(view),
         CardFieldKind::Clothing | CardFieldKind::Appearance => person_text(view),
         _ => String::new(),
@@ -756,9 +774,15 @@ fn location_priority(view: &FactView) -> u8 {
     }
 }
 
-/// 现场块：位置一行、载具一行。方向不跟载具硬拼（§07.4：只有同主体、同一移动
-/// 关系且来源与时间相容才组合），所以方向单独一行。
-#[allow(dead_code)]
+/// 这条事实报的方向（`values.direction`），没有方向返回 `None`。
+fn direction_of(view: &FactView) -> Option<&str> {
+    view.value("direction")
+        .map(str::trim)
+        .filter(|direction| !direction.is_empty())
+}
+
+/// 现场块：位置一行、载具一行。方向不跟载具硬拼（§07.2：只有同主体、同一移动
+/// 关系且来源与时间相容才组合），否则分开写。
 fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
     let mut lines = Vec::new();
     // 位置：同一主体同一槽位只留最新一条。
@@ -813,14 +837,41 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
             .filter(|label| !label.is_empty())
             .map(|label| format!("{label}："))
     };
-    for view in ordered {
+    // §07.2 / E10：同一主体、同一轮报告、两边都还新鲜时，方向并进载具同一行
+    //（`红色经典跑车 · 向北行驶`）。任一条过期、主体不明或报告时间不一致就分开写，
+    // 宁可两行也不把别人的方向按到这辆车上。
+    let mut paired: BTreeMap<String, &FactView> = BTreeMap::new();
+    let mut consumed: Vec<&FactView> = Vec::new();
+    for vehicle in vehicles.values() {
+        if dimmed(vehicle) {
+            continue;
+        }
+        let candidate = ordered.iter().find(|other| {
+            !consumed.iter().any(|used| std::ptr::eq(*used, **other))
+                && direction_of(other).is_some()
+                && other.subject_id == vehicle.subject_id
+                && !dimmed(other)
+                // 方向有自己的组件时钟（§04.2 / E12）：方向过期后单独写
+                // 「最后通报向北」，不会因为车型还在就把旧方向说成现在时。
+                && !other.component_dimmed("direction")
+                && (other.observed_at - vehicle.observed_at).abs() <= 1.0
+        });
+        if let Some(direction) = candidate {
+            consumed.push(direction);
+            paired.insert(vehicle.subject_id.clone(), direction);
+        }
+    }
+    for view in ordered
+        .iter()
+        .filter(|view| !consumed.iter().any(|used| std::ptr::eq(*used, **view)))
+    {
         let mut parts = Vec::new();
         if let Some(tag) = subject_tag(view) {
             parts.push((tag, Tone::Secondary));
         }
         // §07.2 / E03：方向过期后写「最后通报向北」，不再用现在时。
-        let text = match view.value("direction").map(str::trim) {
-            Some(direction) if !direction.is_empty() && dimmed(view) => {
+        let text = match direction_of(view) {
+            Some(direction) if dimmed(view) || view.component_dimmed("direction") => {
                 format!("最后通报{direction}")
             }
             _ => fact_text(view),
@@ -846,11 +897,16 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
             parts.push((prefix, tone));
         }
         parts.push((vehicle_fact_text(view), tone));
+        let mut id = format!("scene/veh/{}", view.subject_id);
+        if let Some(direction) = paired.get(&view.subject_id) {
+            if let Some(word) = direction_of(direction) {
+                parts.push((" · ".to_owned(), Tone::Secondary));
+                parts.push((format!("{word}行驶"), tone_for(direction)));
+                id = format!("scene/veh/{}/dir", view.subject_id);
+            }
+        }
         if let Some(line) = try_line(
-            view,
-            format!("scene/veh/{}", view.subject_id),
-            &parts,
-            1,
+            view, id, &parts, 1,
             // §07.8：载具默认不显示时间（颜色、型号、方向都不带时间）。
             None,
         ) {
@@ -884,39 +940,47 @@ fn vehicle_fact_text(view: &FactView) -> String {
     let text =
         |key: &str| -> Option<&str> { view.value(key).filter(|value| !value.trim().is_empty()) };
     let model = text("model");
-    let era = text("era");
-    let name = match (model, era) {
-        (Some(model), Some(era)) => Some(format!("{model} · {era}")),
-        (Some(model), None) => Some(model.to_owned()),
-        (None, Some(era)) => Some(era.to_owned()),
+    // §07.4 / E09：年代是型号的补充，不能顶掉型号；型号已经报出年代时也不重复。
+    let era = text("era").filter(|era| !model.is_some_and(|model| model.contains(era)));
+    let base = match (model, era) {
+        (Some(model), Some(era)) => format!("{model}（{era}）"),
+        (Some(model), None) => model.to_owned(),
+        (None, Some(era)) => era.to_owned(),
         (None, None) => text("vehicleClass")
             .map(str::to_owned)
             .or_else(|| text("mode").and_then(mode_word).map(str::to_owned))
-            .or_else(|| text("description").map(str::to_owned)),
+            .or_else(|| text("description").map(str::to_owned))
+            .unwrap_or_default(),
     };
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(detail) = text("movementDetail") {
-        parts.push(detail.to_owned());
-    }
-    if let Some(modifier) = text("modifier") {
-        parts.push(modifier.to_owned());
-    }
-    // §7.4：颜色直接贴在型号前面（「红色经典跑车」），不当两段用点分隔。
+    // 颜色用显示名优先（`colorLabel` 是「红色」，`colorKey` 可能只是 `red`），
+    // 型号里已经带了颜色就不再重复。
     let color = text("colorLabel").or_else(|| text("colorKey"));
-    let painted = match (color, name) {
-        (Some(color), Some(name)) if name.contains(color) => name,
-        (Some(color), Some(name)) => format!("{color}{name}"),
-        (Some(color), None) => color.to_owned(),
-        (None, Some(name)) => name,
-        (None, None) => String::new(),
+    let painted = match (color, base) {
+        (Some(color), base) if base.contains(color) => base,
+        (Some(color), base) if base.is_empty() => color.to_owned(),
+        (Some(color), base) => format!("{color}{base}"),
+        (None, base) => base,
     };
-    if !painted.is_empty() && !parts.iter().any(|part| part == &painted) {
-        parts.push(painted);
+    // 车辆状态与行驶方式不是独立信息段，用「的」接到名字前面，不再用「 · 」切开。
+    let mut adjectives: Vec<&str> = Vec::new();
+    for key in ["modifier", "movementDetail"] {
+        // §04.2 / E12：`mobility.action` 有自己的时钟（20 秒），收起后这句话就
+        // 不再说；车型和颜色还留在卡上，两者不同步是正常的。
+        if key == "movementDetail" && !view.component_visible("action") {
+            continue;
+        }
+        if let Some(value) = text(key) {
+            if !painted.contains(value) && !adjectives.contains(&value) {
+                adjectives.push(value);
+            }
+        }
     }
-    if parts.is_empty() {
-        return view.text.clone();
+    let adjectives = adjectives.concat();
+    match (adjectives.is_empty(), painted.is_empty()) {
+        (true, _) => painted,
+        (false, true) => adjectives,
+        (false, false) => format!("{adjectives}的{painted}"),
     }
-    parts.join(" · ")
 }
 
 /// 载具前缀：历史、疑似、以及「有没有驾驶关系」都由结构化字段决定。
@@ -1009,8 +1073,7 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
     if subjects.is_empty() && suspects.is_empty() {
         return None;
     }
-    let named: Vec<_> = subjects.iter().filter(|(id, _)| !id.is_empty()).collect();
-    let two_people = named.len() == 2;
+    let people_count = subjects.len();
     let mut people = Vec::new();
     let mut lines = Vec::new();
     for view in suspects {
@@ -1027,19 +1090,31 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
         }
     }
     for (subject_id, facts) in &subjects {
-        let fallback = match subject_id.as_str() {
-            "suspect_a" => "嫌犯 A".to_owned(),
-            "suspect_b" => "嫌犯 B".to_owned(),
-            "suspect_c" => "嫌犯 C".to_owned(),
-            _ => "嫌犯（未具名）".to_owned(),
-        };
-        let label = facts
+        // §07.3 / E11：称谓由事实层的 `subject.label` 给出（「嫌犯 A」「嫌犯（未具名）」），
+        // 不再在渲染端维护一份 `suspect_a → 嫌犯 A` 的对照表。
+        let alias = facts
+            .iter()
+            .find_map(|view| view.subject.as_ref())
+            .map(|subject| subject.label.trim().to_owned())
+            .filter(|label| !label.is_empty());
+        let name = facts
             .iter()
             .find(|view| view.kind == CardFieldKind::Appearance)
             .and_then(|view| view.value("name"))
+            .map(str::trim)
             .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .unwrap_or(fallback);
+            .map(str::to_owned);
+        // 单人且只有占位称谓时不再单起一行名字；两人以上逐人给名字，否则分不清谁是谁。
+        // 名字只出现在一处：要么做人名列（`DisplayPerson.label`），要么做人物行，
+        // 不能既当标题又当正文（E11）。
+        // 双列必须有人名列；单列时名字就是一条普通人物行（带确定度与语气），
+        // 只有多主体且没人名时才用占位称谓当行头，避免几件衣服分不清是谁的。
+        let grid = people_count == 2;
+        let label = match (name, alias) {
+            (Some(name), _) if grid => name,
+            (None, Some(alias)) if people_count > 1 => alias,
+            _ => String::new(),
+        };
         let mut person_lines = Vec::new();
         // 衣着全部过期时只说一句「衣着信息未更新」，不再逐件复述旧颜色（§07.4）。
         let clothing: Vec<&&FactView> = facts
@@ -1074,15 +1149,24 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
                 }
             }
         }
-        if two_people {
-            people.push(DisplayPerson {
-                subject_id: subject_id.clone(),
-                label,
-                lines: person_lines,
+        // 人名列已经写了名字，正文里同名的行就去掉，避免「杰森：/ 杰森」这种重复。
+        if !label.is_empty() {
+            person_lines.retain(|line| {
+                let text = line
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>();
+                text.trim() != label
             });
-        } else {
-            lines.extend(person_lines);
         }
+        person_lines.sort_by_key(|line| line.priority);
+        // §07.3 / E11：不管几个人，都保持「一人一结构」；双列只是排版，不是结构。
+        people.push(DisplayPerson {
+            subject_id: subject_id.clone(),
+            label,
+            lines: person_lines,
+        });
     }
     // 摘要在前、人物在后：人数与身份先立住，再逐人展开。
     lines.sort_by_key(|line| line.priority);
@@ -1093,7 +1177,7 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
         // 不能把内部 ID（`suspect_a`）当标签写到界面上。
         label: String::new(),
         priority: 0,
-        layout: if two_people {
+        layout: if people.len() == 2 && people.iter().all(|person| !person.lines.is_empty()) {
             Layout::PeopleGrid
         } else {
             Layout::Rows
@@ -1144,7 +1228,8 @@ fn person_text(view: &FactView) -> String {
                 }
             }
             if text.is_empty() {
-                return fact_text(view);
+                // 不能再调 `fact_text`：它对衣着也会转到本函数，空字段会来回递归。
+                return view.text.trim().to_owned();
             }
             text
         }

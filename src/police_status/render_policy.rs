@@ -116,6 +116,81 @@ impl RedrawReasons {
 /// 一行在屏幕上的快照：身份、文字、纵坐标。
 pub type RowSnapshot = (u64, String, i32);
 
+/// 一条逻辑情报（一条 `DisplayLine`）在卡片里的占用。
+///
+/// 折行后的多个视觉行仍然算一条情报：卡片裁剪的是情报，不是视觉行
+/// （方案 V4 §04.3 / E16）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogicalLine {
+    /// 这条情报的稳定标识。
+    pub id: u64,
+    /// 重要程度：数字小的更重要（0 最要紧）。
+    pub priority: u8,
+    /// 这条情报占的高度（折行后的全部行）。
+    pub height: i32,
+}
+
+/// 这一屏放得下哪些情报，返回它们在 `lines` 里的下标。
+///
+/// - 整条裁剪：一条情报要么整条显示，要么整条不显示，绝不显示半截。
+/// - 跨区域按 `priority` 取舍：后面区域里更重要的情报，可以顶掉前面区域里
+///   不那么重要的情报（方案 V4 §04.3 / D-08 / E16）。
+pub fn select_visible_lines(lines: &[LogicalLine], capacity: i32) -> Vec<usize> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let total: i32 = lines.iter().map(|line| line.height.max(0)).sum();
+    if total <= capacity {
+        return (0..lines.len()).collect();
+    }
+    // 先取按顺序能放下的最长前缀，保证内容顺序稳定。
+    let mut kept: Vec<usize> = Vec::new();
+    let mut used = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let height = line.height.max(0);
+        if used + height > capacity {
+            break;
+        }
+        used += height;
+        kept.push(index);
+    }
+    // 跨区域取舍：被丢下的情报里如果有更重要的，顶掉已选里最不重要的那条。
+    for _ in 0..lines.len() {
+        let Some(worst) = kept
+            .iter()
+            .copied()
+            .max_by_key(|&index| (lines[index].priority, index))
+        else {
+            break;
+        };
+        let Some(candidate) = (0..lines.len())
+            .find(|&index| !kept.contains(&index) && lines[index].priority < lines[worst].priority)
+        else {
+            break;
+        };
+        let mut trial: Vec<usize> = kept
+            .iter()
+            .copied()
+            .filter(|&index| index != worst)
+            .collect();
+        trial.push(candidate);
+        let trial_used: i32 = trial.iter().map(|&index| lines[index].height.max(0)).sum();
+        if trial_used > capacity {
+            break;
+        }
+        trial.sort_unstable();
+        kept = trial;
+    }
+    kept
+}
+
+/// 没显示出来的情报条数（「还有 N 条」里的 N）。
+///
+/// N 数的是情报条数，不是折行后的视觉行数（方案 V4 §04.3 / E16）。
+pub fn remaining_count(lines: &[LogicalLine], visible: &[usize]) -> usize {
+    lines.len().saturating_sub(visible.len())
+}
+
 /// 找出"真的被删掉了"的行。
 ///
 /// 判定用行的身份（背后的事实），不用行号，也不用"上一帧有没有画出来"：
@@ -283,5 +358,69 @@ mod tests {
             Duration::from_millis(220)
         )
         .is_empty());
+    }
+
+    #[test]
+    fn a_line_is_kept_whole() {
+        let lines = [
+            LogicalLine {
+                id: 1,
+                priority: 0,
+                height: 10,
+            },
+            LogicalLine {
+                id: 2,
+                priority: 0,
+                height: 10,
+            },
+            LogicalLine {
+                id: 3,
+                priority: 0,
+                height: 10,
+            },
+        ];
+        // 放得下两条：第三条整条不显示，不显示半截。
+        assert_eq!(select_visible_lines(&lines, 25), vec![0, 1]);
+        assert_eq!(
+            remaining_count(&lines, &select_visible_lines(&lines, 25)),
+            1
+        );
+    }
+
+    #[test]
+    fn the_remaining_count_counts_facts_not_visual_rows() {
+        let lines = [
+            LogicalLine {
+                id: 1,
+                priority: 0,
+                height: 30,
+            },
+            LogicalLine {
+                id: 2,
+                priority: 0,
+                height: 30,
+            },
+        ];
+        let visible = select_visible_lines(&lines, 30);
+        assert_eq!(visible, vec![0]);
+        assert_eq!(remaining_count(&lines, &visible), 1);
+    }
+
+    #[test]
+    fn a_more_important_fact_from_a_later_area_takes_the_place_of_a_less_important_one() {
+        let lines = [
+            LogicalLine {
+                id: 1,
+                priority: 5,
+                height: 10,
+            },
+            LogicalLine {
+                id: 2,
+                priority: 1,
+                height: 10,
+            },
+        ];
+        // 前一条次要、后一条更要：只放得下一条时留更要的那条。
+        assert_eq!(select_visible_lines(&lines, 10), vec![1]);
     }
 }

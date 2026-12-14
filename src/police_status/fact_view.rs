@@ -117,11 +117,39 @@ pub(crate) struct FactView {
     pub reported: bool,
     /// 距离现在多少秒（渲染端的时间桶）。
     pub age_seconds: Option<u32>,
+    /// 每个组件各自的生命周期状态（组件名 → Freshness）。
+    ///
+    /// 一条事实由若干部件组成：一辆车的型号和「正在行驶」不是一回事，
+    /// 衣着的一个部位也不该跟着另一个部位一起变旧（§04.2 / E12）。组合器
+    /// 用这张表决定某个部件还能不能写、要不要改写成「最后通报…」。
+    pub components: Vec<(String, Freshness)>,
 }
 
 impl FactView {
     pub(crate) fn value(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str)
+    }
+
+    /// 某个组件现在的生命周期状态；没登记组件的事实返回 `None`。
+    pub(crate) fn component_state(&self, name: &str) -> Option<Freshness> {
+        self.components
+            .iter()
+            .find(|(component, _)| component == name)
+            .map(|(_, state)| *state)
+    }
+
+    /// 这个组件还该不该出现在卡面上（没登记就按整条事实现状判断）。
+    pub(crate) fn component_visible(&self, name: &str) -> bool {
+        self.component_state(name)
+            .map(Freshness::visible)
+            .unwrap_or_else(|| self.freshness.visible())
+    }
+
+    /// 这个组件是否已经旧到只能写「最后通报…」。
+    pub(crate) fn component_dimmed(&self, name: &str) -> bool {
+        self.component_state(name)
+            .map(Freshness::dimmed)
+            .unwrap_or_else(|| self.freshness.dimmed())
     }
 
     /// 是否只是「可能」。
