@@ -763,19 +763,23 @@ fn rank_candidates(
 /// 所以判定改成「每一个视图都安静才算安静」，只要还有一路有声音就继续查询。
 /// 分块比较而不是整窗求平均，是为了让一窗里的短促语音也能被看见：
 /// 整窗平均会把 200 ms 的一句话稀释进 2 秒的窗口里，听起来像静音。
-fn every_view_silent(views: &[&[f32]], tail_samples: usize, block: usize, db: f64) -> bool {
+fn view_silent(samples: &[f32], tail_samples: usize, block: usize, db: f64) -> bool {
     let block = block.max(1);
     let floor = 10f64.powf(db / 10.0);
-    views.iter().all(|samples| {
-        let tail = &samples[samples.len().saturating_sub(tail_samples.max(1))..];
-        tail.rchunks(block).all(|window| {
-            window
-                .iter()
-                .map(|&sample| f64::from(sample).powi(2))
-                .sum::<f64>()
-                < floor * window.len() as f64
-        })
+    let tail = &samples[samples.len().saturating_sub(tail_samples.max(1))..];
+    tail.rchunks(block).all(|window| {
+        window
+            .iter()
+            .map(|&sample| f64::from(sample).powi(2))
+            .sum::<f64>()
+            < floor * window.len() as f64
     })
+}
+
+fn every_view_silent(views: &[&[f32]], tail_samples: usize, block: usize, db: f64) -> bool {
+    views
+        .iter()
+        .all(|samples| view_silent(samples, tail_samples, block, db))
 }
 
 /// 这一窗里最响的一路视图——NPC 与警频专用。
@@ -798,17 +802,38 @@ fn loudest_view<'a>(views: &[&'a [f32]], tail_samples: usize) -> (usize, &'a [f3
 }
 
 /// 查询输入按频道分工：广播类（音乐、电台）固定用 `views[0]` 的 mid，
-/// 绝不被最响的原始声道替换；NPC 与警频维持多视图策略，取最响的一路。
-fn query_view<'a>(
+/// 绝不被最响的原始声道替换；NPC 与警频优先 mid——混音里两边都听得见，
+/// 只有 mid 这一拍静音（左右反相抵消等）时才退到最响的原始声道。
+fn primary_view<'a>(
     channel: Channel,
     views: &[&'a [f32]],
     tail_samples: usize,
+    block: usize,
+    db: f64,
 ) -> (usize, &'a [f32]) {
-    if matches!(channel, Channel::Music | Channel::Radio) {
-        (0, views[0])
-    } else {
-        loudest_view(views, tail_samples)
+    if !matches!(channel, Channel::Npc | Channel::Police) {
+        return (0, views[0]);
     }
+    if !view_silent(views[0], tail_samples, block, db) {
+        return (0, views[0]);
+    }
+    loudest_view(views, tail_samples)
+}
+
+/// 这一窗还剩下哪些视图要查：主视图已经查过，`tried` 是 hint 探过的那一路。
+/// 每条视图每窗最多查一次；mid 即使不是主视图也会被列进来。
+fn remaining_views(count: usize, primary: usize, tried: &[usize]) -> Vec<usize> {
+    (0..count)
+        .filter(|index| *index != primary && !tried.contains(index))
+        .collect()
+}
+
+/// 输入格式（采集率 + 视图布局）。变化即新的声学段：旧段的声学状态全部作废。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CaptureFormat {
+    rate: u32,
+    /// 视图条数：1 = 只有 mid；>1 = mid + 原始声道。
+    views: usize,
 }
 
 /// 广播类只查 mid；NPC/警频才逐声道查独立视图。
@@ -927,6 +952,8 @@ struct WindowDiagnostics {
     residual_verified: u64,
     residual_rejected: u64,
     residual_published: u64,
+    /// 因为各视图长度不一致而退化为只用 mid 的包数（缺测，不能算 L/R）。
+    view_missing: u64,
 }
 
 impl WindowDiagnostics {
@@ -948,14 +975,15 @@ impl WindowDiagnostics {
             self.best_votes
         );
         let common = format!(
-            "{common} top {} votes (track {}) query {} anchors {} led {} rej_fresh {} rej_span {}",
+            "{common} top {} votes (track {}) query {} anchors {} led {} rej_fresh {} rej_span {} view_missing {}",
             self.top_votes,
             self.top_track,
             self.query_hashes,
             self.anchors,
             self.led,
             self.rejected_fresh,
-            self.rejected_span
+            self.rejected_span,
+            self.view_missing
         );
         if channel == Channel::Police {
             let police = format!(
@@ -1048,6 +1076,7 @@ impl WindowDiagnostics {
             residual_verified: delta(self.residual_verified, previous.residual_verified),
             residual_rejected: delta(self.residual_rejected, previous.residual_rejected),
             residual_published: delta(self.residual_published, previous.residual_published),
+            view_missing: delta(self.view_missing, previous.view_missing),
             top_track: self.top_track,
             sample: self.sample.clone(),
             probe_micros_last: self.probe_micros_last,
@@ -1103,6 +1132,7 @@ impl WindowDiagnostics {
         self.residual_verified += other.residual_verified;
         self.residual_rejected += other.residual_rejected;
         self.residual_published += other.residual_published;
+        self.view_missing += other.view_missing;
         if other.top_votes > self.top_votes {
             self.top_votes = other.top_votes;
             self.top_track = other.top_track;
@@ -1718,6 +1748,7 @@ impl Radio {
             session: None,
             session_pcm: None,
             session_hits: Vec::new(),
+            format: None,
         };
         stream.apply_rate(rate);
         Ok(stream)
@@ -1928,9 +1959,10 @@ impl Radio {
         };
         // 静音判定覆盖所有视图：左右两路反相时混音正好抵消成 0，
         // 而两个声道各自都响得很清楚。查询输入按频道分工：广播类固定 mid，
-        // NPC/警频取最响的那一路（见 `query_view`）。
+        // NPC/警频有声时优先 mid，mid 静音才退到最响的原始声道（见 `primary_view`）。
         let quiet = every_view_silent(views, tail_samples, block, config.silence_db);
-        let (input_index, input) = query_view(self.channel, views, tail_samples);
+        let (input_index, input) =
+            primary_view(self.channel, views, tail_samples, block, config.silence_db);
         // 单声道没有左右视图：那是缺测，不能拿同一份 mid 当 L/R 去算均衡。
         let sides = stereo_views(views);
         if quiet {
@@ -1970,7 +2002,7 @@ impl Radio {
         }
         self.quiet_since = None;
         self.attempted_windows += 1;
-        let samples = shared_resample(input, rate, config.rate);
+        let mut samples = shared_resample(input, rate, config.rate);
         // 上游 `conversation.py:203`：只有锚点仍在 coast+.6 秒内（或正处在预测桥接
         // 中）才用 -48dB 的低门；否则退回 -42dB 的起始门，免得锁丢失后把远处弱噪声
         // 当成人声。
@@ -2028,7 +2060,8 @@ impl Radio {
                 Heard::Found(matched) => matched,
             }
         };
-        let primary = ViewHit::new(
+        let primary = ViewHit::from_view(
+            input_index,
             matched,
             self.last_votes,
             std::mem::take(&mut self.media_pairs),
@@ -2041,27 +2074,32 @@ impl Radio {
         let has_side = probes_side_views(self.channel)
             && views.len() > 1
             && views[1..].iter().any(|view| channels_differ(view, input));
+        let mut chosen_view = input_index;
         let mut matched = if has_side {
             let fingerprint_rate = self.library.config.rate;
             let interval = self.library.config.interval;
             let warmup = self.library.config.warmup;
             let min_votes = self.library.config.min_votes;
             let mut hits = vec![primary];
-            // `view_of[i]` 记住 `hits[i]` 来自哪一路视图（0 = 混音，其余 = 声道）。
-            let mut view_of = vec![input_index];
             let mut seed: Option<Vec<f32>> = None;
             // 上一窗成功命中的那一路独立声道，若还在 1.6×interval 以内，就先只查
             // 它：达到票数门槛就直接沿用，省掉每窗对其它视图的全量重查（上游
             // `target_fingerprint.py:321/342` 的粘性 `view_hint`）。不达标再退回全量。
             let hint = self.view_hint.filter(|&(index, at)| {
-                index >= 1 && index < views.len() && (0.0..=1.6 * interval).contains(&(time - at))
+                index >= 1
+                    && index < views.len()
+                    && index != input_index
+                    && (0.0..=1.6 * interval).contains(&(time - at))
             });
             let mut hinted = false;
+            let mut tried: Vec<usize> = vec![input_index];
             if let Some((index, _)) = hint {
                 let side_samples = shared_resample(views[index], rate, fingerprint_rate);
                 let side_hit = self.probe_channel(&side_samples, time, false)?.found();
+                tried.push(index);
                 if side_hit.is_some() && self.last_votes >= min_votes {
-                    let hit = ViewHit::new(
+                    let hit = ViewHit::from_view(
+                        index,
                         side_hit,
                         self.last_votes,
                         std::mem::take(&mut self.media_pairs),
@@ -2069,16 +2107,16 @@ impl Radio {
                         true,
                     );
                     hits.push(hit);
-                    view_of.push(index);
                     hinted = true;
                 }
             }
             if !hinted {
                 self.view_hint = None;
-                for (index, view) in views.iter().enumerate().skip(1) {
-                    let side_samples = shared_resample(view, rate, fingerprint_rate);
+                for index in remaining_views(views.len(), input_index, &tried) {
+                    let side_samples = shared_resample(views[index], rate, fingerprint_rate);
                     let side_hit = self.probe_channel(&side_samples, time, false)?.found();
-                    let hit = ViewHit::new(
+                    let hit = ViewHit::from_view(
+                        index,
                         side_hit,
                         self.last_votes,
                         std::mem::take(&mut self.media_pairs),
@@ -2092,7 +2130,6 @@ impl Radio {
                         seed = Some(side_samples.to_vec());
                     }
                     hits.push(hit);
-                    view_of.push(index);
                 }
                 if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
                     let warmup_samples = warmup * f64::from(fingerprint_rate);
@@ -2111,22 +2148,14 @@ impl Radio {
                 Some(chosen) => {
                     // 记住这次是哪一路胜出，下一窗优先复用它（`view_hint`）。
                     if chosen.single && chosen.matched.is_some() {
-                        if let Some(slot) = hits
-                            .iter()
-                            .enumerate()
-                            .find(|(_, hit)| {
-                                hit.single && hit.matched.is_some() && hit.votes == chosen.votes
-                            })
-                            .map(|(slot, _)| slot)
-                        {
-                            self.view_hint = Some((view_of[slot], time));
-                        }
+                        self.view_hint = Some((chosen.view, time));
                     } else {
                         self.view_hint = None;
                     }
                     self.media_pairs = chosen.pairs;
                     self.media_queried = chosen.queried;
                     self.last_votes = chosen.votes;
+                    chosen_view = chosen.view;
                     chosen.matched
                 }
                 None => {
@@ -2141,6 +2170,11 @@ impl Radio {
             self.media_queried = primary.queried;
             primary.matched
         };
+        // 胜出视图才是这一窗的证据：独立声道赢了就用那一侧的音频复核/续接/会话，
+        // 而不是拿混音去解释它（A10）。
+        if chosen_view != input_index {
+            samples = shared_resample(views[chosen_view], rate, config.rate);
+        }
         if matched.is_none() && self.channel == Channel::Npc {
             // 先在候选集里做一次真实匹配（上游 context 模式）；认不出来才退回
             // 按目录文本预测一句（bridge）。`precision` 模式只保留前者：它要用
@@ -3353,10 +3387,13 @@ struct ViewHit {
     queried: usize,
     /// 这一路是不是单声道视图（而不是混音）。
     single: bool,
+    /// 给出这个命中的视图下标（mid=0，原始声道 1..）。
+    view: usize,
 }
 
 impl ViewHit {
-    fn new(
+    fn from_view(
+        view: usize,
         matched: Option<Match>,
         votes: usize,
         pairs: Vec<(u32, i32)>,
@@ -3369,7 +3406,19 @@ impl ViewHit {
             pairs,
             queried,
             single,
+            view,
         }
+    }
+
+    #[cfg(test)]
+    fn new(
+        matched: Option<Match>,
+        votes: usize,
+        pairs: Vec<(u32, i32)>,
+        queried: usize,
+        single: bool,
+    ) -> Self {
+        Self::from_view(usize::from(single), matched, votes, pairs, queried, single)
     }
 
     fn waveform(&self) -> bool {
@@ -7339,7 +7388,7 @@ mod tests {
     }
 
     #[test]
-    fn broadcast_queries_use_the_mid_while_npc_uses_the_loudest_view() {
+    fn every_channel_queries_the_mid_when_it_hears_sound() {
         let rate = 16_000usize;
         let mid: Vec<f32> = (0..rate)
             .map(|index| ((index as f32) * 0.01).sin() * 0.1)
@@ -7349,17 +7398,54 @@ mod tests {
             .collect();
         let right: Vec<f32> = left.iter().map(|sample| -sample).collect();
         let views = [&mid[..], &left[..], &right[..]];
-        for channel in [Channel::Music, Channel::Radio] {
-            let (index, view) = query_view(channel, &views, rate / 8);
-            assert_eq!(index, 0, "{channel:?} queries the mid");
+        for channel in [
+            Channel::Music,
+            Channel::Radio,
+            Channel::Npc,
+            Channel::Police,
+        ] {
+            let (index, view) = primary_view(channel, &views, rate / 8, rate / 8, -65.0);
+            assert_eq!(index, 0, "{channel:?} prefers the mid");
             assert_eq!(view, &mid[..]);
-            assert!(!probes_side_views(channel));
+        }
+        assert!(!probes_side_views(Channel::Music));
+        assert!(!probes_side_views(Channel::Radio));
+        assert!(probes_side_views(Channel::Npc));
+        assert!(probes_side_views(Channel::Police));
+    }
+
+    #[test]
+    fn a_silent_mid_falls_back_to_the_loudest_channel() {
+        let rate = 16_000usize;
+        let mid = vec![0.0f32; rate];
+        let left: Vec<f32> = (0..rate)
+            .map(|index| ((index as f32) * 0.02).sin() * 0.9)
+            .collect();
+        let right: Vec<f32> = left.iter().map(|sample| -sample).collect();
+        let views = [&mid[..], &left[..], &right[..]];
+        for channel in [Channel::Music, Channel::Radio] {
+            let (index, view) = primary_view(channel, &views, rate / 8, rate / 8, -65.0);
+            assert_eq!(index, 0, "{channel:?} keeps the mid");
+            assert_eq!(view, &mid[..]);
         }
         for channel in [Channel::Npc, Channel::Police] {
-            let (index, _) = query_view(channel, &views, rate / 8);
-            assert!(index != 0, "{channel:?} picks the loudest channel");
-            assert!(probes_side_views(channel));
+            let (index, _) = primary_view(channel, &views, rate / 8, rate / 8, -65.0);
+            assert!(index != 0, "{channel:?} falls back to a raw channel");
         }
+    }
+
+    #[test]
+    fn a_view_is_searched_at_most_once_per_window() {
+        assert_eq!(remaining_views(3, 0, &[]), vec![1, 2]);
+        assert_eq!(
+            remaining_views(3, 1, &[]),
+            vec![0, 2],
+            "mid is searched too"
+        );
+        assert_eq!(remaining_views(3, 0, &[2]), vec![1]);
+        assert_eq!(remaining_views(3, 2, &[2]), vec![0, 1]);
+        assert_eq!(remaining_views(3, 0, &[1, 2]), Vec::<usize>::new());
+        assert!(remaining_views(1, 0, &[]).is_empty());
     }
 
     #[test]
@@ -7497,6 +7583,8 @@ pub struct Stream {
     /// 命中说明同一个窗被别的频道或别的相位复用过了，不必重算。
     shared_hits: u64,
     shared_misses: u64,
+    /// 最近一次推入的采集格式（采样率 + 视图布局）。变了就是新的声学段。
+    format: Option<CaptureFormat>,
 }
 
 impl Stream {
@@ -7547,8 +7635,8 @@ impl Stream {
         self.limit = frames(config.window);
         self.until_query = frames(warmup);
         self.rate = rate;
-        self.views.clear();
         self.reset_acoustic_segment();
+        self.format = None;
     }
 
     /// 新的声学段：连续重采样、流式会话、证据身份与在途提名全部作废。
@@ -7556,15 +7644,19 @@ impl Stream {
     /// 只清与音频段相关的状态；警情业务状态由 `Radio::reset` 那一层管
     /// （`status.forget()` 不在这里）。
     fn reset_acoustic_segment(&mut self) {
+        for view in &mut self.views {
+            view.clear();
+        }
+        self.until_query = self.warmup;
+        self.regular_queries = 0;
         self.session = None;
         self.session_pcm = None;
         self.session_hits.clear();
         self.push_started = None;
         self.pushed_seconds = 0.0;
-        self.radio.session_hits.clear();
-        self.radio.session_evidence.clear();
-        self.radio.session_nominated = 0;
-        self.radio.session_votes = 0;
+        // 声学层全部作废：锁定录音、第二路与桥接、视图提示、发现线程、序列、
+        // 待定候选……业务事实（警情卡）不在这里动。
+        self.radio.reset();
     }
     /// 这一拍是不是插在正常查询中间的路人探测。
     ///
@@ -7626,8 +7718,21 @@ impl Stream {
         if len == 0 {
             return Ok(());
         }
-        // 每一路长度必须和 mid 一致；不一致就退化成只用 mid（安全的默认）。
+        // 每一路长度必须和 mid 一致；不一致就退化成只用 mid（安全的默认），
+        // 并记下这次缺测——不能把 mid 当成 L/R 去算均衡。
         let aligned = views.iter().all(|view| view.len() == len);
+        if !aligned {
+            self.radio.diag.view_missing += 1;
+        }
+        // 采集率或视图布局变了：旧段的声学状态（含在途发现结果）全部作废。
+        let format = CaptureFormat {
+            rate: self.rate,
+            views: views.len(),
+        };
+        if self.format.is_some_and(|old| old != format) {
+            self.reset_acoustic_segment();
+        }
+        self.format = Some(format);
         if self.views.len() != views.len() {
             self.views.resize_with(views.len(), VecDeque::new);
         }
@@ -8046,10 +8151,7 @@ impl Stream {
         for view in &mut self.views {
             view.clear();
         }
-        self.until_query = self.warmup;
-        self.regular_queries = 0;
         self.reset_acoustic_segment();
-        self.radio.reset();
         if let Some(police) = self.radio.police.as_mut() {
             police.status.forget();
         }
@@ -8637,6 +8739,81 @@ mod audio_segment {
             "采集重开同样作废证据身份"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 采集布局变了（多声道 ↔ 单声道）也是新的声学段：旧段的锁定、第二路、
+    /// 视图提示和媒体覆盖全部作废，业务事实不在这里动。
+    #[test]
+    fn a_layout_change_resets_the_acoustic_state() {
+        let (dir, radio) = music_radio("layout-reset");
+        let mut stream = radio.stream(48_000).unwrap();
+        let pcm: Vec<f32> = (0..48_000)
+            .map(|index| (index as f32 * 0.02).sin() * 0.2)
+            .collect();
+        stream.push(&pcm, 1.0).unwrap();
+        let stereo = stream.push_views(&[&pcm, &pcm, &pcm], 2.0).is_ok();
+        assert!(stereo);
+        assert_eq!(stream.format.map(|format| format.views), Some(3));
+        stream.radio.view_hint = Some((2, 1.5));
+        // 同格式的下一包不清任何东西。
+        stream.push_views(&[&pcm, &pcm, &pcm], 3.0).unwrap();
+        assert_eq!(stream.radio.view_hint, Some((2, 1.5)));
+        stream.radio.locked = Some(Match {
+            track: 1,
+            position: 0.5,
+            observed_at: 3.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        });
+        // 布局变了：声学状态全部作废。
+        stream.push(&pcm, 4.0).unwrap();
+        assert_eq!(stream.format.map(|format| format.views), Some(1));
+        assert!(stream.radio.view_hint.is_none(), "视图提示作废");
+        assert!(stream.radio.locked.is_none(), "锁定录音作废");
+        assert!(stream.session_pcm.is_some(), "新段重新开会话");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 各路长度对不上：退化成只用 mid，并记一次缺测；不能把 mid 当 L/R。
+    #[test]
+    fn an_unaligned_packet_is_counted_as_missing_views() {
+        let (dir, radio) = music_radio("layout-missing");
+        let mut stream = radio.stream(48_000).unwrap();
+        let mid: Vec<f32> = (0..48_000)
+            .map(|index| (index as f32 * 0.02).sin() * 0.2)
+            .collect();
+        let short = vec![0.0f32; 1000];
+        stream.push_views(&[&mid, &short], 1.0).unwrap();
+        assert_eq!(stream.radio.diag.view_missing, 1);
+        assert_eq!(stream.views.len(), 2);
+        stream.push_views(&[&mid, &mid], 2.0).unwrap();
+        assert_eq!(stream.radio.diag.view_missing, 1, "对齐的包不计数");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_chosen_view_reports_which_channel_won() {
+        let left = Match {
+            track: 1,
+            position: 1.0,
+            observed_at: 1.0,
+            waveform: false,
+            continuation: false,
+            alternate: false,
+        };
+        let verified = Match {
+            waveform: true,
+            track: 2,
+            position: 2.0,
+            ..left
+        };
+        let hits = vec![
+            ViewHit::from_view(0, Some(left), 30, vec![], 0, false),
+            ViewHit::from_view(2, Some(verified), 9, vec![], 0, true),
+        ];
+        let chosen = resolve_views(&hits, 0.24, 1.55).expect("one winner");
+        assert_eq!(chosen.view, 2, "胜出的那一路就是它的视图身份");
     }
 
     /// 流式提名只在当前任务范围内算数：范围外与库里没有的录音都不是候选。
