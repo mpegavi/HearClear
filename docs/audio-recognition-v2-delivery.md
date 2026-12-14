@@ -6,13 +6,17 @@
 
 本轮做了两件事：修掉「警情卡标题出现 2 个」这个可见缺陷；把上游 V2 方案
 （A01–A13）逐条拉回 v2.16.0 源码核对，给出实施批次与取舍。
-识别链的 P0 改造按核对结论排批次，尚未开工。
+识别链的 P0 改造按核对结论排批次，批次 0–3 已完成（见第三节）。
 
 ## 提交一览
 
 | 项 | 提交 | 范围 | 分支 | 验证 |
 | --- | --- | --- | --- | --- |
-| 双标题修复 | `63a7a63` | 警情卡内渲染重大事件，不再额外弹独立警情窗口 | `task/police-dual-title` | `cargo test --lib` 515 passed；Windows CI run 49286937304 |
+| 双标题修复 | `63a7a63` | 警情卡内渲染重大事件，不再额外弹独立警情窗口 | `task/police-dual-title` | `cargo test --lib` 515 passed；Windows CI run 49286937304 success |
+| 批次 0 · 基础 | `d4154c9` | 回放保留原始声道 + 多实例评分（A11 前半） | `task/audio-v2-b0` | `cargo test --lib` 541 passed；Windows CI run 49327172314 success |
+| 批次 1 · P0 | `175e36b` | A01 + A02 + A04：双路提交原子化、窗口身份节流 | `task/audio-v2-b1` | `cargo test --lib` 全绿；Windows CI run 49326566053 success |
+| 批次 2 · P0 | `5001aa4` | A03 + A07 + A10：视图计划、段重置、视图证据 | `task/audio-v2-b2` | `cargo test --lib` 546 passed；Windows CI run 49328500525 success |
+| 批次 3 · P0 | `f088ca3` | A05 残差后台有界任务；A11 双路 / 实时混音回放 | `task/audio-v2-b3` | `cargo test --lib` 568 passed；Windows CI run 49348215820 queued |
 
 ## 一 · 警情卡标题出现 2 个
 
@@ -108,19 +112,80 @@
 本轮只作观测指标，不作验收门禁。P0 硬门禁是这四类必须为 0：
 状态污染、双路丢失、未确认事实提交、旧段结果发布。
 
+## 三 · V2 识别链 P0 改造（批次 0–3）
+
+### 批次 0 · 基础 —— 回放读取 / 多实例评分（`d4154c9`，`task/audio-v2-b0`）
+
+- `src/wav.rs`：新增保留原始声道的 `WavViews` 与 `read_views` / `read_all_views`；
+  旧 `Wav::read` 的声道平均语义不变，不能分离的格式直接拒绝。
+- `src/benchmark.rs`：`MultiLabels` 标注格式（channel / lane / audio_id / occurrence /
+  start / end / 参考位置 / aliases / allow_prediction / negative）与 `score_truths`；
+  按频道、车道、录音、发生实例、时间窗匹配，支持重叠实例、负样本、别名。
+- `src/bin/hearclear-check.rs`：`--score-multi`（`--pace realtime|offline`、
+  `--interval`、`--single-push`、`--speed`）。
+- `src/radio.rs`：`Stream::partner_locked` 暴露第二路。
+- 新测试：`benchmark::…`（`one_detection_satisfies_at_most_one_instance`、
+  `the_two_lanes_are_matched_separately` 等）、`wav::…`。
+- 验证：`cargo test --lib` 541 passed / 0 failed；Windows CI run 49327172314 success。
+
+### 批次 1 · P0 —— A01 + A02 + A04（`175e36b`，`task/audio-v2-b1`）
+
+- A01 / A02：第二路提名只写入 `lane_proposal`（`stage_lane` 候选），候选期不碰已提交的
+  `partner` 与警情事实；主路这一窗确认落位时 `commit_lane` 与主路一起做联合拟合、
+  车道规则与事实写入，主路没落位就随窗口丢掉。
+- A04：`residual_window_open` 按窗口身份节流：同一时刻（同一窗）只算一次请求，时钟回跳不算重复。
+- 新测试：`a_partner_proposal_waits_for_the_main_route`、
+  `a_failed_candidate_does_not_drop_the_committed_partner`、
+  `a_residual_request_in_the_same_window_is_not_asked_again`。
+- 验证：Windows CI run 49326566053 success。
+
+### 批次 2 · P0 —— A03 + A07 + A10（`5001aa4`，`task/audio-v2-b2`）
+
+- A03：`primary_view`：NPC / 警频有声时优先 mid，mid 静音才退到最响的原始声道；
+  `remaining_views` 让每条视图每窗最多查一次；`view_hint` 指向胜出视图。
+- A07：采集率 / 视图布局变化即新声学段，`reset_acoustic_state` 清声学层（锁定、第二路、
+  视图提示、发现线程、序列、待定候选），不动业务事实；视图长度不一致退化成只用 mid
+  并记 `view_missing`。
+- A10：`ViewHit` 带视图下标（`view`），胜出视图的音频用来复核 / 续接 / 会话。
+- 新测试：`every_channel_queries_the_mid_when_it_hears_sound`、
+  `a_view_is_searched_at_most_once_per_window`、`a_layout_change_resets_the_acoustic_state`、
+  `an_unaligned_packet_is_counted_as_missing_views`、`the_chosen_view_reports_which_channel_won`。
+- 验证：`cargo test --lib` 546 passed / 0 failed；Windows CI run 49328500525 success。
+
+### 批次 3 · P0 —— A05 残差后台有界任务 + A11 双路 / 实时混音回放（`f088ca3`，`task/audio-v2-b3`）
+
+- A05：`ResidualWorker`（仅警频、`Radio::open_searcher` 自开线程）收 `ResidualTask`：
+  主线程只持有界不可变 `Arc` 参考快照与对齐参数并入队（1 在途 + 1 最新待处理）；
+  后台做滤波、相减、哈希、倒排检索；搜索循环有 deadline 与 epoch 检查点。
+  结果落地前核对 epoch / 窗口 / 主路实例并按当前位置重对齐，再在原始 PCM 上独立复核
+  （残差票数只提名，不直接确认警情）。诊断新增 `residual_attempted` / `suppressed` /
+  `throttled` / `queued` / `expired` 与拒绝原因。
+- A11：`--score-multi` 支持 `--mix WAV [--mix-offset] [--mix-gain] [--mix-channel] [--mix-lane]`
+  （可重复），`WavViews::mix` / `trim` 按 offset 把混音折进指定频道的车道；实时 / 离线
+  都能回放，主路 / 第二路各对自己的真值实例评分。
+- 新测试：`residual_worker::…` 6 个；`benchmark::replay_tests` / `wav::…` /
+  `hearclear-check` 的 mix 相关测试。
+- 验证：`cargo test --lib` 568 passed / 0 failed；`cargo check --all-targets` 0 warning；
+  Windows CI run 49348215820 queued。
+
 ## 未做项
 
-- V2 识别链 P0 改造（批次 0–3）尚未开工。
-- A06 / A08 / A12 / A09 / A10 的 P1 部分（A11 已并入批次 0 / 3）。
+- 批次 4–6 尚未开工：A06 / A08 / A12 / A09 / A10 的 P1 部分、A13 剩余四点。
 - 真实资源回放基准：真实资源包当前不可得，基准标 BLOCKED，
   批次 0 先用合成 fixture 与注入式慢任务做端到端，不用合成结果冒充真实识别率。
-- A13 剩余四点（警情卡普通位置文案、威胁来源要求、徒步方向、车辆组件高亮）待批次 6。
 
 ## 验证记录
 
 | 范围 | 结果 |
 | --- | --- |
 | `cargo test --lib`（双标题修复后） | 515 passed / 0 failed |
+| `cargo test --lib`（批次 0 后） | 541 passed / 0 failed |
+| `cargo test --lib`（批次 2 后） | 546 passed / 0 failed |
+| `cargo test --lib`（批次 3 后） | 568 passed / 0 failed |
 | `cargo fmt` | 通过 |
-| Windows CI（`task/police-dual-title`） | run 49286937304 — 待核对 |
+| Windows CI（`task/police-dual-title`） | run 49286937304 success |
 | Windows CI（main v2.16.0） | run 49259124486 success |
+| Windows CI（`task/audio-v2-b0`） | run 49327172314 success |
+| Windows CI（`task/audio-v2-b1`） | run 49326566053 success |
+| Windows CI（`task/audio-v2-b2`） | run 49328500525 success |
+| Windows CI（`task/audio-v2-b3`） | run 49348215820 queued |
