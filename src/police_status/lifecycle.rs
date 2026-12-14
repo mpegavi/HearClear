@@ -591,9 +591,8 @@ pub fn next_bucket_change(reference_at: f64, now: f64) -> Option<f64> {
         return None;
     }
     let elapsed = (now - reference_at).max(0.0);
-    let step = if elapsed < 5.0 {
-        5.0
-    } else if elapsed < 30.0 {
+    let step = if elapsed < 30.0 {
+        // 0–5 秒与 5–30 秒都是 5 秒一档（`format_age` 的口径）。
         5.0
     } else if elapsed < 60.0 {
         10.0

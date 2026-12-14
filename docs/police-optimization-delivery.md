@@ -248,3 +248,42 @@ D16 与需求原文的差异：操作者明确「配置键不需要了，全显�
 `lifecycle::next_change_from_rule`、`lifecycle::next_lifecycle_change`，
 分别由 `the_next_bucket_lands_on_the_bucket_edge`、`a_bucket_change_is_never_in_the_past`、
 `the_next_lifecycle_change_is_the_next_threshold` 覆盖。
+
+## v2.13.0 · 方案 V4 批次 2（E14 / E04 / E18 / E19：过期语义、单一状态投影与结构化入库）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| E14 | 标题历史化不再读固定阈值，改跟事实自己的生命周期 | `composer::heading` 只读 `PhaseSignal.freshness`；旧 `search_heading` 退为测试对照 | `a_sighting_turns_into_a_last_report_once_it_is_stale`、`losing_the_sighting_while_the_search_runs_changes_the_title` |
+| E04 | 目视来源分流；单观察者的 lost 不算全局跟丢；heat 不无条件早退；possible/future/historical 不改标题 | `ReportSource` / `PhaseSignal` / `StatusContext` / `Intelligence::status_context()`；标题七段判定 | `a_single_watchers_loss_does_not_become_a_global_loss`、`an_expired_heat_does_not_cover_a_newer_sighting`、`a_witness_report_stays_a_report_beside_a_chase` |
+| E18 | 确定度、时间范围、来源三个维度不再互相覆盖 | `fact_view::CertaintyProfile`；`fact_views` 顺序改为 显示类型 → 组件切片 → 结构化有效性 → 生命周期 → 中文投影 | `a_historical_possible_report_keeps_both_qualities`、`the_default_rules_follow_the_published_table` |
+| E19 | 只报结构化字段的事实不消失；不画空行 | `composer::fact_text` 结构化兜底 + `composer::try_line` | `a_fact_with_only_structured_fields_still_renders_and_never_says_nothing` |
+
+生命周期表按方案 §05.3 校正：`location.destination` = fading 15/45/45（D-01）、
+`appearance` = known_after 5（D-02）、`mobility` 徒步与乘车同为 aged 30/60（D-04）。
+
+## v2.14.0 · 方案 V4 批次 3（E03 / E05 / E06 / E07 / E08 / E15：语气分级、人数摘要与主体归属）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| E03 | 历史口吻不再只看时态 | `composer::dimmed`（`is_historical() \|\| freshness.dimmed()`）接管 `tone_for` / `vehicle_prefix` / 方向行 / 衣着行 | `a_stale_vehicle_becomes_a_last_known_vehicle`、`a_stale_direction_becomes_a_last_report`、`stale_clothing_is_replaced_by_one_line` |
+| E05 | suspects 的人数、身份、分散进卡 | `composer::suspects_text` + `people_block` 先出摘要再出人 | `the_group_summary_precedes_the_people`、`a_group_summary_alone_still_renders`、`a_split_group_turns_into_history_after_a_minute` |
+| E06 | 多主体时现场行写清是谁 | `scene_lines_fact` 统计非空 `subject_id`，多主体时加「嫌犯 A：」 | `two_subjects_get_their_name_on_each_scene_line`、`a_single_subject_does_not_repeat_its_name_on_the_scene` |
+| E07 / E08 | 威胁文字与颜色按来源分级 | `composer::threat_view`（未发现武器 / 目击者报告持械 / 疑似持械 / 确认持械 / 通报持械）+ `composer::event_tone` | `a_witness_weapon_report_is_written_as_a_witness_report`、`a_police_confirmed_weapon_report_keeps_the_red`、`an_event_is_coloured_by_what_happened` |
+| E15 | 修正认可了错误结果的快照，并把回归迁到 DisplayCard 链路 | `snapshot_four` / `snapshot_five` 期望修正 + 12 条 DisplayCard 断言 | `snapshot_four_a_witness_reports_a_weapon`、`snapshot_five_two_people` |
+
+D-05：全仓称谓统一为「嫌犯」（旧「嫌疑人 A / N 人」）。
+
+## v2.15.0 · 方案 V4 批次 4–5（E09–E13 / E16：事实身份、片段动画、整条裁剪 + 回归交付）
+
+| 项 | 目标 | 落点 | 测试 |
+| --- | --- | --- | --- |
+| E09 | 衣着/载具按结构化连写，不再「 · 」机械拼接 | `composer::vehicle_fact_text` / `person_text` | `snapshot_five_two_people`、`snapshot_two_the_vehicle_and_the_direction` |
+| E10 | 方向与载具在同主体、同一轮、都新鲜时合并 | `composer::scene_lines_fact` | `snapshot_two_the_vehicle_and_the_direction` |
+| E11 | 人物身份由事实层给，每人一段 | `composer::people_block`（`FactView.subject.label`） | `two_unnamed_people_still_get_their_own_names`、`a_two_person_grid_does_not_write_the_name_twice` |
+| E12 | 每条事实、每个组件有自己的时钟与稳定片段 ID | `FactView.components`（`component_visible` / `component_dimmed`）、片段 ID = 事实 + 槽位 + 序号 | `an_expired_movement_action_stops_but_the_model_stays`、`a_fragment_id_survives_another_fact_being_added` |
+| E13 | 动画落到片段级 | `overlay::fragment_key` / `fragment_ink` / `CardRun.motion` | Windows CI 覆盖的渲染端测试 |
+| E16 | 超高时整条裁剪、跨区域按优先级取舍、计数按情报条数 | `render_policy::select_visible_lines` / `remaining_count`；`overlay::CardLayout::visible` | `a_line_is_kept_whole`、`the_remaining_count_counts_facts_not_visual_rows`、`a_more_important_fact_from_a_later_area_takes_the_place_of_a_less_important_one` |
+
+批次 5（集成回归与七项交付）见 `docs/police-card-v4-delivery.md` §批次 5；
+本机 `cargo test --locked --lib` 487 passed、`cargo check --all-targets` 0 warning、
+`cargo fmt --check` 通过；Windows 编译与 lib/bin 测试由 CI 的 `build-windows.yml` 证明。
