@@ -160,3 +160,10 @@ cargo test
    逐条断言与 CI 构建证据替代，真实画面门禁仍需在 Windows/游戏环境执行。
 5. legacy 空 `source` 为兼容历史配方仍按警方观察处理；显式 `source=unknown`、
    witness/monitor/tracker 已严格区分。新资源应显式携带 source。
+
+## 6. 构建与发布证据
+
+- Windows CI（tag `v2.19.0`，commit `6d0a85e`）：run `49372090622`，status `success`，
+  build 与 publish 均完成。
+- GitHub Release：<https://github.com/mpegavi/HearClear/releases/tag/v2.19.0>，
+  资产 `HearClear-v2.19.0-windows-x64.zip`（31,233,817 bytes）。
