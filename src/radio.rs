@@ -261,10 +261,13 @@ pub struct Radio {
     /// 会话层查过多少次哈希、命中多少行（排查「索引空」与「坐标对不上」用）。
     session_lookups: u64,
     session_rows: u64,
-    /// 会话层（`stream_session`）交上来的候选：`(不同哈希数, 轨道, 位置秒)`。
-    /// 每拍由 `Stream::push_views` 填一次，`probe_pass` 在候选集里与整窗重算的
-    /// 结果一起排序——它带的是**跨窗累积**的证据，整窗重算永远看不到那部分。
-    session_hits: Vec<(usize, i64, f64)>,
+    /// 会话层（`stream_session`）交上来的提名（带证据帧身份）。
+    /// 每拍由 `Stream::push_views` 填一次；它只是线索，要经定向复核与独立
+    /// 全库见证才能锁定，绝不直接混进传统候选集比较票数。
+    session_hits: Vec<SessionHit>,
+    /// 已经用过的流式证据身份 `(track, latest_end)`：同一份证据不能被当成
+    /// 两次连续的新确认。新声学段开始时清空。
+    session_evidence: HashSet<(i64, i64)>,
     discovery: Option<Discovery>,
     /// 搜索线程从任务里带回来的「当时锁着谁」（播放线程恒为 None）。
     scene: Option<Match>,
@@ -1578,6 +1581,7 @@ impl Radio {
             session_lookups: 0,
             session_rows: 0,
             session_hits: Vec::new(),
+            session_evidence: HashSet::new(),
             discovery,
             scene: None,
             job_scope: None,
@@ -3262,6 +3266,17 @@ fn views_conflict(found: &[Option<Match>], track_error: f64) -> bool {
     false
 }
 
+/// 流式定向复核（`directed`）与独立全库见证的对照。
+///
+/// 流式提名只是线索：定向复核给结论之后还要有一次**不受提名范围影响**的
+/// 全库查询作见证。见证缺席，就不把这次提名算作锁定（返回 None，让调用方
+/// 继续走传统流程）；见证给出结论时，无论它同意还是另有录音/位置，都以
+/// 见证——也就是传统全库链的答案——为准。
+fn witness_verdict(directed: Option<Match>, witness: Option<Match>) -> Option<Match> {
+    directed?;
+    witness
+}
+
 fn confirmed(track: i64, position: f64, time: f64) -> Match {
     Match {
         track,
@@ -3274,6 +3289,45 @@ fn confirmed(track: i64, position: f64, time: f64) -> Match {
 }
 
 impl Radio {
+    /// 这一条流式提名是否落在当前任务范围与库里（词表 + 位置界限）。
+    fn session_hit_in_scope(&self, hit: &SessionHit) -> bool {
+        if self
+            .job_scope
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&hit.track))
+        {
+            return false;
+        }
+        let Some(info) = self.library.tracks.get(&hit.track) else {
+            return false;
+        };
+        (0.0..=info.duration + self.library.config.window).contains(&hit.position)
+    }
+
+    /// 范围内的流式提名，且证据身份没被用过（同一份证据不算第二次新确认）。
+    fn fresh_session_hits(&self) -> Vec<SessionHit> {
+        self.session_hits
+            .iter()
+            .copied()
+            .filter(|hit| {
+                self.session_hit_in_scope(hit)
+                    && !self.session_evidence.contains(&(hit.track, hit.latest_end))
+            })
+            .collect()
+    }
+
+    /// 记下这份证据已经用过了。
+    fn mark_session_evidence(&mut self, hit: &SessionHit) {
+        self.session_evidence.insert((hit.track, hit.latest_end));
+    }
+
+    /// 记一次流式提名已经进入处置：诊断计数、票数高水位与证据去重。
+    fn note_session_nomination(&mut self, hit: &SessionHit) {
+        self.session_nominated += 1;
+        self.session_votes = self.session_votes.max(hit.votes as u64);
+        self.mark_session_evidence(hit);
+    }
+
     /// 一次发现任务开始前的复位（上游 `engine.reset()` 的等价物）：不留上一窗的
     /// 锁定、待定、缓存与续跟，只把这一窗的场景与本频道的候选集装上。
     fn begin_job(&mut self, scene: Option<Match>, scope: Option<Arc<HashSet<i64>>>) {
@@ -3343,13 +3397,13 @@ impl Radio {
         // 提名；`masked` 过了就不必再 probe——postings 查找与参考行对齐全省。
         if matches!(self.channel, Channel::Music | Channel::Radio) {
             if let Some(locked) = self.locked {
-                let lead = self.session_hits.first().is_some_and(|&(votes, track, _)| {
-                    track == locked.track
-                        && votes > 0
+                let lead = self.session_hits.first().is_some_and(|hit| {
+                    hit.track == locked.track
+                        && hit.votes > 0
                         && self
                             .session_hits
                             .get(1)
-                            .is_none_or(|&(next, _, _)| votes >= 2 * next)
+                            .is_none_or(|next| hit.votes >= 2 * next.votes)
                 });
                 if lead {
                     if let Some(continued) = self.masked(samples, time)? {
@@ -3492,10 +3546,11 @@ impl Radio {
         // 会话层是第三条证据流：它每几十毫秒就用新样本投一次票，不必攒够
         // 一整窗再查。命中就地复核；复核不出结果就照常往下走，不占用发现
         // 线程的提案，也不影响 `masked` 的续跟。
-        if let Some((votes, track, position)) = self.session_hits.first().copied() {
+        if let Some(hit) = self.fresh_session_hits().into_iter().next() {
+            self.note_session_nomination(&hit);
             let seed = Match {
-                track,
-                position,
+                track: hit.track,
+                position: hit.position,
                 observed_at: time,
                 waveform: false,
                 alternate: false,
@@ -3506,17 +3561,24 @@ impl Radio {
                 Some(matched) => Some(matched),
                 None => self.landmark_only(seed, time),
             };
-            if directed.is_some() {
-                self.session_nominated += 1;
+            // 流式提名只是线索：锁定前要独立全库见证，且不许 session_hits 反向
+            // 缩小查询范围。见证跑完把提名放回去，后续轮次照常用。
+            let witness = if directed.is_some() {
+                let saved = std::mem::take(&mut self.session_hits);
+                let found = self.discover(samples, time);
+                self.session_hits = saved;
+                found?
+            } else {
+                None
+            };
+            let matched = witness_verdict(directed, witness);
+            if let Some(matched) = matched {
                 led.set(true);
+                return finish(self, Heard::Found(Some(matched)));
             }
-            if votes > 0 {
-                self.session_votes = self.session_votes.max(votes as u64);
-            }
-            match verification_budget(started.elapsed(), directed.is_some()) {
+            match verification_budget(started.elapsed(), matched.is_some()) {
                 Verification::Hold => return finish(self, Heard::Hold),
-                Verification::Use => return finish(self, Heard::Found(directed)),
-                Verification::Search => {}
+                Verification::Use | Verification::Search => {}
             }
         }
         // 搜索结果从发现线程回来时，通常已经比它对应的那一窗迟了几百毫秒：
@@ -4046,15 +4108,21 @@ impl Radio {
         // 跑 scoped `probe_pass`，省掉整库扫描与救援遍。
         let broadcast = matches!(self.channel, Channel::Music | Channel::Radio | Channel::Npc);
         let lead = if broadcast {
-            self.session_hits.first().and_then(|&(votes, track, _)| {
-                let rival = self.session_hits.get(1).map_or(0, |&(next, _, _)| next);
-                (votes > 0 && (rival == 0 || votes >= 2 * rival)).then_some(track)
+            let fresh = self.fresh_session_hits();
+            fresh.first().and_then(|first| {
+                let rival = fresh.get(1).map_or(0, |next| next.votes);
+                (first.votes > 0 && (rival == 0 || first.votes >= 2 * rival))
+                    .then_some((first.track, *first))
             })
         } else {
             None
         };
-        if let Some(track) = lead {
+        // 全库见证只做一次：流式提名的定向复核之后要拿它确认身份与位置，
+        // 后面的传统整库查询可以直接复用同一结果。
+        let mut witnessed: Option<Option<Match>> = None;
+        if let Some((track, hit)) = lead {
             self.diag.led += 1;
+            self.note_session_nomination(&hit);
             if let Some(found) = self.probe_pass(
                 samples,
                 samples,
@@ -4066,7 +4134,24 @@ impl Radio {
                 config.density,
                 false,
             )? {
-                return Ok(Some(found));
+                // 流式提名只是线索：锁定前要跑一遍不限 only_track 的独立全库见证。
+                // 同一录音、位置在误差内才算见证通过；见证给出别的录音或位置时，
+                // 那才是传统链的答案。
+                let witness = self.probe_pass(
+                    samples,
+                    samples,
+                    &waveform,
+                    time,
+                    false,
+                    shifts,
+                    None,
+                    config.density,
+                    false,
+                )?;
+                witnessed = Some(witness);
+                if let Some(witness) = witness_verdict(Some(found), witness) {
+                    return Ok(Some(witness));
+                }
             }
         }
         if let Some(track) = locked {
@@ -4086,17 +4171,20 @@ impl Radio {
                 }
             }
         }
-        let raw = self.probe_pass(
-            samples,
-            samples,
-            &waveform,
-            time,
-            false,
-            shifts,
-            None,
-            config.density,
-            false,
-        )?;
+        let raw = match witnessed {
+            Some(raw) => raw,
+            None => self.probe_pass(
+                samples,
+                samples,
+                &waveform,
+                time,
+                false,
+                shifts,
+                None,
+                config.density,
+                false,
+            )?,
+        };
         // 警频：命中一条、但没提出第二路时，做一次残差提名（上游 police_residual）。
         // 两名警员同时讲话、第二条被第一条掩蔽时，它只能靠残差被发现。
         if self.channel == Channel::Police
@@ -5095,20 +5183,9 @@ impl Radio {
             });
             candidates.truncate(limit);
         }
-        // 会话层的候选：跨窗累积的证据，直接给出「这一窗结束时这段音频在哪」。
-        // 与整窗重算的候选并在一起按票数排，谁票多谁先被复核。
-        if !self.session_hits.is_empty() {
-            self.session_nominated += self.session_hits.len() as u64;
-            candidates.extend(
-                self.session_hits
-                    .iter()
-                    .map(|&(votes, track, position)| (votes, track, 0, position)),
-            );
-            candidates.sort_unstable_by_key(|&(votes, track, shift, _)| {
-                (std::cmp::Reverse(votes), track, shift)
-            });
-            candidates.truncate(limit);
-        }
+        // 会话层的提名不进候选集：它来自另一套指纹（流式前端），票数口径与
+        // 这里的整窗重算不同，混在一起比票会互相污染；它是线索，由各频道
+        // 自己的定向复核 + 独立全库见证处理（见 `discover` / `probe_with_discovery`）。
         // 每一窗都记，不管票数够不够：日志要能区分「一窗都没探」和
         // 「探了但票数永远不够」，否则两者的后缀长得一模一样。
         self.diag.windows += 1;
@@ -5735,6 +5812,9 @@ impl Radio {
         self.startup_probe = false;
         self.pending = None;
         self.locked = None;
+        // 新的音频段：上一段的流式提名与证据身份不能带进来。
+        self.session_hits.clear();
+        self.session_evidence.clear();
         self.last_music_position = None;
         self.last_caption_position = None;
         self.shown = None;
@@ -6952,6 +7032,19 @@ mod tests {
     }
 }
 
+/// 会话层交上来的一个流式提名。
+///
+/// `latest_end` 是这份证据最新的帧号：同一份证据会在后续窗口被反复算出来，
+/// 靠 `(track, latest_end)` 判定「是不是新证据」；全局最大帧不能当候选级
+/// 身份（一个更晚的别的候选会把旧候选的重复证据放行）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SessionHit {
+    votes: usize,
+    track: i64,
+    position: f64,
+    latest_end: i64,
+}
+
 pub struct Stream {
     radio: Radio,
     rate: u32,
@@ -6974,8 +7067,8 @@ pub struct Stream {
     session: Option<crate::stream_session::StreamSession>,
     /// 会话的连续重采样器：采集率 → 11025，跨块相位守恒。
     session_pcm: Option<crate::pcm_stream::ContinuousPcm>,
-    /// 会话刚算出的候选，交给 `Radio::session_hits`。
-    session_hits: Vec<(usize, i64, f64)>,
+    /// 会话刚算出的提名，交给 `Radio::session_hits`。
+    session_hits: Vec<SessionHit>,
     /// 第一次推入音频的墙钟时刻，与至今推入的音频时长。用来区分「实时采集」
     /// 和「离线快放」：离线回放时音频比墙钟走得快得多，降频会拖慢基准。
     push_started: Option<std::time::Instant>,
@@ -7035,6 +7128,23 @@ impl Stream {
         self.until_query = frames(warmup);
         self.rate = rate;
         self.views.clear();
+        self.reset_acoustic_segment();
+    }
+
+    /// 新的声学段：连续重采样、流式会话、证据身份与在途提名全部作废。
+    ///
+    /// 只清与音频段相关的状态；警情业务状态由 `Radio::reset` 那一层管
+    /// （`status.forget()` 不在这里）。
+    fn reset_acoustic_segment(&mut self) {
+        self.session = None;
+        self.session_pcm = None;
+        self.session_hits.clear();
+        self.push_started = None;
+        self.pushed_seconds = 0.0;
+        self.radio.session_hits.clear();
+        self.radio.session_evidence.clear();
+        self.radio.session_nominated = 0;
+        self.radio.session_votes = 0;
     }
     /// 这一拍是不是插在正常查询中间的路人探测。
     ///
@@ -7175,7 +7285,12 @@ impl Stream {
                         let played = (rank.offset_frames + session.frame()) as f64
                             * crate::stream_extract::HOP as f64
                             / f64::from(crate::stream_extract::RATE);
-                        (rank.distinct_hashes as usize, i64::from(rank.track), played)
+                        SessionHit {
+                            votes: rank.distinct_hashes as usize,
+                            track: i64::from(rank.track),
+                            position: played,
+                            latest_end: rank.latest_end,
+                        }
                     })
                     .collect();
             }
@@ -7503,6 +7618,7 @@ impl Stream {
         }
         self.until_query = self.warmup;
         self.regular_queries = 0;
+        self.reset_acoustic_segment();
         self.radio.reset();
         if let Some(police) = self.radio.police.as_mut() {
             police.status.forget();
@@ -7889,5 +8005,156 @@ mod police_candidates {
         // 过结尾：车道自己让位。
         assert!(radio.partner_caption(13.2, 0.0).is_none());
         assert!(radio.partner.is_none());
+    }
+}
+
+/// 识别链的声学段边界与流式提名纪律（方案 V1 的 R01–R04）。
+#[cfg(test)]
+mod audio_segment {
+    use super::*;
+
+    fn music_radio(tag: &str) -> (std::path::PathBuf, Radio) {
+        let dir = std::env::temp_dir().join(format!("hearclear-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
+        (dir, radio)
+    }
+
+    /// 样本率变化/采集重开＝新的声学段：旧段的会话、重采样相位、提名与
+    /// 证据身份都不能带进新段。
+    #[test]
+    fn a_new_segment_drops_the_previous_evidence() {
+        let (dir, radio) = music_radio("segment-reset");
+        let mut stream = radio.stream(48_000).unwrap();
+        let pcm: Vec<f32> = (0..48_000)
+            .map(|index| (index as f32 * 0.02).sin() * 0.2)
+            .collect();
+        stream.push(&pcm, 1.0).unwrap();
+        assert!(stream.session.is_some(), "包里带索引，会话层该建起来");
+        assert!(stream.session_pcm.is_some(), "连续重采样器该建起来");
+        stream.radio.session_evidence.insert((1, 99));
+        stream.set_capture_rate(44_100).unwrap();
+        assert!(stream.session.is_none(), "采样率变化后旧会话作废");
+        assert!(stream.session_pcm.is_none(), "旧重采样相位作废");
+        assert!(stream.session_hits.is_empty());
+        assert!(stream.radio.session_hits.is_empty());
+        assert!(
+            stream.radio.session_evidence.is_empty(),
+            "旧证据身份不能带进新段"
+        );
+        stream.radio.session_evidence.insert((1, 99));
+        stream.reset();
+        assert!(
+            stream.radio.session_evidence.is_empty(),
+            "采集重开同样作废证据身份"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 流式提名只在当前任务范围内算数：范围外与库里没有的录音都不是候选。
+    #[test]
+    fn a_session_hit_outside_the_job_scope_is_never_nominated() {
+        let (dir, mut radio) = music_radio("segment-scope");
+        let ids: Vec<i64> = radio.library.tracks.keys().copied().collect();
+        let (inside, outside) = (ids[0], ids[1]);
+        let duration = radio.library.tracks[&inside].duration;
+        let hit = SessionHit {
+            votes: 20,
+            track: inside,
+            position: duration * 0.5,
+            latest_end: 10,
+        };
+        radio.session_hits = vec![hit];
+        assert_eq!(radio.fresh_session_hits().len(), 1);
+        radio.job_scope = Some(std::sync::Arc::new(std::collections::HashSet::from([
+            outside,
+        ])));
+        assert!(
+            radio.fresh_session_hits().is_empty(),
+            "范围外的流式提名不得进入处理"
+        );
+        radio.job_scope = None;
+        assert_eq!(radio.fresh_session_hits().len(), 1);
+        radio.session_hits = vec![SessionHit {
+            track: 9_999,
+            ..hit
+        }];
+        assert!(
+            radio.fresh_session_hits().is_empty(),
+            "库里没有的录音不是提名"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一份证据（同一录音、同一最新帧）只能算一次新提名；新一帧才算新的。
+    #[test]
+    fn the_same_session_evidence_is_not_nominated_twice() {
+        let (dir, mut radio) = music_radio("segment-evidence");
+        let track = *radio.library.tracks.keys().next().unwrap();
+        let hit = SessionHit {
+            votes: 20,
+            track,
+            position: 1.0,
+            latest_end: 10,
+        };
+        radio.session_hits = vec![hit];
+        assert_eq!(radio.fresh_session_hits(), vec![hit]);
+        radio.note_session_nomination(&hit);
+        assert!(
+            radio.fresh_session_hits().is_empty(),
+            "同一份证据不能算两次新确认"
+        );
+        radio.session_hits = vec![SessionHit {
+            latest_end: 11,
+            ..hit
+        }];
+        assert_eq!(
+            radio.fresh_session_hits().len(),
+            1,
+            "新一帧的证据仍是新提名"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 流式提名只是线索：没有独立全库见证就不锁定；有见证时以见证为准。
+    #[test]
+    fn a_stream_nomination_locks_only_with_an_independent_witness() {
+        let seed = Match {
+            track: 7,
+            position: 100.0,
+            observed_at: 5.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let witness = Match {
+            track: 7,
+            position: 100.1,
+            observed_at: 5.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        let rival = Match {
+            track: 9,
+            ..witness
+        };
+        assert!(
+            witness_verdict(Some(seed), None).is_none(),
+            "见证缺席就不锁定"
+        );
+        assert!(witness_verdict(None, Some(witness)).is_none());
+        assert_eq!(
+            witness_verdict(Some(seed), Some(witness)).map(|found| found.track),
+            Some(7)
+        );
+        assert_eq!(
+            witness_verdict(Some(seed), Some(rival)).map(|found| found.track),
+            Some(9),
+            "见证给了另一条录音时以见证为准"
+        );
     }
 }
