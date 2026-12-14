@@ -715,6 +715,18 @@ fn fact_text(view: &FactView) -> String {
     if view.kind == CardFieldKind::Threat {
         return threat_view(view).0;
     }
+    // A13：普通位置自然老化后改成「最后已知位置：…」；搜寻区域、部署点、
+    // 历史位置等其它地点槽位有各自的语义，不在这里统一加前缀。
+    if view.kind == CardFieldKind::Location && view.slot == "known" && dimmed(view) {
+        let text = view.text.trim();
+        if !text.is_empty() {
+            return if text.starts_with("最后已知位置") {
+                text.to_owned()
+            } else {
+                format!("最后已知位置：{text}")
+            };
+        }
+    }
     // 载具与衣着由结构化字段拼（去重、不机械加点）；拼不出来才退回中文投影。
     if matches!(view.kind, CardFieldKind::Mobility | CardFieldKind::Clothing) {
         let structured = match view.kind {
@@ -791,12 +803,23 @@ fn threat_view(view: &FactView) -> (String, Tone) {
             },
             Tone::ThreatPossible,
         )
-    } else if confirmed && !view.certainty_profile.is_possible() {
+    } else if confirmed
+        && !view.certainty_profile.is_possible()
+        && matches!(source, super::ReportSource::Police)
+    {
         // 只有确认过才允许写「重武装」；疑似命中「重武」词表仍是疑似。
         if heavy {
             ("重武装嫌犯".to_owned(), Tone::ThreatConfirmed)
         } else {
             ("确认持械".to_owned(), Tone::ThreatConfirmed)
+        }
+    } else if confirmed {
+        // 来源不明（或不是警方）但确定度是 confirmed：不能冒充警方确认，
+        // 也不能一律降成「疑似」——通报渠道只是通报，内容仍是持械。
+        if heavy {
+            ("通报重武装".to_owned(), Tone::ThreatPossible)
+        } else {
+            ("通报持械".to_owned(), Tone::ThreatPossible)
         }
     } else if view.certainty_profile.is_possible() || heavy {
         // 没有确认的重型武器报告只能停在疑似，颜色跟着降。
@@ -874,6 +897,13 @@ const MOBILITY_TEXT_COMPONENTS: &[&str] = &[
     "era",
     "action",
 ];
+const COLOR_TEXT_COMPONENTS: &[&str] = &["color"];
+const MODEL_TEXT_COMPONENTS: &[&str] = &["model"];
+const ERA_TEXT_COMPONENTS: &[&str] = &["era"];
+const CLASS_TEXT_COMPONENTS: &[&str] = &["vehicleClass"];
+const MODE_TEXT_COMPONENTS: &[&str] = &["mode"];
+const MODIFIER_TEXT_COMPONENTS: &[&str] = &["modifier"];
+const ACTION_TEXT_COMPONENTS: &[&str] = &["action"];
 const VEHICLE_PREFIX_COMPONENTS: &[&str] = &["mode", "model", "vehicleClass"];
 const LOCATION_TEXT_COMPONENTS: &[&str] = &["place", "direction"];
 
@@ -1066,12 +1096,16 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
                 components: Some(VEHICLE_PREFIX_COMPONENTS),
             });
         }
-        pieces.push(SpanPiece {
-            view,
-            text: vehicle_fact_text(view),
-            tone,
-            components: Some(MOBILITY_TEXT_COMPONENTS),
-        });
+        // A13：车型、颜色、修饰、年代、动作各自成段。以前整段都挂
+        // `MOBILITY_TEXT_COMPONENTS`，只改颜色也会把车型一起当成高亮对象。
+        for (text, components) in vehicle_text_pieces(view) {
+            pieces.push(SpanPiece {
+                view,
+                text,
+                tone,
+                components: Some(components),
+            });
+        }
         let mut id = format!("scene/veh/{vehicle_key}");
         if let Some(direction) = paired.get(vehicle_key) {
             if let Some(word) = direction_of(direction) {
@@ -1081,9 +1115,10 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
                     tone: Tone::Secondary,
                     components: Some(&["separator"]),
                 });
+                let walking = matches!(view.value("mode"), Some("foot" | "on_foot"));
                 pieces.push(SpanPiece {
                     view: direction,
-                    text: format!("{word}行驶"),
+                    text: format!("{word}{}", if walking { "移动" } else { "行驶" }),
                     tone: tone_for(direction),
                     components: Some(&["direction"]),
                 });
@@ -1122,50 +1157,82 @@ fn mode_word(mode: &str) -> Option<&'static str> {
 /// 型号、颜色、修饰、年代、瞬时动作各自是组件；型号里已经出现的颜色不再重复，
 /// 徒步这类没有驾驶关系的移动方式不写「驾驶」。
 fn vehicle_fact_text(view: &FactView) -> String {
+    vehicle_text_pieces(view)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// 载具文本按组件切片（A13）：每段带自己的组件身份，颜色改动不会把车型
+/// 一起算成变化。拼接结果与 `vehicle_fact_text` 的旧文案逐字一致。
+fn vehicle_text_pieces(view: &FactView) -> Vec<(String, &'static [&'static str])> {
     let text =
         |key: &str| -> Option<&str> { view.value(key).filter(|value| !value.trim().is_empty()) };
     let model = text("model");
     // §07.4 / E09：年代是型号的补充，不能顶掉型号；型号已经报出年代时也不重复。
     let era = text("era").filter(|era| !model.is_some_and(|model| model.contains(era)));
-    let base = match (model, era) {
-        (Some(model), Some(era)) => format!("{model}（{era}）"),
-        (Some(model), None) => model.to_owned(),
-        (None, Some(era)) => era.to_owned(),
-        (None, None) => text("vehicleClass")
-            .map(str::to_owned)
-            .or_else(|| text("mode").and_then(mode_word).map(str::to_owned))
-            .or_else(|| text("description").map(str::to_owned))
-            .unwrap_or_default(),
+    let mut base: Vec<(String, &'static [&'static str])> = match (model, era) {
+        (Some(model), Some(era)) => vec![(format!("{model}（{era}）"), MODEL_TEXT_COMPONENTS)],
+        (Some(model), None) => vec![(model.to_owned(), MODEL_TEXT_COMPONENTS)],
+        (None, Some(era)) => vec![(era.to_owned(), ERA_TEXT_COMPONENTS)],
+        (None, None) => {
+            if let Some(class) = text("vehicleClass") {
+                vec![(class.to_owned(), CLASS_TEXT_COMPONENTS)]
+            } else if let Some(mode) = text("mode").and_then(mode_word) {
+                vec![(mode.to_owned(), MODE_TEXT_COMPONENTS)]
+            } else if let Some(description) = text("description") {
+                vec![(description.to_owned(), MOBILITY_TEXT_COMPONENTS)]
+            } else {
+                Vec::new()
+            }
+        }
     };
+    let base_text: String = base.iter().map(|(text, _)| text.as_str()).collect();
     // 颜色用显示名优先（`colorLabel` 是「红色」，`colorKey` 可能只是 `red`），
     // 型号里已经带了颜色就不再重复。
     let color = text("colorLabel").or_else(|| text("colorKey"));
-    let painted = match (color, base) {
-        (Some(color), base) if base.contains(color) => base,
-        (Some(color), base) if base.is_empty() => color.to_owned(),
-        (Some(color), base) => format!("{color}{base}"),
-        (None, base) => base,
+    let painted: Vec<(String, &'static [&'static str])> = match color {
+        Some(color) if base_text.contains(color) => base,
+        Some(color) => {
+            let mut pieces = vec![(color.to_owned(), COLOR_TEXT_COMPONENTS)];
+            pieces.append(&mut base);
+            pieces
+        }
+        None => base,
     };
+    let painted_text: String = painted.iter().map(|(text, _)| text.as_str()).collect();
     // 车辆状态与行驶方式不是独立信息段，用「的」接到名字前面，不再用「 · 」切开。
-    let mut adjectives: Vec<&str> = Vec::new();
+    // §04.2 / E12：`mobility.action` 有自己的时钟（20 秒），收起后这句话就
+    // 不再说；车型和颜色还留在卡上，两者不同步是正常的。
+    let mut pieces: Vec<(String, &'static [&'static str])> = Vec::new();
     for key in ["modifier", "movementDetail"] {
-        // §04.2 / E12：`mobility.action` 有自己的时钟（20 秒），收起后这句话就
-        // 不再说；车型和颜色还留在卡上，两者不同步是正常的。
         if key == "movementDetail" && !view.component_visible("action") {
             continue;
         }
-        if let Some(value) = text(key) {
-            if !painted.contains(value) && !adjectives.contains(&value) {
-                adjectives.push(value);
-            }
+        let Some(value) = text(key) else {
+            continue;
+        };
+        if painted_text.contains(value) || pieces.iter().any(|(existing, _)| existing == value) {
+            continue;
         }
+        let components = if key == "movementDetail" {
+            ACTION_TEXT_COMPONENTS
+        } else {
+            MODIFIER_TEXT_COMPONENTS
+        };
+        pieces.push((value.to_owned(), components));
     }
-    let adjectives = adjectives.concat();
-    match (adjectives.is_empty(), painted.is_empty()) {
-        (true, _) => painted,
-        (false, true) => adjectives,
-        (false, false) => format!("{adjectives}的{painted}"),
+    if pieces.is_empty() {
+        return painted;
     }
+    if painted.is_empty() {
+        return pieces;
+    }
+    if let Some(last) = pieces.last_mut() {
+        last.0.push('的');
+    }
+    pieces.append(&mut painted.clone());
+    pieces
 }
 
 /// 载具前缀：历史、疑似、以及「有没有驾驶关系」都由结构化字段决定。

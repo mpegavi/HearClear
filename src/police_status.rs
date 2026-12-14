@@ -8844,9 +8844,10 @@ mod tests {
             "最后已知载具：",
             display_model::Tone::Historical
         ));
+        assert!(has_span(&stale, "红色", display_model::Tone::Historical));
         assert!(has_span(
             &stale,
-            "红色经典跑车",
+            "经典跑车",
             display_model::Tone::Historical
         ));
     }
@@ -9086,6 +9087,43 @@ mod tests {
     }
 
     #[test]
+    fn a_walking_direction_says_moving_not_driving() {
+        let text = display_of(
+            json!([
+                {"target":"mobility","values":{"mode":"foot","subjectId":"first"}},
+                {"target":"location","values":{"role":"suspect_travel_direction","direction":"向北","subjectId":"first"}}
+            ]),
+            105.0,
+        );
+        assert!(text.contains("向北移动"), "{text}");
+        assert!(!text.contains("向北行驶"), "{text}");
+    }
+
+    #[test]
+    fn a_confirmed_threat_without_a_police_source_is_reported_not_confirmed() {
+        let card = card_of(
+            json!([{"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}}]),
+            105.0,
+        );
+        let text = snapshot(&card);
+        assert!(text.contains("通报持械"), "{text}");
+        assert!(!text.contains("确认持械"), "{text}");
+    }
+
+    #[test]
+    fn a_stale_known_location_becomes_a_last_known_position() {
+        let card = card_of(
+            json!([{"target":"location","values":{"place":"北桥"},"subjectId":"first"}]),
+            140.0,
+        );
+        assert!(has_span(
+            &card,
+            "最后已知位置：北桥",
+            display_model::Tone::Historical
+        ));
+    }
+
+    #[test]
     fn a_vehicle_and_direction_from_different_reports_stay_apart() {
         let mut status = Status::default();
         let mut vehicle = reviewed(json!([
@@ -9187,10 +9225,23 @@ mod tests {
             .iter()
             .find(|span| span.text.contains("跑车"))
             .expect("text after");
-        assert!(text_after.component.contains("color"));
-        assert_ne!(
+        assert!(text_after.component.contains("model"));
+        assert_eq!(
             text_before.component_revision,
             text_after.component_revision
+        );
+        let color_before = before_spans
+            .iter()
+            .find(|span| span.text.contains("红色"))
+            .expect("color before");
+        let color_after = after_spans
+            .iter()
+            .find(|span| span.text.contains("蓝色"))
+            .expect("color after");
+        assert!(color_after.component.contains("color"));
+        assert_ne!(
+            color_before.component_revision,
+            color_after.component_revision
         );
         assert_ne!(before.semantic_signature(), after.semantic_signature());
     }
