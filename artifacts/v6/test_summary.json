@@ -5,7 +5,7 @@
     "fmt_check": {
       "command": "cargo fmt --check",
       "exit_code": 0,
-      "duration_s": 2.619,
+      "duration_s": 1.842,
       "status": "PASS",
       "stderr_tail": "",
       "stdout_tail": ""
@@ -13,17 +13,17 @@
     "check_all_targets": {
       "command": "cargo check --all-targets",
       "exit_code": 0,
-      "duration_s": 1.667,
+      "duration_s": 12.105,
       "status": "PASS",
-      "stderr_tail": "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.10s",
+      "stderr_tail": "    Checking hearclear v2.22.0 (/Users/mpeg/Develop/ai/ai-gta6-hud/project)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.05s",
       "stdout_tail": ""
     },
     "cargo_test": {
       "command": "cargo test -- --test-threads=1",
       "exit_code": 0,
-      "duration_s": 201.706,
+      "duration_s": 197.775,
       "status": "PASS",
-      "passed": 709,
+      "passed": 711,
       "failed": 0,
       "stdout_tail": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
       "stderr_tail": "     Running tests/music_pack_install.rs (target/debug/deps/music_pack_install-3be310cafa55d1e3)\n     Running tests/npc_discovery.rs (target/debug/deps/npc_discovery-2d7be8f33062e1b7)\n     Running tests/police_discovery.rs (target/debug/deps/police_discovery-58c94c708be3f8c4)\n     Running tests/police_pack_install.rs (target/debug/deps/police_pack_install-df61ef20135cf383)\n   Doc-tests hearclear"
@@ -1069,6 +1069,16 @@
     },
     {
       "case_id": "police_sequence::tests::block_classification_separates_support_from_contrary_and_noise",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::color::tests::all_observed_metadata_color_keys_are_covered",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::color::tests::articles_and_dash_variants_normalize_to_the_same_key",
       "status": "PASS",
       "reason": ""
     },

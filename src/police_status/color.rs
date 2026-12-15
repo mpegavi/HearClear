@@ -5,58 +5,99 @@
 //! 未知颜色不会被猜成任何具体颜色；中文卡面只显示可确定的车型，原始值仍保留在
 //! 事实字段里供诊断。
 
-/// 规范 key（小写、空格/连字符/下划线归一）→ 中文显示名。
+/// 规范 key（小写、空格/连字符/下划线归一，去掉英文冠词）→ 中文显示名。
 ///
-/// 枚举数据驱动；`brightly colored` 按游戏元数据语义显示为「亮色」，不推断
-/// 具体色相。只收录能确定含义的通用颜色与 dark/light 组合。
+/// 枚举数据驱动：主表覆盖真实 `police-metadata.sqlite` 全量扫描
+/// （1,112,209 行 / 57 个 colorKey，含车辆颜色与衣着颜色/工艺属性），中文
+/// 文案取自元数据库自己的 `colorLabel` 多数值；`brightly colored` 按 V6 G09
+/// 与 L21 要求显示为「亮色」，不推断具体色相。额外保留少量常见通用色别名。
 const COLORS: &[(&str, &str)] = &[
-    ("brightly colored", "亮色"),
-    ("bright colored", "亮色"),
-    ("black", "黑色"),
-    ("white", "白色"),
-    ("grey", "灰色"),
-    ("gray", "灰色"),
-    ("silver", "银色"),
-    ("red", "红色"),
-    ("blue", "蓝色"),
-    ("green", "绿色"),
-    ("yellow", "黄色"),
-    ("orange", "橙色"),
-    ("purple", "紫色"),
-    ("pink", "粉色"),
-    ("brown", "棕色"),
+    // —— 真实 metadata 全量 colorKey（见 scripts/v6_scan_metadata_colors.py）——
+    ("acid wash", "酸洗做旧的"),
     ("beige", "米色"),
-    ("cream", "奶油色"),
+    ("black", "黑色"),
+    ("bleach wash", "漂白水洗的"),
+    ("bleached", "漂白的"),
+    ("blonde", "金色"),
+    ("blue", "蓝色"),
+    ("branded", "带品牌标识的"),
+    ("bright", "亮色"),
+    ("bright green", "亮绿色"),
+    ("bright grey", "亮灰色"),
+    ("bright orange", "亮橙色"),
+    ("bright pink", "鲜粉色"),
+    ("bright red", "亮红色"),
+    ("bright yellow", "亮黄色"),
+    ("brightly colored", "亮色"),
+    ("bronze", "古铜色"),
+    ("brown", "棕色"),
+    ("dark blue", "深蓝色"),
+    ("dark colored", "深色"),
+    ("dark green", "深绿色"),
+    ("dark grey", "深灰色"),
+    ("dark orange", "深橙色"),
+    ("dark red", "深红色"),
+    ("dark silver", "深银色"),
+    ("distressed", "做旧的"),
+    ("dyed", "染过的"),
+    ("fair", "浅色"),
+    ("gang affiliated", "带帮派标识的"),
     ("gold", "金色"),
+    ("graphic", "印花的"),
+    ("gray", "灰色"),
+    ("green", "绿色"),
+    ("grey", "灰色"),
+    ("grey brown", "灰棕色"),
+    ("heather grey", "麻灰色"),
+    ("khaki", "卡其色"),
+    ("khaki brown", "卡其棕色"),
+    ("light blue", "浅蓝色"),
+    ("light colored", "浅色"),
+    ("light green", "浅绿色"),
+    ("light grey", "浅灰色"),
+    ("multi colored", "多色"),
+    ("orange", "橙色"),
+    ("patterned", "带图案的"),
+    ("pink", "粉色"),
+    ("purple", "紫色"),
+    ("red", "红色"),
+    ("silver", "银色"),
+    ("stone wash", "石洗做旧的"),
+    ("striped", "条纹的"),
+    ("white", "白色"),
+    ("wrapped", "有贴膜的"),
+    ("yellow", "黄色"),
+    // —— 常见拼写/别名（不覆盖未知色）——
+    ("bright colored", "亮色"),
+    ("dark gray", "深灰色"),
+    ("light gray", "浅灰色"),
+    ("light red", "浅红色"),
+    ("light pink", "浅粉色"),
+    ("cream", "奶油色"),
     ("golden", "金色"),
     ("tan", "棕褐色"),
     ("maroon", "栗色"),
     ("teal", "青色"),
     ("turquoise", "绿松石色"),
     ("navy", "藏青色"),
-    ("bronze", "青铜色"),
     ("chrome", "铬色"),
-    ("dark blue", "深蓝色"),
-    ("light blue", "浅蓝色"),
-    ("dark green", "深绿色"),
-    ("light green", "浅绿色"),
-    ("dark red", "深红色"),
-    ("light red", "浅红色"),
-    ("dark grey", "深灰色"),
-    ("dark gray", "深灰色"),
-    ("light grey", "浅灰色"),
-    ("light gray", "浅灰色"),
-    ("dark purple", "深紫色"),
-    ("light pink", "浅粉色"),
 ];
 
-/// 归一化颜色 key：大小写不敏感，空白/连字符/下划线视为同一分隔。
+/// 归一化颜色 key：大小写不敏感，空白/连字符/下划线视为同一分隔，
+/// 并去掉元数据参数里常见的英文冠词（`a brightly colored` → `brightly colored`）。
 pub(crate) fn normalize_key(raw: &str) -> String {
-    raw.split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+    let mut parts: Vec<String> = raw
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
         .filter(|part| !part.is_empty())
         .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    if matches!(
+        parts.first().map(String::as_str),
+        Some("a") | Some("an") | Some("the")
+    ) {
+        parts.remove(0);
+    }
+    parts.join(" ")
 }
 
 /// 是否已经包含中文字符（视为有效本地化 label）。
@@ -133,5 +174,92 @@ mod tests {
             unknown_color_key("Chartreuse-Surprise").as_deref(),
             Some("chartreuse surprise")
         );
+    }
+
+    /// 真实 `police-metadata.sqlite` 全量扫描得到的全部 colorKey 必须都能本地化，
+    /// 不允许把元数据里已有的颜色词静默丢弃。
+    #[test]
+    fn all_observed_metadata_color_keys_are_covered() {
+        let observed = [
+            "acid wash",
+            "beige",
+            "black",
+            "bleach wash",
+            "bleached",
+            "blonde",
+            "blue",
+            "branded",
+            "bright",
+            "bright green",
+            "bright grey",
+            "bright orange",
+            "bright pink",
+            "bright red",
+            "bright yellow",
+            "brightly colored",
+            "bronze",
+            "brown",
+            "dark blue",
+            "dark colored",
+            "dark green",
+            "dark grey",
+            "dark orange",
+            "dark red",
+            "dark silver",
+            "distressed",
+            "dyed",
+            "fair",
+            "gang affiliated",
+            "gold",
+            "graphic",
+            "gray",
+            "green",
+            "grey",
+            "grey-brown",
+            "heather grey",
+            "khaki",
+            "khaki-brown",
+            "light blue",
+            "light colored",
+            "light green",
+            "light grey",
+            "multi-colored",
+            "orange",
+            "patterned",
+            "pink",
+            "purple",
+            "red",
+            "silver",
+            "stone wash",
+            "striped",
+            "white",
+            "wrapped",
+            "yellow",
+        ];
+        for key in observed {
+            assert!(
+                localize_color(key).is_some(),
+                "metadata color key {key:?} is not localized"
+            );
+        }
+        assert_eq!(localize_color("bright orange").as_deref(), Some("亮橙色"));
+        assert_eq!(localize_color("multi-colored").as_deref(), Some("多色"));
+        assert_eq!(localize_color("heather grey").as_deref(), Some("麻灰色"));
+        assert_eq!(localize_color("wrapped").as_deref(), Some("有贴膜的"));
+        assert_eq!(localize_color("acid wash").as_deref(), Some("酸洗做旧的"));
+        assert_eq!(localize_color("bronze").as_deref(), Some("古铜色"));
+        assert_eq!(localize_color("grey-brown").as_deref(), Some("灰棕色"));
+    }
+
+    #[test]
+    fn articles_and_dash_variants_normalize_to_the_same_key() {
+        assert_eq!(
+            localize_color("a brightly colored").as_deref(),
+            Some("亮色")
+        );
+        assert_eq!(localize_color("an orange").as_deref(), Some("橙色"));
+        assert_eq!(localize_color("a dark blue").as_deref(), Some("深蓝色"));
+        assert_eq!(localize_color("dark-colored").as_deref(), Some("深色"));
+        assert_eq!(localize_color("khaki-brown").as_deref(), Some("卡其棕色"));
     }
 }

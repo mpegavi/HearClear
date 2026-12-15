@@ -20,7 +20,7 @@ G02/G04/G05/G07/G08/G11/G12 尚未实现，如实标记为 `NOT_RUN`。
 | G05 | NOT_RUN | 后续批次 |
 | G07 | NOT_RUN | 后续批次 |
 | G08 | NOT_RUN | 后续批次（逐实例事实追踪/ObserveOutcome/结束边界未做） |
-| G09 | PASS（代码与跨平台测试；真实元数据全量扫描 BLOCKED） | 集中颜色枚举 `src/police_status/color.rs`；`brightly colored`→`亮色`；中文 label 优先；key 大小写/空格/连字符归一；车型已含颜色不重复（含深/浅修饰替换基础色，避免「深蓝色蓝色轿车」）；未知颜色不猜色、中文卡面省略颜色词但事实原始值保留；衣着颜色同样本地化并在已含颜色时不再前置。 |
+| G09 | PASS（代码+跨平台测试+真实元数据全量扫描；Windows 实机截图 BLOCKED） | 集中颜色枚举 `src/police_status/color.rs`（67 条映射，覆盖真实 metadata 全量扫描得到的 58 个 colorKey，覆盖率 58/58，0 未覆盖）；`brightly colored`→`亮色`；中文 label 优先；key 大小写/空格/连字符/冠词归一；车型已含颜色不重复（含深/浅修饰替换基础色，避免「深蓝色蓝色轿车」）；未知颜色不猜色、中文卡面省略颜色词但事实原始值保留；衣着颜色同样本地化并在已含颜色时不再前置。扫描证据 `artifacts/v6/color_metadata_coverage.csv`（1,112,209 行）。 |
 | G10 | PASS（代码与跨平台测试；Windows 实机截图 BLOCKED） | 有可见有效人物/载具特征时标题简化为「区域警戒」，无可见特征仍「区域警戒 · 目标特征未知」；历史前缀统一 `with_historical_prefix`，历史威胁去掉多余「通报」（输出「上次通报：持械」）；Tone 保持现有 Historical 策略；未改 TTL/事实生命周期；修复渲染端折行重复与人物块整块丢行（见 §6.2）。 |
 | G11 | NOT_RUN | 后续批次 |
 | G12 | NOT_RUN | 后续批次（真实音频/30 分钟 soak/Windows 实机依赖缺失） |
@@ -72,16 +72,19 @@ G02/G04/G05/G07/G08/G11/G12 尚未实现，如实标记为 `NOT_RUN`。
 
 | 命令 | 退出码 | 结果 |
 | --- | --- | --- |
-| `cargo fmt --check` | 0 | PASS（2.619s） |
-| `cargo check --all-targets` | 0 | PASS（1.667s，无 warning/error） |
-| `cargo test -- --test-threads=1` | 0 | PASS：709 通过，0 失败（201.706s，10 suites，含 G01/G03/G06、警情卡 G09/G10 及既有集成/二进制/文档测试；`src/plugin` 的 3 个 Windows 渲染测试本机不编译，未计入。并行全量测试的 CPU 抢占下基准回放测试偶发异步结果到达时机差异，发布证据以单线程稳定运行为准） |
+| `cargo fmt --check` | 0 | PASS（1.842s） |
+| `cargo check --all-targets` | 0 | PASS（12.105s，无 warning/error） |
+| `cargo test -- --test-threads=1` | 0 | PASS：711 通过，0 失败（197.775s，10 suites，含 G01/G03/G06、警情卡 G09/G10 及既有集成/二进制/文档测试；`src/plugin` 的 3 个 Windows 渲染测试本机不编译，未计入。并行全量测试的 CPU 抢占下基准回放测试偶发异步结果到达时机差异，发布证据以单线程稳定运行为准） |
 | Windows CI `workflow_dispatch` run `49547500408`（`975b899`） | 0 | PASS：`cargo build --locked --release --target x86_64-pc-windows-msvc` 成功；`cargo test --locked --release --lib --bin hearclear-setup --target x86_64-pc-windows-msvc` lib 700 passed / 0 failed，bin 10 passed / 0 failed；含 3 个新增渲染测试；release 构建余 1 个既有 `pending` 警告 |
 | `cargo test --lib g06_` | 0 | 6 passed |
 | `HEARCLEAR_V6_ARTIFACTS_DIR=artifacts/v6 cargo test --lib v6_export` | 0 | 1 passed，导出 task_trace/worker_timing |
 | `python3 -I scripts/v6_export_baseline.py /Users/mpeg/Downloads/hearclear-82b7e32f6bec.log artifacts/v6/log_baseline.json` | 0 | 写出基线 JSON |
 | `python3 -I scripts/v6_export_tests.py artifacts/v6/test_summary.json` | 0 | 写出测试汇总（fmt/check/test 退出码 0） |
+| `HEARCLEAR_POLICE_METADATA=…/police-db/police-metadata.sqlite cargo test --lib real_catalog -- --test-threads=1` | 0 | PASS：2 passed（35 条真实 Catalog 回放 + before/after 快照导出，154.59s） |
+| `HEARCLEAR_POLICE_METADATA=…/police-db/police-metadata.sqlite cargo test --lib s17_real_police_card_survives_time_advances -- --test-threads=1` | 0 | PASS：1 passed |
+| `python3 -I scripts/v6_scan_metadata_colors.py …/police-db/police-metadata.sqlite artifacts/v6/color_metadata_coverage.csv` | 0 | PASS：1,112,209 行，58/58 colorKey 已覆盖，0 未覆盖（51.8s） |
 
-注：`cargo test -- --test-threads=1` 的实际逐用例状态已写入 `artifacts/v6/test_summary.json`（对应 tag 提交 `a546e67`；其后 `4d8912d`、`975b899` 只调整 Windows 测试代码与 `#[cfg(test)]` 可见性，生产逻辑不变，`cargo fmt --check` / `cargo check --all-targets` 在最终 `975b899` 仍通过）；`cargo clippy` 未作为本批门禁执行。
+注：`cargo test -- --test-threads=1` 的实际逐用例状态已写入 `artifacts/v6/test_summary.json`（数据目录复核后的最新结果：711 passed / 0 failed，含新增的 2 个颜色覆盖测试；tag `a546e67` 当时为 709 passed）。`cargo clippy` 未作为本批门禁执行。
 
 ## 4. L21 基线（`artifacts/v6/log_baseline.json`）
 
@@ -112,7 +115,8 @@ G02/G04/G05/G07/G08/G11/G12 尚未实现，如实标记为 `NOT_RUN`。
 - `worker_timing.csv` — queue/compute/end_to_end 分位数与样本数（由同一测试导出）
 - `g06_quiet_reset.txt` — 修复后 1000 拍静音的实际 epoch/cache 日志证据
 - `police_card_cases.txt` — L21 实际卡片 before（日志原文）/after（生产 `Status::display_card` 输出），synthetic 时间标注
-- `color_mapping.csv` — 颜色映射表与未知枚举；真实 metadata SQLite 不在本环境，全量枚举覆盖率 BLOCKED
+- `color_mapping.csv` — 颜色映射表与未知颜色枚举（67 条映射）
+- `color_metadata_coverage.csv` — 真实 `police-metadata.sqlite` 全量颜色枚举扫描（1,112,209 行、58 个 colorKey、58/58 已覆盖、0 未覆盖；含 metadata 原始中文标签与 G09 `brightly colored`→`亮色` 覆盖说明）
 
 未生成（对应任务 NOT_RUN / BLOCKED，未用空文件冒充）：
 - `worker_timing.csv` 中尚无真实游戏 worker 阶段分段数据（仅生产调度器注入用例数据）
@@ -148,7 +152,7 @@ L21 日志 40 条诊断里卡片文本全部为同一组事实的年龄变化，
 - 完整 before/after 见 `artifacts/v6/police_card_cases.txt`（由生产 `Status::display_card` 生成）。
 - 复现：`cargo test --lib g09 -- --nocapture`、`cargo test --lib g10 -- --nocapture`。
 
-未完成：G08 逐警频事件事实追踪与结束边界、真实 metadata 全量颜色枚举扫描（缺 police-metadata.sqlite）；Windows 实机截图验收仍 BLOCKED。
+未完成：G08 逐警频事件事实追踪与结束边界（功能未实现，非缺数据）；Windows 实机截图验收仍 BLOCKED。真实 metadata 全量颜色枚举扫描已使用数据目录 `/Users/mpeg/Develop/ai/ai-gta6-hud/police-db/police-metadata.sqlite` 完成（见 §6.3）。
 
 ## 6.2 显示逻辑完整性审计与修复（用户截图追加）
 
@@ -169,6 +173,18 @@ L21 日志 40 条诊断里卡片文本全部为同一组事实的年龄变化，
 审计确认其余显示路径：`DisplayCard::line_texts / semantic_signature / visible_signature / temporal_signature / layout_signature` 均覆盖 `block.lines` 与 `block.people`；`compose` 对所有事实种类（Event/Scene/Threat/People/Unassigned/Support/Tracker）均有归属且不重复（未归属威胁只进 Threat 块，归属威胁只进人物块）；`CardLayout::visible` 整条裁剪与「还有 N 条」按逻辑行计数。
 
 复现：`cargo test --lib g09`、`cargo test --lib g10`；Windows 端测试名见 §2（macOS 不编译 `src/plugin`，需 Windows 环境运行）。
+
+## 6.3 真实 metadata 数据目录复核（G09 全量颜色扫描 + 真实 Catalog 回放）
+
+数据目录 `/Users/mpeg/Develop/ai/ai-gta6-hud/police-db/` 实际包含
+`police-metadata.sqlite`（schema user_version=3，2,250 MB，`audio_metadata` 1,112,209 行，`ui_build_info` 覆盖率记录 source_ids=1112209、definition_count=59063）以及 unified postings 索引文件。此前本记录中“缺 police-metadata.sqlite / 全量扫描 BLOCKED”的判断有误，现更正并实际执行：
+
+- `python3 -I scripts/v6_scan_metadata_colors.py /Users/mpeg/Develop/ai/ai-gta6-hud/police-db/police-metadata.sqlite artifacts/v6/color_metadata_coverage.csv`：扫描 1,112,209 行、0 解析失败、耗时 51.8 s，观察到 58 个 colorKey（含衣物/车辆颜色、衣着工艺属性与 `dark-colored` 等连字符/冠词变体），映射覆盖 **58/58，0 未覆盖**。
+- 映射表按 metadata 自身多数 `colorLabel` 扩充为 67 条（新增 `bright orange`→亮橙色、`multi-colored`→多色、`heather grey`→麻灰色、`dark silver`→深银色、`wrapped`→有贴膜的、`acid wash`→酸洗做旧的、`bronze`→古铜色、`grey-brown`→灰棕色、发色 `fair/bleached/blonde/dyed` 等）；`brightly colored` 按 V6 G09 与 L21 明确要求保留「亮色」（metadata 原标签“鲜艳的”记录在覆盖表中并标注 `spec_g09_override`）；`normalize_key` 增加去英文冠词（`a brightly colored` → `brightly colored`）。表之外颜色仍返回 `None`，不猜色。
+- 真实 Catalog 门禁测试（`HEARCLEAR_POLICE_METADATA=/Users/mpeg/Develop/ai/ai-gta6-hud/police-db/police-metadata.sqlite`）：
+  - `cargo test --lib real_catalog -- --test-threads=1`：**2 passed**（`real_catalog_replays_all_35_fixture_events`、`real_catalog_replay_trace_exports_before_after_snapshots`）。
+  - `cargo test --lib s17_real_police_card_survives_time_advances -- --test-threads=1`：**1 passed**。
+- 复核结论：G09 真实 metadata 全量颜色扫描由 BLOCKED 更正为 **PASS**；G10 的 L21 卡片对比仍由生产 `Status::display_card` 生成（真实 Catalog 35 条回放已通过）。G02/G04/G05/G07/G08/G11 仍为**功能未实现**（`NOT_RUN`），与数据是否存在无关；数据目录中未找到带真值标注的原始音频 WAV/录音（只有 metadata 与 postings 索引），G12 的真实音频矩阵/30 分钟 soak/Windows 实机验收仍需素材与 Windows 实机环境。
 
 ## 7. 未覆盖项与剩余风险
 

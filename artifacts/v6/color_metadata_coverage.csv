@@ -1,0 +1,59 @@
+metadata_color_key,normalized_key,metadata_label_dominant,metadata_labels,color_key_occurrences,slot_occurrences,mapped_zh,mapping_source,status
+acid wash,acid wash,酸洗做旧的,酸洗做旧的:20252,0,10120,酸洗做旧的,color_rs_table,PASS
+beige,beige,米色,米色:23230|米黄色:236,969,12938,米色,color_rs_table,PASS
+black,black,黑色,黑色:23468,971,12948,黑色,color_rs_table,PASS
+bleach wash,bleach wash,漂白水洗的,漂白水洗的:20482,0,10232,漂白水洗的,color_rs_table,PASS
+bleached,bleached,漂白的,漂白的:26,0,26,漂白的,color_rs_table,PASS
+blonde,blonde,金色,金色:24,0,24,金色,color_rs_table,PASS
+blue,blue,蓝色,蓝色:23480,973,12948,蓝色,color_rs_table,PASS
+branded,branded,带品牌标识的,带品牌标识的:22628|带品牌标识:52,970,12630,带品牌标识的,color_rs_table,PASS
+bright,bright,亮色,亮色:12,0,0,亮色,color_rs_table,PASS
+bright green,bright green,亮绿色,亮绿色:23450,967,12914,亮绿色,color_rs_table,PASS
+bright grey,bright grey,亮灰色,亮灰色:12,0,0,亮灰色,color_rs_table,PASS
+bright orange,bright orange,亮橙色,亮橙色:23450,970,12932,亮橙色,color_rs_table,PASS
+bright pink,bright pink,鲜粉色,鲜粉色:4,0,0,鲜粉色,color_rs_table,PASS
+bright red,bright red,亮红色,亮红色:23456,970,12790,亮红色,color_rs_table,PASS
+bright yellow,bright yellow,亮黄色,亮黄色:23478,966,12962,亮黄色,color_rs_table,PASS
+brightly colored,brightly colored,鲜艳的,鲜艳的:23450,966,12904,亮色,color_rs_table_spec_g09_override,PASS
+bronze,bronze,古铜色,古铜色:4,0,0,古铜色,color_rs_table,PASS
+brown,brown,棕色,棕色:23640,969,12892,棕色,color_rs_table,PASS
+dark blue,dark blue,深蓝色,深蓝色:23262|暗蓝色:198,966,12948,深蓝色,color_rs_table,PASS
+dark colored,dark colored,深色,深色:23450,972,12802,深色,color_rs_table,PASS
+dark green,dark green,深绿色,深绿色:4,0,0,深绿色,color_rs_table,PASS
+dark grey,dark grey,深灰色,深灰色:23104,968,12690,深灰色,color_rs_table,PASS
+dark orange,dark orange,深橙色,深橙色:23490,972,12888,深橙色,color_rs_table,PASS
+dark red,dark red,深红色,深红色:23128|暗红色:500,975,12806,深红色,color_rs_table,PASS
+dark silver,dark silver,深银色,深银色:23452,968,12894,深银色,color_rs_table,PASS
+dark-colored,dark colored,深色,深色:11727,0,6401,深色,color_rs_table,PASS
+distressed,distressed,做旧的,做旧的:20042,0,10004,做旧的,color_rs_table,PASS
+dyed,dyed,染过的,染过的:26,0,26,染过的,color_rs_table,PASS
+fair,fair,浅色,浅色:26,0,26,浅色,color_rs_table,PASS
+gang affiliated,gang affiliated,带帮派标识的,带帮派标识的:20556,0,10270,带帮派标识的,color_rs_table,PASS
+gold,gold,金色,金色:23428,970,12906,金色,color_rs_table,PASS
+graphic,graphic,印花的,印花的:20540,0,10256,印花的,color_rs_table,PASS
+gray,gray,灰色,灰色:4,0,0,灰色,color_rs_table,PASS
+green,green,绿色,绿色:23396,968,12838,绿色,color_rs_table,PASS
+grey,grey,灰色,灰色:23356,963,12706,灰色,color_rs_table,PASS
+grey-brown,grey brown,灰棕色,灰棕色:2,0,0,灰棕色,color_rs_table,PASS
+heather grey,heather grey,麻灰色,麻灰色:20824,0,10170,麻灰色,color_rs_table,PASS
+khaki,khaki,卡其色,卡其色:20736,0,10242,卡其色,color_rs_table,PASS
+khaki brown,khaki brown,卡其棕色,卡其棕色:8,0,0,卡其棕色,color_rs_table,PASS
+khaki-brown,khaki brown,卡其棕色,卡其棕色:12,0,0,卡其棕色,color_rs_table,PASS
+light blue,light blue,浅蓝色,浅蓝色:23474,971,12962,浅蓝色,color_rs_table,PASS
+light colored,light colored,浅色,浅色:23462,961,12784,浅色,color_rs_table,PASS
+light green,light green,浅绿色,浅绿色:2,0,0,浅绿色,color_rs_table,PASS
+light grey,light grey,浅灰色,浅灰色:23454,956,12858,浅灰色,color_rs_table,PASS
+light-colored,light colored,浅色,浅色:11733,0,6392,浅色,color_rs_table,PASS
+multi colored,multi colored,多色,多色:12894,0,12894,多色,color_rs_table,PASS
+multi-colored,multi colored,多色,多色:11746|灰黄两色:2|灰色和黄色:2,968,6447,多色,color_rs_table,PASS
+orange,orange,橙色,橙色:23458,968,12842,橙色,color_rs_table,PASS
+patterned,patterned,带图案的,带图案的:20306,0,10134,带图案的,color_rs_table,PASS
+pink,pink,粉色,粉色:23444,949,12820,粉色,color_rs_table,PASS
+purple,purple,紫色,紫色:23480,973,12840,紫色,color_rs_table,PASS
+red,red,红色,红色:23708,980,12768,红色,color_rs_table,PASS
+silver,silver,银色,银色:23454,963,12852,银色,color_rs_table,PASS
+stone wash,stone wash,石洗做旧的,石洗做旧的:20096,0,10042,石洗做旧的,color_rs_table,PASS
+striped,striped,条纹的,条纹的:20152,0,10062,条纹的,color_rs_table,PASS
+white,white,白色,白色:23462,965,12714,白色,color_rs_table,PASS
+wrapped,wrapped,有贴膜的,有贴膜的:1702,870,1700,有贴膜的,color_rs_table,PASS
+yellow,yellow,黄色,黄色:23494,970,12904,黄色,color_rs_table,PASS
