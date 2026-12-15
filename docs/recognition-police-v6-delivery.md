@@ -26,7 +26,7 @@ G02/G04/G05/G07/G08/G11/G12 尚未实现，如实标记为 `NOT_RUN`。
 | G12 | NOT_RUN | 后续批次（真实音频/30 分钟 soak/Windows 实机依赖缺失） |
 
 平台/环境限制：
-- Windows 插件改动（`src/plugin/mod.rs`：启动写 session header、日志轮转后补写 header；`src/plugin/overlay.rs`：折行去重、人物块渲染）为 `#[cfg(windows)]`，在 macOS 主机上**无法编译运行 → 本机运行时 BLOCKED**；代码已随 tag 交由 Windows CI 编译与后续实机验证。
+- Windows 插件改动（`src/plugin/mod.rs`：启动写 session header、日志轮转后补写 header；`src/plugin/overlay.rs`：折行去重、人物块渲染）为 `#[cfg(windows)]`，在 macOS 主机上**无法编译运行 → 本机运行时 BLOCKED**；已由 Windows CI 编译（tag 发布构建）并在 `workflow_dispatch` 运行全部 Windows lib 测试（run 49547500408：700 passed / 0 failed，含 3 个新增渲染测试）。实机截图验收仍待 Windows 实机完成。
 - 真实同源音频矩阵、30 分钟稳定性 soak、Windows 实机显示验收：缺素材/环境 → **BLOCKED**（未伪造任何结果）。
 
 ## 2. 修改文件与函数
@@ -48,7 +48,7 @@ G02/G04/G05/G07/G08/G11/G12 尚未实现，如实标记为 `NOT_RUN`。
   - 测试：`g06_tests`（6 个用例，含 reset 日志区间断言与产物导出）、`g01_g03_tests`（3 个用例）。
 - `src/plugin/mod.rs`（cfg(windows)，本机未编译）
   - 新增 `SESSION_HEADER`；ChannelWorker 在 resource ready 后记录 `session header: ...`；日志轮转后补写简版 header。
-- `src/plugin/overlay.rs`（cfg(windows)，本机未编译；新增/修改测试在 Windows 下运行）
+- `src/plugin/overlay.rs`（cfg(windows)，本机未编译；Windows CI run 49547500408 已编译并运行全部 lib 测试通过）
   - `CardText::measure_spans`：折行 `flush_run` 后清空 `buffer`/`buffer_width`，修复后续行把整段旧文本重复写入的问题（截图「上次通报：区域警戒 · 已掌握目标特征」重复两行的根因）。
   - `CardLayout::measure`：将 `BlockKind::People` 统一处理——先渲染 `block.lines`（人数/身份等摘要），再按 `Layout::PeopleGrid` 且双列宽度足够时双列渲染；其余（单人、多人、窄屏回退）单列渲染每个人名与全部事实行，修复实机截图里人物情况整块不显示的问题。空人名双列行不再占位。
   - 测试：`wrapped_spans_do_not_repeat_earlier_text`、`a_single_person_block_draws_summary_name_and_fact_lines`、`a_two_person_grid_keeps_summary_and_both_people`。
@@ -72,15 +72,16 @@ G02/G04/G05/G07/G08/G11/G12 尚未实现，如实标记为 `NOT_RUN`。
 
 | 命令 | 退出码 | 结果 |
 | --- | --- | --- |
-| `cargo fmt --check` | 0 | PASS（1.505s） |
-| `cargo check --all-targets` | 0 | PASS（无 warning/error） |
-| `cargo test -- --test-threads=1` | 0 | PASS：709 通过，0 失败（10 suites，含 G01/G03/G06、警情卡 G09/G10 及既有集成/二进制/文档测试；`src/plugin` 的 3 个 Windows 渲染测试本机不编译，未计入。并行全量测试的 CPU 抢占下基准回放测试偶发异步结果到达时机差异，发布证据以单线程稳定运行为准） |
+| `cargo fmt --check` | 0 | PASS（2.619s） |
+| `cargo check --all-targets` | 0 | PASS（1.667s，无 warning/error） |
+| `cargo test -- --test-threads=1` | 0 | PASS：709 通过，0 失败（201.706s，10 suites，含 G01/G03/G06、警情卡 G09/G10 及既有集成/二进制/文档测试；`src/plugin` 的 3 个 Windows 渲染测试本机不编译，未计入。并行全量测试的 CPU 抢占下基准回放测试偶发异步结果到达时机差异，发布证据以单线程稳定运行为准） |
+| Windows CI `workflow_dispatch` run `49547500408`（`975b899`） | 0 | PASS：`cargo build --locked --release --target x86_64-pc-windows-msvc` 成功；`cargo test --locked --release --lib --bin hearclear-setup --target x86_64-pc-windows-msvc` lib 700 passed / 0 failed，bin 10 passed / 0 failed；含 3 个新增渲染测试；release 构建余 1 个既有 `pending` 警告 |
 | `cargo test --lib g06_` | 0 | 6 passed |
 | `HEARCLEAR_V6_ARTIFACTS_DIR=artifacts/v6 cargo test --lib v6_export` | 0 | 1 passed，导出 task_trace/worker_timing |
 | `python3 -I scripts/v6_export_baseline.py /Users/mpeg/Downloads/hearclear-82b7e32f6bec.log artifacts/v6/log_baseline.json` | 0 | 写出基线 JSON |
 | `python3 -I scripts/v6_export_tests.py artifacts/v6/test_summary.json` | 0 | 写出测试汇总（fmt/check/test 退出码 0） |
 
-注：`cargo test -- --test-threads=1` 的实际逐用例状态已写入 `artifacts/v6/test_summary.json`；`cargo clippy` 未作为本批门禁执行。
+注：`cargo test -- --test-threads=1` 的实际逐用例状态已写入 `artifacts/v6/test_summary.json`（对应 tag 提交 `a546e67`；其后 `4d8912d`、`975b899` 只调整 Windows 测试代码与 `#[cfg(test)]` 可见性，生产逻辑不变，`cargo fmt --check` / `cargo check --all-targets` 在最终 `975b899` 仍通过）；`cargo clippy` 未作为本批门禁执行。
 
 ## 4. L21 基线（`artifacts/v6/log_baseline.json`）
 
@@ -174,13 +175,17 @@ L21 日志 40 条诊断里卡片文本全部为同一组事实的年龄变化，
 - G03 未覆盖子项：启动时资源缺失的一次性明确错误/降级（NPC 指纹/reference rows/文本 cue/scope 校验）、owner 端 proposed/confirmed/admitted/locked/displayed/predicted/suppressed/expired 独立计数、结果过期/取消/未消费状态输出。这些留在后续批次。
 - G01：真实游戏 worker 各阶段（bandpass/extra_phase/high_density/verify/commit_delay）细分耗时尚未接入（当前仅 queue/compute/end-to-end 与 settlement）；worker 实际计算开始覆盖 begin_job/搜索前准备的 prepare_us 未单列。
 - G06：静音重置的“修复前失败”未在 v2.21.0 worktree 单独构建复现；依据 L21 epoch 558→628 与 v2.21.0 源码 `analyze` 每拍 `self.reset()` 确认缺陷，并已用修复后测试固化验收行为。若需严格 before/after 二进制对照，可在下一批补跑 v2.21.0 worktree。
-- `src/plugin/mod.rs`（Windows）未在本机编译；跨平台会话 header 接线需在 Windows CI/实机确认后才能算闭合。
-- `src/plugin/overlay.rs`（Windows 渲染端）本机无法编译运行；折行/人物块修复及新增 3 个渲染测试需由 Windows CI 编译与后续实机截图确认。Windows CI tag 构建成功只能证明可编译，不等同于实机显示验收。
+- `src/plugin/mod.rs`（Windows）未在 macOS 本机编译；已由 Windows CI（tag 发布构建 49544858428 与 lib 测试构建 49547500408）编译通过，实机会话 header 日志仍需实机日志确认。
+- `src/plugin/overlay.rs`（Windows 渲染端）在 macOS 本机无法编译运行；Windows CI run 49547500408 已编译并运行全部 lib 测试（700 passed / 0 failed），3 个新增渲染测试（折行不重复、单人人物块完整、双列保留摘要）全部通过。首次 Windows 测试运行暴露的测试代码借用错误与换行空白断言已在后续提交修正（见 §8）；真实 Windows 实机截图验收仍 **BLOCKED**（CI 测试不等于实机像素验收）。
 - 调度器语义未重写：音乐/电台语义、警频 Sequence 主路优先、最多两条车道、严格声学验证、纯文字常驻警情卡、未新增游戏内存读取或音频线程不安全 native 调用、未由静音推断通缉结束。
 
 ## 8. 发布（v2.22.0）
 
 - 版本：`Cargo.toml` / `Cargo.lock` 升级为 `2.22.0`，发布说明 `docs/releases/v2.22.0.md`。
-- 分支：`main` 提交后合并至 `task/audio-v2-v4`；tag：`v2.22.0`。
-- Windows CI 由 tag `v2.22.0` 触发（`.github/workflows/build-windows.yml`），产物 `HearClear-v2.22.0-windows-x64.zip`。
-- CI / Release 证据：待推送后回填。
+- 分支：`main` 提交 `a546e67` 后合并至 `task/audio-v2-v4`；annotated tag `v2.22.0` 指向 `a546e67`（`3f00ef75365e9dad8814d626c98742dd503397d3`）。
+- Windows tag 发布构建：run `49544858428`（https://github.com/mpegavi/HearClear/actions/runs/49544858428），`build` 与 `publish` 均 success；Release：https://github.com/mpegavi/HearClear/releases/tag/v2.22.0（published_at 2026-12-15T12:57:56Z），资产 `HearClear-v2.22.0-windows-x64.zip`（31,293,668 字节），`Mirror to the public update source` 步骤 success。
+- Windows lib 测试验证：tag 发布构建只编译 DLL，不编译测试代码；随后用 `workflow_dispatch` 在 Windows 上运行 `cargo test --locked --release --lib --bin hearclear-setup --target x86_64-pc-windows-msvc`：
+  - run `49545457125`（`a546e67`）：`cargo test` 编译失败（新增测试里 `surface.text_width` 与 `&mut surface` 双重可变借用 E0499）→ 修复提交 `4d8912d`（先测宽再调用，并将仅测试使用的 `unknown_color_key`/`table` 标为 `#[cfg(test)]` 消除 release 构建的 2 个 dead_code 警告）。
+  - run `49546439332`（`4d8912d`）：编译通过；699 passed / 1 failed——`wrapped_spans_do_not_repeat_earlier_text` 的整句精确相等断言因 Windows 折行处吞掉「·」前的空格而失败（非重复缺陷）→ 修复提交 `975b899`（比较时忽略空白，仍断言无重复片段）。
+  - run `49547500408`（`975b899`）：success；lib `700 passed; 0 failed`，`hearclear-setup` bin `10 passed; 0 failed`，`Verify radio resource installation` 通过；3 个新增渲染测试（`wrapped_spans_do_not_repeat_earlier_text`、`a_single_person_block_draws_summary_name_and_fact_lines`、`a_two_person_grid_keeps_summary_and_both_people`）全部 ok；release 构建仅余 1 个既有警告（`render_policy.rs` 的 `pending` 未使用，非本批改动）。
+- 说明：tag/Release 资产由 `a546e67` 的生产代码构建；后续 `4d8912d`、`975b899` 仅改 Windows 测试代码与 `#[cfg(test)]` 可见性，不改变发布二进制行为。`main` 与 `task/audio-v2-v4` 已同步到 `975b899`。未移动已发布 tag。
