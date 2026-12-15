@@ -549,7 +549,10 @@ use super::fact_view::{Certainty, FactView};
 pub(crate) struct Heading {
     pub text: String,
     pub tone: Tone,
+    /// 整卡最后一次有效通报时间（用于卡片右上角整体更新时间/诊断）。
     pub last_report_at: Option<f64>,
+    /// 标题所对应事件自己的时间（V5 P14）：不被后来补充的外貌/载具事实刷新。
+    pub headline_at: Option<f64>,
 }
 
 /// 时间列：桶好的文字 + 它指向的时刻。
@@ -2054,9 +2057,17 @@ pub(crate) fn compose(
         heading: DisplayHeading {
             spans: heading_spans,
             tone: heading.tone,
-            time: heading
-                .last_report_at
-                .map(|at| time_of(at, now, TimeKind::LastReport)),
+            time: heading.headline_at.map(|at| {
+                time_of(
+                    at,
+                    now,
+                    if heading.headline_at != heading.last_report_at {
+                        TimeKind::LastObservation
+                    } else {
+                        TimeKind::LastReport
+                    },
+                )
+            }),
         },
         blocks,
         last_effective_report_at: heading.last_report_at,
@@ -2141,12 +2152,23 @@ pub(crate) fn heading(
         text,
         tone,
         last_report_at,
+        headline_at: last_report_at,
+    };
+    let titled = |text: String, tone: Tone, at: f64| Heading {
+        text,
+        tone,
+        last_report_at,
+        headline_at: Some(at),
     };
     let stale = |text: String, tone: Tone, signal: &super::PhaseSignal| {
         if signal.is_stale() {
-            heading(format!("上次通报：{text}"), Tone::Historical)
+            titled(
+                format!("上次通报：{text}"),
+                Tone::Historical,
+                signal.observed_at,
+            )
         } else {
-            heading(text, tone)
+            titled(text, tone, signal.observed_at)
         }
     };
 
@@ -2198,7 +2220,7 @@ pub(crate) fn heading(
                     .as_ref()
                     .is_none_or(|search| signal.observed_at > search.observed_at);
             if regained && !signal.is_stale() {
-                return heading("重新目视".to_owned(), Tone::Visual);
+                return titled("重新目视".to_owned(), Tone::Visual, signal.observed_at);
             }
             if pursuit.is_some() {
                 return stale("目视追捕".to_owned(), Tone::Visual, signal);
@@ -2225,7 +2247,11 @@ pub(crate) fn heading(
                         (_, true) => "已下令搜寻 · 此前失去目视",
                         (_, false) => "失去目视 · 已下令搜寻",
                     };
-                    return heading(text.to_owned(), Tone::Search);
+                    return titled(
+                        text.to_owned(),
+                        Tone::Search,
+                        signal.observed_at.max(search.observed_at),
+                    );
                 }
             }
             return stale("失去目视".to_owned(), Tone::Search, signal);

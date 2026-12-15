@@ -512,6 +512,9 @@ pub struct MultiScore {
     pub wrong_id: u64,
     /// Detections naming the right recording at the wrong place or time.
     pub wrong_timeline: u64,
+    /// Repeat confirmations of an instance that already had its answer.
+    /// They are kept apart so repeated verification is not a new hit.
+    pub duplicate_publish: u64,
     /// Detections that should not have happened at all.
     pub false_positive: u64,
     /// Detections outside every labelled window of a partial label file.
@@ -580,16 +583,17 @@ pub fn score_truths(
                 } else if detection.predicted && !instance.allow_prediction {
                     // A prediction is not an answer. The instance stays missed.
                     score.false_positive += 1;
+                } else if results[index].matched {
+                    // The same occurrence confirmed again is not a new hit.
+                    score.duplicate_publish += 1;
                 } else {
                     score.correct += 1;
                     if detection.predicted {
                         score.correct_predicted += 1;
                     }
                     let result = &mut results[index];
-                    if !result.matched {
-                        result.matched = true;
-                        score.matched += 1;
-                    }
+                    result.matched = true;
+                    score.matched += 1;
                     if result.position_error.map_or(true, |best| error < best) {
                         result.position_error = Some(error);
                         result.matched_at = Some(detection.time);
@@ -1090,7 +1094,7 @@ pub mod replay {
         wav::{Wav, WavViews},
         Result,
     };
-    use serde::Serialize;
+    use serde::{Deserialize, Serialize};
     use std::{
         path::{Path, PathBuf},
         sync::Arc,
@@ -1227,7 +1231,7 @@ pub mod replay {
     /// the same thread. The concurrent pace is the production shape: every
     /// channel consumes the same recording at the same time, each on its own
     /// thread with a bounded queue in front of it.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "lowercase")]
     pub enum Concurrency {
         /// One channel after the other, on one thread.
@@ -3145,6 +3149,20 @@ mod multi_tests {
     }
 
     #[test]
+    fn a_repeat_confirmation_is_reported_as_duplicate_not_a_new_hit() {
+        let instances = vec![truth("a", 1.0, 3.0)];
+        let detections = vec![
+            Detection::new("radio", MAIN_LANE, "a", 1.0, 2.0),
+            Detection::new("radio", MAIN_LANE, "a", 1.2, 2.2),
+        ];
+        let score = score_truths(&instances, &detections, Coverage::Partial);
+        assert_eq!(score.correct, 1);
+        assert_eq!(score.duplicate_publish, 1);
+        assert_eq!(score.matched, 1);
+        assert_eq!(score.detections, 2);
+    }
+
+    #[test]
     fn the_two_lanes_are_matched_separately() {
         let mut main = truth("a", 1.0, 3.0);
         main.lane = MAIN_LANE.into();
@@ -4021,5 +4039,438 @@ mod diagnostics_tests {
         assert_eq!(line.sample("last_rescue"), Some("track 3 eligible=1"));
         assert_eq!(line.sample("last_npc"), Some("track 3 hashes=1"));
         assert_eq!(line.sample("last"), Some("3"));
+    }
+}
+
+/// Labelled audio manifests for repeatable replay acceptance (V5 E13).
+///
+/// A manifest describes one recording or a list of recordings together with
+/// the truth that was checked by hand or taken from the resource index. The
+/// parser accepts the V5 single-sample shape, a JSON array of samples, and
+/// `{ "samples": [...] }`; every path is resolved against the manifest file.
+/// Parsing never invents scores: a missing recording stays a missing
+/// recording and is reported as blocked by the runner.
+pub mod manifest {
+    use super::{replay, MultiLabels, Truth, OFFSET_TOLERANCE};
+    use crate::radio::Channel;
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    /// One labelled truth instance in a manifest sample.
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    pub struct ManifestTruth {
+        #[serde(default)]
+        pub channel: String,
+        #[serde(default)]
+        pub asset_id: String,
+        #[serde(default)]
+        pub instance: String,
+        pub start_s: f64,
+        pub end_s: f64,
+        #[serde(default)]
+        pub view: String,
+        #[serde(default)]
+        pub lane: Option<String>,
+        #[serde(default)]
+        pub reference: f64,
+        #[serde(default)]
+        pub aliases: Vec<String>,
+        #[serde(default = "yes")]
+        pub allow_prediction: bool,
+    }
+
+    fn yes() -> bool {
+        true
+    }
+
+    /// A labelled negative stretch where nothing should be reported.
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    pub struct NegativeInterval {
+        #[serde(default)]
+        pub channel: String,
+        pub start_s: f64,
+        pub end_s: f64,
+    }
+
+    /// A background recording folded into a channel of the same PCM.
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    pub struct ManifestMix {
+        pub wav: String,
+        #[serde(default)]
+        pub offset_s: f64,
+        #[serde(default = "unity")]
+        pub gain: f64,
+        #[serde(default)]
+        pub channel: Option<String>,
+        #[serde(default)]
+        pub lane: Option<String>,
+    }
+
+    fn unity() -> f64 {
+        1.0
+    }
+
+    /// One recording and the truth it carries.
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    pub struct ManifestSample {
+        pub sample_id: String,
+        pub wav: String,
+        #[serde(default)]
+        pub rate: Option<u32>,
+        #[serde(default)]
+        pub channels: Option<u32>,
+        #[serde(default)]
+        pub channel_mask: Option<u32>,
+        #[serde(default)]
+        pub snr_db: Option<f64>,
+        #[serde(default)]
+        pub mix_recipe: Option<String>,
+        #[serde(default)]
+        pub sha256: Option<String>,
+        #[serde(default)]
+        pub truth: Vec<ManifestTruth>,
+        #[serde(default)]
+        pub negative_intervals: Vec<NegativeInterval>,
+        #[serde(default)]
+        pub label_source: Option<String>,
+        #[serde(default)]
+        pub split: Option<String>,
+        #[serde(default)]
+        pub mixes: Vec<ManifestMix>,
+        #[serde(default)]
+        pub pace: Option<super::Pace>,
+        #[serde(default)]
+        pub interval: Option<f64>,
+        #[serde(default)]
+        pub npc_mode: Option<crate::NpcMode>,
+        #[serde(default)]
+        pub concurrency: Option<replay::Concurrency>,
+        #[serde(default)]
+        pub queue_depth: Option<usize>,
+        #[serde(default)]
+        pub tolerance_s: Option<f64>,
+    }
+
+    impl ManifestSample {
+        /// Resolve the recording path against the manifest directory.
+        pub fn wav_path(&self, base: &Path) -> PathBuf {
+            resolve(base, &self.wav)
+        }
+
+        /// Resolve the mixes against the manifest directory.
+        pub fn mixes(&self, base: &Path) -> Vec<replay::Mix> {
+            self.mixes
+                .iter()
+                .map(|mix| replay::Mix {
+                    path: resolve(base, &mix.wav),
+                    offset: mix.offset_s,
+                    gain: mix.gain,
+                    channel: mix.channel.clone(),
+                    lane: mix.lane.clone(),
+                })
+                .collect()
+        }
+
+        /// Convert manifest truth to the scorer's label file.
+        pub fn labels(&self) -> MultiLabels {
+            let mut instances: Vec<Truth> = self
+                .truth
+                .iter()
+                .map(|truth| Truth {
+                    channel: truth.channel.clone(),
+                    lane: truth.lane.clone().unwrap_or_else(|| "main".to_string()),
+                    audio_id: truth.asset_id.clone(),
+                    occurrence: 1,
+                    start: truth.start_s,
+                    end: truth.end_s,
+                    reference: truth.reference,
+                    aliases: truth.aliases.clone(),
+                    allow_prediction: truth.allow_prediction,
+                    negative: false,
+                })
+                .collect();
+            for interval in &self.negative_intervals {
+                instances.push(Truth {
+                    channel: interval.channel.clone(),
+                    lane: "main".to_string(),
+                    audio_id: String::new(),
+                    occurrence: 1,
+                    start: interval.start_s,
+                    end: interval.end_s,
+                    reference: 0.0,
+                    aliases: Vec::new(),
+                    allow_prediction: false,
+                    negative: true,
+                });
+            }
+            MultiLabels {
+                pace: self.pace,
+                interval: self.interval,
+                ..MultiLabels::default()
+            }
+            .tap_instances(instances)
+        }
+    }
+
+    impl MultiLabels {
+        fn tap_instances(mut self, instances: Vec<Truth>) -> Self {
+            self.instances = instances;
+            self
+        }
+    }
+
+    fn resolve(base: &Path, path: &str) -> PathBuf {
+        let path = Path::new(path);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base.join(path)
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Document {
+        Envelope { samples: Vec<ManifestSample> },
+        List(Vec<ManifestSample>),
+        Single(ManifestSample),
+    }
+
+    /// Read and validate a manifest. Paths in the result are still relative
+    /// to the manifest file; use [`ManifestSample::wav_path`] to resolve them.
+    pub fn read(json: &str) -> Result<Vec<ManifestSample>, String> {
+        let samples = match serde_json::from_str::<Document>(json)
+            .map_err(|error| format!("manifest JSON: {error}"))?
+        {
+            Document::Envelope { samples } | Document::List(samples) => samples,
+            Document::Single(sample) => vec![sample],
+        };
+        validate(&samples)?;
+        Ok(samples)
+    }
+
+    /// Validate sample identities, labels and tolerances.
+    pub fn validate(samples: &[ManifestSample]) -> Result<(), String> {
+        let mut ids = BTreeSet::new();
+        for sample in samples {
+            if sample.sample_id.trim().is_empty() {
+                return Err("manifest sample has an empty sample_id".into());
+            }
+            if !ids.insert(sample.sample_id.clone()) {
+                return Err(format!(
+                    "duplicate manifest sample_id: {}",
+                    sample.sample_id
+                ));
+            }
+            if sample.wav.trim().is_empty() {
+                return Err(format!("{}: wav path is empty", sample.sample_id));
+            }
+            if let Some(rate) = sample.rate {
+                if rate == 0 {
+                    return Err(format!("{}: rate must be positive", sample.sample_id));
+                }
+            }
+            if let Some(channels) = sample.channels {
+                if channels == 0 || channels > 32 {
+                    return Err(format!("{}: channels out of range", sample.sample_id));
+                }
+            }
+            if let Some(hash) = &sample.sha256 {
+                if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "{}: sha256 must be 64 hexadecimal characters",
+                        sample.sample_id
+                    ));
+                }
+            }
+            if let Some(snr) = sample.snr_db {
+                if !snr.is_finite() {
+                    return Err(format!("{}: snr_db is not finite", sample.sample_id));
+                }
+            }
+            if let Some(tolerance) = sample.tolerance_s {
+                if (tolerance - OFFSET_TOLERANCE).abs() >= 1e-9 {
+                    return Err(format!(
+                        "{}: tolerance_s={tolerance} does not match the scorer's fixed {OFFSET_TOLERANCE}s",
+                        sample.sample_id
+                    ));
+                }
+            }
+            if let Some(interval) = sample.interval {
+                if !(interval > 0.0 && interval.is_finite()) {
+                    return Err(format!("{}: interval must be positive", sample.sample_id));
+                }
+            }
+            if let Some(depth) = sample.queue_depth {
+                if depth == 0 {
+                    return Err(format!(
+                        "{}: queue_depth must be positive",
+                        sample.sample_id
+                    ));
+                }
+            }
+            for mix in &sample.mixes {
+                if mix.wav.trim().is_empty() {
+                    return Err(format!("{}: mix wav path is empty", sample.sample_id));
+                }
+                if let Some(channel) = &mix.channel {
+                    if replay::channel_by_name(channel).is_none() {
+                        return Err(format!(
+                            "{}: unknown mix channel {channel}",
+                            sample.sample_id
+                        ));
+                    }
+                }
+                if let Some(lane) = &mix.lane {
+                    if !matches!(lane.as_str(), "main" | "second") {
+                        return Err(format!("{}: unknown mix lane {lane}", sample.sample_id));
+                    }
+                }
+                if !mix.gain.is_finite() {
+                    return Err(format!("{}: mix gain is not finite", sample.sample_id));
+                }
+            }
+            for truth in &sample.truth {
+                if truth.asset_id.trim().is_empty() {
+                    return Err(format!("{}: truth asset_id is empty", sample.sample_id));
+                }
+                if !truth.channel.is_empty() {
+                    if let Some(channel) = replay::channel_by_name(&truth.channel) {
+                        let _ = channel;
+                    } else {
+                        return Err(format!(
+                            "{}: unknown truth channel {}",
+                            sample.sample_id, truth.channel
+                        ));
+                    }
+                }
+                if !(truth.start_s.is_finite()
+                    && truth.end_s.is_finite()
+                    && truth.start_s >= 0.0
+                    && truth.start_s < truth.end_s)
+                {
+                    return Err(format!(
+                        "{}: truth {} has an invalid interval",
+                        sample.sample_id, truth.asset_id
+                    ));
+                }
+                if !truth.view.is_empty()
+                    && !matches!(
+                        truth.view.as_str(),
+                        "L" | "R" | "C" | "mono" | "left" | "right"
+                    )
+                {
+                    return Err(format!(
+                        "{}: unknown truth view {}",
+                        sample.sample_id, truth.view
+                    ));
+                }
+            }
+            for interval in &sample.negative_intervals {
+                if !(interval.start_s.is_finite()
+                    && interval.end_s.is_finite()
+                    && interval.start_s >= 0.0
+                    && interval.start_s < interval.end_s)
+                {
+                    return Err(format!(
+                        "{}: negative interval is invalid",
+                        sample.sample_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// SHA-256 of a file, as lowercase hexadecimal.
+    pub fn sha256_file(path: &Path) -> Result<String, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(sha256_bytes(&bytes))
+    }
+
+    /// SHA-256 of bytes, as lowercase hexadecimal.
+    pub fn sha256_bytes(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Check that a truth channel name is one the radio knows.
+    pub fn channel(name: &str) -> Option<Channel> {
+        if name.is_empty() {
+            None
+        } else {
+            replay::channel_by_name(name)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sample() -> &'static str {
+            r#"{
+              "sample_id":"npc_mix_001",
+              "wav":"audio/npc_mix_001.wav",
+              "rate":48000,
+              "channels":2,
+              "channel_mask":3,
+              "snr_db":0,
+              "mix_recipe":"npc+music",
+              "sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "truth":[{"channel":"npc","asset_id":"real_id","instance":"i1","start_s":1.0,"end_s":2.8,"view":"L"}],
+              "negative_intervals":[{"channel":"npc","start_s":5.0,"end_s":8.0}],
+              "label_source":"resource index and manual check",
+              "split":"holdout",
+              "mixes":[{"wav":"audio/music.wav","offset_s":0.0,"gain":0.5,"channel":"npc","lane":"second"}]
+            }"#
+        }
+
+        #[test]
+        fn reads_the_v5_single_sample_manifest() {
+            let samples = read(sample()).unwrap();
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].sample_id, "npc_mix_001");
+            assert_eq!(samples[0].truth[0].asset_id, "real_id");
+            assert_eq!(samples[0].truth[0].view, "L");
+            assert_eq!(samples[0].snr_db, Some(0.0));
+            let labels = samples[0].labels();
+            assert_eq!(labels.instances.len(), 2);
+            assert!(labels.instances[1].negative);
+            let mixes = samples[0].mixes(Path::new("/tmp/manifest"));
+            assert_eq!(mixes.len(), 1);
+            assert_eq!(
+                mixes[0].path,
+                PathBuf::from("/tmp/manifest/audio/music.wav")
+            );
+            assert_eq!(mixes[0].gain, 0.5);
+        }
+
+        #[test]
+        fn accepts_an_envelope_and_rejects_duplicate_ids_or_bad_tolerances() {
+            let envelope = format!(r#"{{"samples":[{}, {}]}}"#, sample(), sample());
+            assert!(read(&envelope).unwrap_err().contains("duplicate"));
+            let bad = sample().replace(
+                "\"split\":\"holdout\"",
+                "\"split\":\"holdout\",\"tolerance_s\":0.5",
+            );
+            assert!(read(&bad).unwrap_err().contains("tolerance_s"));
+            let no_truth = r#"{"sample_id":"x","wav":"a.wav","truth":[{"channel":"npc","asset_id":"","start_s":0.0,"end_s":1.0}]}"#;
+            assert!(read(no_truth).unwrap_err().contains("asset_id"));
+            let bad_hash = sample().replace(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "not-a-hash",
+            );
+            assert!(read(&bad_hash).unwrap_err().contains("sha256"));
+        }
+
+        #[test]
+        fn hashes_bytes_stably() {
+            assert_eq!(
+                sha256_bytes(b"abc"),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            );
+        }
     }
 }

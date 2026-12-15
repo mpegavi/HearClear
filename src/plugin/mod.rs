@@ -510,6 +510,8 @@ struct AudioPacket {
     sequence: u64,
     /// 这一包的采样率。端点原生率，识别线程按它换算窗口长度和节奏。
     rate: u32,
+    /// 端点原生混音格式的 WAVE Channel Mask（0 = Unknown）。
+    channel_mask: u32,
 }
 
 fn capture_audio(
@@ -562,6 +564,7 @@ fn capture_audio(
                         discontinuity: packet.discontinuity,
                         sequence,
                         rate: packet.rate,
+                        channel_mask: capture.channel_mask(),
                     };
                     queues.retain(|(channel, queue)| {
                         if !is_enabled(enabled, *channel) {
@@ -687,7 +690,11 @@ fn match_audio(
                 crate::runtime_status::note_level(level_db(mid));
                 let view_refs: Vec<&[f32]> = packet.views.iter().map(Arc::as_ref).collect();
                 let match_start = Instant::now();
-                stream.push_views(&view_refs, packet.end)?;
+                stream.push_views_layout(
+                    &view_refs,
+                    packet.end,
+                    (packet.channel_mask != 0).then_some(packet.channel_mask),
+                )?;
                 crate::runtime_status::note_match(match_start.elapsed());
                 previous = Some((packet.sequence, packet.end));
             }

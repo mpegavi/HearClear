@@ -1,0 +1,179 @@
+{
+  "generated_at": "2026-12-15T13:16:39",
+  "environment": "macOS (darwin) debug profile, Rust cargo test; Windows display validation cannot be run here",
+  "overall": "PASS_WITH_BLOCKED_EXTERNAL_VALIDATION",
+  "commands": [
+    {
+      "cmd": "cargo fmt --check",
+      "exit_code": 0,
+      "status": "PASS"
+    },
+    {
+      "cmd": "cargo check --all-targets",
+      "exit_code": 0,
+      "status": "PASS",
+      "warnings": 0
+    },
+    {
+      "cmd": "cargo test",
+      "exit_code": 0,
+      "status": "PASS",
+      "suites": {
+        "lib": {
+          "passed": 669,
+          "failed": 0,
+          "ignored": 0
+        },
+        "hearclear-check": {
+          "passed": 4,
+          "failed": 0
+        },
+        "hearclear-index": {
+          "passed": 0,
+          "failed": 0
+        },
+        "hearclear-setup": {
+          "passed": 9,
+          "failed": 0
+        },
+        "tests/fixture.rs": {
+          "passed": 1,
+          "failed": 0
+        },
+        "tests/music_pack_install.rs": {
+          "passed": 1,
+          "failed": 0
+        },
+        "tests/npc_discovery.rs": {
+          "passed": 1,
+          "failed": 0
+        },
+        "tests/police_discovery.rs": {
+          "passed": 1,
+          "failed": 0
+        },
+        "tests/police_pack_install.rs": {
+          "passed": 1,
+          "failed": 0
+        },
+        "doc_tests": {
+          "passed": 0,
+          "failed": 0
+        }
+      }
+    },
+    {
+      "cmd": "cargo test --lib v5_radio_tests",
+      "exit_code": 0,
+      "status": "PASS",
+      "passed": 18,
+      "note": "includes unified candidate pool dedupe/source counters, second-lane adjudication, commit rejection, and the real candidate-pool counter export"
+    },
+    {
+      "cmd": "cargo test --lib v5_tests",
+      "exit_code": 0,
+      "status": "PASS",
+      "passed": 14,
+      "note": "includes real OS-thread isolation tests and task trace export"
+    },
+    {
+      "cmd": "cargo test --lib scheduler_simulation (with real police metadata)",
+      "exit_code": 0,
+      "status": "PASS",
+      "passed": 17,
+      "artifacts": [
+        "artifacts/v5_scheduler_before.jsonl (HEAD 4a6987b worktree)",
+        "artifacts/v5_scheduler_after.jsonl"
+      ]
+    },
+    {
+      "cmd": "cargo test --lib police_status::tests::p",
+      "exit_code": 0,
+      "status": "PASS",
+      "passed": 15,
+      "note": "P01-P16 (P13/P14 combined)"
+    },
+    {
+      "cmd": "HEARCLEAR_POLICE_METADATA=... cargo test --lib police_status::tests::real_catalog",
+      "exit_code": 0,
+      "status": "PASS",
+      "artifacts": [
+        "artifacts/police_replay_before.jsonl (41 lines)",
+        "artifacts/police_replay_after.jsonl (41 lines)",
+        "artifacts/police_replay_readable.txt (162 lines)"
+      ]
+    }
+  ],
+  "e01_e12_code_status": {
+    "E01": "implemented (single envelope/lifecycle counters/latest-only)",
+    "E02": "implemented (cancel/reset_epoch/generation token, commit-time startup cancel)",
+    "E03": "implemented (blocking wait_take_where Condvar, bounded mailbox, stale wake handling)",
+    "E04": "partial (view routing, capture layout/channel mask identity; Windows packet field not compiled on macOS)",
+    "E05": "implemented (rescue bandpass reachable without waveform bank)",
+    "E06": "implemented (completion async NpcNormal + optional startup, Precision)",
+    "E07": "implemented (NPC Normal vs Startup separate workers; police main vs rescue separate)",
+    "E08": "implemented (startup cancelled only at commit, throttled sync fallback)",
+    "E09": "implemented (rescue trigger/same-window throttle/budget visibility)",
+    "E10": "implemented (identity binding, single consume, sequence dedupe, duplicate_publish, main/partner occurrence identity with different-position repeats, partner own lane expiry, per-window rescue result polling as second-lane nomination, unified candidate pool over Sequence/Fast/Rescue/Residual/Stream with occurrence dedupe + source counters + budget-limited second-lane adjudication + full candidate diagnostics; main lane selection still owned by Sequence)",
+    "E11": "implemented core (split queue/compute/hard deadline, overload stages, cooperative budget checks; full RSS/CPU telemetry not captured)",
+    "E12": "implemented tests T01-T24 equivalents incl. T12/T18/T23 + real OS threads; accelerated not 30-min long soak",
+    "E13": "tooling implemented (manifest parser/CLI/hash/blocked semantics/duplicate_publish); real labelled audio acceptance BLOCKED (no assets)",
+    "E14": "implemented (real 35-event metadata replay artifacts, P01-P16 tests, P14 headline time fix); Windows actual display validation BLOCKED on macOS"
+  },
+  "blocked": [
+    {
+      "item": "E13 real labelled audio replay (A/B/C groups, SNR/failure funnel, 15min realtime concurrency)",
+      "status": "BLOCKED",
+      "reason": "no labelled audio assets supplied"
+    },
+    {
+      "item": "artifacts/v5_thread_stress.csv (30-min RSS/CPU soak)",
+      "status": "NOT_RUN",
+      "reason": "no durable soak harness/measurement captured in this environment"
+    },
+    {
+      "item": "artifacts/windows_validation/",
+      "status": "BLOCKED",
+      "reason": "requires Windows game host and real display capture"
+    }
+  ],
+  "artifacts": {
+    "police_replay_before.jsonl": {
+      "lines": 41,
+      "source": "real police metadata DB + fixture 35 events, pre-observe snapshots"
+    },
+    "police_replay_after.jsonl": {
+      "lines": 41,
+      "source": "same events plus time advances +20/+60/+120/+180/+300/+600s"
+    },
+    "police_replay_readable.txt": {
+      "lines": 162,
+      "source": "human-readable card text and times"
+    },
+    "v5_police_logic_cases.jsonl": {
+      "lines": 15,
+      "source": "actual P test results"
+    },
+    "v5_scheduler_before.jsonl": {
+      "lines": 109,
+      "source": "HEAD 4a6987b baseline worktree scheduler_simulation"
+    },
+    "v5_scheduler_after.jsonl": {
+      "lines": 110,
+      "source": "current scheduler_simulation with real police metadata"
+    },
+    "v5_task_trace.jsonl": {
+      "lines": 19,
+      "source": "production Scheduler submit/take/publish/cancel events with kind/window/view/token"
+    },
+    "audio_manifest.json": {
+      "status": "BLOCKED",
+      "samples": 0,
+      "source": "honest missing-asset manifest"
+    },
+    "v5_second_lane_candidates.jsonl": {
+      "lines": 57,
+      "source": "real Stream::push police replay over synthetic dual-lane audio, per-window Radio candidate counters"
+    }
+  }
+}

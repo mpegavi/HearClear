@@ -15,6 +15,8 @@
 //! 启动探测。线程模型不照搬 Python 进程，只移植「普通与补查分开、各自一条
 //! 有界队列、过期结果不倒退」的调度原则。
 
+use std::any::Any;
+use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
 
 /// 搜索种类。数值越小优先级越高。
@@ -50,7 +52,7 @@ impl SearchKind {
         }
     }
 
-    /// 单个任务的建议预算（毫秒）。超预算即放弃本任务的剩余部分并记
+    /// 单个任务的总预算（毫秒）。超预算即放弃本任务的剩余部分并记
     /// `budget_skip`，不放宽声学准入。
     pub fn default_budget_ms(self) -> u64 {
         match self {
@@ -58,6 +60,30 @@ impl SearchKind {
             SearchKind::NpcStartup => 100,
             SearchKind::PoliceRescue => 200,
         }
+    }
+
+    /// V5 E11：任务在待办队列里允许等待的最长时间（毫秒）。
+    pub fn max_queue_wait_ms(self) -> u64 {
+        match self {
+            SearchKind::PoliceFast | SearchKind::NpcNormal | SearchKind::PoliceRescue => 100,
+            SearchKind::NpcStartup => 50,
+        }
+    }
+
+    /// V5 E11：worker 取出后允许实际计算的最长时间（毫秒）。
+    pub fn max_compute_ms(self) -> u64 {
+        match self {
+            SearchKind::PoliceFast | SearchKind::NpcNormal => 150,
+            SearchKind::NpcStartup => 50,
+            SearchKind::PoliceRescue => 100,
+        }
+    }
+
+    /// 从提交起的端到端硬截止（毫秒）。提交时的 deadline 使用它，
+    /// worker 取出后不得重新获得完整预算。
+    pub fn hard_deadline_ms(self) -> u64 {
+        self.max_queue_wait_ms()
+            .saturating_add(self.max_compute_ms())
     }
 
     /// 提名可被拿来尝试复核的最长音频年龄（秒）。不得按计算耗时放宽。
@@ -199,21 +225,46 @@ pub struct CandidateProposal {
     pub work_micros: u64,
 }
 
-/// 搜索任务：主线程交给后台的不可变快照。
-#[derive(Clone, Debug)]
-#[allow(dead_code)] // 协议字段：执行上下文目前由 Mailbox 的 DiscoveryJob 承载。
+/// 搜索任务：主线程交给后台的不可变快照，同时携带全部富载荷。
+///
+/// V5：富载荷不再另存于邮箱。任务被替换、取消或过期时，PCM 与场景随
+/// `SearchTask` 一起释放，不存在两套生命周期对不上的情况。
+#[derive(Clone)]
 pub struct SearchTask {
     pub key: WindowKey,
     pub kind: SearchKind,
     pub view: ViewId,
+    #[allow(dead_code)]
     pub extraction: ExtractionKind,
     pub pcm: Arc<Vec<f32>>,
     /// 入队时的单调时钟读数。
+    #[allow(dead_code)]
     pub enqueued_at: f64,
     /// 硬截止（单调时钟读数）。
     pub deadline: f64,
     /// 资源版本：资源重载后旧任务不再执行。
     pub config_version: u64,
+    /// 本次提交的节流间隔（秒）：调用方按频道配置给出，与类别默认取大。
+    pub min_interval: f64,
+    /// 调度器在 submit 时分配：类别 generation 与严格递增 serial。
+    pub generation: u64,
+    pub serial: u64,
+    /// 频道自定义富载荷（场景、候选集等）。调度器只负责随任务转移/释放。
+    pub payload: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl fmt::Debug for SearchTask {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SearchTask")
+            .field("kind", &self.kind)
+            .field("key", &self.key)
+            .field("view", &self.view)
+            .field("generation", &self.generation)
+            .field("serial", &self.serial)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
 }
 
 /// 任务为什么没跑完。
@@ -225,19 +276,39 @@ pub enum SkipReason {
     Deadline,
 }
 
-/// 搜索回执。
-#[derive(Clone, Debug)]
-#[allow(dead_code)] // 协议字段：提案与计时随回执下发，供模拟/诊断使用。
+/// 搜索回执。带上 token 与富载荷，生命周期与任务同源。
+#[derive(Clone)]
 pub struct SearchResult {
     pub key: WindowKey,
     pub kind: SearchKind,
+    #[allow(dead_code)]
     pub proposals: Vec<CandidateProposal>,
+    #[allow(dead_code)]
     pub started_at: f64,
+    #[allow(dead_code)]
     pub finished_at: f64,
     /// 任务没有跑完时的原因。
     pub skipped: Option<SkipReason>,
     /// 自由文本诊断。
+    #[allow(dead_code)]
     pub diagnostics: String,
+    pub serial: u64,
+    pub generation: u64,
+    /// 频道自定义结果载荷（Published 等）。
+    pub payload: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl fmt::Debug for SearchResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SearchResult")
+            .field("kind", &self.kind)
+            .field("key", &self.key)
+            .field("generation", &self.generation)
+            .field("serial", &self.serial)
+            .field("skipped", &self.skipped)
+            .finish()
+    }
 }
 
 /// 提交结果。
@@ -265,16 +336,30 @@ impl SubmitOutcome {
     }
 }
 
+/// 物理在途任务的最小身份。PCM/载荷在 worker 手里，调度器只留 token：
+/// 取消或重置只把它标成 cancelled，物理占用直到 worker 交回结果才释放。
+#[derive(Clone, Copy)]
+struct Inflight {
+    serial: u64,
+    generation: u64,
+    key: WindowKey,
+    cancelled: bool,
+}
+
 /// 每种搜索种类的队列状态。
 #[derive(Default)]
 struct KindState {
-    /// 1 在途。
-    inflight: Option<SearchTask>,
-    /// 1 最新待办。
+    /// 1 在途（物理占用）。
+    inflight: Option<Inflight>,
+    /// 1 最新待办（含富载荷）。
     pending: Option<SearchTask>,
-    /// 1 最新结果槽。
+    /// 1 最新结果槽（含结果载荷）。
     result: Option<SearchResult>,
-    /// 上一次提交时刻（单调时钟）。
+    /// 每类别独立 generation：cancel/reset/config 变化时递增。
+    generation: u64,
+    /// 每类别严格递增的提交序号。
+    serial: u64,
+    /// 上一次提交时刻。
     last_submitted: Option<f64>,
     submitted: u64,
     replaced: u64,
@@ -285,6 +370,16 @@ struct KindState {
     invalid: u64,
     rate_limited: u64,
     budget_skipped: u64,
+    /// V5 生命周期计数：与上面的既有计数分开对账。
+    cancelled_pending: u64,
+    expired_pending: u64,
+    started: u64,
+    finished: u64,
+    stale_publish: u64,
+    replaced_result: u64,
+    consumed: u64,
+    expired_result: u64,
+    cancelled_inflight: u64,
 }
 
 impl KindState {
@@ -302,6 +397,15 @@ impl KindState {
             depth: usize::from(self.inflight.is_some()) + usize::from(self.pending.is_some()),
             inflight: self.inflight.is_some(),
             pending: self.pending.is_some(),
+            cancelled_pending: self.cancelled_pending,
+            expired_pending: self.expired_pending,
+            started: self.started,
+            finished: self.finished,
+            stale_publish: self.stale_publish,
+            replaced_result: self.replaced_result,
+            consumed: self.consumed,
+            expired_result: self.expired_result,
+            cancelled_inflight: self.cancelled_inflight,
         }
     }
 }
@@ -322,6 +426,26 @@ pub struct KindReport {
     pub depth: usize,
     pub inflight: bool,
     pub pending: bool,
+    pub cancelled_pending: u64,
+    pub expired_pending: u64,
+    pub started: u64,
+    pub finished: u64,
+    pub stale_publish: u64,
+    pub replaced_result: u64,
+    pub consumed: u64,
+    pub expired_result: u64,
+    pub cancelled_inflight: u64,
+}
+
+/// V5 E11：预算过载分级状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverloadStage {
+    /// 正常预算与视图数。
+    Normal,
+    /// 连续超载：减少视图/高密度/低价值派发，优先主路续验。
+    Degraded,
+    /// 已有稳定拍，正在逐级恢复预算。
+    Recovery,
 }
 
 /// 调度配置。
@@ -426,60 +550,84 @@ impl Scheduler {
     }
 
     /// 推进音频段：旧 epoch 的在途与待办全部作废，结果槽清空。
+    ///
+    /// 物理在途任务仍占着容量，直到 worker 真正交回结果才释放；先作废的
+    /// 那一份在回交时按 cancelled 丢弃，不会覆盖新段的状态。
     pub fn reset_epoch(&self, epoch: u64) {
         let mut state = self.lock();
         state.epoch = epoch;
         for kind in &mut state.kinds {
-            kind.inflight = None;
-            kind.pending = None;
+            kind.generation = kind.generation.wrapping_add(1);
+            if kind.pending.take().is_some() {
+                kind.skipped += 1;
+                kind.cancelled_pending += 1;
+            }
             kind.result = None;
             kind.last_submitted = None;
+            if let Some(inflight) = kind.inflight.as_mut() {
+                inflight.cancelled = true;
+            }
         }
         self.wake.notify_all();
     }
 
-    /// 资源重载：作废在途与待办，版本号 +1。
-    #[cfg(test)]
+    /// 资源/配置重载：作废在途与待办，版本号 +1。
+    #[allow(dead_code)]
     pub fn bump_config_version(&self) -> u64 {
         let mut state = self.lock();
         state.config_version = state.config_version.wrapping_add(1);
         for kind in &mut state.kinds {
-            kind.inflight = None;
-            kind.pending = None;
+            kind.generation = kind.generation.wrapping_add(1);
+            if kind.pending.take().is_some() {
+                kind.skipped += 1;
+                kind.cancelled_pending += 1;
+            }
             kind.result = None;
+            kind.last_submitted = None;
+            if let Some(inflight) = kind.inflight.as_mut() {
+                inflight.cancelled = true;
+            }
         }
         self.wake.notify_all();
         state.config_version
     }
 
-    /// 提交任务。`now` 是单调时钟读数。
-    pub fn submit(&self, task: SearchTask, now: f64) -> SubmitOutcome {
+    /// 提交任务。`now` 是音频/节流时钟读数（单调 deadline 单独比较）。
+    ///
+    /// 校验 epoch/config、按类别节流、latest-only 替换待办都在同一把锁内
+    /// 完成；被替换的旧任务连同其 PCM/载荷在替换瞬间释放。
+    pub fn submit(&self, mut task: SearchTask, now: f64) -> SubmitOutcome {
         let mut state = self.lock();
         if state.stopped {
             return SubmitOutcome::RejectedInvalid;
         }
-        if task.key.acoustic_epoch != state.epoch || task.config_version != state.config_version {
+        let epoch = state.epoch;
+        let config_version = state.config_version;
+        if task.key.acoustic_epoch != epoch || task.config_version != config_version {
             state.kind(task.kind).invalid += 1;
             return SubmitOutcome::RejectedInvalid;
         }
-        let min_interval = task.kind.min_interval();
+        let min_interval = task.min_interval.max(task.kind.min_interval());
         if min_interval > 0.0 {
             let last = state.kind(task.kind).last_submitted;
             if let Some(last) = last {
-                if now - last < min_interval {
+                if now - last < min_interval - 1e-5 {
                     state.kind(task.kind).rate_limited += 1;
                     return SubmitOutcome::RejectedRate;
                 }
             }
         }
-        let kind = state.kind(task.kind);
-        kind.submitted += 1;
-        kind.last_submitted = Some(now);
-        let replaced = kind.pending.is_some();
+        let slot = state.kind(task.kind);
+        slot.submitted += 1;
+        slot.last_submitted = Some(now);
+        slot.serial = slot.serial.wrapping_add(1);
+        task.generation = slot.generation;
+        task.serial = slot.serial;
+        let replaced = slot.pending.is_some();
         if replaced {
-            kind.replaced += 1;
+            slot.replaced += 1;
         }
-        kind.pending = Some(task);
+        slot.pending = Some(task);
         self.wake.notify_all();
         if replaced {
             SubmitOutcome::ReplacedPending
@@ -488,41 +636,79 @@ impl Scheduler {
         }
     }
 
+    /// 在同一把锁内选一个可执行任务并转为物理在途。
+    ///
+    /// 返回 `Some(task)` 表示已取走；`None` 表示当前没有可执行任务（或只剩
+    /// 过期/失效待办，已在此处终结并释放载荷）。
+    fn take_eligible(
+        state: &mut SchedulerState,
+        allow: &impl Fn(SearchKind) -> bool,
+        now: f64,
+    ) -> Option<SearchTask> {
+        let epoch = state.epoch;
+        let config_version = state.config_version;
+        for kind in [
+            SearchKind::PoliceFast,
+            SearchKind::NpcNormal,
+            SearchKind::NpcStartup,
+            SearchKind::PoliceRescue,
+        ] {
+            if !allow(kind) {
+                continue;
+            }
+            let slot = &mut state.kinds[kind as usize];
+            // 物理在途未结束前，不允许同类再开新任务（即使它已被取消）。
+            if slot.inflight.is_some() {
+                continue;
+            }
+            let Some(pending) = slot.pending.as_ref() else {
+                continue;
+            };
+            let stale_identity = pending.key.acoustic_epoch != epoch
+                || pending.config_version != config_version
+                || pending.generation != slot.generation;
+            if stale_identity {
+                let _expired = slot.pending.take();
+                slot.invalid += 1;
+                slot.skipped += 1;
+                slot.cancelled_pending += 1;
+                continue;
+            }
+            // 队列等待上限：生产任务带单调时钟 enqueued_at；手工/模拟任务
+            // 以 0.0 表示未记录提交时刻，不套用该检查。
+            if pending.enqueued_at > 0.0
+                && now > pending.enqueued_at + kind.max_queue_wait_ms() as f64 / 1000.0
+            {
+                let _expired = slot.pending.take();
+                slot.skipped += 1;
+                slot.expired_pending += 1;
+                slot.budget_skipped += 1;
+                continue;
+            }
+            if now > pending.deadline {
+                let _expired = slot.pending.take();
+                slot.skipped += 1;
+                slot.expired_pending += 1;
+                slot.budget_skipped += 1;
+                continue;
+            }
+            let task = slot.pending.take().expect("pending checked above");
+            slot.inflight = Some(Inflight {
+                serial: task.serial,
+                generation: task.generation,
+                key: task.key,
+                cancelled: false,
+            });
+            slot.started += 1;
+            return Some(task);
+        }
+        None
+    }
+
     /// worker 取任务：只在途任务交给执行者，待办保留。
     #[cfg(test)]
     pub fn take_job(&self, kind: SearchKind, now: f64) -> Option<SearchTask> {
-        let mut state = self.lock();
-        loop {
-            if state.stopped {
-                return None;
-            }
-            let epoch = state.epoch;
-            let config_version = state.config_version;
-            let slot = state.kind(kind);
-            if let Some(pending) = slot.pending.take() {
-                if pending.key.acoustic_epoch != epoch || pending.config_version != config_version {
-                    slot.invalid += 1;
-                    slot.skipped += 1;
-                    continue;
-                }
-                if now > pending.deadline {
-                    slot.skipped += 1;
-                    slot.budget_skipped += 1;
-                    continue;
-                }
-                slot.inflight = Some(pending.clone());
-                return Some(pending);
-            }
-            if slot.inflight.is_some() {
-                // 已有在途任务，等它做完。
-                state = self
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(|poison| poison.into_inner());
-                continue;
-            }
-            return None;
-        }
+        self.take_next_where(now, |candidate| candidate == kind)
     }
 
     /// 共享 worker 用：按优先级取任务（数字越小越优先）。
@@ -531,11 +717,27 @@ impl Scheduler {
         self.take_next_where(now, |_| true)
     }
 
-    /// 同上，但只取 `allow` 允许的类别。快/慢任务各由自己的 worker 取活时用它：
-    /// 普通发现 worker 把增强补查排除在外，补查 worker 只认补查。
+    /// 非阻塞取任务：只取 `allow` 允许、未在途、未过期且身份有效的类别。
+    #[allow(dead_code)]
     pub fn take_next_where(
         &self,
         now: f64,
+        allow: impl Fn(SearchKind) -> bool,
+    ) -> Option<SearchTask> {
+        let mut state = self.lock();
+        if state.stopped {
+            return None;
+        }
+        Self::take_eligible(&mut state, &allow, now)
+    }
+
+    /// 阻塞式取任务（V5）：同一个条件变量循环里判断 stop / 可取任务 /
+    /// 只需等待。没有活时真正阻塞，不再返回空让调用方 `continue` 空转。
+    ///
+    /// `clock` 必须是单调时钟，用来判断任务硬截止（与音频时间无关）。
+    pub fn wait_take_where(
+        &self,
+        clock: &dyn Clock,
         allow: impl Fn(SearchKind) -> bool,
     ) -> Option<SearchTask> {
         let mut state = self.lock();
@@ -543,59 +745,71 @@ impl Scheduler {
             if state.stopped {
                 return None;
             }
-            let mut best: Option<SearchKind> = None;
-            for kind in [
-                SearchKind::PoliceFast,
-                SearchKind::NpcNormal,
-                SearchKind::NpcStartup,
-                SearchKind::PoliceRescue,
-            ] {
-                if !allow(kind) {
-                    continue;
-                }
-                let slot = &state.kinds[kind as usize];
-                if slot.pending.is_some() && slot.inflight.is_none() {
-                    best = Some(kind);
-                    break;
-                }
+            let now = clock.now();
+            if let Some(task) = Self::take_eligible(&mut state, &allow, now) {
+                return Some(task);
             }
-            let Some(kind) = best else {
-                return None;
-            };
-            let epoch = state.epoch;
-            let config_version = state.config_version;
-            let slot = state.kind(kind);
-            let Some(pending) = slot.pending.take() else {
-                continue;
-            };
-            if pending.key.acoustic_epoch != epoch || pending.config_version != config_version {
-                slot.invalid += 1;
-                slot.skipped += 1;
-                continue;
-            }
-            if now > pending.deadline {
-                slot.skipped += 1;
-                slot.budget_skipped += 1;
-                continue;
-            }
-            slot.inflight = Some(pending.clone());
-            return Some(pending);
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poison| poison.into_inner());
         }
     }
 
     /// worker 回交结果。
+    ///
+    /// 只有与当前物理在途 token 完全一致的回执才能释放在途占用；被取消、
+    /// 旧 epoch/旧 generation 或不属于自己的回执只记 stale，不动新任务状态。
     pub fn publish(&self, result: SearchResult) {
+        self.publish_inner(result, false);
+    }
+
+    #[cfg(test)]
+    pub fn publish_test(&self, result: SearchResult) {
+        self.publish_inner(result, true);
+    }
+
+    fn publish_inner(&self, result: SearchResult, arm_for_test: bool) {
         let mut state = self.lock();
         if state.stopped {
             return;
         }
-        if result.key.acoustic_epoch != state.epoch {
-            state.kind(result.kind).invalid += 1;
-            state.kind(result.kind).skipped += 1;
+        let _epoch = state.epoch;
+        let slot = &mut state.kinds[result.kind as usize];
+        if arm_for_test
+            && slot.inflight.is_none_or(|inflight| {
+                inflight.serial != result.serial
+                    || inflight.generation != result.generation
+                    || inflight.key != result.key
+            })
+        {
+            slot.inflight = Some(Inflight {
+                serial: result.serial,
+                generation: result.generation,
+                key: result.key,
+                cancelled: false,
+            });
+        }
+        let Some(inflight) = slot.inflight else {
+            slot.stale_publish += 1;
+            return;
+        };
+        if inflight.serial != result.serial
+            || inflight.generation != result.generation
+            || inflight.key != result.key
+        {
+            slot.stale_publish += 1;
             return;
         }
-        let slot = state.kind(result.kind);
+        // token 匹配：物理在途结束，释放容量。
         slot.inflight = None;
+        slot.finished += 1;
+        if inflight.cancelled || result.generation != slot.generation {
+            slot.cancelled_inflight += 1;
+            slot.skipped += 1;
+            self.wake.notify_all();
+            return;
+        }
         slot.published += 1;
         if let Some(reason) = result.skipped {
             slot.skipped += 1;
@@ -605,9 +819,26 @@ impl Scheduler {
         }
         if slot.result.is_some() {
             slot.superseded += 1;
+            slot.replaced_result += 1;
         }
         slot.result = Some(result);
         self.wake.notify_all();
+    }
+
+    /// worker 异常/panic 退出时释放自己的在途 token（不匹配时不动别人的）。
+    pub fn abandon(&self, kind: SearchKind, key: WindowKey, serial: u64, generation: u64) {
+        let mut state = self.lock();
+        let slot = state.kind(kind);
+        let matches = slot.inflight.is_some_and(|inflight| {
+            inflight.serial == serial && inflight.generation == generation && inflight.key == key
+        });
+        if matches {
+            slot.inflight = None;
+            slot.finished += 1;
+            slot.cancelled_inflight += 1;
+            slot.skipped += 1;
+            self.wake.notify_all();
+        }
     }
 
     /// 主线程收取结果。`now` 是音频时间；超过提时限的结果按过期丢弃。
@@ -629,26 +860,69 @@ impl Scheduler {
         let age = now - result.key.capture_end;
         if age < 0.0 || age > ttl {
             slot.expired += 1;
+            slot.expired_result += 1;
             return None;
         }
+        slot.consumed += 1;
         Some(result)
     }
 
+    /// 只在结果满足条件时取出；不满足时把结果原样留在槽里（视图路由用）。
+    ///
+    /// 返回值是 `(是否满足条件, 被取走的结果)`：`(false, None)` 表示槽里
+    /// 还有一份属于别的视图/别的时间的有效结果，不能被本视图破坏性消费。
+    pub fn poll_where(
+        &self,
+        kind: SearchKind,
+        now: f64,
+        ttl: f64,
+        accept: impl FnOnce(&SearchResult) -> bool,
+    ) -> (bool, Option<SearchResult>) {
+        let mut state = self.lock();
+        let slot = state.kind(kind);
+        let Some(result) = slot.result.as_ref() else {
+            return (true, None);
+        };
+        let age = now - result.key.capture_end;
+        if age < 0.0 || age > ttl {
+            slot.result = None;
+            slot.expired += 1;
+            slot.expired_result += 1;
+            return (true, None);
+        }
+        if !accept(result) {
+            return (false, None);
+        }
+        let taken = slot.result.take();
+        slot.consumed += 1;
+        (true, taken)
+    }
+
     /// 只看有没有结果，不取走。
-    #[allow(dead_code)] // 模拟断言用。
+    ///
+    /// owner 侧用它判断「这一拍没结论」是不是因为结论被别的视图占着。
     pub fn has_result(&self, kind: SearchKind) -> bool {
         self.lock().kinds[kind as usize].result.is_some()
     }
 
-    /// 取消某类别的在途任务。
+    /// 取消某类别的在途任务：generation++，清掉待办与结果；物理在途只标记
+    /// cancelled，容量直到 worker 真正交回才释放。
     pub fn cancel(&self, kind: SearchKind) {
         let mut state = self.lock();
         let slot = state.kind(kind);
-        if slot.inflight.take().is_some() {
-            slot.skipped += 1;
-        }
+        slot.generation = slot.generation.wrapping_add(1);
         if slot.pending.take().is_some() {
             slot.skipped += 1;
+            slot.cancelled_pending += 1;
+        }
+        if slot.result.take().is_some() {
+            slot.expired_result += 1;
+        }
+        if let Some(inflight) = slot.inflight.as_mut() {
+            if !inflight.cancelled {
+                inflight.cancelled = true;
+                slot.skipped += 1;
+            }
         }
         self.wake.notify_all();
     }
@@ -685,6 +959,19 @@ impl Scheduler {
         self.lock().overload
     }
 
+    /// V5 E11：分级过载状态。连续达到阈值进入 Degraded，随后稳定拍逐级
+    /// 退回复为 Recovery，归零恢复 Normal。
+    pub fn overload_stage(&self) -> OverloadStage {
+        let state = self.lock();
+        if state.overload >= self.config.overload_threshold {
+            OverloadStage::Degraded
+        } else if state.overload > 0 || state.effective_views < self.config.max_views {
+            OverloadStage::Recovery
+        } else {
+            OverloadStage::Normal
+        }
+    }
+
     /// 队列统计。
     pub fn report(&self, kind: SearchKind) -> KindReport {
         self.lock().kinds[kind as usize].report()
@@ -704,9 +991,14 @@ impl Scheduler {
                 state.overload,
             )
         };
+        let stage = match self.overload_stage() {
+            OverloadStage::Normal => "normal",
+            OverloadStage::Degraded => "degraded",
+            OverloadStage::Recovery => "recovery",
+        };
         let mut text = format!(
-            " sched epoch {} cfg {} views {} overload {}",
-            epoch, config_version, effective_views, overload
+            " sched epoch {} cfg {} views {} overload {} stage {}",
+            epoch, config_version, effective_views, overload, stage
         );
         for kind in [
             SearchKind::PoliceFast,
@@ -736,10 +1028,20 @@ impl Scheduler {
         text
     }
 
-    /// 停止：worker 退出。
+    /// 停止：worker 退出，待办与结果清空；物理在途任务回交时直接丢弃。
     pub fn stop(&self) {
         let mut state = self.lock();
         state.stopped = true;
+        for kind in &mut state.kinds {
+            if kind.pending.take().is_some() {
+                kind.skipped += 1;
+                kind.cancelled_pending += 1;
+            }
+            kind.result = None;
+            if let Some(inflight) = kind.inflight.as_mut() {
+                inflight.cancelled = true;
+            }
+        }
         self.wake.notify_all();
     }
 }
@@ -980,6 +1282,10 @@ mod scheduler_simulation {
             enqueued_at: now,
             deadline: now + kind.default_budget_ms() as f64 / 1000.0,
             config_version: scheduler.config_version(),
+            min_interval: kind.min_interval(),
+            generation: 0,
+            serial: 0,
+            payload: None,
         }
     }
 
@@ -1021,6 +1327,9 @@ mod scheduler_simulation {
             finished_at: now,
             skipped,
             diagnostics: String::new(),
+            serial: 0,
+            generation: 0,
+            payload: None,
         }
     }
 
@@ -1147,17 +1456,19 @@ mod scheduler_simulation {
         // 普通查询确认后，取消这一类别的启动探测。
         scheduler.cancel(SearchKind::NpcStartup);
 
+        // V5（E03）：取消只标记 cancelled，物理在途仍占着容量直到 worker
+        // 真正交回；待办已清空。
         let after = scheduler.report(SearchKind::NpcStartup);
         sim.check(
             clock.now(),
             Some(SearchKind::NpcStartup),
             "report after cancel",
-            "inflight=false pending=false depth=0",
+            "inflight=true pending=false cancelled=true",
             &format!(
                 "inflight={} pending={} depth={}",
                 after.inflight, after.pending, after.depth
             ),
-            !after.inflight && !after.pending && after.depth == 0,
+            after.inflight && !after.pending && after.depth == 1,
         );
         sim.check(
             clock.now(),
@@ -1168,17 +1479,44 @@ mod scheduler_simulation {
             after.skipped > before.skipped,
         );
 
-        // 队列里没有残留：再取也取不到这一类。
+        // 队列里没有残留：再取也取不到这一类（在途未结束也不能开新的）。
         let again = scheduler.take_next(clock.now());
         sim.check(
             clock.now(),
             Some(SearchKind::NpcStartup),
-            "take_next after cancel",
+            "take_next after cancel (physical still running)",
             "none",
             &kind_of(&again),
             again.is_none(),
         );
-        sim.finish(clock.now(), "取消后在途/待办清空且 skipped 增加");
+
+        // 旧任务交回结果：按 cancelled 丢弃并释放物理容量。
+        let token = taken.expect("taken above");
+        scheduler.publish(SearchResult {
+            key: token.key,
+            kind: token.kind,
+            proposals: Vec::new(),
+            started_at: clock.now() - 0.01,
+            finished_at: clock.now(),
+            skipped: None,
+            diagnostics: String::new(),
+            serial: token.serial,
+            generation: token.generation,
+            payload: None,
+        });
+        let finished = scheduler.report(SearchKind::NpcStartup);
+        sim.check(
+            clock.now(),
+            Some(SearchKind::NpcStartup),
+            "cancelled result released",
+            "inflight=false cancelled_inflight=1 published=0",
+            &format!(
+                "inflight={} cancelled_inflight={} published={}",
+                finished.inflight, finished.cancelled_inflight, finished.published
+            ),
+            !finished.inflight && finished.cancelled_inflight == 1 && finished.published == 0,
+        );
+        sim.finish(clock.now(), "取消后待办清空、迟到结果不回写且物理容量释放");
     }
 
     // --- chunk boundary A ---
@@ -1301,7 +1639,7 @@ mod scheduler_simulation {
         let p2 = make_proposal(key, ViewId(2), SearchKind::NpcNormal, 22, 2.5, 4);
 
         let result = make_result(SearchKind::NpcNormal, key, vec![p1, p2], None, clock.now());
-        scheduler.publish(result);
+        scheduler.publish_test(result);
 
         let polled = scheduler.poll(SearchKind::NpcNormal, clock.now());
         let got = polled.expect("结果应当可以被 poll 取走");
@@ -1374,7 +1712,7 @@ mod scheduler_simulation {
         let strong = make_proposal(key, ViewId::PRIMARY, SearchKind::PoliceFast, 3, 1.0, 6);
         let strong_result =
             make_result(SearchKind::PoliceFast, key, vec![strong], None, clock.now());
-        scheduler.publish(strong_result);
+        scheduler.publish_test(strong_result);
         let strong_report = scheduler.report(SearchKind::PoliceFast);
         sim.check(
             clock.now(),
@@ -1400,7 +1738,7 @@ mod scheduler_simulation {
             Some(SkipReason::Budget),
             clock.now(),
         );
-        scheduler.publish(weak_result);
+        scheduler.publish_test(weak_result);
         let weak_report = scheduler.report(SearchKind::PoliceRescue);
         sim.check(
             clock.now(),
@@ -1631,7 +1969,7 @@ mod scheduler_simulation {
         let ttl = SearchKind::NpcNormal.candidate_ttl();
         let fresh_key = window(scheduler.epoch(), 32, 99.0, clock.now());
         let fresh = make_proposal(fresh_key, ViewId(2), SearchKind::NpcNormal, 5, 1.0, 3);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::NpcNormal,
             fresh_key,
             vec![fresh],
@@ -1655,7 +1993,7 @@ mod scheduler_simulation {
         // 超过 ttl 的模式 B 结果同样按过期丢弃：门限没有因为模式而放宽。
         let stale_key = window(scheduler.epoch(), 33, 99.0, clock.now() - ttl - 0.05);
         let stale = make_proposal(stale_key, ViewId(2), SearchKind::NpcNormal, 5, 1.0, 3);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::NpcNormal,
             stale_key,
             vec![stale],
@@ -1784,7 +2122,7 @@ mod scheduler_simulation {
             1.0,
             3,
         );
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceFast,
             fresh_key,
             vec![fresh],
@@ -1815,7 +2153,7 @@ mod scheduler_simulation {
             1.0,
             3,
         );
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceFast,
             stale_fast_key,
             vec![stale_fast],
@@ -1856,7 +2194,7 @@ mod scheduler_simulation {
             1.0,
             3,
         );
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceRescue,
             stale_rescue_key,
             vec![stale_rescue],
@@ -1904,14 +2242,14 @@ mod scheduler_simulation {
         // 同一窗口的两份回执：fast 与 rescue 各一。
         let fast_proposal = make_proposal(key, view, SearchKind::PoliceFast, 8, 1.0, 4);
         let rescue_proposal = make_proposal(key, view, SearchKind::PoliceRescue, 8, 1.0, 2);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceFast,
             key,
             vec![fast_proposal],
             None,
             clock.now(),
         ));
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceRescue,
             key,
             vec![rescue_proposal],
@@ -2001,14 +2339,14 @@ mod scheduler_simulation {
             make_proposal(later_key, ViewId(1), SearchKind::PoliceFast, 10, 2.0, 3);
         let earlier_proposal =
             make_proposal(earlier_key, ViewId(1), SearchKind::PoliceRescue, 5, 1.0, 3);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceFast,
             later_key,
             vec![later_proposal],
             None,
             clock.now(),
         ));
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceRescue,
             earlier_key,
             vec![earlier_proposal],
@@ -2073,7 +2411,7 @@ mod scheduler_simulation {
 
         // view=1 的结果落在 fast 队列。
         let fast_proposal = make_proposal(key, ViewId(1), SearchKind::PoliceFast, 9, 1.0, 3);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceFast,
             key,
             vec![fast_proposal],
@@ -2083,7 +2421,7 @@ mod scheduler_simulation {
 
         // view=2 的结果落在 rescue 队列。
         let rescue_proposal = make_proposal(key, ViewId(2), SearchKind::PoliceRescue, 9, 1.0, 3);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceRescue,
             key,
             vec![rescue_proposal],
@@ -2175,7 +2513,7 @@ mod scheduler_simulation {
 
         // 主路先回执 track A，随后主路切到 track B。
         let main_a = make_proposal(key, ViewId(1), SearchKind::PoliceFast, 100, 1.0, 3);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceFast,
             key,
             vec![main_a],
@@ -2185,7 +2523,7 @@ mod scheduler_simulation {
 
         // 第二路的提案是另一条 track。
         let second_b = make_proposal(key, ViewId(2), SearchKind::PoliceRescue, 200, 2.0, 5);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceRescue,
             key,
             vec![second_b],
@@ -2259,7 +2597,7 @@ mod scheduler_simulation {
             taken.is_some(),
         );
         let old_proposal = make_proposal(old_key, ViewId(1), SearchKind::PoliceFast, 3, 1.0, 3);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceFast,
             old_key,
             vec![old_proposal],
@@ -2496,7 +2834,7 @@ mod scheduler_simulation {
 
         // 资源重载前：一份 v1 结果在队列里。
         let old_proposal = make_proposal(key, ViewId(1), SearchKind::PoliceFast, 4, 1.0, 3);
-        scheduler.publish(make_result(
+        scheduler.publish_test(make_result(
             SearchKind::PoliceFast,
             key,
             vec![old_proposal],
@@ -2549,6 +2887,10 @@ mod scheduler_simulation {
             enqueued_at: clock.now(),
             deadline: clock.now() + 0.25,
             config_version: old_version,
+            min_interval: 0.0,
+            generation: 0,
+            serial: 0,
+            payload: None,
         };
         let stale_outcome = scheduler.submit(stale_task, clock.now());
         let after_invalid = scheduler.report(SearchKind::PoliceFast);
@@ -2678,5 +3020,912 @@ mod scheduler_simulation {
             );
         }
         sim.finish(last + 600.0, "真实警情卡 35 事件与 6 个时间推进点不回归");
+    }
+}
+
+// ===========================================================================
+// V5 生产调度协议测试（T01-T10 调度层；真实线程/条件变量在此验证）
+// ===========================================================================
+#[cfg(test)]
+mod v5_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn key(epoch: u64, id: u64, end: f64) -> WindowKey {
+        WindowKey::new(epoch, id, end - 1.0, end, 48_000, 1)
+    }
+
+    fn task(
+        scheduler: &Scheduler,
+        kind: SearchKind,
+        key: WindowKey,
+        now: f64,
+        samples: usize,
+    ) -> SearchTask {
+        SearchTask {
+            key,
+            kind,
+            view: ViewId::PRIMARY,
+            extraction: ExtractionKind::Raw,
+            pcm: Arc::new(vec![0.0f32; samples]),
+            enqueued_at: now,
+            deadline: now + 10.0,
+            config_version: scheduler.config_version(),
+            min_interval: 0.0,
+            generation: 0,
+            serial: 0,
+            payload: None,
+        }
+    }
+
+    fn result_for(task: &SearchTask, now: f64) -> SearchResult {
+        SearchResult {
+            key: task.key,
+            kind: task.kind,
+            proposals: Vec::new(),
+            started_at: now,
+            finished_at: now,
+            skipped: None,
+            diagnostics: String::new(),
+            serial: task.serial,
+            generation: task.generation,
+            payload: None,
+        }
+    }
+
+    fn assert_conserved(scheduler: &Scheduler, kind: SearchKind) {
+        let r = scheduler.report(kind);
+        assert_eq!(
+            r.started,
+            r.finished + u64::from(r.inflight),
+            "started == finished + inflight ({:?})",
+            r
+        );
+        assert_eq!(
+            r.submitted,
+            r.replaced + r.cancelled_pending + r.expired_pending + r.started + u64::from(r.pending),
+            "submitted == replaced + cancelled + expired + started + pending ({:?})",
+            r
+        );
+    }
+
+    /// T01：A 在途，连续提交 B..Z，同类 latest-only；旧 Arc 释放，最终执行 Z。
+    #[test]
+    fn t01_latest_only_replaces_and_releases_old_payload() {
+        let clock = ManualClock::new(10.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::NpcNormal;
+        let a = task(&scheduler, kind, key(0, 1, 10.0), clock.now(), 16);
+        let a_pcm = Arc::downgrade(&a.pcm);
+        assert_eq!(scheduler.submit(a, clock.now()), SubmitOutcome::Accepted);
+        let taken_a = scheduler.take_next(clock.now()).expect("A runs");
+        let mut replaced_weak = None;
+        for id in 2..=26u64 {
+            let t = task(
+                &scheduler,
+                kind,
+                key(0, id, 10.0 + id as f64),
+                clock.now(),
+                16,
+            );
+            if id == 3 {
+                replaced_weak = Some(Arc::downgrade(&t.pcm));
+            }
+            let outcome = scheduler.submit(t, clock.now());
+            if id == 2 {
+                assert_eq!(outcome, SubmitOutcome::Accepted);
+            } else {
+                assert_eq!(outcome, SubmitOutcome::ReplacedPending);
+            }
+            assert_eq!(scheduler.report(kind).depth, 2, "1 inflight + 1 pending");
+        }
+        // 被替换的旧待办载荷已释放（最新待办仍活着）。
+        assert_eq!(scheduler.report(kind).replaced, 24);
+        assert!(scheduler.report(kind).pending);
+        assert!(
+            replaced_weak.is_some_and(|weak| weak.upgrade().is_none()),
+            "replaced pending payload released"
+        );
+        // A 完成后才能取到最终 Z。
+        assert!(
+            scheduler.take_next(clock.now()).is_none(),
+            "inflight blocks"
+        );
+        scheduler.publish(result_for(&taken_a, clock.now()));
+        let taken_z = scheduler.take_next(clock.now()).expect("Z runs");
+        assert_eq!(taken_z.key.window_id, 26);
+        assert_conserved(&scheduler, kind);
+        // A 的 PCM 在完成并释放结果后回收。
+        drop(taken_a);
+        assert!(a_pcm.upgrade().is_none(), "old payload released");
+        scheduler.publish(result_for(&taken_z, clock.now()));
+        assert_conserved(&scheduler, kind);
+    }
+
+    /// T02：10000 次替换/过期/取消/重置混合，容量与终态计数守恒。
+    #[test]
+    fn t02_mixed_lifecycle_conserves_counters() {
+        let clock = ManualClock::new(100.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::NpcNormal;
+        let mut epoch = scheduler.epoch();
+        let mut id = 0u64;
+        for step in 0..10_000u64 {
+            id += 1;
+            clock.advance(0.01);
+            match step % 5 {
+                0 => {
+                    let t = task(
+                        &scheduler,
+                        kind,
+                        key(epoch, id, clock.now()),
+                        clock.now(),
+                        8,
+                    );
+                    assert_eq!(scheduler.submit(t, clock.now()), SubmitOutcome::Accepted);
+                    if let Some(taken) = scheduler.take_next(clock.now()) {
+                        scheduler.publish(result_for(&taken, clock.now()));
+                    }
+                }
+                1 => {
+                    let t1 = task(
+                        &scheduler,
+                        kind,
+                        key(epoch, id, clock.now()),
+                        clock.now(),
+                        8,
+                    );
+                    let _ = scheduler.submit(t1, clock.now());
+                    id += 1;
+                    let t2 = task(
+                        &scheduler,
+                        kind,
+                        key(epoch, id, clock.now()),
+                        clock.now(),
+                        8,
+                    );
+                    assert_eq!(
+                        scheduler.submit(t2, clock.now()),
+                        SubmitOutcome::ReplacedPending
+                    );
+                }
+                2 => {
+                    let t = task(
+                        &scheduler,
+                        kind,
+                        key(epoch, id, clock.now()),
+                        clock.now(),
+                        8,
+                    );
+                    let _ = scheduler.submit(t, clock.now());
+                    scheduler.cancel(kind);
+                }
+                3 => {
+                    let mut t = task(
+                        &scheduler,
+                        kind,
+                        key(epoch, id, clock.now()),
+                        clock.now(),
+                        8,
+                    );
+                    t.deadline = clock.now() - 0.001;
+                    let _ = scheduler.submit(t, clock.now());
+                    assert!(scheduler.take_next(clock.now()).is_none());
+                }
+                _ => {
+                    let t = task(
+                        &scheduler,
+                        kind,
+                        key(epoch, id, clock.now()),
+                        clock.now(),
+                        8,
+                    );
+                    let _ = scheduler.submit(t, clock.now());
+                    epoch += 1;
+                    scheduler.reset_epoch(epoch);
+                    // 旧 epoch 任务被拒。
+                    id += 1;
+                    let stale = task(
+                        &scheduler,
+                        kind,
+                        key(epoch - 1, id, clock.now()),
+                        clock.now(),
+                        8,
+                    );
+                    assert_eq!(
+                        scheduler.submit(stale, clock.now()),
+                        SubmitOutcome::RejectedInvalid
+                    );
+                }
+            }
+            // 统一收尾：把可能残留的待办/在途跑完，避免跨步堆积。
+            if let Some(taken) = scheduler.take_next(clock.now()) {
+                scheduler.publish(result_for(&taken, clock.now()));
+            }
+            let r = scheduler.report(kind);
+            assert!(r.depth <= 2);
+            assert_eq!(r.started, r.finished + u64::from(r.inflight));
+        }
+        assert_conserved(&scheduler, kind);
+    }
+
+    /// T03：submit 线程与 worker 在唤醒边界交错，无身份/载荷错配、无丢失唤醒。
+    #[test]
+    fn t03_concurrent_submit_and_worker_never_mismatch() {
+        let scheduler = Arc::new(Scheduler::default());
+        let clock = Arc::new(SystemClock::new());
+        let worker_s = Arc::clone(&scheduler);
+        let worker_c = Arc::clone(&clock);
+        let handle = std::thread::spawn(move || {
+            let mut last_serial = 0u64;
+            while let Some(task) =
+                worker_s.wait_take_where(worker_c.as_ref(), |k| k == SearchKind::PoliceFast)
+            {
+                assert!(task.serial > last_serial, "serial strictly increases");
+                last_serial = task.serial;
+                let result = result_for(&task, worker_c.now());
+                worker_s.publish(result);
+            }
+        });
+        for i in 0..2_000u64 {
+            let now = clock.now();
+            let t = task(
+                &scheduler,
+                SearchKind::PoliceFast,
+                key(0, i + 1, now),
+                now,
+                4,
+            );
+            let _ = scheduler.submit(t, now);
+            if i % 16 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        // 等待所有任务结算。
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let r = scheduler.report(SearchKind::PoliceFast);
+            if !r.inflight && !r.pending {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker stuck: {:?}",
+                r
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        scheduler.stop();
+        handle.join().expect("worker joins");
+        let r = scheduler.report(SearchKind::PoliceFast);
+        assert_eq!(r.stale_publish, 0, "no mismatched publish");
+        assert!(r.submitted > 0);
+    }
+
+    /// T04：队列为空/只有其他类别时 worker 真正阻塞，提交后立即唤醒。
+    #[test]
+    fn t04_worker_blocks_until_matching_work_arrives() {
+        let scheduler = Arc::new(Scheduler::default());
+        let clock = Arc::new(SystemClock::new());
+        let worker_s = Arc::clone(&scheduler);
+        let worker_c = Arc::clone(&clock);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let task = worker_s.wait_take_where(worker_c.as_ref(), |k| k == SearchKind::NpcNormal);
+            let _ = tx.send(task.map(|t| t.key.window_id));
+        });
+        // 只有别的类别任务：本 worker 必须继续阻塞。
+        let now = clock.now();
+        let other = task(&scheduler, SearchKind::PoliceFast, key(0, 9, now), now, 4);
+        assert_eq!(scheduler.submit(other, now), SubmitOutcome::Accepted);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        let now = clock.now();
+        let mine = task(&scheduler, SearchKind::NpcNormal, key(0, 10, now), now, 4);
+        assert_eq!(scheduler.submit(mine, now), SubmitOutcome::Accepted);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(Some(10)));
+        scheduler.stop();
+        handle.join().expect("worker exits on stop");
+    }
+
+    /// T05：pending 已过 deadline，worker 唤醒后不执行、释放 PCM、记 deadline。
+    #[test]
+    fn t05_expired_pending_is_dropped_and_released() {
+        let clock = ManualClock::new(10.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::NpcNormal;
+        let mut t = task(&scheduler, kind, key(0, 1, 10.0), clock.now(), 16);
+        t.deadline = 10.1;
+        let weak = Arc::downgrade(&t.pcm);
+        assert_eq!(scheduler.submit(t, 10.0), SubmitOutcome::Accepted);
+        clock.advance(0.5);
+        assert!(scheduler.take_next(clock.now()).is_none());
+        let r = scheduler.report(kind);
+        assert_eq!(r.expired_pending, 1);
+        assert_eq!(r.budget_skipped, 1);
+        assert!(!r.inflight && !r.pending);
+        assert!(weak.upgrade().is_none(), "expired PCM released");
+        assert_conserved(&scheduler, kind);
+    }
+
+    /// T07：A 在途被 cancel，B 新 generation 提交；A 迟到结果永远不能清除
+    /// B 的状态或 publish，物理在途容量不超上限；A 结束前 B 不能执行。
+    #[test]
+    fn t07_stale_result_cannot_overwrite_new_generation() {
+        let clock = ManualClock::new(20.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::PoliceFast;
+        let a = task(&scheduler, kind, key(0, 1, 20.0), clock.now(), 8);
+        assert_eq!(scheduler.submit(a, clock.now()), SubmitOutcome::Accepted);
+        let taken_a = scheduler.take_next(clock.now()).expect("A runs");
+        scheduler.cancel(kind);
+        let b = task(&scheduler, kind, key(0, 2, 20.1), clock.now(), 8);
+        assert_eq!(scheduler.submit(b, clock.now()), SubmitOutcome::Accepted);
+        // A 尚未真正结束，B 不能占用第二个物理在途槽。
+        assert!(scheduler.take_next(clock.now()).is_none());
+        // A 迟到发布：按 cancelled 丢弃，不产生结果、不清 B 的 pending。
+        scheduler.publish(result_for(&taken_a, clock.now()));
+        assert!(!scheduler.has_result(kind));
+        let r = scheduler.report(kind);
+        assert_eq!(r.cancelled_inflight, 1);
+        assert!(r.pending);
+        // 现在 B 可以执行，且拿到新 generation。
+        let taken_b = scheduler.take_next(clock.now()).expect("B runs");
+        assert_eq!(taken_b.key.window_id, 2);
+        assert!(taken_b.generation > taken_a.generation);
+        // 与 A 同 token 的重复迟到发布被忽略。
+        scheduler.publish(result_for(&taken_a, clock.now()));
+        assert_eq!(scheduler.report(kind).stale_publish, 1);
+        assert!(scheduler.report(kind).inflight, "B in-flight untouched");
+        scheduler.publish(result_for(&taken_b, clock.now()));
+        assert!(scheduler.has_result(kind));
+        assert_conserved(&scheduler, kind);
+    }
+
+    /// T08：reset_epoch / config 变化后旧任务与结果失效，新段无污染。
+    #[test]
+    fn t08_reset_epoch_and_config_invalidate_old_state() {
+        let clock = ManualClock::new(30.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::PoliceFast;
+        let old = task(&scheduler, kind, key(0, 1, 30.0), clock.now(), 8);
+        assert_eq!(scheduler.submit(old, clock.now()), SubmitOutcome::Accepted);
+        let taken = scheduler.take_next(clock.now()).expect("old runs");
+        // 旧结果进入结果槽，随后再起一个旧任务占住物理在途。
+        scheduler.publish(result_for(&taken, clock.now()));
+        assert!(scheduler.has_result(kind));
+        let old2 = task(&scheduler, kind, key(0, 2, 30.05), clock.now(), 8);
+        assert_eq!(scheduler.submit(old2, clock.now()), SubmitOutcome::Accepted);
+        let taken2 = scheduler.take_next(clock.now()).expect("old2 runs");
+        scheduler.reset_epoch(1);
+        assert!(!scheduler.has_result(kind), "reset clears result slot");
+        let new_task = task(&scheduler, kind, key(1, 3, 30.1), clock.now(), 8);
+        assert_eq!(
+            scheduler.submit(new_task, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        // 旧任务物理在途未结束前，新段任务等待。
+        assert!(scheduler.take_next(clock.now()).is_none());
+        scheduler.publish(result_for(&taken2, clock.now()));
+        let taken_new = scheduler.take_next(clock.now()).expect("new segment runs");
+        assert_eq!(taken_new.key.acoustic_epoch, 1);
+        scheduler.publish(result_for(&taken_new, clock.now()));
+        let r = scheduler.report(kind);
+        assert_eq!(r.cancelled_inflight, 1);
+        assert_eq!(r.published, 2);
+        // 配置版本变化同样作废旧任务。
+        let v2 = scheduler.bump_config_version();
+        let mut outdated = task(&scheduler, kind, key(1, 4, 30.2), clock.now(), 8);
+        outdated.config_version = v2 - 1;
+        assert_eq!(
+            scheduler.submit(outdated, clock.now()),
+            SubmitOutcome::RejectedInvalid
+        );
+        let current = task(&scheduler, kind, key(1, 5, 30.2), clock.now(), 8);
+        assert_eq!(
+            scheduler.submit(current, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        assert_conserved(&scheduler, kind);
+    }
+
+    /// T09：stop 时清理 pending/result、唤醒等待线程、无锁死。
+    #[test]
+    fn t09_stop_cleans_and_wakes_waiters() {
+        let scheduler = Arc::new(Scheduler::default());
+        let clock = Arc::new(SystemClock::new());
+        let (tx, rx) = mpsc::channel();
+        let s = Arc::clone(&scheduler);
+        let c = Arc::clone(&clock);
+        let handle = std::thread::spawn(move || {
+            let task = s.wait_take_where(c.as_ref(), |_| true);
+            let _ = tx.send(task.is_none());
+        });
+        let now = clock.now();
+        let t1 = task(&scheduler, SearchKind::NpcNormal, key(0, 1, now), now, 4);
+        let _ = scheduler.submit(t1, now);
+        let taken = scheduler.take_next(now).expect("running");
+        let t2 = task(
+            &scheduler,
+            SearchKind::NpcNormal,
+            key(0, 2, now + 1.0),
+            now,
+            4,
+        );
+        let _ = scheduler.submit(t2, now);
+        scheduler.stop();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+        handle.join().expect("waiter joined");
+        assert!(!scheduler.report(SearchKind::NpcNormal).pending);
+        assert!(scheduler.take_next(now).is_none());
+        // stop 后的 publish 与 submit 都被拒绝，不产生新状态。
+        scheduler.publish(result_for(&taken, now));
+        let t3 = task(&scheduler, SearchKind::NpcNormal, key(0, 3, now), now, 4);
+        assert_eq!(scheduler.submit(t3, now), SubmitOutcome::RejectedInvalid);
+    }
+
+    /// T10：异常/预算超限后释放自身在途，后续任务恢复执行，不空转。
+    #[test]
+    fn t10_error_or_budget_releases_slot_and_recovers() {
+        let clock = ManualClock::new(40.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::NpcNormal;
+        let bad = task(&scheduler, kind, key(0, 1, 40.0), clock.now(), 8);
+        let _ = scheduler.submit(bad, clock.now());
+        let taken = scheduler.take_next(clock.now()).expect("first task");
+        scheduler.abandon(kind, taken.key, taken.serial, taken.generation);
+        let r = scheduler.report(kind);
+        assert!(!r.inflight);
+        assert_eq!(r.cancelled_inflight, 1);
+        assert_conserved(&scheduler, kind);
+        let next = task(&scheduler, kind, key(0, 2, 40.1), clock.now(), 8);
+        assert_eq!(scheduler.submit(next, clock.now()), SubmitOutcome::Accepted);
+        let taken_next = scheduler.take_next(clock.now()).expect("recovered");
+        assert_eq!(taken_next.key.window_id, 2);
+        // 预算超限结果仍可交付，但带 SkipReason::Budget 计数。
+        let mut res = result_for(&taken_next, clock.now());
+        res.skipped = Some(SkipReason::Budget);
+        scheduler.publish(res);
+        assert_eq!(scheduler.report(kind).budget_skipped, 1);
+        assert_conserved(&scheduler, kind);
+    }
+
+    /// T13：Normal 在途时连续提交/替换 Startup，不替换 Normal，也不改变普通节拍。
+    #[test]
+    fn t13_normal_inflight_survives_startup_burst() {
+        let clock = ManualClock::new(50.0);
+        let scheduler = Scheduler::default();
+        let normal = task(
+            &scheduler,
+            SearchKind::NpcNormal,
+            key(0, 1, 50.0),
+            clock.now(),
+            8,
+        );
+        assert_eq!(
+            scheduler.submit(normal, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        let taken = scheduler
+            .take_next_where(clock.now(), |kind| kind == SearchKind::NpcNormal)
+            .expect("normal starts");
+        let normal_serial = taken.serial;
+        for id in 2..=6u64 {
+            let audio_time = 50.0 + id as f64 * 0.25;
+            let startup = task(
+                &scheduler,
+                SearchKind::NpcStartup,
+                key(0, id, audio_time),
+                clock.now(),
+                8,
+            );
+            let outcome = scheduler.submit(startup, audio_time);
+            if id == 2 {
+                assert_eq!(outcome, SubmitOutcome::Accepted);
+            } else {
+                assert_eq!(outcome, SubmitOutcome::ReplacedPending);
+            }
+        }
+        let nr = scheduler.report(SearchKind::NpcNormal);
+        let sr = scheduler.report(SearchKind::NpcStartup);
+        assert!(nr.inflight);
+        assert_eq!(nr.submitted, 1, "Normal 队列没有被 Startup 污染");
+        assert_eq!(nr.started, 1);
+        assert!(sr.pending);
+        assert_eq!(sr.replaced, 4);
+        assert_eq!(sr.started, 0, "Startup 排队不能抢占 Normal 在途");
+        // Normal 仍在途且身份未变。
+        assert_eq!(scheduler.report(SearchKind::NpcNormal).inflight, true);
+        scheduler.abandon(
+            SearchKind::NpcNormal,
+            taken.key,
+            normal_serial,
+            taken.generation,
+        );
+        assert_conserved(&scheduler, SearchKind::NpcNormal);
+        assert_conserved(&scheduler, SearchKind::NpcStartup);
+    }
+
+    /// T14：真实 OS 线程上 Startup 阻塞 450ms，Normal 仍能立即开始并完成。
+    /// 两个 worker 用生产 `wait_take_where` 等待同一调度器，不同类别谓词。
+    #[test]
+    fn t14_blocked_startup_does_not_delay_normal_worker() {
+        let clock = Arc::new(ManualClock::new(100.0));
+        let scheduler = Arc::new(Scheduler::default());
+        let (startup_started_tx, startup_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let startup_worker = {
+            let scheduler = Arc::clone(&scheduler);
+            let clock = Arc::clone(&clock);
+            let started_tx = startup_started_tx.clone();
+            std::thread::spawn(move || {
+                let task = scheduler
+                    .wait_take_where(clock.as_ref(), |kind| kind == SearchKind::NpcStartup)
+                    .expect("startup task");
+                started_tx.send(task.key.window_id).expect("started");
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                scheduler.abandon(
+                    SearchKind::NpcStartup,
+                    task.key,
+                    task.serial,
+                    task.generation,
+                );
+            })
+        };
+        let normal_worker = {
+            let scheduler = Arc::clone(&scheduler);
+            let clock = Arc::clone(&clock);
+            std::thread::spawn(move || {
+                let task = scheduler
+                    .wait_take_where(clock.as_ref(), |kind| kind == SearchKind::NpcNormal)
+                    .expect("normal task");
+                scheduler.publish(result_for(&task, clock.now()));
+                task.key.window_id
+            })
+        };
+        // 先让 Startup 占住自己的 worker，并确认它正在阻塞。
+        let startup = task(
+            &scheduler,
+            SearchKind::NpcStartup,
+            key(0, 1, 100.0),
+            clock.now(),
+            8,
+        );
+        assert_eq!(
+            scheduler.submit(startup, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        assert_eq!(
+            startup_started_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(1),
+            "startup worker should pick up its task"
+        );
+        // 再提交 Normal；即使 Startup worker 仍被阻塞，Normal 也必须在看门狗内完成。
+        let normal = task(
+            &scheduler,
+            SearchKind::NpcNormal,
+            key(0, 2, 100.0),
+            clock.now(),
+            8,
+        );
+        assert_eq!(
+            scheduler.submit(normal, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        let before = std::time::Instant::now();
+        // Normal worker 已启动但先等任务；用 recv 风格轮询 report 确认结果槽出现。
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while scheduler.report(SearchKind::NpcNormal).published == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            scheduler.report(SearchKind::NpcNormal).published == 1,
+            "Normal must finish while Startup is blocked"
+        );
+        assert!(
+            before.elapsed() < Duration::from_secs(1),
+            "Normal latency must not be decided by blocked Startup"
+        );
+        assert!(
+            scheduler.report(SearchKind::NpcStartup).inflight,
+            "Startup still physically busy"
+        );
+        let _ = release_tx.send(());
+        assert_eq!(normal_worker.join().unwrap(), 2);
+        startup_worker.join().unwrap();
+        assert_conserved(&scheduler, SearchKind::NpcStartup);
+        assert_conserved(&scheduler, SearchKind::NpcNormal);
+    }
+
+    /// T19：Rescue 阻塞 900ms 时 Fast 在自己的 worker 正常完成；过期 Rescue 结果拒绝。
+    #[test]
+    fn t19_blocked_rescue_does_not_block_fast_and_late_result_expires() {
+        let clock = Arc::new(ManualClock::new(200.0));
+        let scheduler = Arc::new(Scheduler::default());
+        let (rescue_started_tx, rescue_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let rescue_worker = {
+            let scheduler = Arc::clone(&scheduler);
+            let clock = Arc::clone(&clock);
+            std::thread::spawn(move || {
+                let task = scheduler
+                    .wait_take_where(clock.as_ref(), |kind| kind == SearchKind::PoliceRescue)
+                    .expect("rescue task");
+                rescue_started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                // 音频时间已推进超过 Rescue TTL：结果发布后也不能被收取。
+                scheduler.publish(SearchResult {
+                    key: task.key,
+                    kind: SearchKind::PoliceRescue,
+                    proposals: Vec::new(),
+                    started_at: clock.now(),
+                    finished_at: clock.now() + 0.9,
+                    skipped: None,
+                    diagnostics: String::new(),
+                    serial: task.serial,
+                    generation: task.generation,
+                    payload: None,
+                });
+            })
+        };
+        let fast_worker = {
+            let scheduler = Arc::clone(&scheduler);
+            let clock = Arc::clone(&clock);
+            std::thread::spawn(move || {
+                let task = scheduler
+                    .wait_take_where(clock.as_ref(), |kind| kind == SearchKind::PoliceFast)
+                    .expect("fast task");
+                scheduler.publish(result_for(&task, clock.now()));
+            })
+        };
+        let rescue = task(
+            &scheduler,
+            SearchKind::PoliceRescue,
+            key(0, 1, 200.0),
+            clock.now(),
+            8,
+        );
+        assert_eq!(
+            scheduler.submit(rescue, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        rescue_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("rescue starts");
+        let fast = task(
+            &scheduler,
+            SearchKind::PoliceFast,
+            key(0, 2, 200.0),
+            clock.now(),
+            8,
+        );
+        assert_eq!(scheduler.submit(fast, clock.now()), SubmitOutcome::Accepted);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while scheduler.report(SearchKind::PoliceFast).published == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(scheduler.report(SearchKind::PoliceFast).published, 1);
+        assert!(scheduler.report(SearchKind::PoliceRescue).inflight);
+        // 推进音频/单调时钟并释放 Rescue；结果落在时钟之后按 TTL 过期。
+        clock.advance(1.2);
+        let _ = release_tx.send(());
+        rescue_worker.join().unwrap();
+        fast_worker.join().unwrap();
+        let taken = scheduler.poll_with_ttl(
+            SearchKind::PoliceRescue,
+            clock.now(),
+            SearchKind::PoliceRescue.candidate_ttl(),
+        );
+        assert!(
+            taken.is_none(),
+            "late rescue result must be rejected by TTL"
+        );
+        assert_eq!(scheduler.report(SearchKind::PoliceRescue).expired_result, 1);
+        assert_conserved(&scheduler, SearchKind::PoliceRescue);
+        assert_conserved(&scheduler, SearchKind::PoliceFast);
+    }
+
+    /// T24：队列等待上限/端到端硬截止/计算预算分离，过载分级与恢复。
+    #[test]
+    fn t24_dual_deadlines_overload_recovery_and_epoch_invalidation() {
+        for kind in [
+            SearchKind::PoliceFast,
+            SearchKind::PoliceRescue,
+            SearchKind::NpcNormal,
+            SearchKind::NpcStartup,
+        ] {
+            assert_eq!(
+                kind.hard_deadline_ms(),
+                kind.max_queue_wait_ms() + kind.max_compute_ms(),
+                "hard deadline must equal queue wait + compute budget"
+            );
+            assert_eq!(kind.hard_deadline_ms(), kind.default_budget_ms());
+        }
+        let scheduler = Scheduler::default();
+        let clock = ManualClock::new(300.0);
+        let mut stale = task(
+            &scheduler,
+            SearchKind::NpcNormal,
+            key(0, 1, 300.0),
+            clock.now(),
+            8,
+        );
+        // 队列等待超过 max_queue_wait（100ms）但尚未到硬截止（250ms）。
+        stale.enqueued_at = 300.0;
+        stale.deadline = 300.25;
+        assert_eq!(
+            scheduler.submit(stale, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        let late = clock.advance(0.2);
+        assert!(
+            scheduler
+                .take_next_where(late, |kind| kind == SearchKind::NpcNormal)
+                .is_none(),
+            "pending exceeding queue wait is dropped"
+        );
+        let report = scheduler.report(SearchKind::NpcNormal);
+        assert!(!report.inflight);
+        assert_eq!(report.expired_pending, 1);
+        assert_eq!(report.budget_skipped, 1);
+        assert_eq!(report.expired_pending + report.started, report.submitted);
+
+        // 过载分级：连续 2 次超载 → Degraded；稳定 1 拍 → Recovery；再 1 拍 → Normal。
+        assert_eq!(scheduler.overload_stage(), OverloadStage::Normal);
+        assert!(!scheduler.report_overload());
+        assert_eq!(scheduler.overload_stage(), OverloadStage::Recovery);
+        assert!(scheduler.report_overload());
+        assert_eq!(scheduler.overload_stage(), OverloadStage::Degraded);
+        assert_eq!(scheduler.effective_views(), 1);
+        scheduler.report_stable();
+        assert_eq!(scheduler.overload_stage(), OverloadStage::Recovery);
+        scheduler.report_stable();
+        assert_eq!(scheduler.overload_stage(), OverloadStage::Normal);
+        assert_eq!(scheduler.effective_views(), 2);
+
+        // 旧 epoch 任务在下一段被拒绝，新段任务正常执行。
+        let old_epoch = task(
+            &scheduler,
+            SearchKind::PoliceFast,
+            key(0, 2, 310.0),
+            clock.now(),
+            8,
+        );
+        assert_eq!(
+            scheduler.submit(old_epoch, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        scheduler.reset_epoch(1);
+        let current = task(
+            &scheduler,
+            SearchKind::PoliceFast,
+            key(1, 3, 311.0),
+            clock.now(),
+            8,
+        );
+        assert_eq!(
+            scheduler.submit(current, clock.now()),
+            SubmitOutcome::Accepted
+        );
+        let taken = scheduler
+            .take_next_where(clock.now(), |kind| kind == SearchKind::PoliceFast)
+            .expect("new epoch task");
+        assert_eq!(taken.key.acoustic_epoch, 1);
+    }
+    /// V5 产物：真实调度器生命周期事件（submit/take/publish/reject），带
+    /// kind/window/view/token。设置 HEARCLEAR_V5_ARTIFACTS 时写入
+    /// artifacts/v5_task_trace.jsonl；断言与写入来自同一批生产调用。
+    #[test]
+    fn v5_task_trace_exports_real_scheduler_events() {
+        let clock = ManualClock::new(10.0);
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        let mut lines: Vec<serde_json::Value> = Vec::new();
+        let mut record = |action: &str, task: &SearchTask, tick: f64, outcome: &str| {
+            lines.push(serde_json::json!({
+                "action": action,
+                "kind": task.kind.id(),
+                "window": task.key.window_id,
+                "view": task.view.0,
+                "token": format!("{}:{}", task.generation, task.serial),
+                "clock": tick,
+                "outcome": outcome,
+            }));
+        };
+        let kinds = [
+            SearchKind::PoliceFast,
+            SearchKind::PoliceRescue,
+            SearchKind::NpcNormal,
+            SearchKind::NpcStartup,
+        ];
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let tick = clock.now();
+            let mut t = task(&scheduler, kind, key(0, index as u64 + 1, tick), tick, 16);
+            if kind == SearchKind::PoliceRescue {
+                t.view = ViewId(1);
+            }
+            let header = SearchTask {
+                key: t.key,
+                kind: t.kind,
+                view: t.view,
+                extraction: t.extraction,
+                pcm: Arc::clone(&t.pcm),
+                enqueued_at: t.enqueued_at,
+                deadline: t.deadline,
+                config_version: t.config_version,
+                min_interval: t.min_interval,
+                generation: 0,
+                serial: 0,
+                payload: None,
+            };
+            let outcome = scheduler.submit(t, tick);
+            record("submit", &header, tick, &format!("{outcome:?}"));
+            let taken = scheduler.take_next(tick).expect("submitted task runs");
+            record("take", &taken, tick, "running");
+            let published = result_for(&taken, tick + 0.01);
+            scheduler.publish(published);
+            let report = scheduler.report(kind);
+            if report.published == 1 {
+                record("publish", &taken, tick + 0.01, "published");
+            }
+        }
+        // Cancellation keeps one physical in-flight slot: the cancelled task
+        // finishing late is dropped, then the new generation runs.
+        let kind = SearchKind::NpcStartup;
+        let tick = clock.advance(1.0);
+        let make = |key_id: u64, at: f64| task(&scheduler, kind, key(0, key_id, at), at, 8);
+        let first = make(99, tick);
+        let header = SearchTask {
+            key: first.key,
+            kind: first.kind,
+            view: first.view,
+            extraction: first.extraction,
+            pcm: Arc::clone(&first.pcm),
+            enqueued_at: first.enqueued_at,
+            deadline: first.deadline,
+            config_version: first.config_version,
+            min_interval: first.min_interval,
+            generation: 0,
+            serial: 0,
+            payload: None,
+        };
+        assert_eq!(scheduler.submit(first, tick), SubmitOutcome::Accepted);
+        record("submit", &header, tick, "accepted");
+        let stale = scheduler.take_next(tick).expect("startup runs");
+        record("take", &stale, tick, "running");
+        scheduler.cancel(kind);
+        let tick2 = tick + 0.13;
+        let newer = make(100, tick2);
+        assert_eq!(scheduler.submit(newer, tick2), SubmitOutcome::Accepted);
+        assert!(scheduler.take_next(tick2).is_none());
+        record("take_blocked_by_inflight", &stale, tick2, "none");
+        scheduler.publish(result_for(&stale, tick2));
+        assert_eq!(scheduler.report(kind).cancelled_inflight, 1);
+        record("publish_cancelled", &stale, tick2, "dropped");
+        let fresh = scheduler.take_next(tick2).expect("newer startup runs");
+        record("take", &fresh, tick2, "running");
+        scheduler.publish(result_for(&fresh, tick2));
+        assert!(scheduler.has_result(kind));
+        record("publish", &fresh, tick2, "published");
+        scheduler.publish(result_for(&stale, tick2));
+        assert_eq!(scheduler.report(kind).stale_publish, 1);
+        record("stale_publish_rejected", &stale, tick2, "stale");
+        assert!(!lines.is_empty());
+        if std::env::var_os("HEARCLEAR_V5_ARTIFACTS").is_some() {
+            let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts");
+            std::fs::create_dir_all(&dir).expect("artifacts dir");
+            let mut out = String::new();
+            for line in &lines {
+                out.push_str(&serde_json::to_string(line).expect("json"));
+                out.push('\n');
+            }
+            std::fs::write(dir.join("v5_task_trace.jsonl"), out).expect("write trace");
+        }
     }
 }

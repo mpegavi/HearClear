@@ -1,8 +1,4 @@
 {
-  "note": "offline 结果不代表异步识别率",
-  "pace": "offline",
-  "run": "concurrent-after",
-  "source": "the diagnostics of the police channel, one tick at a time",
-  "missing": "the diagnostics carry no view id, no capture window and no capture age; those fields are null",
-  "events": []
+  "status": "BLOCKED",
+  "reason": "No real labelled police schedule replay trace with Fast/Rescue/Residual events was captured; scheduler simulation trace is in artifacts/v5_scheduler_before.jsonl and artifacts/v5_scheduler_after.jsonl."
 }

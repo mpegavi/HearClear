@@ -1,0 +1,21 @@
+{
+  "schema": "v5-audio-manifest",
+  "status": "BLOCKED",
+  "generated_at": "2026-12-15T13:16:39",
+  "blocked_reason": "No labelled NPC/police real audio or user-recorded negative/background audio is present in the repository or supplied by the user; cannot mark E13 audio acceptance as passed.",
+  "samples": [],
+  "missing_requirements": [
+    "A01-A06 labelled NPC real/synthetic mixes",
+    "B01-B05 police single/dual lane mixes",
+    "C01-C04 capture layouts, 15-minute concurrent real-time replay, faults and real game recordings"
+  ],
+  "existing_runs_that_are_not_e13_acceptance": [
+    "artifacts/recognition_comparison.csv (synthetic fixture, offline)",
+    "artifacts/scheduler_simulation.jsonl (deterministic scheduler simulation)"
+  ],
+  "runner": "hearclear-check --manifest <manifest.json> --root <GameSub directory> --language zh-Hans --artifacts artifacts",
+  "runner_status": "implemented: manifest parser (single/array/samples), sha256 verification, fixed 0.2s scorer tolerance, missing audio reports blocked with nonzero exit, per-sample results JSONL and comparison CSV",
+  "how_to_provide": "Place WAV files under any path relative to the manifest, fill truth with channel/asset_id/start_s/end_s plus negative_intervals and sha256, then run the command above. Do not use unlabelled old logs as recall truth.",
+  "scorer_position_tolerance_s": 0.2,
+  "duplicate_publish_policy": "repeat confirmations for an occurrence already matched are counted in duplicate_publish, not as new TP"
+}

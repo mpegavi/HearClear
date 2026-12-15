@@ -2,8 +2,9 @@
 pub use crate::police_status::Card as PoliceCard;
 use crate::{
     discovery_scheduler::{
-        CandidateProposal, Clock, ExtractionKind, Scheduler, SchedulerConfig, SearchKind,
-        SearchResult, SearchTask, SkipReason, SubmitOutcome, SystemClock, ViewId, WindowKey,
+        CandidateProposal, Clock, ExtractionKind, KindReport, Scheduler, SchedulerConfig,
+        SearchKind, SearchResult, SearchTask, SkipReason, SubmitOutcome, SystemClock, ViewId,
+        WindowKey,
     },
     fingerprint::{
         shared_extraction, shared_hashes, shared_resample, speech_band, Analyzer, Extraction, HOP,
@@ -274,6 +275,8 @@ pub struct Radio {
     search_diag: WindowDiagnostics,
     /// 上一次报告时的 `search_diag`。
     search_reported: WindowDiagnostics,
+    /// 调度器累计计数器的上一次读数，用来把累计值换算成这一窗的新增量。
+    scheduler_seen: SchedulerSeen,
     /// 这一窗交给序列的原料（提名 + 命中计数 + 窗长），由 `probe_pass` 填、
     /// 随邮件回传。序列在主线程手里，而提案是在搜索线程的 `probe_pass` 里长
     /// 出来的：不留一个出口，主线程的序列就只能看见「单拍命中」那一条，认不出
@@ -323,6 +326,8 @@ pub struct Radio {
     search_kind: SearchKind,
     /// 上一次为警频请求增强补查（rescue）的音频时刻，主线程限流用。
     police_rescue_at: Option<f64>,
+    /// 上一次派发警频补查的窗口号（同窗禁止重复派发，含 time 相等）。
+    police_rescue_window: Option<u64>,
     /// 上一次对锁定中的路人做新说话人挑战的时刻。
     npc_challenge_at: Option<f64>,
     /// A06：上一次 NPC 挑战所在的窗口身份（同窗去重）。
@@ -368,6 +373,16 @@ pub struct Radio {
     media_filter: bool,
     /// 路人/电话是否允许按目录补全下一句（见 `settings::NpcMode`）。
     npc_mode: NpcMode,
+    /// Completion 模式下是否启用首句额外探测（V5 E06 对照开关，默认关）。
+    completion_startup: bool,
+    /// 发现线程不可用时，同步整库 fallback 的上一次执行时刻（限频用）。
+    last_sync_search: Option<f64>,
+    /// V5 E10：已经喂进序列的最新一窗 feed 的音频时间。同一逻辑窗口最多
+    /// step_many 一次，迟到的旧窗口 feed 不能让序列倒退。
+    last_sequence_feed: Option<f64>,
+    /// 测试观测：后台 rescue 的带通分支进入次数（V5 E05 可达性）。
+    #[cfg(test)]
+    rescue_bandpass_runs: u64,
     /// 最近一次命中带回来的指纹峰，帧号对着送去查询的那段音频。
     media_pairs: Vec<(u32, i32)>,
     media_queried: usize,
@@ -666,6 +681,8 @@ const POLICE_LANES: usize = 2;
 const LANE_MERGE_SECONDS: f64 = 0.16;
 /// B06: bounded proposal pool staged per window; each independently validated.
 const LANE_PROPOSAL_LIMIT: usize = 3;
+/// 每一拍最多复核多少个第二路候选：给第二路留机会，但不把整拍时间吃掉。
+const LANE_VERIFY_LIMIT: usize = 2;
 
 /// 旧车道的结束点落进新句首前这么多，槽位才算空出来。
 ///
@@ -997,12 +1014,41 @@ fn distinct_remaining_views(views: &[&[f32]], primary: usize, tried: &[usize]) -
     out
 }
 
-/// 输入格式（采集率 + 视图布局）。变化即新的声学段：旧段的声学状态全部作废。
+/// 视图混音/下混策略版本。改变 mid 下混权重或视图顺序时递增，旧格式结果作废。
+const VIEW_MIX_POLICY_VERSION: u8 = 1;
+
+/// 真实采集布局身份（E04）：采集率、原始声道数/视图数、WAVE Channel Mask、
+/// 视图混音策略版本。相同声道数但掩码/布局不同也是新格式。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct CaptureFormat {
     rate: u32,
     /// 视图条数：1 = 只有 mid；>1 = mid + 原始声道。
     views: usize,
+    /// 端点原生 Channel Mask；None = Unknown（不伪造）。
+    channel_mask: Option<u32>,
+    mix_version: u8,
+}
+
+impl CaptureFormat {
+    fn new(rate: u32, views: usize, channel_mask: Option<u32>) -> Self {
+        Self {
+            rate,
+            views,
+            channel_mask: channel_mask.filter(|mask| *mask != 0),
+            mix_version: VIEW_MIX_POLICY_VERSION,
+        }
+    }
+
+    /// 布局身份：业务频道编号只占高位，真正的声道/掩码/混音版本全部进入
+    /// `WindowKey.layout_id`，跨布局的搜索结果不会互相印证。
+    fn layout_id(&self, channel: Channel) -> u64 {
+        let mask = u64::from(self.channel_mask.unwrap_or(0)) & 0xff_ffff;
+        ((channel.layout_id() & 0xff) << 56)
+            | (u64::from(self.rate) & 0xff_ffff)
+            | ((self.views as u64 & 0xf) << 24)
+            | (mask << 32)
+            | (u64::from(self.mix_version) << 28)
+    }
 }
 
 /// 广播类只查 mid；NPC/警频才逐声道查独立视图。
@@ -1029,6 +1075,97 @@ fn caption_position(raw: f64, last: Option<f64>) -> f64 {
         Some(last) => raw.max(last - CAPTION_REWIND),
         None => raw,
     }
+}
+
+/// 统一候选池的分阶段诊断（V5 E10）。
+///
+/// 每一窗的候选来自四条路：Fast（普通搜索）、Rescue（增强补查）、
+/// Residual（残差后台）与 Stream（会话流式提名）。这些计数把「谁提的名、
+/// 在哪一步被拒、最后谁被发布」分开记，日志里一眼能看出第二路是没人提、
+/// 提了没验过，还是验过却被车道规则挡掉。
+#[derive(Clone, Debug, Default)]
+struct CandidateStats {
+    /// 各来源的提名数。
+    fast: u64,
+    rescue: u64,
+    residual: u64,
+    stream: u64,
+    /// 同一发生实例的重复提名（被去重挡下）。
+    duplicate: u64,
+    /// 视图不符、留在结果槽里没被消费。
+    view: u64,
+    /// 过期被拒。
+    expired: u64,
+    /// 超预算被拒。
+    budget: u64,
+    /// owner 侧用原始 PCM 复核通过。
+    verified: u64,
+    /// owner 侧复核没通过。
+    verify_failed: u64,
+    /// 主路最终采用。
+    main_chosen: u64,
+    /// 第二路最终提交。
+    second_published: u64,
+    /// 第二路被车道规则或事实门拒掉。
+    second_rejected: u64,
+    /// 警情事实提交（`Status::observe`）。
+    facts: u64,
+    /// 最近一次第二路裁决的样本：`{来源} lane cand {track} pos …`。
+    sample: Option<String>,
+}
+
+impl CandidateStats {
+    fn merge(&mut self, other: &Self) {
+        self.fast += other.fast;
+        self.rescue += other.rescue;
+        self.residual += other.residual;
+        self.stream += other.stream;
+        self.duplicate += other.duplicate;
+        self.view += other.view;
+        self.expired += other.expired;
+        self.budget += other.budget;
+        self.verified += other.verified;
+        self.verify_failed += other.verify_failed;
+        self.main_chosen += other.main_chosen;
+        self.second_published += other.second_published;
+        self.second_rejected += other.second_rejected;
+        self.facts += other.facts;
+        self.sample = other.sample.clone();
+    }
+
+    /// 与上一次报告之间的增量。
+    fn since(&self, previous: &Self) -> Self {
+        let delta = |now: u64, then: u64| now.saturating_sub(then);
+        Self {
+            fast: delta(self.fast, previous.fast),
+            rescue: delta(self.rescue, previous.rescue),
+            residual: delta(self.residual, previous.residual),
+            stream: delta(self.stream, previous.stream),
+            duplicate: delta(self.duplicate, previous.duplicate),
+            view: delta(self.view, previous.view),
+            expired: delta(self.expired, previous.expired),
+            budget: delta(self.budget, previous.budget),
+            verified: delta(self.verified, previous.verified),
+            verify_failed: delta(self.verify_failed, previous.verify_failed),
+            main_chosen: delta(self.main_chosen, previous.main_chosen),
+            second_published: delta(self.second_published, previous.second_published),
+            second_rejected: delta(self.second_rejected, previous.second_rejected),
+            facts: delta(self.facts, previous.facts),
+            sample: self.sample.clone(),
+        }
+    }
+}
+
+/// 调度器累计计数器的上一次读数（按队列种类）。
+///
+/// 调度器给的是累计值（这一整场跑下来被作废了几个结论、超预算跳过了几次
+/// 派发）。诊断要的是「这一窗新增了几次」，所以先记住上一次读数，再取差。
+#[derive(Clone, Copy, Default)]
+struct SchedulerSeen {
+    /// 每种队列里被作废的结果数。
+    expired: [u64; 4],
+    /// 每种队列里超预算被跳过的派发数。
+    budget: [u64; 4],
 }
 
 #[derive(Clone, Default)]
@@ -1197,6 +1334,8 @@ struct WindowDiagnostics {
     residual_reject_lane: u64,
     residual_reject_fit: u64,
     residual_sample_info: Option<String>,
+    /// 统一候选池的分阶段诊断（V5 E10）。
+    candidates: CandidateStats,
 }
 
 impl WindowDiagnostics {
@@ -1254,6 +1393,23 @@ impl WindowDiagnostics {
                 self.residual_expired,
                 self.residual_ref_micros_last / 1000,
                 self.residual_ref_micros_max / 1000
+            );
+            let police = format!(
+                "{police} cands fast {} rescue {} residual {} stream {} dup {} view {} exp {} budget {} ver {} vfail {} main {} second {} second_rej {} facts {}",
+                self.candidates.fast,
+                self.candidates.rescue,
+                self.candidates.residual,
+                self.candidates.stream,
+                self.candidates.duplicate,
+                self.candidates.view,
+                self.candidates.expired,
+                self.candidates.budget,
+                self.candidates.verified,
+                self.candidates.verify_failed,
+                self.candidates.main_chosen,
+                self.candidates.second_published,
+                self.candidates.second_rejected,
+                self.candidates.facts
             );
             let police = match &self.confirm_sample {
                 Some(sample) => format!("{police} last confirm {sample}"),
@@ -1332,6 +1488,7 @@ impl WindowDiagnostics {
     fn since(&self, previous: &Self) -> Self {
         let delta = |now: u64, then: u64| now.saturating_sub(then);
         Self {
+            candidates: self.candidates.since(&previous.candidates),
             windows: delta(self.windows, previous.windows),
             queries: delta(self.queries, previous.queries),
             below_votes: delta(self.below_votes, previous.below_votes),
@@ -1495,6 +1652,7 @@ impl WindowDiagnostics {
     /// 资源，它自己那份计数只在每窗结束时随邮件回传一次，主线程收到后并进这里，
     /// 日志才是「搜索线程真正探了多少窗」而不是恒 0。
     fn merge(&mut self, other: &Self) {
+        self.candidates.merge(&other.candidates);
         self.windows += other.windows;
         self.queries += other.queries;
         self.below_votes += other.below_votes;
@@ -2111,6 +2269,7 @@ fn sequence_first(
 
 /// 这一窗主路之外的第二条序列结论：新确认配新确认、续接配续接，不能拿
 /// 另一类当这一类的第二路，也不能把主路本身再收一遍。
+#[cfg(test)]
 fn partner_lane(
     beat: Option<Beat>,
     second: Option<Match>,
@@ -2192,6 +2351,7 @@ impl Radio {
             diag_reported: WindowDiagnostics::default(),
             search_diag: WindowDiagnostics::default(),
             search_reported: WindowDiagnostics::default(),
+            scheduler_seen: SchedulerSeen::default(),
             exported: None,
             session_nominated: 0,
             session_votes: 0,
@@ -2213,6 +2373,7 @@ impl Radio {
             last_committed_evidence_end: 0.0,
             search_kind: SearchKind::NpcNormal,
             police_rescue_at: None,
+            police_rescue_window: None,
             npc_challenge_at: None,
             npc_challenge_window: None,
             npc_displaying: false,
@@ -2233,6 +2394,11 @@ impl Radio {
             media_gate: crate::media_balance::MediaStereoGate::default(),
             media_filter: true,
             npc_mode: NpcMode::default(),
+            completion_startup: false,
+            last_sync_search: None,
+            last_sequence_feed: None,
+            #[cfg(test)]
+            rescue_bandpass_runs: 0,
             media_pairs: Vec::new(),
             media_queried: 0,
             view_hint: None,
@@ -2828,6 +2994,7 @@ impl Radio {
                     self.last_committed_evidence_end.max(matched.observed_at);
                 self.continuing = true;
                 if let Some(police) = self.police.as_mut().filter(|_| !matched.continuation) {
+                    self.diag.candidates.facts += 1;
                     police.observe(&self.library, matched);
                 }
                 self.commit_lane(time, matched)?;
@@ -2906,7 +3073,14 @@ impl Radio {
                             && self.library.is_podcast(matched.track).unwrap_or(false),
                     });
                 }
+                // E08：正式 lock 提交成功后才取消首句探测队列（一次即可）。
+                let first_anchor = self.locked.is_none();
                 self.locked = Some(matched);
+                if first_anchor && self.channel == Channel::Npc {
+                    if let Some(discovery) = &self.discovery {
+                        discovery.cancel(SearchKind::NpcStartup);
+                    }
+                }
                 self.last_committed_evidence_end =
                     self.last_committed_evidence_end.max(matched.observed_at);
                 self.last_music_position = None;
@@ -2928,6 +3102,7 @@ impl Radio {
                     {
                         police.feed_onset = matched.observed_at - matched.position;
                     }
+                    self.diag.candidates.facts += 1;
                     police.observe(&self.library, matched);
                 }
                 self.commit_lane(time, matched)?;
@@ -3082,41 +3257,159 @@ impl Radio {
     ///   （位置拟合更准），不在屏幕上多开一条。
     /// - 不同录音：只有旧车道已经放到结尾（`end <= 新句首 + 0.02`）才让位；
     ///   旧句还在放就把这次提名丢掉——上游也是直接丢，不排队。
+    /// 把调度器的累计计数换算成「这一窗新增了几次」。
+    ///
+    /// 返回 `(作废结果数, 超预算跳过数)`。两个数都是增量：调度器给的是累计
+    /// 值，诊断要在报告里印增量，否则每拍都会把整场跑下来的总数再印一遍。
+    fn scheduler_delta(
+        seen: &mut SchedulerSeen,
+        report: &KindReport,
+        kind: SearchKind,
+    ) -> (u64, u64) {
+        let index = kind as usize;
+        let expired = report.expired_result.saturating_sub(seen.expired[index]);
+        seen.expired[index] = report.expired_result;
+        let budget = report.budget_skipped.saturating_sub(seen.budget[index]);
+        seen.budget[index] = report.budget_skipped;
+        (expired, budget)
+    }
+
+    /// 把一条提名放进这一窗的统一候选池。
+    ///
+    /// 同一发生实例只留第一条：同一录音反复续验、同一个 variant 的重复提名
+    /// 都不该变成第二次命中。被去重的记进诊断。
+    fn pool_push(
+        &mut self,
+        pool: &mut CandidatePool,
+        source: CandidateSource,
+        matched: Match,
+    ) -> bool {
+        if pool
+            .entries
+            .iter()
+            .any(|(_, existing)| self.same_occurrence(*existing, matched))
+        {
+            self.diag.candidates.duplicate += 1;
+            return false;
+        }
+        match source {
+            CandidateSource::Fast => self.diag.candidates.fast += 1,
+            CandidateSource::Rescue => self.diag.candidates.rescue += 1,
+            CandidateSource::Residual => self.diag.candidates.residual += 1,
+            CandidateSource::Stream => self.diag.candidates.stream += 1,
+            CandidateSource::Sequence => {}
+        }
+        pool.entries.push((source, matched));
+        true
+    }
+
+    /// 这一拍的第二路机会：把统一候选池里除主路以外的候选逐个交给 owner 侧
+    /// 用原始 PCM 复核，最多复核 `LANE_VERIFY_LIMIT` 个，第一个通过的进入
+    /// 车道提案。候选阶段不发布事实。
+    ///
+    /// 槽位里已经有一条第二路时照旧复核：车道规则（换道、让位、丢弃）由
+    /// `commit_lane` 在主路落位时统一裁决，这里只管提名。
+    fn adjudicate_second_lane(
+        &mut self,
+        pool: &CandidatePool,
+        samples: &[f32],
+        time: f64,
+        main: Match,
+    ) -> Result<()> {
+        if self.channel != Channel::Police || POLICE_LANES < 2 {
+            return Ok(());
+        }
+        self.expire_partner_lane(time);
+        let mut attempts = 0usize;
+        for (source, candidate) in &pool.entries {
+            if self.same_occurrence(*candidate, main) {
+                // 主路的同一发生实例：这是重复，不是第二路。
+                self.diag.candidates.duplicate += 1;
+                continue;
+            }
+            if attempts >= LANE_VERIFY_LIMIT {
+                break;
+            }
+            attempts += 1;
+            let confirmed = match self.directed(samples, time, *candidate, PoliceStandard::Base)? {
+                Some(matched) => Some(matched),
+                None => self.landmark_only(*candidate, time),
+            };
+            let Some(partner) = confirmed else {
+                self.diag.candidates.verify_failed += 1;
+                continue;
+            };
+            if self.same_occurrence(partner, main) {
+                self.diag.candidates.duplicate += 1;
+                continue;
+            }
+            self.diag.candidates.verified += 1;
+            self.diag.candidates.sample = Some(format!(
+                "{} lane cand {} pos {:.3} -> {} pos {:.3}",
+                source.id(),
+                candidate.track,
+                candidate.position,
+                partner.track,
+                partner.position
+            ));
+            self.check_partner_confirmed(samples, main, partner, false)?;
+            break;
+        }
+        Ok(())
+    }
+
+    /// 两条命中是否是同一发生实例（V5 E10）。
+    ///
+    /// 同一录音（或同一 acoustic_group 的 variant）且句首 origin 在
+    /// `LANE_MERGE_SECONDS` 内才算同一实例；同一录音在另一个位置再次播放是
+    /// 新实例，不能因为曲目相同就被当成重复丢掉。
+    fn same_occurrence(&self, left: Match, right: Match) -> bool {
+        let same_identity = left.track == right.track
+            || variant_of(&self.library, left.track) == variant_of(&self.library, right.track);
+        same_identity && (left.origin() - right.origin()).abs() <= LANE_MERGE_SECONDS
+    }
+
+    /// 第二路车道已到自己的录音结尾就释放槽位，不能靠主路还在播放续命。
+    fn expire_partner_lane(&mut self, time: f64) {
+        if let Some(partner) = self.partner {
+            if self.lane_end(&partner).is_none_or(|end| time > end) {
+                self.partner = None;
+                self.partner_cached = None;
+            }
+        }
+    }
+
     fn note_lane(&mut self, candidate: Match, time: f64) -> bool {
         if self.channel != Channel::Police || POLICE_LANES < 2 {
             return false;
         }
-        // A third lane never evicts a valid one; same-group duplicates and a
-        // copy of the main line are conflicts, not new lanes.
-        if let Some(existing) = self.partner {
-            if existing.track == candidate.track
-                && (existing.origin() - candidate.origin()).abs() > LANE_MERGE_SECONDS
-                && self.lane_end(&existing).is_some_and(|end| time <= end)
-            {
-                return false;
-            }
-            if existing.track != candidate.track
-                && variant_of(&self.library, existing.track)
-                    == variant_of(&self.library, candidate.track)
-            {
-                return false;
-            }
-        }
+        // A copy of the main occurrence is a duplicate, not a second lane.
         if let Some(main) = self.locked {
-            if candidate.track == main.track
-                || variant_of(&self.library, candidate.track)
-                    == variant_of(&self.library, main.track)
-            {
+            if self.same_occurrence(main, candidate) {
                 return false;
             }
         }
         if let Some(existing) = self.partner {
-            if existing.track == candidate.track
-                && (existing.origin() - candidate.origin()).abs() <= LANE_MERGE_SECONDS
-            {
+            // Same occurrence observed again: refresh the lane, never open a
+            // duplicate card.
+            if self.same_occurrence(existing, candidate) {
                 if candidate.observed_at >= existing.observed_at {
                     self.partner = Some(candidate);
                 }
+                self.adopt_partner(time);
+                return self.partner.is_some();
+            }
+            let same_recording = existing.track == candidate.track
+                || variant_of(&self.library, existing.track)
+                    == variant_of(&self.library, candidate.track);
+            if same_recording {
+                // A real repeat at a different position is a new occurrence:
+                // let the newer observation take the second slot instead of
+                // misclassifying it as a same-song conflict.
+                if candidate.observed_at < existing.observed_at {
+                    return false;
+                }
+                self.partner = Some(candidate);
                 self.adopt_partner(time);
                 return self.partner.is_some();
             }
@@ -3160,6 +3453,7 @@ impl Radio {
         for proposal in proposals {
             let residual = proposal.residual;
             let reject = |radio: &mut Self, reason: &str| {
+                radio.diag.candidates.second_rejected += 1;
                 if residual {
                     radio.diag.residual_rejected += 1;
                     radio.diag.residual_sample = Some(format!("commit {reason}"));
@@ -3167,9 +3461,7 @@ impl Radio {
             };
             if self.channel != Channel::Police
                 || POLICE_LANES < 2
-                || proposal.partner.track == main.track
-                || variant_of(&self.library, proposal.partner.track)
-                    == variant_of(&self.library, main.track)
+                || self.same_occurrence(main, proposal.partner)
             {
                 reject(self, "lane");
                 continue;
@@ -3233,8 +3525,10 @@ impl Radio {
                     }
                 }
                 if accepted {
+                    self.diag.candidates.second_published += 1;
                     break;
                 }
+                self.diag.candidates.second_rejected += 1;
             } else {
                 reject(self, "fit");
             }
@@ -3252,11 +3546,11 @@ impl Radio {
         let Some(partner) = self.partner else {
             return;
         };
-        // New main is the old partner (promotion) or a same-group duplicate:
-        // there is nothing left to show in the second lane.
-        if partner.track == main.track
-            || variant_of(&self.library, partner.track) == variant_of(&self.library, main.track)
-        {
+        // New main is the same occurrence as the old partner (promotion or a
+        // same-group duplicate): there is nothing left to show in the second
+        // lane. A different-position repeat of the same recording is a new
+        // occurrence and keeps its own lane.
+        if self.same_occurrence(partner, main) {
             self.partner = None;
             self.partner_cached = None;
             return;
@@ -3307,6 +3601,7 @@ impl Radio {
             });
         }
         if let Some(police) = &mut self.police {
+            self.diag.candidates.facts += 1;
             police.observe(&self.library, partner);
         }
     }
@@ -3343,12 +3638,11 @@ fn verification_budget(elapsed: std::time::Duration, matched: bool) -> Verificat
     }
 }
 
-/// 一次搜索的窗口身份。跨线程只说清楚「哪一次采集的哪一路 PCM」：视图不同、
-/// 采集段不同的结论不能互相印证，票数也不能相加。
+/// 一次搜索的富载荷。V5 起随 `SearchTask.payload` 存于调度器：任务被替换/
+/// 取消/过期时与 PCM 一起释放，不再有第二套待办容器。
 struct DiscoveryJob {
     generation: u64,
     time: f64,
-    samples: Arc<Vec<f32>>,
     /// 采集这一窗时本频道锁着谁（上游 `window` 带的 `channel_mask` 与
     /// tracker 的场景）。搜索线程自己长活，`locked` 永远是 None，于是路人的
     /// `only_track`/`npc_scope` 都没了，票数摊平到一条都过不了准入；把场景
@@ -3356,18 +3650,16 @@ struct DiscoveryJob {
     scene: Option<Match>,
     /// `library.npc_scope` 里这条录音的同场候选集。
     scope: Option<Arc<HashSet<i64>>>,
-    /// 窗口身份：采集段、窗口号、采集起止、采样率、声道布局。
-    key: WindowKey,
-    /// 搜索种类。普通查询与首句探测各走各的队列。
-    kind: SearchKind,
-    /// 提案来自哪一路视图。
-    view: ViewId,
 }
 
 /// 一次搜索完成后的邮件。除了候选，还带上发现线程自己的计数和搜索耗时：
 /// 搜索线程里没有 `police` 资源，它探了多少窗、票数最高到几，只有在邮件里
 /// 才能传回主线程，否则日志里那两个数字永远是 0。
+/// 一次搜索完成后的邮件（结果载荷）。V5 起随 `SearchResult.payload` 存于
+/// 调度器结果槽，一次发布/一次收取。
+#[derive(Clone)]
 struct Published {
+    #[allow(dead_code)]
     generation: u64,
     time: f64,
     matched: Option<Match>,
@@ -3377,6 +3669,7 @@ struct Published {
     /// 这一窗交给序列的原料。不是只有跑出来那一条：序列认得的是「哪一句、
     /// 从哪儿接」，单个 `matched` 说不了这件事。
     feed: WindowFeed,
+    #[allow(dead_code)]
     micros: u64,
     /// 这份结论的窗口身份。主线程只认与自己这一路视图对得上的。
     key: WindowKey,
@@ -3391,7 +3684,7 @@ struct Published {
 /// 长」。这些只有搜索线程算得出来（`probe_pass` 里的 `candidates` / `hits` /
 /// `counts`），而 `Sequence` 只有一个、挂在播放线程的 `Police` 上，所以整份原料
 /// 得跟着邮件一起回去。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WindowFeed {
     /// 采集这一窗的时刻（提案的 `stamp`）。
     time: f64,
@@ -3402,49 +3695,54 @@ struct WindowFeed {
     counts: Vec<(u32, usize)>,
 }
 
-/// 一类搜索的富载荷。队列本身在 `Scheduler` 里（每类 1 在途 + 1 待办，不同
-/// 种类互不覆盖），这里只放跑搜索需要的上下文和跑完的结论。
-#[derive(Default)]
-struct KindSlot {
-    /// 待办任务的富载荷，按窗口号存。新提交不会把在途任务的那一份覆盖掉。
-    jobs: HashMap<u64, DiscoveryJob>,
-    /// 跑完的结论，按窗口号存。
-    results: HashMap<u64, Published>,
-    /// 上一次提交时刻（音频时间）。
-    last_submitted: Option<f64>,
-    submitted: usize,
-    replaced: usize,
-    superseded: usize,
-    searched: usize,
-}
-
-struct DiscoveryState {
-    /// 每类搜索各一份槽位。普通查询与首句探测分开放：以前它们共用一个槽位，
-    /// 首句探测把普通查询顶掉、普通查询又把首句探测顶掉，两边都拿不到结果。
-    kinds: [KindSlot; 4],
-    generation: u64,
-    stop: bool,
-    stale: usize,
-    /// 别的视图的结论被丢掉（票数不能跨视图相加）。
-    view_conflicts: usize,
-    /// 上一次报告时的 (submitted, replaced, superseded, searched, stale)。
-    reported: (usize, usize, usize, usize, usize),
-    /// 上一次交出去的窗有多长（采样数）。只给测试用：v2.2.6 把路人的提交窗
-    /// 截成了 0.6 s，票数永远过不了门槛，而日志里只看得出「没候选」，看不出
-    /// A discovery run that failed outright and why. Upstream refuses to
-    /// degrade silently when its backend cannot answer, and an index that
-    /// starts failing otherwise looks exactly like "nothing is playing".
-    failure: Option<String>,
-    search_micros_last: u64,
-    search_micros_max: u64,
-}
-
 /// 一次 `poll()` 的结果：可能什么都没回来，也可能只带回发现线程的计数
 /// （结论超时被丢掉时）。
+/// 候选的来源：统一候选池里每条提名都带一个来源，诊断与裁决都按它分。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateSource {
+    /// 警频普通搜索。
+    Fast,
+    /// 警频增强补查。
+    Rescue,
+    /// 残差后台提名。
+    Residual,
+    /// 会话流式提名。
+    Stream,
+    /// 序列（跨窗）给出的结论。
+    Sequence,
+}
+
+impl CandidateSource {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Rescue => "rescue",
+            Self::Residual => "residual",
+            Self::Stream => "stream",
+            Self::Sequence => "sequence",
+        }
+    }
+}
+
+/// 这一窗的统一候选池（V5 E10）。
+///
+/// Fast / Rescue / Residual / Stream / Sequence 的提名都汇到这里，按发生
+/// 实例去重（同一条录音的反复续验只算一次），再由 owner 侧按预算逐个复核。
+/// 候选阶段不发布任何警情事实：只有主路落位时 `commit_lane` 才把第二路
+/// 一起提交。
+#[derive(Default)]
+struct CandidatePool {
+    entries: Vec<(CandidateSource, Match)>,
+}
+
 #[derive(Default)]
 struct Polled {
     proposal: Option<Match>,
+    /// 这一份结论已经过期（到达时超出候选寿命），owner 侧直接丢弃。
+    expired: bool,
     partner: Option<Match>,
+    /// 这条第二路提名来自哪一类搜索（诊断与候选池按它分来源）。
+    partner_source: Option<SearchKind>,
     /// 搜索线程这一窗的提名与命中，按序列要的形状带回来。主线程拿它喂
     /// `Sequence::step_many`，序列才知道「这一窗又看见谁了、接在哪儿」。
     feed: Option<WindowFeed>,
@@ -3455,26 +3753,32 @@ struct Polled {
     key: Option<WindowKey>,
 }
 
+/// V5：富载荷与结果槽已并入 `Scheduler`，邮箱只保留失败报告与诊断计数。
+struct DiscoveryState {
+    /// 仅用于 Published 的诊断字段；真正的失效由调度器 token/generation 裁决。
+    generation: u64,
+    stop: bool,
+    /// 别的视图的结论被丢弃（票数不能跨视图相加）。
+    view_conflicts: usize,
+    /// A discovery run that failed outright and why. Upstream refuses to
+    /// degrade silently when its backend cannot answer, and an index that
+    /// starts failing otherwise looks exactly like "nothing is playing".
+    failure: Option<String>,
+}
+
 struct Mailbox {
     state: Mutex<DiscoveryState>,
-    wake: Condvar,
 }
 
 impl Mailbox {
     fn new() -> Self {
         Self {
             state: Mutex::new(DiscoveryState {
-                kinds: Default::default(),
                 generation: 0,
                 stop: false,
-                stale: 0,
                 view_conflicts: 0,
-                reported: (0, 0, 0, 0, 0),
                 failure: None,
-                search_micros_last: 0,
-                search_micros_max: 0,
             }),
-            wake: Condvar::new(),
         }
     }
 
@@ -3484,105 +3788,15 @@ impl Mailbox {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// 记下这一拍的富载荷。真正的排队由 `Scheduler` 负责：不同种类各走各的
-    /// 队列，路人的普通查询不会被首句探测顶掉，反过来也一样。
-    fn submit_scoped(
-        &self,
-        kind: SearchKind,
-        view: ViewId,
-        key: WindowKey,
-        samples: Arc<Vec<f32>>,
-        time: f64,
-        minimum_interval: f64,
-        minimum_samples: f64,
-        scene: Option<Match>,
-        scope: Option<Arc<HashSet<i64>>>,
-    ) -> bool {
-        let mut state = self.lock();
-        if state.stop || samples.is_empty() {
-            return false;
-        }
-        // `minimum_samples` 是样本数（调用方把 warmup 秒数乘上采样率），
-        // 直接和 len() 比，别再拿秒数当样本数用。
-        if minimum_samples > 0.0 && (samples.len() as f64) < minimum_samples {
-            return false;
-        }
-        let generation = state.generation;
-        let slot = &mut state.kinds[kind as usize];
-        if minimum_interval > 0.0 {
-            if let Some(last) = slot.last_submitted {
-                if time - last < minimum_interval - 1e-5 {
-                    return false;
-                }
-            }
-        }
-        slot.last_submitted = Some(time);
-        if slot.jobs.contains_key(&key.window_id) {
-            slot.replaced += 1;
-        }
-        slot.submitted += 1;
-        slot.jobs.insert(
-            key.window_id,
-            DiscoveryJob {
-                generation,
-                time,
-                samples,
-                scene,
-                scope,
-                key,
-                kind,
-                view,
-            },
-        );
-        // 两个 worker（普通发现 + 警频增强补查）都在等这一个邮箱：只叫醒一个
-        // 可能叫醒的是不负责这类活的那位，真正的 worker 会一直睡下去。
-        self.wake.notify_all();
-        true
-    }
-
-    /// 取走一份待办的富载荷。窗口号对不上就是过期任务，丢掉。
-    fn take_job(&self, kind: SearchKind, window_id: u64) -> Option<DiscoveryJob> {
-        let mut state = self.lock();
-        state.kinds[kind as usize].jobs.remove(&window_id)
-    }
-
-    /// 调度器没收下这一拍时，把富载荷一并撤掉。
-    fn drop_job(&self, kind: SearchKind, window_id: u64) {
-        let mut state = self.lock();
-        state.kinds[kind as usize].jobs.remove(&window_id);
-    }
-
-    /// 整条队列作废：首句落地之后，首句探测的待办与结论都该丢掉。
-    fn cancel_kind(&self, kind: SearchKind) {
-        let mut state = self.lock();
-        let slot = &mut state.kinds[kind as usize];
-        slot.jobs.clear();
-        slot.results.clear();
-    }
-
-    /// 取走一份结论。
-    fn take_result(&self, kind: SearchKind, window_id: u64) -> Option<Published> {
-        let mut state = self.lock();
-        state.kinds[kind as usize].results.remove(&window_id)
-    }
-
+    #[allow(dead_code)]
     fn count_view_conflict(&self) {
         let mut state = self.lock();
         state.view_conflicts += 1;
     }
 
-    fn stats(&self) -> (usize, usize, usize) {
-        let state = self.lock();
-        let submitted: usize = state.kinds.iter().map(|slot| slot.submitted).sum();
-        let replaced: usize = state.kinds.iter().map(|slot| slot.replaced).sum();
-        (submitted, replaced, state.stale)
-    }
-
-    /// 某一类搜索被派出去的次数。测试用它区分「普通搜索」与 V4 新增的
-    /// 增强补查（rescue），两者本来就该分别计数。
-    #[cfg(test)]
-    fn submitted_of(&self, kind: SearchKind) -> usize {
-        self.lock().kinds[kind as usize].submitted
+    fn reset(&self) {
+        let mut state = self.lock();
+        state.generation = state.generation.wrapping_add(1);
     }
 
     fn fail(&self, message: String) {
@@ -3594,135 +3808,8 @@ impl Mailbox {
         self.lock().failure.take()
     }
 
-    fn publish(&self, published: Published) {
-        let mut state = self.lock();
-        if state.generation != published.generation {
-            state.stale += 1;
-            return;
-        }
-        if state.stop {
-            return;
-        }
-        state.search_micros_last = published.micros;
-        state.search_micros_max = state.search_micros_max.max(published.micros);
-        let slot = &mut state.kinds[published.kind as usize];
-        slot.searched += 1;
-        // 以前这里有一句 `state.job.is_some() → return`：只要下一次搜索已经排队，
-        // 这一次算完的结论就被扔掉。提交节流是 0.5 s、搜索本身常常超过这个间隔，
-        // 于是「每份结果都被下一份顶掉」，主线程一条提案也收不到，表现就是警频
-        // 一句话都不上屏。结论是按窗口算出来的，晚一点仍然可用（`position_at`
-        // 会按时钟外推位置），所以这里保留最新的一份，只把被顶掉的记一笔。
-        if slot.results.len() >= 2 {
-            slot.superseded += 1;
-        }
-        let window_id = published.key.window_id;
-        slot.results.insert(window_id, published);
-        // 只留最新的两份结论，更老的那些主线程也用不上了。
-        let stale: Vec<u64> = slot
-            .results
-            .keys()
-            .copied()
-            .filter(|id| *id != window_id)
-            .collect();
-        for id in stale {
-            if slot.results.len() > 2 {
-                slot.results.remove(&id);
-            }
-        }
-    }
-
-    fn reset(&self) {
-        let mut state = self.lock();
-        state.generation = state.generation.wrapping_add(1);
-        for slot in &mut state.kinds {
-            slot.jobs.clear();
-            slot.results.clear();
-            slot.last_submitted = None;
-        }
-        self.wake.notify_all();
-    }
-
     fn stop(&self) {
-        let mut state = self.lock();
-        state.stop = true;
-        for slot in &mut state.kinds {
-            slot.jobs.clear();
-            slot.results.clear();
-        }
-        self.wake.notify_all();
-    }
-
-    /// 等到有一拍可跑。返回 false 表示搜索线程该退出了。
-    /// 等到自己负责的那几类搜索有活可干；别的类别的活不算数。
-    fn wait_work_where(&self, allow: impl Fn(SearchKind) -> bool) -> bool {
-        let mut state = self.lock();
-        loop {
-            if state.stop {
-                return false;
-            }
-            let kinds = [
-                SearchKind::PoliceFast,
-                SearchKind::PoliceRescue,
-                SearchKind::NpcNormal,
-                SearchKind::NpcStartup,
-            ];
-            if kinds
-                .iter()
-                .any(|&kind| allow(kind) && !state.kinds[kind as usize].jobs.is_empty())
-            {
-                return true;
-            }
-            state = self
-                .wake
-                .wait(state)
-                .unwrap_or_else(|poison| poison.into_inner());
-        }
-    }
-
-    /// 发现链路的健康度：排了多少、顶掉多少、跑完几次、搜索多慢。
-    /// 发现线程这十二秒干了什么。计数按增量印：累计的 `submitted` 到了几百
-    /// 之后，「这一轮提了 24 次、只搜完 3 次」这种话就看不出来了。
-    fn detail(&self, consume: bool) -> String {
-        let mut state = self.lock();
-        let delta = |now: usize, then: usize| now.saturating_sub(then);
-        let submitted: usize = state.kinds.iter().map(|slot| slot.submitted).sum();
-        let replaced: usize = state.kinds.iter().map(|slot| slot.replaced).sum();
-        let superseded: usize = state.kinds.iter().map(|slot| slot.superseded).sum();
-        let searched: usize = state.kinds.iter().map(|slot| slot.searched).sum();
-        let text = format!(
-            " discovery submitted {} replaced {} superseded {} searched {} stale {} search_ms last {} max {}",
-            delta(submitted, state.reported.0),
-            delta(replaced, state.reported.1),
-            delta(superseded, state.reported.2),
-            delta(searched, state.reported.3),
-            delta(state.stale, state.reported.4),
-            state.search_micros_last / 1000,
-            state.search_micros_max / 1000
-        );
-        let kinds = [
-            SearchKind::PoliceFast,
-            SearchKind::PoliceRescue,
-            SearchKind::NpcNormal,
-            SearchKind::NpcStartup,
-        ];
-        let mut per_kind = String::new();
-        for kind in kinds {
-            let slot = &state.kinds[kind as usize];
-            per_kind.push_str(&format!(
-                " {} sub {} rep {} run {}",
-                kind.id(),
-                slot.submitted,
-                slot.replaced,
-                slot.searched
-            ));
-        }
-        per_kind.push_str(&format!(" view_conflict {}", state.view_conflicts));
-        let text = format!("{text}{per_kind}");
-        if !consume {
-            return text;
-        }
-        state.reported = (submitted, replaced, superseded, searched, state.stale);
-        text
+        self.lock().stop = true;
     }
 }
 
@@ -3737,6 +3824,9 @@ struct Discovery {
     /// 警频专属的增强补查 worker。fast 与 rescue 各占一条执行线程：
     /// 补查在途时不会把新到的 fast 堵在它后面，fast 在途时补查也照常跑。
     rescue_thread: Option<std::thread::JoinHandle<()>>,
+    /// 路人专属的首句探测 worker（V5 E07）。Normal 与 Startup 分线程执行，
+    /// Startup 即使阻塞也不会拖住 Normal 的普通查询。
+    startup_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Discovery {
@@ -3808,11 +3898,16 @@ impl Discovery {
                 }
             }
         };
-        // 警频的增强补查有自己的 worker：fast 在途时补查排它自己的队列，
-        // 补查在途时新到的 fast 也不会等它跑完。
+        // 警频：增强补查独立 worker，fast 不被 rescue 堵住。
+        // 路人：首句探测 Startup 独立 worker，Normal 不被慢 Startup 堵住。
+        let main_exclude = match channel {
+            Channel::Police => Some(SearchKind::PoliceRescue),
+            Channel::Npc => Some(SearchKind::NpcStartup),
+            _ => None,
+        };
         let thread = spawn_worker(
             None,
-            Some(SearchKind::PoliceRescue),
+            main_exclude,
             format!("HearClear {} discovery", channel.id()),
         )?;
         let rescue_thread = if channel == Channel::Police {
@@ -3832,12 +3927,33 @@ impl Discovery {
         } else {
             None
         };
+        let startup_thread = if channel == Channel::Npc {
+            match spawn_worker(
+                Some(SearchKind::NpcStartup),
+                None,
+                "HearClear npc startup".into(),
+            ) {
+                Ok(thread) => Some(thread),
+                Err(error) => {
+                    mailbox.stop();
+                    scheduler.stop();
+                    if let Some(rescue) = rescue_thread {
+                        let _ = rescue.join();
+                    }
+                    let _ = thread.join();
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             mailbox,
             scheduler,
             clock,
             thread: Some(thread),
             rescue_thread,
+            startup_thread,
         })
     }
 
@@ -3877,22 +3993,17 @@ impl Discovery {
         scene: Option<Match>,
         scope: Option<Arc<HashSet<i64>>>,
     ) -> bool {
-        let pcm = Arc::new(samples);
-        // 先记富载荷再排队：调度器一收下，worker 就能立刻取到场景与候选集。
-        if !self.mailbox.submit_scoped(
-            kind,
-            view,
-            key,
-            Arc::clone(&pcm),
-            time,
-            minimum_interval,
-            minimum_samples,
-            scene,
-            scope,
-        ) {
+        if self.mailbox.lock().stop || samples.is_empty() {
+            return false;
+        }
+        // `minimum_samples` 是样本数（调用方把 warmup 秒数乘上采样率），
+        // 直接和 len() 比，别再拿秒数当样本数用。
+        if minimum_samples > 0.0 && (samples.len() as f64) < minimum_samples {
             return false;
         }
         let now = self.clock.now();
+        let pcm = Arc::new(samples);
+        let generation = self.mailbox.lock().generation;
         let task = SearchTask {
             key,
             kind,
@@ -3900,68 +4011,135 @@ impl Discovery {
             extraction: ExtractionKind::Raw,
             pcm,
             enqueued_at: now,
-            deadline: now + kind.default_budget_ms() as f64 / 1000.0,
+            // 端到端硬截止：排队等待上限 + 计算预算共用一个绝对截止时间，
+            // worker 取到任务后不得重新给一份完整预算（V5 E11）。
+            deadline: now + kind.hard_deadline_ms() as f64 / 1000.0,
             config_version: self.scheduler.config_version(),
+            min_interval: minimum_interval.max(kind.min_interval()),
+            generation: 0,
+            serial: 0,
+            payload: Some(Arc::new(DiscoveryJob {
+                generation,
+                time,
+                scene,
+                scope,
+            })),
         };
+        // 单一事务：校验/节流/替换/取出通知都在调度器的同一把锁内完成。
+        // 节流时钟用音频时间（回放节拍可重复），deadline 用单调时钟。
+        let _ = minimum_interval;
         match self.scheduler.submit(task, time) {
             SubmitOutcome::Accepted | SubmitOutcome::ReplacedPending => true,
-            _ => {
-                // 调度器没收下，富载荷也一并撤掉，别留下跑不起来的上下文。
-                self.mailbox.drop_job(kind, key.window_id);
-                false
-            }
+            _ => false,
         }
     }
 
     fn stats(&self) -> (usize, usize, usize) {
-        self.mailbox.stats()
+        let kinds = [
+            SearchKind::PoliceFast,
+            SearchKind::PoliceRescue,
+            SearchKind::NpcNormal,
+            SearchKind::NpcStartup,
+        ];
+        let mut submitted = 0usize;
+        let mut replaced = 0usize;
+        let mut stale = 0usize;
+        for kind in kinds {
+            let report = self.scheduler.report(kind);
+            submitted += report.submitted as usize;
+            replaced += report.replaced as usize;
+            stale += (report.stale_publish + report.cancelled_inflight) as usize;
+        }
+        (submitted, replaced, stale)
     }
 
     #[cfg(test)]
     fn submitted_of(&self, kind: SearchKind) -> usize {
-        self.mailbox.submitted_of(kind)
+        self.scheduler.report(kind).submitted as usize
     }
 
-    fn detail(&self, consume: bool) -> String {
+    fn detail(&self, _consume: bool) -> String {
+        let kinds = [
+            SearchKind::PoliceFast,
+            SearchKind::PoliceRescue,
+            SearchKind::NpcNormal,
+            SearchKind::NpcStartup,
+        ];
+        let mut per_kind = String::new();
+        let mut submitted = 0usize;
+        let mut replaced = 0usize;
+        let mut superseded = 0usize;
+        let mut searched = 0usize;
+        let mut stale = 0usize;
+        for kind in kinds {
+            let report = self.scheduler.report(kind);
+            submitted += report.submitted as usize;
+            replaced += report.replaced as usize;
+            superseded += report.replaced_result as usize;
+            searched += report.published as usize;
+            stale += (report.stale_publish + report.cancelled_inflight) as usize;
+            per_kind.push_str(&format!(
+                " {} sub {} rep {} run {}",
+                kind.id(),
+                report.submitted,
+                report.replaced,
+                report.published
+            ));
+        }
+        per_kind.push_str(&format!(
+            " view_conflict {}",
+            self.mailbox.lock().view_conflicts
+        ));
         format!(
-            "{}{}",
-            self.mailbox.detail(consume),
+            " discovery submitted {} replaced {} superseded {} searched {} stale {} search_ms last 0 max 0{}{}",
+            submitted,
+            replaced,
+            superseded,
+            searched,
+            stale,
+            per_kind,
             self.scheduler.detail()
         )
     }
 
-    /// 收取一份结论。`now` 是音频时间，`view` 是当前这一路视图：别的视图的
-    /// 结论直接丢掉，票数不能跨视图相加。
+    /// 收取一份结论。`now` 是音频时间，`view` 是当前这一路视图。
+    ///
+    /// 别的视图的结论不再被破坏性取走：它留在结果槽里等对应视图来取，
+    /// 避免左视图的分析把右视图的后台结果提前吞掉（E04）。
     fn poll(&self, kind: SearchKind, now: f64, fresh: f64, view: ViewId) -> Polled {
-        // 排队的上限：结论在队列里躺多久还算数。这一道只管「结果槽里那份结论
-        // 是不是早就没人要了」，真正的新鲜度在下面按证据算。
         let queue_grace = SEARCH_RESULT_QUEUE_GRACE;
-        let Some(result) = self.scheduler.poll_with_ttl(kind, now, queue_grace) else {
+        let (_, taken) = self.scheduler.poll_where(kind, now, queue_grace, |result| {
+            result
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.downcast_ref::<Published>())
+                .is_some_and(|published| published.view == view)
+        });
+        let Some(result) = taken else {
             return Polled::default();
         };
-        let Some(published) = self.mailbox.take_result(kind, result.key.window_id) else {
+        let Some(payload) = result.payload else {
             return Polled::default();
         };
-        // 提名寿命按音频时间算，严格卡 `candidate_ttl`，不拿计算耗时放宽
-        // （上游 P04：搜索慢是我们自己慢，不该让旧证据多活一会儿）。
-        // 搜索要在预算内跑完，否则这一份结论本来就已经过期。
+        let Ok(published) = payload.downcast::<Published>() else {
+            return Polled::default();
+        };
+        // 提名寿命按音频时间算，严格卡 `candidate_ttl`，不拿计算耗时放宽。
         let age = now - published.time;
         if age < 0.0 || age > kind.candidate_ttl().max(fresh) {
-            return Polled::default();
-        }
-        if published.view != view {
-            // 别的视图的结论：不能和当前视图的票数混在一起。
-            self.mailbox.count_view_conflict();
-            return Polled::default();
+            return Polled {
+                expired: true,
+                ..Polled::default()
+            };
         }
         Polled {
             proposal: published.matched,
             partner: published.partner,
-            // 提案一旦过期就不再进序列：序列认的是「现在在放的那一段」，
-            // 拿一份两秒前的提名去续接，只会把刚换的那一句认成上一句。
-            // rescue 的结果只提名，不喂序列。
-            feed: (published.kind != SearchKind::PoliceRescue).then_some(published.feed),
-            diagnostics: Some(published.diagnostics),
+            partner_source: published.partner.map(|_| published.kind),
+            expired: false,
+            // 提案一旦过期就不再进序列；rescue 的结果只提名，不喂序列。
+            feed: (published.kind != SearchKind::PoliceRescue).then(|| published.feed.clone()),
+            diagnostics: Some(published.diagnostics.clone()),
             source: Some(published.kind),
             key: Some(published.key),
         }
@@ -3975,11 +4153,16 @@ impl Discovery {
 
     fn cancel(&self, kind: SearchKind) {
         self.scheduler.cancel(kind);
-        self.mailbox.cancel_kind(kind);
     }
 
     fn take_failure(&self) -> Option<String> {
         self.mailbox.take_failure()
+    }
+
+    /// 该类别是否还有物理在途或待办任务（E09：区分 Fast 在途与完成无候选）。
+    fn kind_busy(&self, kind: SearchKind) -> bool {
+        let report = self.scheduler.report(kind);
+        report.inflight || report.pending
     }
 }
 
@@ -3993,11 +4176,39 @@ impl Drop for Discovery {
         if let Some(thread) = self.rescue_thread.take() {
             let _ = thread.join();
         }
+        if let Some(thread) = self.startup_thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
 fn worker_allows(kind: SearchKind, only: Option<SearchKind>, exclude: Option<SearchKind>) -> bool {
     only.is_none_or(|wanted| wanted == kind) && exclude.is_none_or(|banned| banned != kind)
+}
+
+/// 在途任务守卫：无论正常返回、错误还是 panic，都必须释放物理在途 token。
+struct RunGuard {
+    scheduler: Arc<Scheduler>,
+    kind: SearchKind,
+    key: WindowKey,
+    serial: u64,
+    generation: u64,
+    finished: bool,
+}
+
+impl RunGuard {
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.scheduler
+                .abandon(self.kind, self.key, self.serial, self.generation);
+        }
+    }
 }
 
 fn discovery_loop(
@@ -4010,45 +4221,63 @@ fn discovery_loop(
 ) {
     // 上一份搜索是否超了窗口。第一份总是全量跑：还没有观测，不能先假设慢。
     let mut trim = false;
-    while mailbox.wait_work_where(|kind| worker_allows(kind, only, exclude)) {
-        let Some(task) =
-            scheduler.take_next_where(clock.now(), |kind| worker_allows(kind, only, exclude))
-        else {
-            // 队列里没有可跑的任务（都被回滚或过期了）：等下一拍。
+    while let Some(task) =
+        scheduler.wait_take_where(clock.as_ref(), |kind| worker_allows(kind, only, exclude))
+    {
+        let guard = RunGuard {
+            scheduler: Arc::clone(&scheduler),
+            kind: task.kind,
+            key: task.key,
+            serial: task.serial,
+            generation: task.generation,
+            finished: false,
+        };
+        let job = task
+            .payload
+            .clone()
+            .and_then(|payload| payload.downcast::<DiscoveryJob>().ok());
+        let Some(job) = job else {
+            // 缺载荷是不变量破坏：释放自身在途并报告，不能 continue 空转。
+            mailbox.fail(format!(
+                "Discovery {:?} window {} missing payload",
+                task.kind, task.key.window_id
+            ));
+            let now = clock.now();
+            scheduler.publish(SearchResult {
+                key: task.key,
+                kind: task.kind,
+                proposals: Vec::new(),
+                started_at: now,
+                finished_at: now,
+                skipped: None,
+                diagnostics: "missing payload".into(),
+                serial: task.serial,
+                generation: task.generation,
+                payload: None,
+            });
+            guard.finish();
             continue;
         };
-        let Some(job) = mailbox.take_job(task.kind, task.key.window_id) else {
-            // 富载荷没了：这一拍没有上下文，跳过。
-            continue;
-        };
-        // 回执与富载荷必须描述同一份窗口/视图/种类，否则宁可不跑：错配的邮件
-        // 会把另一个视图的票数或另一段的证据喂给当前序列。
-        if job.key != task.key || job.kind != task.kind || job.view != task.view {
-            continue;
-        }
-        // 上游 `npc_startup.py:propose` 每个任务先 `engine.reset()`：「每次查询
-        // 都是一次独立的整库强观测，不允许补充 tracker 或场景累积弱证据」。
-        // 这里把上一窗的粘性状态清掉，再把这一窗采集时的场景与候选集装上——
-        // 少了后者，路人整库查询的票数会被摊平（现场 252 窗全 `no_candidate`）。
+        // 上游 `npc_startup.py:propose` 每个任务先 `engine.reset()`。
         searcher.begin_job(job.scene, job.scope.clone());
         searcher.search_kind = task.kind;
         searcher.trim = trim;
         if trim {
             searcher.diag.trimmed += 1;
         }
-        // 预算：超了就别再开新的昂贵分支（增强道、额外相位、救援），
-        // 但已经算出来的那部分照常交回去。
-        searcher.budget_deadline = Some(
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(task.kind.default_budget_ms()),
-        );
+        // 预算：以提交时的绝对硬截止为准，并受取出后的最大计算预算约束，
+        // 取出后不重新给一份完整预算（V5 E11）。
+        let remaining = (task.deadline - clock.now()).max(0.0);
+        let budget = remaining.min(task.kind.max_compute_ms() as f64 / 1000.0);
+        searcher.budget_deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(budget));
         let job_started = clock.now();
         let started = std::time::Instant::now();
-        let found = searcher.discover(job.samples.as_slice(), job.time);
+        let found = searcher.discover(task.pcm.as_slice(), job.time);
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let job_finished = clock.now();
-        let budget_limited = searcher.budget_limited;
-        if budget_limited || micros > task.kind.default_budget_ms().saturating_mul(1000) {
+        let budget_limited = searcher.budget_limited || job_finished > task.deadline;
+        if budget_limited || micros > task.kind.max_compute_ms().saturating_mul(1000) {
             scheduler.report_overload();
         } else {
             scheduler.report_stable();
@@ -4062,19 +4291,9 @@ fn discovery_loop(
                 None
             }
         };
-        // A different recording can explain the same window. It is only a
-        // nomination; the player thread owns the DCT bank that confirms it.
         let partner = searcher.runner_up.take();
-        // 搜索线程探了多少窗、票数最高到几，只有跟着邮件一起回传，
-        // 主线程的日志才看得见（它自己从不跑 `probe_pass`）。
         let diagnostics = std::mem::take(&mut searcher.diag);
-        // 这一窗提名的每一条都跟着邮件走：序列在主线程手里，提案不在搜索
-        // 线程里落地，序列就永远只看得见「单拍命中」那一条（甚至一条都没有）。
         let feed = searcher.exported.take().unwrap_or_default();
-        let stopped = mailbox.lock().stop;
-        if stopped {
-            break;
-        }
         let published = Published {
             generation: job.generation,
             time: job.time,
@@ -4083,7 +4302,7 @@ fn discovery_loop(
             diagnostics,
             feed: WindowFeed {
                 time: job.time,
-                winlen: job.samples.len(),
+                winlen: task.pcm.len(),
                 ..feed
             },
             micros,
@@ -4108,7 +4327,6 @@ fn discovery_loop(
                 work_micros: micros,
             })
             .collect();
-        mailbox.publish(published);
         scheduler.publish(SearchResult {
             key: task.key,
             kind: task.kind,
@@ -4117,7 +4335,11 @@ fn discovery_loop(
             finished_at: job_finished,
             skipped: budget_limited.then_some(SkipReason::Budget),
             diagnostics: String::new(),
+            serial: task.serial,
+            generation: task.generation,
+            payload: Some(Arc::new(published)),
         });
+        guard.finish();
         trim = trim_next(micros, searcher.library.config.interval);
     }
 }
@@ -4696,6 +4918,12 @@ const POLICE_SEQUENCE_VOTES: usize = 5;
 /// 序列的块投票是「按原点的绝对播放时钟」对齐的，收一份两秒前的到达只会
 /// 把已经翻篇的那一句重新拉回候选。
 const POLICE_SEQUENCE_ARRIVAL_TTL: f64 = 2.0;
+
+/// V5 E10：一条 feed 是否可以被喂进序列。时间窗不能倒退，也不能重复喂同一窗。
+fn sequence_feed_admissible(last: Option<f64>, feed_time: f64, now: f64) -> bool {
+    now - feed_time <= POLICE_SEQUENCE_ARRIVAL_TTL
+        && last.is_none_or(|previous| feed_time > previous + 1e-6)
+}
 /// How many candidates a single window may take into waveform verification
 /// (upstream `TargetOptions.candidate_limit = 3`). Each one costs a reference
 /// decode plus a correlation sweep, and the whole police probe has to fit in
@@ -5047,10 +5275,10 @@ impl Radio {
         // `multi.py:271-273` 里 `npc_startup` 跟着 `engine.startup_searching()`
         // 走，一旦锚定就退回本频道。以前这里只判 `discovery.is_some()`，锁定
         // 之后每一步还在问一条永远不会回话的邮箱，等于把续跟彻底掐了。
+        // E06：Completion 与 Precision 未锁定时都走 NpcNormal 有界后台；
+        // 模式差异保留在准入/补全语义里，不再让 Completion 同步整库阻塞。
         let searching = self.channel == Channel::Police
-            || (self.channel == Channel::Npc
-                && self.npc_mode == NpcMode::Precision
-                && self.locked.is_none());
+            || (self.channel == Channel::Npc && self.locked.is_none());
         if self.discovery.is_some() && searching {
             return self.probe_with_discovery(samples, time, submit);
         }
@@ -5115,6 +5343,23 @@ impl Radio {
                 }
             }
         }
+        // 发现 worker 不可用时的降级同步路径：按普通间隔限频，不做每 125 ms
+        // 无限同步整库扫描；其余频道行为不变。
+        if self.channel == Channel::Npc
+            && self.locked.is_none()
+            && self.discovery.is_none()
+            && self
+                .last_sync_search
+                .is_some_and(|last| time - last < self.library.config.interval)
+        {
+            if let Some(continued) = self.masked(samples, time)? {
+                return Ok(Heard::Found(Some(continued)));
+            }
+            return Ok(Heard::Found(None));
+        }
+        if self.channel == Channel::Npc && self.locked.is_none() && self.discovery.is_none() {
+            self.last_sync_search = Some(time);
+        }
         let found = self.discover(samples, time)?;
         // A06：Completion 的同步 discover 路径也要过同一道参考峰准入。以前只有
         // Precision 的发现线程提案会过 `npc_confirm`，两种模式的真实语言声学
@@ -5157,8 +5402,16 @@ impl Radio {
         // 续跟；补查结果回来时只当提名，仍要过定向续验。
         // 已有可靠主路但第二路空缺且上一轮出现竞争者时也补查：主路锁定不该
         // 让第二路的救援永久停摆。
+        // E09：Fast 尚在途/待办时默认等下一拍，不再把「未返回」当成
+        // 「完成且无候选」立刻派 Rescue；只有 Fast 本拍没有未决任务时，
+        // 空提名才触发一次有界增强补查。主路稳定但第二路空缺时仍按竞争者
+        // 证据独立触发。
+        let fast_settled = self
+            .discovery
+            .as_ref()
+            .is_some_and(|discovery| !discovery.kind_busy(SearchKind::PoliceFast));
         let rescue_wanted = self.channel == Channel::Police
-            && (polled.proposal.is_none()
+            && ((polled.proposal.is_none() && fast_settled)
                 || (self.locked.is_some() && self.partner.is_none() && self.runner_up.is_some()));
         if rescue_wanted && self.rescue_worth_trying(time) {
             self.request_police_rescue(samples, time);
@@ -5190,10 +5443,54 @@ impl Radio {
                 return finish(self, Heard::Hold);
             }
         }
+        // 序列这一窗说了什么：确认、续接，以及各自的第二路。`sequence_first`
+        // 会消耗掉 `sequenced`，先把要用的几份复制出来。
         let second = sequenced.second;
         let continued_second = sequenced.continued_second;
+        let seq_confirmed = sequenced.confirmed;
+        let seq_continued = sequenced.continued;
         let (winner, beat) =
             sequence_first(sequenced, single, &|track| variant_of(&self.library, track));
+        // 统一候选池（V5 E10）：所有来源的提名先汇到一处，按发生实例去重，
+        // 再由第二路裁决按预算逐个复核。候选阶段不发布任何警情事实。
+        let mut pool = CandidatePool::default();
+        // 序列这一窗的结论按配对规则进池：确认配确认、续接配续接，不能拿
+        // 另一类当这一类的第二路。
+        match beat {
+            Some(Beat::Sequence) => {
+                if let Some(candidate) = seq_confirmed {
+                    self.pool_push(&mut pool, CandidateSource::Sequence, candidate);
+                }
+                if let Some(candidate) = second {
+                    self.pool_push(&mut pool, CandidateSource::Sequence, candidate);
+                }
+            }
+            Some(Beat::Continuation) => {
+                if let Some(candidate) = seq_continued {
+                    self.pool_push(&mut pool, CandidateSource::Sequence, candidate);
+                }
+                if let Some(candidate) = continued_second {
+                    self.pool_push(&mut pool, CandidateSource::Sequence, candidate);
+                }
+            }
+            _ => {}
+        }
+        // 搜索线程的提名：普通搜索与增强补查要分开记，才能看出「没人提」和
+        // 「提了没验过」的区别。
+        let proposal_source = match polled.source {
+            Some(SearchKind::PoliceRescue) => CandidateSource::Rescue,
+            _ => CandidateSource::Fast,
+        };
+        let partner_source = match polled.partner_source {
+            Some(SearchKind::PoliceRescue) => CandidateSource::Rescue,
+            _ => CandidateSource::Fast,
+        };
+        if let Some(candidate) = polled.proposal {
+            self.pool_push(&mut pool, proposal_source, candidate);
+        }
+        if let Some(candidate) = polled.partner {
+            self.pool_push(&mut pool, partner_source, candidate);
+        }
         if let Some(seed) = winner {
             let mut main = Some(seed);
             if beat == Some(Beat::Sequence) {
@@ -5258,19 +5555,11 @@ impl Radio {
                     ));
                     self.refresh_partner(samples, time, main)?;
                 }
-                // 序列同一窗认出的第二路同样要自己过声学门，再和主路联合验证；
-                // 没有独立支撑时只发布主路，不能因为主路成立就顺手带出第二张卡。
-                let lane = partner_lane(beat, second, continued_second, main);
-                if let Some(lane) = lane {
-                    let confirmed =
-                        match self.directed(samples, time, lane, PoliceStandard::Base)? {
-                            Some(matched) => Some(matched),
-                            None => self.landmark_only(lane, time),
-                        };
-                    if let Some(partner) = confirmed.filter(|partner| partner.track != main.track) {
-                        self.check_partner_confirmed(samples, main, partner, false)?;
-                    }
-                }
+                // 第二路：统一候选池里除主路以外的提名，逐个过声学门，第一个
+                // 站得住的登记为这一窗的第二路提案。没有独立支撑时只发布主路，
+                // 不能因为主路成立就顺手带出第二张卡。
+                self.diag.candidates.main_chosen += 1;
+                self.adjudicate_second_lane(&pool, samples, time, main)?;
                 return finish(self, Heard::Found(Some(main)));
             }
         }
@@ -5288,6 +5577,9 @@ impl Radio {
                 continuation: false,
             };
             let started = std::time::Instant::now();
+            // 会话流式提名也进统一候选池：它是一条独立来源的提名，要和搜索
+            // 线程的提名一起被第二路裁决比较。
+            self.pool_push(&mut pool, CandidateSource::Stream, seed);
             let directed = match self.channel {
                 // 路人的落地门是参考峰对齐（`npc_startup_verify`）；警频才走
                 // DCT 波形库与地标复核。路人没有波形库时 `directed` 恒为 None，
@@ -5307,13 +5599,11 @@ impl Radio {
             };
             let matched = witness_verdict(directed, witness);
             if let Some(matched) = matched {
-                if self.channel == Channel::Npc {
-                    if let Some(discovery) = &self.discovery {
-                        // 普通确认落地：首句探测队列不再有存在意义。
-                        discovery.cancel(SearchKind::NpcStartup);
-                    }
-                }
+                // E08：这里只是提名确认，正式提交（analyze 的 lock 事件）才取消
+                // 首句探测队列；多视图/最终门拒绝时不能提前取消。
                 led.set(true);
+                self.diag.candidates.main_chosen += 1;
+                self.adjudicate_second_lane(&pool, samples, time, matched)?;
                 return finish(self, Heard::Found(Some(matched)));
             }
             match verification_budget(started.elapsed(), matched.is_some()) {
@@ -5346,15 +5636,12 @@ impl Radio {
             match verification_budget(started.elapsed(), directed.is_some()) {
                 Verification::Hold => return finish(self, Heard::Hold),
                 Verification::Use => {
-                    if self.channel == Channel::Npc {
-                        // 首句落地：关掉首句探测队列，别再占着 worker。
-                        // 后续由本线程用参考谱复核续跟。
-                        if let Some(discovery) = &self.discovery {
-                            discovery.cancel(SearchKind::NpcStartup);
-                        }
-                    }
-                    if let (Some(main), Some(partner)) = (directed, polled.partner) {
-                        self.check_partner(samples, time, main, partner)?;
+                    // E08：正式锁定在 analyze 的 commit 处统一取消首句探测。
+                    // 第二路不再单独走 `check_partner`：统一候选池里已经收了
+                    // 搜索线程的提名，这里统一裁决。
+                    if let Some(main) = directed {
+                        self.diag.candidates.main_chosen += 1;
+                        self.adjudicate_second_lane(&pool, samples, time, main)?;
                     }
                     return finish(self, Heard::Found(directed));
                 }
@@ -5370,6 +5657,7 @@ impl Radio {
     /// The partner is only kept when its own reference still explains the sound
     /// alongside the main line. Otherwise it is dropped that window.
     fn refresh_partner(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
+        self.expire_partner_lane(time);
         let Some(partner) = self.partner else {
             return Ok(());
         };
@@ -5388,7 +5676,7 @@ impl Radio {
             self.partner = None;
             return Ok(());
         };
-        if now.track == main.track || now.track != partner.track {
+        if self.same_occurrence(now, main) || now.track != partner.track {
             self.partner = None;
             return Ok(());
         }
@@ -5446,6 +5734,7 @@ impl Radio {
         if joint {
             self.partner = Some(now);
             if let Some(police) = &mut self.police {
+                self.diag.candidates.facts += 1;
                 police.observe(&self.library, now);
             }
         } else {
@@ -5460,6 +5749,10 @@ impl Radio {
     /// The discovery search only nominates the second recording. This runs on
     /// the thread that owns the DCT bank, so a shared prefix cannot turn into a
     /// second line.
+    ///
+    /// 生产路径已经走统一候选池（`adjudicate_second_lane`）：那里按来源去重、
+    /// 按预算复核。这个入口留给车道规则的单元测试。
+    #[cfg(test)]
     fn check_partner(
         &mut self,
         samples: &[f32],
@@ -5468,7 +5761,7 @@ impl Radio {
         seed: Match,
     ) -> Result<()> {
         if self.channel != Channel::Police
-            || main.track == seed.track
+            || self.same_occurrence(main, seed)
             || self.library.config.rate as usize != police_waveform::RATE
         {
             return Ok(());
@@ -5491,7 +5784,7 @@ impl Radio {
         partner: Match,
         residual: bool,
     ) -> Result<()> {
-        if partner.track == main.track {
+        if self.same_occurrence(main, partner) {
             return Ok(());
         }
         self.stage_lane(partner, samples, residual);
@@ -5501,6 +5794,7 @@ impl Radio {
     /// 主路确认后第二路还空着：先把上一窗后台交回的残差提名拿来，在原始 PCM 上
     /// 重新做独立声学确认；再把这一窗的残差提名交给后台。
     fn residual_partner(&mut self, samples: &[f32], time: f64, main: Match) -> Result<()> {
+        self.expire_partner_lane(time);
         if self.channel != Channel::Police
             || self.partner.is_some()
             || self.library.config.rate as usize != police_waveform::RATE
@@ -5661,10 +5955,16 @@ impl Radio {
             ));
             return Ok(());
         }
+        // 残差提名也进统一候选池：和其它来源的提名按同一套发生实例去重、按
+        // 同一套复核规则确认。
+        let mut pool = CandidatePool::default();
         for seed in seeds {
             if seed.track == main.track || variant_of(&self.library, seed.track) == main_variant {
                 self.diag.residual_rejected += 1;
                 self.diag.residual_reject_lane += 1;
+                continue;
+            }
+            if !self.pool_push(&mut pool, CandidateSource::Residual, seed) {
                 continue;
             }
             self.diag.residual_nominated += 1;
@@ -5673,6 +5973,7 @@ impl Radio {
             let Some(partner) = self.directed(samples, time, seed, PoliceStandard::Base)? else {
                 self.diag.residual_rejected += 1;
                 self.diag.residual_reject_fit += 1;
+                self.diag.candidates.verify_failed += 1;
                 continue;
             };
             if partner.track == main.track
@@ -5683,6 +5984,7 @@ impl Radio {
                 continue;
             }
             self.diag.residual_verified += 1;
+            self.diag.candidates.verified += 1;
             self.check_partner_confirmed(samples, main, partner, true)?;
             break;
         }
@@ -5783,13 +6085,9 @@ impl Radio {
         if self.channel == Channel::Npc && self.locked.is_some() {
             return Ok(heard);
         }
-        // 上游的补充扫描只在 precision 模式里存在（`multi.py:107/221`：
-        // `npc_startup = npc_probe_capable and npc_mode == 'precision'`），
-        // completion 模式根本不派任务；现场日志里 `mode completion` 却照样
-        // 每 125 ms 派一次整库扫描，白白占着 worker。
-        if self.channel == Channel::Npc && self.npc_mode != NpcMode::Precision {
-            return Ok(heard);
-        }
+        // V5 E06：Completion 的未锁定普通发现也走 NpcNormal 有界后台；首句
+        // 额外探测由 `startup_enabled()` 决定（Precision 默认开，Completion 用
+        // 独立对照开关，默认关），不再在 Completion 下每 125 ms 同步整库。
         // 路人还没锚定那一段，上游的采集窗就是 125 ms（`resources.py:199-206`），
         // 每一窗都交给发现线程做整库扫描——提交节奏也就是 125 ms，而不是常规
         // 拍之间的 0.5 s。
@@ -5797,7 +6095,7 @@ impl Radio {
         // V4：普通查询与首句探测必须是两条独立的队列。首句探测按 125 ms 的
         // **提交节拍**走（不是 125 ms 的音频窗），普通查询按 `config.interval`
         // 走；两者各有一个邮箱、各有一个限流闸，票数不互相顶。
-        let startup = self.channel == Channel::Npc && self.startup_probe;
+        let startup = self.channel == Channel::Npc && self.startup_probe && self.startup_enabled();
         let kind = self.submit_kind();
         let (minimum_interval, minimum_samples) = if startup {
             (NPC_STARTUP_SECONDS, self.library.config.warmup * rate)
@@ -5867,16 +6165,50 @@ impl Radio {
         // 提名寿命的下限：证据新鲜度与上游的 `pending_seconds` 取大的那个。
         let ttl = proposal_ttl.max(self.library.config.fresh);
         let mut polled = discovery.poll(self.poll_kind(), time, ttl, view);
+        if polled.expired {
+            // 结论回到 owner 侧时已经过期：直接丢掉，不进候选池。
+            self.diag.candidates.expired += 1;
+        }
+        // 别的视图把结论占在结果槽里，这一拍就什么也取不到：记一笔视图冲突。
+        if polled.proposal.is_none() && discovery.scheduler.has_result(self.poll_kind()) {
+            self.diag.candidates.view += 1;
+        }
         let mut diagnostics = polled.diagnostics.take();
-        // 警频：快速任务没交出提名，再看增强补查队列。rescue 的结果只当提名，
-        // 主线程收下后照样要过定向续验。
-        if polled.proposal.is_none() && self.channel == Channel::Police {
-            let rescue = discovery.poll(SearchKind::PoliceRescue, time, ttl, view);
-            if rescue.proposal.is_some() {
-                polled = rescue;
-                diagnostics = None;
-            } else if let Some(more) = rescue.diagnostics {
-                diagnostics = Some(more);
+        // 警频：每一拍都收一次 Rescue 结果，不因为 Fast 有提案就把它留在
+        // 结果槽里饿死。Fast 没提名时 Rescue 当主提名；Fast 已有提名时，
+        // Rescue 的候选只作为第二路提名，交给 owner 侧重新做声学确认。
+        if self.channel == Channel::Police {
+            let mut rescue = discovery.poll(SearchKind::PoliceRescue, time, ttl, view);
+            if rescue.expired {
+                self.diag.candidates.expired += 1;
+            }
+            if rescue.proposal.is_none() && discovery.scheduler.has_result(SearchKind::PoliceRescue)
+            {
+                self.diag.candidates.view += 1;
+            }
+            if let Some(more) = rescue.diagnostics.take() {
+                if let Some(existing) = diagnostics.as_mut() {
+                    existing.merge(&more);
+                } else {
+                    diagnostics = Some(more);
+                }
+            }
+            if rescue.proposal.is_some() || rescue.partner.is_some() {
+                if polled.proposal.is_none() {
+                    if polled.partner.is_none() {
+                        polled.partner = rescue.partner;
+                        polled.partner_source = rescue.source;
+                    }
+                    polled.proposal = rescue.proposal;
+                    polled.source = rescue.source;
+                    polled.key = rescue.key;
+                    if rescue.feed.is_some() {
+                        polled.feed = rescue.feed;
+                    }
+                } else if polled.partner.is_none() {
+                    polled.partner = rescue.partner.or(rescue.proposal);
+                    polled.partner_source = rescue.source;
+                }
             }
         }
         // 街人的首句探测和普通查询分属两条队列：这一拍先收当前该收的那条，
@@ -5888,6 +6220,17 @@ impl Radio {
                 polled.source = Some(other);
                 polled = alternative;
             }
+        }
+        // 调度器层面的损耗：结论在队列里就被作废、超预算被跳过的派发。
+        let primary = self.poll_kind();
+        for kind in [primary, SearchKind::PoliceRescue] {
+            if kind == SearchKind::PoliceRescue && self.channel != Channel::Police {
+                continue;
+            }
+            let report = discovery.scheduler.report(kind);
+            let (expired, budget) = Self::scheduler_delta(&mut self.scheduler_seen, &report, kind);
+            self.diag.candidates.expired += expired;
+            self.diag.candidates.budget += budget;
         }
         if let Some(diagnostics) = diagnostics.as_ref().or(polled.diagnostics.as_ref()) {
             self.search_diag.merge(diagnostics);
@@ -5906,10 +6249,7 @@ impl Radio {
 
     /// 首句探测结果在 owner 侧还能不能用。
     fn startup_result_usable(&self, polled: &Polled, time: f64) -> bool {
-        if self.channel != Channel::Npc
-            || self.npc_mode != NpcMode::Precision
-            || self.locked.is_some()
-        {
+        if self.channel != Channel::Npc || !self.startup_enabled() || self.locked.is_some() {
             return false;
         }
         let Some(key) = polled.key else {
@@ -5947,8 +6287,11 @@ impl Radio {
         if self.view_probe >= discovery.scheduler.effective_views() {
             return;
         }
+        if self.police_rescue_window == Some(self.window_id) {
+            return;
+        }
         if let Some(last) = self.police_rescue_at {
-            if time - last < SearchKind::PoliceRescue.min_interval() {
+            if time <= last || time - last < SearchKind::PoliceRescue.min_interval() {
                 return;
             }
         }
@@ -5964,6 +6307,27 @@ impl Radio {
             0.0,
         ) {
             self.police_rescue_at = Some(time);
+            self.police_rescue_window = Some(self.window_id);
+        }
+    }
+
+    /// 是否启用首句额外探测。Precision 保持原策略；Completion 由独立对照
+    /// 开关控制，默认关闭，禁止静默切换模式语义。
+    fn startup_enabled(&self) -> bool {
+        self.channel == Channel::Npc
+            && (self.npc_mode == NpcMode::Precision || self.completion_startup)
+    }
+
+    /// V5 E06：Completion 对照用开关。
+    pub fn set_completion_startup(&mut self, enabled: bool) {
+        if self.completion_startup == enabled {
+            return;
+        }
+        self.completion_startup = enabled;
+        if !enabled {
+            if let Some(discovery) = &self.discovery {
+                discovery.cancel(SearchKind::NpcStartup);
+            }
         }
     }
 
@@ -5980,7 +6344,7 @@ impl Radio {
         match self.channel {
             Channel::Police => SearchKind::PoliceFast,
             _ => {
-                if self.startup_probe {
+                if self.startup_probe && self.startup_enabled() {
                     SearchKind::NpcStartup
                 } else {
                     SearchKind::NpcNormal
@@ -6633,6 +6997,10 @@ impl Radio {
         {
             return Ok(found);
         }
+        if self.budget_exceeded() {
+            self.budget_limited = true;
+            return Ok(None);
+        }
         let rescue = self.probe_pass(
             samples,
             samples,
@@ -6662,8 +7030,48 @@ impl Radio {
         Ok(found)
     }
 
+    /// 这一窗的输入（采样率）是否适合提取带通查询。与“能不能做 DCT 波形
+    /// 确认”分开：后台发现线程没有波形库，但带通提取本身不需要它。
+    fn can_extract_bandpass(&self) -> bool {
+        self.library.config.rate as usize == police_waveform::RATE
+    }
+
+    /// 当前实例是否持有警频波形库（可做最终确认）。owner 线程有，后台没有。
+    fn can_confirm_waveform(&self) -> bool {
+        self.can_extract_bandpass()
+            && self
+                .police
+                .as_ref()
+                .is_some_and(|police| police.bank.is_some())
+    }
+
     /// 警频增强补查：带通、额外相位加增强抽取、高密度，三遍依次走，
     /// 谁先命中谁交提名。这里的结果只当提名用，序列不在这里喂。
+    /// 救援候选的竞争裁决：每个竞争者按它**自己**的偏移从同一段 PCM 复核，
+    /// 不能拿救援候选的位置去套。任何一个竞争者在自己的位置上通过参考复核，
+    /// 救援候选就不成立。
+    fn npc_competitor_accepted(
+        &mut self,
+        samples: &[f32],
+        rescue_track: i64,
+        decoys: &[(i64, f64)],
+    ) -> bool {
+        for &(other, other_position) in decoys {
+            if other == rescue_track
+                || variant_of(&self.library, other) == variant_of(&self.library, rescue_track)
+            {
+                continue;
+            }
+            if self
+                .npc_reference_check(samples, other, other_position)
+                .accepted()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn discover_rescue(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let waveform = OnceCell::new();
@@ -6672,19 +7080,27 @@ impl Radio {
         } else {
             &SPEECH_PHASES
         };
-        let can_verify = config.rate as usize == police_waveform::RATE
-            && self
-                .police
-                .as_ref()
-                .is_some_and(|police| police.bank.is_some());
-        if can_verify {
+        // E05：带通提名只要求采样率/滤波适用；波形确认仍由 owner 的 bank
+        // 决定。后台 open_searcher 没有 bank，旧条件让带通分支永远不可达。
+        let can_bandpass = self.can_extract_bandpass();
+        let can_confirm = self.can_confirm_waveform();
+        if self.budget_exceeded() {
+            self.budget_limited = true;
+            return Ok(None);
+        }
+        if can_bandpass {
+            #[cfg(test)]
+            {
+                self.rescue_bandpass_runs += 1;
+            }
             let speech = police_waveform::bandpass(samples);
+            let voice_only = can_confirm;
             if let Some(found) = self.probe_pass(
                 &speech,
                 samples,
                 &waveform,
                 time,
-                true,
+                voice_only,
                 shifts,
                 None,
                 config.density,
@@ -6693,6 +7109,10 @@ impl Radio {
             )? {
                 return Ok(Some(found));
             }
+        }
+        if self.budget_exceeded() {
+            self.budget_limited = true;
+            return Ok(None);
         }
         if !self.trim {
             let extra = [HOP / 4, HOP * 3 / 4];
@@ -6710,6 +7130,10 @@ impl Radio {
             )? {
                 return Ok(Some(found));
             }
+        }
+        if self.budget_exceeded() {
+            self.budget_limited = true;
+            return Ok(None);
         }
         let rescue = self.probe_pass(
             samples,
@@ -6821,7 +7245,11 @@ impl Radio {
         let main_id = self.library.tracks.get(&main.track)?.id.clone();
         let mut tally: HashMap<(i64, i64), usize> = HashMap::new();
         let mut postings = Vec::new();
-        for (frame, hash) in hashes {
+        for (index, (frame, hash)) in hashes.into_iter().enumerate() {
+            if index % 64 == 0 && self.budget_exceeded() {
+                self.budget_limited = true;
+                return None;
+            }
             postings.clear();
             if self.library.postings(hash, &mut postings).is_err() {
                 continue;
@@ -7054,8 +7482,12 @@ impl Radio {
         };
         let mut counts = HashMap::new();
         let mut arrivals = Vec::new();
-        if let Some(feed) = feed.filter(|feed| time - feed.time <= POLICE_SEQUENCE_ARRIVAL_TTL) {
+        // V5 E10：同一逻辑窗口的重复 feed 只 step 一次，旧窗口 feed 不倒退序列。
+        if let Some(feed) =
+            feed.filter(|feed| sequence_feed_admissible(self.last_sequence_feed, feed.time, time))
+        {
             if !feed.props.is_empty() {
+                self.last_sequence_feed = Some(feed.time);
                 counts.extend(feed.counts);
                 arrivals.push(Arrival {
                     stamp: feed.time,
@@ -7756,26 +8188,7 @@ impl Radio {
                         }
                         continue;
                     }
-                    let mut decoy = false;
-                    // 竞争者是按它**自己**的偏移从同一段 PCM 里长出来的，复核也
-                    // 必须放回它自己的位置：拿救援候选的位置去套另一个录音，
-                    // 等于要求两条不相干的音乐在同一秒都对齐，错位竞争者会被放过。
-                    for &(other, other_position) in &npc_decoys {
-                        if other == rescue.track
-                            || variant_of(&self.library, other)
-                                == variant_of(&self.library, rescue.track)
-                        {
-                            continue;
-                        }
-                        if self
-                            .npc_reference_check(waveform_samples, other, other_position)
-                            .accepted()
-                        {
-                            decoy = true;
-                            break;
-                        }
-                    }
-                    if decoy {
+                    if self.npc_competitor_accepted(waveform_samples, rescue.track, &npc_decoys) {
                         self.diag.npc_rescue_decoy += 1;
                         continue;
                     }
@@ -8496,7 +8909,9 @@ impl Radio {
 
     fn reset(&mut self) {
         self.startup_probe = false;
+        self.last_sequence_feed = None;
         self.police_rescue_at = None;
+        self.police_rescue_window = None;
         self.npc_challenge_at = None;
         self.npc_challenge_window = None;
         self.npc_displaying = false;
@@ -8812,33 +9227,8 @@ mod tests {
                 .expect("the police channel searches on its own thread");
             let view = ViewId(radio.view_probe as u16);
             let key = WindowKey::new(0, 1, 9.0, 10.0, 11025, 0);
-            let generation = discovery.mailbox.lock().generation;
-            discovery.mailbox.publish(Published {
-                generation,
-                time: 10.0,
-                matched: None,
-                partner: None,
-                diagnostics: WindowDiagnostics::default(),
-                feed: WindowFeed {
-                    time: 10.0,
-                    winlen: 2756,
-                    props: vec![Proposal {
-                        rid: 3,
-                        public: "POL3".into(),
-                        position: 1.25,
-                        count: 7,
-                        view: 0,
-                        hits: vec![(200, 12)],
-                    }],
-                    counts: vec![(200, 2)],
-                },
-                micros: 0,
-                key,
-                kind: SearchKind::PoliceFast,
-                view,
-            });
-            // 结论要经过调度器的结果槽，主线程才收得到这一窗。
-            discovery.scheduler.publish(SearchResult {
+            let _ = discovery.mailbox.lock().generation;
+            discovery.scheduler.publish_test(SearchResult {
                 key,
                 kind: SearchKind::PoliceFast,
                 proposals: Vec::new(),
@@ -8846,6 +9236,32 @@ mod tests {
                 finished_at: 0.0,
                 skipped: None,
                 diagnostics: String::new(),
+                serial: 0,
+                generation: 0,
+                payload: Some(Arc::new(Published {
+                    generation: 0,
+                    time: 10.0,
+                    matched: None,
+                    partner: None,
+                    diagnostics: WindowDiagnostics::default(),
+                    feed: WindowFeed {
+                        time: 10.0,
+                        winlen: 2756,
+                        props: vec![Proposal {
+                            rid: 3,
+                            public: "POL3".into(),
+                            position: 1.25,
+                            count: 7,
+                            view: 0,
+                            hits: vec![(200, 12)],
+                        }],
+                        counts: vec![(200, 2)],
+                    },
+                    micros: 0,
+                    key,
+                    kind: SearchKind::PoliceFast,
+                    view,
+                })),
             });
         }
         let samples = vec![0.0f32; 11025];
@@ -9051,6 +9467,10 @@ mod tests {
             enqueued_at: 0.0,
             deadline: 1_000_000.0,
             config_version: 1,
+            min_interval: 0.0,
+            generation: 0,
+            serial: 0,
+            payload: None,
         }
     }
 
@@ -9061,6 +9481,7 @@ mod tests {
             clock: Arc::new(SystemClock::new()),
             thread: None,
             rescue_thread: None,
+            startup_thread: None,
         }
     }
 
@@ -9084,12 +9505,11 @@ mod tests {
         }
     }
 
-    /// 模拟搜索线程跑完一窗：富载荷进 Mailbox，回执进 Scheduler。
+    /// 模拟搜索线程跑完一窗：结果（含 Published 载荷）一次进调度器结果槽。
     fn deliver(discovery: &Discovery, published: Published) {
         let key = published.key;
         let kind = published.kind;
-        discovery.mailbox.publish(published);
-        discovery.scheduler.publish(SearchResult {
+        discovery.scheduler.publish_test(SearchResult {
             key,
             kind,
             proposals: Vec::new(),
@@ -9097,6 +9517,9 @@ mod tests {
             finished_at: 0.0,
             skipped: None,
             diagnostics: String::new(),
+            serial: 0,
+            generation: 0,
+            payload: Some(Arc::new(published)),
         });
     }
 
@@ -9121,19 +9544,33 @@ mod tests {
         let job = discovery.scheduler.take_next(0.0).expect("latest window");
         assert_eq!(job.key, latest);
         assert!(discovery.scheduler.take_next(0.0).is_none());
-        // 旧世代的结论在 reset 之后被丢掉，并记一次 stale。
-        let generation = discovery.mailbox.lock().generation;
-        discovery.mailbox.reset();
-        discovery
-            .mailbox
-            .publish(published(generation, 10.5, None, None));
-        assert_eq!(discovery.mailbox.stats(), (0, 0, 1));
+        // 在途任务被 reset 取消后仍占着物理容量，直到它真正回交。
+        discovery.scheduler.reset_epoch(1);
+        assert!(discovery.scheduler.take_next(0.0).is_none());
+        discovery.scheduler.publish(SearchResult {
+            key: latest,
+            kind: SearchKind::PoliceFast,
+            proposals: Vec::new(),
+            started_at: 0.0,
+            finished_at: 0.0,
+            skipped: None,
+            diagnostics: String::new(),
+            serial: job.serial,
+            generation: job.generation,
+            payload: Some(Arc::new(published(
+                discovery.mailbox.lock().generation,
+                10.5,
+                None,
+                None,
+            ))),
+        });
+        let report = discovery.scheduler.report(SearchKind::PoliceFast);
+        assert_eq!(report.cancelled_inflight, 1);
         assert!(discovery
-            .mailbox
-            .take_result(SearchKind::PoliceFast, 1)
+            .scheduler
+            .poll(SearchKind::PoliceFast, 10.5)
             .is_none());
         // reset 同时推进采集段 epoch：旧 epoch 的任务进不来，新 epoch 的可以。
-        discovery.scheduler.reset_epoch(1);
         assert_eq!(
             discovery
                 .scheduler
@@ -9344,7 +9781,7 @@ mod tests {
         assert_eq!(report.published, 2);
         assert_eq!(report.superseded, 1);
         assert_eq!(
-            discovery.mailbox.lock().kinds[SearchKind::PoliceFast as usize].searched,
+            discovery.scheduler.report(SearchKind::PoliceFast).published,
             2
         );
         // 结果槽里留下的是最新一窗，主线程取得到它。
@@ -9412,13 +9849,13 @@ mod tests {
         // 窗口比一次整库搜索来得快时，每窗都提交只会不断替换待处理作业、
         // 让搜索一次都跑不起来（上游 DiscoveryWorker 的 minimum_interval）。
         // 另外不足 warmup 的短窗本来就搜不出东西。
-        let mailbox = Mailbox::new();
+        let discovery = discovery_for_tests();
         let submit = |window: u64, end: f64, samples: Vec<f32>, interval: f64, minimum: f64| {
-            mailbox.submit_scoped(
+            discovery.submit_scoped(
                 SearchKind::NpcNormal,
                 ViewId::PRIMARY,
                 window_key(window, end - 1.0, end),
-                Arc::new(samples),
+                samples,
                 end,
                 interval,
                 minimum,
@@ -9429,26 +9866,28 @@ mod tests {
         assert!(submit(1, 10.0, vec![0.0; 100], 0.5, 0.0));
         // 间隔 0.3s：被节流，不替换。
         assert!(!submit(2, 10.3, vec![0.0; 100], 0.5, 0.0));
-        // 间隔 0.6s：放行。
+        // 间隔 0.6s：放行（同窗 replacement 发生在新的待办上）。
         assert!(submit(2, 10.6, vec![0.0; 100], 0.5, 0.0));
         // 同一窗口还在队列里时又来一窗：记一次 replaced。
-        assert!(submit(2, 11.6, vec![0.0; 100], 0.5, 0.0));
+        assert!(submit(2, 11.2, vec![0.0; 100], 0.5, 0.0));
         // 样本数低于最低样本数：直接拒绝。
         assert!(!submit(3, 12.0, vec![0.0; 10], 0.0, 200.0));
         // 空样本永远不该进队列（否则会占住 job 让整库搜索跑空）。
         assert!(!submit(4, 20.0, Vec::new(), 0.0, 0.0));
-        assert_eq!(mailbox.stats(), (3, 1, 0));
+        let report = discovery.scheduler.report(SearchKind::NpcNormal);
+        assert_eq!(report.submitted, 3);
+        assert_eq!(report.replaced, 2);
+        assert!(report.pending);
     }
 
     #[test]
     fn kinds_keep_independent_queues_and_throttles() {
-        let mailbox = Mailbox::new();
-        let samples = Arc::new(vec![0.0; 100]);
-        assert!(mailbox.submit_scoped(
+        let discovery = discovery_for_tests();
+        assert!(discovery.submit_scoped(
             SearchKind::NpcNormal,
             ViewId::PRIMARY,
             window_key(1, 9.0, 10.0),
-            Arc::clone(&samples),
+            vec![0.0; 100],
             10.0,
             0.5,
             0.0,
@@ -9456,11 +9895,11 @@ mod tests {
             None,
         ));
         // 同一种类：被上一拍的提交节流。
-        assert!(!mailbox.submit_scoped(
+        assert!(!discovery.submit_scoped(
             SearchKind::NpcNormal,
             ViewId::PRIMARY,
             window_key(2, 9.1, 10.1),
-            Arc::clone(&samples),
+            vec![0.0; 100],
             10.1,
             0.5,
             0.0,
@@ -9468,18 +9907,22 @@ mod tests {
             None,
         ));
         // 另一种类：各走各的队列，不被上一类的节流挡住。
-        assert!(mailbox.submit_scoped(
+        assert!(discovery.submit_scoped(
             SearchKind::NpcStartup,
             ViewId::PRIMARY,
             window_key(2, 9.1, 10.1),
-            samples,
+            vec![0.0; 100],
             10.1,
             0.5,
             0.0,
             None,
             None,
         ));
-        assert!(mailbox.take_job(SearchKind::NpcStartup, 2).is_some());
+        let taken = discovery
+            .scheduler
+            .take_next_where(0.0, |kind| kind == SearchKind::NpcStartup)
+            .expect("the other kind is queued independently");
+        assert_eq!(taken.kind, SearchKind::NpcStartup);
     }
 
     #[test]
@@ -9587,12 +10030,16 @@ mod tests {
                 view: ViewId(1),
             },
         );
+        // E04：别的视图的结论不能被当前视图破坏性取走，而是留在槽里等
+        // 对应视图来取。
         let polled = discovery.poll(SearchKind::PoliceFast, 10.0, 0.75, ViewId::PRIMARY);
+        assert!(polled.diagnostics.is_none(), "主视图不消费别的视图的结论");
+        assert_eq!(discovery.mailbox.lock().view_conflicts, 0);
+        let right = discovery.poll(SearchKind::PoliceFast, 10.0, 0.75, ViewId(1));
         assert!(
-            polled.diagnostics.is_none(),
-            "别的视图的结论不能和当前视图混在一起"
+            right.diagnostics.is_some(),
+            "右视图按自己的视图身份取回结论"
         );
-        assert_eq!(discovery.mailbox.lock().view_conflicts, 1);
     }
 
     #[test]
@@ -10491,7 +10938,7 @@ impl Stream {
     /// 还没锁定时，第 0 拍是正常查询，后面每 125 毫秒一拍，直到凑满正常间隔再回到第 0 拍。
     /// 已经锁定，或者根本不是路人频道，就没有额外探测。
     fn note_startup_tick(&mut self) -> bool {
-        if self.npc_startup == 0 || self.radio.locked.is_some() {
+        if self.npc_startup == 0 || self.radio.locked.is_some() || !self.radio.startup_enabled() {
             self.regular_queries = 0;
             return false;
         }
@@ -10538,7 +10985,19 @@ impl Stream {
     /// `views[0]` is the downmixed mid; `views[1..]` are the raw channels. Every
     /// channel is queried separately (upstream keeps the native layout and asks
     /// each view); the caller may pass only mid when it has no channel split.
+    /// 离线/未知来源不提供掩码时按 Unknown 处理，不伪造布局。
     pub fn push_views(&mut self, views: &[&[f32]], end: f64) -> Result<()> {
+        self.push_views_layout(views, end, None)
+    }
+
+    /// 带真实采集布局的推包入口：`channel_mask` 来自端点原生混音格式。
+    /// 采集率、视图数、声道掩码或混音策略版本任一变化都开启新声学段。
+    pub fn push_views_layout(
+        &mut self,
+        views: &[&[f32]],
+        end: f64,
+        channel_mask: Option<u32>,
+    ) -> Result<()> {
         let Some(first) = views.first() else {
             return Ok(());
         };
@@ -10553,14 +11012,13 @@ impl Stream {
             self.radio.diag.view_missing += 1;
         }
         // 采集率或视图布局变了：旧段的声学状态（含在途发现结果）全部作废。
-        let format = CaptureFormat {
-            rate: self.rate,
-            views: views.len(),
-        };
+        let format = CaptureFormat::new(self.rate, views.len(), channel_mask);
         if self.format.is_some_and(|old| old != format) {
             self.reset_acoustic_segment();
         }
         self.format = Some(format);
+        // 布局身份随实际格式更新；首包就绑定，后续窗口 key 都带真实布局。
+        self.radio.layout_id = format.layout_id(self.radio.channel);
         if self.views.len() != views.len() {
             self.views.resize_with(views.len(), VecDeque::new);
         }
@@ -11220,6 +11678,7 @@ mod npc_startup {
             Channel, Match, NpcMode, Polled, Published, Radio, SearchKind, SearchResult, ViewId,
             WindowDiagnostics, WindowFeed, WindowKey,
         };
+        use std::sync::Arc;
 
         let mut radio = seeded_radio("startup-guard", Channel::Npc);
         radio.npc_mode = NpcMode::Precision;
@@ -11240,7 +11699,7 @@ mod npc_startup {
         let publish = |radio: &Radio, key: WindowKey| {
             let discovery = radio.discovery.as_ref().expect("npc worker");
             let generation = discovery.mailbox.lock().generation;
-            discovery.scheduler.publish(SearchResult {
+            discovery.scheduler.publish_test(SearchResult {
                 key,
                 kind: SearchKind::NpcStartup,
                 proposals: Vec::new(),
@@ -11248,18 +11707,20 @@ mod npc_startup {
                 finished_at: 1.0,
                 skipped: None,
                 diagnostics: String::new(),
-            });
-            discovery.mailbox.publish(Published {
-                generation,
-                time: key.capture_end,
-                matched: Some(seed),
-                partner: None,
-                diagnostics: WindowDiagnostics::default(),
-                feed: WindowFeed::default(),
-                micros: 1_000,
-                key,
-                kind: SearchKind::NpcStartup,
-                view,
+                serial: 0,
+                generation: 0,
+                payload: Some(Arc::new(Published {
+                    generation,
+                    time: key.capture_end,
+                    matched: Some(seed),
+                    partner: None,
+                    diagnostics: WindowDiagnostics::default(),
+                    feed: WindowFeed::default(),
+                    micros: 1_000,
+                    key,
+                    kind: SearchKind::NpcStartup,
+                    view,
+                })),
             });
         };
 
@@ -12492,5 +12953,958 @@ mod session_evidence {
         evidence.clear();
         assert!(evidence.is_empty());
         assert!(evidence.insert((0, 11)), "跨段清空后重新准入");
+    }
+}
+
+#[cfg(test)]
+mod v5_radio_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn seeded(tag: &str, channel: Channel) -> (std::path::PathBuf, Radio) {
+        let dir = std::env::temp_dir().join(format!("hearclear-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, channel, 2, 3.0).expect("fixture");
+        let radio = Radio::open_channel(&dir, "zh-Hans", channel).expect("opens");
+        (dir, radio)
+    }
+
+    fn key(id: u64, end: f64) -> WindowKey {
+        WindowKey::new(0, id, end - 1.0, end, 11025, 0)
+    }
+
+    fn discovery_for_tests() -> Discovery {
+        Discovery {
+            mailbox: Arc::new(Mailbox::new()),
+            scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
+            clock: Arc::new(SystemClock::new()),
+            thread: None,
+            rescue_thread: None,
+            startup_thread: None,
+        }
+    }
+
+    fn published(view: ViewId, time: f64, track: i64) -> Published {
+        Published {
+            generation: 0,
+            time,
+            matched: Some(Match {
+                track,
+                position: 1.0,
+                observed_at: time,
+                waveform: true,
+                alternate: false,
+                continuation: false,
+            }),
+            partner: None,
+            diagnostics: WindowDiagnostics::default(),
+            feed: WindowFeed::default(),
+            micros: 0,
+            key: key(1, time),
+            kind: SearchKind::PoliceFast,
+            view,
+        }
+    }
+
+    fn deliver(discovery: &Discovery, published: Published) {
+        let key = published.key;
+        let kind = published.kind;
+        discovery.scheduler.publish_test(SearchResult {
+            key,
+            kind,
+            proposals: Vec::new(),
+            started_at: 0.0,
+            finished_at: 0.0,
+            skipped: None,
+            diagnostics: String::new(),
+            serial: 0,
+            generation: 0,
+            payload: Some(Arc::new(published)),
+        });
+    }
+
+    /// V5 T11：后台结果路由回它原本的视图；别的视图轮询时既不消费也不破坏它。
+    #[test]
+    fn t11_results_route_to_the_view_that_produced_them() {
+        let discovery = discovery_for_tests();
+        deliver(&discovery, published(ViewId(1), 10.0, 42));
+
+        let wrong = discovery.poll(SearchKind::PoliceFast, 10.1, 0.75, ViewId(0));
+        assert!(wrong.proposal.is_none(), "别的视图不能拿到不属于它的结果");
+        assert_eq!(
+            discovery.scheduler.report(SearchKind::PoliceFast).consumed,
+            0,
+            "错的视图轮询不能消费结果"
+        );
+        assert_eq!(
+            discovery.scheduler.report(SearchKind::PoliceFast).published,
+            1
+        );
+
+        let right = discovery.poll(SearchKind::PoliceFast, 10.1, 0.75, ViewId(1));
+        assert_eq!(right.proposal.map(|m| m.track), Some(42));
+        assert_eq!(right.source, Some(SearchKind::PoliceFast));
+        assert_eq!(right.key.map(|k| k.window_id), Some(1));
+        assert_eq!(
+            discovery.scheduler.report(SearchKind::PoliceFast).consumed,
+            1
+        );
+
+        let again = discovery.poll(SearchKind::PoliceFast, 10.1, 0.75, ViewId(1));
+        assert!(again.proposal.is_none(), "同一份结果只能被消费一次");
+    }
+
+    /// V5 C01：采样率/视图数不变、只有声道掩码变化时，也必须切开声学段并换布局身份。
+    #[test]
+    fn c01_mask_change_with_same_view_count_resets_the_segment() {
+        let (dir, radio) = seeded("v5-c01-layout", Channel::Music);
+        let mut stream = radio.stream(48_000).expect("stream");
+        let chunk = vec![0.01f32; 4_800];
+        let views = [&chunk[..], &chunk[..], &chunk[..]];
+        stream
+            .push_views_layout(&views, 0.1, Some(0x3))
+            .expect("push");
+        let format = stream.format.expect("format bound");
+        assert_eq!(format.views, 3);
+        assert_eq!(format.channel_mask, Some(0x3));
+        let epoch = stream.radio.acoustic_epoch;
+        let layout = stream.radio.layout_id;
+
+        // 同一布局继续推：不切段，布局身份稳定。
+        stream
+            .push_views_layout(&views, 0.2, Some(0x3))
+            .expect("push");
+        assert_eq!(stream.radio.acoustic_epoch, epoch);
+        assert_eq!(stream.radio.layout_id, layout);
+
+        // 3 路不变，只有掩码变了：必须切新段。
+        stream
+            .push_views_layout(&views, 0.3, Some(0x7))
+            .expect("push");
+        assert_eq!(
+            stream.radio.acoustic_epoch,
+            epoch.wrapping_add(1),
+            "掩码变化必须开启新声学段"
+        );
+        assert_ne!(
+            stream.radio.layout_id, layout,
+            "布局身份必须包含真实声道掩码"
+        );
+        assert_eq!(stream.format.unwrap().channel_mask, Some(0x7));
+
+        // 0 掩码按未知处理，不能和显式掩码混为一谈。
+        stream
+            .push_views_layout(&views, 0.4, Some(0))
+            .expect("push");
+        assert_eq!(stream.format.unwrap().channel_mask, None);
+        assert_eq!(stream.radio.acoustic_epoch, epoch.wrapping_add(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 E09/T20：rescue 同窗只派一次；Fast 未决时 kind_busy 必须为真。
+    #[test]
+    fn t20_rescue_is_bounded_per_window_and_fast_busy_is_visible() {
+        let (dir, mut radio) = seeded("v5-t20-rescue", Channel::Police);
+        radio.discovery = Some(discovery_for_tests());
+        radio.window_id = 1;
+        let samples = vec![0.0f32; 11025];
+
+        radio.request_police_rescue(&samples, 10.0);
+        let discovery = radio.discovery.as_ref().unwrap();
+        assert_eq!(discovery.submitted_of(SearchKind::PoliceRescue), 1);
+        // 同一窗口就算过了时间也不能重复派。
+        radio.window_id = 1;
+        radio.request_police_rescue(&samples, 11.0);
+        assert_eq!(
+            radio
+                .discovery
+                .as_ref()
+                .unwrap()
+                .submitted_of(SearchKind::PoliceRescue),
+            1
+        );
+        // 新窗口、时间也前进：可以再派一次。
+        radio.window_id = 2;
+        radio.request_police_rescue(&samples, 11.0);
+        assert_eq!(
+            radio
+                .discovery
+                .as_ref()
+                .unwrap()
+                .submitted_of(SearchKind::PoliceRescue),
+            2
+        );
+
+        // Fast 在途或待办时 busy=true；完成后才允许视为已结算。
+        let discovery = radio.discovery.as_ref().unwrap();
+        assert!(!discovery.kind_busy(SearchKind::PoliceFast));
+        assert!(discovery.submit(
+            SearchKind::PoliceFast,
+            ViewId(0),
+            radio.window_key(12.0, samples.len()),
+            samples.clone(),
+            12.0,
+            0.5,
+            0.0,
+        ));
+        assert!(discovery.kind_busy(SearchKind::PoliceFast));
+        let taken = discovery
+            .scheduler
+            .take_next_where(SystemClock::new().now(), |kind| {
+                kind == SearchKind::PoliceFast
+            })
+            .expect("task starts");
+        assert!(
+            discovery.kind_busy(SearchKind::PoliceFast),
+            "真实在途期间不能当成已完成无候选"
+        );
+        discovery.scheduler.abandon(
+            SearchKind::PoliceFast,
+            taken.key,
+            taken.serial,
+            taken.generation,
+        );
+        assert!(!discovery.kind_busy(SearchKind::PoliceFast));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 E05/T21：后台 open_searcher 没有波形库，带通提取分支仍必须可达；
+    /// 波形确认能力则必须保持缺失（由 owner 负责）。
+    #[test]
+    fn t21_background_rescue_reaches_bandpass_without_waveform_bank() {
+        let (dir, _owner) = seeded("v5-t21-bandpass", Channel::Police);
+        let mut searcher =
+            Radio::open_searcher(&dir, "zh-Hans", Channel::Police).expect("searcher opens");
+        assert!(searcher.police.is_none(), "后台搜索实例不加载波形库");
+        assert!(searcher.can_extract_bandpass());
+        assert!(!searcher.can_confirm_waveform());
+        searcher.search_kind = SearchKind::PoliceRescue;
+        let samples = vec![0.0f32; 11025];
+        let _ = searcher
+            .discover_rescue(&samples, 1.0)
+            .expect("rescue runs");
+        assert_eq!(
+            searcher.rescue_bandpass_runs, 1,
+            "没有 bank 时带通提名分支也必须真的被执行"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 E06/E08：Completion 默认不同步跑首句探测，走 NpcNormal 有界后台；
+    /// 独立对照开关可打开 startup，关闭时取消尚未执行的 Startup 任务。
+    #[test]
+    fn t13_completion_routes_to_npc_normal_and_optional_startup_cancels() {
+        let (dir, mut radio) = seeded("v5-t13-completion", Channel::Npc);
+        radio.npc_mode = NpcMode::Completion;
+        radio.discovery = Some(discovery_for_tests());
+        assert!(!radio.startup_enabled(), "Completion 的 Startup 默认关闭");
+        assert_eq!(radio.submit_kind(), SearchKind::NpcNormal);
+
+        radio.npc_mode = NpcMode::Precision;
+        assert!(radio.startup_enabled(), "Precision 保持原策略");
+        radio.npc_mode = NpcMode::Completion;
+
+        radio.set_completion_startup(true);
+        assert!(radio.startup_enabled());
+        radio.startup_probe = true;
+        assert_eq!(radio.submit_kind(), SearchKind::NpcStartup);
+
+        let discovery = radio.discovery.as_ref().unwrap();
+        assert!(discovery.submit(
+            SearchKind::NpcStartup,
+            ViewId(0),
+            radio.window_key(2.0, 11025),
+            vec![0.0f32; 11025],
+            2.0,
+            NPC_STARTUP_SECONDS,
+            0.0,
+        ));
+        assert!(discovery.scheduler.report(SearchKind::NpcStartup).pending);
+
+        radio.set_completion_startup(false);
+        assert!(!radio.startup_enabled());
+        assert_eq!(radio.submit_kind(), SearchKind::NpcNormal);
+        let report = radio
+            .discovery
+            .as_ref()
+            .unwrap()
+            .scheduler
+            .report(SearchKind::NpcStartup);
+        assert!(!report.pending, "关闭 Startup 必须撤掉待办");
+        assert_eq!(report.cancelled_pending, 1);
+
+        // 未锁定的 Completion 普通拍走发现线程的 NpcNormal，而不是同步整库。
+        radio.startup_probe = false;
+        let startup_before = radio
+            .discovery
+            .as_ref()
+            .unwrap()
+            .submitted_of(SearchKind::NpcStartup);
+        let samples = vec![0.0f32; 11025 * 2];
+        let _ = radio.probe_channel(&samples, 3.0, true).expect("probe");
+        let discovery = radio.discovery.as_ref().unwrap();
+        assert_eq!(discovery.submitted_of(SearchKind::NpcNormal), 1);
+        assert_eq!(
+            discovery.submitted_of(SearchKind::NpcStartup),
+            startup_before
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 E07：NPC Normal 与 Startup 拥有独立 worker 线程；警频保持 Fast/Rescue 分线程。
+    #[test]
+    fn e07_npc_normal_and_startup_have_separate_workers() {
+        let (dir, npc) = seeded("v5-e07-topology", Channel::Npc);
+        let discovery = npc.discovery.as_ref().expect("npc discovery");
+        assert!(discovery.thread.is_some());
+        assert!(
+            discovery.startup_thread.is_some(),
+            "Startup must run on its own worker"
+        );
+        assert!(discovery.rescue_thread.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, police) = seeded("v5-e07-police", Channel::Police);
+        let discovery = police.discovery.as_ref().expect("police discovery");
+        assert!(discovery.rescue_thread.is_some());
+        assert!(discovery.startup_thread.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 T16：初步确认失败不取消 Startup；只有正式 commit 事件才取消一次。
+    #[test]
+    fn t16_preliminary_rejection_keeps_startup_and_commit_cancels_once() {
+        let (dir, mut radio) = seeded("v5-t16-startup", Channel::Npc);
+        radio.npc_mode = NpcMode::Precision;
+        radio.startup_probe = true;
+        radio.discovery = Some(discovery_for_tests());
+        let rate = radio.library.config.rate;
+        let key = radio.window_key(1.0, rate as usize);
+        let samples = vec![0.0f32; rate as usize];
+        let discovery = radio.discovery.as_ref().unwrap();
+        assert!(discovery.submit(
+            SearchKind::NpcStartup,
+            ViewId(0),
+            key,
+            samples.clone(),
+            1.0,
+            NPC_STARTUP_SECONDS,
+            0.0,
+        ));
+        let seed = Match {
+            track: 0,
+            position: 0.5,
+            observed_at: 1.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        discovery.scheduler.publish_test(SearchResult {
+            key,
+            kind: SearchKind::NpcStartup,
+            proposals: Vec::new(),
+            started_at: 0.9,
+            finished_at: 1.0,
+            skipped: None,
+            diagnostics: String::new(),
+            serial: 0,
+            generation: 0,
+            payload: Some(Arc::new(Published {
+                generation: 0,
+                time: 1.0,
+                matched: Some(seed),
+                partner: None,
+                diagnostics: WindowDiagnostics::default(),
+                feed: WindowFeed::default(),
+                micros: 1_000,
+                key,
+                kind: SearchKind::NpcStartup,
+                view: ViewId(0),
+            })),
+        });
+        // 这一拍样本全是静音/噪声，npc_confirm 必然拒绝；初步拒绝不得取消队列。
+        let noise: Vec<f32> = (0..samples.len())
+            .map(|i| if i % 7 == 0 { 0.4 } else { -0.4 })
+            .collect();
+        let _ = radio.probe_with_discovery(&noise, 1.2, false);
+        let report = radio
+            .discovery
+            .as_ref()
+            .unwrap()
+            .scheduler
+            .report(SearchKind::NpcStartup);
+        assert_eq!(report.cancelled_pending, 0, "初步确认失败不能取消 Startup");
+        assert!(report.pending, "待办 Startup 必须保留");
+
+        // 正式 commit 事件对应的 cancel 只计一次。
+        let discovery = radio.discovery.as_ref().unwrap();
+        discovery.cancel(SearchKind::NpcStartup);
+        let once = discovery.scheduler.report(SearchKind::NpcStartup);
+        assert_eq!(once.cancelled_pending, 1);
+        assert!(!once.pending);
+        discovery.cancel(SearchKind::NpcStartup);
+        assert_eq!(
+            discovery
+                .scheduler
+                .report(SearchKind::NpcStartup)
+                .cancelled_pending,
+            1,
+            "已锚定后重复取消不能再计一次"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 T17：普通路先锁定 A 后，迟到的旧 Startup B 不能倒退或覆盖当前锚点。
+    #[test]
+    fn t17_late_startup_result_cannot_overwrite_locked_ordinary_match() {
+        let (dir, mut radio) = seeded("v5-t17-late", Channel::Npc);
+        radio.npc_mode = NpcMode::Precision;
+        radio.startup_probe = true;
+        radio.discovery = Some(discovery_for_tests());
+        let rate = radio.library.config.rate;
+        let locked = Match {
+            track: 1,
+            position: 0.75,
+            observed_at: 5.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        radio.locked = Some(locked);
+        let key = radio.window_key(5.0, rate as usize);
+        let discovery = radio.discovery.as_ref().unwrap();
+        discovery.scheduler.publish_test(SearchResult {
+            key,
+            kind: SearchKind::NpcStartup,
+            proposals: Vec::new(),
+            started_at: 4.9,
+            finished_at: 5.0,
+            skipped: None,
+            diagnostics: String::new(),
+            serial: 0,
+            generation: 0,
+            payload: Some(Arc::new(Published {
+                generation: 0,
+                time: 5.0,
+                matched: Some(Match {
+                    track: 0,
+                    position: 0.5,
+                    observed_at: 5.0,
+                    waveform: true,
+                    alternate: false,
+                    continuation: false,
+                }),
+                partner: None,
+                diagnostics: WindowDiagnostics::default(),
+                feed: WindowFeed::default(),
+                micros: 0,
+                key,
+                kind: SearchKind::NpcStartup,
+                view: ViewId(0),
+            })),
+        });
+        let polled = radio.poll_discovery(5.2, 0.75);
+        assert!(polled.proposal.is_none(), "迟到 Startup 在已锁定后必须拒绝");
+        assert_eq!(radio.locked.map(|m| m.track), Some(1), "当前锚点不能被倒退");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 T22：同一逻辑窗口的 feed 只允许一次，旧窗口/重复 feed 不倒退序列。
+    #[test]
+    fn t22_sequence_feed_dedupes_same_window_and_rejects_old_feed() {
+        assert!(sequence_feed_admissible(None, 10.0, 10.5));
+        assert!(
+            !sequence_feed_admissible(Some(10.0), 10.0, 10.5),
+            "同窗重复 feed 不得再次喂进序列"
+        );
+        assert!(
+            !sequence_feed_admissible(Some(10.5), 10.0, 10.6),
+            "旧窗口迟到 feed 不倒退序列"
+        );
+        assert!(
+            !sequence_feed_admissible(Some(10.0), 7.0, 10.5),
+            "超过到达 TTL 的 feed 拒绝"
+        );
+        assert!(sequence_feed_admissible(Some(10.0), 10.5, 10.6));
+    }
+    /// V5 T12：相同 PCM 的视图只查一次；不同视图同曲目时票数不跨视图相加，
+    /// 不同位置仍是互相竞争的候选，只按优势裁决而不取平均位置。
+    #[test]
+    fn t12_same_pcm_views_do_not_add_votes_and_positions_compete() {
+        let first = [0.1f32, 0.2, 0.3];
+        let second = [0.4f32, 0.5, 0.6];
+        let views: [&[f32]; 3] = [&first, &first, &second];
+        assert_eq!(distinct_remaining_views(&views, 0, &[]), vec![2]);
+        let left = Match {
+            track: 1,
+            position: 1.0,
+            observed_at: 4.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let same_track_other_position = Match {
+            position: 3.0,
+            ..left
+        };
+        let hits = [
+            ViewHit::new(Some(left), 10, vec![], 0, false),
+            ViewHit::new(Some(left), 11, vec![], 0, true),
+        ];
+        let chosen = resolve_views(&hits, 0.24, 1.55).expect("one view wins");
+        assert_eq!(
+            chosen.votes, 11,
+            "same track votes across views are not summed"
+        );
+        assert_eq!(chosen.matched.unwrap().position, 1.0);
+        let competing = [
+            ViewHit::new(Some(left), 10, vec![], 0, false),
+            ViewHit::new(Some(same_track_other_position), 10, vec![], 0, true),
+        ];
+        assert!(
+            resolve_views(&competing, 0.24, 1.55).is_none(),
+            "same track at different positions competes and a tie must not lock"
+        );
+        let dominant = [
+            ViewHit::new(Some(left), 10, vec![], 0, false),
+            ViewHit::new(Some(same_track_other_position), 17, vec![], 0, true),
+        ];
+        let winner = resolve_views(&dominant, 0.24, 1.55).expect("1.7x wins");
+        assert_eq!(
+            winner.matched.unwrap().position,
+            3.0,
+            "winner keeps its own position"
+        );
+    }
+
+    /// V5 T23：主路从 A 切到 C 时第二路 B 按自己的时限保留；旧主路 A 的残差
+    /// 迟到结果必须被拒绝，不能污染当前主路 C 或第二路 B。
+    #[test]
+    fn t23_old_main_residual_late_result_does_not_pollute_new_main_or_partner() {
+        let dir = std::env::temp_dir().join(format!("hearclear-v5-t23-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 3, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        let mailbox = Arc::new(ResidualMailbox::new());
+        radio.residual = Some(ResidualWorker {
+            mailbox: Arc::clone(&mailbox),
+            thread: None,
+        });
+        radio.residual_epoch = 0;
+        radio.window_id = 1;
+        radio.residual_window = Some(1);
+        radio.view_probe = 0;
+        let lane = |track: i64, position: f64, at: f64| Match {
+            track,
+            position,
+            observed_at: at,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        let a = lane(0, 0.0, 10.0);
+        let b = lane(1, 0.0, 10.0);
+        let c = lane(2, 0.0, 10.5);
+        radio.locked = Some(a);
+        assert!(radio.note_lane(b, 10.0));
+        radio.locked = Some(c);
+        radio.reconcile_partner_on_main_lock(10.5, c);
+        assert_eq!(
+            radio.partner.map(|m| m.track),
+            Some(1),
+            "B survives the main switch"
+        );
+        let old_main_id = radio.library.tracks[&0].id.clone();
+        let old_main_variant = variant_of(&radio.library, 0);
+        mailbox.publish(ResidualOutcome {
+            epoch: 0,
+            window: 1,
+            view: 0,
+            time: 10.0,
+            main_track: 0,
+            main_position: 0.0,
+            capture_start: 9.0,
+            capture_end: 10.0,
+            priority: 1,
+            candidate: None,
+            nominations: Vec::new(),
+            reason: "votes",
+            hashes: 0,
+            micros: 0,
+            main_variant: old_main_variant,
+            main_id: old_main_id,
+            corr: 0.0,
+            gain: 0.0,
+            energy_ratio: 0.0,
+            max_votes: 0,
+            top_track: 0,
+            top_position: 0.0,
+            offset_clusters: 0,
+            same_variant_filtered: 0,
+            shift_merged: 0,
+            queue_wait_micros: 0,
+            finished_at: std::time::Instant::now(),
+        });
+        radio.take_residual(&[0.0; 16], 10.4, c).unwrap();
+        assert_eq!(radio.diag.residual_expired, 1, "old main A result rejected");
+        assert_eq!(radio.locked.map(|m| m.track), Some(2), "main stays C");
+        assert_eq!(
+            radio.partner.map(|m| m.track),
+            Some(1),
+            "partner B untouched"
+        );
+        assert_eq!(radio.diag.residual_nominated, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 T18：参考峰竞争按各自的位置复核；同曲目在不同位置的竞争者能在
+    /// 自己的位置通过，不会被目标候选的位置错误排除或错误放行。
+    #[test]
+    fn t18_competitor_is_checked_at_its_own_position() {
+        let dir = std::env::temp_dir().join(format!("hearclear-v5-t18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Npc, &config, &recordings).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false).unwrap();
+        let track_of = |radio: &Radio, audio_id: &str| -> i64 {
+            radio
+                .library
+                .tracks
+                .iter()
+                .find(|(_, track)| track.id == audio_id)
+                .map(|(id, _)| *id)
+                .expect("fixture track")
+        };
+        let rescue = track_of(&radio, &recordings[0].audio_id);
+        let other = track_of(&radio, &recordings[1].audio_id);
+        let rate = radio.library.config.rate;
+        let audio = crate::fingerprint::resample(&recordings[1].samples, recordings[1].rate, rate);
+        let start = (rate / 2) as usize;
+        let window = audio[start..start + rate as usize * 2].to_vec();
+        let position = (start + window.len()) as f64 / f64::from(rate);
+        let own = radio.npc_reference_check(&window, other, position);
+        assert!(own.accepted(), "competitor passes at its own position");
+        let decoys = vec![(other, position)];
+        assert!(
+            radio.npc_competitor_accepted(&window, rescue, &decoys),
+            "production competitor gate uses the competitor's own position"
+        );
+        let wrong_position = vec![(other, position + 2.0)];
+        assert!(
+            !radio.npc_competitor_accepted(&window, rescue, &wrong_position),
+            "the wrong position must not rescue the competitor"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 第二路 occurrence 身份：同一位置重复只刷新，不同位置的真实重播是
+    /// 新实例；过期第二路释放槽位，不被主路续命。
+    #[test]
+    fn second_lane_occurrence_identity_allows_new_position_and_rejects_duplicate() {
+        let (dir, mut radio) = seeded("v5-occurrence", Channel::Police);
+        let lane = |track: i64, position: f64, observed_at: f64| Match {
+            track,
+            position,
+            observed_at,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        let main = lane(0, 0.0, 10.0);
+        radio.locked = Some(main);
+        // Same occurrence as main: duplicate, not a second card.
+        assert!(!radio.note_lane(lane(0, 0.05, 10.05), 10.05));
+        assert!(radio.partner.is_none());
+        // Same recording at a different position: a real repeat is a new
+        // instance and may occupy the second lane.
+        assert!(radio.note_lane(lane(0, 1.0, 12.0), 12.0));
+        let partner = radio.partner.expect("new occurrence");
+        assert!((partner.origin() - 11.0).abs() < 1e-9);
+        // Same occurrence observed again only refreshes the lane.
+        assert!(radio.note_lane(lane(0, 1.05, 12.05), 12.05));
+        assert_eq!(radio.partner.unwrap().observed_at, 12.05);
+        // An unrelated recording still cannot evict an active second lane.
+        assert!(!radio.note_lane(lane(1, 0.0, 11.5), 11.5));
+        assert_eq!(radio.partner.unwrap().track, 0);
+        // A newer repeat of the same recording replaces the old occurrence
+        // even while the old lane is still playing.
+        assert!(radio.note_lane(lane(0, 1.5, 14.0), 14.0));
+        assert!((radio.partner.unwrap().origin() - 12.5).abs() < 1e-9);
+        // A stale earlier occurrence cannot roll the lane backwards.
+        assert!(!radio.note_lane(lane(0, 1.0, 12.0), 12.0));
+        assert!((radio.partner.unwrap().origin() - 12.5).abs() < 1e-9);
+        // Main switch to a different-position occurrence keeps the partner.
+        radio.reconcile_partner_on_main_lock(14.2, lane(0, 1.0, 12.0));
+        assert!(
+            radio.partner.is_some(),
+            "different occurrence keeps own lane"
+        );
+        // Promotion/same occurrence clears the duplicate slot.
+        radio.reconcile_partner_on_main_lock(14.3, lane(0, 1.5, 14.0));
+        assert!(radio.partner.is_none());
+        // Lane end releases the slot on its own clock.
+        radio.partner = Some(lane(1, 0.0, 10.0));
+        radio.expire_partner_lane(12.9);
+        assert!(radio.partner.is_some());
+        radio.expire_partner_lane(13.1);
+        assert!(
+            radio.partner.is_none(),
+            "expired lane cannot be kept alive by main"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 警频每拍都收 Rescue 结果：Fast 有提案时 Rescue 变成第二路提名而不是
+    /// 留在结果槽里饿死；Fast 无提案时 Rescue 才成为主提名。
+    #[test]
+    fn rescue_result_is_polled_every_window_and_can_supply_the_second_lane() {
+        let (dir, mut radio) = seeded("v5-rescue-poll", Channel::Police);
+        radio.discovery = Some(discovery_for_tests());
+        {
+            let discovery = radio.discovery.as_ref().unwrap();
+            deliver(discovery, published(ViewId(0), 10.0, 1));
+            let mut rescue = published(ViewId(0), 10.0, 2);
+            rescue.kind = SearchKind::PoliceRescue;
+            deliver(discovery, rescue);
+        }
+        let polled = radio.poll_discovery(10.0, 0.75);
+        assert_eq!(polled.proposal.map(|m| m.track), Some(1));
+        assert_eq!(
+            polled.partner.map(|m| m.track),
+            Some(2),
+            "rescue candidate must be offered as second-lane nomination"
+        );
+        assert_eq!(
+            radio
+                .discovery
+                .as_ref()
+                .unwrap()
+                .scheduler
+                .report(SearchKind::PoliceRescue)
+                .consumed,
+            1,
+            "rescue result must not starve behind a fast proposal"
+        );
+        // Fast absent: rescue becomes the primary nomination.
+        let mut rescue_only = published(ViewId(0), 12.0, 2);
+        rescue_only.kind = SearchKind::PoliceRescue;
+        deliver(radio.discovery.as_ref().unwrap(), rescue_only);
+        let polled = radio.poll_discovery(12.0, 0.75);
+        assert_eq!(polled.proposal.map(|m| m.track), Some(2));
+        assert_eq!(polled.source, Some(SearchKind::PoliceRescue));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lane_candidate(track: i64, position: f64, observed_at: f64) -> Match {
+        Match {
+            track,
+            position,
+            observed_at,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        }
+    }
+
+    /// 统一候选池：同一发生实例只留一条，不同来源分别计数。
+    #[test]
+    fn unified_candidate_pool_dedupes_by_occurrence_and_counts_sources() {
+        let (dir, mut radio) = seeded("v5-candidate-pool", Channel::Police);
+        let mut pool = CandidatePool::default();
+        assert!(radio.pool_push(
+            &mut pool,
+            CandidateSource::Fast,
+            lane_candidate(0, 0.0, 10.0)
+        ));
+        // 同一个发生实例换个来源再来一次：是重复，不是第二张卡。
+        assert!(!radio.pool_push(
+            &mut pool,
+            CandidateSource::Rescue,
+            lane_candidate(0, 0.05, 10.05)
+        ));
+        // 同一条录音在另一个位置再放一次：是新的发生实例，可以占第二路。
+        assert!(radio.pool_push(
+            &mut pool,
+            CandidateSource::Rescue,
+            lane_candidate(0, 1.0, 12.0)
+        ));
+        assert!(radio.pool_push(
+            &mut pool,
+            CandidateSource::Stream,
+            lane_candidate(1, 0.0, 11.0)
+        ));
+        assert_eq!(pool.entries.len(), 3);
+        assert_eq!(radio.diag.candidates.fast, 1);
+        assert_eq!(radio.diag.candidates.rescue, 1);
+        assert_eq!(radio.diag.candidates.stream, 1);
+        assert_eq!(radio.diag.candidates.duplicate, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第二路裁决：主路的同一发生实例不算第二路；别的来源的提名要自己过
+    /// 声学门，过了才登记为这一窗的提案（还不落车道）。
+    #[test]
+    fn second_lane_adjudication_keeps_the_main_occurrence_out() {
+        let (dir, mut radio) = seeded("v5-lane-adjudication", Channel::Police);
+        let main = lane_candidate(0, 0.0, 10.0);
+        let mut pool = CandidatePool::default();
+        radio.pool_push(
+            &mut pool,
+            CandidateSource::Fast,
+            lane_candidate(0, 0.02, 10.02),
+        );
+        radio.pool_push(
+            &mut pool,
+            CandidateSource::Fast,
+            lane_candidate(1, 0.0, 11.0),
+        );
+        let samples = vec![0.01f32; 1600];
+        radio
+            .adjudicate_second_lane(&pool, &samples, 10.5, main)
+            .expect("adjudicates");
+        assert_eq!(
+            radio.diag.candidates.duplicate, 1,
+            "the main occurrence must not become a second lane"
+        );
+        assert!(
+            radio
+                .lane_proposals
+                .iter()
+                .all(|proposal| proposal.partner.track != main.track),
+            "no proposal may repeat the main occurrence"
+        );
+        assert_eq!(
+            radio.diag.candidates.verified + radio.diag.candidates.verify_failed,
+            1,
+            "the other candidate is verified exactly once"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第二路提案过不了联合拟合就不落车道，并且要留下被拒的数字。
+    #[test]
+    fn a_second_lane_proposal_that_fails_the_commit_is_counted_as_rejected() {
+        let (dir, mut radio) = seeded("v5-lane-commit", Channel::Police);
+        let main = lane_candidate(0, 0.0, 10.0);
+        let mut pool = CandidatePool::default();
+        radio.pool_push(
+            &mut pool,
+            CandidateSource::Fast,
+            lane_candidate(1, 0.0, 11.0),
+        );
+        let samples = vec![0.01f32; 1600];
+        radio
+            .adjudicate_second_lane(&pool, &samples, 10.5, main)
+            .expect("adjudicates");
+        radio.commit_lane(10.5, main).expect("commits");
+        assert!(
+            radio.partner.is_none(),
+            "a proposal without references must not open a second card"
+        );
+        assert_eq!(
+            radio.diag.candidates.second_published, 0,
+            "nothing was published"
+        );
+        assert!(
+            radio.diag.candidates.second_rejected >= 1,
+            "the rejection must be counted, not swallowed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V5 产物：真实警频回放里第二路候选池的记账（每窗一行）。
+    ///
+    /// 跑的是 `Stream::push` 的生产路径，写的是 `Radio::diag.candidates` 的
+    /// 真实计数：提名来自哪一路、重复了几次、复核过了没有、主路选了谁、
+    /// 第二路有没有发布。设置 `HEARCLEAR_V5_ARTIFACTS` 时写入
+    /// `artifacts/v5_second_lane_candidates.jsonl`。
+    #[test]
+    fn v5_second_lane_candidate_pool_exports_real_counters() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-v5-candidates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Police, &config, &recordings)
+            .expect("police resource");
+        // 两条警频同时在放：把第二条录音叠到第一条上，制造真正的双路场景。
+        let mut mixed = timeline.clone();
+        let second = recordings[1].samples.clone();
+        let overlay = (timeline.len() as f64 * 0.0) as usize + (0.4 * 44_100.0) as usize;
+        for (index, sample) in second.iter().enumerate() {
+            let target = overlay + index;
+            if target < mixed.len() {
+                mixed[target] += *sample * 0.8;
+            }
+        }
+        // 播放侧和库里不是同一份 PCM：换采样网格，压低电平，加噪声地板。
+        let played = crate::fingerprint::resample(&mixed, 44_100, 48_000);
+        let mut seed = 0x51ed_270b_9f21_1005u64;
+        let played: Vec<f32> = played
+            .iter()
+            .enumerate()
+            .map(|(index, sample)| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let noise = ((seed >> 33) as f32 / (1u32 << 30) as f32) - 1.0;
+                sample * 0.35 + noise * 0.01 + (index as f32) * 0.0
+            })
+            .collect();
+        let radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        let mut stream = radio.stream(48_000).expect("stream opens");
+        let step = (48_000 / 4) as usize;
+        let mut cursor = 0u64;
+        let mut lines: Vec<serde_json::Value> = Vec::new();
+        let mut chunk = Vec::new();
+        for samples in played.chunks(step) {
+            cursor += samples.len() as u64;
+            let time = cursor as f64 / 48_000.0;
+            chunk.clear();
+            chunk.extend_from_slice(samples);
+            stream.push(&chunk, time).expect("pushes");
+            let candidates = &stream.radio.diag.candidates;
+            lines.push(serde_json::json!({
+                "time": time,
+                "fast": candidates.fast,
+                "rescue": candidates.rescue,
+                "residual": candidates.residual,
+                "stream": candidates.stream,
+                "duplicate": candidates.duplicate,
+                "view": candidates.view,
+                "expired": candidates.expired,
+                "budget": candidates.budget,
+                "verified": candidates.verified,
+                "verify_failed": candidates.verify_failed,
+                "main_chosen": candidates.main_chosen,
+                "second_published": candidates.second_published,
+                "second_rejected": candidates.second_rejected,
+                "facts": candidates.facts,
+                "partner": stream.radio.partner.map(|partner| partner.track),
+                "lane_proposals": stream.radio.lane_proposals.len(),
+            }));
+            if time > 14.0 {
+                break;
+            }
+        }
+        assert!(!lines.is_empty(), "the run produced no window");
+        let nominated = lines.iter().any(|line| {
+            ["fast", "rescue", "stream", "residual"]
+                .iter()
+                .any(|key| line[*key].as_u64().unwrap_or(0) > 0)
+        });
+        assert!(nominated, "no nomination reached the pool: {lines:?}");
+        if std::env::var_os("HEARCLEAR_V5_ARTIFACTS").is_some() {
+            let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts");
+            std::fs::create_dir_all(&dir).expect("artifacts dir");
+            let mut out = String::new();
+            for line in &lines {
+                out.push_str(&serde_json::to_string(line).expect("json"));
+                out.push('\n');
+            }
+            std::fs::write(dir.join("v5_second_lane_candidates.jsonl"), out)
+                .expect("write candidate trace");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

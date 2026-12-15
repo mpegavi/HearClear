@@ -2390,6 +2390,7 @@ impl Intelligence {
                 text: label.to_owned(),
                 tone: display_model::Tone::Ended,
                 last_report_at: Some(time),
+                headline_at: Some(time),
             };
             return Some(composer::compose(
                 &[],
@@ -11009,6 +11010,817 @@ mod tests {
         assert_eq!(
             rejected_effects, 0,
             "fixture has no rejected fact effects in the current catalog"
+        );
+    }
+
+    fn sha256_file(path: &std::path::Path) -> String {
+        use sha2::{Digest, Sha256};
+        let mut file = std::fs::File::open(path).expect("open for sha256");
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            use std::io::Read;
+            let read = file.read(&mut buffer).expect("read for sha256");
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+        }
+        format!("{:x}", digest.finalize())
+    }
+
+    fn sha256_bytes(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn card_json(card: Option<&display_model::DisplayCard>) -> serde_json::Value {
+        use serde_json::json;
+        let Some(card) = card else {
+            return Value::Null;
+        };
+        let title = card
+            .heading
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        let lines: Vec<String> = card.line_texts();
+        let spans: Vec<serde_json::Value> = card
+            .heading
+            .spans
+            .iter()
+            .map(|span| {
+                json!({
+                    "text": span.text,
+                    "tone": format!("{:?}", span.tone),
+                    "freshness": format!("{:?}", span.freshness),
+                    "certainty": format!("{:?}", span.certainty),
+                    "component": span.component,
+                    "component_revision": span.component_revision,
+                    "fact_refs": span.fact_refs,
+                })
+            })
+            .chain(card.blocks.iter().flat_map(|block| {
+                block
+                    .lines
+                    .iter()
+                    .chain(block.people.iter().flat_map(|person| person.lines.iter()))
+                    .flat_map(|line| line.spans.iter())
+                    .map(|span| {
+                        json!({
+                            "text": span.text,
+                            "tone": format!("{:?}", span.tone),
+                            "freshness": format!("{:?}", span.freshness),
+                            "certainty": format!("{:?}", span.certainty),
+                            "component": span.component,
+                            "component_revision": span.component_revision,
+                            "fact_refs": span.fact_refs,
+                        })
+                    })
+            }))
+            .collect();
+        json!({
+            "title": title,
+            "title_event_time": card.heading.time.as_ref().map(|time| time.reference_at),
+            "time_text": card.heading.time.as_ref().map(|time| time.bucket_text.clone()),
+            "lines": lines,
+            "tone": format!("{:?}", card.heading.tone),
+            "spans": spans,
+            "visible_signature": card.visible_signature(),
+            "built_at": card.built_at,
+            "last_effective_report_at": card.last_effective_report_at,
+        })
+    }
+
+    fn facts_json(status: &Status, now: f64) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        use serde_json::json;
+        let views = status.facts.fact_views(now);
+        let visible: Vec<serde_json::Value> = views
+            .iter()
+            .filter(|view| view.freshness.visible())
+            .map(|view| {
+                json!({
+                    "fact_id": view.fact_id(),
+                    "subject": view.subject_id,
+                    "slot": view.slot,
+                    "detail": view.detail,
+                    "target": view.target,
+                    "text": view.text,
+                    "source": view.evidence_source,
+                    "report_source": view.report_source,
+                    "certainty": format!("{:?}", view.certainty_profile.evidence),
+                    "action_phase": view.action_phase,
+                    "observed_at": view.observed_at,
+                    "last_reported_at": view.last_reported_at,
+                    "age_s": view.age_seconds,
+                    "lifecycle": format!("{:?}", view.freshness),
+                    "component_revision": view.revision,
+                })
+            })
+            .collect();
+        let visible_ids: std::collections::HashSet<String> =
+            views.iter().map(|view| view.fact_id()).collect();
+        let mut hidden = Vec::new();
+        for (key, field) in &status.facts.fields {
+            let id = if key.subject.is_empty() {
+                format!("{}/{}", key.target, key.detail)
+            } else {
+                format!("{}/{}/{}", key.target, key.detail, key.subject)
+            };
+            if !visible_ids.contains(&id) {
+                let freshness = lifecycle::view(
+                    &key.target,
+                    &key.detail,
+                    &field.values,
+                    field.observed_at,
+                    now,
+                )
+                .state;
+                hidden.push(json!({
+                    "fact_id": id,
+                    "lifecycle": format!("{:?}", freshness),
+                    "reason": "hidden_or_not_renderable_at_this_time",
+                    "observed_at": field.observed_at,
+                }));
+            }
+        }
+        (visible, hidden)
+    }
+
+    fn replay_snapshot(status: &Status, now: f64, meta: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let card = status.display_card(now);
+        let (visible, hidden) = facts_json(status, now);
+        let card_view = card_json(card.as_ref());
+        let actual_pass = card
+            .as_ref()
+            .is_some_and(|card| card.line_texts().iter().all(|line| !line.trim().is_empty()));
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "scenario_id": meta["scenario_id"],
+            "fixture_hash": meta["fixture_hash"],
+            "metadata_hash": meta["metadata_hash"],
+            "event_no": meta["event_no"],
+            "source_log_line": meta["source_log_line"],
+            "simulated_time_s": now,
+            "time_basis": "fixture_simulated_confirmed",
+            "asset_id": meta["asset_id"],
+            "occurrence_id": meta["occurrence_id"],
+            "onset": meta["onset"],
+            "confirmed_at": meta["confirmed_at"],
+            "original_radio_text": meta["original_radio_text"],
+            "normalized_recipe": meta["normalized_recipe"],
+            "incident_id": card.as_ref().map(|card| card.incident_epoch.clone()),
+            "phase": card.as_ref().map(|card| card.heading.spans.iter().map(|s| s.text.as_str()).collect::<String>()),
+            "phase_observed_at": card.as_ref().and_then(|card| card.heading.time.as_ref().map(|t| t.reference_at)),
+            "card_last_report_at": card.as_ref().and_then(|card| card.last_effective_report_at),
+            "facts_visible": visible,
+            "facts_hidden": hidden,
+            "card": card_view,
+            "expected": {
+                "status": "diagnostic_export_only",
+                "note": "semantic assertions are in real_catalog_replays_all_35_fixture_events and P01-P16 tests; per-step expected text not fabricated here"
+            },
+            "actual_pass": actual_pass,
+            "reason": if actual_pass { "card_present_with_nonempty_lines" } else { "card_missing_or_empty_line" },
+            "assertion_results": {
+                "card_present": card.is_some(),
+                "no_empty_line": actual_pass,
+            },
+        })
+    }
+
+    /// V5 E14：用真实 Catalog 与生产 `Status::observe`/`display_card` 导出 35 条事件
+    /// 的 before/after 快照与人类可读文本，并在 20/60/120/180/300/600 秒输出时间推进快照。
+    /// 需要 HEARCLEAR_POLICE_METADATA；目录取 HEARCLEAR_POLICE_REPLAY_DIR，默认 artifacts。
+    #[test]
+    fn real_catalog_replay_trace_exports_before_after_snapshots() {
+        let Some(db) = std::env::var_os("HEARCLEAR_POLICE_METADATA") else {
+            eprintln!(
+                "SKIP real_catalog_replay_trace_exports_before_after_snapshots: \
+                 set HEARCLEAR_POLICE_METADATA to police-metadata.sqlite to enable"
+            );
+            return;
+        };
+        let fixture_text = include_str!("../tests/data/police_log_20261215.json");
+        let fixture: Value = serde_json::from_str(fixture_text).unwrap();
+        let events = fixture["events"].as_array().unwrap();
+        assert_eq!(events.len(), 35);
+        let db_path = std::path::Path::new(&db);
+        let metadata_hash = std::env::var("HEARCLEAR_POLICE_METADATA_HASH")
+            .ok()
+            .unwrap_or_else(|| sha256_file(db_path));
+        let fixture_hash = sha256_bytes(fixture_text.as_bytes());
+        let out_dir = std::env::var_os("HEARCLEAR_POLICE_REPLAY_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("artifacts"));
+        std::fs::create_dir_all(&out_dir).expect("create replay artifact dir");
+        let catalog = Catalog::open(db_path).unwrap();
+        let mut status = Status::default();
+        let base_meta = serde_json::json!({
+            "scenario_id": "fixture_35_replay",
+            "fixture_hash": fixture_hash,
+            "metadata_hash": metadata_hash,
+        });
+        let mut before_lines = Vec::new();
+        let mut after_lines = Vec::new();
+        let mut readable = String::new();
+        readable.push_str("# HearClear V5 Police Replay (real Catalog, production Status::observe/display_card)\n");
+        readable.push_str(&format!(
+            "fixture_sha256={fixture_hash}\nmetadata_sha256={metadata_hash}\n\n"
+        ));
+
+        for event in events {
+            let seq = event["seq"].as_u64().unwrap();
+            let id = event["asset_id"].as_str().unwrap();
+            let onset = event["simulated_onset_s"].as_f64().unwrap();
+            let confirmed = event["simulated_confirmed_s"].as_f64().unwrap();
+            let line = event["log_line"].as_u64().unwrap_or(0);
+            let meta = serde_json::json!({
+                "scenario_id": base_meta["scenario_id"],
+                "fixture_hash": base_meta["fixture_hash"],
+                "metadata_hash": base_meta["metadata_hash"],
+                "event_no": seq,
+                "source_log_line": line,
+                "asset_id": id,
+                "occurrence_id": format!("{id}@{onset:.3}"),
+                "onset": onset,
+                "confirmed_at": confirmed,
+                "original_radio_text": event["utterance_en"],
+                "normalized_recipe": catalog.resolve(&[id.to_string()]).ok().flatten().map(|report| {
+                    serde_json::json!({
+                        "asset_id": report.asset_id,
+                        "facts": report.facts.len(),
+                    })
+                }),
+            });
+            // before：事件生效前同一时刻的卡片；after：生产 observe 之后同一时刻。
+            let before = replay_snapshot(&status, confirmed, &meta);
+            before_lines.push(serde_json::to_string(&before).unwrap());
+            status
+                .observe(Some(&catalog), id, onset, confirmed, || {
+                    Ok(vec![id.to_string()])
+                })
+                .unwrap();
+            let after = replay_snapshot(&status, confirmed, &meta);
+            let text = status
+                .display_card(confirmed)
+                .map(|card| card.line_texts().join(" | "))
+                .unwrap_or_else(|| "<no card>".into());
+            readable.push_str(&format!(
+                "## #{seq} t={confirmed:.1}s asset={id} onset={onset:.1}s line={line}\n\
+                 radio: {}\ncard: {}\n\n",
+                event["utterance_en"].as_str().unwrap_or(""),
+                text
+            ));
+            after_lines.push(serde_json::to_string(&after).unwrap());
+        }
+        let last_confirmed = events
+            .last()
+            .and_then(|event| event["simulated_confirmed_s"].as_f64())
+            .unwrap_or(0.0);
+        let mut next_event = 36u64;
+        for delta in [20.0, 60.0, 120.0, 180.0, 300.0, 600.0] {
+            let now = last_confirmed + delta;
+            let meta = serde_json::json!({
+                "scenario_id": base_meta["scenario_id"],
+                "fixture_hash": base_meta["fixture_hash"],
+                "metadata_hash": base_meta["metadata_hash"],
+                "event_no": next_event,
+                "source_log_line": Value::Null,
+                "asset_id": Value::Null,
+                "occurrence_id": format!("time_advance+{delta:.0}s@{}", last_confirmed),
+                "onset": Value::Null,
+                "confirmed_at": now,
+                "original_radio_text": Value::Null,
+                "normalized_recipe": Value::Null,
+            });
+            let after = replay_snapshot(&status, now, &meta);
+            let text = status
+                .display_card(now)
+                .map(|card| card.line_texts().join(" | "))
+                .unwrap_or_else(|| "<no card>".into());
+            readable.push_str(&format!(
+                "## time +{delta:.0}s t={now:.1}s\ncard: {text}\n\n"
+            ));
+            after_lines.push(serde_json::to_string(&after).unwrap());
+            before_lines.push(serde_json::to_string(&serde_json::json!({"event_no": next_event, "before": "not_applicable_time_advance"})).unwrap());
+            next_event += 1;
+        }
+        std::fs::write(
+            out_dir.join("police_replay_before.jsonl"),
+            before_lines.join("\n") + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            out_dir.join("police_replay_after.jsonl"),
+            after_lines.join("\n") + "\n",
+        )
+        .unwrap();
+        std::fs::write(out_dir.join("police_replay_readable.txt"), readable).unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // V5 E14 P01-P16 警情专项模拟（生产 Status::apply/display_card/observe）
+    // ------------------------------------------------------------------
+    fn police_visual(state: &str, observer: Option<&str>) -> Value {
+        let mut values = serde_json::json!({"state": state, "targetKind": "person"});
+        if let Some(observer) = observer {
+            values["observerId"] = Value::String(observer.into());
+        }
+        serde_json::json!({
+            "target": "visual",
+            "values": values,
+            "qualifiers": {"evidence_source": "officer"}
+        })
+    }
+
+    #[test]
+    fn p01_global_visual_transitions_keep_title_authoritative() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                police_visual("visual", None)
+            ])),
+            10.0,
+            10.0,
+        );
+        assert!(display_card_heading(&status.display_card(10.5).unwrap()).contains("追捕"));
+        status.apply(
+            reviewed(serde_json::json!([police_visual("lost", None)])),
+            20.0,
+            20.0,
+        );
+        assert_eq!(
+            display_card_heading(&status.display_card(20.5).unwrap()),
+            "失去目视"
+        );
+        status.apply(
+            reviewed(serde_json::json!([police_visual("regained", None)])),
+            30.0,
+            30.0,
+        );
+        assert_eq!(
+            display_card_heading(&status.display_card(30.5).unwrap()),
+            "重新目视"
+        );
+        status.apply(
+            reviewed(serde_json::json!([police_visual("lost", None)])),
+            40.0,
+            40.0,
+        );
+        assert_eq!(
+            display_card_heading(&status.display_card(40.5).unwrap()),
+            "失去目视"
+        );
+    }
+
+    #[test]
+    fn p02_vehicle_loss_keeps_person_visual_scoped() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                police_visual("visual", None)
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(serde_json::json!([{
+                "target":"visual",
+                "values":{"state":"lost","subjectScope":"suspect_vehicle"},
+                "qualifiers":{"evidence_source":"officer"}
+            }])),
+            12.0,
+            12.0,
+        );
+        let ctx = status.facts.status_context(12.5);
+        assert!(ctx.visual.is_some(), "person sighting stays valid");
+        assert!(
+            ctx.loss.is_none(),
+            "vehicle loss cannot become global person loss"
+        );
+        assert!(ctx.scoped_loss.is_some());
+        assert!(display_card_heading(&status.display_card(12.5).unwrap()).contains("追捕"));
+    }
+
+    #[test]
+    fn p03_search_request_order_execute_stop_lifecycle() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"wantedPhase","values":{"state":"visual_lost"}},
+                {"target":"search","values":{"state":"requested"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        assert!(display_card_heading(&status.display_card(11.0).unwrap()).contains("搜寻"));
+        status.apply(
+            reviewed(serde_json::json!([{"target":"search","values":{"state":"ordered"}}])),
+            12.0,
+            12.0,
+        );
+        let ordered = display_card_text(&status.display_card(12.5).unwrap());
+        assert!(ordered.contains("已下令搜寻"), "{ordered}");
+        assert!(
+            !ordered.contains("正在搜寻"),
+            "命令不能写成正在执行: {ordered}"
+        );
+        status.apply(
+            reviewed(serde_json::json!([{"target":"search","values":{"state":"active"}}])),
+            14.0,
+            14.0,
+        );
+        assert!(display_card_text(&status.display_card(14.5).unwrap()).contains("正在搜寻"));
+        status.apply(
+            reviewed(serde_json::json!([{"target":"search","values":{"state":"standdown"}}])),
+            16.0,
+            16.0,
+        );
+        let stopped = display_card_text(&status.display_card(16.5).unwrap());
+        assert!(!stopped.contains("正在搜寻"), "{stopped}");
+        // 历史化发生在下一时间边界，且不重写停止事实。
+        let _ = status.display_card(100.0);
+    }
+
+    #[test]
+    fn p04_direction_only_survives_vehicle_update_and_ages_at_its_own_clock() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"location","values":{"role":"suspect_travel_direction","direction":"向西"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"mobility","values":{"mode":"car","model":"超级跑车"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let key = FieldKey {
+            target: "location".into(),
+            subject: String::new(),
+            detail: "travel_direction".into(),
+        };
+        let direction = status.facts.fields.get(&key).unwrap();
+        assert_eq!(
+            direction.observed_at, 10.0,
+            "vehicle update must not refresh direction"
+        );
+        assert!(display_card_text(&status.display_card(13.0).unwrap()).contains("通报方向：向西"));
+        assert!(display_card_text(&status.display_card(25.5).unwrap()).contains("最后通报向西"));
+        assert!(!display_card_text(&status.display_card(30.5).unwrap()).contains("向西"));
+    }
+
+    #[test]
+    fn p05_vehicle_report_is_not_escalated_to_confirmed_driving() {
+        // 只通报载具/方向，不升级成“已确认驾驶”；不确定来源的威胁也不写成确认。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"mobility","values":{"mode":"car","model":"轿车"}},
+                {"target":"threat","values":{"certainty":"confirmed","armed":true},"qualifiers":{"evidence_source":"unknown"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let text = display_card_text(&status.display_card(11.0).unwrap());
+        assert!(!text.contains("确认驾驶"), "{text}");
+        assert!(text.contains("通报持械"), "{text}");
+        assert!(!text.contains("确认持械"), "{text}");
+    }
+
+    #[test]
+    fn p06_appearance_merges_per_subject_and_tracks_component_revision() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"appearance","values":{"subjectId":"first","attributes":{"demographics":{"description":"白人男性"},"build":{"description":"健壮"}}}},
+                {"target":"appearance","values":{"subjectId":"second","description":"戴眼镜"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"appearance","values":{"subjectId":"first","attribute":"build","description":"瘦削"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        let text = display_card_text(&status.display_card(13.0).unwrap());
+        assert!(text.contains("健壮") || text.contains("瘦削"));
+        assert!(
+            !text.contains("健壮"),
+            "updated component must replace old text: {text}"
+        );
+        assert!(text.contains("瘦削"), "{text}");
+        assert!(
+            text.contains("戴眼镜"),
+            "second subject must stay separate: {text}"
+        );
+        let views = status.facts.fact_views(13.0);
+        let appearance: Vec<_> = views
+            .iter()
+            .filter(|view| view.target == "appearance")
+            .collect();
+        assert!(
+            appearance.len() >= 2,
+            "two subjects must remain distinct views: {:?}",
+            appearance
+                .iter()
+                .map(|view| (view.subject_id.clone(), view.text.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn p07_tracker_restore_loss_restore_out_of_order_keeps_latest() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([{"target":"tracker","values":{"state":"active","trackedObject":"vehicle"}}])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(serde_json::json!([{"target":"tracker","values":{"state":"restored","trackedObject":"vehicle"}}])),
+            20.0,
+            20.0,
+        );
+        // 旧报告迟到：不能把已恢复的状态倒退成丢失。
+        status.apply(
+            reviewed(serde_json::json!([{"target":"tracker","values":{"state":"lost","trackedObject":"vehicle"}}])),
+            15.0,
+            21.0,
+        );
+        let text = display_card_text(&status.display_card(21.5).unwrap());
+        assert!(text.contains("追踪器信号恢复"), "{text}");
+        assert_eq!(
+            text.matches("追踪器信号").count(),
+            1,
+            "no duplicate tracker line: {text}"
+        );
+        status.apply(
+            reviewed(serde_json::json!([{"target":"tracker","values":{"state":"lost","trackedObject":"vehicle"}}])),
+            22.0,
+            22.0,
+        );
+        let lost = display_card_text(&status.display_card(22.5).unwrap());
+        assert!(lost.contains("追踪器信号丢失"), "{lost}");
+        assert_eq!(lost.matches("追踪器信号").count(), 1, "{lost}");
+    }
+
+    #[test]
+    fn p08_support_in_transit_and_withdrawn_lifecycle() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        assert!(display_card_text(&status.display_card(105.0).unwrap()).contains("空中单位在途"));
+        assert!(display_card_text(&status.display_card(150.0).unwrap()).contains("空中单位"));
+        assert!(!display_card_text(&status.display_card(282.0).unwrap()).contains("空中单位"));
+        status.apply(
+            reviewed(serde_json::json!([{"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}])),
+            300.0,
+            300.0,
+        );
+        status.apply(
+            reviewed(serde_json::json!([{"target":"deployment","values":{"unit":"特警","stage":"withdrawn"}}])),
+            302.0,
+            302.0,
+        );
+        let text = display_card_text(&status.display_card(303.0).unwrap());
+        assert!(
+            !text.contains("特警已到场"),
+            "old stage must be replaced: {text}"
+        );
+        assert!(
+            text.contains("特警已撤离"),
+            "withdrawn is shown as the final status: {text}"
+        );
+    }
+
+    #[test]
+    fn p09_tracker_lost_and_restored_hide_boundaries() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([{"target":"tracker","values":{"state":"lost","trackedObject":"vehicle"}}])),
+            100.0,
+            100.0,
+        );
+        assert!(display_card_text(&status.display_card(219.5).unwrap()).contains("追踪器信号丢失"));
+        let hidden_lost = status
+            .display_card(221.0)
+            .map(|card| card.line_texts().join(""))
+            .unwrap_or_default();
+        assert!(!hidden_lost.contains("追踪器信号"), "{hidden_lost}");
+        let mut restored = Status::default();
+        restored.apply(
+            reviewed(serde_json::json!([{"target":"tracker","values":{"state":"restored","trackedObject":"vehicle"}}])),
+            100.0,
+            100.0,
+        );
+        assert!(
+            display_card_text(&restored.display_card(279.5).unwrap()).contains("追踪器信号恢复")
+        );
+        let hidden_restored = restored
+            .display_card(281.0)
+            .map(|card| card.line_texts().join(""))
+            .unwrap_or_default();
+        assert!(!hidden_restored.contains("追踪器信号"), "{hidden_restored}");
+    }
+
+    #[test]
+    fn p10_time_advances_do_not_keep_old_dynamics_forever() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                police_visual("visual", None),
+                {"target":"location","values":{"role":"suspect_travel_direction","direction":"向北"}},
+                {"target":"tracker","values":{"state":"lost","trackedObject":"vehicle"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        for advance in [20.0, 60.0, 120.0, 180.0, 300.0, 600.0] {
+            let card = status.display_card(100.0 + advance);
+            let text = card
+                .map(|card| card.line_texts().join(" | "))
+                .unwrap_or_default();
+            assert!(!text.contains("空行"), "{advance}");
+            if advance >= 20.0 {
+                assert!(
+                    !text.contains("向北"),
+                    "direction hidden by {advance}s: {text}"
+                );
+            }
+            if advance >= 120.0 {
+                assert!(
+                    !text.contains("追踪器信号"),
+                    "tracker hidden by {advance}s: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p11_new_incident_isolated_from_ended_incident_and_late_reports() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"appearance","values":{"description":"旧风貌"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        assert!(status.end_pursuit(110.0));
+        status.apply(
+            reviewed(
+                serde_json::json!([{"target":"appearance","values":{"description":"迟到旧报"}}]),
+            ),
+            105.0,
+            112.0,
+        );
+        assert!(!display_card_text(&status.display_card(112.5).unwrap()).contains("迟到旧报"));
+        status.apply(
+            reviewed(serde_json::json!([{"target":"wantedPhase","values":{"state":"heat"}}])),
+            113.0,
+            113.0,
+        );
+        status.apply(
+            reviewed(
+                serde_json::json!([{"target":"appearance","values":{"description":"新风貌"}}]),
+            ),
+            114.0,
+            114.0,
+        );
+        let text = display_card_text(&status.display_card(115.0).unwrap());
+        assert!(text.contains("新风貌"), "{text}");
+        assert!(!text.contains("旧风貌"), "{text}");
+        assert!(!text.contains("迟到旧报"), "{text}");
+    }
+
+    #[test]
+    fn p12_same_occurrence_observed_once() {
+        let mut status = Status::default();
+        // 同一 (asset, onset) 重复确认只算一个实例。
+        status
+            .observe(None, "seg-1", 10.0, 10.5, || unreachable!())
+            .unwrap();
+        status
+            .observe(None, "seg-1", 10.0, 10.6, || unreachable!())
+            .unwrap();
+        assert_eq!(status.recent.len(), 1);
+        // 极晚送达的旧实例被历史窗口拒绝（旧 recent 也同时被清理）。
+        status
+            .observe(None, "seg-2", 10.0, 200.0, || unreachable!())
+            .unwrap();
+        assert_eq!(
+            status.recent.len(),
+            0,
+            "stale instance must not be admitted"
+        );
+    }
+
+    #[test]
+    fn p13_p14_title_event_time_is_not_refreshed_by_appearance_update() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                police_visual("lost", None)
+            ])),
+            100.0,
+            100.0,
+        );
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"appearance","values":{"description":"新补充外貌"}}
+            ])),
+            130.0,
+            130.0,
+        );
+        let card = status.display_card(131.0).unwrap();
+        let heading_at = card.heading.time.as_ref().map(|time| time.reference_at);
+        assert_eq!(
+            heading_at,
+            Some(100.0),
+            "标题时间必须跟随标题事件（失去目视 100s），不能被 130s 外貌更新刷新"
+        );
+        assert_eq!(card.last_effective_report_at, Some(130.0));
+        let text = display_card_text(&card);
+        assert!(text.contains("新补充外貌"), "{text}");
+    }
+
+    #[test]
+    fn p15_temporal_boundary_redraw_is_deterministic() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"location","values":{"role":"suspect_travel_direction","direction":"向北"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let a = status.display_card(110.0).expect("card");
+        let b = status.display_card(110.0).expect("card");
+        assert_eq!(a.visible_signature(), b.visible_signature());
+        assert_eq!(a.line_texts(), b.line_texts());
+        let fresh = status.display_card(103.0).expect("fresh card");
+        assert!(fresh.line_texts().join("").contains("向北"));
+        let stale = status.display_card(117.0).expect("stale card");
+        assert_ne!(fresh.visible_signature(), stale.visible_signature());
+        assert!(stale.line_texts().join("").contains("最后通报"));
+        let hidden = status
+            .display_card(124.0)
+            .map(|card| card.line_texts().join(""))
+            .unwrap_or_default();
+        assert!(!hidden.contains("向北"));
+    }
+
+    #[test]
+    fn p16_long_text_and_two_people_keep_lines_whole_and_unique() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(serde_json::json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"appearance","values":{"subjectId":"first","name":"甲","identityConfirmed":"true","description":"这是一段很长的外貌补充描述用于检查裁剪不会产生半行或重复标题"}},
+                {"target":"appearance","values":{"subjectId":"second","name":"乙","identityConfirmed":"true","description":"第二个人物的外貌描述"}},
+                {"target":"clothing","values":{"subjectId":"first","parts":{"top":{"type":"夹克","colorLabel":"灰色"}}}},
+                {"target":"clothing","values":{"subjectId":"second","parts":{"bottom":"长裤"}}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let card = status.display_card(101.0).expect("card");
+        let lines = card.line_texts();
+        assert!(lines.iter().all(|line| !line.trim().is_empty()));
+        let headings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("警情") || line.contains("目视追捕"))
+            .collect();
+        assert!(headings.len() <= 1, "duplicate title lines: {headings:?}");
+        let joined = lines.join("\n");
+        assert!(joined.contains("甲") && joined.contains("乙"), "{joined}");
+        let signature = card.visible_signature();
+        assert_eq!(
+            status.display_card(101.0).unwrap().visible_signature(),
+            signature,
+            "same time compute must be side-effect free"
         );
     }
 }

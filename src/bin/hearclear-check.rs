@@ -1,6 +1,6 @@
 use hearclear::{
     benchmark::{
-        artifacts,
+        artifacts, manifest,
         replay::{self, Concurrency, Plan},
         score_at, Labels, MultiLabels, Outcome, Pace, RegionScore,
     },
@@ -10,7 +10,11 @@ use hearclear::{
     NpcMode, Result,
 };
 use serde::Serialize;
-use std::{ffi::OsString, path::Path, process::ExitCode};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 /// The usage of the tool, shown when the arguments do not fit.
 const USAGE: &str = r#"Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]
@@ -20,6 +24,9 @@ const USAGE: &str = r#"Usage: hearclear-check <GameSub directory> [16-bit PCM WA
                          [--queue-depth <n>] [--artifacts <dir>]
                          [--mix <WAV> [--mix-offset <seconds>] [--mix-gain <x>] [--mix-channel police|npc|music|radio] [--mix-lane main|second]]...
                          <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]
+       hearclear-check --manifest <manifest.json> [--root <GameSub directory>] [--language zh-Hans|zh-Hant]
+                         [--artifacts <dir>] [--pace realtime|offline] [--npc-mode completion|precision]
+                         [--concurrency serial|concurrent] [--queue-depth <n>]
        hearclear-check --layout <hud-layout.json> [width height]
        hearclear-check --fixture <directory> [tracks] [seconds]
 
@@ -41,6 +48,14 @@ every channel at once, each on its own thread with a bounded queue of
 --queue-depth slices (default 8). --concurrent is a short way of writing
 --concurrency concurrent.
 
+--manifest reads a labelled audio manifest (one sample, a JSON array, or
+{"samples": [...]}) and replays every sample through the same four channels
+using the production concurrent path. A sample whose audio file is missing
+is reported as "blocked" and is never counted as a pass. --root is needed for
+samples that can actually run. Sample fields override the command-line
+defaults for pace, npc mode, concurrency and queue depth; relative paths are
+resolved against the manifest file.
+
 --artifacts <dir> runs the serial baseline and the requested run and writes
 the comparison files into <dir>. HEARCLEAR_ARTIFACTS=<dir> does the same;
 HEARCLEAR_ARTIFACTS=1 means the "artifacts" directory. Nothing is written
@@ -55,6 +70,9 @@ fn run() -> Result<()> {
     {
         println!("{USAGE}");
         return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "--manifest") {
+        return score_manifest(&args);
     }
     if args.first().is_some_and(|arg| arg == "--layout") {
         return inspect_layout(&args[1..]);
@@ -198,6 +216,311 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
         }
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// What one manifest sample produced.
+#[derive(Serialize)]
+struct ManifestSampleResult {
+    sample_id: String,
+    status: String,
+    reason: Option<String>,
+    wav: String,
+    sha256: Option<String>,
+    expected_sha256: Option<String>,
+    rate: Option<u32>,
+    channels: Option<u32>,
+    channel_mask: Option<u32>,
+    snr_db: Option<f64>,
+    mix_recipe: Option<String>,
+    label_source: Option<String>,
+    split: Option<String>,
+    pace: Option<String>,
+    npc_mode: Option<String>,
+    concurrency: Option<String>,
+    score: Option<serde_json::Value>,
+    artifact: Option<String>,
+}
+
+/// Replay every sample of a labelled manifest and report honestly what could
+/// and could not be run (V5 E13).
+fn score_manifest(args: &[OsString]) -> Result<()> {
+    let usage = USAGE;
+    let text = |value: &OsString| -> Result<String> {
+        value
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| usage_error(usage))
+    };
+    let mut manifest_path: Option<String> = None;
+    let mut root: Option<String> = None;
+    let mut language = "zh-Hans".to_string();
+    let mut artifacts_dir: Option<String> = None;
+    let mut pace: Option<Pace> = None;
+    let mut npc_mode: Option<NpcMode> = None;
+    let mut concurrency: Option<Concurrency> = None;
+    let mut queue_depth: Option<usize> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].to_str().ok_or_else(|| usage_error(usage))?;
+        let next = || args.get(index + 1).ok_or_else(|| usage_error(usage));
+        match arg {
+            "--manifest" => {
+                manifest_path = Some(text(next()?)?);
+                index += 2;
+            }
+            "--root" => {
+                root = Some(text(next()?)?);
+                index += 2;
+            }
+            "--language" => {
+                language = text(next()?)?;
+                if !matches!(language.as_str(), "zh-Hans" | "zh-Hant") {
+                    return Err(usage.into());
+                }
+                index += 2;
+            }
+            "--artifacts" => {
+                artifacts_dir = Some(text(next()?)?);
+                index += 2;
+            }
+            "--pace" => {
+                pace = Some(match text(next()?)?.as_str() {
+                    "realtime" | "live" => Pace::Realtime,
+                    "offline" | "fast" => Pace::Offline,
+                    _ => return Err(usage.into()),
+                });
+                index += 2;
+            }
+            "--npc-mode" => {
+                npc_mode = Some(match text(next()?)?.as_str() {
+                    "completion" => NpcMode::Completion,
+                    "precision" => NpcMode::Precision,
+                    _ => return Err(usage.into()),
+                });
+                index += 2;
+            }
+            "--concurrency" => {
+                concurrency = Some(match text(next()?)?.as_str() {
+                    "serial" => Concurrency::Serial,
+                    "concurrent" => Concurrency::Concurrent,
+                    _ => return Err(usage.into()),
+                });
+                index += 2;
+            }
+            "--concurrent" => {
+                concurrency = Some(Concurrency::Concurrent);
+                index += 1;
+            }
+            "--queue-depth" => {
+                queue_depth = Some(
+                    text(next()?)?
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&value| value > 0)
+                        .ok_or_else(|| usage_error(usage))?,
+                );
+                index += 2;
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    let manifest_path = manifest_path.ok_or_else(|| usage_error(usage))?;
+    let artifacts_dir = requested_artifacts(artifacts_dir);
+    let manifest_file = Path::new(&manifest_path);
+    let json = std::fs::read_to_string(manifest_file)
+        .map_err(|error| format!("{manifest_path}: {error}"))?;
+    let samples = manifest::read(&json).map_err(|error| format!("{manifest_path}: {error}"))?;
+    let base = manifest_file.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(dir) = artifacts_dir.as_deref() {
+        std::fs::create_dir_all(dir).map_err(|error| format!("{dir}: {error}"))?;
+    }
+
+    let mut results = Vec::new();
+    for sample in samples {
+        let wav_path = sample.wav_path(base);
+        let wav_display = wav_path.display().to_string();
+        let mut result = ManifestSampleResult {
+            sample_id: sample.sample_id.clone(),
+            status: "blocked".into(),
+            reason: None,
+            wav: wav_display.clone(),
+            sha256: None,
+            expected_sha256: sample.sha256.clone(),
+            rate: sample.rate,
+            channels: sample.channels,
+            channel_mask: sample.channel_mask,
+            snr_db: sample.snr_db,
+            mix_recipe: sample.mix_recipe.clone(),
+            label_source: sample.label_source.clone(),
+            split: sample.split.clone(),
+            pace: None,
+            npc_mode: None,
+            concurrency: None,
+            score: None,
+            artifact: None,
+        };
+        if !wav_path.is_file() {
+            result.reason = Some("missing audio file".into());
+            results.push(result);
+            continue;
+        }
+        match manifest::sha256_file(&wav_path) {
+            Ok(hash) => {
+                result.sha256 = Some(hash.clone());
+                if let Some(expected) = &sample.sha256 {
+                    if !expected.eq_ignore_ascii_case(&hash) {
+                        result.status = "failed".into();
+                        result.reason = Some("sha256 mismatch".into());
+                        results.push(result);
+                        continue;
+                    }
+                }
+            }
+            Err(error) => {
+                result.status = "failed".into();
+                result.reason = Some(error);
+                results.push(result);
+                continue;
+            }
+        }
+        let Some(root) = root.as_deref() else {
+            result.reason = Some("no --root resource directory was given".into());
+            results.push(result);
+            continue;
+        };
+        let labels = sample.labels();
+        if let Err(error) = labels.validate() {
+            result.status = "failed".into();
+            result.reason = Some(error.to_string());
+            results.push(result);
+            continue;
+        }
+        let plan = Plan {
+            pace: sample.pace.or(pace).unwrap_or_default(),
+            interval: sample.interval.or(Some(replay::DEFAULT_INTERVAL)),
+            speed: 1.0,
+            mix: sample.mixes(base),
+            concurrency: sample
+                .concurrency
+                .or(concurrency)
+                .unwrap_or(Concurrency::Concurrent),
+            queue_depth: sample
+                .queue_depth
+                .or(queue_depth)
+                .unwrap_or(replay::DEFAULT_QUEUE_DEPTH),
+            npc_mode: sample.npc_mode.or(npc_mode).unwrap_or_default(),
+            collect_diagnostics: artifacts_dir.is_some(),
+        };
+        result.pace = Some(
+            match plan.pace {
+                Pace::Realtime => "realtime",
+                Pace::Offline => "offline",
+            }
+            .into(),
+        );
+        result.npc_mode = Some(npc_mode_name(plan.npc_mode).into());
+        result.concurrency = Some(concurrency_name(plan.concurrency).into());
+        match replay::replay(Path::new(root), &language, &wav_path, &labels, plan) {
+            Ok(report) => {
+                result.score = Some(serde_json::to_value(&report.score)?);
+                if let Some(dir) = artifacts_dir.as_deref() {
+                    let artifact = PathBuf::from(dir).join(format!("{}.json", sample.sample_id));
+                    std::fs::write(&artifact, serde_json::to_string_pretty(&report)?)
+                        .map_err(|error| format!("{}: {error}", artifact.display()))?;
+                    result.artifact = Some(artifact.display().to_string());
+                }
+                // A replay that ran but produced no opening channel is still
+                // a real run; the per-channel report stays in the artifact.
+                if report.channels.iter().any(|channel| channel.opened) {
+                    result.status = "ran".into();
+                } else {
+                    result.status = "failed".into();
+                    result.reason = Some("no channel could be opened".into());
+                }
+            }
+            Err(error) => {
+                result.status = "failed".into();
+                result.reason = Some(error.to_string());
+            }
+        }
+        results.push(result);
+    }
+
+    if let Some(dir) = artifacts_dir.as_deref() {
+        let jsonl = PathBuf::from(dir).join("v5_manifest_results.jsonl");
+        let mut lines = String::new();
+        for result in &results {
+            lines.push_str(&serde_json::to_string(result)?);
+            lines.push('\n');
+        }
+        std::fs::write(&jsonl, lines).map_err(|error| format!("{}: {error}", jsonl.display()))?;
+        let csv = PathBuf::from(dir).join("v5_recognition_comparison.csv");
+        let mut out = String::from(
+            "sample_id,status,pace,npc_mode,concurrency,correct,matched,truths,missed,wrong_id,wrong_timeline,false_positive,negative_violations,duplicate_publish,reason\n",
+        );
+        for result in &results {
+            let score = result.score.as_ref();
+            let field = |name: &str| -> String {
+                score
+                    .and_then(|value| value.get(name))
+                    .and_then(|value| value.as_u64())
+                    .map_or_else(String::new, |value| value.to_string())
+            };
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                result.sample_id,
+                result.status,
+                result.pace.as_deref().unwrap_or(""),
+                result.npc_mode.as_deref().unwrap_or(""),
+                result.concurrency.as_deref().unwrap_or(""),
+                field("correct"),
+                field("matched"),
+                field("truths"),
+                field("missed"),
+                field("wrong_id"),
+                field("wrong_timeline"),
+                field("false_positive"),
+                field("negative_violations"),
+                field("duplicate_publish"),
+                result.reason.as_deref().unwrap_or("").replace(',', ";"),
+            ));
+        }
+        std::fs::write(&csv, out).map_err(|error| format!("{}: {error}", csv.display()))?;
+        let manifest_out = PathBuf::from(dir).join("audio_manifest.json");
+        let summary = serde_json::json!({
+            "manifest": manifest_path,
+            "samples": results,
+            "scorer_tolerance_s": hearclear::benchmark::OFFSET_TOLERANCE,
+            "notes": "ran = replay completed; blocked/failed are not passes; missing labelled audio stays blocked",
+        });
+        std::fs::write(&manifest_out, serde_json::to_string_pretty(&summary)?)
+            .map_err(|error| format!("{}: {error}", manifest_out.display()))?;
+        eprintln!(
+            "artifacts: {} {} {}",
+            jsonl.display(),
+            csv.display(),
+            manifest_out.display()
+        );
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "manifest": manifest_path,
+            "samples": results,
+        }))?
+    );
+    let blocked = results
+        .iter()
+        .filter(|result| result.status != "ran")
+        .count();
+    if blocked > 0 {
+        return Err(format!(
+            "{blocked} of {} manifest samples did not run; see status in the report",
+            results.len()
+        )
+        .into());
+    }
     Ok(())
 }
 
