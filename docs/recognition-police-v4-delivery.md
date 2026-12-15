@@ -90,3 +90,10 @@
 - QueryEvidence 的完整字段集（coverage/newest_age/scope_kind 等）尚未全部落到
   协议结构；当前由 `proposals` 票数/诊断与 `WindowKey` 承担主要身份。
 - B09 共享连续指纹前端与其它既有积压项不在本版范围。
+
+## 6. 构建与发布证据
+
+- Windows CI（tag `v2.20.0`，commit `5e0f13c`）：run `49461059729`，status `success`，
+  build 与 publish 均完成。
+- GitHub Release：<https://github.com/mpegavi/HearClear/releases/tag/v2.20.0>，
+  资产 `HearClear-v2.20.0-windows-x64.zip`（31,271,976 bytes）。
