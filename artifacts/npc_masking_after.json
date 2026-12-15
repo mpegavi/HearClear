@@ -1,0 +1,21 @@
+{
+  "note": "offline 结果不代表异步识别率",
+  "pace": "offline",
+  "run": "concurrent-after",
+  "mode": "precision",
+  "samples": [
+    {
+      "sample": "fixture.wav",
+      "mix": "",
+      "snr_db": null,
+      "mode": "precision",
+      "candidate_track": null,
+      "correct": null,
+      "first_correct_confirm_s": null,
+      "reject_reason": "no candidate",
+      "predicted_generated": false,
+      "predicted_shown": false,
+      "elapsed_ms": 0.0
+    }
+  ]
+}

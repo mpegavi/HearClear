@@ -7,6 +7,7 @@ mod conversation_catalog;
 // 采集层只在 Windows 编译，非 Windows 构建时这里的下混函数只在测试里用到。
 #[cfg(any(windows, test))]
 mod caption_timing;
+mod discovery_scheduler;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod downmix;
 mod fingerprint;

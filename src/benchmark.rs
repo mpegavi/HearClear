@@ -722,17 +722,378 @@ fn in_window(instances: &[Truth], detection: &Detection) -> bool {
 /// The module lives beside the scoring types because that is what it is for:
 /// a recording is fed to the four channels on one clock, and everything the
 /// matcher says about it is turned into detections and scored.
+/// The diagnostics the matcher prints, read back as numbers.
+///
+/// The matcher says what it did as one line of `key value` pairs, and the
+/// numbers in that line are what the schedule artefacts are made of. The
+/// line is machine-written and its shape is fixed, so it is parsed here
+/// instead of being re-derived at every call site.
+pub mod diagnostics {
+    use serde::Serialize;
+    use std::collections::BTreeMap;
+
+    /// One diagnostic line, with the numbers taken out of it.
+    #[derive(Clone, Debug, Default, Serialize)]
+    pub struct Line {
+        /// The counters the line carries.
+        pub counters: BTreeMap<String, u64>,
+        /// The free-text samples the line carries.
+        pub samples: BTreeMap<String, String>,
+    }
+
+    impl Line {
+        /// A counter, or zero when the line does not carry it.
+        pub fn counter(&self, key: &str) -> u64 {
+            self.counters.get(key).copied().unwrap_or(0)
+        }
+
+        /// A sample, when the line carries it.
+        pub fn sample(&self, key: &str) -> Option<&str> {
+            self.samples.get(key).map(String::as_str)
+        }
+
+        /// The sum of several counters.
+        pub fn total(&self, keys: &[&str]) -> u64 {
+            keys.iter().map(|key| self.counter(key)).sum()
+        }
+    }
+
+    /// The part of the line a counter belongs to.
+    ///
+    /// The same word means different things in different parts of the line:
+    /// `max` is the probe time in the common part and the reference time in
+    /// the police part, so the counters are read part by part.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        /// The part every channel carries.
+        Common,
+        /// The part only the police channel carries.
+        Police,
+        /// The part that counts the NPC predictions.
+        NpcPredicted,
+        /// The part that counts what the NPC gate did.
+        NpcGate,
+    }
+
+    /// The counters of the part every channel carries.
+    const COMMON: &[(&str, &str)] = &[
+        ("windows", "windows"),
+        ("queries", "queries"),
+        ("below_votes", "below_votes"),
+        ("no_candidate", "no_candidate"),
+        ("matched", "matched"),
+        ("probe_ms last", "probe_ms_last"),
+        ("max", "probe_ms_max"),
+        ("trimmed", "trimmed"),
+        ("query", "query_hashes"),
+        ("anchors", "anchors"),
+        ("led", "led"),
+        ("rej_fresh", "rej_fresh"),
+        ("rej_span", "rej_span"),
+        ("view_missing", "view_missing"),
+        ("weak", "weak"),
+        ("consensus", "consensus"),
+        ("witness", "witness"),
+        ("confirmed", "confirmed"),
+    ];
+
+    /// The counters of the part only the police channel carries.
+    const POLICE: &[(&str, &str)] = &[
+        ("no_verify", "no_verify"),
+        ("no_waveform", "no_waveform"),
+        ("no_spectrum", "no_spectrum"),
+        ("over_budget", "over_budget"),
+        ("confirm_failed", "confirm_failed"),
+        ("seq live", "seq_live"),
+        ("props", "seq_props"),
+        ("confirmed", "seq_confirmed"),
+        ("continued", "seq_continued"),
+        ("used", "seq_used"),
+        ("hits", "seq_hits"),
+        ("residual req", "residual_requested"),
+        ("nom", "residual_nominated"),
+        ("ver", "residual_verified"),
+        ("rej", "residual_rejected"),
+        ("pub", "residual_published"),
+        ("att", "residual_attempted"),
+        ("sup", "residual_suppressed"),
+        ("thr", "residual_throttled"),
+        ("que", "residual_queued"),
+        ("exp", "residual_expired"),
+        ("ref_ms last", "ref_ms_last"),
+        ("max", "ref_ms_max"),
+    ];
+
+    /// The counters that count the NPC predictions.
+    const NPC_PREDICTED: &[(&str, &str)] = &[
+        ("gen", "npc_predicted_generated"),
+        ("shown", "npc_predicted_shown"),
+        ("corrected", "npc_predicted_corrected"),
+        ("challenge", "npc_challenges"),
+        ("event", "npc_challenge_events"),
+        ("display_suppressed", "npc_predicted_display_suppressed"),
+    ];
+
+    /// The counters that count what the NPC gate did.
+    const NPC_GATE: &[(&str, &str)] = &[
+        ("nom", "npc_nominated"),
+        ("rej_fresh", "npc_reject_fresh"),
+        ("rej_span", "npc_reject_span"),
+        ("rej_hashes", "npc_reject_hashes"),
+        ("rej_ends", "npc_reject_ends"),
+        ("rej_cov", "npc_reject_coverage"),
+        ("rej_age", "npc_reject_age"),
+        ("rej_vol", "npc_reject_volume"),
+        ("rej_votes", "npc_reject_votes"),
+        ("rej_text", "npc_reject_text_consensus"),
+        ("rescue elig", "npc_rescue_eligible"),
+        ("att", "npc_rescue_attempted"),
+        ("miss_ref", "npc_rescue_missing_reference"),
+        ("decoy", "npc_rescue_decoy"),
+        ("align", "npc_rescue_alignment"),
+        ("age", "npc_rescue_age"),
+        ("view", "npc_rescue_view_conflict"),
+        ("ok", "npc_rescue_accepted"),
+        ("regular", "npc_accepted_regular"),
+        ("disp", "npc_displayed"),
+        ("dsup", "npc_display_suppressed"),
+        ("exp", "npc_expired"),
+    ];
+
+    /// The markers a sample starts with.
+    const SAMPLE_MARKERS: &[(&str, &str)] = &[
+        ("last confirm", "last_confirm"),
+        ("last seq", "last_seq"),
+        ("last residual", "last_residual"),
+        ("last rescue", "last_rescue"),
+        ("last npc", "last_npc"),
+    ];
+
+    /// The words a sample ends at.
+    const SAMPLE_STOPS: &[&str] = &[
+        " last seq ",
+        " last residual ",
+        " last rescue ",
+        " last npc ",
+        " last ",
+        " song ",
+        " mode ",
+        " session nominated ",
+        " cache ",
+    ];
+
+    /// Read one diagnostic line.
+    pub fn parse(text: &str) -> Line {
+        let (counters_text, samples) = split_samples(text);
+        let mut line = Line {
+            counters: BTreeMap::new(),
+            samples: samples
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+        };
+        let tokens: Vec<&str> = counters_text.split_whitespace().collect();
+        let mut section = Section::Common;
+        let mut index = 0;
+        while index < tokens.len() {
+            let token = tokens[index];
+            // The police line repeats the common counters inside `police=`,
+            // with the first common counter glued to the `=` (`police=windows`).
+            // They were read already, so the repeat is skipped.
+            if token == "police=" || token.starts_with("police=") {
+                section = Section::Police;
+                index += 1;
+                if let Some(offset) = tokens[index..]
+                    .iter()
+                    .position(|word| *word == "view_missing")
+                {
+                    index += offset + 2;
+                }
+                continue;
+            }
+            if token == "npc" && matches(&tokens, index + 1, "predicted") {
+                section = Section::NpcPredicted;
+                index += 2;
+                continue;
+            }
+            if token == "npc_gate" {
+                section = Section::NpcGate;
+                index += 1;
+                continue;
+            }
+            // "best (track 7 with 3 votes)"
+            if token == "best" {
+                if index + 5 < tokens.len()
+                    && tokens[index + 1] == "(track"
+                    && tokens[index + 3] == "with"
+                    && tokens[index + 5] == "votes)"
+                {
+                    line.counters
+                        .insert("best_track".into(), number(tokens[index + 2]).unwrap_or(0));
+                    line.counters
+                        .insert("best_votes".into(), number(tokens[index + 4]).unwrap_or(0));
+                    index += 6;
+                    continue;
+                }
+                index += 1;
+                continue;
+            }
+            // "top 3 votes (track 7)"
+            if token == "top" {
+                if let Some(value) = tokens.get(index + 1).and_then(|token| number(token)) {
+                    line.counters.insert("top_votes".into(), value);
+                    let mut next = index + 2;
+                    if tokens.get(next) == Some(&"votes") {
+                        next += 1;
+                    }
+                    if tokens.get(next) == Some(&"(track") {
+                        if let Some(track) = tokens.get(next + 1).and_then(|token| number(token)) {
+                            line.counters.insert("top_track".into(), track);
+                        }
+                        next += 2;
+                    }
+                    index = next;
+                    continue;
+                }
+                index += 1;
+                continue;
+            }
+            match key_at(section, &tokens, index) {
+                Some((name, words)) => {
+                    match tokens.get(index + words).and_then(|token| number(token)) {
+                        Some(value) => {
+                            line.counters.insert(name.to_string(), value);
+                            index += words + 1;
+                        }
+                        // The key is there but its value is not a number:
+                        // the key is skipped and the line goes on.
+                        None => index += words,
+                    }
+                }
+                None => index += 1,
+            }
+        }
+        line
+    }
+
+    /// The counter that starts at a token, if any.
+    ///
+    /// The longest key wins: `npc_gate rescue elig` is looked for before
+    /// `npc_gate rescue`.
+    fn key_at(section: Section, tokens: &[&str], index: usize) -> Option<(&'static str, usize)> {
+        let table = match section {
+            Section::Common => COMMON,
+            Section::Police => POLICE,
+            Section::NpcPredicted => NPC_PREDICTED,
+            Section::NpcGate => NPC_GATE,
+        };
+        let mut best: Option<(&'static str, usize)> = None;
+        for (key, name) in table {
+            let words = key.split(' ').count();
+            if best.is_some_and(|(_, length)| words <= length) {
+                continue;
+            }
+            if matches(tokens, index, key) {
+                best = Some((name, words));
+            }
+        }
+        best
+    }
+
+    /// Whether the tokens at a place are a key.
+    fn matches(tokens: &[&str], index: usize, key: &str) -> bool {
+        let mut position = index;
+        for word in key.split(' ') {
+            if tokens.get(position) != Some(&word) {
+                return false;
+            }
+            position += 1;
+        }
+        true
+    }
+
+    /// The number a token starts with.
+    fn number(token: &str) -> Option<u64> {
+        let digits: String = token
+            .chars()
+            .take_while(|digit| digit.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse().ok()
+        }
+    }
+
+    /// Take the samples out of a diagnostic line.
+    ///
+    /// The samples are free text, so they are cut out by their markers. The
+    /// counters are then read from what is left: a word inside a sample can
+    /// no longer be taken for a counter.
+    fn split_samples(text: &str) -> (String, Vec<(&'static str, String)>) {
+        let mut samples = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (marker, name) in SAMPLE_MARKERS {
+            let Some(position) = text.find(marker) else {
+                continue;
+            };
+            let start = position + marker.len();
+            let end = next_stop(text, start);
+            samples.push((*name, text[start..end].trim().to_string()));
+            spans.push((position, end));
+        }
+        // The sample at the end of the line, the one without a name of its own.
+        if let Some(position) = text.rfind(" last ") {
+            let start = position + " last ".len();
+            let end = next_stop(text, start);
+            if !spans
+                .iter()
+                .any(|(from, to)| position >= *from && position < *to)
+            {
+                samples.push(("last", text[start..end].trim().to_string()));
+                spans.push((position, end));
+            }
+        }
+        let mut out = String::new();
+        let mut cursor = 0;
+        for (start, end) in spans {
+            if start < cursor {
+                continue;
+            }
+            out.push_str(&text[cursor..start]);
+            out.push(' ');
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
+        (out, samples)
+    }
+
+    /// Where a sample ends: at the next marker, or at the end of the line.
+    fn next_stop(text: &str, start: usize) -> usize {
+        let mut end = text.len();
+        for stop in SAMPLE_STOPS {
+            if let Some(position) = text[start..].find(stop) {
+                end = end.min(start + position);
+            }
+        }
+        end
+    }
+}
+
 pub mod replay {
-    use super::{score_truths, Detection, MultiLabels, MultiScore, Pace, MAIN_LANE, SECOND_LANE};
+    use super::{
+        diagnostics, score_truths, Detection, MultiLabels, MultiScore, Pace, MAIN_LANE, SECOND_LANE,
+    };
     use crate::{
         radio::{Channel, Radio, Stream},
+        settings::NpcMode,
         wav::{Wav, WavViews},
         Result,
     };
     use serde::Serialize;
     use std::{
         path::{Path, PathBuf},
-        rc::Rc,
+        sync::Arc,
         time::{Duration, Instant},
     };
 
@@ -746,6 +1107,13 @@ pub mod replay {
     /// The lane a mixed-in recording is reported on when the caller does not
     /// name one: the second lane.
     pub const DEFAULT_MIX_LANE: &str = SECOND_LANE;
+
+    /// How many slices may wait for a channel in the concurrent pace when
+    /// the caller does not say.
+    ///
+    /// The queue is the capture queue of a channel: it holds the slices that
+    /// were handed over but not dealt with yet.
+    pub const DEFAULT_QUEUE_DEPTH: usize = 8;
 
     /// A recording folded into one channel of a replay.
     ///
@@ -833,11 +1201,11 @@ pub mod replay {
     /// The channels a mix names hear the main recording with the mixed one
     /// folded in; the other channels keep the main recording as it is. Only
     /// the mixed channels need a copy of the audio, so the rest share one.
-    pub fn channel_views(base: &WavViews, mixes: &[Mixed]) -> Vec<(Channel, Rc<WavViews>)> {
-        let shared = Rc::new(base.clone());
-        let mut views: Vec<(Channel, Rc<WavViews>)> = Channel::ALL
+    pub fn channel_views(base: &WavViews, mixes: &[Mixed]) -> Vec<(Channel, Arc<WavViews>)> {
+        let shared = Arc::new(base.clone());
+        let mut views: Vec<(Channel, Arc<WavViews>)> = Channel::ALL
             .iter()
-            .map(|channel| (*channel, Rc::clone(&shared)))
+            .map(|channel| (*channel, Arc::clone(&shared)))
             .collect();
         for mix in mixes {
             let Some((_, audio)) = views
@@ -848,9 +1216,25 @@ pub mod replay {
             };
             let mut own = (**audio).clone();
             own.mix(&mix.views, mix.offset, mix.gain);
-            *audio = Rc::new(own);
+            *audio = Arc::new(own);
         }
         views
+    }
+
+    /// How the channels consume the recording.
+    ///
+    /// The serial pace is the old one: one channel after the other, all on
+    /// the same thread. The concurrent pace is the production shape: every
+    /// channel consumes the same recording at the same time, each on its own
+    /// thread with a bounded queue in front of it.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Concurrency {
+        /// One channel after the other, on one thread.
+        #[default]
+        Serial,
+        /// Every channel at once, each on its own thread.
+        Concurrent,
     }
 
     /// How a recording is fed to the matcher.
@@ -866,6 +1250,14 @@ pub mod replay {
         pub speed: f64,
         /// The recordings folded into the channels.
         pub mix: Vec<Mix>,
+        /// How the channels consume the recording.
+        pub concurrency: Concurrency,
+        /// How many slices may wait for a channel in the concurrent pace.
+        pub queue_depth: usize,
+        /// How far the NPC channel may go beyond what it recognised.
+        pub npc_mode: NpcMode,
+        /// Whether the per-tick diagnostics are collected.
+        pub collect_diagnostics: bool,
     }
 
     impl Default for Plan {
@@ -875,6 +1267,10 @@ pub mod replay {
                 interval: Some(DEFAULT_INTERVAL),
                 speed: 1.0,
                 mix: Vec::new(),
+                concurrency: Concurrency::default(),
+                queue_depth: DEFAULT_QUEUE_DEPTH,
+                npc_mode: NpcMode::default(),
+                collect_diagnostics: false,
             }
         }
     }
@@ -902,6 +1298,36 @@ pub mod replay {
         pub lane: String,
         /// How long it plays, in seconds.
         pub seconds: f64,
+        /// How loud it is next to the main recording, in decibels.
+        ///
+        /// `None` when there is no mix to compare it with.
+        pub snr_db: Option<f64>,
+    }
+
+    /// What one channel did with one slice of the recording.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct TickRecord {
+        /// The channel that handled the slice.
+        pub channel: String,
+        /// The audio time the slice ended at.
+        pub time: f64,
+        /// How long the channel spent on the slice, in milliseconds.
+        pub decision_ms: f64,
+        /// How long the slice was, in seconds.
+        pub slice_seconds: f64,
+        /// The diagnostic line of the slice, when they were collected.
+        pub diagnostics: Option<diagnostics::Line>,
+    }
+
+    /// How long one channel spent deciding during a replay.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct ChannelTiming {
+        /// The channel.
+        pub channel: String,
+        /// How long it spent deciding, in milliseconds.
+        pub elapsed_ms: f64,
+        /// How many slices it handled.
+        pub slices: u64,
     }
 
     /// Everything a replay produced.
@@ -909,6 +1335,12 @@ pub mod replay {
     pub struct Replay {
         pub pace: Pace,
         pub interval: Option<f64>,
+        /// The NPC mode the run used.
+        pub npc_mode: String,
+        /// How the channels consumed the recording.
+        pub concurrency: Concurrency,
+        /// How many slices could wait for a channel.
+        pub queue_depth: usize,
         pub audio_seconds: f64,
         /// Wall-clock seconds the replay took.
         pub wall_seconds: f64,
@@ -919,6 +1351,10 @@ pub mod replay {
         pub mixes: Vec<MixReport>,
         pub detections: Vec<Detection>,
         pub score: MultiScore,
+        /// What each channel did with each slice.
+        pub ticks: Vec<TickRecord>,
+        /// How long each channel spent deciding.
+        pub channel_ms: Vec<ChannelTiming>,
     }
 
     /// Feed a recording to the matcher and score what it reported.
@@ -926,6 +1362,12 @@ pub mod replay {
     /// Every channel is fed the same clock, so a line that plays on the radio
     /// and the same line on the partner lane are judged against the same
     /// moment of the recording.
+    /// Play a recording through the matcher and say what came out.
+    ///
+    /// The pace says how the recording is fed and the concurrency says who
+    /// eats it: the serial pace hands every slice to one channel after the
+    /// other, the concurrent pace hands every slice to every channel at
+    /// once, each on its own thread.
     pub fn replay(
         root: &Path,
         language: &str,
@@ -933,6 +1375,41 @@ pub mod replay {
         labels: &MultiLabels,
         plan: Plan,
     ) -> Result<Replay> {
+        let prepared = prepare(root, language, wav_path, labels, &plan)?;
+        match plan.concurrency {
+            Concurrency::Serial => play_serial(prepared, plan, labels),
+            Concurrency::Concurrent => concurrent::play(prepared, plan, labels),
+        }
+    }
+
+    /// Everything a replay needs before it starts playing.
+    pub struct Prepared {
+        /// Where the resources are.
+        root: PathBuf,
+        /// The language of the resources.
+        language: String,
+        /// The recording, as the matcher wants it.
+        views: WavViews,
+        /// How many frames it holds.
+        frames: usize,
+        /// Its sample rate.
+        rate: u32,
+        /// How long it is, in seconds.
+        audio_seconds: f64,
+        /// The recordings folded into the channels.
+        mixes: Vec<Mixed>,
+        /// The audio every channel is fed.
+        audio: Vec<(Channel, Arc<WavViews>)>,
+    }
+
+    /// Read the recording and the mixes, before anything is played.
+    fn prepare(
+        root: &Path,
+        language: &str,
+        wav_path: &Path,
+        labels: &MultiLabels,
+        plan: &Plan,
+    ) -> Result<Prepared> {
         let mut wav = Wav::open(wav_path)?;
         let audio_seconds = wav.seconds();
         labels
@@ -969,12 +1446,47 @@ pub mod replay {
         }
         let audio = channel_views(&wav_views, &mixes);
 
+        Ok(Prepared {
+            root: root.to_path_buf(),
+            language: language.to_string(),
+            views: wav_views,
+            frames,
+            rate,
+            audio_seconds,
+            mixes,
+            audio,
+        })
+    }
+
+    /// Play the prepared recording on one thread, one channel after the
+    /// other.
+    ///
+    /// This is the old path, and it is kept as the yardstick: the concurrent
+    /// pace is measured against it.
+    fn play_serial(prepared: Prepared, plan: Plan, labels: &MultiLabels) -> Result<Replay> {
+        let Prepared {
+            root,
+            language,
+            views,
+            frames,
+            rate,
+            audio_seconds,
+            mixes,
+            audio,
+        } = prepared;
+
         let mut feeds: Vec<Feed> = Vec::new();
         let mut reports: Vec<ChannelReport> = Vec::new();
-        for (channel, views) in &audio {
-            match Radio::open_channel(root, language, *channel).and_then(|radio| radio.stream(rate))
+        for (channel, channel_views) in &audio {
+            match Radio::open_channel(&root, &language, *channel)
+                .and_then(|radio| radio.stream(rate))
             {
-                Ok(stream) => {
+                Ok(mut stream) => {
+                    // The NPC channel is told how far it may go: the mode is
+                    // set on the stream that does the recognising.
+                    if *channel == Channel::Npc {
+                        stream.set_npc_mode(plan.npc_mode);
+                    }
                     reports.push(ChannelReport {
                         channel: channel.id().to_string(),
                         opened: true,
@@ -983,7 +1495,7 @@ pub mod replay {
                     feeds.push(Feed {
                         channel: *channel,
                         stream,
-                        views: Rc::clone(views),
+                        views: Arc::clone(channel_views),
                     });
                 }
                 Err(error) => reports.push(ChannelReport {
@@ -994,9 +1506,7 @@ pub mod replay {
             }
         }
         let started = Instant::now();
-        let mut detections: Vec<Detection> = Vec::new();
-        let mut observations = 0u64;
-        let mut lanes = LaneState::default();
+        let mut collector = Collector::default();
         // A channel that could not be opened is not a reason to stop: the
         // report says which channel failed and why, and the other channels
         // are still scored.
@@ -1007,7 +1517,14 @@ pub mod replay {
                 None => {
                     let end = frames as f64 / f64::from(rate);
                     push(&mut feeds, 0, frames, end)?;
-                    observations += observe(&mut feeds, &mixes, end, &mut detections, &mut lanes);
+                    observe(
+                        &mut feeds,
+                        &mixes,
+                        end,
+                        frames as f64 / f64::from(rate),
+                        &mut collector,
+                        plan.collect_diagnostics,
+                    );
                     wait_for(&started, end, plan.pace, plan.speed);
                 }
                 // The same segment, cut into slices, so the whole timeline can
@@ -1023,8 +1540,14 @@ pub mod replay {
                         push(&mut feeds, offset, take, end)?;
                         offset += take;
                         time = end;
-                        observations +=
-                            observe(&mut feeds, &mixes, time, &mut detections, &mut lanes);
+                        observe(
+                            &mut feeds,
+                            &mixes,
+                            time,
+                            take as f64 / f64::from(rate),
+                            &mut collector,
+                            plan.collect_diagnostics,
+                        );
                         wait_for(&started, time, plan.pace, plan.speed);
                     }
                 }
@@ -1032,10 +1555,93 @@ pub mod replay {
         }
 
         let wall_seconds = started.elapsed().as_secs_f64();
+        Ok(assemble(
+            &plan,
+            audio_seconds,
+            &views,
+            &mixes,
+            reports,
+            collector,
+            wall_seconds,
+            labels,
+        ))
+    }
+
+    /// What a replay collects while it plays.
+    #[derive(Default)]
+    struct Collector {
+        /// What the matcher reported.
+        detections: Vec<Detection>,
+        /// What each channel did with each slice.
+        ticks: Vec<TickRecord>,
+        /// How long each channel spent deciding, in milliseconds.
+        elapsed: Vec<(Channel, f64)>,
+        /// How many observations were taken: one per channel and tick.
+        observations: u64,
+        /// Which lane each recording was heard on.
+        lanes: LaneState,
+    }
+
+    impl Collector {
+        /// Add the time a channel spent on a slice.
+        fn add_elapsed(&mut self, channel: Channel, ms: f64) {
+            match self.elapsed.iter_mut().find(|(other, _)| *other == channel) {
+                Some((_, total)) => *total += ms,
+                None => self.elapsed.push((channel, ms)),
+            }
+        }
+    }
+
+    /// Put a finished run together.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        plan: &Plan,
+        audio_seconds: f64,
+        base: &WavViews,
+        mixes: &[Mixed],
+        reports: Vec<ChannelReport>,
+        collector: Collector,
+        wall_seconds: f64,
+        labels: &MultiLabels,
+    ) -> Replay {
+        let Collector {
+            detections,
+            ticks,
+            elapsed,
+            observations,
+            ..
+        } = collector;
+        let mut detections = detections;
+        // The order of the reports does not depend on the order the channels
+        // happened to answer in, so two runs can be compared.
+        detections.sort_by(|left, right| {
+            left.time
+                .partial_cmp(&right.time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.channel.cmp(&right.channel))
+                .then_with(|| left.lane.cmp(&right.lane))
+        });
         let score = score_truths(&labels.instances, &detections, labels.coverage);
-        Ok(Replay {
+        let channel_ms = elapsed
+            .iter()
+            .map(|(channel, ms)| ChannelTiming {
+                channel: channel.id().to_string(),
+                elapsed_ms: *ms,
+                slices: ticks
+                    .iter()
+                    .filter(|tick| tick.channel == channel.id())
+                    .count() as u64,
+            })
+            .collect();
+        Replay {
             pace: plan.pace,
             interval: plan.interval,
+            npc_mode: match plan.npc_mode {
+                NpcMode::Completion => "completion".to_string(),
+                NpcMode::Precision => "precision".to_string(),
+            },
+            concurrency: plan.concurrency,
+            queue_depth: plan.queue_depth,
             audio_seconds,
             wall_seconds,
             observations,
@@ -1049,11 +1655,46 @@ pub mod replay {
                     gain: mix.gain,
                     lane: mix.lane.clone(),
                     seconds: mix.seconds(),
+                    snr_db: mix_snr_db(base, mix),
                 })
                 .collect(),
             detections,
             score,
-        })
+            ticks,
+            channel_ms,
+        }
+    }
+
+    /// How loud a mixed-in recording is next to the main one, in decibels.
+    ///
+    /// This is the level of the interference against the recording it is
+    /// played over: the higher the number, the harder the mix is to hear.
+    fn mix_snr_db(base: &WavViews, mix: &Mixed) -> Option<f64> {
+        let rate = f64::from(base.rate);
+        let start = mix.offset.max(0.0);
+        let from = ((start * rate).round() as usize).min(base.mid.len());
+        let to = (((start + mix.seconds()) * rate).round() as usize).min(base.mid.len());
+        if to <= from {
+            return None;
+        }
+        let main = rms(&base.mid[from..to]);
+        let mixed = rms(&mix.views.mid) * mix.gain;
+        if main <= 0.0 || mixed <= 0.0 {
+            return None;
+        }
+        Some(20.0 * (main / mixed).log10())
+    }
+
+    /// The level of a piece of audio.
+    fn rms(samples: &[f32]) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = samples
+            .iter()
+            .map(|sample| f64::from(*sample) * f64::from(*sample))
+            .sum();
+        (sum / samples.len() as f64).sqrt()
     }
 
     /// One channel of a replay: the matcher and the audio it is fed.
@@ -1064,7 +1705,7 @@ pub mod replay {
         stream: Stream,
         /// The audio this channel is fed: the downmix first, then the raw
         /// channels.
-        views: Rc<WavViews>,
+        views: Arc<WavViews>,
     }
 
     /// Hand one slice of the recording to every channel.
@@ -1082,30 +1723,35 @@ pub mod replay {
 
     /// Take what the matcher believes right now, on every channel.
     ///
-    /// Returns how many channels were looked at: one observation per channel
-    /// and tick, whether or not the channel had something to say.
+    /// One observation is taken per channel and tick, whether or not the
+    /// channel had something to say. The time the matcher spent on the tick
+    /// is kept, and the diagnostics of the tick are read when they are
+    /// wanted: they say what the matcher did with the slice.
     fn observe(
         feeds: &mut [Feed],
         mixes: &[Mixed],
         time: f64,
-        detections: &mut Vec<Detection>,
-        lanes: &mut LaneState,
-    ) -> u64 {
-        let mut count = 0;
+        slice_seconds: f64,
+        collector: &mut Collector,
+        collect: bool,
+    ) {
         for feed in feeds.iter_mut() {
             let name = feed.channel.id().to_string();
-            count += 1;
+            let started = Instant::now();
+            collector.observations += 1;
             if let Some((audio_id, position)) = feed.stream.locked(time) {
-                let lane = lane_for(mixes, lanes, feed.channel, &audio_id, time);
+                let lane = lane_for(mixes, &collector.lanes, feed.channel, &audio_id, time);
                 // A recording that is heard for the first time while a mix is
                 // playing is the one the mix carried.
                 if let Some(mix) = mix_at(mixes, feed.channel, time) {
-                    if !lanes.seen(feed.channel, &audio_id) {
-                        lanes.note_mixed(feed.channel, &mix.lane, &audio_id);
+                    if !collector.lanes.seen(feed.channel, &audio_id) {
+                        collector
+                            .lanes
+                            .note_mixed(feed.channel, &mix.lane, &audio_id);
                     }
                 }
-                lanes.remember(feed.channel, &audio_id);
-                detections.push(Detection {
+                collector.lanes.remember(feed.channel, &audio_id);
+                collector.detections.push(Detection {
                     channel: name.clone(),
                     lane,
                     audio_id,
@@ -1115,7 +1761,7 @@ pub mod replay {
                 });
             }
             if let Some((audio_id, position)) = feed.stream.partner_locked(time) {
-                detections.push(Detection {
+                collector.detections.push(Detection {
                     channel: name.clone(),
                     lane: SECOND_LANE.to_string(),
                     audio_id,
@@ -1129,8 +1775,14 @@ pub mod replay {
             // count for an instance.
             if let Some(caption) = feed.stream.caption(time) {
                 if caption.predicted {
-                    let lane = lane_for(mixes, lanes, feed.channel, &caption.audio_id, time);
-                    detections.push(Detection {
+                    let lane = lane_for(
+                        mixes,
+                        &collector.lanes,
+                        feed.channel,
+                        &caption.audio_id,
+                        time,
+                    );
+                    collector.detections.push(Detection {
                         channel: name.clone(),
                         lane,
                         audio_id: caption.audio_id,
@@ -1140,8 +1792,22 @@ pub mod replay {
                     });
                 }
             }
+            let decision_ms = started.elapsed().as_secs_f64() * 1000.0;
+            collector.add_elapsed(feed.channel, decision_ms);
+            // The diagnostics say what the matcher did with this slice.
+            let diagnostics = if collect {
+                Some(diagnostics::parse(&feed.stream.take_diagnostics()))
+            } else {
+                None
+            };
+            collector.ticks.push(TickRecord {
+                channel: name,
+                time,
+                decision_ms,
+                slice_seconds,
+                diagnostics,
+            });
         }
-        count
     }
 
     /// The mix that is playing on a channel at a time.
@@ -1268,6 +1934,940 @@ pub mod replay {
         if target > elapsed {
             std::thread::sleep(Duration::from_secs_f64(target - elapsed));
         }
+    }
+
+    /// The production-shaped replay: every channel consumes the same
+    /// recording at the same time.
+    ///
+    /// The serial path hands one slice to every channel in turn, so a slow
+    /// channel holds the others up and the channels never compete for the
+    /// machine. In production the capture layer feeds every channel at once
+    /// and each channel runs on its own thread: a channel that falls behind
+    /// fills its capture queue, and the capture waits for it.
+    ///
+    /// This replay does the same thing. Every channel gets its own thread and
+    /// its own bounded queue of slices, the producer hands each slice to every
+    /// channel, and a channel that cannot keep up fills its queue and holds
+    /// the producer up instead of the slices being dropped. The matcher of a
+    /// channel is opened inside its own thread, so the resources it holds are
+    /// never moved between threads.
+    pub mod concurrent {
+        use super::{
+            lane_for, mix_at, ChannelReport, Collector, LaneState, Mixed, Plan, Prepared, Replay,
+            TickRecord,
+        };
+        use crate::{
+            radio::{Channel, Radio},
+            settings::NpcMode,
+            wav::WavViews,
+            Result,
+        };
+        use std::{
+            path::Path,
+            sync::{mpsc, Arc},
+            thread,
+            time::Instant,
+        };
+
+        use super::super::{Detection, MultiLabels, SECOND_LANE};
+
+        /// One slice of the recording on its way to a channel.
+        #[derive(Clone, Copy, Debug)]
+        struct Slice {
+            /// The first frame of the slice.
+            start: usize,
+            /// How many frames it holds.
+            take: usize,
+            /// The audio time the slice ends at.
+            end: f64,
+        }
+
+        /// What one channel made of the recording.
+        struct Outcome {
+            /// The channel the thread ran.
+            channel: Channel,
+            /// Whether the channel could be opened.
+            opened: bool,
+            /// Why it could not be opened.
+            error: Option<String>,
+            /// What it reported.
+            detections: Vec<Detection>,
+            /// What it did with each slice.
+            ticks: Vec<TickRecord>,
+            /// How long it spent deciding, in milliseconds.
+            elapsed_ms: f64,
+        }
+
+        /// Feed the recording to every channel at once, one thread each.
+        pub fn play(prepared: Prepared, plan: Plan, labels: &MultiLabels) -> Result<Replay> {
+            let Prepared {
+                root,
+                language,
+                views,
+                frames,
+                rate,
+                audio_seconds,
+                mixes,
+                audio,
+            } = prepared;
+
+            let mut senders: Vec<(Channel, mpsc::SyncSender<Slice>)> = Vec::new();
+            let mut handles = Vec::new();
+            for (channel, channel_views) in &audio {
+                // A bounded queue: a channel that cannot keep up holds the
+                // capture up instead of the capture dropping slices.
+                let (sender, receiver) = mpsc::sync_channel::<Slice>(plan.queue_depth.max(1));
+                let root = root.clone();
+                let language = language.clone();
+                let views = Arc::clone(channel_views);
+                let mixes = mixes.clone();
+                let npc_mode = plan.npc_mode;
+                let collect = plan.collect_diagnostics;
+                let channel = *channel;
+                let handle = thread::spawn(move || {
+                    run_channel(
+                        channel, &root, &language, rate, views, mixes, npc_mode, collect, receiver,
+                    )
+                });
+                senders.push((channel, sender));
+                handles.push(handle);
+            }
+
+            // The producer: every slice goes to every channel, and a channel
+            // that cannot take it holds the capture up.
+            let started = Instant::now();
+            let mut live: Vec<bool> = vec![true; senders.len()];
+            let step = match plan.interval {
+                Some(interval) => ((interval * f64::from(rate)).round() as usize).max(1),
+                None => frames.max(1),
+            };
+            let mut offset = 0usize;
+            let mut time = 0.0f64;
+            let mut rotation = 0usize;
+            while offset < frames {
+                let take = step.min(frames - offset);
+                let end = time + take as f64 / f64::from(rate);
+                let slice = Slice {
+                    start: offset,
+                    take,
+                    end,
+                };
+                // The channels are served in turn, and the order is rotated:
+                // no channel is always the last one to be fed.
+                for index in 0..senders.len() {
+                    let position = (index + rotation) % senders.len();
+                    if !live[position] {
+                        continue;
+                    }
+                    let Some((_, sender)) = senders.get(position) else {
+                        continue;
+                    };
+                    if sender.send(slice).is_err() {
+                        // The channel stopped taking slices: it is out of the
+                        // run, and it must not hold the capture up.
+                        live[position] = false;
+                    }
+                }
+                rotation += 1;
+                offset += take;
+                time = end;
+                super::wait_for(&started, time, plan.pace, plan.speed);
+            }
+            // The channels are done when their queues run dry.
+            drop(senders);
+
+            let mut outcomes: Vec<Outcome> = Vec::new();
+            for handle in handles {
+                let joined = handle
+                    .join()
+                    .map_err(|_| "a channel thread panicked".to_string())?;
+                outcomes.push(joined?);
+            }
+            let mut reports: Vec<ChannelReport> = Vec::new();
+            for (channel, _) in &audio {
+                let outcome = outcomes.iter().find(|outcome| outcome.channel == *channel);
+                reports.push(ChannelReport {
+                    channel: channel.id().to_string(),
+                    opened: outcome.map_or(false, |outcome| outcome.opened),
+                    error: outcome.and_then(|outcome| outcome.error.clone()),
+                });
+            }
+            let mut collector = Collector::default();
+            for outcome in outcomes {
+                collector.detections.extend(outcome.detections);
+                collector.observations += outcome.ticks.len() as u64;
+                collector.add_elapsed(outcome.channel, outcome.elapsed_ms);
+                collector.ticks.extend(outcome.ticks);
+            }
+            let wall_seconds = started.elapsed().as_secs_f64();
+            Ok(super::assemble(
+                &plan,
+                audio_seconds,
+                &views,
+                &mixes,
+                reports,
+                collector,
+                wall_seconds,
+                labels,
+            ))
+        }
+
+        /// Run one channel: open it, then take slices out of the queue until
+        /// the queue is empty.
+        #[allow(clippy::too_many_arguments)]
+        fn run_channel(
+            channel: Channel,
+            root: &Path,
+            language: &str,
+            rate: u32,
+            views: Arc<WavViews>,
+            mixes: Vec<Mixed>,
+            npc_mode: NpcMode,
+            collect: bool,
+            receiver: mpsc::Receiver<Slice>,
+        ) -> Result<Outcome> {
+            let opened =
+                Radio::open_channel(root, language, channel).and_then(|radio| radio.stream(rate));
+            let (stream, error) = match opened {
+                Ok(stream) => (Some(stream), None),
+                Err(error) => (None, Some(error.to_string())),
+            };
+            let Some(mut stream) = stream else {
+                return Ok(Outcome {
+                    channel,
+                    opened: false,
+                    error,
+                    detections: Vec::new(),
+                    ticks: Vec::new(),
+                    elapsed_ms: 0.0,
+                });
+            };
+            // The NPC channel is told how far it may go: the mode is set on
+            // the stream that does the recognising.
+            if channel == Channel::Npc {
+                stream.set_npc_mode(npc_mode);
+            }
+            let name = channel.id().to_string();
+            let mut lanes = LaneState::default();
+            let mut detections: Vec<Detection> = Vec::new();
+            let mut ticks: Vec<TickRecord> = Vec::new();
+            let mut elapsed_ms = 0.0;
+            for slice in receiver {
+                let started = Instant::now();
+                let view_list = views.views();
+                let chunk: Vec<&[f32]> = view_list
+                    .iter()
+                    .map(|view| &view[slice.start..slice.start + slice.take])
+                    .collect();
+                stream.push_views(&chunk, slice.end)?;
+                // The same three questions the serial path asks.
+                if let Some((audio_id, position)) = stream.locked(slice.end) {
+                    let lane = lane_for(&mixes, &lanes, channel, &audio_id, slice.end);
+                    // A recording that is heard for the first time while a mix
+                    // is playing is the one the mix carried.
+                    if let Some(mix) = mix_at(&mixes, channel, slice.end) {
+                        if !lanes.seen(channel, &audio_id) {
+                            lanes.note_mixed(channel, &mix.lane, &audio_id);
+                        }
+                    }
+                    lanes.remember(channel, &audio_id);
+                    detections.push(Detection {
+                        channel: name.clone(),
+                        lane,
+                        audio_id,
+                        position,
+                        time: slice.end,
+                        predicted: false,
+                    });
+                }
+                if let Some((audio_id, position)) = stream.partner_locked(slice.end) {
+                    detections.push(Detection {
+                        channel: name.clone(),
+                        lane: SECOND_LANE.to_string(),
+                        audio_id,
+                        position,
+                        time: slice.end,
+                        predicted: false,
+                    });
+                }
+                // A bridge answer is a guess, not a confirmation.
+                if let Some(caption) = stream.caption(slice.end) {
+                    if caption.predicted {
+                        let lane = lane_for(&mixes, &lanes, channel, &caption.audio_id, slice.end);
+                        detections.push(Detection {
+                            channel: name.clone(),
+                            lane,
+                            audio_id: caption.audio_id,
+                            position: caption.cue.start,
+                            time: slice.end,
+                            predicted: true,
+                        });
+                    }
+                }
+                let decision_ms = started.elapsed().as_secs_f64() * 1000.0;
+                elapsed_ms += decision_ms;
+                // The diagnostics say what the matcher did with this slice.
+                let diagnostics = if collect {
+                    Some(super::super::diagnostics::parse(&stream.take_diagnostics()))
+                } else {
+                    None
+                };
+                ticks.push(TickRecord {
+                    channel: name.clone(),
+                    time: slice.end,
+                    decision_ms,
+                    slice_seconds: slice.take as f64 / f64::from(rate),
+                    diagnostics,
+                });
+            }
+            Ok(Outcome {
+                channel,
+                opened: true,
+                error: None,
+                detections,
+                ticks,
+                elapsed_ms,
+            })
+        }
+    }
+}
+
+/// The files a benchmark run leaves behind.
+///
+/// The files are written only when the caller asks for them: an ordinary run
+/// must not touch the disk. Every file names the pace the run was played in,
+/// because a recording that was played offline does not say how fast the
+/// matcher answers a live line.
+pub mod artifacts {
+    use super::{
+        best_instance,
+        diagnostics::Line,
+        replay::{Concurrency, Replay, TickRecord},
+        Detection, MultiLabels, Truth, OFFSET_TOLERANCE,
+    };
+    use crate::Result;
+    use serde::Serialize;
+    use std::path::{Path, PathBuf};
+
+    /// The note every artefact carries about its pace.
+    ///
+    /// An offline run answers the question "was the right recording found",
+    /// not the question "how often is a live line recognised in time".
+    pub const PACE_NOTE: &str = "offline 结果不代表异步识别率";
+
+    /// The channel the NPC side of the game is on.
+    const NPC_CHANNEL: &str = "npc";
+
+    /// The channel the police radio is on.
+    const POLICE_CHANNEL: &str = "police_unified";
+
+    /// One line of the comparison file.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct Row {
+        /// The recording the line is about.
+        pub sample: String,
+        /// The NPC mode the run used.
+        pub mode: String,
+        /// The pace the run was played in.
+        pub pace: String,
+        /// The channel that reported the answer.
+        pub channel: String,
+        /// How loud the interference was, in decibels.
+        pub snr_db: Option<f64>,
+        /// The recording that was recognised.
+        pub top_track: String,
+        /// Whether it was the right one.
+        pub correct: Option<bool>,
+        /// How far off the labelled place was, in seconds.
+        pub offset_s: Option<f64>,
+        /// How long the channel spent deciding, in milliseconds.
+        pub decisions_ms: f64,
+        /// Everything else worth saying about the line.
+        pub notes: String,
+    }
+
+    /// One entry of the NPC masking file.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct Masking {
+        /// The recording the entry is about.
+        pub sample: String,
+        /// The interference that was folded into the recording.
+        pub mix: String,
+        /// How loud the interference was, in decibels.
+        pub snr_db: Option<f64>,
+        /// The NPC mode the run used.
+        pub mode: String,
+        /// The recording the NPC channel settled on.
+        pub candidate_track: Option<String>,
+        /// Whether it was the right one.
+        pub correct: Option<bool>,
+        /// When the right recording was first confirmed, in seconds.
+        pub first_correct_confirm_s: Option<f64>,
+        /// Why the answer was refused, when it was.
+        pub reject_reason: String,
+        /// Whether an answer was made up rather than heard.
+        pub predicted_generated: bool,
+        /// Whether the made-up answer was shown.
+        pub predicted_shown: bool,
+        /// How long the NPC channel spent deciding, in milliseconds.
+        pub elapsed_ms: f64,
+    }
+
+    /// The file the masking entries are written into.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct MaskingFile {
+        /// What the pace means for the numbers in the file.
+        pub note: String,
+        /// The pace the run was played in.
+        pub pace: String,
+        /// Which run the entries are from.
+        pub run: String,
+        /// The NPC mode the run used.
+        pub mode: String,
+        /// The entries.
+        pub samples: Vec<Masking>,
+    }
+
+    /// One scheduling event on the police channel.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct Event {
+        /// When it happened, in seconds of the recording.
+        pub t: f64,
+        /// What kind of event it was.
+        pub kind: String,
+        /// The view it was about, when the diagnostics name one.
+        pub view: Option<u16>,
+        /// The start of the capture it came from.
+        pub capture_start: Option<f64>,
+        /// The end of the capture it came from.
+        pub capture_end: Option<f64>,
+        /// What came of it.
+        pub status: String,
+        /// How old the capture was when the event happened, in milliseconds.
+        pub age_ms: Option<f64>,
+        /// Why it came to that.
+        pub reason: String,
+    }
+
+    /// The file the scheduling events are written into.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct ScheduleFile {
+        /// What the pace means for the numbers in the file.
+        pub note: String,
+        /// The pace the run was played in.
+        pub pace: String,
+        /// Which run the events are from.
+        pub run: String,
+        /// Where the events were read from.
+        pub source: String,
+        /// The fields the diagnostics do not carry.
+        pub missing: String,
+        /// The events.
+        pub events: Vec<Event>,
+    }
+
+    /// Write the artefacts of two runs into a directory.
+    ///
+    /// The baseline and the run after it are written in the same shape, so
+    /// the two files can be read side by side.
+    pub fn write(
+        dir: &Path,
+        wav_path: &Path,
+        labels: &MultiLabels,
+        baseline: &Replay,
+        after: &Replay,
+    ) -> Result<Vec<PathBuf>> {
+        std::fs::create_dir_all(dir)?;
+        let sample = wav_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| wav_path.display().to_string());
+        let before = match baseline.concurrency {
+            Concurrency::Serial => "serial-baseline",
+            Concurrency::Concurrent => "concurrent-baseline",
+        };
+        let after_run = match after.concurrency {
+            Concurrency::Serial => "serial-after",
+            Concurrency::Concurrent => "concurrent-after",
+        };
+        Ok(vec![
+            comparison(
+                dir,
+                &sample,
+                labels,
+                &[(before, baseline), (after_run, after)],
+            )?,
+            masking(
+                dir,
+                "npc_masking_baseline.json",
+                before,
+                &sample,
+                labels,
+                baseline,
+            )?,
+            masking(
+                dir,
+                "npc_masking_after.json",
+                after_run,
+                &sample,
+                labels,
+                after,
+            )?,
+            schedule(dir, "police_schedule_before.json", before, baseline)?,
+            schedule(dir, "police_schedule_after.json", after_run, after)?,
+        ])
+    }
+
+    /// Write the comparison file: one line per decision.
+    fn comparison(
+        dir: &Path,
+        sample: &str,
+        labels: &MultiLabels,
+        runs: &[(&str, &Replay)],
+    ) -> Result<PathBuf> {
+        let mut csv = String::from(
+            "sample,mode,pace,channel,snr_db,top_track,correct,offset_s,decisions_ms,notes\n",
+        );
+        for (run, replay) in runs {
+            let snr = worst_snr(replay);
+            for detection in &replay.detections {
+                let row = row(sample, replay, detection, snr, labels, run);
+                csv.push_str(&to_csv(&[
+                    row.sample,
+                    row.mode,
+                    row.pace,
+                    row.channel,
+                    row.snr_db
+                        .map(|value| format!("{value:.2}"))
+                        .unwrap_or_default(),
+                    row.top_track,
+                    row.correct
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    row.offset_s
+                        .map(|value| format!("{value:.3}"))
+                        .unwrap_or_default(),
+                    format!("{:.3}", row.decisions_ms),
+                    row.notes,
+                ]));
+                csv.push('\n');
+            }
+        }
+        let path = dir.join("recognition_comparison.csv");
+        std::fs::write(&path, csv)?;
+        Ok(path)
+    }
+
+    /// The line of one decision.
+    fn row(
+        sample: &str,
+        replay: &Replay,
+        detection: &Detection,
+        snr: Option<f64>,
+        labels: &MultiLabels,
+        run: &str,
+    ) -> Row {
+        let (correct, offset) = judged(detection, &labels.instances);
+        Row {
+            sample: sample.to_string(),
+            mode: replay.npc_mode.clone(),
+            pace: pace_name(replay.pace).to_string(),
+            channel: detection.channel.clone(),
+            snr_db: snr,
+            top_track: detection.audio_id.clone(),
+            correct,
+            offset_s: offset,
+            decisions_ms: decisions_ms(replay, detection),
+            notes: format!(
+                "run={run};lane={};{};wall_s={:.3}",
+                detection.lane,
+                if detection.predicted {
+                    "predicted"
+                } else {
+                    "confirmed"
+                },
+                replay.wall_seconds
+            ),
+        }
+    }
+
+    /// Write the NPC masking file.
+    fn masking(
+        dir: &Path,
+        name: &str,
+        run: &str,
+        sample: &str,
+        labels: &MultiLabels,
+        replay: &Replay,
+    ) -> Result<PathBuf> {
+        let file = MaskingFile {
+            note: PACE_NOTE.to_string(),
+            pace: pace_name(replay.pace).to_string(),
+            run: run.to_string(),
+            mode: replay.npc_mode.clone(),
+            samples: masking_entries(sample, labels, replay),
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, serde_json::to_string_pretty(&file)?)?;
+        Ok(path)
+    }
+
+    /// The masking entries of one run.
+    ///
+    /// One entry per interference that was folded into the recording: the
+    /// NPC channel saw them all at once, but each of them has its own
+    /// loudness.
+    fn masking_entries(sample: &str, labels: &MultiLabels, replay: &Replay) -> Vec<Masking> {
+        let npc_ticks: Vec<&TickRecord> = replay
+            .ticks
+            .iter()
+            .filter(|tick| tick.channel == NPC_CHANNEL)
+            .collect();
+        let npc_detections: Vec<&Detection> = replay
+            .detections
+            .iter()
+            .filter(|detection| detection.channel == NPC_CHANNEL)
+            .collect();
+        let generated: u64 = npc_ticks
+            .iter()
+            .filter_map(|tick| tick.diagnostics.as_ref())
+            .map(|line| line.counter("npc_predicted_generated"))
+            .sum();
+        let shown: u64 = npc_ticks
+            .iter()
+            .filter_map(|tick| tick.diagnostics.as_ref())
+            .map(|line| line.counter("npc_predicted_shown"))
+            .sum();
+        let elapsed_ms = replay
+            .channel_ms
+            .iter()
+            .find(|timing| timing.channel == NPC_CHANNEL)
+            .map(|timing| timing.elapsed_ms)
+            .unwrap_or_else(|| npc_ticks.iter().map(|tick| tick.decision_ms).sum::<f64>());
+        let candidate = npc_detections
+            .first()
+            .map(|detection| detection.audio_id.clone())
+            .or_else(|| candidate_from_diagnostics(&npc_ticks));
+        let correct = npc_detections
+            .first()
+            .and_then(|detection| judged(detection, &labels.instances).0);
+        let first_correct_confirm_s = npc_detections
+            .iter()
+            .filter(|detection| !detection.predicted)
+            .find(|detection| judged(detection, &labels.instances).0 == Some(true))
+            .map(|detection| detection.time);
+        let reject_reason = reject_reason(&npc_ticks, npc_detections.is_empty());
+        let mixes = mix_entries(replay);
+        if mixes.is_empty() {
+            return vec![Masking {
+                sample: sample.to_string(),
+                mix: String::new(),
+                snr_db: None,
+                mode: replay.npc_mode.clone(),
+                candidate_track: candidate.clone(),
+                correct,
+                first_correct_confirm_s,
+                reject_reason: reject_reason.clone(),
+                predicted_generated: generated > 0,
+                predicted_shown: shown > 0,
+                elapsed_ms,
+            }];
+        }
+        mixes
+            .into_iter()
+            .map(|(mix, snr_db)| Masking {
+                sample: sample.to_string(),
+                mix,
+                snr_db,
+                mode: replay.npc_mode.clone(),
+                candidate_track: candidate.clone(),
+                correct,
+                first_correct_confirm_s,
+                reject_reason: reject_reason.clone(),
+                predicted_generated: generated > 0,
+                predicted_shown: shown > 0,
+                elapsed_ms,
+            })
+            .collect()
+    }
+
+    /// Write the police schedule file.
+    fn schedule(dir: &Path, name: &str, run: &str, replay: &Replay) -> Result<PathBuf> {
+        let events = schedule_events(replay);
+        let file = ScheduleFile {
+            note: PACE_NOTE.to_string(),
+            pace: pace_name(replay.pace).to_string(),
+            run: run.to_string(),
+            source: "the diagnostics of the police channel, one tick at a time".to_string(),
+            missing: "the diagnostics carry no view id, no capture window and no capture age; \
+                 those fields are null"
+                .to_string(),
+            events,
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, serde_json::to_string_pretty(&file)?)?;
+        Ok(path)
+    }
+
+    /// The scheduling events of one run.
+    fn schedule_events(replay: &Replay) -> Vec<Event> {
+        let mut events = Vec::new();
+        for tick in replay
+            .ticks
+            .iter()
+            .filter(|tick| tick.channel == POLICE_CHANNEL)
+        {
+            let Some(line) = tick.diagnostics.as_ref() else {
+                continue;
+            };
+            events.extend(events_of_tick(tick, line));
+        }
+        events
+    }
+
+    /// The events of one tick of the police channel.
+    fn events_of_tick(tick: &TickRecord, line: &Line) -> Vec<Event> {
+        let mut events = Vec::new();
+        fn push(
+            events: &mut Vec<Event>,
+            tick: &TickRecord,
+            kind: &str,
+            status: &str,
+            reason: String,
+        ) {
+            events.push(Event {
+                t: tick.time,
+                kind: kind.to_string(),
+                view: None,
+                capture_start: None,
+                capture_end: None,
+                status: status.to_string(),
+                age_ms: None,
+                reason,
+            });
+        }
+        if line.counter("matched") > 0 {
+            push(
+                &mut events,
+                tick,
+                "match",
+                "matched",
+                line.sample("last_confirm")
+                    .or_else(|| line.sample("last_seq"))
+                    .or_else(|| line.sample("last"))
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        if line.counter("confirm_failed") > 0 {
+            push(
+                &mut events,
+                tick,
+                "confirm_failed",
+                "rejected",
+                line.sample("last_confirm").unwrap_or_default().to_string(),
+            );
+        }
+        if line.counter("below_votes") > 0 {
+            push(
+                &mut events,
+                tick,
+                "below_votes",
+                "rejected",
+                "the votes were below the threshold".to_string(),
+            );
+        }
+        if line.counter("no_candidate") > 0 {
+            push(
+                &mut events,
+                tick,
+                "no_candidate",
+                "rejected",
+                "no candidate in the window".to_string(),
+            );
+        }
+        if line.counter("residual_requested") > 0 {
+            push(
+                &mut events,
+                tick,
+                "residual_request",
+                "requested",
+                line.sample("last_residual").unwrap_or_default().to_string(),
+            );
+        }
+        if line.counter("seq_live") > 0 {
+            push(
+                &mut events,
+                tick,
+                "sequence",
+                "live",
+                line.sample("last_seq").unwrap_or_default().to_string(),
+            );
+        }
+        if line.counter("windows") > 0 && events.is_empty() {
+            push(
+                &mut events,
+                tick,
+                "window",
+                "probed",
+                format!("{} windows", line.counter("windows")),
+            );
+        }
+        // The age of the capture is only known for the probes.
+        let age_ms = match line.counter("ref_ms_last") {
+            0 => None,
+            value => Some(value as f64),
+        };
+        for event in &mut events {
+            event.age_ms = age_ms;
+        }
+        events
+    }
+
+    /// Whether a decision is the right one, and how far off it was.
+    fn judged(detection: &Detection, instances: &[Truth]) -> (Option<bool>, Option<f64>) {
+        let Some((index, error)) = best_instance(instances, detection) else {
+            return (None, None);
+        };
+        let instance = &instances[index];
+        let correct =
+            error <= OFFSET_TOLERANCE && !(detection.predicted && !instance.allow_prediction);
+        (Some(correct), Some(error))
+    }
+
+    /// How long the channel spent deciding when it reported this decision.
+    fn decisions_ms(replay: &Replay, detection: &Detection) -> f64 {
+        replay
+            .ticks
+            .iter()
+            .find(|tick| {
+                tick.channel == detection.channel && (tick.time - detection.time).abs() < 1e-6
+            })
+            .map(|tick| tick.decision_ms)
+            .unwrap_or(0.0)
+    }
+
+    /// The loudness of the loudest interference of a run.
+    fn worst_snr(replay: &Replay) -> Option<f64> {
+        replay
+            .mixes
+            .iter()
+            .filter_map(|mix| mix.snr_db)
+            .fold(None, |worst: Option<f64>, snr| {
+                Some(worst.map_or(snr, |worst| worst.min(snr)))
+            })
+    }
+
+    /// The interferences of a run, with their loudness.
+    fn mix_entries(replay: &Replay) -> Vec<(String, Option<f64>)> {
+        replay
+            .mixes
+            .iter()
+            .map(|mix| {
+                (
+                    Path::new(&mix.path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| mix.path.clone()),
+                    mix.snr_db,
+                )
+            })
+            .collect()
+    }
+
+    /// The recording the NPC channel settled on, when it said so itself.
+    fn candidate_from_diagnostics(ticks: &[&TickRecord]) -> Option<String> {
+        for tick in ticks.iter().rev() {
+            let Some(line) = tick.diagnostics.as_ref() else {
+                continue;
+            };
+            for key in ["last_npc", "last_rescue", "last"] {
+                let Some(sample) = line.sample(key) else {
+                    continue;
+                };
+                if let Some(track) = track_of(sample) {
+                    return Some(track);
+                }
+            }
+        }
+        None
+    }
+
+    /// The recording a sample names, when it names one.
+    fn track_of(sample: &str) -> Option<String> {
+        let mut words = sample.split_whitespace();
+        while let Some(word) = words.next() {
+            if word == "track" {
+                let track = words.next()?;
+                return Some(track.trim_end_matches(['=', ':']).to_string());
+            }
+            if let Some(track) = word.strip_prefix("track=") {
+                return Some(track.to_string());
+            }
+            if let Some(track) = word.strip_prefix("top=") {
+                return Some(track.to_string());
+            }
+        }
+        None
+    }
+
+    /// Why the NPC channel did not answer.
+    fn reject_reason(ticks: &[&TickRecord], no_answer: bool) -> String {
+        let counters = [
+            ("npc_reject_fresh", "rej_fresh"),
+            ("npc_reject_span", "rej_span"),
+            ("npc_reject_hashes", "rej_hashes"),
+            ("npc_reject_ends", "rej_ends"),
+            ("npc_reject_coverage", "rej_cov"),
+            ("npc_reject_age", "rej_age"),
+            ("npc_reject_volume", "rej_vol"),
+            ("npc_reject_votes", "rej_votes"),
+            ("npc_reject_text_consensus", "rej_text"),
+        ];
+        let mut totals = Vec::new();
+        for (key, name) in counters {
+            let total: u64 = ticks
+                .iter()
+                .filter_map(|tick| tick.diagnostics.as_ref())
+                .map(|line| line.counter(key))
+                .sum();
+            if total > 0 {
+                totals.push(format!("{name}={total}"));
+            }
+        }
+        if totals.is_empty() {
+            if no_answer {
+                return "no candidate".to_string();
+            }
+            return String::new();
+        }
+        totals.join(" ")
+    }
+
+    /// The name of a pace.
+    fn pace_name(pace: super::Pace) -> &'static str {
+        match pace {
+            super::Pace::Offline => "offline",
+            super::Pace::Realtime => "realtime",
+        }
+    }
+
+    /// One CSV line, with the fields that need it quoted.
+    fn to_csv(fields: &[String]) -> String {
+        let mut line = String::new();
+        for (index, field) in fields.iter().enumerate() {
+            if index > 0 {
+                line.push(',');
+            }
+            if field.contains(',') || field.contains('"') || field.contains('\n') {
+                line.push('"');
+                line.push_str(&field.replace('"', "\"\""));
+                line.push('"');
+            } else {
+                line.push_str(field);
+            }
+        }
+        line
     }
 }
 
@@ -1759,6 +3359,7 @@ mod replay_tests {
                 interval: Some(0.25),
                 speed: 1.0,
                 mix: Vec::new(),
+                ..Plan::default()
             },
         )
         .unwrap();
@@ -1792,6 +3393,7 @@ mod replay_tests {
                 interval: None,
                 speed: 1.0,
                 mix: Vec::new(),
+                ..Plan::default()
             },
         )
         .unwrap();
@@ -1819,6 +3421,7 @@ mod replay_tests {
                 interval: Some(0.25),
                 speed: 1.0,
                 mix: Vec::new(),
+                ..Plan::default()
             },
         )
         .unwrap();
@@ -1843,6 +3446,7 @@ mod replay_tests {
                 interval: Some(0.25),
                 speed: 0.0,
                 mix: Vec::new(),
+                ..Plan::default()
             },
         )
         .unwrap();
@@ -2070,6 +3674,7 @@ mod replay_tests {
                     channel: Some("radio".into()),
                     lane: None,
                 }],
+                ..Plan::default()
             },
         )
         .unwrap();
@@ -2134,6 +3739,7 @@ mod replay_tests {
                     channel: Some("radio".into()),
                     lane: None,
                 }],
+                ..Plan::default()
             },
         )
         .unwrap();
@@ -2169,6 +3775,7 @@ mod replay_tests {
                 channel: Some("radio".into()),
                 lane: None,
             }],
+            ..Plan::default()
         };
         let live = run(&dir, "zh-Hans", &recording, &labels, plan(1.0)).unwrap();
         assert_eq!(live.pace, Pace::Realtime);
@@ -2220,5 +3827,199 @@ mod replay_tests {
             .all(|channel| channel.error.is_some()));
         assert_eq!(report.score.detections, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_concurrent_replay_scores_what_the_serial_one_scores() {
+        let dir = scratch("concurrent");
+        write_fixture(&dir, 2, 2.0).unwrap();
+        let labels = fixture_labels(&dir);
+        let recording = dir.join("fixture.wav");
+        let serial = run(&dir, "zh-Hans", &recording, &labels, Plan::default()).unwrap();
+        let concurrent = run(
+            &dir,
+            "zh-Hans",
+            &recording,
+            &labels,
+            Plan {
+                concurrency: super::replay::Concurrency::Concurrent,
+                queue_depth: 2,
+                ..Plan::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(serial.concurrency, super::replay::Concurrency::Serial);
+        assert_eq!(
+            concurrent.concurrency,
+            super::replay::Concurrency::Concurrent
+        );
+        assert_eq!(concurrent.queue_depth, 2);
+        assert_eq!(serial.npc_mode, "completion");
+        assert_eq!(concurrent.npc_mode, "completion");
+        assert_eq!(concurrent.score.correct, serial.score.correct);
+        assert_eq!(concurrent.score.detections, serial.score.detections);
+        assert_eq!(concurrent.detections.len(), serial.detections.len());
+        assert!(concurrent.channels.iter().any(|channel| channel.opened));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_npc_mode_the_plan_names_is_the_one_the_report_records() {
+        let dir = scratch("npc-mode");
+        write_fixture(&dir, 2, 2.0).unwrap();
+        let labels = fixture_labels(&dir);
+        let recording = dir.join("fixture.wav");
+        let report = run(
+            &dir,
+            "zh-Hans",
+            &recording,
+            &labels,
+            Plan {
+                npc_mode: crate::settings::NpcMode::Precision,
+                ..Plan::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.npc_mode, "precision");
+        assert!(report.channels.iter().any(|channel| channel.opened));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_artifacts_of_two_runs_are_written_in_the_same_shape() {
+        let dir = scratch("artifacts");
+        write_fixture(&dir, 2, 2.0).unwrap();
+        let labels = fixture_labels(&dir);
+        let recording = dir.join("fixture.wav");
+        let plan = Plan {
+            collect_diagnostics: true,
+            ..Plan::default()
+        };
+        let baseline = run(&dir, "zh-Hans", &recording, &labels, plan.clone()).unwrap();
+        let after = run(
+            &dir,
+            "zh-Hans",
+            &recording,
+            &labels,
+            Plan {
+                concurrency: super::replay::Concurrency::Concurrent,
+                ..plan
+            },
+        )
+        .unwrap();
+        let out = dir.join("out");
+        let files = super::artifacts::write(&out, &recording, &labels, &baseline, &after).unwrap();
+        assert_eq!(files.len(), 5);
+        assert!(files.iter().all(|file| file.exists()));
+        for name in [
+            "npc_masking_baseline.json",
+            "npc_masking_after.json",
+            "police_schedule_before.json",
+            "police_schedule_after.json",
+        ] {
+            let text = std::fs::read_to_string(out.join(name)).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["note"], super::artifacts::PACE_NOTE, "{name}: {text}");
+            assert_eq!(value["pace"], "offline", "{name}: {text}");
+            assert!(value["events"].is_array() || value["samples"].is_array());
+        }
+        let csv = std::fs::read_to_string(out.join("recognition_comparison.csv")).unwrap();
+        assert!(csv.starts_with(
+            "sample,mode,pace,channel,snr_db,top_track,correct,offset_s,decisions_ms,notes\n"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::diagnostics;
+
+    const POLICE: &str =
+        "windows 3 queries 9 below_votes 1 no_candidate 2 matched 4 probe_ms last 5 \
+        max 6 trimmed 7 best (track 11 with 8 votes) top 9 votes (track 12) query 10 anchors 11 \
+        led 12 rej_fresh 13 rej_span 14 view_missing 15 \
+        police=windows 3 queries 9 below_votes 1 no_candidate 2 matched 4 probe_ms last 5 max 6 \
+        trimmed 7 best (track 11 with 8 votes) top 9 votes (track 12) query 10 anchors 11 led 12 \
+        rej_fresh 13 rej_span 14 view_missing 15 no_verify 16 no_waveform 17 no_spectrum 18 \
+        over_budget 19 confirm_failed 20 seq live 21 props 22 confirmed 23 continued 24 used 25 \
+        hits 26 residual req 27 nom 28 ver 29 rej 30 pub 31 att 32 sup 33 thr 34 que 35 exp 36 \
+        ref_ms last 37 max 38 last confirm 11 stage=accepted overlap=0.50s corr=0.91/0.80 \
+        decoy=0.10x0.20=0.30 cover=0.70 short=0.10 last seq 12 pos 12.500 seq \
+        last residual 13";
+
+    #[test]
+    fn the_police_part_has_its_own_max_and_samples() {
+        let line = diagnostics::parse(POLICE);
+        assert_eq!(line.counter("windows"), 3);
+        assert_eq!(line.counter("matched"), 4);
+        assert_eq!(line.counter("probe_ms_last"), 5);
+        assert_eq!(line.counter("probe_ms_max"), 6);
+        assert_eq!(line.counter("best_track"), 11);
+        assert_eq!(line.counter("best_votes"), 8);
+        assert_eq!(line.counter("top_track"), 12);
+        assert_eq!(line.counter("top_votes"), 9);
+        assert_eq!(line.counter("no_candidate"), 2);
+        assert_eq!(line.counter("below_votes"), 1);
+        assert_eq!(line.counter("no_verify"), 16);
+        assert_eq!(line.counter("confirm_failed"), 20);
+        assert_eq!(line.counter("seq_live"), 21);
+        assert_eq!(line.counter("seq_confirmed"), 23);
+        assert_eq!(line.counter("residual_requested"), 27);
+        assert_eq!(line.counter("ref_ms_last"), 37);
+        assert_eq!(line.counter("ref_ms_max"), 38);
+        assert_eq!(
+            line.sample("last_confirm"),
+            Some("11 stage=accepted overlap=0.50s corr=0.91/0.80 decoy=0.10x0.20=0.30 cover=0.70 short=0.10")
+        );
+        assert_eq!(line.sample("last_seq"), Some("12 pos 12.500 seq"));
+        assert_eq!(line.sample("last_residual"), Some("13"));
+    }
+
+    #[test]
+    fn the_npc_prediction_and_gate_counters_stay_apart() {
+        let line = diagnostics::parse(
+            "windows 1 queries 2 below_votes 0 no_candidate 0 matched 1 probe_ms last 1 max 2 \
+             trimmed 0 best (track 3 with 1 votes) top 2 votes (track 3) query 0 anchors 1 led 0 \
+             rej_fresh 0 rej_span 0 view_missing 0 weak 0 consensus 0 witness 0 confirmed 1 \
+             npc predicted gen 5 shown 4 corrected 6 challenge 7 event 8 display_suppressed 9 \
+             npc_gate nom 10 rej_fresh 11 rej_span 12 rej_hashes 13 rej_ends 14 rej_cov 15 \
+             rej_age 16 rej_vol 17 rej_votes 18 rej_text 19 rescue elig 20 att 21 miss_ref 22 \
+             decoy 23 align 24 age 25 view 26 ok 27 regular 28 disp 29 dsup 30 exp 31 \
+             last rescue track 3 eligible=1 last npc track 3 hashes=1 last 3",
+        );
+        assert_eq!(line.counter("matched"), 1);
+        assert_eq!(line.counter("confirmed"), 1);
+        assert_eq!(line.counter("npc_predicted_generated"), 5);
+        assert_eq!(line.counter("npc_predicted_shown"), 4);
+        assert_eq!(line.counter("npc_predicted_corrected"), 6);
+        assert_eq!(line.counter("npc_challenges"), 7);
+        assert_eq!(line.counter("npc_challenge_events"), 8);
+        assert_eq!(line.counter("npc_predicted_display_suppressed"), 9);
+        assert_eq!(line.counter("npc_nominated"), 10);
+        assert_eq!(line.counter("npc_reject_fresh"), 11);
+        assert_eq!(line.counter("npc_reject_span"), 12);
+        assert_eq!(line.counter("npc_reject_hashes"), 13);
+        assert_eq!(line.counter("npc_reject_ends"), 14);
+        assert_eq!(line.counter("npc_reject_coverage"), 15);
+        assert_eq!(line.counter("npc_reject_age"), 16);
+        assert_eq!(line.counter("npc_reject_volume"), 17);
+        assert_eq!(line.counter("npc_reject_votes"), 18);
+        assert_eq!(line.counter("npc_reject_text_consensus"), 19);
+        assert_eq!(line.counter("npc_rescue_eligible"), 20);
+        assert_eq!(line.counter("npc_rescue_attempted"), 21);
+        assert_eq!(line.counter("npc_rescue_missing_reference"), 22);
+        assert_eq!(line.counter("npc_rescue_decoy"), 23);
+        assert_eq!(line.counter("npc_rescue_alignment"), 24);
+        assert_eq!(line.counter("npc_rescue_age"), 25);
+        assert_eq!(line.counter("npc_rescue_view_conflict"), 26);
+        assert_eq!(line.counter("npc_rescue_accepted"), 27);
+        assert_eq!(line.counter("npc_accepted_regular"), 28);
+        assert_eq!(line.counter("npc_displayed"), 29);
+        assert_eq!(line.counter("npc_display_suppressed"), 30);
+        assert_eq!(line.counter("npc_expired"), 31);
+        assert_eq!(line.sample("last_rescue"), Some("track 3 eligible=1"));
+        assert_eq!(line.sample("last_npc"), Some("track 3 hashes=1"));
+        assert_eq!(line.sample("last"), Some("3"));
     }
 }

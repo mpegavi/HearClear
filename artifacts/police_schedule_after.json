@@ -1,0 +1,8 @@
+{
+  "note": "offline 结果不代表异步识别率",
+  "pace": "offline",
+  "run": "concurrent-after",
+  "source": "the diagnostics of the police channel, one tick at a time",
+  "missing": "the diagnostics carry no view id, no capture window and no capture age; those fields are null",
+  "events": []
+}

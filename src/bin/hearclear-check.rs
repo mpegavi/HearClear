@@ -1,12 +1,13 @@
 use hearclear::{
     benchmark::{
-        replay::{self, Plan},
+        artifacts,
+        replay::{self, Concurrency, Plan},
         score_at, Labels, MultiLabels, Outcome, Pace, RegionScore,
     },
     hud_layout::{HudLayout, Module},
     radio::Radio,
     wav::Wav,
-    Result,
+    NpcMode, Result,
 };
 use serde::Serialize;
 use std::{ffi::OsString, path::Path, process::ExitCode};
@@ -15,6 +16,8 @@ use std::{ffi::OsString, path::Path, process::ExitCode};
 const USAGE: &str = r#"Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]
        hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]
        hearclear-check --score-multi [--pace realtime|offline] [--interval <seconds>] [--single-push] [--speed <x>]
+                         [--npc-mode completion|precision] [--concurrency serial|concurrent] [--concurrent]
+                         [--queue-depth <n>] [--artifacts <dir>]
                          [--mix <WAV> [--mix-offset <seconds>] [--mix-gain <x>] [--mix-channel police|npc|music|radio] [--mix-lane main|second]]...
                          <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]
        hearclear-check --layout <hud-layout.json> [width height]
@@ -25,7 +28,23 @@ lines share one channel: the recording itself stays the "main" lane of that
 channel and the mixed one is the "second" lane, so the label file gives the
 two instances on that channel a "lane" of "main" and "second". The
 --mix-offset, --mix-gain, --mix-channel and --mix-lane options belong to the
---mix they follow; --mix may be given more than once."#;
+--mix they follow; --mix may be given more than once.
+
+--npc-mode sets the mode the NPC channel runs in: "completion" (the default)
+guesses a reply when a window is unrecognised, "precision" shows only lines
+backed by a real match. The mode the run used is printed before the report
+and recorded in it.
+
+--concurrency sets how the channels consume the recording: "serial" (the
+default) feeds one channel after the other on one thread, "concurrent" feeds
+every channel at once, each on its own thread with a bounded queue of
+--queue-depth slices (default 8). --concurrent is a short way of writing
+--concurrency concurrent.
+
+--artifacts <dir> runs the serial baseline and the requested run and writes
+the comparison files into <dir>. HEARCLEAR_ARTIFACTS=<dir> does the same;
+HEARCLEAR_ARTIFACTS=1 means the "artifacts" directory. Nothing is written
+when the caller did not ask for it."#;
 
 fn run() -> Result<()> {
     let usage = USAGE;
@@ -130,19 +149,67 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
                 .unwrap_or(replay::DEFAULT_INTERVAL),
         )
     };
+    let artifacts_dir = requested_artifacts(parsed.artifacts);
+    // The old shape is the serial one, and stays the default. Artefacts
+    // compare a run against the serial baseline, so the run after it is
+    // concurrent unless the caller said otherwise.
+    let concurrency = parsed.concurrency.unwrap_or(if artifacts_dir.is_some() {
+        Concurrency::Concurrent
+    } else {
+        Concurrency::Serial
+    });
     let plan = Plan {
         pace,
         interval,
         speed: parsed.speed,
         mix: parsed.mix,
+        concurrency,
+        queue_depth: parsed.queue_depth,
+        npc_mode: parsed.npc_mode,
+        collect_diagnostics: artifacts_dir.is_some(),
     };
-    let report = replay::replay(
-        Path::new(&root),
-        &language,
-        Path::new(&wav_path),
-        &labels,
-        plan,
-    )?;
+    // The mode is part of what the run did, so it is said out loud before
+    // the report; the report carries it as well.
+    eprintln!(
+        "npc mode: {} (concurrency: {}, queue depth: {})",
+        npc_mode_name(plan.npc_mode),
+        concurrency_name(plan.concurrency),
+        plan.queue_depth
+    );
+    let report = run_replay(&root, &language, &wav_path, &labels, plan.clone())?;
+    if let Some(dir) = artifacts_dir.as_deref() {
+        // The baseline is the current default: completion, serial old path.
+        let baseline = Plan {
+            concurrency: Concurrency::Serial,
+            npc_mode: NpcMode::Completion,
+            collect_diagnostics: true,
+            ..plan.clone()
+        };
+        let base = run_replay(&root, &language, &wav_path, &labels, baseline)?;
+        let files = artifacts::write(
+            Path::new(dir),
+            Path::new(&wav_path),
+            &labels,
+            &base,
+            &report,
+        )?;
+        for file in &files {
+            eprintln!("artifacts: {}", file.display());
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// Replay one run, refusing a run that opened no channel at all.
+fn run_replay(
+    root: &str,
+    language: &str,
+    wav_path: &str,
+    labels: &MultiLabels,
+    plan: Plan,
+) -> Result<replay::Replay> {
+    let report = replay::replay(Path::new(root), language, Path::new(wav_path), labels, plan)?;
     if !report.channels.iter().any(|channel| channel.opened) {
         let detail = report
             .channels
@@ -161,8 +228,45 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Err(format!("No channel could be opened in {root} ({detail})").into());
     }
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    Ok(report)
+}
+
+/// Where the artefacts go, when the caller asked for them.
+///
+/// The caller asks on the command line with `--artifacts <dir>`, or in the
+/// environment with `HEARCLEAR_ARTIFACTS=<dir>`; `HEARCLEAR_ARTIFACTS=1`
+/// means the `artifacts` directory under the current one. `None` means the
+/// caller did not ask, and nothing is written.
+fn requested_artifacts(cli: Option<String>) -> Option<String> {
+    if cli.is_some() {
+        return cli;
+    }
+    let value = std::env::var("HEARCLEAR_ARTIFACTS").ok()?;
+    let value = value.trim();
+    if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false") {
+        return None;
+    }
+    if value == "1" {
+        Some("artifacts".to_string())
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// The name of the NPC mode, as the caller writes it.
+fn npc_mode_name(mode: NpcMode) -> &'static str {
+    match mode {
+        NpcMode::Completion => "completion",
+        NpcMode::Precision => "precision",
+    }
+}
+
+/// The name of the concurrency, as the caller writes it.
+fn concurrency_name(concurrency: Concurrency) -> &'static str {
+    match concurrency {
+        Concurrency::Serial => "serial",
+        Concurrency::Concurrent => "concurrent",
+    }
 }
 
 /// What `--score-multi` was asked to do.
@@ -175,6 +279,15 @@ struct MultiArgs {
     single_push: bool,
     /// How fast the wall clock runs against the audio.
     speed: f64,
+    /// How the channels consume the recording. `None` means the default:
+    /// serial, or concurrent when artefacts were asked for.
+    concurrency: Option<Concurrency>,
+    /// How many slices may wait for a channel in the concurrent pace.
+    queue_depth: usize,
+    /// The mode the NPC channel runs in.
+    npc_mode: NpcMode,
+    /// Where the artefacts are written, when the caller asked for them.
+    artifacts: Option<String>,
     /// The recordings folded into the channels.
     mix: Vec<replay::Mix>,
     /// The paths that are not options.
@@ -198,6 +311,10 @@ fn parse_multi_args(args: &[OsString]) -> Result<MultiArgs> {
         interval: None,
         single_push: false,
         speed: 1.0,
+        concurrency: None,
+        queue_depth: replay::DEFAULT_QUEUE_DEPTH,
+        npc_mode: NpcMode::default(),
+        artifacts: None,
         mix: Vec::new(),
         positional: Vec::new(),
     };
@@ -234,6 +351,38 @@ fn parse_multi_args(args: &[OsString]) -> Result<MultiArgs> {
                     .and_then(|value| value.parse::<f64>().ok())
                     .filter(|&value| value > 0.0)
                     .ok_or(usage)?;
+                index += 2;
+            }
+            Some("--npc-mode") => {
+                parsed.npc_mode = match next().and_then(|value| value.to_str()) {
+                    Some("completion") => NpcMode::Completion,
+                    Some("precision") => NpcMode::Precision,
+                    _ => return Err(usage.into()),
+                };
+                index += 2;
+            }
+            Some("--concurrency") => {
+                parsed.concurrency = Some(match next().and_then(|value| value.to_str()) {
+                    Some("serial") => Concurrency::Serial,
+                    Some("concurrent") => Concurrency::Concurrent,
+                    _ => return Err(usage.into()),
+                });
+                index += 2;
+            }
+            Some("--concurrent") => {
+                parsed.concurrency = Some(Concurrency::Concurrent);
+                index += 1;
+            }
+            Some("--queue-depth") => {
+                parsed.queue_depth = next()
+                    .and_then(|value| value.to_str())
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|&value| value > 0)
+                    .ok_or(usage)?;
+                index += 2;
+            }
+            Some("--artifacts") => {
+                parsed.artifacts = Some(text(next().ok_or_else(|| usage_error(usage))?)?);
                 index += 2;
             }
             Some("--mix") => {
