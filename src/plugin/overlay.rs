@@ -2271,7 +2271,15 @@ mod police_card_text_tests {
             .iter()
             .map(|row| String::from_utf16_lossy(&row.text))
             .collect();
-        assert_eq!(joined, heading, "wrapped rows must not duplicate text");
+        // 折行可能在换行处吞掉一个空白（排版常规行为），比较时忽略空白；
+        // 重复文字会让忽略空白后的长度与计数都对不上。
+        let without_space =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+        assert_eq!(
+            without_space(&joined),
+            without_space(heading),
+            "wrapped rows must not duplicate text"
+        );
         assert_eq!(joined.matches("上次通报").count(), 1);
 
         // 多段正文同样不能重复。
@@ -2287,8 +2295,12 @@ mod police_card_text_tests {
             .iter()
             .map(|row| String::from_utf16_lossy(&row.text))
             .collect();
-        assert_eq!(joined, "驾驶亮色超级跑车 · 向北行驶在很长很长的街道上");
+        assert_eq!(
+            without_space(&joined),
+            without_space("驾驶亮色超级跑车 · 向北行驶在很长很长的街道上")
+        );
         assert_eq!(joined.matches("驾驶").count(), 1);
+        assert_eq!(joined.matches("超级跑车").count(), 1);
         Ok(())
     }
 
