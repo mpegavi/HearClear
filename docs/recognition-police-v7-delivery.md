@@ -281,5 +281,14 @@ Windows 侧 `#[cfg(windows)]` 代码未在本轮改动，但合并后的 Windows
 - **验证**：`cargo fmt --check`、`cargo check --all-targets --locked` 通过；
   `cargo test --locked -- --test-threads=1` lib **720 passed / 0 failed**（117.27 s），
   其余各测试二进制全部通过（0 failed）。
-- **发布**：`Cargo.toml`/`Cargo.lock` 升级 `2.24.0`，发布说明 `docs/releases/v2.24.0.md`；
-  CI/Release/镜像验证结果见下方发布记录（待发布后补记）。
+- **发布**：`Cargo.toml`/`Cargo.lock` 升级 `2.24.0`，发布说明 `docs/releases/v2.24.0.md`。
+  - 分支：`main` 发布提交 `0c769d3` 同步至 `task/audio-v2-v4`；annotated tag `v2.24.0` 指向
+    `0c769d3`（tag 对象 `4bba2b87dae48cc546176969830cdf2331e69df3`）。
+  - Windows tag 发布构建：run `49608569604`
+    （https://github.com/mpegavi/HearClear/actions/runs/49608569604），`build` 与 `publish`
+    均 success（tag 触发的 build 按惯例跳过设置往返/资源安装两项 workflow_dispatch 验证）。
+  - Release：https://github.com/mpegavi/HearClear/releases/tag/v2.24.0
+    （published_at 2026-12-15T17:58:48Z），资产 `HearClear-v2.24.0-windows-x64.zip`
+    （31,554,926 字节，sha256 `be11bfdbab82eeedb8fb9b1151238690c1dab96dac105251825f045df8a48094`）。
+  - `Mirror to the public update source` success，公开更新源 `hearclear-updates` 的
+    `version.json` 已更新为 2.24.0，zip/size/sha256 与 GitHub Release 资产一致。
