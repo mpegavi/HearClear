@@ -1,0 +1,3783 @@
+{
+  "generated_by": "scripts/v7_export_tests.py",
+  "batch": "v7 batch (V7-02/V7-06/V7-07/V7-08 implemented; others NOT_RUN/BLOCKED); windows CI run 49581938943 verified",
+  "checks": {
+    "fmt_check": {
+      "command": "cargo fmt --check",
+      "exit_code": 0,
+      "duration_s": 2.247,
+      "status": "PASS",
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    "check_all_targets": {
+      "command": "cargo check --all-targets",
+      "exit_code": 0,
+      "duration_s": 0.264,
+      "status": "PASS",
+      "stderr_tail": "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.23s",
+      "stdout_tail": ""
+    },
+    "cargo_test": {
+      "command": "cargo test -- --test-threads=1",
+      "exit_code": 0,
+      "duration_s": 177.279,
+      "status": "PASS",
+      "passed": 719,
+      "failed": 0,
+      "stdout_tail": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+      "stderr_tail": "     Running tests/music_pack_install.rs (target/debug/deps/music_pack_install-3be310cafa55d1e3)\n     Running tests/npc_discovery.rs (target/debug/deps/npc_discovery-2d7be8f33062e1b7)\n     Running tests/police_discovery.rs (target/debug/deps/police_discovery-58c94c708be3f8c4)\n     Running tests/police_pack_install.rs (target/debug/deps/police_pack_install-df61ef20135cf383)\n   Doc-tests hearclear"
+    }
+  },
+  "v7_cases": [
+    {
+      "case_id": "V7-02",
+      "scope": "Completion+Startup 配置贯通（Settings/plugin/setup UI/CLI/benchmark）与 Precision 保护",
+      "status": "PASS",
+      "tests": [
+        "benchmark::replay_tests::v7_02_the_completion_startup_switch_is_recorded_by_both_replay_paths",
+        "radio::v5_radio_tests::v7_02_precision_keeps_its_startup_work_when_the_completion_switch_changes",
+        "settings::tests::v7_02_npc_completion_startup_defaults_off_and_round_trips",
+        "tests::v7_02_npc_completion_startup_is_explicit_and_defaults_off"
+      ],
+      "commands": [
+        "cargo test -- v7_02"
+      ],
+      "limitations": "Windows 侧 plugin/setup 改动只能在 Windows 构建中编译验证；真实音频 A/B/C 对照缺素材 BLOCKED。"
+    },
+    {
+      "case_id": "V7-06",
+      "scope": "会话头 bootstrap 与四频道有效头分开保存、轮转写全、热更新重写头",
+      "status": "NOT_RUN",
+      "tests": [],
+      "commands": [
+        "cargo test -- v7_06"
+      ],
+      "limitations": "修改位于 #[cfg(windows)] 的 src/plugin/mod.rs，macOS 宿主无法编译/执行；需 Windows CI 与实机日志确认。",
+      "reason": "本批未实现对应测试"
+    },
+    {
+      "case_id": "V7-07",
+      "scope": "确定性离线回放与生产实时策略分离（--replay-policy deterministic|production）",
+      "status": "PASS",
+      "tests": [
+        "benchmark::replay_tests::v7_07_the_replay_policy_is_recorded_by_both_replay_paths",
+        "tests::v7_07_replay_policy_defaults_to_deterministic_and_rejects_typos"
+      ],
+      "commands": [
+        "cargo test -- v7_07"
+      ],
+      "limitations": "策略生效测试只验证报告记录与两条回放路径接线；注入慢计算的 production 降级/恢复实测需真实实时环境。"
+    },
+    {
+      "case_id": "V7-08",
+      "scope": "颜色回退 resolve_color(label,key)，未知英文色不混进中文卡",
+      "status": "PASS",
+      "tests": [
+        "police_status::tests::v7_08_unknown_color_label_falls_back_to_key_and_unknown_colors_are_omitted"
+      ],
+      "commands": [
+        "cargo test -- v7_08"
+      ],
+      "limitations": "多分辨率/DPI 实际绘制渲染回归只能在 Windows 上执行，本批未做。"
+    },
+    {
+      "case_id": "V7-01",
+      "scope": "警频 Rescue 分阶段预算、触发与过载控制",
+      "status": "NOT_RUN",
+      "reason": "本批未实现；需要独立批次改造与真实素材/日志验证"
+    },
+    {
+      "case_id": "V7-03",
+      "scope": "第二路正式提交、显示及来源追踪",
+      "status": "NOT_RUN",
+      "reason": "本批未实现；需要独立批次改造与真实素材/日志验证"
+    },
+    {
+      "case_id": "V7-04",
+      "scope": "五来源统一候选与跨视图消费、质量排序",
+      "status": "NOT_RUN",
+      "reason": "本批未实现；需要独立批次改造与真实素材/日志验证"
+    },
+    {
+      "case_id": "V7-05",
+      "scope": "真实警频逐事件追踪、L21 回放、警情结束边界",
+      "status": "NOT_RUN",
+      "reason": "本批未实现；需要独立批次改造与真实素材/日志验证"
+    },
+    {
+      "case_id": "V7-09",
+      "scope": "音乐耗时剖析、低音量和重复搜索治理",
+      "status": "NOT_RUN",
+      "reason": "本批未实现；需要独立批次改造与真实素材/日志验证"
+    },
+    {
+      "case_id": "V7-10",
+      "scope": "同源音频矩阵、30 分钟压力、Windows 发布验收",
+      "status": "BLOCKED",
+      "reason": "缺少带标注的同源游戏录音、真实 game 环境与 Windows 实机；不能伪造结果"
+    }
+  ],
+  "platform_cases": [
+    {
+      "case_id": "windows_plugin_and_setup_build",
+      "ci_run": "49581938943",
+      "ci_url": "https://github.com/mpegavi/HearClear/actions/runs/49581938943",
+      "ci_status": "completed",
+      "ci_conclusion": "success",
+      "ci_head_sha": "d411327a3409e43ec0917f49561d34422ebeb19d",
+      "ci_steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check out source",
+          "conclusion": "success"
+        },
+        {
+          "name": "Build HearClear DLL",
+          "conclusion": "success"
+        },
+        {
+          "name": "Verify settings round-trip",
+          "conclusion": "success"
+        },
+        {
+          "name": "Verify radio resource installation",
+          "conclusion": "success"
+        },
+        {
+          "name": "Stage download",
+          "conclusion": "success"
+        },
+        {
+          "name": "Upload Windows package",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Check out source",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "conclusion": "success"
+        }
+      ],
+      "status": "PASS",
+      "reason": "Windows CI run 49581938943 在 d411327a3409e43ec0917f49561d34422ebeb19d 上全部步骤成功（Build HearClear DLL / Verify settings round-trip / Verify radio resource installation）"
+    },
+    {
+      "case_id": "real_audio_matrix",
+      "status": "BLOCKED",
+      "reason": "缺少带真值标注的同源游戏录音（A/B/C 五档 SNR、警频双路正例等）"
+    },
+    {
+      "case_id": "soak_30min",
+      "status": "BLOCKED",
+      "reason": "需要真实生产 worker 连续实时输入环境"
+    },
+    {
+      "case_id": "l21_log_replay",
+      "status": "BLOCKED",
+      "reason": "L21 原始日志文件不在当前工作区，无法逐行重建 16 条警频回放"
+    }
+  ],
+  "test_cases": [
+    {
+      "case_id": "bench_probe::measure_the_library_sweep",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "bench_probe::measure_the_npc_pack",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "bench_probe::measure_the_sqlite_sweep",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::diagnostics_tests::the_npc_prediction_and_gate_counters_stay_apart",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::diagnostics_tests::the_police_part_has_its_own_max_and_samples",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::manifest::tests::accepts_an_envelope_and_rejects_duplicate_ids_or_bad_tolerances",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::manifest::tests::hashes_bytes_stably",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::manifest::tests::reads_the_v5_single_sample_manifest",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_detection_outside_every_negative_range_is_not_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_full_label_file_judges_the_rest_of_the_recording",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_label_file_may_carry_the_pace_and_the_coverage",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_label_file_reads_the_old_region_keys",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_label_file_that_cannot_be_scored_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_negative_range_catches_a_detection",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_prediction_is_accepted_when_the_label_allows_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_prediction_may_be_refused_by_the_label",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::a_repeat_confirmation_is_reported_as_duplicate_not_a_new_hit",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::an_alias_may_name_the_recording",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::an_instance_that_ends_past_the_recording_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::one_detection_satisfies_at_most_one_instance",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::the_right_recording_at_the_wrong_place_is_a_timeline_error",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::the_two_lanes_are_matched_separately",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::multi_tests::the_wrong_recording_inside_a_window_is_an_id_error",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_concurrent_replay_scores_what_the_serial_one_scores",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_detection_does_not_satisfy_an_instance_of_another_lane",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_live_replay_scores_the_same_instances",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_live_replay_with_a_mix_keeps_the_wall_clock_with_the_audio",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_mix_without_a_channel_is_folded_into_the_police_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_mixed_recording_is_folded_in_whatever_the_pace_is",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_mixed_recording_is_folded_into_the_channel_it_names",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_mixed_recording_is_heard_on_its_own_lane_while_it_plays",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_mixed_recording_is_heard_on_the_second_lane_of_its_channel",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_replay_can_be_fed_in_one_push",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_replay_keeps_the_raw_channels_apart",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_replay_scores_every_instance_of_the_fixture",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::a_replay_without_any_resource_reports_the_channels_it_could_not_open",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::one_detection_satisfies_one_instance_at_most",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::the_artifacts_of_two_runs_are_written_in_the_same_shape",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::the_npc_mode_the_plan_names_is_the_one_the_report_records",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::the_same_recording_twice_is_matched_by_its_own_occurrence",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::v7_02_the_completion_startup_switch_is_recorded_by_both_replay_paths",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::replay_tests::v7_07_the_replay_policy_is_recorded_by_both_replay_paths",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::a_different_recording_is_a_wrong_id",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::a_good_label_file_finds_the_region_covering_a_time",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::a_label_file_that_cannot_be_scored_is_rejected_on_read",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::a_right_recording_on_a_wrong_clock_is_its_own_failure",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::an_ambiguous_region_cannot_also_name_the_right_recording",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::an_ambiguous_region_never_counts_a_lock_as_wrong",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::an_empty_label_file_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::anything_shown_where_nothing_was_expected_is_wrong",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::each_observation_lands_in_exactly_one_counter",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::labels_are_refused_when_a_region_is_empty",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::labels_are_refused_when_the_recording_ends_first",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::labels_are_refused_when_two_regions_claim_one_tick",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::offset_error_reports_the_position_gap_only_for_the_right_recording",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::precision_is_undefined_without_an_answer",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::silence_where_a_recording_was_expected_is_only_a_miss",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "benchmark::tests::the_right_recording_on_the_right_clock_is_correct",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "builder::tests::a_built_resource_opens_and_finds_every_track",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "builder::tests::a_built_resource_reads_back_titles_and_podcast_flags",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "builder::tests::a_fixture_scores_without_any_real_recording",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "builder::tests::an_npc_package_keeps_its_conversation_scope",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "builder::tests::malformed_cue_windows_are_dropped_on_build",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "caption_timing::tests::a_fast_dialogue_line_is_not_cut_short_by_its_short_cue",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "caption_timing::tests::a_slow_dialogue_line_stays_until_its_voice_ends",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "caption_timing::tests::a_slow_police_line_stays_until_its_voice_ends",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "caption_timing::tests::fast_dialogue_shows_first_immediately_and_catches_up_without_a_backlog",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "caption_timing::tests::the_latest_police_line_uses_the_same_formula_as_the_feed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "compact::tests::a_mapped_npy_slices_without_seeking",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "compact::tests::a_scoped_lookup_keeps_hash_rows_the_plain_lookup_drops",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "conversation_catalog::tests::a_same_speaker_follow_up_is_not_a_reply",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "conversation_catalog::tests::acoustic_group_collects_variants_that_share_one_source",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "conversation_catalog::tests::the_next_slot_lists_only_other_voices",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "conversation_catalog::tests::two_topics_that_disagree_about_the_next_line_refuse",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "database_version::tests::a_manifest_without_its_database_is_not_a_pack",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "database_version::tests::a_pack_under_its_own_name_is_still_found",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "database_version::tests::a_sealed_pack_is_named_instead_of_ignored",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::g01_tests::g01_injected_30ms_100ms_over_budget_percentiles",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::g01_tests::g01_timings_percentiles_and_settlement_reasons",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::g01_tests::g01_wrong_view_expired_replaced_and_pcm_high_water",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::g01_tests::v6_export_task_trace_and_worker_timing",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s01_npc_normal_is_not_starved_by_the_startup_probe",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s02_startup_is_cancelled_after_a_normal_confirmation",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s03_a_failed_extra_probe_does_not_accumulate_weak_evidence",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s04_competitors_are_rechecked_at_their_own_position",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s05_strong_evidence_is_distinguished_from_a_weak_probe",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s06_views_do_not_merge_votes_across_views",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s07_both_npc_modes_share_the_same_admission_gate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s08_fast_does_not_wait_for_rescue",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s09_results_past_the_candidate_ttl_are_dropped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s10_one_window_feeds_the_sequence_only_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s11_out_of_order_results_do_not_move_backwards",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s12_results_are_bound_to_their_view",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s13_the_second_lane_survives_a_main_lane_switch",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s14_a_stream_reset_invalidates_old_results",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s15_sustained_overload_stays_bounded_and_never_starves",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s16_a_resource_failure_neither_deadlocks_nor_relaxes_the_gate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::scheduler_simulation::s17_real_police_card_survives_time_advances",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t01_latest_only_replaces_and_releases_old_payload",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t02_mixed_lifecycle_conserves_counters",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t03_concurrent_submit_and_worker_never_mismatch",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t04_worker_blocks_until_matching_work_arrives",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t05_expired_pending_is_dropped_and_released",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t07_stale_result_cannot_overwrite_new_generation",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t08_reset_epoch_and_config_invalidate_old_state",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t09_stop_cleans_and_wakes_waiters",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t10_error_or_budget_releases_slot_and_recovers",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t13_normal_inflight_survives_startup_burst",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t14_blocked_startup_does_not_delay_normal_worker",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t19_blocked_rescue_does_not_block_fast_and_late_result_expires",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::t24_dual_deadlines_overload_recovery_and_epoch_invalidation",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "discovery_scheduler::v5_tests::v5_task_trace_exports_real_scheduler_events",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "downmix::tests::a_center_channel_dominates_the_downmix_like_upstream",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "downmix::tests::a_mask_that_does_not_match_the_channel_count_falls_back_to_the_average",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "downmix::tests::a_missing_mask_falls_back_to_a_plain_average",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "downmix::tests::a_sign_is_kept_so_the_wave_stays_a_wave",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "fingerprint::shared_stats_tests::a_repeated_window_is_answered_from_the_cache",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "fingerprint::tests::a_fractional_resample_keeps_the_same_signal_as_the_integer_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "fingerprint::tests::every_extraction_mode_places_coordinates_inside_the_window",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "fingerprint::tests::the_enhanced_lane_adds_evidence_under_a_steady_hum",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "fingerprint::tests::the_plain_extractor_is_the_analyzer_itself",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "fingerprint::tests::whitening_keeps_the_bursts_and_drops_the_steady_hum",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hotkey::tests::only_new_foreground_presses_with_exact_modifiers_activate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hotkey::tests::shortcuts_use_canonical_names_and_require_modifiers",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::a_font_size_above_the_ceiling_is_clamped_to_the_ceiling",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::a_hand_placed_feed_keeps_the_card_below_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::a_layout_round_trips_through_the_editor_json",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::a_layout_scale_override_grows_the_box_and_the_type_together",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::a_saved_free_rectangle_still_wins_over_scale",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::a_tiny_font_is_clamped_the_same_way_everywhere",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::dragging_the_corner_changes_scale_and_the_edge_changes_wrap",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::font_size_follows_the_smaller_of_the_two_viewport_ratios",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::one_number_means_one_size_in_every_area",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::subtitle_band_avoidance_preserves_the_viewport_origin",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::subtitle_position_anchors_above_or_below_the_official_band",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::the_police_card_heading_has_its_own_size",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::the_police_card_is_320_wide_at_1080p_and_follows_the_setting",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::the_police_card_never_grows_past_420_at_1080p",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::the_police_card_stands_beside_the_feed_so_every_configured_row_shows",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "hud_layout::tests::wrap_width_changes_the_line_and_leaves_the_height",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "latest_queue::tests::a_consumer_that_fell_behind_reads_the_newest_audio",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "latest_queue::tests::a_full_queue_drops_the_oldest_and_keeps_the_newest",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "latest_queue::tests::a_queue_keeps_the_order_it_was_given",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "latest_queue::tests::a_waiter_is_woken_by_a_push",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "latest_queue::tests::an_empty_queue_times_out_and_a_closed_one_says_so",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "latest_queue::tests::closing_makes_the_producer_and_the_consumer_agree",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "library::tests::a_missing_manifest_reports_absent_instead_of_failing",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "library::tests::a_reply_needs_one_agreed_nonempty_text",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "library::tests::an_unknown_manifest_version_is_rejected",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "library::tests::podcasts_use_explicit_track_metadata",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "library::tests::the_shortest_reading_wins_and_a_tie_keeps_the_first",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "library::upstream_compat::upstream_postings_name_the_track_the_rows_came_from",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "library::upstream_probe::an_upstream_police_pack_exposes_its_track_index",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "lyric_text::tests::a_period_before_a_closer_still_goes",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "lyric_text::tests::a_punctuation_only_line_becomes_empty",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "lyric_text::tests::a_trailing_gap_goes_even_without_a_period",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "lyric_text::tests::each_line_is_cleaned_and_joined_in_order",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "lyric_text::tests::internal_punctuation_and_other_end_marks_stay",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "lyric_text::tests::sentence_final_periods_go",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "media_balance::tests::a_new_imbalance_or_a_new_recording_drops_the_recovery",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "media_balance::tests::a_timestamp_that_does_not_advance_is_not_a_new_observation",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "media_balance::tests::eight_decibels_stays_visible_and_anything_past_it_hides",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "media_balance::tests::matched_peaks_report_the_channel_gain",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "media_balance::tests::recovery_needs_repeated_balance_across_one_and_a_half_seconds",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "overlap::tests::masked_track_matches_its_time_and_rejects_the_wrong_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "pcm_stream::tests::a_rate_that_matches_the_target_passes_straight_through",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "pcm_stream::tests::a_streamed_resample_agrees_with_the_batch_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "pcm_stream::tests::chunk_size_does_not_change_a_single_output_sample",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "pcm_stream::tests::the_guard_delays_the_right_edge_instead_of_zero_padding_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "pcm_stream::tests::the_lag_stays_bounded_while_the_stream_runs",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::a_displaced_long_line_cannot_return_before_its_deadline",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::a_line_pushed_out_by_newer_speech_cannot_come_back",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::a_line_stays_on_screen_until_the_next_one_arrives",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::a_repeated_line_keeps_its_place_in_audio_order",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::a_slow_short_line_stays_until_its_voice_has_finished",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::a_split_message_gives_each_page_an_equal_share",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::delayed_matches_keep_audio_order_and_repeated_calls_remain_distinct",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::feed_height_keeps_only_complete_messages",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::the_plugin_surface_compiles_here_too",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_feed::tests::the_same_police_line_does_not_extend_its_deadline",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_reset::tests::wasted_matches_through_noise_and_does_not_repeat_in_the_next_window",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_sequence::tests::a_matching_window_confirms_after_two_supporting_blocks",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_sequence::tests::a_second_stretch_of_the_same_line_continues_it_instead_of_restarting",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_sequence::tests::an_unrelated_window_is_not_confirmed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_sequence::tests::block_classification_separates_support_from_contrary_and_noise",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::color::tests::all_observed_metadata_color_keys_are_covered",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::color::tests::articles_and_dash_variants_normalize_to_the_same_key",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::color::tests::bright_colored_maps_to_generic_bright_not_a_guess",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::color::tests::chinese_label_wins_and_known_keys_normalize",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::color::tests::resolve_color_falls_back_to_the_key_only_when_the_label_cannot_be_used",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::color::tests::unknown_key_is_not_guessed_and_is_recorded_for_diagnostics",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::composer::tests::historical_prefix_is_applied_at_most_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::display_model::tests::a_changed_revision_counts_as_new_content",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::display_model::tests::a_layout_change_is_reported_on_its_own",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::display_model::tests::a_new_fact_replays_the_highlight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::display_model::tests::a_reconfirmed_fact_does_not_replay_the_highlight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::display_model::tests::a_time_bucket_change_redraws_without_replaying_the_highlight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::display_model::tests::an_aging_fact_that_changes_its_wording_redraws_but_does_not_highlight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::display_model::tests::an_aging_fact_without_a_text_change_needs_no_redraw",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_broken_selector_skips_only_its_own_entry",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_bucket_change_is_never_in_the_past",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_component_override_beats_the_target_wide_rule",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_duplicate_override_keeps_the_first_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_fading_rule_hides_at_its_limit_and_never_shows_a_stale_step_it_skipped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_lifecycle_override_replaces_only_the_entry_it_names",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_possible_fact_carries_the_tentative_prefix_flag",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_possible_sighting_ages_out_before_a_confirmed_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_stage_selector_only_matches_its_own_stage",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::a_target_only_override_does_not_shadow_a_narrower_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::ages_read_in_human_buckets",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::an_instant_movement_note_disappears_but_a_vehicle_description_does_not",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::an_unknown_deployment_stage_is_kept_rather_than_hidden",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::boundaries_are_inclusive_at_the_lower_edge",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::direction_and_route_age_faster_than_a_confirmed_incident_place",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::historical_is_parsed_on_its_own_and_must_follow_stale",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::identity_facts_never_expire",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::malformed_override_entries_are_skipped_one_by_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::the_default_rules_follow_the_published_table",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::the_next_bucket_lands_on_the_bucket_edge",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::the_next_lifecycle_change_is_the_next_threshold",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::lifecycle::tests::unknown_targets_fall_back_to_never_hiding",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::metadata::tests::a_legacy_record_recovers_its_reviewed_recipe",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::metadata::tests::a_missing_raw_source_falls_back_to_the_evidence_source",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::metadata::tests::a_reported_source_does_not_overwrite_who_saw_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::metadata::tests::a_vehicle_name_keeps_only_the_name",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::metadata::tests::an_inline_annotation_outranks_the_recipe_table",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::parity::diagnose_cases",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::parity::every_upstream_effect_survives_our_port",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::parity::every_upstream_fact_survives_our_port",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_failed_frame_keeps_the_previous_snapshot",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_failed_frame_mid_animation_keeps_the_settlement_pending",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_failed_terminal_frame_is_retried_until_it_is_presented",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_finished_animation_presents_the_terminal_frame_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_ghost_stops_being_drawn_after_its_fade",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_hidden_window_resets_the_snapshot",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_hidden_window_resets_the_visual_state",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_line_is_kept_whole",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_more_important_fact_from_a_later_area_takes_the_place_of_a_less_important_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_presented_frame_commits_the_new_snapshot",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_row_that_is_still_there_is_not_removed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_row_whose_fact_disappeared_is_removed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_running_animation_keeps_the_frame_alive",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_skipped_frame_keeps_the_previous_snapshot",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::a_stable_card_needs_no_redraw",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::an_aging_fact_does_not_replay_the_highlight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::inserting_a_row_in_front_does_not_remove_the_rows_behind_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::only_a_new_fact_replays_the_highlight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::only_a_presented_frame_commits_the_snapshot",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::the_remaining_count_counts_facts_not_visual_rows",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::render_policy::tests::the_same_card_drawn_ten_times_leaves_no_ghost_behind",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::a_missing_branch_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::a_standalone_branch_is_recognised",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::a_verified_branch_resolves_to_its_recipe",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::an_exact_source_annotation_needs_no_hash",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::an_unverified_hash_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::every_branch_points_at_a_real_recipe",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::every_ported_recipe_is_inside_the_supported_vocabulary",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::recovered_slots_need_the_exact_utterance",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::scope::tests::the_table_loads",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_bare_dispatch_or_request_word_still_names_the_stage",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_context_request_and_roadblock_kind_are_named",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_named_unit_is_what_the_card_shows",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_roadblock_being_stopped_counts_as_in_progress",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_roadblock_reports_its_setting_verb",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_rule_naming_two_units_writes_nothing",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_rule_that_says_nothing_about_movement_writes_no_fact",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_spoken_stage_overrides_the_rule_title",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::a_vehicle_description_names_a_car_and_marks_a_new_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::an_abandoned_vehicle_needs_the_line_to_say_on_foot",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::every_named_mode_reaches_the_card",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::fuel_and_unavailable_never_read_as_arrival",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::support::tests::one_spelling_per_unit_so_a_variant_cannot_add_a_row",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_bare_mention_of_a_unit_writes_no_support_fact",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_card_of_nothing_but_reported_facts_gets_the_dashed_frame",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_card_with_only_a_deployment_row_stays_on_screen_and_keeps_its_clock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_cleared_weapon_report_says_no_weapon_was_found",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_colour_only_update_keeps_the_known_model",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_colour_slot_without_a_vehicle_rule_is_not_a_vehicle",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_colour_supplement_still_refines_the_garment_row",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_component_change_only_moves_its_own_fragment",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_confirmed_name_uses_the_short_form_on_the_card",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_confirmed_threat_without_a_police_source_is_reported_not_confirmed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_contact_line_lights_the_known_appearance_badge",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_context_that_confirms_a_wanted_suspect_is_a_sight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_current_sighting_at_the_same_place_still_refreshes_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_description_needs_a_description_rule",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_description_of_the_police_never_becomes_the_suspect_description",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_description_update_reaches_the_card_from_its_slots",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_direct_visual_no_longer_hides_the_known_place_and_an_on_scene_unit_stays",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_direction_expires_on_its_own_clock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_direction_still_shows_beside_a_place_whose_lead_was_dropped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_direction_without_a_place_makes_no_location_row",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_fact_with_only_structured_fields_still_renders_and_never_says_nothing",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_following_line_marked_caption_only_still_puts_eyes_on_the_suspect",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_following_line_that_also_says_lost_is_left_alone",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_fragment_id_survives_another_fact_being_added",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_fresh_sighting_clears_the_loss_and_search_rows",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_garment_is_not_described_twice",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_generic_vehicle_report_keeps_the_known_kind",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_group_summary_alone_still_renders",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_heat_heading_keeps_its_stars_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_historical_possible_report_keeps_both_qualities",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_historical_reminder_keeps_the_time_it_was_observed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_level_every_rule_agrees_on_is_kept",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_line_revision_ignores_the_clock_and_tracks_the_text",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_line_that_matches_two_rules_keeps_what_both_say",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_look_arriving_after_the_only_named_person_still_binds",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_major_event_is_written_once_on_the_card",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_melee_call_reads_as_armed_and_puts_eyes_on_the_suspect",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_mobility_line_puts_the_name_last_and_keeps_the_movement_detail",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_monitor_weapon_report_names_the_monitor_as_its_source",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_movement_note_expires_before_the_vehicle_it_belongs_to",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_named_identity_rule_confirms_the_suspect_without_review_refs",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_native_crime_line_names_the_incident_site",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_native_description_reaches_the_card_without_naming_anyone",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_native_dispatch_rule_renders_one_support_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_native_rule_naming_two_units_adds_no_support_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_native_suspect_down_call_ends_the_pursuit",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_nested_slot_is_repaired_too",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_new_vehicle_line_carries_its_colour_and_model",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_new_vehicle_replaces_the_previous_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_paired_direction_keeps_its_own_fact_reference",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_partial_fleet_report_does_not_speak_for_the_whole_unit",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_place_does_not_repeat_the_word_that_introduced_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_place_name_is_compared_through_its_character_width",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_place_on_an_unrelated_rule_is_not_a_sighting",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_place_reconfirmation_does_not_revive_the_direction",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_place_that_only_contains_a_micro_location_still_shows",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_place_too_small_to_drive_to_never_reaches_the_card",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_police_confirmed_weapon_report_keeps_the_red",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_possible_description_says_it_is_only_possible",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_possible_direction_does_not_pair_with_a_confirmed_vehicle",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_possible_garment_does_not_replace_a_confirmed_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_possible_place_does_not_replace_a_confirmed_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_possible_sighting_is_suspected_and_ordered_search_is_kept",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_possible_vehicle_says_it_is_only_possible",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_prefixed_or_uppercase_rule_hash_still_identifies_the_call",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_reconfirmation_without_a_change_keeps_the_revision",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_reconfirmed_component_and_aging_keep_the_component_revision",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_repeated_alert_keeps_the_time_it_first_appeared",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_reported_sighting_says_who_saw_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_request_names_the_stage_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_retraction_leaves_the_rest_of_the_card_alone",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_retraction_naming_another_garment_leaves_this_one_alone",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_reviewed_place_name_replaces_only_the_wrong_variant",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_robbery_in_progress_is_a_response_not_a_report",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_search_order_is_written_as_an_order_and_turns_into_history_afterwards",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_search_ordered_after_the_sighting_is_still_shown",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_second_call_does_not_put_a_unit_already_en_route_back_at_the_start",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_shared_vehicle_keeps_the_common_colour_when_the_model_differs",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_shared_vehicle_with_a_different_kind_is_not_merged",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_sighting_turns_into_a_last_report_once_it_is_stale",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_single_named_person_keeps_the_name_as_a_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_single_subject_does_not_repeat_its_name_on_the_scene",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_single_watchers_loss_does_not_become_a_global_loss",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_slot_named_twice_with_different_values_is_not_guessed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_slot_named_twice_with_the_same_value_is_kept",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_split_group_turns_into_history_after_a_minute",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_split_keeps_later_unassigned_looks_apart",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_stale_direction_becomes_a_last_report",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_stale_known_location_becomes_a_last_known_position",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_stale_support_line_is_written_as_a_last_report",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_stale_tracker_line_is_written_as_a_last_report",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_stale_vehicle_becomes_a_last_known_vehicle",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_stand_down_order_reads_as_leaving_not_arriving",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_stream_gap_forgets_the_card_but_keeps_the_settings",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_supplement_does_not_make_the_row_look_newer",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_support_row_stays_until_a_new_stage_replaces_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_suspect_down_rule_with_a_foreign_association_is_not_terminal",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_suspect_through_the_roadblock_clears_the_roadblock_row",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_suspected_heavy_weapon_is_still_suspected",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_ticking_clock_is_the_same_card",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_tracker_line_names_the_last_known_place_from_the_tracker",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_travel_direction_leaves_the_card_when_its_window_closes",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_two_person_grid_does_not_write_the_name_twice",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_unit_notice_does_not_bury_an_officer_down_alert",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_vehicle_and_direction_from_different_reports_stay_apart",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_vehicle_name_drops_the_words_around_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_walking_direction_says_moving_not_driving",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_wanted_pursuit_keeps_the_card_and_so_does_a_heat_report",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_wasted_stinger_drops_the_old_pursuit_and_keeps_a_later_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_witness_report_stays_a_report_beside_a_chase",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::a_witness_weapon_report_is_written_as_a_witness_report",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_active_broadcast_no_longer_extends_any_fact",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_aged_fact_is_marked_stale_while_a_fresh_one_is_not",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_event_is_coloured_by_what_happened",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_expired_heat_does_not_cover_a_newer_sighting",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_expired_movement_action_stops_but_the_model_stays",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_instant_action_leaves_the_car_alone",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_unbound_visual_retraction_does_not_erase_a_live_sight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_unconfirmed_notice_says_so_before_its_label",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_unowned_person_tracker_is_dropped_when_several_are_on_scene",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::an_unverified_event_does_not_confirm_a_named_identity",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::asking_an_officer_to_confirm_is_not_an_order",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::case_b_a_bare_direction_leaves_before_the_place_and_the_vehicle",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::composer_follows_the_requirement_six_composition_rules",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::displays_distinct_suspects_clothing_threat_location_tracker_and_support",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::every_lost_context_prefix_reads_as_lost",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::every_police_place_from_one_report_joins_one_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::g09_brightly_colored_vehicle_is_localized_without_guessing",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::g09_color_key_normalization_model_contains_color_and_unknown",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::g09_g10_l21_card_before_after_uses_production_display_card",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::g10_historical_threat_prefix_is_not_duplicated",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::g10_no_duplicate_color_or_historical_prefix_in_card_text",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::generic_audio_does_not_extend_pursuit_or_clear_a_completed_card",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::individual_retractions_and_contacts_do_not_clear_the_whole_pursuit",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::information_without_a_confirmed_pursuit_stays_on_screen",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::keeps_sightings_together_and_police_locations_separate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::leaving_curfew_for_a_pursuit_is_also_a_sighting",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::losing_the_sighting_while_the_search_runs_changes_the_title",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::military_and_air_units_are_not_folded_into_the_older_roles",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::new_pursuit_reports_extend_the_card_until_inactivity_or_standdown",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::old_loss_is_marked_and_tentative_search_stays_separate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::older_catalog_requires_matching_reviewed_branch_for_contextual_fact",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::one_known_person_takes_an_unassigned_threat",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::one_known_person_takes_unassigned_looks_into_one_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::one_place_written_with_a_leading_word_is_the_same_place",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::one_sided_fields_are_dropped_from_a_shared_location",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::only_locations_support_and_tracking_carry_a_time_column",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::only_the_deployment_section_is_drawn_as_chips",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p01_global_visual_transitions_keep_title_authoritative",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p02_vehicle_loss_keeps_person_visual_scoped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p03_search_request_order_execute_stop_lifecycle",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p04_direction_only_survives_vehicle_update_and_ages_at_its_own_clock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p05_vehicle_report_is_not_escalated_to_confirmed_driving",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p06_appearance_merges_per_subject_and_tracks_component_revision",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p07_tracker_restore_loss_restore_out_of_order_keeps_latest",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p08_support_in_transit_and_withdrawn_lifecycle",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p09_tracker_lost_and_restored_hide_boundaries",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p10_time_advances_do_not_keep_old_dynamics_forever",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p11_new_incident_isolated_from_ended_incident_and_late_reports",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p12_same_occurrence_observed_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p13_p14_title_event_time_is_not_refreshed_by_appearance_update",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p15_temporal_boundary_redraw_is_deterministic",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::p16_long_text_and_two_people_keep_lines_whole_and_unique",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::re_reporting_the_same_fact_moves_the_report_clock_but_not_the_change_clock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::real_catalog_replay_trace_exports_before_after_snapshots",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::real_catalog_replays_all_35_fixture_events",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::removing_one_garment_leaves_the_others_on_the_card",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::replays_late_facts_without_reviving_discarded_clothing_or_vehicle_tracking",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::restating_a_garment_does_not_refresh_the_colour_reported_earlier",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::restating_the_same_thing_moves_the_report_clock_but_not_the_change_clock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::search_heading_tracks_radio_order_and_preserves_reported_stars",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::seeing_the_person_marks_the_appearance_known",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::seeing_the_suspect_again_after_losing_them_reads_as_a_regain",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::several_people_leave_unassigned_looks_in_their_own_group",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::shorter_cards_reach_later_pages_before_their_timeout",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::snapshot_eight_a_tracker_signal",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::snapshot_five_two_people",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::snapshot_four_a_witness_reports_a_weapon",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::snapshot_one_a_sighting_while_the_chase_is_on",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::snapshot_seven_support_and_a_roadblock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::snapshot_six_an_unattributed_height",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::snapshot_three_an_officer_is_down",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::snapshot_two_the_vehicle_and_the_direction",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::stale_clothing_is_replaced_by_one_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::status_card_uses_structured_facts_without_repeating_dispatch_text",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::suspect_c_appearance_and_clothing_rows_are_dropped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::synthetic_direction_only_route_keeps_its_own_clock_across_model_updates",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::synthetic_heading_prefers_newest_phase_and_scopes_observers_and_sources",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::synthetic_incident_boundary_rejects_old_reports_and_does_not_inherit_facts",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::synthetic_observe_dedupes_same_instance_and_allows_late_replay",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::synthetic_person_appearance_combines_naturally_with_ordered_spans",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::synthetic_police_deployment_dedupes_and_keeps_per_item_time",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::synthetic_tracker_merges_state_and_suppresses_duplicate_labels",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_card_carries_the_wanted_tone_and_a_lost_sight",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_card_reads_in_the_order_the_upstream_overlay_draws_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_card_says_when_its_text_will_change_next",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_card_turns_one_page_at_a_time_and_wraps",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_end_of_a_pursuit_keeps_its_summary",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_group_summary_precedes_the_people",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_heat_label_says_whether_the_suspect_is_described",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_next_change_moves_on_with_the_clock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::the_single_matching_candidate_still_merges",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::two_different_named_identities_confirm_nobody",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::two_half_matching_vehicles_are_not_guessed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::two_lines_with_the_same_text_keep_separate_identities",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::two_locations_that_disagree_on_role_or_place_do_not_merge",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::two_subjects_get_their_name_on_each_scene_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::two_unnamed_people_still_get_their_own_names",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::unconfirmed_facts_are_marked_muted",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::v7_08_unknown_color_label_falls_back_to_key_and_unknown_colors_are_omitted",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_status::tests::verified_slots_resolve_nested_clothing_and_conditional_effects",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::a_reference_sitting_in_the_window_is_accepted_with_its_numbers",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::a_short_reference_that_only_half_fits_is_a_lead_not_a_confirmation",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::a_short_window_reports_the_overlap_it_could_not_reach",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::one_reference_alone_is_not_a_second_source",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::short_pair_confirms_a_reference_placed_in_the_query",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::short_pair_rejects_an_unrelated_query",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::the_candidate_standard_asks_for_more_than_the_search_does",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::the_reference_cache_evicts_by_bytes_and_not_by_count",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::the_same_reference_twice_is_never_two_sources",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::the_search_finds_a_reference_offset_inside_the_tolerance_radius",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::tests::two_different_references_mixed_together_are_both_present",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::upstream_probe::an_upstream_package_searches_within_budget",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_waveform::upstream_probe::the_packed_index_votes_for_the_line_it_was_built_from",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::a_layout_change_resets_the_acoustic_state",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::a_masked_continuation_feeds_the_media_gate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::a_music_switch_needs_its_own_recent_evidence",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::a_new_segment_drops_the_previous_evidence",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::a_session_hit_outside_the_job_scope_is_never_nominated",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::a_stream_nomination_locks_only_with_an_independent_witness",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::an_unaligned_packet_is_counted_as_missing_views",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::duplicate_views_are_skipped_and_bounded",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::main_switch_preserves_valid_partner_and_promotes_without_duplicate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::npc_rescue_gating_keeps_its_scope_narrow",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::shift_clusters_merge_adjacent_and_dedupe_hashes",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::single_lane_and_noise_never_create_a_partner",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::the_chosen_view_reports_which_channel_won",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::audio_segment::the_same_session_evidence_is_not_nominated_twice",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g01_g03_tests::g01_detail_reports_real_timing_and_na_without_samples",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g01_g03_tests::g01_session_header_records_capture_library_and_npc_switches",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g01_g03_tests::g03_worker_diagnostics_are_not_double_counted_by_poll",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g06_tests::g06_format_change_during_quiet_still_starts_a_new_epoch",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g06_tests::g06_inverted_stereo_is_not_quiet_and_does_not_reset",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g06_tests::g06_reset_reason_log_reports_once_per_interval",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g06_tests::g06_stream_reset_is_a_capture_reset_and_marks_fact_clear",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g06_tests::g06_thousand_quiet_frames_reset_police_acoustics_at_most_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::g06_tests::g06_two_separate_silences_each_reset_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::npc_startup::a_candidate_the_reference_cannot_align_is_not_confirmed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::npc_startup::a_job_starts_from_the_scene_it_was_captured_in",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::npc_startup::a_new_speaker_can_take_over_a_locked_npc_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::npc_startup::a_startup_result_from_another_segment_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::npc_startup::an_npc_stream_nomination_lands_through_the_reference_gate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::npc_startup::both_support_lanes_own_a_worker",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::npc_startup::npc_challenge_fires_near_the_end_and_deduplicates_a_window",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::a_failed_candidate_does_not_drop_the_committed_partner",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::a_pack_without_a_stream_index_still_opens_the_police_lane",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::a_partner_proposal_waits_for_the_main_route",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::a_police_line_with_no_reference_at_all_still_lands",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::a_police_window_nominates_a_candidate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::a_residual_request_in_the_same_window_is_not_asked_again",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::music_reads_its_session_index_out_of_the_pack",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::the_second_line_keeps_its_slot_until_its_recording_ends",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::the_second_line_leaves_when_its_recording_ends",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::police_candidates::the_session_lane_nominates_without_rehashing_the_window",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::residual_worker::a_residual_outcome_is_bound_to_its_original_view",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::residual_worker::a_residual_outcome_must_match_the_epoch_the_window_and_the_main_instance",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::residual_worker::a_residual_outcome_rejects_negative_and_out_of_range_age",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::residual_worker::a_residual_request_is_suppressed_in_the_same_window_and_throttled_inside_the_gap",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::residual_worker::a_residual_result_from_an_old_epoch_is_dropped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::residual_worker::a_residual_search_stops_at_its_deadline",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::residual_worker::only_the_police_channel_spawns_a_residual_worker",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::residual_worker::the_residual_mailbox_keeps_one_pending_and_replaces_the_older_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::session_evidence::evidence_stays_bounded_and_never_reuses_a_consumed_identity",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_catalog_bridge_caption_is_marked_predicted",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_catalog_reply_needs_its_boundary_inside_the_window",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_channel_reports_the_windows_it_ran_and_the_doors_it_failed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_counted_hash_is_not_weighted_twice",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_finished_search_is_not_thrown_away_because_the_next_window_is_queued",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_genuinely_quiet_window_is_still_silent_on_every_view",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_late_recognition_may_pull_the_clock_back_a_little",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_late_verification_does_not_confirm_or_count_as_a_miss",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_local_follow_needs_five_votes_not_a_full_discovery",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_mono_stream_has_no_stereo_measurement",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_police_candidate_only_stays_open_for_three_quarters_of_a_second",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_rare_hash_weighs_more_than_a_common_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_repeated_jingle_cannot_replace_the_current_line",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_rescue_pass_must_clearly_beat_its_runner_up",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_rescue_result_only_nominates_and_never_feeds_the_sequence",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_rescue_that_misses_the_gate_returns_nothing_at_all",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_result_from_another_view_is_dropped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_result_replaced_before_it_is_collected_is_counted",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_result_that_is_not_due_yet_is_expired_not_kept",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_search_slower_than_the_window_trims_the_next_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_second_candidate_travels_with_the_first",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_sentence_already_on_screen_outlives_the_recognition",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_silent_mid_falls_back_to_the_loudest_channel",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_single_loud_block_is_not_an_onset",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_slow_search_does_not_extend_the_result_lifetime",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_small_clock_error_is_pulled_in_and_a_jump_is_not",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_speech_channel_coasts_one_extra_interval",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_view_is_searched_at_most_once_per_window",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_window_of_proposals_from_the_search_thread_reaches_the_sequence",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::a_witness_needs_evidence_in_both_halves_of_the_window",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::an_early_retry_waits_for_enough_audio_then_advances_its_position",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::an_extra_npc_window_locks_only_on_a_strong_hit",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::an_instrumental_centers_the_next_line_without_calling_anything_current",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::disagreeing_channels_resolve_to_the_stronger_view",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::discovery_keeps_the_latest_window_and_drops_a_reset",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::discovery_skips_bursts_and_too_short_windows_and_counts_the_drops",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::equal_counts_rank_the_candidate_with_rarer_hashes_first",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::every_channel_queries_the_mid_when_it_hears_sound",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::kinds_keep_independent_queues_and_throttles",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::music_starts_querying_after_one_second_but_keeps_the_pack_interval",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::npc_admission_needs_fresh_support_not_just_two_hits",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::npc_captions_wait_for_a_voice_and_ignore_a_click",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::npc_startup_ticks_between_regular_queries_are_extra",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::only_a_different_recording_or_a_different_moment_is_a_rival",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::opposite_phase_channels_are_not_silent",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::police_nomination_is_stricter_than_nothing_but_looser_than_confirmation",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::police_rechecks_faster_before_locking_and_others_do_not",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::residual_nomination_does_nothing_where_it_cannot_run",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::resolve_views_does_not_depend_on_the_view_order",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::scheduler_drops_a_task_that_missed_its_deadline_and_counts_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::scheduler_runs_the_highest_priority_queue_first",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::scheduler_throttles_only_the_kinds_that_ask_for_it",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::speech_backfills_a_recent_line_and_switches_to_the_current_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::the_cross_window_vote_decides_when_it_points_at_another_recording",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::the_rescue_density_defaults_above_the_regular_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::the_rescue_pass_only_runs_when_nothing_else_answered",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::the_search_anchor_outlives_the_caption_clock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::the_second_sequence_lane_is_paired_by_its_kind",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::the_sequence_decides_which_recording_and_the_single_beat_only_fills_in",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::the_strongest_rival_decides_not_the_first_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::tests::two_equally_good_verifications_at_different_positions_are_ambiguous",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::a_second_lane_proposal_that_fails_the_commit_is_counted_as_rejected",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::c01_mask_change_with_same_view_count_resets_the_segment",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::e07_npc_normal_and_startup_have_separate_workers",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::rescue_result_is_polled_every_window_and_can_supply_the_second_lane",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::second_lane_adjudication_keeps_the_main_occurrence_out",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::second_lane_occurrence_identity_allows_new_position_and_rejects_duplicate",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t11_results_route_to_the_view_that_produced_them",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t12_same_pcm_views_do_not_add_votes_and_positions_compete",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t13_completion_routes_to_npc_normal_and_optional_startup_cancels",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t16_preliminary_rejection_keeps_startup_and_commit_cancels_once",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t17_late_startup_result_cannot_overwrite_locked_ordinary_match",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t18_competitor_is_checked_at_its_own_position",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t20_rescue_is_bounded_per_window_and_fast_busy_is_visible",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t21_background_rescue_reaches_bandpass_without_waveform_bank",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t22_sequence_feed_dedupes_same_window_and_rejects_old_feed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::t23_old_main_residual_late_result_does_not_pollute_new_main_or_partner",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::unified_candidate_pool_dedupes_by_occurrence_and_counts_sources",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::v5_second_lane_candidate_pool_exports_real_counters",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "radio::v5_radio_tests::v7_02_precision_keeps_its_startup_work_when_the_completion_switch_changes",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_catalog::tests::a_dated_release_beats_an_older_one",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_catalog::tests::a_rate_limited_api_still_leaves_the_release_pages_working",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_catalog::tests::a_timestamp_gives_the_day_only",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_catalog::tests::an_upgrade_file_is_recognised_by_its_name",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_catalog::tests::the_last_answer_is_kept_for_the_next_time",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_catalog::tests::the_live_upstream_pages_are_understood",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_catalog::tests::the_release_pages_answer_without_touching_the_api",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_catalog::tests::when_nothing_answers_the_bundled_version_is_offered",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::manifest_tests::a_broken_manifest_is_no_manifest",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::manifest_tests::a_manifest_carries_the_version_and_the_zip",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::manifest_tests::only_a_strictly_newer_version_counts",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::manifest_tests::the_newest_manifest_wins_when_mirrors_disagree",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::plausibility::a_bare_letter_is_not_a_unit",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::plausibility::a_printed_size_is_compared_with_slack",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::plausibility::a_size_comes_from_the_size_cell_not_from_the_css",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::tests::a_library_without_a_file_or_a_hash_is_left_empty",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::tests::html_becomes_the_text_a_person_reads",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::tests::sizes_are_read_the_way_github_writes_them",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::tests::the_asset_fragment_names_the_files_and_their_sizes",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::tests::the_feed_yields_the_tag_the_day_and_the_notes",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::tests::the_incremental_package_is_picked_with_its_hash",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::tests::the_notes_still_carry_the_hash_of_a_file",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "release_feed::tests::two_hashes_for_one_file_mean_neither_is_trusted",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resource_prepare::pack_layout_tests::every_police_list_expands_the_stem_placeholder",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resource_prepare::pack_layout_tests::the_packed_list_carries_every_database_restore_police_writes",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "rolling_votes::tests::a_full_window_and_a_reset_behave_like_upstream",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "rolling_votes::tests::a_predicate_can_keep_a_track_out_of_the_ranking",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "rolling_votes::tests::the_incremental_count_matches_an_exhaustive_recount",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings::tests::a_font_size_out_of_range_in_an_old_file_is_clamped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings::tests::autoshrink_is_off_unless_asked_for",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings::tests::legacy_config_and_graphical_preferences_round_trip",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings::tests::npc_mode_accepts_both_names_and_rejects_a_typo",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings::tests::the_card_scale_defaults_to_one_hundred_and_stays_in_range",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings::tests::the_palette_turns_srgb_into_bgra_at_one_boundary",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings::tests::the_police_card_width_defaults_to_320_and_stays_inside_its_range",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings::tests::v7_02_npc_completion_startup_defaults_off_and_round_trips",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings_layout::tests::a_combo_label_uses_the_closed_height",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings_layout::tests::a_label_sits_in_the_middle_of_its_field",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "settings_layout::tests::labels_of_any_height_stay_centered",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "spectral::tests::damaged_packets_are_rejected",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "spectral::tests::fresh_tail_confirms_the_seed_and_a_wrong_time_does_not",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_extract::oracle::dump_for_oracle",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_extract::tests::a_reset_restarts_the_frame_clock",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_extract::tests::a_steady_tone_produces_fingerprints_on_the_frame_grid",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_extract::tests::chunking_does_not_change_a_single_fingerprint",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_extract::tests::silence_produces_nothing",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_index::tests::a_packed_index_answers_exactly_like_the_map",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_index::tests::a_saved_index_round_trips_and_misses_a_foreign_bank",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_index::tests::measure_upstream_bank",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_session::tests::a_session_accumulates_votes_from_the_samples_it_is_given",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_session::tests::audio_flows_through_extractor_and_index",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "stream_session::tests::the_same_evidence_is_not_nominated_twice",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "track_postings::tests::degenerate_ranges_and_tracks_do_not_panic",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "track_postings::tests::frames_are_a_closed_interval",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "track_postings::tests::reads_each_track_and_reports_its_size",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "track_postings::tests::reference_verification_accepts_a_window_read_from_the_index",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "track_postings::tests::rejects_truncated_offsets_and_packed",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "track_postings::tests::upstream_reference_rows_dump",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "track_postings::tests::upstream_track_postings_match_the_global_postings",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "upgrade::tests::an_upgrade_refuses_a_pack_from_another_base",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "upgrade::tests::an_upgrade_rewrites_the_files_it_names_and_rebuilds_the_index",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "upgrade::tests::the_real_base_package_accepts_the_real_upgrade",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "upgrade::tests::the_upstream_upgrade_package_describes_itself",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::a_format_it_cannot_keep_apart_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::a_mix_keeps_the_downmix_the_average_of_the_channels",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::a_mixed_recording_is_heard_at_the_rate_of_the_recording",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::a_mixed_recording_starts_where_the_offset_says",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::a_mono_wav_reads_back_one_channel",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::a_recording_with_another_number_of_channels_is_heard_as_one_signal",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::a_stereo_wav_reads_back_both_channels_untouched",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::the_downmix_next_to_the_channels_is_the_same_average",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::the_old_reader_still_returns_the_channel_average",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::the_old_reader_still_returns_the_channel_average_after_a_mix",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "wav::tests::what_falls_past_the_end_of_the_recording_is_dropped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "tests::a_mix_option_without_a_mix_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "tests::an_unknown_channel_or_lane_for_a_mix_is_refused",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "tests::the_mix_options_belong_to_the_mix_they_follow",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "tests::the_pace_and_the_rhythm_are_read",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "tests::v7_02_npc_completion_startup_is_explicit_and_defaults_off",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "tests::v7_07_replay_policy_defaults_to_deterministic_and_rejects_typos",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::a_newer_whole_pack_keeps_the_upgrade_applied",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::a_release_timestamp_gives_up_the_day_only",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::an_applied_upgrade_reports_the_police_version_it_produced",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::anything_that_is_not_a_day_is_dropped",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::only_upgrade_archives_count",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::swapping_the_base_pack_back_makes_the_upgrade_available_again",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::the_applied_marker_reads_back_the_version_it_stored",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::the_newer_date_wins_and_dated_beats_undated",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "resources::tests::the_update_script_waits_then_replaces_and_restarts",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "the_baked_fixture_scores_cleanly_through_the_matcher",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "the_music_archive_installs_and_validates",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "a_finished_npc_search_reaches_the_player",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "a_finished_police_search_reaches_the_player",
+      "status": "PASS",
+      "reason": ""
+    },
+    {
+      "case_id": "police_pack_install",
+      "status": "PASS",
+      "reason": ""
+    }
+  ]
+}

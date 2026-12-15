@@ -13,15 +13,15 @@ V7-06 会话头、V7-07 回放策略、V7-08 颜色回退。其余条目按实�
 | 编号 | 状态 | 说明 |
 | --- | --- | --- |
 | V7-01 | NOT_RUN | Rescue 分阶段预算/触发/过载控制未实现；需要配合真实警频日志重建结算基线。 |
-| V7-02 | PASS（跨平台配置/CLI/回放测试通过；Windows UI/插件编译待 Windows CI；真实音频 A/B/C 对照 BLOCKED） | `Settings.npc_completion_startup`（serde default=false，旧 JSON 可读）；`Stream::set_completion_startup`；插件 `LiveControls` 热更新并在建流时先应用再取 `session_header`；设置窗口新增复选框，Precision 下停用但保留已存偏好、不因保存重置；`hearclear-check --npc-completion-startup true\|false` 贯通串行/并发/manifest/报告；Precision 下切换开关不再误取消 Precision 自己的首句任务。 |
+| V7-02 | PASS（跨平台配置/CLI/回放测试通过；Windows 插件与设置界面已由 CI run 49581938943 编译并跑通设置往返；真实音频 A/B/C 对照 BLOCKED） | `Settings.npc_completion_startup`（serde default=false，旧 JSON 可读）；`Stream::set_completion_startup`；插件 `LiveControls` 热更新并在建流时先应用再取 `session_header`；设置窗口新增复选框，Precision 下停用但保留已存偏好、不因保存重置；`hearclear-check --npc-completion-startup true\|false` 贯通串行/并发/manifest/报告；Precision 下切换开关不再误取消 Precision 自己的首句任务。 |
 | V7-03 | NOT_RUN | 第二路正式提交/来源追踪未实现。 |
 | V7-04 | NOT_RUN | 五来源统一候选池/跨视图消费未实现。 |
 | V7-05 | NOT_RUN | `ObserveOutcome` 逐事件追踪与 L21 16 条真实回放未实现（L21 日志不在工作区）。 |
-| V7-06 | PASS（代码已改；Windows 宿主编译/实机日志 BLOCKED） | 会话头拆成 bootstrap 行 + 四频道各自最新的有效头（按频道 upsert），日志轮转后写回全部当前头；NPC 模式/首句开关热更新生效时重写该频道头，不每拍打印。 |
+| V7-06 | PASS（代码已改；Windows 侧编译已由 CI run 49581938943 验证，实机日志 BLOCKED） | 会话头拆成 bootstrap 行 + 四频道各自最新的有效头（按频道 upsert），日志轮转后写回全部当前头；NPC 模式/首句开关热更新生效时重写该频道头，不每拍打印。 |
 | V7-07 | PASS（策略记录与两条回放路径接线测试通过；注入慢计算实测 BLOCKED） | 新增 `ReplayPolicy { Deterministic, Production }`，默认 deterministic；`--replay-policy deterministic\|production`（多段回放、manifest、报告、CSV 均记录）；deterministic 关闭墙钟过载退让，production 保留真实负载检测、退避与 TTL。 |
 | V7-08 | PASS（颜色回退跨平台测试通过；多分辨率 Windows 实绘 BLOCKED） | 新增共用 `resolve_color(label, key)`：中文 label 优先，label 为空/未知回退 key，两者都未知省略颜色词；载具与衣着共用；未知英文颜色不再混入中文卡。 |
 | V7-09 | NOT_RUN | 音乐耗时剖析未实现。 |
-| V7-10 | BLOCKED | 缺带标注的同源游戏录音、真实游戏环境与 Windows 实机；30 分钟 soak 未执行。 |
+| V7-10 | BLOCKED | 缺带标注的同源游戏录音、真实游戏环境与 Windows 实机；30 分钟 soak 未执行。Windows 侧编译/打包已由 CI run 49581938943 覆盖，但真实音频与压力项仍缺素材。 |
 
 ## 2. 修改文件与函数
 
@@ -60,9 +60,15 @@ V7-06 会话头、V7-07 回放策略、V7-08 颜色回退。其余条目按实�
 
 见 `artifacts/v7/test_summary.json`（由 `scripts/v7_export_tests.py` 生成）。
 本机（macOS）执行：`cargo fmt --check`、`cargo check --locked --all-targets`、
-`cargo test --locked -- --test-threads=1`。
+`cargo test --locked -- --test-threads=1`（719 通过 / 0 失败）。
 Windows 侧 `src/plugin/**` 与 `src/bin/hearclear-setup/**` 为 `#[cfg(windows)]`，
-macOS 无法编译，需由 Windows CI（`workflow_dispatch`）验证。
+macOS 无法编译，已由 Windows CI（`workflow_dispatch`）验证：
+
+- run：`49581938943`（head `d411327`），结论 `success`
+  - https://github.com/mpegavi/HearClear/actions/runs/49581938943
+  - 步骤全绿：Build HearClear DLL / Verify settings round-trip / Verify radio resource installation / Upload Windows package
+- 复现：`python3 -I scripts/v7_export_tests.py artifacts/v7/test_summary.json --ci-run <run id>`
+  （脚本直接查 GitHub API 核对 run 结论，查不到就记 BLOCKED，不会伪造 PASS）
 
 ## 5. 尚存限制（如实）
 

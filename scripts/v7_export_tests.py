@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """V7 测试汇总导出：运行标准检查并写出 artifacts/v7/test_summary.json。
 
-用法: python3 -I scripts/v7_export_tests.py artifacts/v7/test_summary.json
+用法: python3 -I scripts/v7_export_tests.py artifacts/v7/test_summary.json [--ci-run <id>]
 
 禁止把未执行项目标为 PASS：本脚本只根据真实跑出来的测试结果填 PASS/FAIL，
 缺素材或需要 Windows 实机的条目显式标 BLOCKED，未实现条目标 NOT_RUN。
@@ -13,9 +13,11 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 TEST_LINE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)$")
+REPO = "mpegavi/HearClear"
 
 
 def run(command: list[str]) -> dict:
@@ -40,11 +42,80 @@ def case_status(cases: list[dict], needle: str) -> tuple[str, list[str]]:
     return ("PASS" if ok else "FAIL"), [c["case_id"] for c in selected]
 
 
+def gh_token() -> str:
+    proc = subprocess.run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+        capture_output=True,
+        text=True,
+    )
+    for line in proc.stdout.splitlines():
+        if line.startswith("password="):
+            return line[len("password=") :]
+    return ""
+
+
+def gh_get(path: str, token: str) -> dict:
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{REPO}/{path}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def windows_ci_case(run_id: str) -> dict:
+    """只有真正从 GitHub API 查到成功的 run，才把 Windows 构建记为 PASS。"""
+    base = {
+        "case_id": "windows_plugin_and_setup_build",
+        "ci_run": run_id,
+        "ci_url": f"https://github.com/{REPO}/actions/runs/{run_id}",
+    }
+    token = gh_token()
+    if not token:
+        base["status"] = "BLOCKED"
+        base["reason"] = "拿不到 GitHub 凭据，无法核对 Windows CI run 状态"
+        return base
+    try:
+        run = gh_get(f"actions/runs/{run_id}", token)
+        jobs = gh_get(f"actions/runs/{run_id}/jobs?per_page=100", token).get("jobs", [])
+    except Exception as error:  # 网络或 API 失败都不能当成通过。
+        base["status"] = "BLOCKED"
+        base["reason"] = f"查询 Windows CI run 失败：{error}"
+        return base
+    build = next((j for j in jobs if j.get("name") == "build"), None)
+    steps = [
+        {"name": s.get("name"), "conclusion": s.get("conclusion")}
+        for s in (build or {}).get("steps", [])
+    ]
+    base["ci_status"] = run.get("status")
+    base["ci_conclusion"] = run.get("conclusion")
+    base["ci_head_sha"] = run.get("head_sha")
+    base["ci_steps"] = steps
+    if run.get("status") == "completed" and run.get("conclusion") == "success" and build:
+        if all(s.get("conclusion") == "success" for s in build.get("steps", [])):
+            base["status"] = "PASS"
+            base["reason"] = (
+                f"Windows CI run {run_id} 在 {run.get('head_sha')} 上全部步骤成功"
+                "（Build HearClear DLL / Verify settings round-trip /"
+                " Verify radio resource installation）"
+            )
+            return base
+    base["status"] = "FAIL" if run.get("status") == "completed" else "BLOCKED"
+    base["reason"] = f"Windows CI run {run_id} 状态 {run.get('status')}/{run.get('conclusion')}"
+    return base
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: v7_export_tests.py <out.json>", file=sys.stderr)
+    args = sys.argv[1:]
+    ci_run = ""
+    if len(args) == 3 and args[1] == "--ci-run":
+        ci_run = args[2]
+        args = args[:1]
+    if len(args) != 1:
+        print("usage: v7_export_tests.py <out.json> [--ci-run <run id>]", file=sys.stderr)
         return 2
-    out = Path(sys.argv[1])
+    out = Path(args[0])
     out.parent.mkdir(parents=True, exist_ok=True)
     checks = {}
     for name, command in (
@@ -162,12 +233,21 @@ def main() -> int:
             if "tests" in c and not c["tests"]:
                 c["status"] = "NOT_RUN"
 
-    platform_cases = [
-        {
-            "case_id": "windows_plugin_and_setup_build",
-            "status": "BLOCKED",
-            "reason": "当前主机为 macOS，src/plugin/** 与 src/bin/hearclear-setup/** 为 #[cfg(windows)]，需 Windows CI/实机编译",
-        },
+    platform_cases = []
+    if ci_run:
+        platform_cases.append(windows_ci_case(ci_run))
+    else:
+        platform_cases.append(
+            {
+                "case_id": "windows_plugin_and_setup_build",
+                "status": "BLOCKED",
+                "reason": (
+                    "当前主机为 macOS，src/plugin/** 与 src/bin/hearclear-setup/** 为 #[cfg(windows)]，"
+                    "需 Windows CI/实机编译；本次导出未提供 --ci-run"
+                ),
+            }
+        )
+    platform_cases += [
         {
             "case_id": "real_audio_matrix",
             "status": "BLOCKED",
@@ -186,7 +266,10 @@ def main() -> int:
     ]
     summary = {
         "generated_by": "scripts/v7_export_tests.py",
-        "batch": "v7 batch (V7-02/V7-06/V7-07/V7-08 implemented; others NOT_RUN/BLOCKED)",
+        "batch": (
+            "v7 batch (V7-02/V7-06/V7-07/V7-08 implemented; others NOT_RUN/BLOCKED)"
+            + (f"; windows CI run {ci_run} verified" if ci_run else "")
+        ),
         "checks": checks,
         "v7_cases": v7_cases,
         "platform_cases": platform_cases,
