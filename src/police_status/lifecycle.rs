@@ -477,12 +477,19 @@ pub fn rule(
 
 fn location_rule(detail: &str, values: &std::collections::BTreeMap<String, String>) -> Rule {
     let role = values.get("role").map(String::as_str).unwrap_or("");
+    // D-01: destination has an explicit 15/45/45 lifetime even when the
+    // arrival is still only possible; it must hide at 45 s. Check its slot
+    // before the generic "possible" shortcut.
+    let slot = super::keys::location_slot(role);
+    if slot == Some("destination") {
+        return Rule::fading(15.0, 45.0, 45.0);
+    }
     // 「可能在某处」比「确认在某处」脆得多。
     if detail.contains("possible") || role == "possible" {
         return Rule::aged(15.0, 45.0);
     }
     // 方案 V2 §4.3：按归一后的槽位匹配，不再拿上游原始 role 字符串逐个比对。
-    match super::keys::location_slot(role) {
+    match slot {
         // 方向/路线是瞬时的：说「往北走」只在那一刻有意义。
         Some("travel_direction") => Rule::fading(8.0, 15.0, 20.0),
         Some("travel_route") => Rule::aged(15.0, 30.0),
@@ -926,6 +933,19 @@ mod tests {
         assert_eq!(deployment_rule("withdrawn").at(11.0), Freshness::Hidden);
         assert_eq!(deployment_rule("ordered").at(21.0), Freshness::Known);
         assert_eq!(deployment_rule("set").at(119.0), Freshness::Known);
+    }
+
+    #[test]
+    fn a_possible_destination_still_hides_after_45_seconds() {
+        let possible = values(&[("role", "destination")]);
+        assert_eq!(
+            rule("location", "destination", &possible).at(44.0),
+            Freshness::Known
+        );
+        assert_eq!(
+            rule("location", "destination", &possible).at(45.0),
+            Freshness::Hidden
+        );
     }
 
     #[test]

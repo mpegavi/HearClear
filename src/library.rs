@@ -52,6 +52,9 @@ pub struct Library {
     variant_representative: HashMap<i64, i64>,
     /// Variant groups (more than one member) keyed by their representative.
     variant_groups: HashMap<i64, Vec<i64>>,
+    /// Internal reference identity (`source_asset_id`) per track row, for
+    /// unified packs whose public `tracks.id` is the shared canonical source.
+    reference_identities: HashMap<i64, String>,
 }
 
 enum References {
@@ -388,7 +391,19 @@ impl Library {
         }
         let mut variant_representative = HashMap::new();
         let mut variant_groups = HashMap::new();
+        let mut reference_identities = HashMap::new();
         if police_aliases {
+            if let Ok(mut rows) =
+                database.prepare("SELECT n, source_asset_id FROM reference_sources")
+            {
+                while rows.step()? {
+                    let n = rows.integer(0);
+                    let source = rows.text(1);
+                    if tracks.contains_key(&n) && !source.is_empty() {
+                        reference_identities.insert(n, source);
+                    }
+                }
+            }
             let mut groups: HashMap<String, Vec<i64>> = HashMap::new();
             let mut rows =
                 database.prepare("SELECT n, canonical_source_id FROM reference_sources")?;
@@ -497,7 +512,12 @@ impl Library {
         };
         let conversation = match conversations_path.as_ref() {
             None => None,
-            Some(path) => match crate::conversation_catalog::Catalog::load(path, &tracks) {
+            Some(path) => match crate::conversation_catalog::Catalog::load(
+                path,
+                &tracks,
+                metadata(&database, "resource_id")?.as_deref(),
+                metadata(&database, "audio_revision")?.as_deref(),
+            ) {
                 Ok(catalog) => Some(catalog),
                 Err(error) => {
                     // Without it the reply and text-consensus gates quietly
@@ -537,6 +557,7 @@ impl Library {
             preferred_subtitle,
             variant_representative,
             variant_groups,
+            reference_identities,
         })
     }
 
@@ -678,13 +699,9 @@ impl Library {
                 Ok(())
             }
         }?;
-        if !self.variant_representative.is_empty() {
-            for row in output.iter_mut() {
-                if let Some(&representative) = self.variant_representative.get(&row.0) {
-                    row.0 = representative;
-                }
-            }
-        }
+        // Posting rows keep their actual internal variant id. Vote election
+        // (`unified_fingerprint._votes`) happens once per window in the matcher
+        // so variants of one source never pool their votes or hits.
         Ok(())
     }
 
@@ -869,6 +886,19 @@ impl Library {
             .unwrap_or_default()
     }
 
+    /// Internal reference identity (`source_asset_id`) of a unified variant
+    /// row; empty when the pack has no such identity.
+    pub fn reference_identity(&self, track: i64) -> String {
+        self.reference_identities
+            .get(&track)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn has_variant_representatives(&self) -> bool {
+        !self.variant_representative.is_empty()
+    }
+
     pub fn aliases(&self, audio_id: &str) -> Result<Vec<String>> {
         let mut ids = vec![audio_id.to_string()];
         if self.police_aliases {
@@ -972,6 +1002,22 @@ fn podcast_metadata(info: &str) -> bool {
 /// any cue missing either the source or the translated text; otherwise both
 /// languages' full cue text must normalize to the same alphanumeric lowercase
 /// key across every candidate.
+/// Unicode case folding for the subset Python's `str.casefold` changes beyond
+/// lowercase (sharp s and final sigma; compatibility forms are handled by NFKC).
+trait CaseFold {
+    fn to_casefold(self) -> std::vec::IntoIter<char>;
+}
+
+impl CaseFold for char {
+    fn to_casefold(self) -> std::vec::IntoIter<char> {
+        match self {
+            '\u{00df}' | '\u{1e9e}' => vec!['s', 's'].into_iter(),
+            '\u{03c2}' => vec!['\u{03c3}'].into_iter(),
+            other => other.to_lowercase().collect::<Vec<_>>().into_iter(),
+        }
+    }
+}
+
 fn consensus_text(cues: &[Cue]) -> Option<(String, String)> {
     if cues.is_empty() {
         return None;
@@ -983,9 +1029,10 @@ fn consensus_text(cues: &[Cue]) -> Option<(String, String)> {
         return None;
     }
     let text_key = |text: &str| -> String {
-        text.chars()
+        use unicode_normalization::UnicodeNormalization;
+        text.nfkc()
             .filter(|character| character.is_alphanumeric())
-            .flat_map(char::to_lowercase)
+            .flat_map(char::to_casefold)
             .collect()
     };
     let source = cues
@@ -1076,6 +1123,12 @@ mod tests {
             consensus_text(&[cue("Hello, world!", "你好，世界！")]),
             Some(("helloworld".into(), "你好世界".into()))
         );
+        // I09: NFKC compatibility forms and full case folding match upstream
+        // `text_key` (fullwidth letters, sharp s, ligatures).
+        assert_eq!(
+            consensus_text(&[cue("Ｓｔｒａße ﬁle", "STRASSE FILE")]),
+            Some(("strassefile".into(), "strassefile".into()))
+        );
         // Every cue must carry both languages and at least one cue must exist.
         assert_eq!(consensus_text(&[]), None);
         assert_eq!(consensus_text(&[cue("", "ok")]), None);
@@ -1106,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_pack_pools_variant_votes_onto_the_smallest_source_row() {
+    fn unified_pack_keeps_variant_rows_independent_for_election() {
         let dir = scratch("unified");
         let config = crate::radio::EngineConfig::default();
         let (_, recordings, _) = crate::builder::synthesize(3, 1.5, config.rate);
@@ -1132,20 +1185,24 @@ mod tests {
         // The public id on both variants is the shared canonical source id.
         assert_eq!(library.tracks[&0].id, "cue-a");
         assert_eq!(library.tracks[&1].id, "cue-a");
-        // Every posting on the variant row now votes for the representative.
+        // Posting rows keep the actual internal variant; pooling would double
+        // count two recordings of the same source and is done by election in
+        // the matcher instead.
         let rows = library
             .reference_rows(1, 0, i64::MAX)
             .unwrap()
             .expect("the variant has reference rows");
         let hashes: std::collections::BTreeSet<u32> = rows.iter().map(|&(_, hash)| hash).collect();
-        let mut saw_representative = false;
+        let mut saw_variant = false;
         let mut postings = Vec::new();
         for hash in hashes {
             library.postings(hash, &mut postings).unwrap();
-            assert!(postings.iter().all(|&(track, _)| track != 1));
-            saw_representative |= postings.iter().any(|&(track, _)| track == 0);
+            saw_variant |= postings.iter().any(|&(track, _)| track == 1);
+            assert!(postings
+                .iter()
+                .all(|&(track, _)| track == 0 || track == 1 || track == 2));
         }
-        assert!(saw_representative);
+        assert!(saw_variant, "the variant row must keep its own postings");
         let _ = fs::remove_dir_all(dir);
     }
 }

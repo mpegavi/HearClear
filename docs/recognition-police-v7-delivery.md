@@ -261,3 +261,25 @@ Windows 侧 `#[cfg(windows)]` 代码未在本轮改动，但合并后的 Windows
 - 分支：`main` 发布提交 `c5f24b5` 后同步至 `task/audio-v2-v4`；annotated tag `v2.23.0` 指向 `c5f24b5`（tag 对象 `f0953a72cf7a67394e0b22f19129254975aea38e`）。
 - Windows tag 发布构建：run `49598291089`（https://github.com/mpegavi/HearClear/actions/runs/49598291089），`build` 与 `publish` 均 success；Release：https://github.com/mpegavi/HearClear/releases/tag/v2.23.0（published_at 2026-12-15T17:10:47Z），资产 `HearClear-v2.23.0-windows-x64.zip`（31,382,228 字节），`Mirror to the public update source` 步骤 success，公开更新源 `version.json` 已更新为 2.23.0（sha256 `0af2768f7c67dd05e9c25f1540c9fa6a358da5638caa8ce1f2cc5f563d7669fd`）。
 - 发布前 `workflow_dispatch` 验证：run `49596696927`（head `e405533`）success，包含设置往返与资源安装验证；tag 构建仅执行编译/打包/发布（tag 触发的 build 不跑这两项测试）。
+
+## 10. 日志驱动 NPC/警频整改与 v2.24.0（2026-12-16）
+
+依据用户提供的 `hearclear.log` 与 I01–I11 清单完成整改，完整逐项说明见
+`docs/upstream-algo-v2.24-delivery.md`。
+
+- **状态**：I01–I10 已实现并有单测/代码证据；**I11 同源真实音频与上游识别效果对照 BLOCKED**
+  （本机与上游仓库均无真实同源音频/标注、NPC 资源包；`police-db` 只有索引与 SQLite）。
+  未伪造 PASS。
+- **NPC 日志根因**：`queries 0 / ref_missing 18 / ref_rows 0` 对应紧凑库参考行无法恢复；
+  I03/I04 按需恢复参考轨并跨 worker 共享只读参考缓存；Completion/Precision 质量门与
+  上下文参考位置复核修复（I02/I08）；NFKC + 严格目录校验 + 字幕租约补齐（I09）。
+- **警频**：同源变体不跨录音合票（I01）；Rescue 预算 500 ms + 40/70/100% 分阶段（I05）；
+  池化候选共用 `verify_pooled_candidate`（I06）；多视图独立 `ContinuousPcm` +
+  `StreamSession`（I07）；Music/Radio 共享连续流式前端复核（I10）。
+- **警情卡复查**：修复空块残留、历史事件老化、过期追捕标题覆盖新目视、possible
+  destination 45 s 隐藏寿命。
+- **验证**：`cargo fmt --check`、`cargo check --all-targets --locked` 通过；
+  `cargo test --locked -- --test-threads=1` lib **720 passed / 0 failed**（117.27 s），
+  其余各测试二进制全部通过（0 failed）。
+- **发布**：`Cargo.toml`/`Cargo.lock` 升级 `2.24.0`，发布说明 `docs/releases/v2.24.0.md`；
+  CI/Release/镜像验证结果见下方发布记录（待发布后补记）。

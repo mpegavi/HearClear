@@ -507,6 +507,16 @@ struct Bridge {
     cues: Arc<[Cue]>,
     started_at: f64,
     duration: f64,
+    /// Last capture that still sustained the prediction (upstream
+    /// `caption_deadline` for predicted lines: `min(expires, end + fresh)`).
+    fresh_at: f64,
+}
+
+/// Whether a predicted bridge caption is still under lease (upstream
+/// `caption_deadline`: `min(expires, end + fresh)`).
+fn bridge_lease_active(time: f64, bridge: &Bridge, fresh: f64) -> bool {
+    let position = time - bridge.started_at;
+    (0.0..=bridge.duration).contains(&position) && time <= bridge.fresh_at + fresh
 }
 
 impl Bridge {
@@ -711,6 +721,9 @@ fn music_warmup(warmup: f64, interval: f64) -> f64 {
 /// One extra query interval, so the next phrase can confirm against the locked
 /// recording instead of searching the whole library again. Upstream's
 /// `BroadcastSpeechTracker` coasts the same way.
+/// Upstream `ConversationState.coast` for precision-mode NPC captions.
+const NPC_CONVERSATION_COAST: f64 = 2.0;
+
 fn speech_coast(coast: f64, interval: f64) -> f64 {
     coast + interval
 }
@@ -2411,7 +2424,7 @@ impl Source for PoliceSource<'_> {
                 .get(&rid)
                 .map(|track| track.id.clone())
                 .unwrap_or_default(),
-            String::new(),
+            self.library.reference_identity(rid),
         )
     }
 
@@ -2462,7 +2475,7 @@ impl Source for ContinuationSource<'_> {
                 .get(&rid)
                 .map(|track| track.id.clone())
                 .unwrap_or_default(),
-            String::new(),
+            self.library.reference_identity(rid),
         )
     }
 
@@ -2501,6 +2514,57 @@ fn variant_of(library: &crate::library::Library, track: i64) -> i64 {
     group.into_iter().next().unwrap_or(track)
 }
 
+/// Elect exactly one internal variant per unified source group for this
+/// window, matching upstream `unified_fingerprint._votes`: the variant with the
+/// highest merged vote count wins (ties: earliest hit, then smallest row), and
+/// only that variant's postings/hits are kept. Votes and hits from different
+/// recordings of one source are never summed.
+fn elect_variant_votes(
+    library: &crate::library::Library,
+    upper: &mut HashMap<(i64, i64), usize>,
+    hits: &mut HashMap<(i64, i64), Vec<(u32, i32)>>,
+) {
+    if !library.has_variant_representatives() {
+        return;
+    }
+    let mut best: HashMap<i64, (usize, i32, i64)> = HashMap::new();
+    for &(track, shift) in upper.keys() {
+        let merged = merged_votes(upper, track, shift);
+        let earliest = hits
+            .get(&(track, shift))
+            .and_then(|list| list.iter().map(|&(_, offset)| offset).min())
+            .unwrap_or(i32::MAX);
+        let entry = best.entry(track).or_insert((0, i32::MAX, track));
+        if merged > entry.0
+            || (merged == entry.0
+                && (earliest < entry.1 || (earliest == entry.1 && track < entry.2)))
+        {
+            *entry = (merged, earliest, track);
+        }
+    }
+    let mut elected: HashMap<i64, (usize, i32, i64)> = HashMap::new();
+    for (&track, &row) in &best {
+        let group = library.canonical_track(track);
+        let better = elected.get(&group).is_none_or(|old| {
+            row.0 > old.0
+                || (row.0 == old.0 && (row.1 < old.1 || (row.1 == old.1 && row.2 < old.2)))
+        });
+        if better {
+            elected.insert(group, row);
+        }
+    }
+    upper.retain(|&(track, _), _| {
+        elected
+            .get(&library.canonical_track(track))
+            .is_some_and(|row| row.2 == track)
+    });
+    hits.retain(|&(track, _), _| {
+        elected
+            .get(&library.canonical_track(track))
+            .is_some_and(|row| row.2 == track)
+    });
+}
+
 /// 候选准入票数。警频用它的是**提名**，不是确认：两部分数字必须分开，
 /// 否则 4~5 票的窗口会被准入挡住、连波形复核的机会都没有（见
 /// `POLICE_NOMINATION_VOTES`）。这里用一个函数收口，好让那条不变式能被测到。
@@ -2522,11 +2586,6 @@ impl crate::stream_session::Lookup for Radio {
             // 查不到（或这条哈希的 postings 超过上限被整条丢掉）就当没有证据：
             // 会话不该因为一个坏哈希停摆。
             let _ = self.library.postings(hash, output);
-        }
-        // 同一警情源的不同变体合并到代表 id 投票（上游 unified `_votes`）；
-        // 非 unified 包里这张表为空，是空操作。
-        for row in output.iter_mut() {
-            row.0 = self.library.canonical_track(row.0);
         }
         if found {
             self.session_rows += output.len() as u64;
@@ -2789,8 +2848,7 @@ impl Radio {
             radio: self,
             rate,
             views: Vec::new(),
-            session: None,
-            session_pcm: None,
+            streams: Vec::new(),
             session_hits: Vec::new(),
             format: None,
         };
@@ -3050,7 +3108,16 @@ impl Radio {
     /// last line ended recently, and two consecutive 20 ms blocks after the
     /// boundary must be audible. The prediction is allowed once per play.
     fn predict_bridge(&mut self, samples: &[f32], time: f64) -> Result<()> {
-        if self.channel != Channel::Npc || self.bridge.is_some() || self.conversation.used_bridge {
+        if self.channel != Channel::Npc {
+            return Ok(());
+        }
+        if let Some(bridge) = self.bridge.as_mut() {
+            // Continuing sound renews the prediction's lease; without new PCM
+            // the caption cannot be sustained indefinitely.
+            bridge.fresh_at = time;
+            return Ok(());
+        }
+        if self.conversation.used_bridge {
             return Ok(());
         }
         let config = self.library.config.clone();
@@ -3118,6 +3185,7 @@ impl Radio {
             cues: Arc::from(cues),
             started_at,
             duration: bridge_duration,
+            fresh_at: time,
         });
         self.conversation.used_bridge = true;
         self.bridge_shown = false;
@@ -3438,8 +3506,19 @@ impl Radio {
             // 就假定是目录里的下一句」，属于补全。
             match self.context_match(&samples, views, rate, chosen_view, time)? {
                 Some((hit, possible)) => {
-                    matched = Some(hit);
-                    context_possible = Some(possible);
+                    // I08: Precision re-checks the reference spectrum at the
+                    // context match's position before locking; Completion's
+                    // scoped matcher is trusted as upstream does.
+                    let verified = self.npc_mode == NpcMode::Completion
+                        || self
+                            .npc_reference_check(&samples, hit.track, hit.position)
+                            .accepted();
+                    if verified {
+                        matched = Some(hit);
+                        context_possible = Some(possible);
+                    } else if self.npc_mode == NpcMode::Completion {
+                        self.predict_bridge(&samples, time)?;
+                    }
                 }
                 None if self.npc_mode == NpcMode::Completion => {
                     self.predict_bridge(&samples, time)?;
@@ -3873,10 +3952,7 @@ impl Radio {
                 break;
             }
             attempts += 1;
-            let confirmed = match self.directed(samples, time, *candidate, PoliceStandard::Base)? {
-                Some(matched) => Some(matched),
-                None => self.landmark_only(*candidate, time),
-            };
+            let confirmed = self.verify_pooled_candidate(samples, time, *candidate)?;
             let Some(partner) = confirmed else {
                 self.diag.candidates.verify_failed += 1;
                 continue;
@@ -3898,6 +3974,21 @@ impl Radio {
             break;
         }
         Ok(())
+    }
+
+    /// One acoustic adjudication for every candidate source (Fast / Rescue /
+    /// Residual / Stream / Sequence): full waveform verification when the bank
+    /// is available, otherwise the reference peak-alignment gate.
+    fn verify_pooled_candidate(
+        &mut self,
+        samples: &[f32],
+        time: f64,
+        candidate: Match,
+    ) -> Result<Option<Match>> {
+        match self.directed(samples, time, candidate, PoliceStandard::Base)? {
+            Some(matched) => Ok(Some(matched)),
+            None => Ok(self.landmark_only(candidate, time)),
+        }
     }
 
     /// 两条命中是否是同一发生实例（V5 E10）。
@@ -5427,6 +5518,7 @@ fn residual_search(
         top_track = track;
         top_position = position;
     }
+    let mut seen_variants = HashSet::new();
     let nominations: Vec<Match> = ranked
         .iter()
         .filter(|(track, _, _, _)| {
@@ -5435,6 +5527,7 @@ fn residual_search(
                 .tracks
                 .get(track)
                 .is_some_and(|info| info.id != task.main_id)
+                && seen_variants.insert(variant_of(&searcher.library, *track))
         })
         .take(RESIDUAL_TOP_K)
         .map(|&(track, _, _, position)| Match {
@@ -5591,6 +5684,7 @@ impl NpcQuality {
     }
 
     /// The first failing pre-gate, in the same order the ordinary path uses.
+    #[allow(dead_code)]
     fn reject_reason(&self) -> &'static str {
         if self.hashes < 6 {
             "hashes"
@@ -6656,8 +6750,8 @@ impl Radio {
             }
             self.diag.residual_nominated += 1;
             // Every top-K nomination is independently verified on the original
-            // current-view PCM using the existing final waveform rules.
-            let Some(partner) = self.directed(samples, time, seed, PoliceStandard::Base)? else {
+            // current-view PCM using the shared candidate adjudication rules.
+            let Some(partner) = self.verify_pooled_candidate(samples, time, seed)? else {
                 self.diag.residual_rejected += 1;
                 self.diag.residual_reject_fit += 1;
                 self.diag.candidates.verify_failed += 1;
@@ -6919,6 +7013,12 @@ impl Radio {
             && !self.startup_result_usable(&polled, time)
         {
             return Polled::default();
+        }
+        if self.channel == Channel::Npc && polled.proposal.is_some() {
+            if let Some(diagnostics) = &polled.diagnostics {
+                self.last_votes = self.last_votes.max(diagnostics.best_votes);
+                self.last_runner_up_votes = diagnostics.npc_top2_votes;
+            }
         }
         polled
     }
@@ -7328,21 +7428,79 @@ impl Radio {
         if self.locked.is_some() {
             return None;
         }
-        self.npc_admit(seed, samples, time)
+        self.npc_admit_with_evidence(
+            seed,
+            samples,
+            time,
+            self.last_votes,
+            self.last_runner_up_votes,
+        )
     }
 
-    /// A06：NPC 提名的公共准入（参考峰确认）。Precision 的发现线程提案、流式
-    /// 提名路径与 Completion 的同步 `discover` 路径共用这一道门，两种模式对
-    /// 同一段真实语音的声学准入才一致。
+    /// NPC proposal admission, ported from upstream `ConversationEngine`:
+    ///
+    /// * Completion (`conversation_completion.py`): the generic discovery
+    ///   winner is admitted as-is and locks only after the tracker's
+    ///   consecutive-window confirmation (`confirm = 2`); there is no
+    ///   reference-peak gate and no immediate `waveform` lock.
+    /// * Precision (`conversation.py:_match_quality`): scoped-support quality
+    ///   over the fresh tail must pass. Before the first anchor, a strong or
+    ///   reference-position verification (`_verify_position`, only when the
+    ///   discovery winner holds a 2x lead) can admit/strengthen it; after an
+    ///   anchor exists only the scoped quality counts.
     fn npc_admit(&mut self, seed: Match, samples: &[f32], time: f64) -> Option<Match> {
-        if self.channel != Channel::Npc {
+        self.npc_admit_with_evidence(
+            seed,
+            samples,
+            time,
+            self.last_votes,
+            self.last_runner_up_votes,
+        )
+    }
+
+    fn npc_admit_with_evidence(
+        &mut self,
+        seed: Match,
+        samples: &[f32],
+        time: f64,
+        matched_hashes: usize,
+        runner_up: usize,
+    ) -> Option<Match> {
+        if self.channel != Channel::Npc || self.locked.is_some() {
             return None;
         }
         let position = seed.position_at(time);
-        if !self.npc_reference_agrees(samples, seed.track, position) {
-            // 提案到了、参考峰对不上：和 `probe_pass` 里那条弱候选门是同一件事，
-            // 记在同一个计数上，否则「提案根本没来」和「来了全被这道门拒掉」
-            // 在日志里都表现成 `confirmed 0`。
+        if self.npc_mode == NpcMode::Completion {
+            self.diag.confirmed += 1;
+            return Some(Match {
+                track: seed.track,
+                position,
+                observed_at: time,
+                waveform: false,
+                alternate: false,
+                continuation: false,
+            });
+        }
+        // Precision: scoped support quality (`ScopedMatcher.support`).
+        let quality = self.npc_scoped_quality(samples, seed.track, position);
+        let anchored = self.conversation.anchor.is_some();
+        let mut strong = quality.strong;
+        let mut accepted = quality.accepted;
+        if !quality.strong && !anchored {
+            // `_match_quality` reference fallback: only for the discovery
+            // winner, with a 2x lead over the runner-up, current-window
+            // evidence, and before the first anchor.
+            let fresh_capture =
+                (0.0..=self.library.config.interval * 2.1).contains(&(time - seed.observed_at));
+            if fresh_capture && matched_hashes >= 2 * runner_up.max(1) {
+                let check = self.npc_reference_check(samples, seed.track, position);
+                if check.accepted() {
+                    accepted = true;
+                    strong = true;
+                }
+            }
+        }
+        if !accepted {
             self.diag.weak += 1;
             return None;
         }
@@ -7351,10 +7509,71 @@ impl Radio {
             track: seed.track,
             position,
             observed_at: time,
-            waveform: true,
+            waveform: strong,
             alternate: false,
             continuation: false,
         })
+    }
+
+    /// Scoped support quality for one candidate (upstream
+    /// `ScopedMatcher.support` + `quality`). Uses the candidate's acoustic
+    /// source and the fresh tail of the query.
+    fn npc_scoped_quality(&mut self, samples: &[f32], track: i64, position: f64) -> ScopedQuality {
+        let config = self.library.config.clone();
+        let rate = f64::from(config.rate);
+        let frame = HOP as f64 / rate;
+        let duration = samples.len() as f64 / rate;
+        let mut query = HashMap::<u32, BTreeSet<i32>>::new();
+        for shift in [0usize, HOP / 2] {
+            if shift >= samples.len() {
+                continue;
+            }
+            for (offset, hash) in shared_hashes(&samples[shift..], config.density)
+                .iter()
+                .copied()
+            {
+                query.entry(hash).or_default().insert(offset);
+            }
+        }
+        let source = self
+            .library
+            .conversation
+            .as_ref()
+            .map(|catalog| catalog.acoustic(track))
+            .unwrap_or(track);
+        let center = ((position - duration) / frame).round() as i64;
+        let cutoff = duration - 0.6;
+        let mut hits: BTreeSet<(u32, i32)> = BTreeSet::new();
+        let mut rows = Vec::new();
+        for (&hash, times) in &query {
+            let fresh: Vec<i32> = times
+                .iter()
+                .copied()
+                .filter(|&t| f64::from(t + (hash & 63) as i32) * frame >= cutoff)
+                .collect();
+            if fresh.is_empty() {
+                continue;
+            }
+            if self
+                .library
+                .postings_scoped(hash, &[source], &mut rows)
+                .is_err()
+            {
+                continue;
+            }
+            for &(row_track, reference) in &rows {
+                if row_track != source {
+                    continue;
+                }
+                for &t in &fresh {
+                    if (reference - i64::from(t) - center).abs() <= 1 {
+                        hits.insert((hash, t));
+                    }
+                }
+            }
+        }
+        let hits: Vec<(u32, i32)> = hits.into_iter().collect();
+        scoped_quality(&query, &hits, duration, frame)
     }
 
     /// A06：流式提名的独立全库见证。把提名暂时拿开、整库搜一遍、再放回去
@@ -7378,6 +7597,7 @@ impl Radio {
         })
     }
 
+    #[allow(dead_code)]
     fn npc_startup_verify(&mut self, samples: &[f32], track: i64, position: f64) -> bool {
         if self.locked.is_some() {
             return false;
@@ -7841,14 +8061,30 @@ impl Radio {
         // 决定。后台 open_searcher 没有 bank，旧条件让带通分支永远不可达。
         let can_bandpass = self.can_extract_bandpass();
         let can_confirm = self.can_confirm_waveform();
-        // V7-01：每个阶段各自记结局与耗时。行为（阶段顺序、预算检查点、
-        // 早返回条件）保持原样，这里只记录，不改参数。
-        if self.budget_exceeded() {
+        // I05: give each rescue stage its own slice of the task budget so the
+        // first pass cannot starve the later ones. Fractions are cumulative
+        // end points on the task deadline: bandpass 40%, extra phase 70%,
+        // high density 100%.
+        let rescue_deadline = self.budget_deadline;
+        let rescue_started = std::time::Instant::now();
+        let rescue_total =
+            rescue_deadline.map(|deadline| deadline.saturating_duration_since(rescue_started));
+        let stage_cap = |fraction: f64| -> Option<std::time::Instant> {
+            let deadline = rescue_deadline?;
+            let span = rescue_total?;
+            let end = rescue_started + span.mul_f64(fraction);
+            Some(end.min(deadline))
+        };
+        let global_expired =
+            || rescue_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        // V7-01：每个阶段各自记结局与耗时。I05 起阶段预算按比例分配。
+        if global_expired() {
             self.budget_limited = true;
             self.diag.rescue_not_run_from(RescueStage::Bandpass);
             return Ok(None);
         }
         let started = std::time::Instant::now();
+        self.budget_deadline = stage_cap(0.40);
         if can_bandpass {
             #[cfg(test)]
             {
@@ -7879,6 +8115,8 @@ impl Radio {
                     return Err(error);
                 }
             };
+            let expired = self.budget_exceeded();
+            self.budget_deadline = rescue_deadline;
             if let Some(found) = found {
                 self.diag.note_rescue_stage(
                     RescueStage::Bandpass,
@@ -7889,7 +8127,7 @@ impl Radio {
                 self.diag.rescue_not_run_from(RescueStage::ExtraPhase);
                 return Ok(Some(found));
             }
-            let outcome = if self.budget_exceeded() {
+            let outcome = if expired {
                 StageOutcome::Partial
             } else {
                 StageOutcome::Complete
@@ -7897,15 +8135,17 @@ impl Radio {
             self.diag
                 .note_rescue_stage(RescueStage::Bandpass, outcome, started, 0);
         } else {
+            self.budget_deadline = rescue_deadline;
             self.diag
                 .note_rescue_stage(RescueStage::Bandpass, StageOutcome::NotRun, started, 0);
         }
-        if self.budget_exceeded() {
+        if global_expired() {
             self.budget_limited = true;
             self.diag.rescue_not_run_from(RescueStage::ExtraPhase);
             return Ok(None);
         }
         let started = std::time::Instant::now();
+        self.budget_deadline = stage_cap(0.70);
         if !self.trim {
             let extra = [HOP / 4, HOP * 3 / 4];
             let found = match self.probe_pass(
@@ -7931,6 +8171,8 @@ impl Radio {
                     return Err(error);
                 }
             };
+            let expired = self.budget_exceeded();
+            self.budget_deadline = rescue_deadline;
             if let Some(found) = found {
                 self.diag.note_rescue_stage(
                     RescueStage::ExtraPhase,
@@ -7941,7 +8183,7 @@ impl Radio {
                 self.diag.rescue_not_run_from(RescueStage::HighDensity);
                 return Ok(Some(found));
             }
-            let outcome = if self.budget_exceeded() {
+            let outcome = if expired {
                 StageOutcome::Partial
             } else {
                 StageOutcome::Complete
@@ -7949,15 +8191,17 @@ impl Radio {
             self.diag
                 .note_rescue_stage(RescueStage::ExtraPhase, outcome, started, 0);
         } else {
+            self.budget_deadline = rescue_deadline;
             self.diag
                 .note_rescue_stage(RescueStage::ExtraPhase, StageOutcome::NotRun, started, 0);
         }
-        if self.budget_exceeded() {
+        if global_expired() {
             self.budget_limited = true;
             self.diag.rescue_not_run_from(RescueStage::HighDensity);
             return Ok(None);
         }
         let started = std::time::Instant::now();
+        self.budget_deadline = stage_cap(1.0);
         let rescue = match self.probe_pass(
             samples,
             samples,
@@ -7981,6 +8225,8 @@ impl Radio {
                 return Err(error);
             }
         };
+        let expired = self.budget_exceeded();
+        self.budget_deadline = rescue_deadline;
         let admitted = admitted_rescue(
             rescue,
             self.last_votes,
@@ -7990,7 +8236,10 @@ impl Radio {
         if admitted.is_none() {
             self.runner_up = None;
         }
-        let outcome = if self.budget_exceeded() {
+        let outcome = if expired || global_expired() {
+            if global_expired() {
+                self.budget_limited = true;
+            }
             StageOutcome::Partial
         } else {
             StageOutcome::Complete
@@ -8634,9 +8883,6 @@ impl Radio {
                 Some(tracks) => self.library.postings_scoped(*hash, tracks, &mut postings)?,
                 None => self.library.postings(*hash, &mut postings)?,
             }
-            for row in postings.iter_mut() {
-                row.0 = self.library.canonical_track(row.0);
-            }
             cached.insert(*hash, postings.clone());
             count_hit(&mut upper, &postings, times);
         }
@@ -8683,6 +8929,7 @@ impl Radio {
         if self.channel == Channel::Police {
             self.supplement_short(&query, &mut hits, &mut upper, duration, frame, config.fresh)?;
         }
+        elect_variant_votes(&self.library, &mut upper, &mut hits);
         // Admission is the distinct-hash count; the order is the weighted sum,
         // so agreeing on rare hashes counts for more than agreeing on common
         // ones that appear throughout the library.
@@ -8705,7 +8952,11 @@ impl Radio {
             2
         };
         let music = self.channel == Channel::Music;
-        let landmark_tail = if music { 0.12 } else { 0.28 };
+        let landmark_tail = if music || self.channel == Channel::Npc {
+            0.12
+        } else {
+            0.28
+        };
         let tail = if can_verify {
             self.police_tail().max(landmark_tail)
         } else {
@@ -8740,7 +8991,7 @@ impl Radio {
         };
         // 首次锚定前用参考峰强确认过的候选（见 `npc_startup_verify`）。这些候选
         // 绕开混音覆盖率与票数门槛，命中即按强命中立即锁定。
-        let mut startup_strong: HashSet<i64> = HashSet::new();
+        let startup_strong: HashSet<i64> = HashSet::new();
         let floor_votes = nomination_votes(self.channel, &config);
         let main_view_early = extraction.uses_main_pcm();
         let mut npc_rescue_pool: Vec<NpcRescueCandidate> = Vec::new();
@@ -8940,53 +9191,15 @@ impl Radio {
                 }
             }
             if npc {
-                let quality = npc_quality;
-                let mut weak = false;
-                if !quality.accepted() {
-                    match quality.reject_reason() {
-                        "hashes" => self.diag.npc_reject_hashes += 1,
-                        "ends" => self.diag.npc_reject_ends += 1,
-                        "coverage" => self.diag.npc_reject_coverage += 1,
-                        "span" => self.diag.npc_reject_span += 1,
-                        "age" => self.diag.npc_reject_age += 1,
-                        _ => {}
-                    }
-                    // 首次锚定前允许用参考峰强确认绕开覆盖率门槛（上游
-                    // `_match_quality` 的 reference_verification）。
-                    if self.npc_startup_verify(samples, track, position) {
-                        startup_strong.insert(track);
-                    } else {
-                        if rescue_ok {
-                            self.diag.npc_rescue_eligible += 1;
-                            npc_rescue_pool.push(NpcRescueCandidate {
-                                track,
-                                position,
-                                votes,
-                            });
-                            self.diag.npc_rescue_sample = Some(format!(
-                                "track {track} pos {position:.3} eligible {} hashes {} ends {} coverage {:.2} span {:.2} age {:.2} votes {votes} fresh_ends {}",
-                                quality.reject_reason(), quality.hashes, quality.ends, quality.coverage, quality.span, quality.age, fresh.len()
-                            ));
-                        }
-                        self.diag.weak += 1;
-                        self.diag.note_npc_reject(format!(
-                            "track {} pos {:.3} hashes {} ends {} coverage {:.2} span {:.2} age {:.2} votes {} fresh {}",
-                            track,
-                            position,
-                            quality.hashes,
-                            quality.ends,
-                            quality.coverage,
-                            quality.span,
-                            quality.age,
-                            votes,
-                            fresh.len()
-                        ));
-                        weak = true;
-                    }
-                }
-                if weak {
-                    continue;
-                }
+                // Upstream Completion/Precision discovery is the generic
+                // `_probe`: fresh endpoints, span, vote floor and margin are
+                // the gates. The stricter scoped-support quality (and the
+                // reference fallback before the first anchor) belongs to the
+                // owner-side `_match_quality` admission, not here in the
+                // worker pre-gate. Applying it to every compact-library
+                // candidate rejected nearly all real NPC speech (log:
+                // rej_fresh/rej_span/rej_hashes == nominated, ok 0).
+                let _ = (rescue_ok, npc_quality);
             }
             // 同一 acoustic 源可能挂着多个「同音不同字」的变体：声学上认不出是哪
             // 一句，只能靠文字共识。整个同源组的台词文本必须一致，否则这一窗不认
@@ -9442,11 +9655,7 @@ impl Radio {
         {
             return Ok(None);
         }
-        let floor_votes = if self.channel == Channel::Npc {
-            NPC_MIN_VOTES
-        } else {
-            config.min_votes
-        };
+        let floor_votes = config.min_votes;
         let startup_strong_hit = npc
             && startup_strong.contains(&track)
             // 上游 `conversation.py:241`：起始强确认还要求冠军票数压过亚军两倍，
@@ -9620,10 +9829,10 @@ impl Radio {
     fn caption(&mut self, time: f64, lead: f64) -> Option<Caption> {
         // A catalog reply plays before the current line's own cues: it starts at
         // the observed onset and ends at its own recorded duration.
+        let fresh = self.library.config.fresh;
         let bridge_caption = self.bridge.as_ref().and_then(|bridge| {
-            let position = time - bridge.started_at;
-            if (0.0..=bridge.duration + 1.2).contains(&position) {
-                bridge.caption(position)
+            if bridge_lease_active(time, bridge, fresh) {
+                bridge.caption(time - bridge.started_at)
             } else {
                 None
             }
@@ -9670,7 +9879,17 @@ impl Radio {
         } else {
             self.library.config.coast
         };
-        if time - locked.observed_at > coast {
+        // Precision NPC locks also carry the conversation anchor's lease
+        // (`caption_deadline`: anchor.capture + state.coast); Completion has
+        // no extra lease.
+        let precision_lease_expired = self.channel == Channel::Npc
+            && self.npc_mode == NpcMode::Precision
+            && self
+                .conversation
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| time > anchor.observed_at + NPC_CONVERSATION_COAST);
+        if time - locked.observed_at > coast || precision_lease_expired {
             // Recognition has expired, but a sentence already on screen keeps
             // the time its own cue has left. Only the cue's end stops it.
             if let Some(held) = held_past_expiry(self.shown.as_ref(), target) {
@@ -10340,9 +10559,17 @@ mod tests {
             }]),
             started_at: 10.0,
             duration: 2.0,
+            fresh_at: 10.0,
         };
         let caption = bridge.caption(0.5).expect("a cue is active");
         assert!(caption.predicted, "目录补全要标成预测");
+        // Predicted lease is min(start+duration, fresh_at+fresh).
+        assert!(bridge_lease_active(10.5, &bridge, 0.6));
+        assert!(
+            !bridge_lease_active(10.7, &bridge, 0.6),
+            "fresh lease expired"
+        );
+        assert!(!bridge_lease_active(12.1, &bridge, 5.0), "own duration cap");
         assert!(!caption.podcast);
         // 真实识别出来的字幕默认不带这个标记。
         let real = Caption {
@@ -11767,6 +11994,46 @@ struct SessionHit {
     support_span: f64,
 }
 
+/// Keep at most one streaming hit per unified source group: the variant with
+/// the most votes (ties: earliest position, then smallest row). Variants never
+/// combine votes in the rolling session either.
+fn elect_session_variant_hits(
+    library: &crate::library::Library,
+    hits: Vec<SessionHit>,
+) -> Vec<SessionHit> {
+    // Each view runs its own StreamSession, so the same recording can arrive
+    // from several views. Votes are never summed across views or variants:
+    // keep the single best observation per canonical source group.
+    let mut chosen: HashMap<i64, SessionHit> = HashMap::new();
+    for hit in hits {
+        let group = if library.has_variant_representatives() {
+            library.canonical_track(hit.track)
+        } else {
+            hit.track
+        };
+        let replace = chosen.get(&group).is_none_or(|old| {
+            hit.votes > old.votes
+                || (hit.votes == old.votes
+                    && (hit.fresh_ends > old.fresh_ends
+                        || (hit.fresh_ends == old.fresh_ends
+                            && (hit.position < old.position
+                                || (hit.position == old.position && hit.track < old.track)))))
+        });
+        if replace {
+            chosen.insert(group, hit);
+        }
+    }
+    let mut out: Vec<SessionHit> = chosen.into_values().collect();
+    out.sort_by(|left, right| {
+        right
+            .votes
+            .cmp(&left.votes)
+            .then_with(|| left.track.cmp(&right.track))
+            .then_with(|| left.position.total_cmp(&right.position))
+    });
+    out
+}
+
 /// 上游 `broadcast_stream.py:31-43` 的 `lead(rows, cfg)`：流式候选不仅要比
 /// 其它录音强，还要领先其它位置 `margin` 倍，并且最近支持要够新、够宽、够多。
 /// 返回领先候选与次席票数；不满足就当作没有提名。
@@ -11803,6 +12070,13 @@ fn police_stream_eligible(hits: &[SessionHit], fresh: f64, margin: f64) -> Vec<S
     eligible
 }
 
+/// One audio view's continuous streaming front end. Views are completely
+/// independent: separate resampler phase, extractor, and rolling votes.
+struct ViewStream {
+    pcm: crate::pcm_stream::ContinuousPcm,
+    session: crate::stream_session::StreamSession,
+}
+
 pub struct Stream {
     radio: Radio,
     rate: u32,
@@ -11821,10 +12095,9 @@ pub struct Stream {
     regular_queries: u32,
     limit: usize,
     until_query: usize,
-    /// 警频的流式会话：增量前端 + 滚动投票。`None` = 这个频道不走会话。
-    session: Option<crate::stream_session::StreamSession>,
-    /// 会话的连续重采样器：采集率 → 11025，跨块相位守恒。
-    session_pcm: Option<crate::pcm_stream::ContinuousPcm>,
+    /// 每一路视图独立的流式会话（增量前端 + 滚动投票 + 连续重采样器）。
+    /// 空 = 这个频道不走会话或当前包没有流式索引。票数绝不跨视图合并。
+    streams: Vec<ViewStream>,
     /// 会话刚算出的提名，交给 `Radio::session_hits`。
     session_hits: Vec<SessionHit>,
     /// 第一次推入音频的墙钟时刻，与至今推入的音频时长。用来区分「实时采集」
@@ -11906,8 +12179,7 @@ impl Stream {
         }
         self.until_query = self.warmup;
         self.regular_queries = 0;
-        self.session = None;
-        self.session_pcm = None;
+        self.streams.clear();
         self.session_hits.clear();
         self.push_started = None;
         self.pushed_seconds = 0.0;
@@ -12054,23 +12326,24 @@ impl Stream {
                     1.5
                 };
                 let fresh = self.radio.library.config.fresh;
-                let chunk = if !aligned {
-                    *first
-                } else {
-                    views.first().copied().unwrap_or(*first)
-                };
-                let transformer = self.session_pcm.get_or_insert_with(|| {
-                    crate::pcm_stream::ContinuousPcm::new(rate, crate::stream_extract::RATE)
-                });
-                let resampled = transformer.push(&chunk[offset..offset + take]);
-                let lag = transformer.lag();
-                let session = self.session.get_or_insert_with(|| {
-                    crate::stream_session::StreamSession::new(window, fresh, 2_000_000)
-                });
-                session.push(&resampled, &mut self.radio);
-                // 上游 stream_provider：警频会话 min_votes=6、max_candidates=32，
-                // 之后再过位置/新鲜/端点/跨度与 margin 门；广播会话是半票门、
-                // 最多 4 个候选（`broadcast_stream.py:170`），准入由 `lead()` 做。
+                // Aligned packets feed one independent session per view. An
+                // unaligned packet degrades to the mid view only (counted as
+                // missing views), so it gets a single session.
+                let feed_count = if aligned { views.len() } else { 1 };
+                if self.streams.len() != feed_count {
+                    self.streams.clear();
+                }
+                while self.streams.len() < feed_count {
+                    self.streams.push(ViewStream {
+                        pcm: crate::pcm_stream::ContinuousPcm::new(
+                            rate,
+                            crate::stream_extract::RATE,
+                        ),
+                        session: crate::stream_session::StreamSession::new(
+                            window, fresh, 2_000_000,
+                        ),
+                    });
+                }
                 let (floor, limit) = if channel == Channel::Police {
                     (6u32, 32usize)
                 } else {
@@ -12081,20 +12354,33 @@ impl Stream {
                 };
                 let hop =
                     crate::stream_extract::HOP as f64 / f64::from(crate::stream_extract::RATE);
-                let frame = session.frame();
-                let hits: Vec<SessionHit> = session
-                    .query(floor, limit)
-                    .into_iter()
-                    .map(|rank| SessionHit {
-                        votes: rank.distinct_hashes as usize,
-                        track: i64::from(rank.track),
-                        position: (rank.offset_frames + frame) as f64 * hop + lag,
-                        latest_end: rank.latest_end,
-                        fresh_ends: rank.fresh_ends as usize,
-                        age: ((frame - rank.latest_end).max(0) as f64 * hop + lag).max(0.0),
-                        support_span: (rank.last_anchor - rank.first_anchor).max(0) as f64 * hop,
-                    })
-                    .collect();
+                let mut raw_hits: Vec<SessionHit> = Vec::new();
+                for (view_index, stream) in self.streams.iter_mut().enumerate() {
+                    let chunk = if !aligned {
+                        *first
+                    } else {
+                        views.get(view_index).copied().unwrap_or(*first)
+                    };
+                    let resampled = stream.pcm.push(&chunk[offset..offset + take]);
+                    let lag = stream.pcm.lag();
+                    stream.session.push(&resampled, &mut self.radio);
+                    let frame = stream.session.frame();
+                    raw_hits.extend(stream.session.query(floor, limit).into_iter().map(|rank| {
+                        SessionHit {
+                            votes: rank.distinct_hashes as usize,
+                            track: i64::from(rank.track),
+                            position: (rank.offset_frames + frame) as f64 * hop + lag,
+                            latest_end: rank.latest_end,
+                            fresh_ends: rank.fresh_ends as usize,
+                            age: ((frame - rank.latest_end).max(0) as f64 * hop + lag).max(0.0),
+                            support_span: (rank.last_anchor - rank.first_anchor).max(0) as f64
+                                * hop,
+                        }
+                    }));
+                }
+                // Vote election is per canonical source group and per view
+                // evidence, never a cross-view sum.
+                let hits = elect_session_variant_hits(&self.radio.library, raw_hits);
                 self.session_hits = if channel == Channel::Police {
                     police_stream_eligible(&hits, fresh, self.radio.library.config.margin)
                 } else {
@@ -12706,6 +12992,7 @@ mod npc_startup {
     #[test]
     fn a_candidate_the_reference_cannot_align_is_not_confirmed() {
         let mut radio = seeded_radio("npc-confirm", Channel::Npc);
+        radio.npc_mode = crate::settings::NpcMode::Precision;
         let rate = radio.library.config.rate;
         let noise: Vec<f32> = (0..(f64::from(rate) * 1.2) as usize)
             .map(|index| if index % 7 == 0 { 0.4 } else { -0.4 })
@@ -13344,12 +13631,12 @@ mod audio_segment {
             .map(|index| (index as f32 * 0.02).sin() * 0.2)
             .collect();
         stream.push(&pcm, 1.0).unwrap();
-        assert!(stream.session.is_some(), "包里带索引，会话层该建起来");
-        assert!(stream.session_pcm.is_some(), "连续重采样器该建起来");
+        assert_eq!(stream.streams.len(), 1, "包里带索引，会话层该建起来");
+        assert_eq!(stream.streams.len(), 1, "连续重采样器该建起来");
         stream.radio.session_evidence.insert((1, 99));
         stream.set_capture_rate(44_100).unwrap();
-        assert!(stream.session.is_none(), "采样率变化后旧会话作废");
-        assert!(stream.session_pcm.is_none(), "旧重采样相位作废");
+        assert!(stream.streams.is_empty(), "采样率变化后旧会话作废");
+        assert!(stream.streams.is_empty(), "旧重采样相位作废");
         assert!(stream.session_hits.is_empty());
         assert!(stream.radio.session_hits.is_empty());
         assert!(
@@ -13395,7 +13682,7 @@ mod audio_segment {
         assert_eq!(stream.format.map(|format| format.views), Some(1));
         assert!(stream.radio.view_hint.is_none(), "视图提示作废");
         assert!(stream.radio.locked.is_none(), "锁定录音作废");
-        assert!(stream.session_pcm.is_some(), "新段重新开会话");
+        assert!(!stream.streams.is_empty(), "新段重新开会话");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13413,6 +13700,30 @@ mod audio_segment {
         assert_eq!(stream.views.len(), 2);
         stream.push_views(&[&mid, &mid], 2.0).unwrap();
         assert_eq!(stream.radio.diag.view_missing, 1, "对齐的包不计数");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_audio_view_runs_an_independent_stream_session() {
+        let (dir, radio) = music_radio("view-sessions");
+        let mut stream = radio.stream(48_000).unwrap();
+        let mid: Vec<f32> = (0..24_000)
+            .map(|index| (index as f32 * 0.02).sin() * 0.2)
+            .collect();
+        let left: Vec<f32> = mid.iter().map(|sample| sample * 0.5).collect();
+        let right: Vec<f32> = mid.iter().map(|sample| -sample).collect();
+        stream.push_views(&[&mid, &left, &right], 0.5).unwrap();
+        assert_eq!(stream.streams.len(), 3, "one independent session per view");
+        let frames: Vec<i64> = stream
+            .streams
+            .iter()
+            .map(|view| view.session.frame())
+            .collect();
+        assert!(frames.iter().all(|&frame| frame > 0), "{frames:?}");
+        // Reset/new acoustic segment drops every view session.
+        stream.reset();
+        assert!(stream.streams.is_empty());
+        assert!(stream.radio.session_hits.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13645,6 +13956,8 @@ mod audio_segment {
         .unwrap();
         let catalog = serde_json::json!({
             "version": 1,
+            "resource_id": "synthetic-fixture",
+            "audio_revision": "1",
             "clips": {
                 "fixture-00": {"acoustic_id": "fixture-00", "context": "greet", "voice": "ann"},
                 "fixture-01": {"acoustic_id": "fixture-01", "context": "answer", "voice": "bob"},

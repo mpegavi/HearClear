@@ -56,6 +56,7 @@ pub struct Arrival {
 #[derive(Clone, Debug)]
 pub struct SeqMatch {
     pub public: String,
+    pub variant: String,
     pub rid: i64,
     /// Reference position (seconds) at the current audio time.
     pub position: f64,
@@ -164,6 +165,7 @@ pub struct Row {
     pub ok: bool,
     pub score: f64,
     pub public: String,
+    pub variant: String,
     pub rid: i64,
     pub origin: f64,
     pub aligned: f64,
@@ -524,6 +526,7 @@ fn process(
         ok,
         score,
         public: h.public.clone(),
+        variant: h.variant.clone(),
         rid: h.rid,
         origin: aligned,
         aligned,
@@ -986,7 +989,7 @@ impl Sequence {
             let mut winner = Hyp::new(
                 row.rid,
                 row.public.clone(),
-                String::new(),
+                row.variant.clone(),
                 row.view,
                 row.origin,
                 end,
@@ -1003,6 +1006,7 @@ impl Sequence {
             self.decisions.push_back(row.clone());
             matches.push(SeqMatch {
                 public: row.public,
+                variant: row.variant,
                 rid: row.rid,
                 position: end - row.origin,
                 view: row.view,
@@ -1053,6 +1057,7 @@ impl Sequence {
                     self.followers[k].published_until = last;
                     matches.push(SeqMatch {
                         public: self.followers[k].public.clone(),
+                        variant: self.followers[k].variant.clone(),
                         rid,
                         position: end - self.followers[k].aligned.unwrap_or(end),
                         view: self.followers[k].view,

@@ -473,6 +473,8 @@ mod tests {
         }
         let catalog = json!({
             "version": 1,
+            "resource_id": "synthetic-fixture",
+            "audio_revision": "1",
             "clips": clips,
             "topics": [{
                 "id": "TOPIC",

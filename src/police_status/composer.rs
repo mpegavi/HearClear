@@ -1942,7 +1942,7 @@ fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
             try_line(
                 view,
                 format!("event/{}", view.fact_id()),
-                &[(fact_text(view), event_tone(view))],
+                &[aged_line(view, fact_text(view), event_tone(view))],
                 0,
                 None,
             )
@@ -2058,6 +2058,11 @@ pub(crate) fn compose(
     if let Some(block) = tracker_block(&by_kind(|view| view.kind == CardFieldKind::Tracker), now) {
         blocks.push(block);
     }
+    // A block whose facts all produced no visible text must not leave an empty
+    // label or an empty entry in the display model.
+    blocks.retain(|block| {
+        !block.lines.is_empty() || block.people.iter().any(|person| !person.lines.is_empty())
+    });
     blocks.sort_by_key(|block| (block.kind.order(), block.priority));
     // 时间列每一行的桶跳动也算一次"会变"。
     for block in &blocks {
@@ -2266,7 +2271,10 @@ pub(crate) fn heading(
             if regained && !signal.is_stale() {
                 return titled("重新目视".to_owned(), Tone::Visual, signal.observed_at);
             }
-            if pursuit.is_some() {
+            // An old pursuit phase must not turn a fresh sighting back into
+            // "in pursuit"; only when the sighting itself is also historical
+            // does the historical pursuit wording apply.
+            if pursuit.is_some_and(|pursuit| !pursuit.is_stale() || signal.is_stale()) {
                 return stale("目视追捕".to_owned(), Tone::Visual, signal);
             }
             if !signal.text.trim().is_empty() {

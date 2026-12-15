@@ -263,10 +263,26 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    pub(crate) fn load(path: &std::path::Path, tracks: &HashMap<i64, Track>) -> Result<Self> {
+    pub(crate) fn load(
+        path: &std::path::Path,
+        tracks: &HashMap<i64, Track>,
+        resource_id: Option<&str>,
+        audio_revision: Option<&str>,
+    ) -> Result<Self> {
         let document: Value = crate::library::read_json(path)?;
         if document["version"] != 1 {
             return Err("Unsupported NPC conversation catalog".into());
+        }
+        for (key, expected) in [
+            ("resource_id", resource_id),
+            ("audio_revision", audio_revision),
+        ] {
+            let Some(expected) = expected.filter(|value| !value.is_empty()) else {
+                return Err(format!("Conversation {key} differs from audio resource").into());
+            };
+            if document[key].as_str() != Some(expected) {
+                return Err(format!("Conversation {key} differs from audio resource").into());
+            }
         }
         let mut by_id = HashMap::<&str, i64>::new();
         for (track, info) in tracks {
@@ -275,26 +291,33 @@ impl Catalog {
         let mut contexts = HashMap::<String, Vec<i64>>::new();
         let mut voices = HashMap::<i64, String>::new();
         let mut acoustic = HashMap::<i64, i64>::new();
-        for (audio_id, clip) in document["clips"]
+        let clips = document["clips"]
             .as_object()
-            .ok_or("NPC catalog has no clips")?
-        {
-            let Some(track) = by_id.get(audio_id.as_str()).copied() else {
-                continue;
-            };
-            let source = clip["acoustic_id"]
+            .ok_or("NPC catalog has no clips")?;
+        if clips.len() != by_id.len() || clips.keys().any(|id| !by_id.contains_key(id.as_str())) {
+            return Err("Conversation audio IDs differ from audio resource".into());
+        }
+        for (audio_id, clip) in clips {
+            let track = *by_id
+                .get(audio_id.as_str())
+                .ok_or("Conversation audio IDs differ from audio resource")?;
+            let acoustic_id = clip["acoustic_id"]
                 .as_str()
-                .and_then(|id| by_id.get(id).copied())
-                .unwrap_or(track);
+                .ok_or("Unknown acoustic alias in conversation catalog")?;
+            let source = *by_id
+                .get(acoustic_id)
+                .ok_or("Unknown acoustic alias in conversation catalog")?;
             if source != track {
                 acoustic.insert(track, source);
             }
-            if let Some(context) = clip["context"].as_str() {
-                contexts.entry(context.to_string()).or_default().push(track);
-            }
-            if let Some(voice) = clip["voice"].as_str() {
-                voices.insert(track, voice.to_string());
-            }
+            let context = clip["context"]
+                .as_str()
+                .ok_or("Conversation clip has no context")?;
+            contexts.entry(context.to_string()).or_default().push(track);
+            let voice = clip["voice"]
+                .as_str()
+                .ok_or("Conversation clip has no voice")?;
+            voices.insert(track, voice.to_string());
         }
         for members in contexts.values_mut() {
             members.sort_unstable();
@@ -474,8 +497,11 @@ mod tests {
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
+        let mut document = document;
+        document["resource_id"] = json!("synthetic-fixture");
+        document["audio_revision"] = json!("1");
         std::fs::write(&path, document.to_string()).unwrap();
-        let catalog = Catalog::load(&path, &tracks).unwrap();
+        let catalog = Catalog::load(&path, &tracks, Some("synthetic-fixture"), Some("1")).unwrap();
         let _ = std::fs::remove_file(&path);
         catalog
     }
@@ -491,6 +517,66 @@ mod tests {
             })
             .collect();
         Value::Object(map)
+    }
+
+    fn raw_load(document: Value, ids: &[&str]) -> Result<Catalog> {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tracks = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                (
+                    index as i64,
+                    Track {
+                        id: (*id).into(),
+                        duration: 1.0,
+                    },
+                )
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "hearclear-conversation-strict-{}-{}.json",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, document.to_string()).unwrap();
+        let result = Catalog::load(&path, &tracks, Some("res"), Some("rev"));
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn catalog_requires_matching_resource_identity_and_exact_clip_set() {
+        let base = || {
+            json!({
+                "version": 1,
+                "resource_id": "res",
+                "audio_revision": "rev",
+                "clips": {
+                    "a": {"acoustic_id": "a", "context": "c", "voice": "v"}
+                },
+                "topics": []
+            })
+        };
+        assert!(raw_load(base(), &["a"]).is_ok());
+        let mut wrong_resource = base();
+        wrong_resource["resource_id"] = json!("other");
+        assert!(raw_load(wrong_resource, &["a"]).is_err());
+        let mut wrong_revision = base();
+        wrong_revision["audio_revision"] = json!("2");
+        assert!(raw_load(wrong_revision, &["a"]).is_err());
+        let mut missing_meta = base();
+        missing_meta.as_object_mut().unwrap().remove("resource_id");
+        assert!(raw_load(missing_meta, &["a"]).is_err());
+        // Exact clip set: missing and extra clips both refuse.
+        assert!(raw_load(base(), &["a", "b"]).is_err());
+        let mut extra = base();
+        extra["clips"]["b"] = json!({"acoustic_id": "b", "context": "c", "voice": "v"});
+        assert!(raw_load(extra, &["a"]).is_err());
+        // Unknown acoustic alias refuses.
+        let mut unknown = base();
+        unknown["clips"]["a"]["acoustic_id"] = json!("missing");
+        assert!(raw_load(unknown, &["a"]).is_err());
     }
 
     #[test]

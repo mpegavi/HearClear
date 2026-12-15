@@ -3,18 +3,20 @@ use memmap2::Mmap;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 pub(crate) const HASHES: usize = 1 << 20;
 /// Frame/hash split of a candidate row: low bits are the hash, the rest the frame.
 pub(crate) const HASH_BITS: u32 = 20;
-/// How many posting rows a compact index may hold before it stops serving
-/// reference rows. The rows are transposed once when the index is opened, and
-/// that copy has to fit in memory next to the index itself.
+/// Small compact indexes are transposed once into a shared in-memory map.
+/// Larger ones (the NPC pack carries hundreds of millions of rows) are
+/// transposed on demand per recording, with a tiny shared LRU cache, so they
+/// never materialise a second full copy of the posting rows.
 const TRANSPOSE_ROW_LIMIT: u64 = 8 << 20;
 
 #[derive(Deserialize)]
@@ -49,16 +51,51 @@ pub struct Compact {
     /// transpose a recording's reference rows out of the hash-grouped forward
     /// index (upstream `compact_postings.py:180-181`).
     full_postings: bool,
-    /// The reference rows of every recording, gathered once when the index is
-    /// opened.
-    ///
-    /// Upstream transposes a recording on demand and keeps the last two
-    /// (`compact_postings.py:132,162-196`), which costs one scan of the packed
-    /// array per new recording. Our confirmation runs on the playback thread,
-    /// where a scan of a large index would be an audible stall, so the same
-    /// single pass is done once here instead and every recording is then a
-    /// lookup.
-    reference_index: Option<HashMap<i64, Vec<(i32, u32)>>>,
+    /// Shared reference index for this packed file. All worker Libraries that
+    /// open the same pack share one cache, so the transpose is done once
+    /// (small packs) or per recording once across workers (large packs).
+    shared_reference: Arc<Mutex<ReferenceCache>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ReferenceKey {
+    path: PathBuf,
+    len: u64,
+    data: u64,
+}
+
+#[derive(Default)]
+struct ReferenceCache {
+    /// Full per-recording map for small packs (`rows <= TRANSPOSE_ROW_LIMIT`).
+    full: Option<HashMap<i64, Vec<(i32, u32)>>>,
+    /// On-demand transposes for large packs, bounded like upstream's two-entry
+    /// LRU (`compact_postings.py`).
+    recent: VecDeque<(i64, Vec<(i32, u32)>)>,
+}
+
+impl ReferenceKey {
+    fn of(path: &Path, postings: &Npy) -> Self {
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Self {
+            path,
+            len: postings.len,
+            data: postings.data,
+        }
+    }
+}
+
+static REFERENCE_CACHES: OnceLock<Mutex<HashMap<ReferenceKey, Weak<Mutex<ReferenceCache>>>>> =
+    OnceLock::new();
+
+fn shared_reference_cache(key: ReferenceKey) -> Arc<Mutex<ReferenceCache>> {
+    let registry = REFERENCE_CACHES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(shared) = guard.get(&key).and_then(Weak::upgrade) {
+        return shared;
+    }
+    let shared = Arc::new(Mutex::new(ReferenceCache::default()));
+    guard.insert(key, Arc::downgrade(&shared));
+    shared
 }
 
 impl Compact {
@@ -135,7 +172,9 @@ impl Compact {
 
         let counts = Npy::open(&resolve("counts.npy")?, &[2, 4])?.read_all(HASHES)?;
         let offsets = Npy::open(&resolve("offsets.npy")?, &[4, 8])?.read_all(HASHES + 1)?;
-        let postings = Npy::open(&resolve("packed.npy")?, &[4])?;
+        let packed_path = resolve("packed.npy")?;
+        let postings = Npy::open(&packed_path, &[4])?;
+        let reference_key = ReferenceKey::of(&packed_path, &postings);
         if offsets[0] != 0 || offsets[HASHES] != postings.len {
             return Err("Incomplete compact postings".into());
         }
@@ -149,7 +188,7 @@ impl Compact {
                 return Err(format!("Invalid offsets for compact hash {hash}").into());
             }
         }
-        Ok(Self {
+        let mut compact = Self {
             counts,
             offsets,
             postings,
@@ -158,12 +197,33 @@ impl Compact {
             source_rows: index.source_rows,
             source_sha256: index.source_sha256,
             full_postings: index.full_postings,
-            reference_index: None,
-        })
-        .map(|mut compact| {
-            compact.reference_index = compact.build_reference_index();
-            compact
-        })
+            shared_reference: shared_reference_cache(reference_key),
+        };
+        compact.prepare_reference_cache();
+        Ok(compact)
+    }
+
+    /// Populate the shared full map once for a small full-postings index.
+    /// Large indices skip this and transpose per recording on demand.
+    fn prepare_reference_cache(&mut self) {
+        if !self.full_postings || self.postings.values() > TRANSPOSE_ROW_LIMIT {
+            return;
+        }
+        let already = self
+            .shared_reference
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .full
+            .is_some();
+        if already {
+            return;
+        }
+        if let Some(index) = self.build_reference_index() {
+            self.shared_reference
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .full = Some(index);
+        }
     }
 
     /// Gather every recording's reference rows in one pass over the packed
@@ -178,7 +238,7 @@ impl Compact {
     /// confirmation path cannot afford a per-recording scan anyway, so those
     /// packs serve no reference rows — the same as before this path existed.
     fn build_reference_index(&mut self) -> Option<HashMap<i64, Vec<(i32, u32)>>> {
-        if !self.full_postings || self.postings.values() > TRANSPOSE_ROW_LIMIT {
+        if !self.full_postings {
             return None;
         }
         let mask = (1u32 << self.frame_bits) - 1;
@@ -284,22 +344,65 @@ impl Compact {
         if first > last {
             return Ok(Vec::new());
         }
-        let Some(index) = self.reference_index.as_ref() else {
-            return Err("The compact index is too large to transpose".into());
-        };
-        let Some(rows) = index.get(&track) else {
-            return Ok(Vec::new());
+        let rows: Vec<(i32, u32)> = {
+            let shared = Arc::clone(&self.shared_reference);
+            let guard = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(full) = &guard.full {
+                full.get(&track).cloned().unwrap_or_default()
+            } else if let Some((_, rows)) = guard.recent.iter().find(|(id, _)| *id == track) {
+                rows.clone()
+            } else {
+                drop(guard);
+                let scanned = self.scan_reference_track(track)?;
+                let mut guard = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                guard.recent.push_front((track, scanned.clone()));
+                while guard.recent.len() > 2 {
+                    guard.recent.pop_back();
+                }
+                scanned
+            }
         };
         Ok(rows
-            .iter()
-            .copied()
+            .into_iter()
             .filter(|(frame, _)| i64::from(*frame) >= first && i64::from(*frame) <= last)
             .collect())
     }
 
+    /// Transpose one recording out of the forward hash-grouped index without
+    /// materialising the whole library. This is upstream
+    /// `compact_postings.py:_load_reference_track`.
+    fn scan_reference_track(&mut self, track: i64) -> Result<Vec<(i32, u32)>> {
+        let highest = i64::from(u32::MAX >> self.frame_bits);
+        if !(0..=highest).contains(&track) {
+            return Ok(Vec::new());
+        }
+        let mask = (1u32 << self.frame_bits) - 1;
+        let total = self.postings.values();
+        let mut rows = Vec::new();
+        let mut position = 0u64;
+        let mut bucket = 0usize;
+        const BLOCK: u64 = 1 << 20;
+        while position < total {
+            let count = BLOCK.min(total - position) as usize;
+            let values = self.postings.read_u32_range(position, count)?;
+            for (offset, packed) in values.iter().enumerate() {
+                let at = position + offset as u64;
+                while bucket + 1 < self.offsets.len() && self.offsets[bucket + 1] <= at {
+                    bucket += 1;
+                }
+                if i64::from(*packed >> self.frame_bits) == track {
+                    rows.push(((*packed & mask) as i32, bucket as u32));
+                }
+            }
+            position += count as u64;
+        }
+        rows.sort_unstable();
+        Ok(rows)
+    }
+
     /// Whether this index can serve reference rows at all.
     pub fn serves_reference_rows(&self) -> bool {
-        self.full_postings && self.reference_index.is_some()
+        self.full_postings
     }
 
     pub fn lookup(&mut self, hash: u32, cap: usize, output: &mut Vec<(i64, i64)>) -> Result<()> {
@@ -768,10 +871,8 @@ mod tests {
             source_rows: None,
             source_sha256: None,
             full_postings: true,
-            reference_index: None,
+            shared_reference: Arc::new(Mutex::new(ReferenceCache::default())),
         };
-        let built = compact.build_reference_index();
-        compact.reference_index = built;
         assert!(compact.serves_reference_rows());
         let rows = compact.reference_rows(1, 0, 100).unwrap();
         assert_eq!(rows, vec![(20, 5), (30, 7)]);
@@ -810,7 +911,7 @@ mod tests {
             source_rows: None,
             source_sha256: None,
             full_postings: false,
-            reference_index: None,
+            shared_reference: Arc::new(Mutex::new(ReferenceCache::default())),
         };
         assert!(!compact.serves_reference_rows());
         assert!(compact.reference_rows(0, 0, 100).is_err());

@@ -59,7 +59,11 @@ impl SearchKind {
         match self {
             SearchKind::PoliceFast | SearchKind::NpcNormal => 250,
             SearchKind::NpcStartup => 100,
-            SearchKind::PoliceRescue => 200,
+            // Rescue runs three full passes (bandpass, extra phase, high
+            // density). The old 200 ms hard deadline expired before any stage
+            // could finish: field logs showed compute_budget 20/20 rescue
+            // tasks and zero completed stages.
+            SearchKind::PoliceRescue => 500,
         }
     }
 
@@ -76,7 +80,7 @@ impl SearchKind {
         match self {
             SearchKind::PoliceFast | SearchKind::NpcNormal => 150,
             SearchKind::NpcStartup => 50,
-            SearchKind::PoliceRescue => 100,
+            SearchKind::PoliceRescue => 400,
         }
     }
 

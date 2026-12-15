@@ -400,3 +400,22 @@ Rust 侧 `src/police_status/scope.rs`：
   `conversation_catalog::replies` 旧辅助保留给测试，不参与识别主链。
 - **police_fingerprint Opus 解码**：`提取单条原声.py` 不在上游仓库/本工作区，缺 libopus 与游戏原始资产，
   Opus 解码与资产提取 → **BLOCKED**；312 样本跳过口径随真实资产解码一起验证。
+
+## 2026-12-16 · 日志驱动 NPC/警频整改（I01–I11，v2.24.0）
+
+用户给出实机 `hearclear.log` 与 I01–I11 清单，要求把上游好的匹配算法继续移植并修好 NPC。
+逐项交付、证据与限制见 `docs/upstream-algo-v2.24-delivery.md`。要点：
+
+- 紧凑库按需恢复参考轨并进程级共享只读参考索引（I03/I04），修复日志中 NPC
+  `ref_missing 18 ref_rows 0`。
+- 统一包同源变体不再跨录音合票（I01），实际变体身份贯通定向验证与续验（I02）；
+  警频多视图各建独立 `ContinuousPcm` + `StreamSession`（I07），跨视图只去重不求和。
+- Rescue 任务预算 200→500 ms、阶段累计 40%/70%/100% 切分（I05）；
+  Fast/Rescue/Residual 池化候选共用 `verify_pooled_candidate`（I06）。
+- NPC 上下文参考位置复核（I08）；文本 NFKC + 大小写折叠（I09），对话目录严格校验
+  resource/revision/clip 集合，bridge 与 Precision 字幕加入独立保持租约（I09）。
+- Music/Radio 与其它频道共享连续流式前端（I10，既有主路径复核）。
+- 警情卡空块/历史事件/过期追捕标题/possible 目的地寿命修复，见交付文档。
+- **I11 同源真实音频对照 BLOCKED**：工作区与上游均无真实音频/标注素材，不伪造结果。
+- 上游 `conversation.py` 的 `details()` 诊断字段与 `_verify_position` 全路径仍未移植；
+  Opus 解码与闭源 native 保持 BLOCKED/不移植。
