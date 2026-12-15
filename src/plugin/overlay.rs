@@ -2256,12 +2256,13 @@ mod police_card_text_tests {
             kind: TimeKind::LastReport,
             reference_at: 0.0,
         };
+        // 宽度小于标题全宽、大于单个字：必须折行。
+        let heading_width = surface.text_width(&encode(heading), 20, true) / 2 + 40;
         let rows = CardText::measure_spans(
             &mut surface,
             &[span("heading/s0", heading)],
             Some(&time),
-            // 宽度小于标题全宽、大于单个字：必须折行。
-            surface.text_width(&encode(heading), 20, true) / 2 + 40,
+            heading_width,
             [20, 12],
             60,
         );
@@ -2279,14 +2280,8 @@ mod police_card_text_tests {
             span("scene/s0", "驾驶"),
             span("scene/s1", "亮色超级跑车 · 向北行驶在很长很长的街道上"),
         ];
-        let rows = CardText::measure_spans(
-            &mut surface,
-            &spans,
-            None,
-            surface.text_width(&encode("亮色超级跑车向北"), 18, false),
-            [18, 12],
-            0,
-        );
+        let body_width = surface.text_width(&encode("亮色超级跑车向北"), 18, false);
+        let rows = CardText::measure_spans(&mut surface, &spans, None, body_width, [18, 12], 0);
         assert!(rows.len() > 1);
         let joined: String = rows
             .iter()

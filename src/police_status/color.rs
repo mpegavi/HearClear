@@ -95,11 +95,13 @@ pub(crate) fn localize_color(raw: &str) -> Option<String> {
 }
 
 /// 诊断用：未知颜色的规范 key（已知或中文 label 返回 None）。
+#[cfg(test)]
 pub(crate) fn unknown_color_key(raw: &str) -> Option<String> {
     localize_color(raw).is_none().then(|| normalize_key(raw))
 }
 
 /// 映射表导出（用于生成 color_mapping.csv 与测试覆盖检查）。
+#[cfg(test)]
 pub(crate) fn table() -> &'static [(&'static str, &'static str)] {
     COLORS
 }
