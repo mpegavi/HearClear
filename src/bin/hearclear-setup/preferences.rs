@@ -68,6 +68,9 @@ pub(super) struct Preferences {
     settings_hotkey: HWND,
     toggle_hotkey: HWND,
     npc_mode: NpcMode,
+    /// 补全模式的额外首句探测（实验开关）。切到 precision 时这个值原样留着，
+    /// 切回补全还能继续用，不会因为保存而被静默重置。
+    npc_completion_startup: bool,
 }
 
 impl Preferences {
@@ -169,6 +172,7 @@ impl Preferences {
             settings_hotkey,
             toggle_hotkey,
             npc_mode: settings.npc_mode,
+            npc_completion_startup: settings.npc_completion_startup,
         };
         page.refresh_layout(directory);
         Ok(page)
@@ -188,6 +192,7 @@ impl Preferences {
         steady_lyrics: bool,
         media_stereo_filter: bool,
         npc_mode: NpcMode,
+        npc_completion_startup: bool,
         subtitle_styles: SubtitleStyles,
     ) -> Result<Settings> {
         let mut settings = self.layout_settings();
@@ -197,6 +202,9 @@ impl Preferences {
         settings.steady_lyrics = steady_lyrics;
         settings.media_stereo_filter = media_stereo_filter;
         settings.npc_mode = npc_mode;
+        // 补全模式的额外首句探测是实验开关：模式切到 precision 时这个值
+        // 照样保存下来（只是对 precision 没有作用），切回补全还能继续用。
+        settings.npc_completion_startup = npc_completion_startup;
         settings.subtitle_styles = subtitle_styles;
         settings.display = self.display_mode();
         settings.language = if current(self.language) == 1 {
@@ -284,6 +292,7 @@ impl Preferences {
         Settings {
             resource_dir: PathBuf::from(resources.trim()),
             npc_mode: self.npc_mode,
+            npc_completion_startup: self.npc_completion_startup,
             bottom_margin: self.bottom_margin,
             hud_layout_file: (!layout_path.trim().is_empty())
                 .then(|| PathBuf::from(layout_path.trim())),
@@ -294,6 +303,11 @@ impl Preferences {
 
     pub fn remember_npc_mode(&mut self, mode: NpcMode) {
         self.npc_mode = mode;
+    }
+
+    /// 记住补全模式的额外首句探测开关。
+    pub fn remember_npc_completion_startup(&mut self, enabled: bool) {
+        self.npc_completion_startup = enabled;
     }
 
     pub fn display_mode(&self) -> Display {
@@ -1207,6 +1221,7 @@ pub(super) fn dropdown(
     bounds: [i32; 4],
     options: &[&str],
     selected: usize,
+    id: usize,
 ) -> Result<HWND> {
     let control = control(
         parent,
@@ -1214,7 +1229,7 @@ pub(super) fn dropdown(
         w!("COMBOBOX"),
         WS_TABSTOP | CBS_DROPDOWNLIST as u32,
         bounds,
-        0,
+        id,
         "",
     )?;
     Form::populate_combo(control, options, selected)?;
@@ -1521,6 +1536,7 @@ mod tests {
                 false,
                 false,
                 initial.npc_mode,
+                initial.npc_completion_startup,
                 initial.subtitle_styles.clone(),
             )?;
             assert_eq!(saved, Settings::read(&directory.join("hearclear.json"))?);
@@ -1542,6 +1558,7 @@ mod tests {
                     false,
                     false,
                     initial.npc_mode,
+                    initial.npc_completion_startup,
                     initial.subtitle_styles.clone()
                 )
                 .is_err());

@@ -9,6 +9,7 @@
   "steady_lyrics": false,
   "media_stereo_filter": true,
   "npc_mode": "completion",
+  "npc_completion_startup": false,
   "subtitle_styles": {
     "radio": { "offset_ms": 0 },
     "music": { "offset_ms": 0 },

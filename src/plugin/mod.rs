@@ -171,6 +171,8 @@ struct LiveControls {
     police_idle_seconds: AtomicU8,
     media_stereo_filter: AtomicBool,
     npc_mode: AtomicU8,
+    /// 补全模式下的额外首句探测（实验开关，默认关）。
+    npc_completion_startup: AtomicBool,
     /// Set when the DLL is being torn down so every loop can leave promptly.
     stop: AtomicBool,
 }
@@ -184,6 +186,7 @@ impl LiveControls {
             police_idle_seconds: AtomicU8::new(settings.subtitle_styles.police_idle_seconds()),
             media_stereo_filter: AtomicBool::new(settings.media_stereo_filter),
             npc_mode: AtomicU8::new(npc_mode_code(settings.npc_mode)),
+            npc_completion_startup: AtomicBool::new(settings.npc_completion_startup),
             stop: AtomicBool::new(false),
         }
     }
@@ -205,6 +208,8 @@ impl LiveControls {
             .store(settings.media_stereo_filter, Ordering::Relaxed);
         self.npc_mode
             .store(npc_mode_code(settings.npc_mode), Ordering::Relaxed);
+        self.npc_completion_startup
+            .store(settings.npc_completion_startup, Ordering::Relaxed);
     }
 
     fn enable_channel(&self, channel: Channel) {
@@ -245,13 +250,14 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     record(
         log,
         &format!(
-            "HearClear {} build {} starting: resource_root={} language={} channels={:?} npc_mode={:?} media_stereo_filter={} police_idle_seconds={} capture_rate={} downmix=channel-masked mid + raw views (one physical stream)",
+            "HearClear {} build {} starting: resource_root={} language={} channels={:?} npc_mode={:?} npc_completion_startup={} media_stereo_filter={} police_idle_seconds={} capture_rate={} downmix=channel-masked mid + raw views (one physical stream)",
             env!("CARGO_PKG_VERSION"),
             option_env!("HEARCLEAR_BUILD_SHA").unwrap_or("unknown"),
             root.display(),
             settings.language,
             settings.channels,
             settings.npc_mode,
+            settings.npc_completion_startup,
             settings.media_stereo_filter,
             settings.subtitle_styles.police_idle_seconds(),
             audio::RATE,
@@ -413,8 +419,20 @@ impl ChannelWorker<'_> {
                 self.publish(ChannelStatus::Missing, "", "");
             } else {
                 match (|| {
-                    let stream = Radio::open_channel(&self.root, &self.language, self.channel)?
+                    let mut stream = Radio::open_channel(&self.root, &self.language, self.channel)?
                         .stream(audio::RATE)?;
+                    // The NPC mode and the completion startup switch are applied
+                    // before the session header is taken: the header reports what
+                    // the stream is actually running, so it must not be read
+                    // before the settings that shape it are in force.
+                    if self.channel == Channel::Npc {
+                        stream.set_npc_mode(npc_mode_from(
+                            self.controls.npc_mode.load(Ordering::Relaxed),
+                        ));
+                        stream.set_completion_startup(
+                            self.controls.npc_completion_startup.load(Ordering::Relaxed),
+                        );
+                    }
                     let loaded =
                         crate::database_version::installed_version(&self.root, self.channel)
                             .ok()
@@ -683,6 +701,9 @@ fn match_audio(
             stream.set_media_stereo_filter(controls.media_stereo_filter.load(Ordering::Relaxed));
         } else if channel == Channel::Npc {
             stream.set_npc_mode(npc_mode_from(controls.npc_mode.load(Ordering::Relaxed)));
+            // 补全模式的额外首句探测（实验开关）：只在值真的变化时才会作废
+            // 在途的首句任务，重复下发同一个值不会打断正在算的首句。
+            stream.set_completion_startup(controls.npc_completion_startup.load(Ordering::Relaxed));
         }
         // A gap means the audio after it cannot be attributed to the lines that
         // were on screen, so their reading deadlines stop counting from there.

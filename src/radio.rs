@@ -6586,7 +6586,9 @@ impl Radio {
             return;
         }
         self.completion_startup = enabled;
-        if !enabled {
+        // 只有这个开关自己拥有的任务需要作废。Precision 的首句探测属于模式，
+        // 不属于这个开关：在 Precision 下关掉开关不应该打断模式自己的活。
+        if !enabled && self.npc_mode == NpcMode::Completion {
             if let Some(discovery) = &self.discovery {
                 discovery.cancel(SearchKind::NpcStartup);
             }
@@ -11625,6 +11627,18 @@ impl Stream {
         self.radio.npc_mode = mode;
     }
 
+    /// 补全模式下的额外首句探测（V7-02）。
+    ///
+    /// 实验开关，默认关闭：开启后 `completion` 模式按 125 ms 的节奏额外派一条
+    /// 首句探测任务，让「先说一句、再说第二句」的对白也有机会被听见。
+    /// `precision` 一直保留原有的首句策略，这个开关对它没有影响。
+    ///
+    /// 只有值真正变化时才让在途的首句任务作废：反复下发同一个值不应该把
+    /// 正在算的任务反复作废（那会让首句永远出不来）。
+    pub fn set_completion_startup(&mut self, enabled: bool) {
+        self.radio.set_completion_startup(enabled);
+    }
+
     #[cfg(windows)]
     pub(crate) fn set_police_idle_seconds(&mut self, seconds: u8) {
         if let Some(police) = &mut self.radio.police {
@@ -13754,6 +13768,57 @@ mod v5_radio_tests {
             discovery.submitted_of(SearchKind::NpcStartup),
             startup_before
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V7-02：补全开关只管补全模式自己的首句任务。Precision 的首句探测属于
+    /// 模式本身，在 Precision 下切换这个开关不能把模式自己的在途首句作废。
+    #[test]
+    fn v7_02_precision_keeps_its_startup_work_when_the_completion_switch_changes() {
+        let (dir, mut radio) = seeded("v7-02-precision-startup", Channel::Npc);
+        radio.npc_mode = NpcMode::Precision;
+        radio.discovery = Some(discovery_for_tests());
+        radio.startup_probe = true;
+        assert!(radio.startup_enabled(), "Precision 始终保留首句探测");
+        assert_eq!(radio.submit_kind(), SearchKind::NpcStartup);
+
+        let discovery = radio.discovery.as_ref().unwrap();
+        assert!(discovery.submit(
+            SearchKind::NpcStartup,
+            ViewId(0),
+            radio.window_key(2.0, 11025),
+            vec![0.0f32; 11025],
+            2.0,
+            NPC_STARTUP_SECONDS,
+            0.0,
+        ));
+        assert!(discovery.scheduler.report(SearchKind::NpcStartup).pending);
+
+        // 开关从默认 false 拨到 true 再拨回 false：值确实变了，但在 Precision
+        // 下这个开关不拥有首句任务，待办必须原封不动。
+        radio.set_completion_startup(true);
+        radio.set_completion_startup(false);
+        let report = radio
+            .discovery
+            .as_ref()
+            .unwrap()
+            .scheduler
+            .report(SearchKind::NpcStartup);
+        assert!(report.pending, "Precision 的首句任务不能被补全开关取消");
+        assert_eq!(report.cancelled_pending, 0);
+
+        // 同样的切换在 Completion 下才应该作废待办。
+        radio.npc_mode = NpcMode::Completion;
+        radio.set_completion_startup(true);
+        radio.set_completion_startup(false);
+        let report = radio
+            .discovery
+            .as_ref()
+            .unwrap()
+            .scheduler
+            .report(SearchKind::NpcStartup);
+        assert!(!report.pending);
+        assert_eq!(report.cancelled_pending, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

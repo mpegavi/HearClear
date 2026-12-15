@@ -20,12 +20,14 @@ use std::{
 const USAGE: &str = r#"Usage: hearclear-check <GameSub directory> [16-bit PCM WAV] [zh-Hans|zh-Hant]
        hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]
        hearclear-check --score-multi [--pace realtime|offline] [--interval <seconds>] [--single-push] [--speed <x>]
-                         [--npc-mode completion|precision] [--concurrency serial|concurrent] [--concurrent]
+                         [--npc-mode completion|precision] [--npc-completion-startup true|false]
+                         [--concurrency serial|concurrent] [--concurrent]
                          [--queue-depth <n>] [--artifacts <dir>]
                          [--mix <WAV> [--mix-offset <seconds>] [--mix-gain <x>] [--mix-channel police|npc|music|radio] [--mix-lane main|second]]...
                          <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]
        hearclear-check --manifest <manifest.json> [--root <GameSub directory>] [--language zh-Hans|zh-Hant]
                          [--artifacts <dir>] [--pace realtime|offline] [--npc-mode completion|precision]
+                         [--npc-completion-startup true|false]
                          [--concurrency serial|concurrent] [--queue-depth <n>]
        hearclear-check --layout <hud-layout.json> [width height]
        hearclear-check --fixture <directory> [tracks] [seconds]
@@ -41,6 +43,14 @@ two instances on that channel a "lane" of "main" and "second". The
 guesses a reply when a window is unrecognised, "precision" shows only lines
 backed by a real match. The mode the run used is printed before the report
 and recorded in it.
+
+--npc-completion-startup turns the extra first-line probe on for the
+"completion" mode: the NPC channel then also runs a short probe every 125 ms
+so a line that is spoken first gets a chance to be heard. It costs a little
+CPU and a few extra lookups. It is off by default, it is written as an
+explicit "true" or "false", and the value the run used is recorded in the
+report. "precision" ignores it: precision always keeps its own first-line
+strategy.
 
 --concurrency sets how the channels consume the recording: "serial" (the
 default) feeds one channel after the other on one thread, "concurrent" feeds
@@ -184,13 +194,15 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
         concurrency,
         queue_depth: parsed.queue_depth,
         npc_mode: parsed.npc_mode,
+        npc_completion_startup: parsed.npc_completion_startup,
         collect_diagnostics: artifacts_dir.is_some(),
     };
     // The mode is part of what the run did, so it is said out loud before
     // the report; the report carries it as well.
     eprintln!(
-        "npc mode: {} (concurrency: {}, queue depth: {})",
+        "npc mode: {} (completion startup: {}, concurrency: {}, queue depth: {})",
         npc_mode_name(plan.npc_mode),
+        plan.npc_completion_startup,
         concurrency_name(plan.concurrency),
         plan.queue_depth
     );
@@ -200,6 +212,7 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
         let baseline = Plan {
             concurrency: Concurrency::Serial,
             npc_mode: NpcMode::Completion,
+            npc_completion_startup: false,
             collect_diagnostics: true,
             ..plan.clone()
         };
@@ -237,6 +250,7 @@ struct ManifestSampleResult {
     split: Option<String>,
     pace: Option<String>,
     npc_mode: Option<String>,
+    npc_completion_startup: Option<bool>,
     concurrency: Option<String>,
     score: Option<serde_json::Value>,
     artifact: Option<String>,
@@ -258,6 +272,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
     let mut artifacts_dir: Option<String> = None;
     let mut pace: Option<Pace> = None;
     let mut npc_mode: Option<NpcMode> = None;
+    let mut npc_completion_startup: Option<bool> = None;
     let mut concurrency: Option<Concurrency> = None;
     let mut queue_depth: Option<usize> = None;
     let mut index = 0;
@@ -296,6 +311,14 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
                 npc_mode = Some(match text(next()?)?.as_str() {
                     "completion" => NpcMode::Completion,
                     "precision" => NpcMode::Precision,
+                    _ => return Err(usage.into()),
+                });
+                index += 2;
+            }
+            "--npc-completion-startup" => {
+                npc_completion_startup = Some(match text(next()?)?.as_str() {
+                    "true" => true,
+                    "false" => false,
                     _ => return Err(usage.into()),
                 });
                 index += 2;
@@ -356,6 +379,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
             split: sample.split.clone(),
             pace: None,
             npc_mode: None,
+            npc_completion_startup: None,
             concurrency: None,
             score: None,
             artifact: None,
@@ -410,6 +434,10 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
                 .or(queue_depth)
                 .unwrap_or(replay::DEFAULT_QUEUE_DEPTH),
             npc_mode: sample.npc_mode.or(npc_mode).unwrap_or_default(),
+            npc_completion_startup: sample
+                .npc_completion_startup
+                .or(npc_completion_startup)
+                .unwrap_or(false),
             collect_diagnostics: artifacts_dir.is_some(),
         };
         result.pace = Some(
@@ -420,6 +448,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
             .into(),
         );
         result.npc_mode = Some(npc_mode_name(plan.npc_mode).into());
+        result.npc_completion_startup = Some(plan.npc_completion_startup);
         result.concurrency = Some(concurrency_name(plan.concurrency).into());
         match replay::replay(Path::new(root), &language, &wav_path, &labels, plan) {
             Ok(report) => {
@@ -457,7 +486,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
         std::fs::write(&jsonl, lines).map_err(|error| format!("{}: {error}", jsonl.display()))?;
         let csv = PathBuf::from(dir).join("v5_recognition_comparison.csv");
         let mut out = String::from(
-            "sample_id,status,pace,npc_mode,concurrency,correct,matched,truths,missed,wrong_id,wrong_timeline,false_positive,negative_violations,duplicate_publish,reason\n",
+            "sample_id,status,pace,npc_mode,npc_completion_startup,concurrency,correct,matched,truths,missed,wrong_id,wrong_timeline,false_positive,negative_violations,duplicate_publish,reason\n",
         );
         for result in &results {
             let score = result.score.as_ref();
@@ -468,11 +497,15 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
                     .map_or_else(String::new, |value| value.to_string())
             };
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 result.sample_id,
                 result.status,
                 result.pace.as_deref().unwrap_or(""),
                 result.npc_mode.as_deref().unwrap_or(""),
+                result
+                    .npc_completion_startup
+                    .map(|value| if value { "true" } else { "false" })
+                    .unwrap_or(""),
                 result.concurrency.as_deref().unwrap_or(""),
                 field("correct"),
                 field("matched"),
@@ -609,6 +642,8 @@ struct MultiArgs {
     queue_depth: usize,
     /// The mode the NPC channel runs in.
     npc_mode: NpcMode,
+    /// Whether the completion mode also runs the extra first-line probe.
+    npc_completion_startup: bool,
     /// Where the artefacts are written, when the caller asked for them.
     artifacts: Option<String>,
     /// The recordings folded into the channels.
@@ -637,6 +672,7 @@ fn parse_multi_args(args: &[OsString]) -> Result<MultiArgs> {
         concurrency: None,
         queue_depth: replay::DEFAULT_QUEUE_DEPTH,
         npc_mode: NpcMode::default(),
+        npc_completion_startup: false,
         artifacts: None,
         mix: Vec::new(),
         positional: Vec::new(),
@@ -680,6 +716,14 @@ fn parse_multi_args(args: &[OsString]) -> Result<MultiArgs> {
                 parsed.npc_mode = match next().and_then(|value| value.to_str()) {
                     Some("completion") => NpcMode::Completion,
                     Some("precision") => NpcMode::Precision,
+                    _ => return Err(usage.into()),
+                };
+                index += 2;
+            }
+            Some("--npc-completion-startup") => {
+                parsed.npc_completion_startup = match next().and_then(|value| value.to_str()) {
+                    Some("true") => true,
+                    Some("false") => false,
                     _ => return Err(usage.into()),
                 };
                 index += 2;
@@ -1044,6 +1088,51 @@ mod tests {
             parsed.positional,
             vec!["root", "recording.wav", "labels.json"]
         );
+    }
+
+    /// V7-02：`--npc-completion-startup` 必须显式写 true|false，缺省是关，
+    /// 写错的值直接拒绝，不猜。
+    #[test]
+    fn v7_02_npc_completion_startup_is_explicit_and_defaults_off() {
+        let default = parse_multi_args(&args(&["root", "recording.wav", "labels.json"])).unwrap();
+        assert!(!default.npc_completion_startup);
+
+        let on = parse_multi_args(&args(&[
+            "--npc-completion-startup",
+            "true",
+            "root",
+            "recording.wav",
+            "labels.json",
+        ]))
+        .unwrap();
+        assert!(on.npc_completion_startup);
+
+        let off = parse_multi_args(&args(&[
+            "--npc-completion-startup",
+            "false",
+            "--npc-mode",
+            "precision",
+            "root",
+            "recording.wav",
+            "labels.json",
+        ]))
+        .unwrap();
+        assert!(!off.npc_completion_startup);
+        assert_eq!(off.npc_mode, NpcMode::Precision);
+
+        for bad in ["1", "yes", "TRUE", ""] {
+            assert!(
+                parse_multi_args(&args(&[
+                    "--npc-completion-startup",
+                    bad,
+                    "root",
+                    "recording.wav",
+                    "labels.json",
+                ]))
+                .is_err(),
+                "value {bad:?} must be refused"
+            );
+        }
     }
 
     #[test]

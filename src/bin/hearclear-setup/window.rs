@@ -60,6 +60,9 @@ const POLICE_TAB: usize = 110;
 /// 「关于」页（112、113 是这一组里空着的编号）。
 const ABOUT_TAB: usize = 112;
 const ABOUT_CHECK: usize = 113;
+/// 路人对白模式的下拉框。给它一个真实的控件号，模式一变就能收到通知，
+/// 把「补全模式的额外首句探测」这个复选框跟着启用或停用。
+const NPC_MODE_COMBO: usize = 114;
 /// 资源库复选框的控件 ID 起点。必须避开 100–119（标签页、关闭、下载等）。
 const PACK_BASE: usize = 120;
 /// 增量更新包那一行（`PACK_BASE + 4`，避开 100–119）。
@@ -141,6 +144,8 @@ struct SetupWindow {
     media_stereo_filter: HWND,
     npc_mode_hint: HWND,
     npc_mode: HWND,
+    /// 补全模式的额外首句探测（实验开关）。
+    npc_completion_startup: HWND,
     next_status: Instant,
     language: String,
     download_controls: [HWND; 13],
@@ -358,7 +363,7 @@ impl SetupWindow {
 
         let channel_groups = [
             group([20, 54, 521, 258], "频道")?,
-            group([20, 327, 521, 119], "其他显示选项")?,
+            group([20, 327, 521, 147], "其他显示选项")?,
         ];
         let channel_hint = text([34, 76, 493, 34], CHANNEL_HINT)?;
         let default_display_heading = text([34, 118, 110, 22], "默认开启")?;
@@ -415,6 +420,15 @@ impl SetupWindow {
                 "只显示有音频依据的句子（可能漏句）",
             ],
             usize::from(settings.npc_mode == NpcMode::Precision),
+            NPC_MODE_COMBO,
+        )?;
+
+        // 补全模式的额外首句探测（实验）：多派一条 125 ms 的首句搜索，
+        // 代价是一点 CPU 与后台查询量，收益是「先说一句」的对白也能被听见。
+        let npc_completion_startup = checkbox(
+            [34, 437, 493, 28],
+            "补全模式：额外首句探测（实验，会多占一点 CPU）",
+            settings.npc_completion_startup,
         )?;
 
         let download_hint = text(
@@ -503,6 +517,7 @@ impl SetupWindow {
             media_stereo_filter,
             npc_mode_hint,
             npc_mode,
+            npc_completion_startup,
             next_status: Instant::now(),
             language: settings.language.clone(),
             download_hint,
@@ -541,7 +556,16 @@ impl SetupWindow {
             exit_when_idle: false,
         };
         state.show_page(Page::Preferences);
+        state.sync_npc_completion_startup();
         Ok(state)
+    }
+
+    /// 「补全模式的额外首句探测」只对补全模式有意义：切到「只显示有音频依据的
+    /// 句子」时把它停用，但不动它的勾选状态——切回来还能接着用，保存也不会
+    /// 把用户之前的选择静默抹掉。
+    fn sync_npc_completion_startup(&self) {
+        let completion = preferences::current(self.npc_mode) == 0;
+        unsafe { EnableWindow(self.npc_completion_startup, i32::from(completion)) };
     }
 
     fn show_page(&mut self, page: Page) {
@@ -621,6 +645,7 @@ impl SetupWindow {
                 self.media_stereo_filter,
                 self.npc_mode_hint,
                 self.npc_mode,
+                self.npc_completion_startup,
             ])
         {
             show(hwnd, page == Page::Channels);
@@ -1150,12 +1175,15 @@ impl SetupWindow {
                 checked(self.steady_lyrics),
                 checked(self.media_stereo_filter),
                 npc_mode,
+                checked(self.npc_completion_startup),
                 styles,
             )
         });
         match styles {
             Ok(settings) => {
                 self.preferences.remember_npc_mode(settings.npc_mode);
+                self.preferences
+                    .remember_npc_completion_startup(settings.npc_completion_startup);
                 self.styles.remember_saved_values(&settings.subtitle_styles);
                 self.police.fill_defaults(&settings.subtitle_styles);
                 self.resource_dir = settings.resource_root(&self.directory);
@@ -1527,6 +1555,7 @@ unsafe extern "system" fn window_proc(
                             state.refresh_download_selection();
                         }
                         (CLOSE, BN_CLICKED) => state.close(hwnd),
+                        (NPC_MODE_COMBO, CBN_SELCHANGE) => state.sync_npc_completion_startup(),
                         (_, EN_CHANGE) if state.preferences.layout_input_changed(lparam) => {
                             state.preferences.refresh_layout(&state.directory);
                         }

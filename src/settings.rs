@@ -509,6 +509,13 @@ pub struct Settings {
     /// 有音频依据的句子（可能漏句，但不会凭空多出一句）。
     #[serde(default)]
     pub npc_mode: NpcMode,
+    /// 补全模式下是否额外做一次「首句探测」（实验开关，默认关闭）。
+    ///
+    /// 旧配置没有这个字段时按 `false` 读取，不改变既有行为。只有
+    /// `npc_mode == completion` 时才有意义：`precision` 一直保留原有的
+    /// 首句探测策略，这个开关对它是空操作。
+    #[serde(default)]
+    pub npc_completion_startup: bool,
     pub settings_hotkey: Option<Hotkey>,
     pub toggle_hotkey: Option<Hotkey>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -532,6 +539,7 @@ impl Default for Settings {
             steady_lyrics: false,
             media_stereo_filter: true,
             npc_mode: NpcMode::default(),
+            npc_completion_startup: false,
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
             channel_hotkeys: None,
@@ -966,6 +974,35 @@ mod tests {
             Settings::read(&file).is_err(),
             "unknown mode must be rejected"
         );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// V7-02：老配置里没有这个键时必须按默认关闭读出来；显式 true 要生效；
+    /// 非布尔值必须被拒绝（deny_unknown_fields 风格，不静默吞掉写错的配置）。
+    #[test]
+    fn v7_02_npc_completion_startup_defaults_off_and_round_trips() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("gamesub-v7-02-startup-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, r#"{"npc_mode":"completion"}"#)?;
+        assert!(!Settings::read(&file)?.npc_completion_startup);
+        fs::write(&file, r#"{"npc_completion_startup":true}"#)?;
+        assert!(Settings::read(&file)?.npc_completion_startup);
+        fs::write(&file, r#"{"npc_completion_startup":false}"#)?;
+        assert!(!Settings::read(&file)?.npc_completion_startup);
+        fs::write(&file, r#"{"npc_completion_startup":"yes"}"#)?;
+        assert!(
+            Settings::read(&file).is_err(),
+            "a non-boolean switch value must be rejected"
+        );
+
+        // 存盘再读回来，开关不能丢。
+        let mut settings = Settings::default();
+        settings.npc_completion_startup = true;
+        settings.save(&file)?;
+        assert!(Settings::read(&file)?.npc_completion_startup);
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

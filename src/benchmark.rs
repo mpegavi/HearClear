@@ -1260,6 +1260,8 @@ pub mod replay {
         pub queue_depth: usize,
         /// How far the NPC channel may go beyond what it recognised.
         pub npc_mode: NpcMode,
+        /// Whether the completion mode also runs the extra first-line probe.
+        pub npc_completion_startup: bool,
         /// Whether the per-tick diagnostics are collected.
         pub collect_diagnostics: bool,
     }
@@ -1274,6 +1276,7 @@ pub mod replay {
                 concurrency: Concurrency::default(),
                 queue_depth: DEFAULT_QUEUE_DEPTH,
                 npc_mode: NpcMode::default(),
+                npc_completion_startup: false,
                 collect_diagnostics: false,
             }
         }
@@ -1341,6 +1344,8 @@ pub mod replay {
         pub interval: Option<f64>,
         /// The NPC mode the run used.
         pub npc_mode: String,
+        /// Whether the completion mode also ran the extra first-line probe.
+        pub npc_completion_startup: bool,
         /// How the channels consumed the recording.
         pub concurrency: Concurrency,
         /// How many slices could wait for a channel.
@@ -1490,6 +1495,7 @@ pub mod replay {
                     // set on the stream that does the recognising.
                     if *channel == Channel::Npc {
                         stream.set_npc_mode(plan.npc_mode);
+                        stream.set_completion_startup(plan.npc_completion_startup);
                     }
                     stream.set_offline_replay(true);
                     reports.push(ChannelReport {
@@ -1645,6 +1651,7 @@ pub mod replay {
                 NpcMode::Completion => "completion".to_string(),
                 NpcMode::Precision => "precision".to_string(),
             },
+            npc_completion_startup: plan.npc_completion_startup,
             concurrency: plan.concurrency,
             queue_depth: plan.queue_depth,
             audio_seconds,
@@ -2027,11 +2034,21 @@ pub mod replay {
                 let views = Arc::clone(channel_views);
                 let mixes = mixes.clone();
                 let npc_mode = plan.npc_mode;
+                let npc_completion_startup = plan.npc_completion_startup;
                 let collect = plan.collect_diagnostics;
                 let channel = *channel;
                 let handle = thread::spawn(move || {
                     run_channel(
-                        channel, &root, &language, rate, views, mixes, npc_mode, collect, receiver,
+                        channel,
+                        &root,
+                        &language,
+                        rate,
+                        views,
+                        mixes,
+                        npc_mode,
+                        npc_completion_startup,
+                        collect,
+                        receiver,
                     )
                 });
                 senders.push((channel, sender));
@@ -2128,6 +2145,7 @@ pub mod replay {
             views: Arc<WavViews>,
             mixes: Vec<Mixed>,
             npc_mode: NpcMode,
+            npc_completion_startup: bool,
             collect: bool,
             receiver: mpsc::Receiver<Slice>,
         ) -> Result<Outcome> {
@@ -2151,6 +2169,7 @@ pub mod replay {
             // the stream that does the recognising.
             if channel == Channel::Npc {
                 stream.set_npc_mode(npc_mode);
+                stream.set_completion_startup(npc_completion_startup);
             }
             stream.set_offline_replay(true);
             let name = channel.id().to_string();
@@ -3905,6 +3924,39 @@ mod replay_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// V7-02：补全模式的额外首句探测开关必须被串行与并发两条回放路径一起
+    /// 认到，并且原样写进报告；缺省是关。
+    #[test]
+    fn v7_02_the_completion_startup_switch_is_recorded_by_both_replay_paths() {
+        let dir = scratch("npc-completion-startup");
+        write_fixture(&dir, 2, 2.0).unwrap();
+        let labels = fixture_labels(&dir);
+        let recording = dir.join("fixture.wav");
+        let default = run(&dir, "zh-Hans", &recording, &labels, Plan::default()).unwrap();
+        assert!(!default.npc_completion_startup, "缺省必须是关");
+        for concurrency in [
+            super::replay::Concurrency::Serial,
+            super::replay::Concurrency::Concurrent,
+        ] {
+            let report = run(
+                &dir,
+                "zh-Hans",
+                &recording,
+                &labels,
+                Plan {
+                    npc_completion_startup: true,
+                    concurrency,
+                    ..Plan::default()
+                },
+            )
+            .unwrap();
+            assert!(report.npc_completion_startup, "报告必须记下开关值");
+            assert_eq!(report.npc_mode, "completion");
+            assert_eq!(report.concurrency, concurrency);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_artifacts_of_two_runs_are_written_in_the_same_shape() {
         let dir = scratch("artifacts");
@@ -4147,6 +4199,8 @@ pub mod manifest {
         pub interval: Option<f64>,
         #[serde(default)]
         pub npc_mode: Option<crate::NpcMode>,
+        #[serde(default)]
+        pub npc_completion_startup: Option<bool>,
         #[serde(default)]
         pub concurrency: Option<replay::Concurrency>,
         #[serde(default)]
