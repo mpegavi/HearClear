@@ -14,7 +14,7 @@
 | 上游文件 | 行数 | 我们的对应 | 状态 | 说明 |
 |---|---:|---|---|---|
 | `fingerprint.py` | 377 | library.rs / sqlite.rs | 已 | 哈希、postings、(hash,track,frame) 持久化 |
-| `compact_postings.py` | 396 | compact.rs | 已 | packed32、cap、grouped_votes 的 ±1 邻域 |
+| `compact_postings.py` | 396 | compact.rs | 已 | packed32、cap、grouped_votes 的 ±1 邻域；`Compact::reference_rows` 按需转置某条录音的参考行（上游 `compact_postings.py:162-196`），紧凑包没有随库附带的逐录音索引时也能复核已知录音 |
 | `target_fingerprint.py` | 680 | fingerprint.rs / radio.rs | 已 | TargetExtractor 五种抽取、extra_phases、rescue 顺序、WaveformVerifier |
 | `stream_provider.py` | 168 | radio.rs 发现线程 | 部分 | 视图/会话/lag/serial 的消费口径已在；`StreamSession` 累积器按文档语义重建 |
 | `stream_native.py` | 224 | — | 不可抄 | 闭源 native 前端，索引格式故意不兼容 |

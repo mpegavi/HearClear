@@ -3,6 +3,7 @@ use memmap2::Mmap;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -11,6 +12,10 @@ use std::{
 pub(crate) const HASHES: usize = 1 << 20;
 /// Frame/hash split of a candidate row: low bits are the hash, the rest the frame.
 pub(crate) const HASH_BITS: u32 = 20;
+/// How many posting rows a compact index may hold before it stops serving
+/// reference rows. The rows are transposed once when the index is opened, and
+/// that copy has to fit in memory next to the index itself.
+const TRANSPOSE_ROW_LIMIT: u64 = 8 << 20;
 
 #[derive(Deserialize)]
 struct Index {
@@ -40,6 +45,20 @@ pub struct Compact {
     pub(crate) metadata_sha256: Option<String>,
     pub(crate) source_rows: Option<u64>,
     pub(crate) source_sha256: Option<String>,
+    /// The compact index kept every source posting row. Only such an index can
+    /// transpose a recording's reference rows out of the hash-grouped forward
+    /// index (upstream `compact_postings.py:180-181`).
+    full_postings: bool,
+    /// The reference rows of every recording, gathered once when the index is
+    /// opened.
+    ///
+    /// Upstream transposes a recording on demand and keeps the last two
+    /// (`compact_postings.py:132,162-196`), which costs one scan of the packed
+    /// array per new recording. Our confirmation runs on the playback thread,
+    /// where a scan of a large index would be an audible stall, so the same
+    /// single pass is done once here instead and every recording is then a
+    /// lookup.
+    reference_index: Option<HashMap<i64, Vec<(i32, u32)>>>,
 }
 
 impl Compact {
@@ -138,7 +157,60 @@ impl Compact {
             metadata_sha256,
             source_rows: index.source_rows,
             source_sha256: index.source_sha256,
+            full_postings: index.full_postings,
+            reference_index: None,
         })
+        .map(|mut compact| {
+            compact.reference_index = compact.build_reference_index();
+            compact
+        })
+    }
+
+    /// Gather every recording's reference rows in one pass over the packed
+    /// array.
+    ///
+    /// The forward index groups rows by hash, so a recording's own rows are
+    /// scattered through it (upstream `compact_postings.py:162-179`). The
+    /// bucket pointer only moves forward while the scan does, which keeps the
+    /// pass linear in the number of postings.
+    ///
+    /// An index this large is not worth holding in memory twice, and the
+    /// confirmation path cannot afford a per-recording scan anyway, so those
+    /// packs serve no reference rows — the same as before this path existed.
+    fn build_reference_index(&mut self) -> Option<HashMap<i64, Vec<(i32, u32)>>> {
+        if !self.full_postings || self.postings.values() > TRANSPOSE_ROW_LIMIT {
+            return None;
+        }
+        let mask = (1u32 << self.frame_bits) - 1;
+        let total = self.postings.values();
+        let mut index: HashMap<i64, Vec<(i32, u32)>> = HashMap::new();
+        let mut position = 0u64;
+        let mut bucket = 0usize;
+        const BLOCK: u64 = 1 << 20;
+        while position < total {
+            let count = BLOCK.min(total - position) as usize;
+            let Ok(values) = self.postings.read_u32_range(position, count) else {
+                return None;
+            };
+            for (offset, packed) in values.iter().enumerate() {
+                let at = position + offset as u64;
+                while bucket + 1 < self.offsets.len() && self.offsets[bucket + 1] <= at {
+                    bucket += 1;
+                }
+                let value = *packed;
+                let track = i64::from(value >> self.frame_bits);
+                let frame = value & mask;
+                index
+                    .entry(track)
+                    .or_default()
+                    .push((frame as i32, bucket as u32));
+            }
+            position += count as u64;
+        }
+        for rows in index.values_mut() {
+            rows.sort_unstable();
+        }
+        Some(index)
     }
 
     /// Look one hash up inside a candidate set, the way upstream
@@ -188,6 +260,46 @@ impl Compact {
         }
         scoped_rows(&rows, self.frame_bits, cap, tracks, output);
         Ok(())
+    }
+
+    /// Reference rows for one known recording, taken from the index that was
+    /// gathered when this compact index was opened.
+    ///
+    /// This is upstream `compact_postings.py:162-196`: the forward index only
+    /// groups rows by hash, so a recording's own rows have to be transposed out
+    /// of it. A compact pack that ships no per-track index can therefore still
+    /// confirm a known recording instead of losing every candidate for a
+    /// missing reference.
+    ///
+    /// Rows are `(frame, hash)`, the order the reference readers expect.
+    pub fn reference_rows(&mut self, track: i64, first: i64, last: i64) -> Result<Vec<(i32, u32)>> {
+        if !self.full_postings {
+            return Err("Reference recovery requires all source postings".into());
+        }
+        if track < 0 || first > last {
+            return Ok(Vec::new());
+        }
+        let first = first.max(0);
+        let last = last.min(i64::from((1u32 << self.frame_bits) - 1));
+        if first > last {
+            return Ok(Vec::new());
+        }
+        let Some(index) = self.reference_index.as_ref() else {
+            return Err("The compact index is too large to transpose".into());
+        };
+        let Some(rows) = index.get(&track) else {
+            return Ok(Vec::new());
+        };
+        Ok(rows
+            .iter()
+            .copied()
+            .filter(|(frame, _)| i64::from(*frame) >= first && i64::from(*frame) <= last)
+            .collect())
+    }
+
+    /// Whether this index can serve reference rows at all.
+    pub fn serves_reference_rows(&self) -> bool {
+        self.full_postings && self.reference_index.is_some()
     }
 
     pub fn lookup(&mut self, hash: u32, cap: usize, output: &mut Vec<(i64, i64)>) -> Result<()> {
@@ -619,5 +731,89 @@ mod tests {
         out.clear();
         scoped_rows(&rows, 10, 8, &[-1, 4_000_000, 1], &mut out);
         assert_eq!(out, vec![(1, 10)]);
+    }
+
+    /// 紧凑索引按哈希分组存着全部源行时，可以就地转置出某一条录音的参考行。
+    ///
+    /// 上游 `compact_postings.py:162-196`：正向索引只按哈希分组，所以一条录音
+    /// 的参考行要按需扫一遍紧凑数组才能取出来。没有这一步，紧凑版资源库的每个
+    /// 候选都会因为「没有参考行」被丢掉——这正是路人不出字幕的样子。
+    #[test]
+    fn a_compact_index_transposes_one_recordings_reference_rows() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-compact-ref-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("packed.npy");
+        // 哈希 5 有 0 号轨第 10 帧、1 号轨第 20 帧；哈希 7 有 1 号轨第 30 帧。
+        let frame_bits = 10;
+        let packed = vec![
+            (0u32 << frame_bits) | 10,
+            (1u32 << frame_bits) | 20,
+            (1u32 << frame_bits) | 30,
+        ];
+        write_npy(&path, &packed);
+        let mut counts = vec![0u64; HASHES];
+        counts[5] = 2;
+        counts[7] = 1;
+        let mut offsets = vec![0u64; HASHES + 1];
+        for hash in 0..HASHES {
+            offsets[hash + 1] = offsets[hash] + counts[hash];
+        }
+        let mut compact = Compact {
+            counts,
+            offsets,
+            postings: Npy::open(&path, &[4]).unwrap(),
+            frame_bits,
+            metadata_sha256: None,
+            source_rows: None,
+            source_sha256: None,
+            full_postings: true,
+            reference_index: None,
+        };
+        let built = compact.build_reference_index();
+        compact.reference_index = built;
+        assert!(compact.serves_reference_rows());
+        let rows = compact.reference_rows(1, 0, 100).unwrap();
+        assert_eq!(rows, vec![(20, 5), (30, 7)]);
+        // 帧范围只留范围内���。
+        let rows = compact.reference_rows(1, 25, 100).unwrap();
+        assert_eq!(rows, vec![(30, 7)]);
+        // 另一条录音的行不被混进来。
+        let rows = compact.reference_rows(0, 0, 100).unwrap();
+        assert_eq!(rows, vec![(10, 5)]);
+        // 不存在的录音没有行，但不算错误。
+        assert!(compact.reference_rows(2, 0, 100).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 索引不含全部源行时不能转置：这种索引本来就丢了被截断的哈希的行，
+    /// 转出来的「参考行」会少于真实行数，宁可报缺失也不能给假的。
+    #[test]
+    fn a_compact_index_without_all_rows_refuses_to_transpose() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-compact-partial-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("packed.npy");
+        write_npy(&path, &[(0u32 << 10) | 10]);
+        let mut counts = vec![0u64; HASHES];
+        counts[5] = 1;
+        let mut offsets = vec![0u64; HASHES + 1];
+        for hash in 0..HASHES {
+            offsets[hash + 1] = offsets[hash] + counts[hash];
+        }
+        let mut compact = Compact {
+            counts,
+            offsets,
+            postings: Npy::open(&path, &[4]).unwrap(),
+            frame_bits: 10,
+            metadata_sha256: None,
+            source_rows: None,
+            source_sha256: None,
+            full_postings: false,
+            reference_index: None,
+        };
+        assert!(!compact.serves_reference_rows());
+        assert!(compact.reference_rows(0, 0, 100).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

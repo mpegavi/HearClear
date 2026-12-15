@@ -516,6 +516,25 @@ impl Library {
         self.stream.as_ref()
     }
 
+    /// Where the reference rows of a known recording come from.
+    ///
+    /// The NPC admission path needs them for every candidate, so this is worth
+    /// naming in the log: `none` means the pack cannot confirm a known
+    /// recording at all and every candidate is dropped as a missing reference.
+    pub fn reference_source(&self) -> &'static str {
+        match &self.references {
+            References::None => match &self.postings {
+                Postings::Compact(compact) if compact.serves_reference_rows() => {
+                    "compact-transpose"
+                }
+                _ => "none",
+            },
+            References::Sqlite => "sqlite",
+            References::Track(_) => "track-index",
+            References::TrackPostings(_) => "track-postings",
+        }
+    }
+
     /// Reference hashes for one known recording. `None` means this library has no per-track index.
     pub fn reference_rows(
         &mut self,
@@ -524,7 +543,19 @@ impl Library {
         last: i64,
     ) -> Result<Option<Vec<(i32, u32)>>> {
         match &mut self.references {
-            References::None => Ok(None),
+            References::None => {
+                // 没有随库附带的逐录音索引时，按上游的做法就地转置：紧凑索引
+                // 按哈希分组存着全部源行，可以按需取出某一条录音的参考行
+                // （上游 `compact_postings.py:162-196`）。没有这一步，紧凑版
+                // 资源库的每个候选都会因为「没有参考行」被丢掉。
+                if let Postings::Compact(compact) = &mut self.postings {
+                    return match compact.reference_rows(track, first, last) {
+                        Ok(rows) => Ok(Some(rows)),
+                        Err(_) => Ok(None),
+                    };
+                }
+                Ok(None)
+            }
             References::Track(index) => index.rows(track, first, last).map(Some),
             References::TrackPostings(index) => {
                 if track < 0 || track >= i64::from(index.track_count()) {
@@ -1047,6 +1078,154 @@ fn warm_file(path: &Path, limit: u64) {
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod compact_pack {
+    use super::Library;
+    use crate::radio::Channel;
+    use crate::sqlite::Db;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn write_npy(path: &Path, values: &[u32], width: usize) {
+        let header = format!(
+            "{{'descr': '<u{width}', 'fortran_order': False, 'shape': ({},), }}",
+            values.len()
+        );
+        let mut text = header.into_bytes();
+        text.push(b'\n');
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(b"\x93NUMPY").unwrap();
+        file.write_all(&[1, 0]).unwrap();
+        file.write_all(&(text.len() as u16).to_le_bytes()).unwrap();
+        file.write_all(&text).unwrap();
+        for value in values {
+            let bytes = value.to_le_bytes();
+            file.write_all(&bytes[..width]).unwrap();
+        }
+    }
+
+    /// 紧凑版资源库没有随库附带的逐录音索引时，参考行必须还能取到。
+    ///
+    /// 上游把已知录音的参考行从紧凑索引里就地转置出来
+    /// （`compact_postings.py:162-196`）。没有这一步，紧凑包的每个候选都会
+    /// 以「缺参考」被丢掉——路人于是完全不出字幕，而日志只说「没有参考」。
+    #[test]
+    fn a_compact_only_pack_still_serves_reference_rows() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-compact-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config = crate::radio::EngineConfig::default();
+        let (_, recordings, _) = crate::builder::synthesize(3, 1.5, config.rate);
+        crate::builder::build_resource(&dir, Channel::Radio, &config, &recordings).unwrap();
+
+        // 把 `fp` 表按上游紧凑打包器的口径重排成「按哈希分组」的正向索引。
+        let db = Db::open(&dir.join("library.sqlite")).unwrap();
+        let mut rows = db.prepare("SELECT h,n,t FROM fp").unwrap();
+        let mut per_hash: BTreeMap<u32, Vec<(i64, i32)>> = BTreeMap::new();
+        let mut per_track: BTreeMap<i64, usize> = BTreeMap::new();
+        while rows.step().unwrap() {
+            let hash = rows.integer(0) as u32;
+            let track = rows.integer(1);
+            let frame = rows.integer(2) as i32;
+            per_hash.entry(hash).or_default().push((track, frame));
+            *per_track.entry(track).or_default() += 1;
+        }
+        drop(rows);
+        drop(db);
+        assert!(!per_hash.is_empty(), "the fixture has no fingerprints");
+
+        const FRAME_BITS: u32 = 16;
+        let mut counts = vec![0u32; crate::compact::HASHES];
+        let mut offsets = vec![0u64; crate::compact::HASHES + 1];
+        let mut packed = Vec::new();
+        for (hash, entries) in &per_hash {
+            counts[*hash as usize] = entries.len() as u32;
+            let mut sorted = entries.clone();
+            sorted.sort_unstable();
+            for (track, frame) in sorted {
+                packed.push(((track as u32) << FRAME_BITS) | (frame as u32));
+            }
+        }
+        for hash in 0..crate::compact::HASHES {
+            offsets[hash + 1] = offsets[hash] + u64::from(counts[hash]);
+        }
+        write_npy(&dir.join("compact.counts.npy"), &counts, 4);
+        write_npy(
+            &dir.join("compact.offsets.npy"),
+            &offsets
+                .iter()
+                .map(|value| *value as u32)
+                .collect::<Vec<u32>>(),
+            4,
+        );
+        write_npy(&dir.join("compact.packed.npy"), &packed, 4);
+
+        let database_path = dir.join("library.sqlite");
+        let digest = {
+            use std::io::Read;
+            let mut file = fs::File::open(&database_path).unwrap();
+            let mut hasher = Sha256::new();
+            let mut buffer = Vec::new();
+            file.read_to_end(&mut buffer).unwrap();
+            hasher.update(&buffer);
+            format!("{:x}", hasher.finalize())
+        };
+        let signature = format!(
+            "[{},{},{},{},{}]",
+            1.0, config.rate, config.density, 512.0, 256.0
+        );
+        let index = serde_json::json!({
+            "binding": "metadata_sha256",
+            "metadata_bytes": fs::metadata(&database_path).unwrap().len(),
+            "metadata_sha256": digest,
+            "signature": signature,
+            "cap": config.max_postings,
+            "storage": "packed32",
+            "frame_bits": FRAME_BITS,
+            "full_postings": true,
+            "source_rows": packed.len(),
+        });
+        fs::write(
+            dir.join("compact.index.json"),
+            format!("{}\n", serde_json::to_string_pretty(&index).unwrap()),
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "resources": [{
+                "id": "radio",
+                "backend": "compact",
+                "database": "library.sqlite",
+                "index": "compact.index.json",
+            }]
+        });
+        fs::write(
+            dir.join("resources.json"),
+            format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+        )
+        .unwrap();
+
+        let mut library = Library::open(&dir, "zh-Hans", Channel::Radio).expect("the pack opens");
+        assert_eq!(library.reference_source(), "compact-transpose");
+        for (track, expected) in &per_track {
+            let rows = library
+                .reference_rows(*track, 0, 100_000)
+                .expect("rows for a track")
+                .expect("the compact index answers");
+            assert_eq!(
+                rows.len(),
+                *expected,
+                "track {track} lost rows on the way through the compact index"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

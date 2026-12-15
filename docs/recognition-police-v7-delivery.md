@@ -77,3 +77,47 @@ macOS 无法编译，已由 Windows CI（`workflow_dispatch`）验证：
   召回对比缺素材 → BLOCKED。
 - V7-01 / V7-03 / V7-04 / V7-05 / V7-09 未在本批实现。
 - V7-10 的全部真实音频与压力项 BLOCKED。
+
+## 6. 批次 2：紧凑包的参考行（上游同款能力）
+
+用户反馈「NPC 一句都不出」之后，逐层核对上游对应实现，发现**上游的紧凑资源库能就地
+给出已知录音的参考行，我们没有**：上游 `compact_postings.py:162-196` 把正向索引
+（按哈希分组）按需转置出某条录音的参考行；我们只在「随库附带逐录音索引」或
+「SQLite 指纹库」时才有参考行，紧凑包一律返回「没有参考」——于是每个候选都被判成
+缺参考而丢掉，日志里只说“没有参考”，看起来就像“现场声音一次都没匹配上”。
+
+### 改动
+
+- `src/compact.rs`
+  - `Compact::build_reference_index`：打开索引时**一次**扫过紧凑数组，把每条录音的
+    参考行（`(frame, hash)`）收进 `reference_index`。上游是「按需转置 + 只留最近两条」，
+    我们改成打开时一次算完：上游的转置发生在识别线程上，一次扫描会变成可听的停顿。
+  - `Compact::reference_rows(track, first, last)`：按帧范围取参考行。
+  - `Compact::serves_reference_rows()`：索引不含全部源行（`full_postings` 为假）或
+    太大（超过 `TRANSPOSE_ROW_LIMIT`）时诚实回答「没有」——这种索引本来就缺行，
+    转出来的“参考行”会比真实行数少，宁可报缺失也不能给假的。
+- `src/library.rs`
+  - `Library::reference_rows`：`References::None` 时改用紧凑索引的转置结果。
+  - `Library::reference_source()`：报告参考行来自 `sqlite` / `track-postings` /
+    `track-index` / `compact-transpose` / `none`。
+- `src/radio.rs`
+  - `WindowDiagnostics.npc_reference_rows`：复核时真正取到的参考行条数，与
+    `npc_refbank_missing` 分开记——前者是 0 说明库里根本没有参考行可用。
+  - 日志里 `npc_rank` / `search_npc` 两段都加上 `ref_rows`。
+- `src/plugin/mod.rs`
+  - 频道就绪行加 `references=<来源>`，`none` 一眼可见。
+- `docs/npc-caption-triage.md`：实机排查清单（按日志计数定位是哪一道门挡住路人）。
+- `docs/upstream-port.md`：`compact_postings.py` 一行补上转置说明。
+
+### 新增测试
+
+- `compact::tests::a_compact_index_transposes_one_recordings_reference_rows`
+- `compact::tests::a_compact_index_without_all_rows_refuses_to_transpose`
+- `library::compact_pack::a_compact_only_pack_still_serves_reference_rows`（真造一个
+  紧凑包：SQLite 库 + counts/offsets/packed + index.json，再断言参考行一条不少）
+
+### 仍然需要实机确认
+
+紧凑包这条路只解决「参考行取不到」这一种病因。到底是哪一种病，要看用户机器上
+`docs/npc-caption-triage.md` 列的那几行计数；本机没有游戏资源与真录音，无法自证。
+

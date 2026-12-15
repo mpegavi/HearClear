@@ -332,6 +332,11 @@ struct ResetEvent {
 
 pub struct Radio {
     library: Library,
+    /// Where the reference rows of a known recording come from. The NPC
+    /// admission path needs them for every candidate, so the plugin logs this
+    /// once per channel: `none` means the pack cannot confirm a known
+    /// recording and every candidate is dropped as a missing reference.
+    reference_source: &'static str,
     analyzer: Analyzer,
     pending: Option<(Match, u32)>,
     locked: Option<Match>,
@@ -1399,6 +1404,10 @@ struct WindowDiagnostics {
     npc_scope_windows: u64,
     npc_scope_hits: u64,
     npc_refbank_missing: u64,
+    /// 路人复核时真正取到的参考行条数。`ref_missing` 在涨而这个数是 0，
+    /// 说明资源库根本没有可用的已知录音参考行（紧凑库没带逐录音索引，
+    /// 或者索引不含全部源行），每一个候选都会以「缺参考」被丢掉。
+    npc_reference_rows: u64,
     npc_reject_samples: Vec<String>,
     // B04/B05/B07 残差任务身份、耗时与排序诊断。
     residual_pending_kept: u64,
@@ -1573,7 +1582,7 @@ impl WindowDiagnostics {
                 self.npc_expired
             ));
             text.push_str(&format!(
-                " npc_rank top1 {} top2 {} margin {} pos {:.3} endpoints {} scope {} hits {} ref_missing {}",
+                " npc_rank top1 {} top2 {} margin {} pos {:.3} endpoints {} scope {} hits {} ref_missing {} ref_rows {}",
                 self.npc_top1_votes,
                 self.npc_top2_votes,
                 self.npc_margin,
@@ -1581,7 +1590,8 @@ impl WindowDiagnostics {
                 self.npc_distinct_endpoints,
                 self.npc_scope_windows,
                 self.npc_scope_hits,
-                self.npc_refbank_missing
+                self.npc_refbank_missing,
+                self.npc_reference_rows
             ));
             if let Some(sample) = &self.npc_rescue_sample {
                 text.push_str(&format!(" last rescue {sample}"));
@@ -1716,6 +1726,7 @@ impl WindowDiagnostics {
             npc_scope_windows: delta(self.npc_scope_windows, previous.npc_scope_windows),
             npc_scope_hits: delta(self.npc_scope_hits, previous.npc_scope_hits),
             npc_refbank_missing: delta(self.npc_refbank_missing, previous.npc_refbank_missing),
+            npc_reference_rows: delta(self.npc_reference_rows, previous.npc_reference_rows),
             npc_reject_samples: self.npc_reject_samples.clone(),
             residual_pending_kept: delta(
                 self.residual_pending_kept,
@@ -1899,6 +1910,7 @@ impl WindowDiagnostics {
         self.npc_scope_windows += other.npc_scope_windows;
         self.npc_scope_hits += other.npc_scope_hits;
         self.npc_refbank_missing += other.npc_refbank_missing;
+        self.npc_reference_rows += other.npc_reference_rows;
         if !other.npc_reject_samples.is_empty() {
             self.npc_reject_samples
                 .extend(other.npc_reject_samples.iter().cloned());
@@ -2457,6 +2469,17 @@ impl Radio {
         Self::open_channel(root, language, Channel::Radio)
     }
 
+    /// Where this library's reference rows come from (`sqlite`,
+    /// `track-postings`, `track-index`, `compact-transpose` or `none`).
+    ///
+    /// The NPC admission path confirms every candidate against the reference
+    /// rows of a known recording. A pack that cannot serve them drops every
+    /// candidate as a missing reference, which looks exactly like "the game
+    /// audio never matched" in the log.
+    pub fn reference_source(&self) -> &'static str {
+        self.reference_source
+    }
+
     pub fn open_channel(root: &Path, language: &str, channel: Channel) -> Result<Self> {
         Self::open_with(root, language, channel, true)
     }
@@ -2487,8 +2510,10 @@ impl Radio {
         } else {
             None
         };
+        let reference_source = library.reference_source();
         Ok(Self {
             library,
+            reference_source,
             analyzer: Analyzer::new(),
             pending: None,
             locked: None,
@@ -6927,6 +6952,9 @@ impl Radio {
                 };
             }
         };
+        // 参考行取到了多少条：与 `ref_missing` 分开记，才能分辨「库里没有这
+        // 条录音的参考」和「库里根本没有参考行可用」。
+        self.diag.npc_reference_rows += rows.len() as u64;
         let Some((origin, count, end)) =
             crate::overlap::verify_rows(&self.analyzer, &rows, samples, center)
         else {
@@ -11846,7 +11874,7 @@ impl Stream {
                 // V6 G03：后台搜索侧的完整准入门与救援诊断（含排名/范围/拒绝样本），
                 // 与 owner 侧确认诊断分开输出。
                 text.push_str(&format!(
-                    " | search_npc gate nom {} rej_fresh {} rej_span {} rej_hashes {} rej_ends {} rej_cov {} rej_age {} rej_vol {} rej_votes {} rej_text {} rescue elig {} att {} miss_ref {} decoy {} align {} age {} view {} ok {} regular {} rank top1 {} top2 {} margin {} pos {:.3} endpoints {} scope {} hits {} ref_missing {}",
+                    " | search_npc gate nom {} rej_fresh {} rej_span {} rej_hashes {} rej_ends {} rej_cov {} rej_age {} rej_vol {} rej_votes {} rej_text {} rescue elig {} att {} miss_ref {} decoy {} align {} age {} view {} ok {} regular {} rank top1 {} top2 {} margin {} pos {:.3} endpoints {} scope {} hits {} ref_missing {} ref_rows {}",
                     delta.npc_nominated,
                     delta.npc_reject_fresh,
                     delta.npc_reject_span,
@@ -11873,7 +11901,8 @@ impl Stream {
                     delta.npc_distinct_endpoints,
                     delta.npc_scope_windows,
                     delta.npc_scope_hits,
-                    delta.npc_refbank_missing
+                    delta.npc_refbank_missing,
+                    delta.npc_reference_rows
                 ));
                 if let Some(sample) = &delta.npc_rescue_sample {
                     text.push_str(&format!(" | search_npc last rescue {sample}"));

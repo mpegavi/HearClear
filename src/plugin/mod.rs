@@ -437,8 +437,13 @@ impl ChannelWorker<'_> {
                 self.publish(ChannelStatus::Missing, "", "");
             } else {
                 match (|| {
-                    let mut stream = Radio::open_channel(&self.root, &self.language, self.channel)?
-                        .stream(audio::RATE)?;
+                    let radio = Radio::open_channel(&self.root, &self.language, self.channel)?;
+                    // Where the reference rows of a known recording come from.
+                    // The NPC admission path needs them for every candidate, so
+                    // `none` in the log means the pack cannot confirm a known
+                    // recording at all and every candidate is dropped.
+                    let reference_source = radio.reference_source();
+                    let mut stream = radio.stream(audio::RATE)?;
                     // The NPC mode and the completion startup switch are applied
                     // before the session header is taken: the header reports what
                     // the stream is actually running, so it must not be read
@@ -461,7 +466,7 @@ impl ChannelWorker<'_> {
                     record(
                         self.log,
                         &format!(
-                            "{} resource ready (language={}, version={})",
+                            "{} resource ready (language={}, version={}, references={})",
                             self.channel.id(),
                             self.language,
                             if loaded.is_empty() {
@@ -469,6 +474,7 @@ impl ChannelWorker<'_> {
                             } else {
                                 &loaded
                             },
+                            reference_source,
                         ),
                     );
                     let header = stream.session_header();
