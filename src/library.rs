@@ -45,6 +45,13 @@ pub struct Library {
     stream_stamp: Option<crate::stream_index::Stamp>,
     police_aliases: bool,
     preferred_subtitle: bool,
+    /// Unified police packs keep several source recordings of one cue as
+    /// separate `tracks` rows (`reference_sources`). Every variant votes for
+    /// its representative — the smallest `n` of its `canonical_source_id`
+    /// group — matching upstream `UnifiedCatalog.representative`/`_votes`.
+    variant_representative: HashMap<i64, i64>,
+    /// Variant groups (more than one member) keyed by their representative.
+    variant_groups: HashMap<i64, Vec<i64>>,
 }
 
 enum References {
@@ -379,6 +386,31 @@ impl Library {
         if tracks.is_empty() {
             return Err(format!("Empty GameSub {id} database").into());
         }
+        let mut variant_representative = HashMap::new();
+        let mut variant_groups = HashMap::new();
+        if police_aliases {
+            let mut groups: HashMap<String, Vec<i64>> = HashMap::new();
+            let mut rows =
+                database.prepare("SELECT n, canonical_source_id FROM reference_sources")?;
+            while rows.step()? {
+                let n = rows.integer(0);
+                let canonical = rows.text(1);
+                if tracks.contains_key(&n) && !canonical.is_empty() {
+                    groups.entry(canonical).or_default().push(n);
+                }
+            }
+            for members in groups.values_mut() {
+                members.sort_unstable();
+                members.dedup();
+                if members.len() > 1 {
+                    let representative = members[0];
+                    for &member in members.iter() {
+                        variant_representative.insert(member, representative);
+                    }
+                    variant_groups.insert(representative, members.clone());
+                }
+            }
+        }
         // Resolve the per-track posting trio: explicit manifest fields win,
         // otherwise derive the offsets/packed siblings from the legacy
         // `track_index` path. This decoupled reader works with either postings
@@ -503,6 +535,8 @@ impl Library {
             stream_stamp,
             police_aliases,
             preferred_subtitle,
+            variant_representative,
+            variant_groups,
         })
     }
 
@@ -643,7 +677,15 @@ impl Library {
                 }
                 Ok(())
             }
+        }?;
+        if !self.variant_representative.is_empty() {
+            for row in output.iter_mut() {
+                if let Some(&representative) = self.variant_representative.get(&row.0) {
+                    row.0 = representative;
+                }
+            }
         }
+        Ok(())
     }
 
     /// Only the postings that belong to `tracks` (sorted, deduplicated).
@@ -696,33 +738,34 @@ impl Library {
     /// text, missing text, or an empty cue list refuses the answer, and the
     /// first disagreement stops the scan before the rest are read.
     pub fn consensus(&self, ids: &[i64]) -> Result<Option<(i64, f64, Vec<Cue>)>> {
-        let text_key = |text: &str| -> String {
-            text.chars()
-                .filter(|character| character.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect()
-        };
+        if ids.is_empty() {
+            return Ok(None);
+        }
         let mut agreed: Option<(String, String)> = None;
-        let mut shortest: Option<(i64, f64, Vec<Cue>)> = None;
+        let mut ordered: Vec<(f64, i64, Vec<Cue>)> = Vec::with_capacity(ids.len());
         for id in ids {
             let Some(track) = self.tracks.get(id) else {
                 return Ok(None);
             };
             let cues = self.cues(*id)?;
-            let source: String = cues.iter().map(|cue| text_key(&cue.source)).collect();
-            let translation: String = cues.iter().map(|cue| text_key(&cue.translation)).collect();
+            let Some((source, translation)) = consensus_text(&cues) else {
+                return Ok(None);
+            };
             if !text_agrees(&mut agreed, &source, &translation) {
                 return Ok(None);
             }
-            // The shortest reading is the one the catalog would pick.
-            if shorter(
-                track.duration,
-                shortest.as_ref().map(|(_, duration, _)| *duration),
-            ) {
-                shortest = Some((*id, track.duration, cues));
-            }
+            ordered.push((track.duration, *id, cues));
         }
-        Ok(shortest)
+        // Upstream `Catalog.consensus` picks the median reading ordered by
+        // `(duration, audio_id)` rather than the shortest one.
+        ordered.sort_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        let index = ordered.len() / 2;
+        let (duration, id, cues) = ordered.swap_remove(index);
+        Ok(Some((id, duration, cues)))
     }
 
     pub fn cues(&self, track: i64) -> Result<Vec<Cue>> {
@@ -804,6 +847,26 @@ impl Library {
             Some(catalog) => catalog.acoustic_group(track),
             None => Vec::new(),
         }
+    }
+
+    /// The unified police pack's representative for a source recording: the
+    /// smallest `n` of its `canonical_source_id` group. Returns `track` when
+    /// the pack has no variant groups.
+    pub fn canonical_track(&self, track: i64) -> i64 {
+        self.variant_representative
+            .get(&track)
+            .copied()
+            .unwrap_or(track)
+    }
+
+    /// Every source recording of the same unified police cue, in ascending
+    /// `n` order, or empty when the cue has no variants.
+    pub fn unified_variants(&self, track: i64) -> Vec<i64> {
+        let canonical = self.canonical_track(track);
+        self.variant_groups
+            .get(&canonical)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn aliases(&self, audio_id: &str) -> Result<Vec<String>> {
@@ -903,6 +966,41 @@ fn podcast_metadata(info: &str) -> bool {
             .any(|row| row["category"] == "podcast")
 }
 
+/// Normalized text content of one reading.
+///
+/// Upstream `ConversationCatalog._content` refuses a clip with no cues or with
+/// any cue missing either the source or the translated text; otherwise both
+/// languages' full cue text must normalize to the same alphanumeric lowercase
+/// key across every candidate.
+fn consensus_text(cues: &[Cue]) -> Option<(String, String)> {
+    if cues.is_empty() {
+        return None;
+    }
+    if cues
+        .iter()
+        .any(|cue| cue.source.trim().is_empty() || cue.translation.trim().is_empty())
+    {
+        return None;
+    }
+    let text_key = |text: &str| -> String {
+        text.chars()
+            .filter(|character| character.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let source = cues
+        .iter()
+        .map(|cue| cue.source.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let translation = cues
+        .iter()
+        .map(|cue| cue.translation.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((text_key(&source), text_key(&translation)))
+}
+
 /// Whether this reading still agrees with the first one.
 ///
 /// An all-empty reading is not an answer, and any difference refuses it. The
@@ -922,14 +1020,9 @@ fn text_agrees(agreed: &mut Option<(String, String)>, source: &str, translation:
     }
 }
 
-/// A strictly shorter reading wins, so an equal one keeps the earlier track.
-fn shorter(duration: f64, current: Option<f64>) -> bool {
-    current.is_none_or(|shortest| duration < shortest)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{podcast_metadata, resource_present, shorter, text_agrees};
+    use super::{consensus_text, podcast_metadata, resource_present, text_agrees, Library};
     use crate::radio::Channel;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -972,6 +1065,25 @@ mod tests {
 
     #[test]
     fn a_reply_needs_one_agreed_nonempty_text() {
+        let cue = |source: &str, translation: &str| crate::radio::Cue {
+            start: 0.0,
+            end: 1.0,
+            source: source.into(),
+            translation: translation.into(),
+            speaker: String::new(),
+        };
+        assert_eq!(
+            consensus_text(&[cue("Hello, world!", "你好，世界！")]),
+            Some(("helloworld".into(), "你好世界".into()))
+        );
+        // Every cue must carry both languages and at least one cue must exist.
+        assert_eq!(consensus_text(&[]), None);
+        assert_eq!(consensus_text(&[cue("", "ok")]), None);
+        assert_eq!(consensus_text(&[cue("hello", " ")]), None);
+        assert_eq!(
+            consensus_text(&[cue("One", "一"), cue("two", "二")]),
+            Some(("onetwo".into(), "一二".into()))
+        );
         let mut agreed = None;
         assert!(text_agrees(&mut agreed, "好的", "ok"));
         assert!(text_agrees(&mut agreed, "好的", "ok"));
@@ -980,16 +1092,6 @@ mod tests {
         assert!(!text_agrees(&mut differing, "好的", "let's go"));
         let mut silent = None;
         assert!(!text_agrees(&mut silent, "", ""));
-        // Translation-only text still counts as agreement.
-        assert!(text_agrees(&mut silent, "", "ok"));
-    }
-
-    #[test]
-    fn the_shortest_reading_wins_and_a_tie_keeps_the_first() {
-        assert!(shorter(1.8, None));
-        assert!(shorter(1.8, Some(2.4)));
-        assert!(!shorter(2.4, Some(1.8)));
-        assert!(!shorter(1.8, Some(1.8)));
     }
 
     #[test]
@@ -1001,6 +1103,50 @@ mod tests {
             r#"{"title":"Podcast Hour","categories":["talk"]}"#
         ));
         assert!(!podcast_metadata(""));
+    }
+
+    #[test]
+    fn unified_pack_pools_variant_votes_onto_the_smallest_source_row() {
+        let dir = scratch("unified");
+        let config = crate::radio::EngineConfig::default();
+        let (_, recordings, _) = crate::builder::synthesize(3, 1.5, config.rate);
+        crate::builder::build_resource(&dir, Channel::Police, &config, &recordings).unwrap();
+        let db = crate::sqlite::Db::create(&dir.join("library.sqlite")).unwrap();
+        for sql in [
+            "CREATE TABLE reference_sources (n INTEGER PRIMARY KEY, canonical_source_id TEXT NOT NULL, source_asset_id TEXT NOT NULL)",
+            "INSERT INTO reference_sources VALUES (0,'cue-a','asset-0')",
+            "INSERT INTO reference_sources VALUES (1,'cue-a','asset-1')",
+            "INSERT INTO reference_sources VALUES (2,'cue-b','asset-2')",
+            "INSERT INTO meta (key,value) VALUES ('reference_identity','police-unified-source-variants-v1')",
+        ] {
+            db.prepare(sql).unwrap().step().unwrap();
+        }
+        drop(db);
+        let mut library = Library::open(&dir, "zh-Hans", Channel::Police).unwrap();
+        assert_eq!(library.canonical_track(0), 0);
+        assert_eq!(library.canonical_track(1), 0);
+        assert_eq!(library.canonical_track(2), 2);
+        assert_eq!(library.unified_variants(0), vec![0, 1]);
+        assert_eq!(library.unified_variants(1), vec![0, 1]);
+        assert!(library.unified_variants(2).is_empty());
+        // The public id on both variants is the shared canonical source id.
+        assert_eq!(library.tracks[&0].id, "cue-a");
+        assert_eq!(library.tracks[&1].id, "cue-a");
+        // Every posting on the variant row now votes for the representative.
+        let rows = library
+            .reference_rows(1, 0, i64::MAX)
+            .unwrap()
+            .expect("the variant has reference rows");
+        let hashes: std::collections::BTreeSet<u32> = rows.iter().map(|&(_, hash)| hash).collect();
+        let mut saw_representative = false;
+        let mut postings = Vec::new();
+        for hash in hashes {
+            library.postings(hash, &mut postings).unwrap();
+            assert!(postings.iter().all(|&(track, _)| track != 1));
+            saw_representative |= postings.iter().any(|&(track, _)| track == 0);
+        }
+        assert!(saw_representative);
+        let _ = fs::remove_dir_all(dir);
     }
 }
 

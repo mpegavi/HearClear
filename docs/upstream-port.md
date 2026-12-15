@@ -16,11 +16,11 @@
 | `fingerprint.py` | 377 | library.rs / sqlite.rs | 已 | 哈希、postings、(hash,track,frame) 持久化 |
 | `compact_postings.py` | 396 | compact.rs | 已 | packed32、cap、grouped_votes 的 ±1 邻域；`Compact::reference_rows` 按需转置某条录音的参考行（上游 `compact_postings.py:162-196`），紧凑包没有随库附带的逐录音索引时也能复核已知录音 |
 | `target_fingerprint.py` | 680 | fingerprint.rs / radio.rs | 已 | TargetExtractor 五种抽取、extra_phases、rescue 顺序、WaveformVerifier |
-| `stream_provider.py` | 168 | radio.rs 发现线程 | 部分 | 视图/会话/lag/serial 的消费口径已在；`StreamSession` 累积器按文档语义重建 |
+| `stream_provider.py` | 168 | radio.rs 发现线程 | 部分 | 视图/会话/lag/serial 消费口径与 `StreamSession` 累积器已在；警察流候选补上 lag 投影的 position/age/span 与 fresh_ends/fresh/span≥0.5/margin 资格门；仍为单 mid 视图会话（上游按实际信号不同的视图各建会话） |
 | `stream_native.py` | 224 | — | 不可抄 | 闭源 native 前端，索引格式故意不兼容 |
 | `native_compat.py` | 187 | — | 不可抄 | 同上 |
 | `unified_fingerprint.py` | 234 | — | 不可抄 | 同上 |
-| `unified_catalog.py` | 151 | library.rs | 等价 | 我们用 SQLite catalog |
+| `unified_catalog.py` | 151 | library.rs | 等价 | 我们用 SQLite catalog；统一变体按 canonical_source_id 并到最小代表行（`canonical_track`/`unified_variants`），投票/输出/复核池统一按代表行与全部变体展开 |
 | `npc_native.py` | 218 | library.rs | 等价 | 路人的整库查询在 Rust 里 |
 | `priority_verify.py` | 266 | radio.rs::nomination_votes / police_pass | 已 | 候选上限 3、票数门、fresh、position 门 |
 | `police_sequence.py` | 463 | police_sequence.rs | 已 | 因果假设、续跟、优先确认 |
@@ -36,15 +36,15 @@
 | `police_reset_audio.py` | 117 | police_reset.rs | 已 | 追捕结束音匹配滤波 |
 | `spectral_templates.py` | 245 | spectral.rs | 已 | 短提示频谱模板 |
 | `waveform_templates.py` | 155 | police_waveform.rs | 已 | DCT 波形模板 |
-| `conversation.py` | 331 | conversation_catalog.rs | 部分 | NPC 会话目录与 text_key |
-| `conversation_completion.py` | 397 | radio.rs npc_text_agrees / bridge | 部分 | 文字共识桥接 |
-| `broadcast_stream.py` | 311 | radio.rs both_halves_stand | 部分 | 半窗交叉验证与 lead |
+| `conversation.py` | 331 | conversation_catalog.rs | 部分 | 目录与 text_key、ConversationState 场景/声音约束/quiet/predict/used_bridge/serial、ScopedMatcher 的 quality/多视图投票/consensus 已移植；缺 NFKC、诊断 details 与独立 caption_deadline 租约 |
+| `conversation_completion.py` | 397 | radio.rs npc_text_agrees / bridge | 部分 | 文字共识桥接、多视图 ScopedMatcher 投票/质量门、场景候选与 predict（Scene→边界→RMS onset→单次 bridge）已移植；缺 `_verify_position` 在上下文路径的接入与逐任务诊断字段 |
+| `broadcast_stream.py` | 311 | radio.rs both_halves_stand | 部分 | 半窗交叉验证与 lead 票数/runner 裕量/fresh_ends/span/age 门、RMS 静音门、verify_landmarks 两阶段复核已移植；BroadcastFront 的逐视图独立 session 未移植 |
 | `overlap.py` | 62 | overlap.rs | 已 | 重叠验证 |
 | `media_balance.py` | 117 | media_balance.rs | 部分 | 左右证据 |
 | `music.py` | 95 | radio.rs song/lyrics | 部分 | 歌曲快照与展示键 |
-| `recognition_groups.py` | 130 | pcm_stream.rs / shared_hashes | 部分 | ContinuousPCM 已抄；SharedFrontend 对应我们的特征缓存 |
+| `recognition_groups.py` | 130 | pcm_stream.rs / shared_hashes | 部分 | ContinuousPCM 已抄；SharedFrontend 对应我们的特征缓存：单一 LRU(96) 跨 resample/hashes/extraction，Raw/adaptive 与 fast hashes 归一到 landmarks-fast 键，单飞计算与命中/未命中统计已移植；键不含采样率（我们的 Analyzer 无 rate 参数） |
 | `prepare_resources.py` | 253 | resource_prepare.rs | 已 | 展开/校验 |
-| `police_fingerprint.py` | 135 | resource_prepare.rs | 部分 | Opus 解码、312 样本跳过、准备侧重采样 |
+| `police_fingerprint.py` | 135 | resource_prepare.rs | 部分 | 准备侧重采样（Kaiser-5）已对齐；纯函数 `police_asset_ids` 命名规则（含同 bank 重号 `_sNNNNN` 后缀）已移植；Opus 解码需闭源 `提取单条原声.py`、libopus 与游戏资产，BLOCKED |
 | `police_landmark_fast.py` | 92 | fingerprint.rs | 已 | 三个热点循环的等价实现 |
 | `police_native_match.py` | 139 | — | 未抄 | 资源准备侧的语法展开 |
 | `resources.py` | 206 | library.rs / database_version.rs | 等价 | 版本化资源 |
@@ -372,3 +372,31 @@ Rust 侧 `src/police_status/scope.rs`：
 | 事实能否入库 | 中文模板决定 | `keys::has_renderable_payload` 结构化判定，中文投影只是缓存；投影为空时用结构化字段兜底，兜不出就整行不画 | 上游字段加一条就整条消失/重现，与本端无关（V4 §05.4 / E19） |
 | 搜寻独立性 | 「搜寻」命令与「跟丢」混写 | `search.ordered/requested` 写「失去目视 · 已下令搜寻」，只有 `active` 才写「正在搜寻」 | 下令不等于已经在找（V4 §06.5） |
 | 生命周期的目的地/外貌/载具 | 目的地 45 秒收起、外貌按分钟级老化、徒步与乘车两套判定 | 目的地 `fading(15,45,45)`、外貌 `known_after(5)`、载具统一 `aged(30,60)` | 方案 §05.3 表（D-01 / D-02 / D-04） |
+
+## 2026-12-15 · 上游匹配算法六项补强
+
+用户要求把前一轮列出的六项上游匹配改进全部落地。本轮不引入闭源 native 前端，
+只移植 Python 规则；每项都有单测钉住。
+
+| 项 | 上游依据 | 本仓库改动 | 测试 |
+|---|---|---|---|
+| 1. 警察流资格与 margin 门 | `stream_provider.py:126-158` | `radio.rs`：`Stream::push_views_layout` 的警频查询用 `(floor=6, limit=32, max_postings)` 并按转换器 lag 投影 `position/age/span`；`police_stream_eligible` 要求 `pos>=0`、`age<=fresh`、`fresh_ends>=2`、`support_span>=0.5`，多候选首位票数不足 runner-up 乘 `margin` 即放弃 | `v7_police_stream_hits_apply_eligibility_and_margin_gates` |
+| 2. 广播 lead 门与 landmarks 复核 | `broadcast_stream.py:26-66` | `radio.rs`：`broadcast_lead` 要求 `count >= max(min_votes, runner*margin)`、`fresh_ends>=2`、`support_span>=0.22`、`age<=fresh`；持续/提名/发现路径统一走它。Music/Radio 通知改用 RMS dB `>= silence_db`；新增 `Radio::verify_landmarks`（两相位 `[0,HOP/2]`、`shared_hashes`、postings 轨匹配 ±2 帧、端点须比上次更新、唯一哈希≥`min_votes`、近期端点≥2、span≥0.22、返回 age） | `v7_broadcast_lead_requires_margin_fresh_span_and_age`、`v7_verify_landmarks_requires_same_track_and_newer_endpoints` |
+| 3. 统一包变体感知投票 | `unified_catalog.py` / 统一源变体元数据 | `library.rs`：Police 库识别 `reference_identity == "police-unified-source-variants-v1"`，按 `reference_sources.canonical_source_id` 建代表行（组内最小成员）与 `variant_groups`；新增 `canonical_track`/`unified_variants`；`postings`、`probe_pass`、`Lookup` 输出都映射回代表行，定向跳过按 canonical 比较；`radio.rs` 波形复核池用 `unified_variants` 展开全部变体后用 `variant_of` 去重 | `unified_pack_pools_variant_votes_onto_the_smallest_source_row` |
+| 4. SharedFrontend 特征缓存对齐 | `recognition_groups.py:20-72` | `fingerprint.rs`：三套独立缓存改为统一 `SharedKey` LRU(96)（`Resample`/`Landmarks`/`Extraction`）+ 单飞计算（`pending` 集合 + 全局 Condvar + epoch；panic 的 owner 自动清理并唤醒等待者）；`Extraction::Raw` 与 `shared_hashes` 共用 `Landmarks` 槽（对应上游 `raw`/`adaptive` → `landmarks-fast`）；命中/未命中统计与 `forget_shared` 保留 | `raw_extraction_and_fast_hashes_share_one_cache_entry`、`one_lru_is_shared_across_resample_hashes_and_extraction`、`concurrent_requests_for_one_window_compute_once` |
+| 5. NPC 对话补全链 | `conversation.py`、`conversation_completion.py` | `conversation_catalog.rs`：`Placement`/`Scene`/`Anchor`/`ConversationState`，实现 observe 场景推进与声音角色过滤、choices/candidates、quiet、prediction_ids、used_bridge 单次与 new_play serial；catalog 校验 slots 连续号并建 clip/acoustic placements。`radio.rs`：`ScopedQuality`/`scoped_quality` 逐阈值移植；`ScopedOutcome`/`scoped_match_mono` 多视图分相位哈希、±1 票箱、fresh ends、1.6 裕量、consensus；`context_match` 处理多视图冲突；`bridge_begin` 按 `max(boundary, now-min(interval,window))` 定位窗口起点；`predict_bridge` 按 Scene→边界→RMS onset（0.02 s，`10^(silence_db/20)`）桥接且每场景只用一次；`observe_conversation` 记录候选供下一句消歧；锁定/低音量/全局静音路径接入 `quiet`/`predict_bridge`。`library.rs::consensus` 要求所有 cue 的 source/translation 非空且归一化文本一致，取按时长排序的中位轨 | `v7_scoped_quality_and_voting_follow_conversation_rules`、`v7_context_match_checks_views_and_returns_consensus_candidates`、`v7_predict_bridge_uses_scene_and_single_use_allowance`、`state_advances_scenes_and_filters_candidates_by_bound_voice`、`state_refuses_same_speaker_follow_ups_and_handles_quiet_and_new_plays`、`observing_possible_variants_uses_exact_clip_placements`、`a_reply_needs_one_agreed_nonempty_text` |
+| 6. 资源准备侧 | `police_fingerprint.py:26-49` | `resource_prepare.rs`：新增纯函数 `police_asset_ids(bank, stream_ids)`，按 `audio_{bank}_{id:08x}` 生成资源 id，同 bank 出现重号时追加 `_s{index:05}`；准备侧重采样此前已按 Kaiser-5 对齐 | `asset_ids_preserve_known_ids_and_disambiguate_within_bank_collisions` |
+
+### 如实保留的差异与阻塞
+
+- **stream_provider / broadcast_stream**：尚未按「实际信号不同的视图」各建独立 stream session，
+  当前仍是单 mid 会话 + lag 投影；上游多视图会在两个不同说话人同时出现时分别累积证据。
+- **统一包**：工作区没有真实 unified 资源包，只有合成 SQLite fixture 单测；真实包待实机/资源验证。
+- **特征缓存**：键不含采样率，因为我们的 `Analyzer::hashes` 没有 rate 参数；
+  `Resample` 是上游 `SharedFrontend` 没有的额外缓存种类（为核对 `ContinuousPCM` 接入前保留）。
+- **NPC 对话**：未做 NFKC 归一化（标准库能力所限，仅做 alnum + lowercase 归一）；
+  未移植 `ConversationEngine.details()` 诊断字段与独立 `caption_deadline` 租约（沿用现有锁定时钟 + bridge 时长）；
+  `conversation.py` 的 `_verify_position` 上下文路径未接入（startup 探测已有 `npc_startup_verify`）；
+  `conversation_catalog::replies` 旧辅助保留给测试，不参与识别主链。
+- **police_fingerprint Opus 解码**：`提取单条原声.py` 不在上游仓库/本工作区，缺 libopus 与游戏原始资产，
+  Opus 解码与资产提取 → **BLOCKED**；312 样本跳过口径随真实资产解码一起验证。

@@ -75,6 +75,31 @@ pub const POLICE_OPTIONAL: [&str; 7] = [
     "police/police-reset-audio.sqlite",
 ];
 
+/// Stable audio ids for one police bank's extracted streams.
+///
+/// Ports upstream `police_fingerprint.py::asset_ids`: keep the known
+/// `audio_{bank}_{stream:08x}` id, and disambiguate genuine within-bank stream
+/// hash collisions by appending the stream's position (`_s00017`). Only the
+/// colliding ids get a suffix, so existing known ids stay stable.
+pub fn police_asset_ids(bank: u32, stream_ids: &[u32]) -> Vec<String> {
+    let mut counts = std::collections::HashMap::<u32, usize>::new();
+    for &id in stream_ids {
+        *counts.entry(id).or_default() += 1;
+    }
+    stream_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let base = format!("audio_{bank}_{id:08x}");
+            if counts.get(id).copied().unwrap_or(0) > 1 {
+                format!("{base}_s{index:05}")
+            } else {
+                base
+            }
+        })
+        .collect()
+}
+
 const POSTINGS: [&str; 7] = [
     "track-postings.index.json",
     "track-postings.offsets.npy",
@@ -472,5 +497,18 @@ mod pack_layout_tests {
                 assert!(!filled.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn asset_ids_preserve_known_ids_and_disambiguate_within_bank_collisions() {
+        assert_eq!(
+            police_asset_ids(3, &[0x0a, 0x2f, 0x0a]),
+            vec![
+                "audio_3_0000000a_s00000".to_string(),
+                "audio_3_0000002f".to_string(),
+                "audio_3_0000000a_s00002".to_string(),
+            ]
+        );
+        assert_eq!(police_asset_ids(0, &[]), Vec::<String>::new());
     }
 }

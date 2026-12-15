@@ -3,25 +3,263 @@
 //! A topic is an ordered list of slots. Each slot names the contexts whose clips
 //! can fill it, so the clip after a known line is a small closed set. Only a
 //! reply the catalog names without ambiguity is ever proposed.
+//!
+//! The state machine below follows upstream `conversation_completion.py`'s
+//! `ConversationState`: observed matches advance scenes `(topic, position)` and
+//! keep speaker-voice constraints across slots; candidates cover the next three
+//! slots of every live scene; prediction only crosses to the immediate next slot
+//! when the role changes (same-speaker follow-ups are never guessed).
 
 use crate::{library::Track, Result};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Slot {
     pub role: String,
     pub contexts: Vec<String>,
 }
 
+/// One slot placement of a clip: `(topic, position, role, voice)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub topic: usize,
+    pub position: usize,
+    pub role: String,
+    pub voice: String,
+}
+
+/// Which topic slot a conversation is at, and the voices already bound to each
+/// role along the way. Equal placements merge their voice aliases rather than
+/// choosing one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Scene {
+    pub topic: usize,
+    pub position: usize,
+    pub voices: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Anchor {
+    pub audio_id: String,
+    pub origin: f64,
+    pub observed_at: f64,
+    pub duration: f64,
+}
+
+/// Per-channel conversation scene state (upstream `ConversationState`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConversationState {
+    pub scenes: Vec<Scene>,
+    pub used_bridge: bool,
+    pub suspended: bool,
+    pub serial: u64,
+    pub anchor: Option<Anchor>,
+}
+
+impl ConversationState {
+    const MEMORY: f64 = 12.0;
+    const MAX_CANDIDATES: usize = 256;
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn live(&self, now: f64) -> bool {
+        self.anchor
+            .as_ref()
+            .is_some_and(|anchor| (0.0..=Self::MEMORY).contains(&(now - anchor.observed_at)))
+    }
+
+    /// Record one accepted NPC match. `possible` is the clip set the scoped
+    /// matcher resolved (acoustic variants with equal text), in which case the
+    /// exact clips' placements are used instead of the whole acoustic group.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe(
+        &mut self,
+        catalog: &Catalog,
+        track: i64,
+        audio_id: &str,
+        origin: f64,
+        observed_at: f64,
+        duration: f64,
+        possible: Option<&[i64]>,
+        jump: f64,
+    ) {
+        let placements: Vec<Placement> = match possible {
+            Some(ids) if !ids.is_empty() => ids
+                .iter()
+                .flat_map(|id| catalog.clip_placements_for(*id).iter().cloned())
+                .collect(),
+            _ => catalog.placements_for(track).to_vec(),
+        };
+        let mut continuing: Vec<Scene> = Vec::new();
+        for scene in &self.scenes {
+            for placement in &placements {
+                if placement.topic != scene.topic || placement.position < scene.position {
+                    continue;
+                }
+                if let Some(allowed) = scene.voices.get(&placement.role) {
+                    if !allowed.is_empty() && !allowed.contains(&placement.voice) {
+                        continue;
+                    }
+                }
+                let mut voices = scene.voices.clone();
+                let mut bound = BTreeSet::new();
+                bound.insert(placement.voice.clone());
+                voices.insert(placement.role.clone(), bound);
+                continuing.push(Scene {
+                    topic: placement.topic,
+                    position: placement.position,
+                    voices,
+                });
+            }
+        }
+        if continuing.is_empty() {
+            for placement in &placements {
+                let mut voices = BTreeMap::new();
+                let mut bound = BTreeSet::new();
+                bound.insert(placement.voice.clone());
+                voices.insert(placement.role.clone(), bound);
+                continuing.push(Scene {
+                    topic: placement.topic,
+                    position: placement.position,
+                    voices,
+                });
+            }
+        }
+        let mut merged: BTreeMap<(usize, usize), Scene> = BTreeMap::new();
+        for scene in continuing {
+            let key = (scene.topic, scene.position);
+            if let Some(existing) = merged.get_mut(&key) {
+                for (role, voices) in scene.voices {
+                    existing.voices.entry(role).or_default().extend(voices);
+                }
+            } else {
+                merged.insert(key, scene);
+            }
+        }
+        self.scenes = if merged.len() <= 64 {
+            merged.into_values().collect()
+        } else {
+            Vec::new()
+        };
+        let new_play = match &self.anchor {
+            None => true,
+            Some(old) => old.audio_id != audio_id || (origin - old.origin).abs() > jump,
+        };
+        if new_play {
+            self.used_bridge = false;
+            self.serial = self.serial.wrapping_add(1);
+        }
+        self.anchor = Some(Anchor {
+            audio_id: audio_id.to_string(),
+            origin,
+            observed_at,
+            duration,
+        });
+        self.suspended = false;
+    }
+
+    /// Clips that can fill `position` of `scene`, filtered by the voices bound
+    /// to that slot's role.
+    pub(crate) fn choices(
+        &self,
+        catalog: &Catalog,
+        scene: &Scene,
+        position: usize,
+    ) -> BTreeSet<i64> {
+        let mut result = BTreeSet::new();
+        let Some(slots) = catalog.topics.get(scene.topic) else {
+            return result;
+        };
+        let Some(slot) = slots.get(position) else {
+            return result;
+        };
+        let allowed = scene.voices.get(&slot.role);
+        for context in &slot.contexts {
+            for &track in catalog.contexts.get(context).into_iter().flatten() {
+                if let Some(allowed) = allowed {
+                    if !allowed.is_empty()
+                        && !allowed.contains(catalog.voice_of(track).unwrap_or(""))
+                    {
+                        continue;
+                    }
+                }
+                result.insert(track);
+            }
+        }
+        result
+    }
+
+    /// Every clip that can fill the next three slots of any live scene.
+    pub(crate) fn candidates(&self, catalog: &Catalog, now: f64) -> BTreeSet<i64> {
+        if !self.live(now) {
+            return BTreeSet::new();
+        }
+        let mut result = BTreeSet::new();
+        for scene in &self.scenes {
+            for index in scene.position..scene.position + 3 {
+                result.extend(self.choices(catalog, scene, index));
+            }
+        }
+        if result.len() <= Self::MAX_CANDIDATES {
+            result
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    pub(crate) fn quiet(&mut self, now: f64) {
+        if let Some(anchor) = &self.anchor {
+            let expected_end = anchor.origin + anchor.duration;
+            if now < expected_end - 0.15 {
+                self.suspended = true;
+            }
+        }
+    }
+
+    /// Candidate clip set for a catalog prediction, or `None` when any scene
+    /// has no next slot, the next slot repeats the speaker's role, or the
+    /// union exceeds 256 clips.
+    pub(crate) fn prediction_ids(&self, catalog: &Catalog) -> Option<BTreeSet<i64>> {
+        if self.scenes.is_empty() {
+            return None;
+        }
+        let mut ids = BTreeSet::new();
+        for scene in &self.scenes {
+            let slots = catalog.topics.get(scene.topic)?;
+            let index = scene.position + 1;
+            if index >= slots.len() {
+                return None;
+            }
+            if slots[index].role == slots.get(scene.position)?.role {
+                return None;
+            }
+            let choices = self.choices(catalog, scene, index);
+            if choices.is_empty() {
+                return None;
+            }
+            ids.extend(choices);
+        }
+        (ids.len() <= Self::MAX_CANDIDATES).then_some(ids)
+    }
+}
+
 pub(crate) struct Catalog {
     topics: Vec<Vec<Slot>>,
-    /// Track to every `(topic, slot)` placement it can fill.
-    placements: HashMap<i64, Vec<(usize, usize)>>,
+    /// Context name to the tracks whose clip is in that context.
     contexts: HashMap<String, Vec<i64>>,
     /// Track to the voice the catalog binds to it.
     voices: HashMap<i64, String>,
     /// Track to the acoustic source it aliases, when they differ.
     acoustic: HashMap<i64, i64>,
+    /// Exact clip placements (upstream `clip_placements`), used when the
+    /// scoped matcher resolved a set of text-identical acoustic variants.
+    clip_placements: HashMap<i64, Vec<Placement>>,
+    /// Placements keyed by acoustic source (upstream `placements`), used for a
+    /// single observed acoustic match.
+    placements: HashMap<i64, Vec<Placement>>,
 }
 
 impl Catalog {
@@ -63,7 +301,7 @@ impl Catalog {
             members.dedup();
         }
         let mut topics = Vec::new();
-        let mut placements = HashMap::<i64, Vec<(usize, usize)>>::new();
+        let mut clip_placements = HashMap::<i64, Vec<Placement>>::new();
         for (topic, row) in document["topics"]
             .as_array()
             .ok_or("NPC catalog has no topics")?
@@ -85,22 +323,63 @@ impl Catalog {
                         .collect(),
                 })
                 .collect();
+            if let Some(array) = row["slots"].as_array() {
+                for (index, slot) in array.iter().enumerate() {
+                    if slot["number"].as_i64() != Some((index + 1) as i64) {
+                        return Err("Conversation slots must be consecutive".into());
+                    }
+                }
+            }
             for (index, slot) in slots.iter().enumerate() {
                 for context in &slot.contexts {
-                    for track in contexts.get(context).into_iter().flatten() {
-                        placements.entry(*track).or_default().push((topic, index));
+                    for &track in contexts.get(context).into_iter().flatten() {
+                        let voice = voices.get(&track).cloned().unwrap_or_default();
+                        clip_placements.entry(track).or_default().push(Placement {
+                            topic,
+                            position: index,
+                            role: slot.role.clone(),
+                            voice,
+                        });
                     }
                 }
             }
             topics.push(slots);
         }
+        let mut placements = HashMap::<i64, Vec<Placement>>::new();
+        for (&track, list) in &clip_placements {
+            let source = acoustic.get(&track).copied().unwrap_or(track);
+            placements
+                .entry(source)
+                .or_default()
+                .extend(list.iter().cloned());
+        }
         Ok(Self {
             topics,
-            placements,
             contexts,
             voices,
             acoustic,
+            clip_placements,
+            placements,
         })
+    }
+
+    pub(crate) fn clip_placements_for(&self, track: i64) -> &[Placement] {
+        self.clip_placements
+            .get(&track)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn placements_for(&self, track: i64) -> &[Placement] {
+        let source = self.acoustic(track);
+        self.placements
+            .get(&source)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn voice_of(&self, track: i64) -> Option<&str> {
+        self.voices.get(&track).map(String::as_str)
     }
 
     /// Tracks that can say the next slot after `track`.
@@ -128,24 +407,24 @@ impl Catalog {
         group
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn replies(&self, track: i64) -> Option<Vec<i64>> {
-        let placements = self.placements.get(&track)?;
+        let placements = self.placements_for(track);
+        if placements.is_empty() {
+            return None;
+        }
         let mut chosen: Option<Vec<i64>> = None;
-        for (topic, index) in placements {
-            let slots = self.topics.get(*topic)?;
-            let here = slots.get(*index)?;
-            let there = slots.get(index + 1)?;
+        for placement in placements {
+            let slots = self.topics.get(placement.topic)?;
+            let here = slots.get(placement.position)?;
+            let there = slots.get(placement.position + 1)?;
             // A same-speaker follow-up is not a reply.
             if there.role == here.role {
                 return None;
             }
-            let voice = self.voices.get(&track);
             let mut ids = Vec::new();
             for context in &there.contexts {
                 for candidate in self.contexts.get(context).into_iter().flatten() {
-                    if voice.is_some_and(|voice| self.voices.get(candidate) == Some(voice)) {
-                        continue;
-                    }
                     ids.push(*candidate);
                 }
             }
@@ -293,5 +572,126 @@ mod tests {
         assert_eq!(catalog.acoustic_group(0), vec![0, 1]);
         assert_eq!(catalog.acoustic_group(1), vec![0, 1]);
         assert_eq!(catalog.acoustic_group(2), vec![2]);
+    }
+
+    fn dialogue_catalog() -> Catalog {
+        load(
+            json!({
+                "version": 1,
+                "clips": clips(&[
+                    ("setup", "greet", "ann"),
+                    ("reply", "answer", "bob"),
+                    ("greet-ann", "greet2", "ann"),
+                    ("greet-bob", "greet2", "bob"),
+                    ("answer-bob", "answer2", "bob"),
+                    ("answer-carol", "answer2", "carol")
+                ]),
+                "topics": [{"id": "chat", "slots": [
+                    {"number": 1, "role": "greeter", "contexts": ["greet"]},
+                    {"number": 2, "role": "responder", "contexts": ["answer"]},
+                    {"number": 3, "role": "greeter", "contexts": ["greet2"]},
+                    {"number": 4, "role": "responder", "contexts": ["answer2"]}
+                ]}]
+            }),
+            &[
+                "setup",
+                "reply",
+                "greet-ann",
+                "greet-bob",
+                "answer-bob",
+                "answer-carol",
+            ],
+        )
+    }
+
+    #[test]
+    fn state_advances_scenes_and_filters_candidates_by_bound_voice() {
+        let catalog = dialogue_catalog();
+        let mut state = ConversationState::default();
+        assert!(state.candidates(&catalog, 1.0).is_empty());
+        state.observe(&catalog, 0, "setup", 10.0, 12.0, 2.0, None, 0.25);
+        assert!(state.live(12.0));
+        assert_eq!(state.serial, 1);
+        assert_eq!(state.candidates(&catalog, 12.5), BTreeSet::from([0, 1, 2]));
+        // Greeter ann speaks, so the next greeter line is filtered to ann.
+        assert_eq!(state.prediction_ids(&catalog), Some(BTreeSet::from([1])));
+        state.observe(&catalog, 1, "reply", 13.0, 15.0, 2.0, None, 0.25);
+        assert_eq!(state.serial, 2);
+        assert_eq!(state.scenes.len(), 1);
+        assert_eq!(state.scenes[0].position, 1);
+        assert_eq!(state.prediction_ids(&catalog), Some(BTreeSet::from([2])));
+        // The responder's voice (bob) is now bound too.
+        state.observe(&catalog, 2, "greet-ann", 15.5, 17.0, 1.5, None, 0.25);
+        assert_eq!(state.scenes[0].position, 2);
+        assert_eq!(state.prediction_ids(&catalog), Some(BTreeSet::from([4])));
+        // Memory bound: 12 s after the latest observation the anchor is stale.
+        assert!(!state.live(29.1));
+        assert!(state.candidates(&catalog, 29.1).is_empty());
+        assert_eq!(state.prediction_ids(&catalog).map(|ids| ids.len()), Some(1));
+    }
+
+    #[test]
+    fn state_refuses_same_speaker_follow_ups_and_handles_quiet_and_new_plays() {
+        let catalog = dialogue_catalog();
+        let mut state = ConversationState::default();
+        state.observe(&catalog, 0, "setup", 10.0, 12.0, 3.0, None, 0.25);
+        // Mid-line silence suspends prediction; silence after the line does not.
+        state.quiet(13.0);
+        assert!(!state.suspended);
+        state.quiet(12.5);
+        assert!(state.suspended);
+        // Refreshing the same play keeps the single bridge allowance.
+        state.used_bridge = true;
+        state.observe(&catalog, 0, "setup", 10.0, 13.0, 3.0, None, 0.25);
+        assert!(!state.suspended);
+        assert!(state.used_bridge);
+        assert_eq!(state.serial, 1);
+        // A new origin (beyond jump) is a new play and earns a new bridge.
+        state.observe(&catalog, 0, "setup", 10.5, 14.0, 3.0, None, 0.25);
+        assert!(!state.used_bridge);
+        assert_eq!(state.serial, 2);
+
+        let monologue = load(
+            json!({
+                "version": 1,
+                "clips": clips(&[("one", "setup", "ann"), ("two", "same", "ann")]),
+                "topics": [{"id": "mono", "slots": [
+                    {"number": 1, "role": "speaker", "contexts": ["setup"]},
+                    {"number": 2, "role": "speaker", "contexts": ["same"]}
+                ]}]
+            }),
+            &["one", "two"],
+        );
+        let mut state = ConversationState::default();
+        state.observe(&monologue, 0, "one", 1.0, 2.0, 1.0, None, 0.25);
+        assert_eq!(state.prediction_ids(&monologue), None);
+    }
+
+    #[test]
+    fn observing_possible_variants_uses_exact_clip_placements() {
+        let catalog = load(
+            json!({
+                "version": 1,
+                "clips": {
+                    "base": {"acoustic_id": "base", "context": "greet", "voice": "ann"},
+                    "variant": {"acoustic_id": "base", "context": "answer", "voice": "bob"},
+                    "next": {"acoustic_id": "next", "context": "close", "voice": "ann"}
+                },
+                "topics": [{"id": "chat", "slots": [
+                    {"number": 1, "role": "greeter", "contexts": ["greet"]},
+                    {"number": 2, "role": "responder", "contexts": ["answer"]},
+                    {"number": 3, "role": "closer", "contexts": ["close"]},
+                    {"number": 4, "role": "listener", "contexts": ["close"]}
+                ]}]
+            }),
+            &["base", "variant", "next"],
+        );
+        let mut state = ConversationState::default();
+        // The scoped matcher resolved the variant clip, so only its placement
+        // (slot 2) advances the scene.
+        state.observe(&catalog, 1, "variant", 1.0, 2.0, 1.0, Some(&[1]), 0.25);
+        assert_eq!(state.scenes.len(), 1);
+        assert_eq!(state.scenes[0].position, 1);
+        assert_eq!(state.prediction_ids(&catalog), Some(BTreeSet::from([2])));
     }
 }

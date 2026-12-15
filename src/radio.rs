@@ -1,6 +1,7 @@
 #[cfg(test)]
 pub use crate::police_status::Card as PoliceCard;
 use crate::{
+    conversation_catalog::ConversationState,
     discovery_scheduler::{
         CandidateProposal, Clock, ExtractionKind, KindReport, RescueStage, Scheduler,
         SchedulerConfig, SearchKind, SearchResult, SearchTask, SkipReason, StageOutcome,
@@ -394,10 +395,10 @@ pub struct Radio {
     job_scope: Option<Arc<HashSet<i64>>>,
     /// One short reply predicted from the conversation catalog after a known line.
     bridge: Option<Bridge>,
-    /// The current lock has already used its single catalog bridge.
-    bridged: bool,
-    /// Cached catalog answer for one track. A refusal is cached too.
-    bridge_plan: Option<(i64, Option<Plan>)>,
+    /// Conversation scene state (upstream `ConversationState`): topics/positions
+    /// observed in this run, voice constraints, the single bridge allowance, and
+    /// the quiet-time suspend flag.
+    conversation: ConversationState,
     /// A different recording that also scored well in the latest search.
     runner_up: Option<Match>,
     /// 最近一遍查询里最佳候选命中的不同哈希条数。
@@ -520,13 +521,6 @@ impl Bridge {
     }
 }
 
-/// What the catalog says follows one line, before any sound is heard.
-struct Plan {
-    audio_id: String,
-    cues: Arc<[Cue]>,
-    duration: f64,
-}
-
 /// 一个验证结果是否构成主候选的**另一个**解释。
 ///
 /// 同一条录音、几乎同一个位置，说明两个候选其实认的是同一处，
@@ -602,17 +596,106 @@ fn onset_at(samples: &[f32], begin: usize, step: usize, silence: f32) -> Option<
         .map(|index| begin + index * step)
 }
 
-/// First sample of a catalog reply inside this window.
+/// Scoped conversation-match quality (upstream `ScopedMatcher.quality`).
 ///
-/// The known line must end inside the window. A boundary before the window
-/// opened means the reply may already be playing, so any onset belongs to a
-/// previous line and no bridge is allowed for that gap.
-fn bridge_begin(boundary: f64, time: f64, window: f64, rate: f64) -> Option<usize> {
-    let start = boundary - (time - window);
-    if !start.is_finite() || !(0.0..window).contains(&start) {
+/// Acoustic admission rules, not a probability of correctness: the last 0.6 s
+/// of the window must carry enough distinct hashes, distinct endpoints, pair
+/// coverage, span, and freshness for the candidate to count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScopedQuality {
+    accepted: bool,
+    strong: bool,
+    hashes: usize,
+    ends: usize,
+    coverage: f64,
+    span: f64,
+    age: f64,
+}
+
+fn scoped_quality(
+    query: &HashMap<u32, BTreeSet<i32>>,
+    hits: &[(u32, i32)],
+    duration: f64,
+    frame: f64,
+) -> ScopedQuality {
+    let cutoff = duration - 0.6;
+    let endpoint_seconds = |hash: u32, offset: i32| f64::from(offset + (hash & 63) as i32) * frame;
+    let recent: BTreeSet<(u32, i32)> = hits
+        .iter()
+        .copied()
+        .filter(|&(hash, offset)| endpoint_seconds(hash, offset) >= cutoff)
+        .collect();
+    let total = query
+        .iter()
+        .flat_map(|(&hash, offsets)| {
+            offsets
+                .iter()
+                .filter(move |&&offset| endpoint_seconds(hash, offset) >= cutoff)
+                .map(move |&offset| (hash, offset))
+        })
+        .collect::<BTreeSet<_>>();
+    let ends: BTreeSet<i64> = recent
+        .iter()
+        .map(|&(hash, offset)| i64::from(offset) + i64::from(hash & 63))
+        .collect();
+    let hashes: BTreeSet<u32> = recent.iter().map(|&(hash, _)| hash).collect();
+    let coverage = recent.len() as f64 / total.len().max(1) as f64;
+    let seconds: Vec<f64> = ends.iter().map(|&end| end as f64 * frame).collect();
+    let span = seconds.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - seconds.iter().copied().fold(f64::INFINITY, f64::min);
+    let span = if ends.is_empty() { 0.0 } else { span.max(0.0) };
+    let latest = seconds.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let age = if ends.is_empty() {
+        duration
+    } else {
+        (duration - latest).max(0.0)
+    };
+    let accepted =
+        hashes.len() >= 6 && ends.len() >= 3 && coverage >= 0.10 && span >= 0.12 && age <= 0.20;
+    let strong = accepted && hashes.len() >= 10 && coverage >= 0.12 && span >= 0.25;
+    ScopedQuality {
+        accepted,
+        strong,
+        hashes: hashes.len(),
+        ends: ends.len(),
+        coverage,
+        span,
+        age,
+    }
+}
+
+/// One view's scoped conversation match (upstream `ScopedMatcher._match_mono`).
+struct ScopedOutcome {
+    matched: Match,
+    confidence: f64,
+    votes: usize,
+    possible: Vec<i64>,
+}
+
+/// First sample where a catalog reply's onset may be looked for.
+///
+/// Upstream `ConversationState.predict` only looks at observed activity since
+/// `max(boundary, now - min(interval, window))`, never at the offline 0.3 s
+/// splice. The result is relative to the window (`0..=len`).
+fn bridge_begin(boundary: f64, time: f64, window: f64, interval: f64, rate: f64) -> Option<usize> {
+    if !boundary.is_finite()
+        || !time.is_finite()
+        || !window.is_finite()
+        || !interval.is_finite()
+        || !rate.is_finite()
+        || window <= 0.0
+        || rate <= 0.0
+    {
         return None;
     }
-    Some((start * rate).round() as usize)
+    let recent_start = boundary.max(time - interval.min(window));
+    let start = recent_start - (time - window);
+    if !start.is_finite() || start < 0.0 || start >= window {
+        return None;
+    }
+    let begin = (start * rate).round() as usize;
+    let limit = (window * rate).round() as usize;
+    (begin <= limit).then_some(begin)
 }
 
 /// Startup wait before the first music query.
@@ -2411,6 +2494,9 @@ const VARIANT_POSITION_TOLERANCE: f64 = 0.16;
 /// 独立源计、不按变体计」）。没有目录/没有变体时退化为它自己。
 fn variant_of(library: &crate::library::Library, track: i64) -> i64 {
     let mut group = library.acoustic_group(track);
+    if group.is_empty() {
+        return library.canonical_track(track);
+    }
     group.sort_unstable();
     group.into_iter().next().unwrap_or(track)
 }
@@ -2432,13 +2518,19 @@ impl crate::stream_session::Lookup for Radio {
             }
             None => false,
         };
+        if !found {
+            // 查不到（或这条哈希的 postings 超过上限被整条丢掉）就当没有证据：
+            // 会话不该因为一个坏哈希停摆。
+            let _ = self.library.postings(hash, output);
+        }
+        // 同一警情源的不同变体合并到代表 id 投票（上游 unified `_votes`）；
+        // 非 unified 包里这张表为空，是空操作。
+        for row in output.iter_mut() {
+            row.0 = self.library.canonical_track(row.0);
+        }
         if found {
             self.session_rows += output.len() as u64;
-            return;
         }
-        // 查不到（或这条哈希的 postings 超过上限被整条丢掉）就当没有证据：
-        // 会话不该因为一个坏哈希停摆。
-        let _ = self.library.postings(hash, output);
     }
 }
 
@@ -2621,8 +2713,7 @@ impl Radio {
             scene: None,
             job_scope: None,
             bridge: None,
-            bridged: false,
-            bridge_plan: None,
+            conversation: ConversationState::default(),
             runner_up: None,
             last_votes: 0,
             last_runner_up_votes: 0,
@@ -2707,174 +2798,305 @@ impl Radio {
         Ok(stream)
     }
 
-    fn catalog_reply(&self, track: i64) -> Result<Option<Plan>> {
-        let Some(catalog) = self.library.conversation.as_ref() else {
-            return Ok(None);
-        };
-        let Some(ids) = catalog.replies(track) else {
-            return Ok(None);
-        };
-        if ids.len() > 256 {
-            return Ok(None);
-        }
-        // 上游 `conversation_completion.py:118`：候选里只要有一条超过 4 秒，就
-        // 不当成桥接短句——选中的那条太长会在屏上无音久留。
-        if ids
-            .iter()
-            .filter_map(|id| self.library.tracks.get(id))
-            .any(|track| track.duration > 4.0)
-        {
-            return Ok(None);
-        }
-        let acoustic: Vec<i64> = ids.iter().map(|id| catalog.acoustic(*id)).collect();
-        let Some((picked, duration, cues)) = self.library.consensus(&acoustic)? else {
-            return Ok(None);
-        };
-        // Only a bounded short reply. A long predicted line would sit on screen
-        // with no sound to justify it.
-        if duration >= 4.0 {
-            return Ok(None);
-        }
-        Ok(Some(Plan {
-            audio_id: self.library.tracks[&picked].id.clone(),
-            cues: cues.into(),
-            duration,
-        }))
-    }
-
-    /// Verify a catalog reply against the audio instead of guessing it.
+    /// Script-constrained context match over the live conversation scenes.
     ///
-    /// Upstream `conversation_completion.py:325-341` keeps a context candidate set
-    /// for the next slots and, when the sentence actually sounds, runs a *scoped*
-    /// match over just those clips (`supported = self.scoped.match(...)`, mode
-    /// `context`). HearClear used to only predict the reply from catalog text.
-    /// Here the same audio the bridge gate looks at is verified against the few
-    /// catalog-named replies; exactly one clear hit is a real match, so a noisy
-    /// line the full search misses can still be completed, with no guessing.
-    fn context_match(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+    /// Upstream `ScopedMatcher.match`: every distinct view is matched against
+    /// `state.candidates(end)` — the next three slots of each live scene,
+    /// voice-filtered — by scoped voting on the two half-hop query phases. Two
+    /// views that disagree beyond `track_error` (or point at clips whose texts
+    /// have no consensus) cancel the window; otherwise the strongest view wins.
+    fn context_match(
+        &mut self,
+        samples: &[f32],
+        views: &[&[f32]],
+        rate: u32,
+        chosen_view: usize,
+        time: f64,
+    ) -> Result<Option<(Match, Vec<i64>)>> {
         if self.channel != Channel::Npc {
             return Ok(None);
         }
-        // The reply starts where the known line ended; the candidate list is the
-        // catalog's reply set, keyed to one clip per acoustic source.
-        let Some((boundary, replies)) = ({
-            let Some(locked) = self.locked else {
-                return Ok(None);
-            };
+        let (logical, ns) = {
             let Some(catalog) = self.library.conversation.as_ref() else {
                 return Ok(None);
             };
-            let Some(named) = catalog.replies(locked.track) else {
+            let candidates = self.conversation.candidates(catalog, time);
+            if candidates.is_empty() {
                 return Ok(None);
-            };
-            let Some(locked_track) = self.library.tracks.get(&locked.track) else {
-                return Ok(None);
-            };
-            let boundary = locked.observed_at - locked.position + locked_track.duration;
-            let mut seen = std::collections::HashSet::new();
-            let replies: Vec<i64> = named
-                .into_iter()
-                .filter(|reply| self.library.tracks.contains_key(reply))
-                .filter(|reply| seen.insert(catalog.acoustic(*reply)))
-                .collect();
-            Some((boundary, replies))
-        }) else {
-            return Ok(None);
+            }
+            let mut logical: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+            for id in candidates {
+                logical.entry(catalog.acoustic(id)).or_default().push(id);
+            }
+            let ns: Vec<i64> = logical.keys().copied().collect();
+            (logical, ns)
         };
         let config = self.library.config.clone();
-        let rate = f64::from(config.rate);
-        let duration = samples.len() as f64 / rate;
-        let elapsed = time - boundary;
-        // Only just after the boundary: later, the normal search owns the reply.
-        if !(0.0..=1.0).contains(&elapsed) {
-            return Ok(None);
-        }
-        let frame = HOP as f64 / rate;
-        let center = ((elapsed - duration) / frame).round() as i32;
-        let frames = 1 + samples.len() as i32 / HOP as i32;
-        if frames <= 3 {
-            return Ok(None);
-        }
-        let mut hits = Vec::new();
-        for reply in replies {
-            let Some(rows) = self.library.reference_rows(
-                reply,
-                i64::from(center + 1),
-                i64::from(center + frames - 3),
-            )?
-            else {
+        let mut found: Vec<(usize, ScopedOutcome)> = Vec::new();
+        let mut seen_raw: Vec<&[f32]> = Vec::new();
+        let view_count = views.len().max(1);
+        for index in 0..view_count {
+            let raw = views.get(index).copied().unwrap_or(samples);
+            if seen_raw.iter().any(|other| *other == raw) {
                 continue;
-            };
-            let Some((origin, count, end)) =
-                crate::overlap::verify_rows(&self.analyzer, &rows, samples, center)
-            else {
-                continue;
-            };
-            let age = (duration - f64::from(end) * frame).max(0.0);
-            if age <= 0.30_f64.min(config.fresh) && count >= NPC_MIN_VOTES {
-                hits.push((reply, f64::from(origin) * frame + duration));
+            }
+            seen_raw.push(raw);
+            let converted = (index != chosen_view || views.is_empty())
+                .then(|| shared_resample(raw, rate, config.rate));
+            let view_samples: &[f32] = converted.as_deref().unwrap_or(samples);
+            if let Some(outcome) = self.scoped_match_mono(view_samples, time, &logical, &ns)? {
+                found.push((index, outcome));
             }
         }
-        // Exactly one reply must explain the sound; two means it is unclear.
-        let [(track, observed)] = hits[..] else {
+        let Some((_, first)) = found.first() else {
             return Ok(None);
         };
-        let track_duration = self
-            .library
-            .tracks
-            .get(&track)
-            .map(|track| track.duration)
-            .unwrap_or(0.0);
-        if !(0.0..=track_duration).contains(&observed) || !self.npc_text_agrees(track)? {
+        let first_track = first.matched.track;
+        let first_position = first.matched.position;
+        for (_, other) in found.iter().skip(1) {
+            let different = other.matched.track != first_track;
+            let conflict = (other.matched.position - first_position).abs()
+                > self.library.config.track_error
+                || (different
+                    && self
+                        .library
+                        .consensus(&[first_track, other.matched.track])?
+                        .is_none());
+            if conflict {
+                return Ok(None);
+            }
+        }
+        let chosen = found
+            .into_iter()
+            .max_by(|left, right| {
+                left.1
+                    .confidence
+                    .total_cmp(&right.1.confidence)
+                    .then_with(|| left.1.votes.cmp(&right.1.votes))
+            })
+            .expect("found is non-empty");
+        Ok(Some((chosen.1.matched, chosen.1.possible)))
+    }
+
+    /// Scoped voting for one view (upstream `ScopedMatcher._match_mono`).
+    fn scoped_match_mono(
+        &mut self,
+        samples: &[f32],
+        time: f64,
+        logical: &BTreeMap<i64, Vec<i64>>,
+        ns: &[i64],
+    ) -> Result<Option<ScopedOutcome>> {
+        let config = self.library.config.clone();
+        let rate = f64::from(config.rate);
+        let frame = HOP as f64 / rate;
+        let duration = samples.len() as f64 / rate;
+        let mut query = HashMap::<u32, BTreeSet<i32>>::new();
+        for shift in [0usize, HOP / 2] {
+            if shift >= samples.len() {
+                continue;
+            }
+            for (offset, hash) in shared_hashes(&samples[shift..], config.density)
+                .iter()
+                .copied()
+            {
+                query.entry(hash).or_default().insert(offset);
+            }
+        }
+        if query.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Match {
-            track,
-            position: observed,
-            observed_at: time,
-            waveform: false,
-            alternate: false,
-            continuation: false,
+        let mut votes = HashMap::<(i64, i64), Vec<(u32, i32)>>::new();
+        let mut rows = Vec::new();
+        for (&hash, times) in &query {
+            self.library.postings_scoped(hash, ns, &mut rows)?;
+            for &(track, reference) in &rows {
+                for &offset in times {
+                    votes
+                        .entry((track, reference - i64::from(offset)))
+                        .or_default()
+                        .push((hash, offset));
+                }
+            }
+        }
+        let mut bins = BTreeSet::<(i64, i64)>::new();
+        for &(track, shift) in votes.keys() {
+            for delta in -1..=1 {
+                bins.insert((track, shift + delta));
+            }
+        }
+        let mut ranked: Vec<(usize, i64, i64, f64, f64)> = Vec::new();
+        for (track, shift) in bins {
+            let mut hits: Vec<(u32, i32)> = Vec::new();
+            for delta in -1..=1 {
+                if let Some(list) = votes.get(&(track, shift + delta)) {
+                    hits.extend(list.iter().copied());
+                }
+            }
+            let count = hits
+                .iter()
+                .map(|&(hash, _)| hash)
+                .collect::<HashSet<_>>()
+                .len();
+            if count < 4 {
+                continue;
+            }
+            let first = hits.iter().map(|&(_, offset)| offset).min();
+            let last = hits.iter().map(|&(_, offset)| offset).max();
+            let (Some(first), Some(last)) = (first, last) else {
+                continue;
+            };
+            if f64::from(last - first) * frame < 0.10 {
+                continue;
+            }
+            let fresh_cutoff = duration - 0.30_f64.min(config.fresh);
+            let ends: HashSet<i64> = hits
+                .iter()
+                .filter_map(|&(hash, offset)| {
+                    let end = i64::from(offset) + i64::from(hash & 63);
+                    (end as f64 * frame >= fresh_cutoff).then_some(end)
+                })
+                .collect();
+            if ends.len() < 2 {
+                continue;
+            }
+            let position = shift as f64 * frame + duration;
+            let Some(info) = self.library.tracks.get(&track) else {
+                continue;
+            };
+            if !(0.0..=info.duration + 0.08).contains(&position) {
+                continue;
+            }
+            if !scoped_quality(&query, &hits, duration, frame).accepted {
+                continue;
+            }
+            let latest = ends.iter().copied().max().unwrap_or(0) as f64;
+            let age = (duration - latest * frame).max(0.0);
+            let clock = position.min(info.duration).max(0.0);
+            ranked.push((count, track, shift, age, clock));
+        }
+        ranked.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| right.2.cmp(&left.2))
+                .then_with(|| right.3.total_cmp(&left.3))
+                .then_with(|| right.4.total_cmp(&left.4))
+        });
+        let mut independent: Vec<(usize, i64, i64, f64, f64)> = Vec::new();
+        for row in ranked {
+            if !independent
+                .iter()
+                .any(|old| old.1 == row.1 && (old.2 - row.2).abs() <= 4)
+            {
+                independent.push(row);
+            }
+        }
+        let Some(best) = independent.first().copied() else {
+            return Ok(None);
+        };
+        let rivals: Vec<(usize, i64, i64, f64, f64)> = independent
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|row| (best.0 as f64) < 1.6 * row.0 as f64)
+            .collect();
+        let mut possible_set = BTreeSet::<i64>::new();
+        for row in std::iter::once(&best).chain(rivals.iter()) {
+            if let Some(ids) = logical.get(&row.1) {
+                possible_set.extend(ids.iter().copied());
+            }
+        }
+        let possible: Vec<i64> = possible_set.into_iter().collect();
+        if !rivals.is_empty() {
+            // Equal words can be shown despite unresolved voice identity, but an
+            // ambiguous second position in the same recording is not a clock.
+            if rivals.iter().any(|row| row.1 == best.1)
+                || self.library.consensus(&possible)?.is_none()
+            {
+                return Ok(None);
+            }
+        }
+        if possible.len() > 1 && self.library.consensus(&possible)?.is_none() {
+            return Ok(None);
+        }
+        let Some(ids) = logical.get(&best.1) else {
+            return Ok(None);
+        };
+        let Some(&chosen) = ids.first() else {
+            return Ok(None);
+        };
+        Ok(Some(ScopedOutcome {
+            matched: Match {
+                track: chosen,
+                position: best.4,
+                observed_at: time,
+                waveform: false,
+                alternate: false,
+                continuation: false,
+            },
+            confidence: (best.0 as f64 / 18.0).min(0.8),
+            votes: best.0,
+            possible,
         }))
     }
 
     /// Predict one short catalog reply in the gap after a known line ends.
     ///
-    /// The catalog must name the reply without ambiguity, the known line must
-    /// end inside this window, real sound must start after that boundary, and a
-    /// lock may use this once. Otherwise nothing is shown.
+    /// Ports upstream `ConversationState.predict`: the live scene state must
+    /// name every next slot (roles must change), all candidate clips must agree
+    /// on their full text through `Library::consensus`, the consensus reading
+    /// and every candidate must be <= 4 s, the anchor must be current and the
+    /// last line ended recently, and two consecutive 20 ms blocks after the
+    /// boundary must be audible. The prediction is allowed once per play.
     fn predict_bridge(&mut self, samples: &[f32], time: f64) -> Result<()> {
-        if self.channel != Channel::Npc || self.bridged {
+        if self.channel != Channel::Npc || self.bridge.is_some() || self.conversation.used_bridge {
             return Ok(());
         }
-        let Some(locked) = self.locked else {
-            return Ok(());
-        };
-        let Some(track) = self.library.tracks.get(&locked.track) else {
-            return Ok(());
-        };
-        let boundary = locked.observed_at - locked.position + track.duration;
-        // 与上游 `conversation_completion.py:137` 的桥接门对齐：
-        //   `now < boundary or now - boundary > 4 or now - anchor > coast + .6`
-        // 其中 coast = 2.0 → 2.6 s。上一句结束后 4 s 内、且距上一次观测不超过
-        // 2.6 s，才允许把下一句作为「补全」接上。
-        if time < boundary || time - boundary > 4.0 || time - locked.observed_at > 2.6 {
-            return Ok(());
-        }
-        if self
-            .bridge_plan
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != locked.track)
-        {
-            let plan = self.catalog_reply(locked.track)?;
-            self.bridge_plan = Some((locked.track, plan));
-        }
-        let Some((_, Some(plan))) = self.bridge_plan.as_ref() else {
-            return Ok(());
-        };
-        let config = &self.library.config;
+        let config = self.library.config.clone();
         let rate = f64::from(config.rate);
-        let Some(begin) = bridge_begin(boundary, time, samples.len() as f64 / rate, rate) else {
+        let window = samples.len() as f64 / rate;
+        let prepared = {
+            if !self.conversation.live(time) || self.conversation.suspended {
+                return Ok(());
+            }
+            let Some(catalog) = self.library.conversation.as_ref() else {
+                return Ok(());
+            };
+            let Some(ids) = self.conversation.prediction_ids(catalog) else {
+                return Ok(());
+            };
+            let list: Vec<i64> = ids.into_iter().collect();
+            let Some((picked, duration, cues)) = self.library.consensus(&list)? else {
+                return Ok(());
+            };
+            let max_duration = list
+                .iter()
+                .filter_map(|id| self.library.tracks.get(id))
+                .map(|track| track.duration)
+                .fold(0.0_f64, f64::max);
+            if max_duration > 4.0 {
+                return Ok(());
+            }
+            let Some(anchor) = self.conversation.anchor.clone() else {
+                return Ok(());
+            };
+            let boundary = anchor.origin + anchor.duration;
+            if time < boundary || time - boundary > 4.0 || time - anchor.observed_at > 2.0 + 0.6 {
+                return Ok(());
+            }
+            let Some(audio_id) = self
+                .library
+                .tracks
+                .get(&picked)
+                .map(|track| track.id.clone())
+            else {
+                return Ok(());
+            };
+            (audio_id, duration, cues, boundary)
+        };
+        let (audio_id, duration, cues, boundary) = prepared;
+        let Some(begin) = bridge_begin(boundary, time, window, config.interval, rate) else {
             return Ok(());
         };
         if begin >= samples.len() {
@@ -2885,16 +3107,53 @@ impl Radio {
         let Some(onset) = onset_at(samples, begin, step, silence as f32) else {
             return Ok(());
         };
+        let started_at = time - (samples.len() - onset) as f64 / rate;
+        let bridge_duration = duration.max(0.8);
+        let mut cues = cues;
+        if let Some(last) = cues.last_mut() {
+            last.end = last.end.max(bridge_duration);
+        }
         self.bridge = Some(Bridge {
-            audio_id: plan.audio_id.clone(),
-            cues: Arc::clone(&plan.cues),
-            started_at: time - (samples.len() - onset) as f64 / rate,
-            duration: plan.duration.max(0.8),
+            audio_id,
+            cues: Arc::from(cues),
+            started_at,
+            duration: bridge_duration,
         });
-        self.bridged = true;
+        self.conversation.used_bridge = true;
         self.bridge_shown = false;
         self.diag.npc_predicted_generated += 1;
         Ok(())
+    }
+
+    fn observe_conversation(&mut self, matched: &Match, possible: Option<&[i64]>) {
+        if self.channel != Channel::Npc {
+            return;
+        }
+        let Radio {
+            library,
+            conversation,
+            ..
+        } = self;
+        let Some(catalog) = library.conversation.as_ref() else {
+            return;
+        };
+        let Some(track) = library.tracks.get(&matched.track) else {
+            return;
+        };
+        let audio_id = track.id.clone();
+        let duration = track.duration;
+        let origin = matched.observed_at - matched.position;
+        let jump = library.config.jump;
+        conversation.observe(
+            catalog,
+            matched.track,
+            &audio_id,
+            origin,
+            matched.observed_at,
+            duration,
+            possible,
+            jump,
+        );
     }
 
     fn analyze(&mut self, views: &[&[f32]], rate: u32, time: f64) -> Result<()> {
@@ -2946,6 +3205,9 @@ impl Radio {
                 // A predicted reply is only held while sound continues. Silence
                 // ends it; the window is spent and cannot be predicted again.
                 self.bridge = None;
+                if self.channel == Channel::Npc {
+                    self.conversation.quiet(time);
+                }
                 let memory = search_anchor(false, self.library.config.track_memory);
                 if self
                     .locked
@@ -2983,9 +3245,12 @@ impl Radio {
             let coast = config.coast;
             // A quiet reply still bridges if the catalog names it and real sound
             // starts after the boundary; predict_bridge applies its own gate.
-            // Precision mode never predicts, so it skips the bridge entirely.
+            // Precision mode never predicts, so it skips the bridge entirely and
+            // marks the conversation suspended when the sound stopped mid-line.
             if self.npc_mode == NpcMode::Completion {
                 self.predict_bridge(&samples, time)?;
+            } else {
+                self.conversation.quiet(time);
             }
             self.continuing = self
                 .locked
@@ -3165,13 +3430,17 @@ impl Radio {
             samples = shared_resample(views[chosen_view], rate, config.rate);
         }
         self.view_probe = chosen_view;
+        let mut context_possible: Option<Vec<i64>> = None;
         if matched.is_none() && self.channel == Channel::Npc {
             // 先在候选集里做一次真实匹配（上游 context 模式）；认不出来才退回
             // 按目录文本预测一句（bridge）。`precision` 模式只保留前者：它要用
             // 音频真的对上目录里的回复，不会凭空多出一句；后者只是「有声音响起
             // 就假定是目录里的下一句」，属于补全。
-            match self.context_match(&samples, time)? {
-                Some(hit) => matched = Some(hit),
+            match self.context_match(&samples, views, rate, chosen_view, time)? {
+                Some((hit, possible)) => {
+                    matched = Some(hit);
+                    context_possible = Some(possible);
+                }
                 None if self.npc_mode == NpcMode::Completion => {
                     self.predict_bridge(&samples, time)?;
                 }
@@ -3252,6 +3521,10 @@ impl Radio {
             if let Some((old, position)) = followed {
                 matched.position = position;
                 self.pending = None;
+                if self.channel == Channel::Npc {
+                    self.bridge = None;
+                }
+                self.observe_conversation(&matched, context_possible.as_deref());
                 self.locked = Some(Match {
                     waveform: old.waveform || matched.waveform,
                     ..matched
@@ -3290,8 +3563,10 @@ impl Radio {
             } else {
                 config.confirm
             };
-            // 快探测的强命中直接锁定，不等下一拍再凑一次确认。
-            if matched.waveform || startup_commit || count >= confirmations {
+            // 快探测的强命中直接锁定，不等下一拍再凑一次确认。上下文匹配
+            // （上游 context 模式）已经过候选集内限定投票与质量门，直接接受。
+            let context_hit = context_possible.is_some();
+            if matched.waveform || context_hit || startup_commit || count >= confirmations {
                 if self
                     .cached
                     .as_ref()
@@ -3341,6 +3616,7 @@ impl Radio {
                 }
                 // E08：正式 lock 提交成功后才取消首句探测队列（一次即可）。
                 let first_anchor = self.locked.is_none();
+                self.observe_conversation(&matched, context_possible.as_deref());
                 self.locked = Some(matched);
                 if first_anchor && self.channel == Channel::Npc {
                     if let Some(discovery) = &self.discovery {
@@ -3354,10 +3630,10 @@ impl Radio {
                 self.continuing = true;
                 self.pending = None;
                 self.shown = None;
-                // A new line earns its own single catalog reply.
+                // A new line clears the predicted reply from the display; the
+                // single bridge allowance is reset by `observe_conversation`
+                // only when this is a new play (different audio or origin).
                 self.bridge = None;
-                self.bridged = false;
-                self.bridge_plan = None;
                 // B06: the previous second line stays while its own lane is
                 // still valid. If the new main is actually the partner, promote
                 // it (drop the partner slot without a duplicate publish);
@@ -5104,7 +5380,9 @@ fn residual_search(
                 continue;
             }
             for &(track, offset) in &postings {
-                if track == task.main.track {
+                if searcher.library.canonical_track(track)
+                    == searcher.library.canonical_track(task.main.track)
+                {
                     continue;
                 }
                 let shift_half = (offset - i64::from(frame)) * 2 + phase_offset;
@@ -5630,8 +5908,6 @@ impl Radio {
         self.lane_proposals.clear();
         self.runner_up = None;
         self.bridge = None;
-        self.bridged = false;
-        self.bridge_plan = None;
         self.scene = scene;
         self.job_scope = scope;
         // 每个任务重新观测一遍，上一窗的提名不能带到下一窗：序列靠 `stamp`
@@ -5700,14 +5976,8 @@ impl Radio {
         // 提名；`masked` 过了就不必再 probe——postings 查找与参考行对齐全省。
         if matches!(self.channel, Channel::Music | Channel::Radio) {
             if let Some(locked) = self.locked {
-                let lead = self.session_hits.first().is_some_and(|hit| {
-                    hit.track == locked.track
-                        && hit.votes > 0
-                        && self
-                            .session_hits
-                            .get(1)
-                            .is_none_or(|next| hit.votes >= 2 * next.votes)
-                });
+                let lead = broadcast_lead(&self.session_hits, &self.library.config)
+                    .is_some_and(|(hit, _)| hit.track == locked.track);
                 if lead {
                     if let Some(continued) = self.masked(samples, time)? {
                         self.diag.led += 1;
@@ -5950,7 +6220,12 @@ impl Radio {
         // 会话层是第三条证据流：它每几十毫秒就用新样本投一次票，不必攒够
         // 一整窗再查。命中就地复核；复核不出结果就照常往下走，不占用发现
         // 线程的提案，也不影响 `masked` 的续跟。
-        if let Some(hit) = self.fresh_session_hits().into_iter().next() {
+        let stream_nomination = if matches!(self.channel, Channel::Music | Channel::Radio) {
+            broadcast_lead(&self.fresh_session_hits(), &self.library.config).map(|(hit, _)| hit)
+        } else {
+            self.fresh_session_hits().into_iter().next()
+        };
+        if let Some(hit) = stream_nomination {
             self.note_session_nomination(&hit);
             let seed = Match {
                 track: hit.track,
@@ -5969,6 +6244,34 @@ impl Radio {
                 // DCT 波形库与地标复核。路人没有波形库时 `directed` 恒为 None，
                 // 流式提名就永远出不了结论。
                 Channel::Npc => self.npc_confirm(seed, samples, time),
+                // 上游广播流式提名：先过当前音量门，再用独立旧峰值复核来源与
+                // 精确时间（`broadcast_stream.py:45-66 verify_landmarks`）。
+                Channel::Music | Channel::Radio => {
+                    let level = {
+                        let rate = self.library.config.rate as usize;
+                        let tail_len = ((rate as f64) * 0.25).round() as usize;
+                        let tail = &samples[samples.len().saturating_sub(tail_len.max(1))..];
+                        let rms = (tail.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>()
+                            / tail.len().max(1) as f64)
+                            .sqrt();
+                        20.0 * rms.max(1e-5).log10()
+                    };
+                    if level >= self.library.config.silence_db {
+                        let previous = self.pending.map(|(matched, _)| matched.observed_at);
+                        match self.verify_landmarks(
+                            samples,
+                            hit.track,
+                            hit.position,
+                            time,
+                            previous,
+                        )? {
+                            Some(_) => Some(confirmed(hit.track, hit.position, time)),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
                 _ => match self.directed(samples, time, seed, PoliceStandard::Base)? {
                     Some(matched) => Some(matched),
                     None => self.landmark_only(seed, time),
@@ -6749,6 +7052,82 @@ impl Radio {
     /// 这里把它降级成纯地标结论：候选本身已经过了整库投票和领先幅度
     /// （`probe_pass` 的门槛），和电台、音乐用的是同一套判据。降级只提示一次，
     /// 用户能看到识别强度变了，而不是以为警频还在按波形复核。
+    /// 上游 `broadcast_stream.py:45-66` 的 `verify_landmarks`：在实时 PCM 上用
+    /// 独立旧峰值同时复核来源与精确时间。
+    ///
+    /// 两个相位各自重新提哈希，要求命中的是同一录音且参考位置落在预测位置
+    /// ±2 帧内；不同哈希数要过 `min_votes`、跨度 ≥ 0.22 s，并且至少 2 个端点
+    /// 晚于上一次观测（`previous`）——不然同一段副歌会被反复当成新证据续命。
+    /// 返回最新支持端点距窗口末端的秒数（证据年龄）；不满足返回 `None`。
+    fn verify_landmarks(
+        &mut self,
+        samples: &[f32],
+        track: i64,
+        position: f64,
+        time: f64,
+        previous: Option<f64>,
+    ) -> Result<Option<f64>> {
+        let config = self.library.config.clone();
+        let hop = HOP as f64 / f64::from(config.rate);
+        let window_duration = samples.len() as f64 / f64::from(config.rate);
+        let center = (position - window_duration) / hop;
+        let start = time - window_duration;
+        let mut hits = HashSet::<(u32, i32)>::new();
+        let mut rows = Vec::new();
+        for shift in [0usize, HOP / 2] {
+            if shift >= samples.len() {
+                continue;
+            }
+            for (offset, hash) in shared_hashes(&samples[shift..], config.density)
+                .iter()
+                .copied()
+            {
+                let effective = f64::from(offset) + shift as f64 / HOP as f64;
+                self.library.postings(hash, &mut rows)?;
+                if rows.iter().any(|&(found_track, reference)| {
+                    found_track == track && (reference as f64 - effective - center).abs() <= 2.0
+                }) {
+                    hits.insert((hash, offset as i32));
+                }
+            }
+        }
+        if hits.is_empty() {
+            return Ok(None);
+        }
+        let mut ends = HashSet::<i32>::new();
+        for &(hash, offset) in &hits {
+            let endpoint = offset + (hash & 63) as i32;
+            if f64::from(endpoint) <= window_duration / hop {
+                ends.insert(endpoint);
+            }
+        }
+        let recent: Vec<i32> = ends
+            .iter()
+            .copied()
+            .filter(|&endpoint| {
+                let at = start + f64::from(endpoint) * hop;
+                time - config.fresh <= at && previous.is_none_or(|before| at > before)
+            })
+            .collect();
+        let unique = hits
+            .iter()
+            .map(|(hash, _)| *hash)
+            .collect::<HashSet<_>>()
+            .len();
+        let span = match (
+            hits.iter().map(|(_, offset)| *offset).min(),
+            hits.iter().map(|(_, offset)| *offset).max(),
+        ) {
+            (Some(first), Some(last)) => f64::from(last - first) * hop,
+            _ => 0.0,
+        };
+        if unique < config.min_votes || recent.len() < 2 || span < 0.22 {
+            return Ok(None);
+        }
+        let latest = recent.into_iter().max().unwrap_or(0);
+        Ok(Some((window_duration - f64::from(latest) * hop).max(0.0)))
+    }
+
     fn landmark_only(&mut self, seed: Match, time: f64) -> Option<Match> {
         if self.channel != Channel::Police {
             return None;
@@ -7191,12 +7570,7 @@ impl Radio {
         // 跑 scoped `probe_pass`，省掉整库扫描与救援遍。
         let broadcast = matches!(self.channel, Channel::Music | Channel::Radio | Channel::Npc);
         let lead = if broadcast {
-            let fresh = self.fresh_session_hits();
-            fresh.first().and_then(|first| {
-                let rival = fresh.get(1).map_or(0, |next| next.votes);
-                (first.votes > 0 && (rival == 0 || first.votes >= 2 * rival))
-                    .then_some((first.track, *first))
-            })
+            broadcast_lead(&self.fresh_session_hits(), &config).map(|(hit, _)| (hit.track, hit))
         } else {
             None
         };
@@ -8260,6 +8634,9 @@ impl Radio {
                 Some(tracks) => self.library.postings_scoped(*hash, tracks, &mut postings)?,
                 None => self.library.postings(*hash, &mut postings)?,
             }
+            for row in postings.iter_mut() {
+                row.0 = self.library.canonical_track(row.0);
+            }
             cached.insert(*hash, postings.clone());
             count_hit(&mut upper, &postings, times);
         }
@@ -8826,10 +9203,20 @@ impl Radio {
             let query = waveform.get_or_init(|| police_waveform::filter(waveform_samples));
             let mut verified = Vec::new();
             // A：把这一窗到期的「二次复核」候选并进候选池（上游 tracker.early）。
-            let mut pool: Vec<(usize, i64, f64)> = candidates
-                .iter()
-                .map(|&(count, track, _, position)| (count, track, position))
-                .collect();
+            let mut pool: Vec<(usize, i64, f64)> = Vec::new();
+            for &(count, track, _, position) in &candidates {
+                // 上游 unified `_verify` 依次复核同源的每个变体，再按源去重；
+                // 只验代表录音会让「代表较短/不完整」的组整组漏掉。
+                let mut variants = self.library.unified_variants(track);
+                if variants.is_empty() {
+                    variants.push(track);
+                } else if !variants.contains(&track) {
+                    variants.push(track);
+                }
+                for member in variants {
+                    pool.push((count, member, position));
+                }
+            }
             pool.extend(early_due(&mut police.early, time));
             let earliest = early_minimum_overlap();
             let budget_start = std::time::Instant::now();
@@ -9458,8 +9845,7 @@ impl Radio {
         // 不在这里清 `quiet_since`/`quiet_latched`：静音重置由边沿状态机管，
         // 连续静音拍必须看到同一个 latch 才能保持「最多一次」。
         self.bridge = None;
-        self.bridged = false;
-        self.bridge_plan = None;
+        self.conversation.reset();
         self.partner = None;
         self.partner_cached = None;
         self.lane_proposals.clear();
@@ -9928,14 +10314,16 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_reply_needs_its_boundary_inside_the_window() {
-        // A 2 s window ending at 10 covers 8..10.
-        assert_eq!(bridge_begin(9.0, 10.0, 2.0, 11025.0), Some(11025));
-        // The line ended before the window opened, so any onset is not the reply.
-        assert_eq!(bridge_begin(7.5, 10.0, 2.0, 11025.0), None);
+    fn a_catalog_reply_only_looks_at_recent_post_boundary_audio() {
+        // The onset is searched from max(boundary, now - min(interval, window)).
+        // now - interval is later than the boundary: start one second into the window.
+        assert_eq!(bridge_begin(9.0, 10.0, 2.0, 1.0, 11025.0), Some(11025));
+        // A boundary before the recent interval starts at now - interval.
+        assert_eq!(bridge_begin(7.5, 10.0, 2.0, 1.0, 11025.0), Some(11025));
+        assert_eq!(bridge_begin(7.5, 10.0, 2.0, 4.0, 11025.0), Some(0));
         // A boundary still in the future has no onset yet.
-        assert_eq!(bridge_begin(10.5, 10.0, 2.0, 11025.0), None);
-        assert_eq!(bridge_begin(f64::NAN, 10.0, 2.0, 11025.0), None);
+        assert_eq!(bridge_begin(10.5, 10.0, 2.0, 1.0, 11025.0), None);
+        assert_eq!(bridge_begin(f64::NAN, 10.0, 2.0, 1.0, 11025.0), None);
     }
 
     /// 目录桥接的补全不是声学确认：字幕要带 `predicted` 标记，别和真实识别混在一起。
@@ -11371,6 +11759,48 @@ struct SessionHit {
     track: i64,
     position: f64,
     latest_end: i64,
+    /// 尾部新鲜端点个数（上游 `Rank.fresh_ends`）：广播 `lead()` 门要求 ≥2。
+    fresh_ends: usize,
+    /// 最近窗口内最新支持端点距窗口末端的秒数（上游 `latest_support_age`）。
+    age: f64,
+    /// 当前支持的首尾锚点跨度（秒，上游 `support_span_seconds`）。
+    support_span: f64,
+}
+
+/// 上游 `broadcast_stream.py:31-43` 的 `lead(rows, cfg)`：流式候选不仅要比
+/// 其它录音强，还要领先其它位置 `margin` 倍，并且最近支持要够新、够宽、够多。
+/// 返回领先候选与次席票数；不满足就当作没有提名。
+fn broadcast_lead(hits: &[SessionHit], config: &EngineConfig) -> Option<(SessionHit, usize)> {
+    let first = *hits.first()?;
+    let runner = hits[1..].iter().map(|hit| hit.votes).max().unwrap_or(0);
+    let count = first.votes as f64;
+    if count < (config.min_votes as f64).max(runner as f64 * config.margin)
+        || first.fresh_ends < 2
+        || first.support_span < 0.22
+        || first.age > config.fresh
+    {
+        return None;
+    }
+    Some((first, runner))
+}
+
+/// 上游 `stream_provider.py:122-140`：警频流式候选的位置/新鲜/端点/跨度门，
+/// 以及候选批的领先门（领头候选不够 `margin` 倍就整批放弃）。
+fn police_stream_eligible(hits: &[SessionHit], fresh: f64, margin: f64) -> Vec<SessionHit> {
+    let mut eligible: Vec<SessionHit> = hits
+        .iter()
+        .copied()
+        .filter(|hit| {
+            hit.position >= 0.0
+                && hit.age <= fresh
+                && hit.fresh_ends >= 2
+                && hit.support_span >= 0.5
+        })
+        .collect();
+    if eligible.len() > 1 && (eligible[0].votes as f64) < margin * eligible[1].votes as f64 {
+        eligible.clear();
+    }
+    eligible
 }
 
 pub struct Stream {
@@ -11629,35 +12059,47 @@ impl Stream {
                 } else {
                     views.first().copied().unwrap_or(*first)
                 };
-                let converter = self.session_pcm.get_or_insert_with(|| {
+                let transformer = self.session_pcm.get_or_insert_with(|| {
                     crate::pcm_stream::ContinuousPcm::new(rate, crate::stream_extract::RATE)
                 });
-                let resampled = converter.push(&chunk[offset..offset + take]);
+                let resampled = transformer.push(&chunk[offset..offset + take]);
+                let lag = transformer.lag();
                 let session = self.session.get_or_insert_with(|| {
                     crate::stream_session::StreamSession::new(window, fresh, 2_000_000)
                 });
                 session.push(&resampled, &mut self.radio);
-                let floor = nomination_votes(channel, &self.radio.library.config).max(2) as u32;
-                let limit = if channel == Channel::Police {
-                    POLICE_CANDIDATE_LIMIT
+                // 上游 stream_provider：警频会话 min_votes=6、max_candidates=32，
+                // 之后再过位置/新鲜/端点/跨度与 margin 门；广播会话是半票门、
+                // 最多 4 个候选（`broadcast_stream.py:170`），准入由 `lead()` 做。
+                let (floor, limit) = if channel == Channel::Police {
+                    (6u32, 32usize)
                 } else {
-                    4
+                    (
+                        nomination_votes(channel, &self.radio.library.config).max(2) as u32,
+                        4,
+                    )
                 };
-                self.session_hits = session
+                let hop =
+                    crate::stream_extract::HOP as f64 / f64::from(crate::stream_extract::RATE);
+                let frame = session.frame();
+                let hits: Vec<SessionHit> = session
                     .query(floor, limit)
                     .into_iter()
-                    .map(|rank| {
-                        let played = (rank.offset_frames + session.frame()) as f64
-                            * crate::stream_extract::HOP as f64
-                            / f64::from(crate::stream_extract::RATE);
-                        SessionHit {
-                            votes: rank.distinct_hashes as usize,
-                            track: i64::from(rank.track),
-                            position: played,
-                            latest_end: rank.latest_end,
-                        }
+                    .map(|rank| SessionHit {
+                        votes: rank.distinct_hashes as usize,
+                        track: i64::from(rank.track),
+                        position: (rank.offset_frames + frame) as f64 * hop + lag,
+                        latest_end: rank.latest_end,
+                        fresh_ends: rank.fresh_ends as usize,
+                        age: ((frame - rank.latest_end).max(0) as f64 * hop + lag).max(0.0),
+                        support_span: (rank.last_anchor - rank.first_anchor).max(0) as f64 * hop,
                     })
                     .collect();
+                self.session_hits = if channel == Channel::Police {
+                    police_stream_eligible(&hits, fresh, self.radio.library.config.margin)
+                } else {
+                    hits
+                };
             }
             offset += take;
             self.until_query -= take;
@@ -12358,6 +12800,9 @@ mod npc_startup {
             track: track_id(&radio, &recordings[0].audio_id),
             position,
             latest_end: 0,
+            fresh_ends: 2,
+            age: 0.0,
+            support_span: 1.0,
         }];
         let time = 10.0;
         let heard = radio
@@ -12995,6 +13440,395 @@ mod audio_segment {
         assert_eq!(chosen.view, 2, "胜出的那一路就是它的视图身份");
     }
 
+    /// 上游 `broadcast_stream.py:31-43` 的 lead 门：领先幅度、新鲜端点、
+    /// 支撑跨度、最新支持年龄四项缺一不可。
+    #[test]
+    fn v7_broadcast_lead_requires_margin_fresh_span_and_age() {
+        let config = EngineConfig::default();
+        let hit = |votes: usize, fresh_ends: usize, support_span: f64, age: f64| SessionHit {
+            votes,
+            track: 1,
+            position: 1.0,
+            latest_end: 0,
+            fresh_ends,
+            age,
+            support_span,
+        };
+        assert!(broadcast_lead(&[], &config).is_none());
+        let strong = (config.min_votes as f64).max(30.0) as usize;
+        assert!(broadcast_lead(&[hit(strong, 2, 0.22, 0.0)], &config).is_some());
+        assert!(
+            broadcast_lead(&[hit(strong, 1, 0.5, 0.0)], &config).is_none(),
+            "新鲜端点不足 2 个"
+        );
+        assert!(
+            broadcast_lead(&[hit(strong, 2, 0.21, 0.0)], &config).is_none(),
+            "支撑跨度不足 0.22 s"
+        );
+        assert!(
+            broadcast_lead(&[hit(strong, 2, 0.5, config.fresh + 0.01)], &config).is_none(),
+            "最新支持比 fresh 还旧"
+        );
+        assert!(
+            broadcast_lead(
+                &[hit(config.min_votes.saturating_sub(1), 2, 0.5, 0.0)],
+                &config
+            )
+            .is_none(),
+            "低于 min_votes"
+        );
+        let rival_too_strong = ((strong as f64) / config.margin).ceil() as usize;
+        assert!(
+            broadcast_lead(
+                &[hit(strong, 2, 0.5, 0.0), hit(rival_too_strong, 2, 0.5, 0.0)],
+                &config
+            )
+            .is_none(),
+            "次席票数没过 margin"
+        );
+        let rival_safe = ((strong as f64) / config.margin).floor() as usize - 1;
+        assert!(
+            broadcast_lead(
+                &[hit(strong, 2, 0.5, 0.0), hit(rival_safe, 2, 0.5, 0.0)],
+                &config
+            )
+            .is_some(),
+            "次席在 margin 之外才放行"
+        );
+    }
+
+    /// 上游 `stream_provider.py:122-140`：警频流式候选的四项资格门与整批领先门。
+    #[test]
+    fn v7_police_stream_hits_apply_eligibility_and_margin_gates() {
+        let base = SessionHit {
+            votes: 8,
+            track: 1,
+            position: 1.0,
+            latest_end: 10,
+            fresh_ends: 2,
+            age: 0.1,
+            support_span: 0.5,
+        };
+        let fresh = 0.6;
+        let margin = 1.55;
+        assert_eq!(police_stream_eligible(&[base], fresh, margin).len(), 1);
+        for broken in [
+            SessionHit {
+                position: -0.01,
+                ..base
+            },
+            SessionHit {
+                fresh_ends: 1,
+                ..base
+            },
+            SessionHit {
+                age: fresh + 0.01,
+                ..base
+            },
+            SessionHit {
+                support_span: 0.49,
+                ..base
+            },
+        ] {
+            assert!(
+                police_stream_eligible(&[broken], fresh, margin).is_empty(),
+                "任一项不合格就不提名"
+            );
+        }
+        let leader = SessionHit { votes: 10, ..base };
+        // 10 < 1.55 * 7 = 10.85：整批放弃。
+        let close = SessionHit {
+            votes: 7,
+            track: 2,
+            ..base
+        };
+        assert!(police_stream_eligible(&[leader, close], fresh, margin).is_empty());
+        let clear = SessionHit {
+            votes: 6,
+            track: 2,
+            ..base
+        };
+        assert_eq!(
+            police_stream_eligible(&[leader, clear], fresh, margin).len(),
+            2
+        );
+    }
+
+    /// 上游 `broadcast_stream.py::verify_landmarks`：独立旧峰值在实时 PCM 上
+    /// 复核同一录音、精确位置，并要求至少两个端点晚于上一次观测。
+    #[test]
+    fn v7_verify_landmarks_requires_same_track_and_newer_endpoints() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-v7-verify-landmarks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
+        let track = radio
+            .library
+            .tracks
+            .iter()
+            .find(|(_, info)| info.id == recordings[0].audio_id)
+            .map(|(id, _)| *id)
+            .expect("first recording");
+        let other = radio
+            .library
+            .tracks
+            .iter()
+            .find(|(_, info)| info.id == recordings[1].audio_id)
+            .map(|(id, _)| *id)
+            .expect("second recording");
+        let rate = radio.library.config.rate;
+        let audio = crate::fingerprint::resample(&recordings[0].samples, recordings[0].rate, rate);
+        let start = (rate / 2) as usize;
+        let window = audio[start..start + rate as usize * 2].to_vec();
+        let end = (start + window.len()) as f64 / f64::from(rate);
+        let age = radio
+            .verify_landmarks(&window, track, end, end, None)
+            .expect("verification runs")
+            .expect("the real window verifies");
+        assert!(
+            (0.0..=0.6).contains(&age),
+            "证据年龄应当在 fresh 以内：{age}"
+        );
+        assert!(
+            radio
+                .verify_landmarks(&window, other, end, end, None)
+                .expect("verification runs")
+                .is_none(),
+            "换成别的录音不能通过"
+        );
+        assert!(
+            radio
+                .verify_landmarks(&window, track, end, end, Some(end + 1.0))
+                .expect("verification runs")
+                .is_none(),
+            "同一段旧证据不能再次续命：必须晚于上一次观测"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn npc_conversation_fixture(
+        tag: &str,
+    ) -> (std::path::PathBuf, Radio, Vec<crate::builder::Recording>) {
+        npc_conversation_fixture_with(tag, true)
+    }
+
+    fn npc_conversation_fixture_with(
+        tag: &str,
+        two_answers: bool,
+    ) -> (std::path::PathBuf, Radio, Vec<crate::builder::Recording>) {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-v7-conversation-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (_timeline, mut recordings, _) = crate::builder::synthesize(3, 3.0, 44_100);
+        for (index, recording) in recordings.iter_mut().enumerate() {
+            for cue in &mut recording.cues {
+                cue.translation = format!("line {index}");
+            }
+        }
+        crate::builder::build_resource(&dir, Channel::Npc, &config, &recordings).unwrap();
+        let manifest_path = dir.join("resources.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest["resources"][0]["conversations"] = serde_json::json!("conversations.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let catalog = serde_json::json!({
+            "version": 1,
+            "clips": {
+                "fixture-00": {"acoustic_id": "fixture-00", "context": "greet", "voice": "ann"},
+                "fixture-01": {"acoustic_id": "fixture-01", "context": "answer", "voice": "bob"},
+                "fixture-02": {
+                    "acoustic_id": "fixture-02",
+                    "context": if two_answers { "answer" } else { "other" },
+                    "voice": "carol"
+                }
+            },
+            "topics": [{"id": "chat", "slots": [
+                {"number": 1, "role": "greeter", "contexts": ["greet"]},
+                {"number": 2, "role": "responder", "contexts": ["answer"]}
+            ]}]
+        });
+        std::fs::write(dir.join("conversations.json"), catalog.to_string()).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false).unwrap();
+        (dir, radio, recordings)
+    }
+
+    fn conversation_window(recording: &crate::builder::Recording, rate: u32) -> Vec<f32> {
+        let audio = crate::fingerprint::resample(&recording.samples, recording.rate, rate);
+        let start = (rate / 2) as usize;
+        audio[start..start + rate as usize * 2].to_vec()
+    }
+
+    #[test]
+    fn v7_scoped_quality_and_voting_follow_conversation_rules() {
+        let mut query = HashMap::<u32, BTreeSet<i32>>::new();
+        let mut hits = Vec::new();
+        for index in 0..20u32 {
+            let hash = index * 64;
+            let offset = 72 + index as i32;
+            query.entry(hash).or_default().insert(offset);
+            hits.push((hash, offset));
+        }
+        let frame = 0.02;
+        let duration = 2.0;
+        let quality = scoped_quality(&query, &hits, duration, frame);
+        assert!(quality.accepted, "{quality:?}");
+        assert!(quality.strong, "{quality:?}");
+        assert_eq!(quality.hashes, 20);
+        assert_eq!(quality.ends, 20);
+        // Too few fresh hashes rejects.
+        let sparse: Vec<(u32, i32)> = hits.iter().copied().take(4).collect();
+        assert!(!scoped_quality(&query, &sparse, duration, frame).accepted);
+        // Stale evidence rejects.
+        let stale: Vec<(u32, i32)> = hits
+            .iter()
+            .map(|&(hash, offset)| (hash, offset - 15))
+            .collect();
+        assert!(!scoped_quality(&query, &stale, duration, frame).accepted);
+
+        let (dir, mut radio, recordings) = npc_conversation_fixture("scoped-voting");
+        let rate = radio.library.config.rate;
+        let track = |index: usize| {
+            radio
+                .library
+                .tracks
+                .iter()
+                .find(|(_, info)| info.id == recordings[index].audio_id)
+                .map(|(id, _)| *id)
+                .expect("fixture track")
+        };
+        let first = track(0);
+        let second = track(1);
+        let third = track(2);
+        let window = conversation_window(&recordings[1], rate);
+        let logical = BTreeMap::from([(second, vec![second])]);
+        let outcome = radio
+            .scoped_match_mono(&window, 10.0, &logical, &[second])
+            .unwrap()
+            .expect("the real reply matches inside the scoped set");
+        assert_eq!(outcome.matched.track, second);
+        assert!(
+            (outcome.matched.position - 2.5).abs() < 0.15,
+            "position {}",
+            outcome.matched.position
+        );
+        assert_eq!(outcome.possible, vec![second]);
+        // Scoping out the matching source leaves no votes.
+        assert!(radio
+            .scoped_match_mono(&window, 10.0, &logical, &[first, third])
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v7_context_match_checks_views_and_returns_consensus_candidates() {
+        let (dir, mut radio, recordings) = npc_conversation_fixture("context-match");
+        let rate = radio.library.config.rate;
+        let track = |index: usize| {
+            radio
+                .library
+                .tracks
+                .iter()
+                .find(|(_, info)| info.id == recordings[index].audio_id)
+                .map(|(id, _)| *id)
+                .expect("fixture track")
+        };
+        let first = track(0);
+        let second = track(1);
+        let third = track(2);
+        let setup = Match {
+            track: first,
+            position: 2.0,
+            observed_at: 12.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        radio.observe_conversation(&setup, None);
+        let reply_one = conversation_window(&recordings[1], rate);
+        let reply_two = conversation_window(&recordings[2], rate);
+        let single = [reply_one.as_slice()];
+        let (hit, possible) = radio
+            .context_match(&reply_one, &single, rate, 0, 13.0)
+            .unwrap()
+            .expect("a single view resolves the reply");
+        assert_eq!(hit.track, second);
+        assert_eq!(possible, vec![second]);
+        // Two views naming different replies cancel the window.
+        let conflicting = [reply_one.as_slice(), reply_two.as_slice()];
+        assert!(radio
+            .context_match(&reply_one, &conflicting, rate, 0, 13.0)
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = third;
+    }
+
+    #[test]
+    fn v7_predict_bridge_uses_scene_and_single_use_allowance() {
+        let (dir, mut radio, recordings) = npc_conversation_fixture_with("predict", false);
+        let rate = radio.library.config.rate;
+        let first = radio
+            .library
+            .tracks
+            .iter()
+            .find(|(_, info)| info.id == recordings[0].audio_id)
+            .map(|(id, _)| *id)
+            .expect("fixture track");
+        let reply = radio
+            .library
+            .tracks
+            .iter()
+            .find(|(_, info)| info.id == recordings[1].audio_id)
+            .map(|(&id, info)| (id, info.id.clone()))
+            .expect("fixture reply");
+        let setup = Match {
+            track: first,
+            position: 2.0,
+            observed_at: 12.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        radio.observe_conversation(&setup, None);
+        let time = 13.5;
+        let window_seconds = 2.0;
+        let mut samples = vec![0.0f32; (window_seconds * f64::from(rate)) as usize];
+        let interval = radio.library.config.interval;
+        let begin = bridge_begin(13.0, time, window_seconds, interval, f64::from(rate))
+            .expect("the boundary is recent");
+        let step = (0.02 * f64::from(rate)).round().max(1.0) as usize;
+        assert!(begin + 3 * step <= samples.len());
+        for sample in &mut samples[begin + step..begin + 3 * step] {
+            *sample = 0.5;
+        }
+        radio.predict_bridge(&samples, time).unwrap();
+        let bridge = radio.bridge.as_ref().expect("a predicted reply");
+        assert_eq!(bridge.audio_id, reply.1);
+        assert_eq!(bridge.duration, 3.0);
+        assert!(bridge.cues.last().unwrap().end >= 3.0);
+        assert!(bridge.started_at >= 13.0);
+        assert!(radio.conversation.used_bridge);
+        assert_eq!(radio.diag.npc_predicted_generated, 1);
+        // The single bridge allowance is spent for this play.
+        radio.bridge = None;
+        radio.predict_bridge(&samples, 13.6).unwrap();
+        assert!(radio.bridge.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 流式提名只在当前任务范围内算数：范围外与库里没有的录音都不是候选。
     #[test]
     fn a_session_hit_outside_the_job_scope_is_never_nominated() {
@@ -13007,6 +13841,9 @@ mod audio_segment {
             track: inside,
             position: duration * 0.5,
             latest_end: 10,
+            fresh_ends: 2,
+            age: 0.0,
+            support_span: 1.0,
         };
         radio.session_hits = vec![hit];
         assert_eq!(radio.fresh_session_hits().len(), 1);
@@ -13040,6 +13877,9 @@ mod audio_segment {
             track,
             position: 1.0,
             latest_end: 10,
+            fresh_ends: 2,
+            age: 0.0,
+            support_span: 1.0,
         };
         radio.session_hits = vec![hit];
         assert_eq!(radio.fresh_session_hits(), vec![hit]);

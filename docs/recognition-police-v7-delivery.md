@@ -71,6 +71,8 @@ macOS 无法编译，已由 Windows CI（`workflow_dispatch`）验证：
   （脚本直接查 GitHub API 核对 run 结论，查不到就记 BLOCKED，不会伪造 PASS）
 - 批次 2（紧凑包参考行）追加：run `49588535308`（head `737af77`），结论 `success`
   - https://github.com/mpegavi/HearClear/actions/runs/49588535308
+- 批次 3（V7-01 诊断基线）追加：run `49590898708`（head `ff4be00`），结论 `success`
+  - https://github.com/mpegavi/HearClear/actions/runs/49590898708
 
 ## 5. 尚存限制（如实）
 
@@ -175,3 +177,77 @@ Rescue/Fast 的预算数值、阶段顺序、提前返回条件或提交间隔�
 - 未做逐任务 serial 关联的阶段 trace，也没有改阶段预算/轮转/实验矩阵（方案 C/D）。
 - `rescue_budget.csv` 需要同一真实录音在旧单任务与分阶段模式下的实机日志，本机
   无素材 → BLOCKED。
+
+## 8. 上游匹配算法六项补强（2026-12-15）
+
+在 V7-01 诊断基线（commit `ff4be00`，Windows CI run `49590898708` `success`）之后，
+按用户「上游好的匹配算法还有可以参考的吗」→「恩都做一下」把六项改进全部落地。
+本轮不引入闭源 native，只移植 Python 规则；详细逐条对照见 `docs/upstream-port.md` 同日章节。
+
+### 改动摘要
+
+1. **警察流资格/margin 门**（`src/radio.rs`）：`Stream::push_views_layout` 的警频会话查询改为
+   `floor=6, limit=32` 并按 `ContinuousPCM` lag 投影 position/age/span；
+   `police_stream_eligible` 过滤 `pos<0`、`age>fresh`、`fresh_ends<2`、`span<0.5`，
+   次候选票数不足首位 `margin` 倍（歧义）时放弃，不再把名额浪费在混合场景的偶然命中上。
+2. **广播 lead 门与 `verify_landmarks`**（`src/radio.rs`）：`broadcast_lead` 统一要求
+   `count >= max(min_votes, runner*margin)`、`fresh_ends>=2`、`support_span>=0.22`、
+   `age<=fresh`，供锁定续跟/提名/发现路径共用；Music/Radio 通知改用 RMS dB 与 `silence_db`
+   比较；新增两相位 landmarks 复核（端点须更新、postings 轨匹配 ±2 帧、唯一哈希/近期端点/span 门）。
+3. **统一包变体感知投票**（`src/library.rs`、`src/radio.rs`）：`police-unified-source-variants-v1`
+   资源按 `reference_sources.canonical_source_id` 把变体归并到最小代表行；
+   `Library::canonical_track`/`unified_variants` 让倒排查询、探测输出与定向比较统一，
+   波形复核池展开全部变体，避免同一录音的多个变体互相稀释票数或被当成不同曲目。
+4. **SharedFrontend 特征缓存对齐**（`src/fingerprint.rs`）：原先三套独立缓存合并为单一
+   `SharedKey` LRU(96)，跨重采样 / hashes / extraction 共享；`Extraction::Raw` 与
+   `shared_hashes` 共用 `Landmarks` 槽（上游 `raw`/`adaptive` → `landmarks-fast` 口径）；
+   `pending` + 全局 Condvar + epoch 实现单飞计算、panic 清理与 `forget_shared` 世代隔离。
+5. **NPC 对话补全链**（`src/conversation_catalog.rs`、`src/radio.rs`、`src/library.rs`）：
+   `ConversationState` 场景推进、角色声音过滤、候选/静音/下一句预测、`used_bridge` 单次与
+   new_play serial；`ScopedMatcher` 多视图分相位匹配、quality 阈值、±1 票箱、1.6 裕量、
+   consensus 与 `playbook` 的 Scene→边界→RMS onset 桥接；`bridge_begin` 只搜索
+   `max(boundary, now-min(interval,window))` 之后的窗口；`Library::consensus` 改为严格
+   非空且归一化双语一致、按时长中位选轨。
+6. **资源准备侧**（`src/resource_prepare.rs`）：移植 `police_asset_ids` 命名规则
+   （同 bank 重号追加 `_sNNNNN`）；Opus 解码依赖闭源 `提取单条原声.py` + libopus + 游戏资产，
+   保持 **BLOCKED**，不伪造结果。
+
+### 新增/加强测试
+
+- `radio::…::v7_broadcast_lead_requires_margin_fresh_span_and_age`
+- `radio::…::v7_police_stream_hits_apply_eligibility_and_margin_gates`
+- `radio::…::v7_verify_landmarks_requires_same_track_and_newer_endpoints`
+- `radio::…::v7_scoped_quality_and_voting_follow_conversation_rules`
+- `radio::…::v7_context_match_checks_views_and_returns_consensus_candidates`
+- `radio::…::v7_predict_bridge_uses_scene_and_single_use_allowance`
+- `radio::…::a_catalog_reply_only_looks_at_recent_post_boundary_audio`（更新 `bridge_begin` 期望并校验 NaN 边界）
+- `library::…::unified_pack_pools_variant_votes_onto_the_smallest_source_row`
+- `library::…::a_reply_needs_one_agreed_nonempty_text`（按严格 consensus 口径更新）
+- `fingerprint::…::raw_extraction_and_fast_hashes_share_one_cache_entry`
+- `fingerprint::…::one_lru_is_shared_across_resample_hashes_and_extraction`
+- `fingerprint::…::concurrent_requests_for_one_window_compute_once`
+- `conversation_catalog::…::state_advances_scenes_and_filters_candidates_by_bound_voice`
+- `conversation_catalog::…::state_refuses_same_speaker_follow_ups_and_handles_quiet_and_new_plays`
+- `conversation_catalog::…::observing_possible_variants_uses_exact_clip_placements`
+- `resource_prepare::…::asset_ids_preserve_known_ids_and_disambiguate_within_bank_collisions`
+
+### 验证
+
+本机（macOS，2026-12-15）：
+
+- `cargo fmt --check`：通过
+- `cargo check --all-targets`：通过
+- `cargo test -- --test-threads=1`：**717 passed / 0 failed**（124.09 s）
+- `git diff --check`：通过
+
+Windows 侧 `#[cfg(windows)]` 代码未在本轮改动，但合并后的 Windows 构建需在提交后由
+`workflow_dispatch` 再跑一次确认（记录见提交后的 CI run）。
+
+### 尚存限制（如实）
+
+- 多视图独立 stream session 尚未接入（当前单 mid 视图 + lag 投影）。
+- 统一包变体仅有合成 SQLite fixture，缺真实 unified 资源包做实机验证。
+- 特征缓存键不含采样率；`Resample` 是额外缓存种类。
+- NPC 对话缺 NFKC、`details()` 诊断字段、独立 `caption_deadline` 租约与
+  `_verify_position` 上下文路径接入。
+- `police_fingerprint.py` 的 Opus 解码 / 游戏资产提取 / 312 样本跳过验证 **BLOCKED**。
