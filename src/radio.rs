@@ -2,9 +2,9 @@
 pub use crate::police_status::Card as PoliceCard;
 use crate::{
     discovery_scheduler::{
-        CandidateProposal, Clock, ExtractionKind, KindReport, Scheduler, SchedulerConfig,
-        SearchKind, SearchResult, SearchTask, SkipReason, SubmitOutcome, SystemClock, ViewId,
-        WindowKey,
+        CandidateProposal, Clock, ExtractionKind, KindReport, RescueStage, Scheduler,
+        SchedulerConfig, SearchKind, SearchResult, SearchTask, SkipReason, StageOutcome,
+        StageStats, SubmitOutcome, SystemClock, ViewId, WindowKey,
     },
     fingerprint::{
         shared_extraction, shared_hashes, shared_resample, speech_band, Analyzer, Extraction, HOP,
@@ -1408,6 +1408,18 @@ struct WindowDiagnostics {
     /// 说明资源库根本没有可用的已知录音参考行（紧凑库没带逐录音索引，
     /// 或者索引不含全部源行），每一个候选都会以「缺参考」被丢掉。
     npc_reference_rows: u64,
+    /// V7-01：Rescue 三个阶段的结局与耗时（带通 / 额外相位 / 高密度）。
+    /// 旧诊断只报「整任务超没超预算」，分不清是哪个阶段吃掉的。
+    rescue_stages: [StageStats; RescueStage::COUNT],
+    /// V7-01：Rescue 的触发与抑制原因，每窗各自计数。
+    /// 触发：Fast 已结算无提名（有声音） / 主路稳定但第二路空缺且有竞争者；
+    /// 抑制：已有稳定双路 / 过载退让（视图数不足）/ 速率闸（0.5 s）。
+    rescue_trigger_voice: u64,
+    rescue_trigger_second: u64,
+    rescue_suppress_dual: u64,
+    rescue_suppress_load: u64,
+    rescue_suppress_rate: u64,
+    rescue_submitted: u64,
     npc_reject_samples: Vec<String>,
     // B04/B05/B07 残差任务身份、耗时与排序诊断。
     residual_pending_kept: u64,
@@ -1451,6 +1463,28 @@ impl WindowDiagnostics {
             self.npc_reject_samples.remove(0);
         }
         self.npc_reject_samples.push(sample);
+    }
+
+    /// V7-01：记一个 Rescue 阶段的结局与耗时。
+    fn note_rescue_stage(
+        &mut self,
+        stage: RescueStage,
+        outcome: StageOutcome,
+        started: std::time::Instant,
+        candidates: u64,
+    ) {
+        let micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        self.rescue_stages[stage.index()].record(outcome, micros, candidates);
+    }
+
+    /// V7-01：从 `stage` 起（含）后面的阶段这一轮都没轮到：预算已耗尽，
+    /// 或更早的阶段已经交出结论提前返回。
+    fn rescue_not_run_from(&mut self, stage: RescueStage) {
+        for later in RescueStage::ALL {
+            if later.index() >= stage.index() {
+                self.rescue_stages[later.index()].record(StageOutcome::NotRun, 0, 0);
+            }
+        }
     }
 
     /// 警频的后缀最全（它多一道波形复核，也有跨窗序列）；其它频道只报
@@ -1524,6 +1558,22 @@ impl WindowDiagnostics {
                 self.candidates.second_published,
                 self.candidates.second_rejected,
                 self.candidates.facts
+            );
+            // V7-01：Rescue 分阶段结局与耗时，以及触发/抑制原因。
+            let police = format!(
+                "{police} rescue_stage {} [{}] {} [{}] {} [{}] rescue_trigger voice {} second {} suppress dual {} load {} rate {} subm {}",
+                RescueStage::Bandpass.id(),
+                self.rescue_stages[RescueStage::Bandpass.index()].describe(),
+                RescueStage::ExtraPhase.id(),
+                self.rescue_stages[RescueStage::ExtraPhase.index()].describe(),
+                RescueStage::HighDensity.id(),
+                self.rescue_stages[RescueStage::HighDensity.index()].describe(),
+                self.rescue_trigger_voice,
+                self.rescue_trigger_second,
+                self.rescue_suppress_dual,
+                self.rescue_suppress_load,
+                self.rescue_suppress_rate,
+                self.rescue_submitted
             );
             let police = match &self.confirm_sample {
                 Some(sample) => format!("{police} last confirm {sample}"),
@@ -1727,6 +1777,18 @@ impl WindowDiagnostics {
             npc_scope_hits: delta(self.npc_scope_hits, previous.npc_scope_hits),
             npc_refbank_missing: delta(self.npc_refbank_missing, previous.npc_refbank_missing),
             npc_reference_rows: delta(self.npc_reference_rows, previous.npc_reference_rows),
+            rescue_stages: std::array::from_fn(|index| {
+                self.rescue_stages[index].since(&previous.rescue_stages[index])
+            }),
+            rescue_trigger_voice: delta(self.rescue_trigger_voice, previous.rescue_trigger_voice),
+            rescue_trigger_second: delta(
+                self.rescue_trigger_second,
+                previous.rescue_trigger_second,
+            ),
+            rescue_suppress_dual: delta(self.rescue_suppress_dual, previous.rescue_suppress_dual),
+            rescue_suppress_load: delta(self.rescue_suppress_load, previous.rescue_suppress_load),
+            rescue_suppress_rate: delta(self.rescue_suppress_rate, previous.rescue_suppress_rate),
+            rescue_submitted: delta(self.rescue_submitted, previous.rescue_submitted),
             npc_reject_samples: self.npc_reject_samples.clone(),
             residual_pending_kept: delta(
                 self.residual_pending_kept,
@@ -1911,6 +1973,19 @@ impl WindowDiagnostics {
         self.npc_scope_hits += other.npc_scope_hits;
         self.npc_refbank_missing += other.npc_refbank_missing;
         self.npc_reference_rows += other.npc_reference_rows;
+        for (mine, theirs) in self
+            .rescue_stages
+            .iter_mut()
+            .zip(other.rescue_stages.iter())
+        {
+            mine.merge(theirs);
+        }
+        self.rescue_trigger_voice += other.rescue_trigger_voice;
+        self.rescue_trigger_second += other.rescue_trigger_second;
+        self.rescue_suppress_dual += other.rescue_suppress_dual;
+        self.rescue_suppress_load += other.rescue_suppress_load;
+        self.rescue_suppress_rate += other.rescue_suppress_rate;
+        self.rescue_submitted += other.rescue_submitted;
         if !other.npc_reject_samples.is_empty() {
             self.npc_reject_samples
                 .extend(other.npc_reject_samples.iter().cloned());
@@ -5708,11 +5783,22 @@ impl Radio {
             .discovery
             .as_ref()
             .is_some_and(|discovery| !discovery.kind_busy(SearchKind::PoliceFast));
-        let rescue_wanted = self.channel == Channel::Police
-            && ((polled.proposal.is_none() && fast_settled)
-                || (self.locked.is_some() && self.partner.is_none() && self.runner_up.is_some()));
-        if rescue_wanted && self.rescue_worth_trying(time) {
-            self.request_police_rescue(samples, time);
+        let voice_trigger = polled.proposal.is_none() && fast_settled;
+        let second_trigger =
+            self.locked.is_some() && self.partner.is_none() && self.runner_up.is_some();
+        let rescue_wanted = self.channel == Channel::Police && (voice_trigger || second_trigger);
+        if rescue_wanted {
+            if self.rescue_worth_trying(time) {
+                // V7-01：触发原因计数。两个条件同时成立时算「无提名」触发。
+                if voice_trigger {
+                    self.diag.rescue_trigger_voice += 1;
+                } else {
+                    self.diag.rescue_trigger_second += 1;
+                }
+                self.request_police_rescue(samples, time);
+            } else {
+                self.diag.rescue_suppress_dual += 1;
+            }
         }
         // 提案从搜索线程回到主线程的这一程单独计数：它一直是 0，说明原料根本
         // 没回来（`seq props`），而不是序列认不出来。
@@ -6572,13 +6658,16 @@ impl Radio {
         };
         // 过载退让时减少视图：连续超预算后只保留主视图，稳定后恢复。
         if self.view_probe >= discovery.scheduler.effective_views() {
+            self.diag.rescue_suppress_load += 1;
             return;
         }
         if self.police_rescue_window == Some(self.window_id) {
+            self.diag.rescue_suppress_rate += 1;
             return;
         }
         if let Some(last) = self.police_rescue_at {
             if time <= last || time - last < SearchKind::PoliceRescue.min_interval() {
+                self.diag.rescue_suppress_rate += 1;
                 return;
             }
         }
@@ -6595,6 +6684,7 @@ impl Radio {
         ) {
             self.police_rescue_at = Some(time);
             self.police_rescue_window = Some(self.window_id);
+            self.diag.rescue_submitted += 1;
         }
     }
 
@@ -7377,10 +7467,14 @@ impl Radio {
         // 决定。后台 open_searcher 没有 bank，旧条件让带通分支永远不可达。
         let can_bandpass = self.can_extract_bandpass();
         let can_confirm = self.can_confirm_waveform();
+        // V7-01：每个阶段各自记结局与耗时。行为（阶段顺序、预算检查点、
+        // 早返回条件）保持原样，这里只记录，不改参数。
         if self.budget_exceeded() {
             self.budget_limited = true;
+            self.diag.rescue_not_run_from(RescueStage::Bandpass);
             return Ok(None);
         }
+        let started = std::time::Instant::now();
         if can_bandpass {
             #[cfg(test)]
             {
@@ -7388,7 +7482,7 @@ impl Radio {
             }
             let speech = police_waveform::bandpass(samples);
             let voice_only = can_confirm;
-            if let Some(found) = self.probe_pass(
+            let found = match self.probe_pass(
                 &speech,
                 samples,
                 &waveform,
@@ -7399,17 +7493,48 @@ impl Radio {
                 config.density,
                 false,
                 ExtractionKind::Bandpass,
-            )? {
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    self.diag.note_rescue_stage(
+                        RescueStage::Bandpass,
+                        StageOutcome::Failed,
+                        started,
+                        0,
+                    );
+                    return Err(error);
+                }
+            };
+            if let Some(found) = found {
+                self.diag.note_rescue_stage(
+                    RescueStage::Bandpass,
+                    StageOutcome::Complete,
+                    started,
+                    1,
+                );
+                self.diag.rescue_not_run_from(RescueStage::ExtraPhase);
                 return Ok(Some(found));
             }
+            let outcome = if self.budget_exceeded() {
+                StageOutcome::Partial
+            } else {
+                StageOutcome::Complete
+            };
+            self.diag
+                .note_rescue_stage(RescueStage::Bandpass, outcome, started, 0);
+        } else {
+            self.diag
+                .note_rescue_stage(RescueStage::Bandpass, StageOutcome::NotRun, started, 0);
         }
         if self.budget_exceeded() {
             self.budget_limited = true;
+            self.diag.rescue_not_run_from(RescueStage::ExtraPhase);
             return Ok(None);
         }
+        let started = std::time::Instant::now();
         if !self.trim {
             let extra = [HOP / 4, HOP * 3 / 4];
-            if let Some(found) = self.probe_pass(
+            let found = match self.probe_pass(
                 samples,
                 samples,
                 &waveform,
@@ -7420,15 +7545,46 @@ impl Radio {
                 config.density,
                 true,
                 ExtractionKind::Enhanced,
-            )? {
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    self.diag.note_rescue_stage(
+                        RescueStage::ExtraPhase,
+                        StageOutcome::Failed,
+                        started,
+                        0,
+                    );
+                    return Err(error);
+                }
+            };
+            if let Some(found) = found {
+                self.diag.note_rescue_stage(
+                    RescueStage::ExtraPhase,
+                    StageOutcome::Complete,
+                    started,
+                    1,
+                );
+                self.diag.rescue_not_run_from(RescueStage::HighDensity);
                 return Ok(Some(found));
             }
+            let outcome = if self.budget_exceeded() {
+                StageOutcome::Partial
+            } else {
+                StageOutcome::Complete
+            };
+            self.diag
+                .note_rescue_stage(RescueStage::ExtraPhase, outcome, started, 0);
+        } else {
+            self.diag
+                .note_rescue_stage(RescueStage::ExtraPhase, StageOutcome::NotRun, started, 0);
         }
         if self.budget_exceeded() {
             self.budget_limited = true;
+            self.diag.rescue_not_run_from(RescueStage::HighDensity);
             return Ok(None);
         }
-        let rescue = self.probe_pass(
+        let started = std::time::Instant::now();
+        let rescue = match self.probe_pass(
             samples,
             samples,
             &waveform,
@@ -7439,7 +7595,18 @@ impl Radio {
             config.overlap_density,
             false,
             ExtractionKind::HighDensity,
-        )?;
+        ) {
+            Ok(found) => found,
+            Err(error) => {
+                self.diag.note_rescue_stage(
+                    RescueStage::HighDensity,
+                    StageOutcome::Failed,
+                    started,
+                    0,
+                );
+                return Err(error);
+            }
+        };
         let admitted = admitted_rescue(
             rescue,
             self.last_votes,
@@ -7449,6 +7616,17 @@ impl Radio {
         if admitted.is_none() {
             self.runner_up = None;
         }
+        let outcome = if self.budget_exceeded() {
+            StageOutcome::Partial
+        } else {
+            StageOutcome::Complete
+        };
+        self.diag.note_rescue_stage(
+            RescueStage::HighDensity,
+            outcome,
+            started,
+            u64::from(admitted.is_some()),
+        );
         Ok(admitted)
     }
 
@@ -13661,6 +13839,7 @@ mod v5_radio_tests {
         radio.request_police_rescue(&samples, 10.0);
         let discovery = radio.discovery.as_ref().unwrap();
         assert_eq!(discovery.submitted_of(SearchKind::PoliceRescue), 1);
+        assert_eq!(radio.diag.rescue_submitted, 1);
         // 同一窗口就算过了时间也不能重复派。
         radio.window_id = 1;
         radio.request_police_rescue(&samples, 11.0);
@@ -13672,6 +13851,8 @@ mod v5_radio_tests {
                 .submitted_of(SearchKind::PoliceRescue),
             1
         );
+        assert_eq!(radio.diag.rescue_submitted, 1);
+        assert_eq!(radio.diag.rescue_suppress_rate, 1);
         // 新窗口、时间也前进：可以再派一次。
         radio.window_id = 2;
         radio.request_police_rescue(&samples, 11.0);
@@ -13683,6 +13864,8 @@ mod v5_radio_tests {
                 .submitted_of(SearchKind::PoliceRescue),
             2
         );
+        assert_eq!(radio.diag.rescue_submitted, 2);
+        assert_eq!(radio.diag.rescue_suppress_rate, 1);
 
         // Fast 在途或待办时 busy=true；完成后才允许视为已结算。
         let discovery = radio.discovery.as_ref().unwrap();
@@ -13736,6 +13919,43 @@ mod v5_radio_tests {
             searcher.rescue_bandpass_runs, 1,
             "没有 bank 时带通提名分支也必须真的被执行"
         );
+        // V7-01：三个阶段的结局与耗时都要落进诊断。
+        let stages = &searcher.diag.rescue_stages;
+        for stage in RescueStage::ALL {
+            let stats = &stages[stage.index()];
+            assert_eq!(stats.complete, 1, "{} 应完整跑完一次", stage.id());
+            assert_eq!(stats.not_run, 0, "{} 不应被记成未跑", stage.id());
+            assert!(stats.micros_total > 0, "{} 应有耗时", stage.id());
+        }
+        let text = searcher.diag.describe(Channel::Police);
+        assert!(
+            text.contains("rescue_stage bandpass [c1 p0 n0 f0 cand0"),
+            "{text}"
+        );
+        assert!(text.contains("rescue_trigger voice 0 second 0"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V7-01：进 Rescue 时预算已经耗尽：三个阶段都记「未跑」，不假称跑过。
+    #[test]
+    fn v7_01_expired_rescue_budget_marks_every_stage_not_run() {
+        let (dir, _owner) = seeded("v7-01-budget", Channel::Police);
+        let mut searcher =
+            Radio::open_searcher(&dir, "zh-Hans", Channel::Police).expect("searcher opens");
+        searcher.search_kind = SearchKind::PoliceRescue;
+        searcher.budget_deadline = Some(std::time::Instant::now());
+        let samples = vec![0.0f32; 11025];
+        let _ = searcher
+            .discover_rescue(&samples, 1.0)
+            .expect("rescue returns without work");
+        assert_eq!(searcher.rescue_bandpass_runs, 0);
+        for stage in RescueStage::ALL {
+            let stats = &searcher.diag.rescue_stages[stage.index()];
+            assert_eq!(stats.not_run, 1, "{} 应记未跑", stage.id());
+            assert_eq!(stats.complete, 0);
+            assert_eq!(stats.micros_total, 0);
+        }
+        assert!(searcher.budget_limited);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

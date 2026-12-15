@@ -12,7 +12,7 @@ V7-06 会话头、V7-07 回放策略、V7-08 颜色回退。其余条目按实�
 
 | 编号 | 状态 | 说明 |
 | --- | --- | --- |
-| V7-01 | NOT_RUN | Rescue 分阶段预算/触发/过载控制未实现；需要配合真实警频日志重建结算基线。 |
+| V7-01 | 诊断基线 PASS（阶段结局/耗时/候选计数与触发/抑制原因有单测；未改任何参数）；分阶段预算、过载控制与实验矩阵 NOT_RUN（按方案先采真实日志基线）；`rescue_budget.csv` BLOCKED（缺真实游戏录音与旧模式对照日志） | Rescue 三阶段（bandpass/extra_phase/high_density）各自记完整/部分/未跑/失败、耗时、候选数；Rescue 触发（无提名/第二路缺口）与抑制（已有双路/过载负载/速率闸）分别计数；Fast 各结算状态沿用 `discovery_kind police_fast ...` 与调度器 detail。 |
 | V7-02 | PASS（跨平台配置/CLI/回放测试通过；Windows 插件与设置界面已由 CI run 49581938943 编译并跑通设置往返；真实音频 A/B/C 对照 BLOCKED） | `Settings.npc_completion_startup`（serde default=false，旧 JSON 可读）；`Stream::set_completion_startup`；插件 `LiveControls` 热更新并在建流时先应用再取 `session_header`；设置窗口新增复选框，Precision 下停用但保留已存偏好、不因保存重置；`hearclear-check --npc-completion-startup true\|false` 贯通串行/并发/manifest/报告；Precision 下切换开关不再误取消 Precision 自己的首句任务。 |
 | V7-03 | NOT_RUN | 第二路正式提交/来源追踪未实现。 |
 | V7-04 | NOT_RUN | 五来源统一候选池/跨视图消费未实现。 |
@@ -69,6 +69,8 @@ macOS 无法编译，已由 Windows CI（`workflow_dispatch`）验证：
   - 步骤全绿：Build HearClear DLL / Verify settings round-trip / Verify radio resource installation / Upload Windows package
 - 复现：`python3 -I scripts/v7_export_tests.py artifacts/v7/test_summary.json --ci-run <run id>`
   （脚本直接查 GitHub API 核对 run 结论，查不到就记 BLOCKED，不会伪造 PASS）
+- 批次 2（紧凑包参考行）追加：run `49588535308`（head `737af77`），结论 `success`
+  - https://github.com/mpegavi/HearClear/actions/runs/49588535308
 
 ## 5. 尚存限制（如实）
 
@@ -121,3 +123,55 @@ macOS 无法编译，已由 Windows CI（`workflow_dispatch`）验证：
 紧凑包这条路只解决「参考行取不到」这一种病因。到底是哪一种病，要看用户机器上
 `docs/npc-caption-triage.md` 列的那几行计数；本机没有游戏资源与真录音，无法自证。
 
+## 7. V7-01 诊断基线（不改参数）
+
+按方案「先做诊断基线（不调整参数）」实现阶段与触发原因的观测；没有改变
+Rescue/Fast 的预算数值、阶段顺序、提前返回条件或提交间隔。
+
+### 改动
+
+- `src/discovery_scheduler.rs`
+  - `RescueStage { Bandpass, ExtraPhase, HighDensity }`（`COUNT`/`ALL`/`index`/`id`）。
+  - `StageOutcome { Complete, Partial, NotRun, Failed }`。不含 `Cancelled`：排队期间被取消
+    的任务不会进入 `discover_rescue`（由调度器 `KindDelta.cancelled` 计数）；阶段一旦开跑
+    当前调度器没有中途取消信号。
+  - `StageStats`：按结局计数 + 候选数 + 耗时合计/最大，`record`/`since`/`merge`/`describe`。
+- `src/radio.rs`
+  - `WindowDiagnostics` 新增 `rescue_stages`、`rescue_trigger_voice`、`rescue_trigger_second`、
+    `rescue_suppress_dual`、`rescue_suppress_load`、`rescue_suppress_rate`、`rescue_submitted`；
+    `since()` 求区间增量（耗时 `micros_max` 保留累计最大，日志里如实标成 max），`merge()` 合并。
+  - `discover_rescue`：每个阶段用 `Instant` 计时并记录结局——找到候选早返回 → 该阶段
+    `Complete`（candidates=1），后续阶段 `NotRun`；`probe_pass` 中途撞预算会置
+    `budget_limited`，阶段记 `Partial`，下一检查点把后续阶段记 `NotRun`；`probe_pass`
+    返回错误记 `Failed`；模式跳过或进入前预算已耗尽记 `NotRun`。
+  - 触发/抑制计数：`probe_with_discovery` 里 `voice_trigger = 无提名且 Fast 已结算`、
+    `second_trigger = 已有主路且第二路空缺且有 runner_up`；`rescue_worth_trying` 为假记
+    `suppress dual`；`request_police_rescue` 中视图数不足记 `suppress load`、同窗或 0.5 s
+    速率闸记 `suppress rate`、`submit` 成功记 `subm`。
+  - 警频诊断行新增：
+    `rescue_stage bandpass [c.. p.. n.. f.. cand.. ms 合计/最大] extra_phase [...] high_density [...] rescue_trigger voice .. second .. suppress dual .. load .. rate .. subm ..`
+  - Fast 结算状态沿用现有 `discovery_kind police_fast ...`（started/full/partial/cand/nocand/
+    queue_timeout/hard_deadline/compute_budget/partial_budget/cancelled/invalid/replaced/
+    worker_error/expired_result/replaced_result/stale）与 queue/compute/e2e 分位数。
+
+### 验证
+
+本机 `cargo fmt --check`、`cargo check --all-targets`、`cargo test -- --test-threads=1`：
+724 通过 / 0 失败（其中新增 V7-01 用例 2 条，加强既有 2 条）。
+
+### 新增/加强测试
+
+- `discovery_scheduler::g01_tests::v7_01_stage_stats_record_since_merge_and_describe`
+- `radio::…::v7_01_expired_rescue_budget_marks_every_stage_not_run`
+- `t20_rescue_is_bounded_per_window_and_fast_busy_is_visible`：补 `rescue_submitted` 与
+  `rescue_suppress_rate` 断言。
+- `t21_background_rescue_reaches_bandpass_without_waveform_bank`：补三阶段 `complete=1`、
+  有耗时、诊断行含 `rescue_stage bandpass [...]` 的断言。
+
+### 仍缺（如实）
+
+- 未细分 `probe_pass` 内部（FFT/滤波、倒排内循环、排序、谱峰提名、owner 定向复核）的
+  子阶段耗时；当前只有 Rescue 三阶段级耗时与总 `probe_ms`。
+- 未做逐任务 serial 关联的阶段 trace，也没有改阶段预算/轮转/实验矩阵（方案 C/D）。
+- `rescue_budget.csv` 需要同一真实录音在旧单任务与分阶段模式下的实机日志，本机
+  无素材 → BLOCKED。

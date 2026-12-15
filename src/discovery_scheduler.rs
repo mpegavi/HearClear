@@ -143,6 +143,130 @@ impl ExtractionKind {
     }
 }
 
+/// V7-01：警频增强补查（Rescue）的三个阶段，执行顺序固定。
+///
+/// 旧代码只报「Rescue 整任务超没超预算」，分不清是哪个阶段吃掉的。把阶段
+/// 单独建模以后，诊断能回答「带通/额外相位/高密度各自跑了没有、跑完了没有、
+/// 花了多久、交了几个候选」——这是调整阶段预算之前必须先有的基线。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RescueStage {
+    /// 先说人声带通，再走常规提取。
+    Bandpass,
+    /// 额外相位（1/4 与 3/4 HOP）的增强提取。
+    ExtraPhase,
+    /// 高密度重算（`overlap_density`）。
+    HighDensity,
+}
+
+impl RescueStage {
+    pub const COUNT: usize = 3;
+    pub const ALL: [RescueStage; Self::COUNT] =
+        [Self::Bandpass, Self::ExtraPhase, Self::HighDensity];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Bandpass => 0,
+            Self::ExtraPhase => 1,
+            Self::HighDensity => 2,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Bandpass => "bandpass",
+            Self::ExtraPhase => "extra_phase",
+            Self::HighDensity => "high_density",
+        }
+    }
+}
+
+/// V7-01：一个救援阶段的结局。
+///
+/// 没有 `Cancelled`：任务在排队阶段被取消/替换时根本不会进入
+/// `discover_rescue`，那部分由调度器的 `KindDelta.cancelled` 计数；
+/// 一旦某个阶段开跑，我们的调度器没有中途取消信号，只会有
+/// `Complete`/`Partial`/`Failed`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageOutcome {
+    /// 阶段完整跑完，不论有没有找到候选。
+    Complete,
+    /// 阶段被预算截断；已经交出的候选仍然有效，但只算部分结论。
+    Partial,
+    /// 这一轮没轮到它：模式跳过、预算在进入前已耗尽、或更早阶段已提前结束。
+    NotRun,
+    /// 阶段执行出错。
+    Failed,
+}
+
+/// V7-01：一个救援阶段的累计计数与耗时。
+///
+/// 与调度器的 `KindTiming` 一样把「计数」和「耗时」放在一起；耗时是微秒，
+/// 没跑过的阶段不记耗时（`NotRun`/`Cancelled` 不算进平均）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageStats {
+    pub complete: u64,
+    pub partial: u64,
+    pub not_run: u64,
+    pub failed: u64,
+    /// 该阶段交付过的候选数（提名；不是最终入库数）。
+    pub candidates: u64,
+    pub micros_total: u64,
+    pub micros_max: u64,
+}
+
+impl StageStats {
+    pub fn record(&mut self, outcome: StageOutcome, micros: u64, candidates: u64) {
+        match outcome {
+            StageOutcome::Complete => self.complete = self.complete.saturating_add(1),
+            StageOutcome::Partial => self.partial = self.partial.saturating_add(1),
+            StageOutcome::NotRun => self.not_run = self.not_run.saturating_add(1),
+            StageOutcome::Failed => self.failed = self.failed.saturating_add(1),
+        }
+        if matches!(outcome, StageOutcome::Complete | StageOutcome::Partial) {
+            self.micros_total = self.micros_total.saturating_add(micros);
+            self.micros_max = self.micros_max.max(micros);
+        }
+        self.candidates = self.candidates.saturating_add(candidates);
+    }
+
+    pub fn since(&self, previous: &Self) -> Self {
+        let delta = |now: u64, then: u64| now.saturating_sub(then);
+        Self {
+            complete: delta(self.complete, previous.complete),
+            partial: delta(self.partial, previous.partial),
+            not_run: delta(self.not_run, previous.not_run),
+            failed: delta(self.failed, previous.failed),
+            candidates: delta(self.candidates, previous.candidates),
+            micros_total: delta(self.micros_total, previous.micros_total),
+            micros_max: self.micros_max,
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.complete = self.complete.saturating_add(other.complete);
+        self.partial = self.partial.saturating_add(other.partial);
+        self.not_run = self.not_run.saturating_add(other.not_run);
+        self.failed = self.failed.saturating_add(other.failed);
+        self.candidates = self.candidates.saturating_add(other.candidates);
+        self.micros_total = self.micros_total.saturating_add(other.micros_total);
+        self.micros_max = self.micros_max.max(other.micros_max);
+    }
+
+    /// 日志里的一段：`c完整 p部分 n未跑 f失败 cand候选 ms 合计/最大`。
+    pub fn describe(&self) -> String {
+        format!(
+            "c{} p{} n{} f{} cand{} ms {:.1}/{:.1}",
+            self.complete,
+            self.partial,
+            self.not_run,
+            self.failed,
+            self.candidates,
+            self.micros_total as f64 / 1000.0,
+            self.micros_max as f64 / 1000.0
+        )
+    }
+}
+
 /// 窗口身份：跨线程说明「这是哪一次采集的哪一路 PCM」。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowKey {
@@ -4845,5 +4969,47 @@ mod g01_tests {
         }
         std::fs::write(dir.join("worker_timing.csv"), csv).expect("worker timing");
         assert_reconciled(&scheduler, kind);
+    }
+    /// V7-01：救援阶段统计的记账、区间增量、合并与日志片段格式。
+    #[test]
+    fn v7_01_stage_stats_record_since_merge_and_describe() {
+        let mut stats = StageStats::default();
+        stats.record(StageOutcome::Complete, 1_500, 1);
+        stats.record(StageOutcome::Partial, 3_000, 0);
+        stats.record(StageOutcome::NotRun, 0, 0);
+        stats.record(StageOutcome::Failed, 999, 0);
+        assert_eq!(stats.complete, 1);
+        assert_eq!(stats.partial, 1);
+        assert_eq!(stats.not_run, 1);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.candidates, 1);
+        // 只有完整/部分跑完的阶段计入耗时；未跑和失败不算。
+        assert_eq!(stats.micros_total, 4_500);
+        assert_eq!(stats.micros_max, 3_000);
+        assert_eq!(stats.describe(), "c1 p1 n1 f1 cand1 ms 4.5/3.0");
+
+        let previous = stats;
+        stats.record(StageOutcome::Complete, 700, 2);
+        let delta = stats.since(&previous);
+        assert_eq!(delta.complete, 1);
+        assert_eq!(delta.partial, 0);
+        assert_eq!(delta.candidates, 2);
+        assert_eq!(delta.micros_total, 700);
+        // 最大值没有区间口径，保留累计最大。
+        assert_eq!(delta.micros_max, 3_000);
+
+        let mut merged = StageStats::default();
+        merged.merge(&previous);
+        merged.merge(&delta);
+        assert_eq!(merged.complete, 2);
+        assert_eq!(merged.micros_total, 5_200);
+        assert_eq!(merged.micros_max, 3_000);
+        assert_eq!(merged.candidates, 3);
+
+        // 阶段身份在日志里用完整名，便于按阶段聚合 CSV。
+        assert_eq!(RescueStage::Bandpass.id(), "bandpass");
+        assert_eq!(RescueStage::ExtraPhase.id(), "extra_phase");
+        assert_eq!(RescueStage::HighDensity.id(), "high_density");
+        assert_eq!(RescueStage::ALL.len(), RescueStage::COUNT);
     }
 }
