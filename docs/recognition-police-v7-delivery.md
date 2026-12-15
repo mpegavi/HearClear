@@ -254,3 +254,10 @@ Windows 侧 `#[cfg(windows)]` 代码未在本轮改动，但合并后的 Windows
 - NPC 对话缺 NFKC、`details()` 诊断字段、独立 `caption_deadline` 租约与
   `_verify_position` 上下文路径接入。
 - `police_fingerprint.py` 的 Opus 解码 / 游戏资产提取 / 312 样本跳过验证 **BLOCKED**。
+
+## 9. 发布（v2.23.0）
+
+- 版本：`Cargo.toml` / `Cargo.lock` 升级为 `2.23.0`，发布说明 `docs/releases/v2.23.0.md`。
+- 分支：`main` 发布提交 `c5f24b5` 后同步至 `task/audio-v2-v4`；annotated tag `v2.23.0` 指向 `c5f24b5`（tag 对象 `f0953a72cf7a67394e0b22f19129254975aea38e`）。
+- Windows tag 发布构建：run `49598291089`（https://github.com/mpegavi/HearClear/actions/runs/49598291089），`build` 与 `publish` 均 success；Release：https://github.com/mpegavi/HearClear/releases/tag/v2.23.0（published_at 2026-12-15T17:10:47Z），资产 `HearClear-v2.23.0-windows-x64.zip`（31,382,228 字节），`Mirror to the public update source` 步骤 success，公开更新源 `version.json` 已更新为 2.23.0（sha256 `0af2768f7c67dd05e9c25f1540c9fa6a358da5638caa8ce1f2cc5f563d7669fd`）。
+- 发布前 `workflow_dispatch` 验证：run `49596696927`（head `e405533`）success，包含设置往返与资源安装验证；tag 构建仅执行编译/打包/发布（tag 触发的 build 不跑这两项测试）。
