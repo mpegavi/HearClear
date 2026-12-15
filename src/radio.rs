@@ -249,6 +249,87 @@ impl Match {
     }
 }
 
+/// 为什么重置声学段（V6 G06）。
+///
+/// 静音只能边沿触发一次：连续静音里 `Radio::reset(Quiet)` 最多出现一次，
+/// 不能每拍重置、也不能每拍清共享缓存。采集格式/断流则无条件开启新段，
+/// 不受静音 latch 屏蔽。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResetReason {
+    /// 首次进入静音（警频边沿触发）。
+    Quiet,
+    /// Music / Radio / Npc 的静音保持超时。
+    SilenceHold,
+    /// 采集率、视图数或声道掩码变化。
+    FormatChange,
+    /// 采集流断开后重新开始。
+    CaptureReset,
+    /// 流初始化时的首个声学段。
+    Init,
+}
+
+impl ResetReason {
+    fn id(self) -> &'static str {
+        match self {
+            ResetReason::Quiet => "quiet",
+            ResetReason::SilenceHold => "silence_hold",
+            ResetReason::FormatChange => "format_change",
+            ResetReason::CaptureReset => "capture_reset",
+            ResetReason::Init => "init",
+        }
+    }
+}
+
+/// 各重置原因的累计次数（日志里按区间增量打印）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResetCounts {
+    quiet: u64,
+    silence_hold: u64,
+    format_change: u64,
+    capture_reset: u64,
+    init: u64,
+}
+
+impl ResetCounts {
+    fn record(&mut self, reason: ResetReason) {
+        match reason {
+            ResetReason::Quiet => self.quiet += 1,
+            ResetReason::SilenceHold => self.silence_hold += 1,
+            ResetReason::FormatChange => self.format_change += 1,
+            ResetReason::CaptureReset => self.capture_reset += 1,
+            ResetReason::Init => self.init += 1,
+        }
+    }
+
+    fn since(&self, earlier: &Self) -> Self {
+        Self {
+            quiet: self.quiet.saturating_sub(earlier.quiet),
+            silence_hold: self.silence_hold.saturating_sub(earlier.silence_hold),
+            format_change: self.format_change.saturating_sub(earlier.format_change),
+            capture_reset: self.capture_reset.saturating_sub(earlier.capture_reset),
+            init: self.init.saturating_sub(earlier.init),
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.quiet + self.silence_hold + self.format_change + self.capture_reset + self.init
+    }
+}
+
+/// 最近一次声学段重置的完整记录：原因、epoch 变化、静音时长、是否清全局
+/// 共享缓存与警情事实。
+#[derive(Clone, Debug, PartialEq)]
+struct ResetEvent {
+    reason: ResetReason,
+    old_epoch: u64,
+    new_epoch: u64,
+    view: usize,
+    layout: u64,
+    quiet_duration: f64,
+    cleared_shared_cache: bool,
+    cleared_facts: bool,
+}
+
 pub struct Radio {
     library: Library,
     analyzer: Analyzer,
@@ -261,6 +342,15 @@ pub struct Radio {
     shown: Option<Caption>,
     continuing: bool,
     quiet_since: Option<f64>,
+    /// 已经进入静音段（V6 G06 边沿状态）：静音中重复拍不再触发重置，
+    /// 直到下一次有声拍或采集格式变化。
+    quiet_latched: bool,
+    /// 最近一次 `analyze` 的音频时间，供重置记录计算静音时长。
+    audio_time: f64,
+    /// 各原因的重置累计次数与最近一次事件，日志按增量打印。
+    reset_counts: ResetCounts,
+    reset_reported: ResetCounts,
+    last_reset: Option<ResetEvent>,
     attempted_windows: u64,
     police: Option<Police>,
     /// 每个频道自己的窗口计数。放在 `Radio` 上而不是 `Police` 上：发现线程里
@@ -268,12 +358,7 @@ pub struct Radio {
     diag: WindowDiagnostics,
     /// 上一次周期报告时的计数，用来把日志印成增量。
     diag_reported: WindowDiagnostics,
-    /// 发现线程自己那一份计数。它跑在另一个 `Radio` 上，探了多少窗、票数最高
-    /// 到几只能随邮件回来；单独存一份，日志才能把「播放线程探了几窗」与
-    /// 「搜索线程探了几窗」分开印——混在一起时，搜索线程的 `windows` 会把
-    /// 播放线程的失败率盖掉，看上去像「一直在探、就是不出字」。
-    search_diag: WindowDiagnostics,
-    /// 上一次报告时的 `search_diag`。
+    /// 上一次报告时的 worker 侧诊断（G03：由 Discovery::worker_diag 提供）。
     search_reported: WindowDiagnostics,
     /// 调度器累计计数器的上一次读数，用来把累计值换算成这一窗的新增量。
     scheduler_seen: SchedulerSeen,
@@ -1304,6 +1389,17 @@ struct WindowDiagnostics {
     npc_display_suppressed: u64,
     npc_expired: u64,
     npc_rescue_sample: Option<String>,
+    /// V6 G03：NPC 后台搜索诊断补充——top1/top2/票差/位置、不同端点、对话
+    /// scope 命中、参考库缺失、以及带候选自身位置的拒绝样本（最多 3 条）。
+    npc_top1_votes: usize,
+    npc_top2_votes: usize,
+    npc_margin: usize,
+    npc_top1_position: f64,
+    npc_distinct_endpoints: usize,
+    npc_scope_windows: u64,
+    npc_scope_hits: u64,
+    npc_refbank_missing: u64,
+    npc_reject_samples: Vec<String>,
     // B04/B05/B07 残差任务身份、耗时与排序诊断。
     residual_pending_kept: u64,
     residual_inflight: u64,
@@ -1339,6 +1435,15 @@ struct WindowDiagnostics {
 }
 
 impl WindowDiagnostics {
+    /// V6 G03：记录一条带候选自身位置的拒绝实例（有界 top-K）。
+    fn note_npc_reject(&mut self, sample: String) {
+        self.npc_sample = Some(sample.clone());
+        if self.npc_reject_samples.len() >= 3 {
+            self.npc_reject_samples.remove(0);
+        }
+        self.npc_reject_samples.push(sample);
+    }
+
     /// 警频的后缀最全（它多一道波形复核，也有跨窗序列）；其它频道只报
     /// 「探了多少窗、几张票、卡在哪一道门」——这几项对所有频道都成立，
     /// 也正是判断「是没在探、还是探了没过门」所必需的。
@@ -1467,8 +1572,25 @@ impl WindowDiagnostics {
                 self.npc_display_suppressed,
                 self.npc_expired
             ));
+            text.push_str(&format!(
+                " npc_rank top1 {} top2 {} margin {} pos {:.3} endpoints {} scope {} hits {} ref_missing {}",
+                self.npc_top1_votes,
+                self.npc_top2_votes,
+                self.npc_margin,
+                self.npc_top1_position,
+                self.npc_distinct_endpoints,
+                self.npc_scope_windows,
+                self.npc_scope_hits,
+                self.npc_refbank_missing
+            ));
             if let Some(sample) = &self.npc_rescue_sample {
                 text.push_str(&format!(" last rescue {sample}"));
+            }
+            if !self.npc_reject_samples.is_empty() {
+                text.push_str(&format!(
+                    " rejects [{}]",
+                    self.npc_reject_samples.join(" ; ")
+                ));
             }
         }
         if let Some(sample) = &self.npc_sample {
@@ -1586,6 +1708,15 @@ impl WindowDiagnostics {
             ),
             npc_expired: delta(self.npc_expired, previous.npc_expired),
             npc_rescue_sample: self.npc_rescue_sample.clone(),
+            npc_top1_votes: self.npc_top1_votes,
+            npc_top2_votes: self.npc_top2_votes,
+            npc_margin: self.npc_margin,
+            npc_top1_position: self.npc_top1_position,
+            npc_distinct_endpoints: self.npc_distinct_endpoints,
+            npc_scope_windows: delta(self.npc_scope_windows, previous.npc_scope_windows),
+            npc_scope_hits: delta(self.npc_scope_hits, previous.npc_scope_hits),
+            npc_refbank_missing: delta(self.npc_refbank_missing, previous.npc_refbank_missing),
+            npc_reject_samples: self.npc_reject_samples.clone(),
             residual_pending_kept: delta(
                 self.residual_pending_kept,
                 previous.residual_pending_kept,
@@ -1755,6 +1886,29 @@ impl WindowDiagnostics {
         self.npc_expired += other.npc_expired;
         if other.npc_rescue_sample.is_some() {
             self.npc_rescue_sample = other.npc_rescue_sample.clone();
+        }
+        if other.npc_top1_votes > self.npc_top1_votes {
+            self.npc_top1_votes = other.npc_top1_votes;
+            self.npc_top1_position = other.npc_top1_position;
+        }
+        self.npc_top2_votes = self.npc_top2_votes.max(other.npc_top2_votes);
+        self.npc_margin = self.npc_margin.max(other.npc_margin);
+        self.npc_distinct_endpoints = self
+            .npc_distinct_endpoints
+            .max(other.npc_distinct_endpoints);
+        self.npc_scope_windows += other.npc_scope_windows;
+        self.npc_scope_hits += other.npc_scope_hits;
+        self.npc_refbank_missing += other.npc_refbank_missing;
+        if !other.npc_reject_samples.is_empty() {
+            self.npc_reject_samples
+                .extend(other.npc_reject_samples.iter().cloned());
+            let overflow = self.npc_reject_samples.len().saturating_sub(3);
+            if overflow > 0 {
+                self.npc_reject_samples.drain(0..overflow);
+            }
+            if let Some(last) = other.npc_reject_samples.last() {
+                self.npc_sample = Some(last.clone());
+            }
         }
         self.residual_pending_kept += other.residual_pending_kept;
         self.residual_inflight = self.residual_inflight.max(other.residual_inflight);
@@ -2345,11 +2499,15 @@ impl Radio {
             shown: None,
             continuing: false,
             quiet_since: None,
+            quiet_latched: false,
+            audio_time: 0.0,
+            reset_counts: ResetCounts::default(),
+            reset_reported: ResetCounts::default(),
+            last_reset: None,
             attempted_windows: 0,
             police,
             diag: WindowDiagnostics::default(),
             diag_reported: WindowDiagnostics::default(),
-            search_diag: WindowDiagnostics::default(),
             search_reported: WindowDiagnostics::default(),
             scheduler_seen: SchedulerSeen::default(),
             exported: None,
@@ -2434,6 +2592,7 @@ impl Radio {
             until_query: 0,
             push_started: None,
             pushed_seconds: 0.0,
+            offline_replay: false,
             shared_hits: 0,
             shared_misses: 0,
             radio: self,
@@ -2640,6 +2799,7 @@ impl Radio {
 
     fn analyze(&mut self, views: &[&[f32]], rate: u32, time: f64) -> Result<()> {
         self.window_id = self.window_id.wrapping_add(1);
+        self.audio_time = time;
         // 普通拍推进到哪里是独立的基准：首句探测的结果不能让它倒退。
         self.last_regular_capture_end = self.last_regular_capture_end.max(time);
         // 上一窗的峰不能拿来解释这一窗。查询若没命中，就当这一窗测不出来。
@@ -2673,7 +2833,7 @@ impl Radio {
                         .locked
                         .is_some_and(|locked| time - locked.observed_at > self.music_coast())
                 {
-                    self.reset();
+                    self.reset(ResetReason::SilenceHold);
                 }
             } else if matches!(self.channel, Channel::Radio | Channel::Npc) {
                 // 音频短暂断流/欠速时保留已经上屏的那句（上游
@@ -2691,14 +2851,20 @@ impl Radio {
                     .locked
                     .is_some_and(|locked| time - locked.observed_at > memory)
                 {
-                    self.reset();
+                    self.reset(ResetReason::SilenceHold);
                 }
-            } else {
-                self.reset();
+            } else if !self.quiet_latched {
+                // V6 G06：静音是边沿事件。原来这里每拍 `reset()`，把刚记下的
+                // `quiet_since` 清掉、再递增 epoch、再清全局共享缓存：L21 警频
+                // 70 次 epoch 增长就是这么来的。进入静音只重置一次，之后的静音
+                // 拍什么都不做（保留卡片历史时钟），直到再次有声或采集格式变化。
+                self.reset(ResetReason::Quiet);
             }
+            self.quiet_latched = true;
             self.observe_media(time, None, sides, rate);
             return Ok(());
         }
+        self.quiet_latched = false;
         self.quiet_since = None;
         self.attempted_windows += 1;
         let mut samples = shared_resample(input, rate, config.rate);
@@ -3746,6 +3912,9 @@ struct Polled {
     /// 搜索线程这一窗的提名与命中，按序列要的形状带回来。主线程拿它喂
     /// `Sequence::step_many`，序列才知道「这一窗又看见谁了、接在哪儿」。
     feed: Option<WindowFeed>,
+    /// 保留给协议完整；V6 G03 起 worker 诊断由 `Discovery::worker_diag` 汇总，
+    /// owner 不再从 poll 合并（防止 publish/poll 重复计数）。
+    #[allow(dead_code)]
     diagnostics: Option<WindowDiagnostics>,
     /// 这份结论来自哪一类搜索。首句探测的结果走更严的准入门。
     source: Option<SearchKind>,
@@ -3818,6 +3987,10 @@ struct Discovery {
     /// 有界调度器：每类搜索一条独立队列（1 在途 + 1 待办 + 1 结果槽），
     /// 采集段一变，旧 epoch 的在途与待办全部作废。
     scheduler: Arc<Scheduler>,
+    /// V6 G03：worker 在任务完成时自行汇总的诊断。结果即使被覆盖、过期、
+    /// 取消或从未被 owner 收取，这里的计数也不会丢；owner 不再从 poll 合并，
+    /// 同一份诊断不会在 publish 与 poll 各加一次。
+    worker_diag: Arc<Mutex<WindowDiagnostics>>,
     /// 单调时钟。排队与计算耗时用它，音频时间另算。
     clock: Arc<SystemClock>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -3836,6 +4009,7 @@ impl Discovery {
         let mailbox = Arc::new(Mailbox::new());
         let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
         let clock = Arc::new(SystemClock::new());
+        let worker_diag = Arc::new(Mutex::new(WindowDiagnostics::default()));
         // 一类 worker：只做 `only` 指定的种类，或做除了 `exclude` 之外的全部种类。
         // 打开库失败/超时都在这里收口，返回时保证线程已经停掉或已 join。
         let spawn_worker = |only: Option<SearchKind>,
@@ -3847,6 +4021,7 @@ impl Discovery {
             let worker = Arc::clone(&mailbox);
             let worker_scheduler = Arc::clone(&scheduler);
             let worker_clock = Arc::clone(&clock);
+            let worker_diag = Arc::clone(&worker_diag);
             let (started, started_rx) = mpsc::channel();
             let thread = std::thread::Builder::new()
                 .name(name)
@@ -3864,6 +4039,7 @@ impl Discovery {
                         worker,
                         worker_scheduler,
                         worker_clock,
+                        worker_diag,
                         only,
                         exclude,
                     );
@@ -3950,6 +4126,7 @@ impl Discovery {
         Ok(Self {
             mailbox,
             scheduler,
+            worker_diag,
             clock,
             thread: Some(thread),
             rescue_thread,
@@ -4058,7 +4235,14 @@ impl Discovery {
         self.scheduler.report(kind).submitted as usize
     }
 
-    fn detail(&self, _consume: bool) -> String {
+    fn worker_diag_snapshot(&self) -> WindowDiagnostics {
+        self.worker_diag
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    fn detail(&self, consume: bool) -> String {
         let kinds = [
             SearchKind::PoliceFast,
             SearchKind::PoliceRescue,
@@ -4066,13 +4250,18 @@ impl Discovery {
             SearchKind::NpcStartup,
         ];
         let mut per_kind = String::new();
+        let mut lines = String::new();
         let mut submitted = 0usize;
         let mut replaced = 0usize;
         let mut superseded = 0usize;
         let mut searched = 0usize;
         let mut stale = 0usize;
+        let mut search_last: Option<u64> = None;
+        let mut search_max: Option<u64> = None;
         for kind in kinds {
             let report = self.scheduler.report(kind);
+            let delta = self.scheduler.report_interval(kind, consume);
+            let timing = self.scheduler.timing(kind, consume);
             submitted += report.submitted as usize;
             replaced += report.replaced as usize;
             superseded += report.replaced_result as usize;
@@ -4085,19 +4274,80 @@ impl Discovery {
                 report.replaced,
                 report.published
             ));
+            // V6 G01：真实耗时来自任务单调时钟（秒 → 毫秒），无样本打印 NA。
+            if let Some(last) = timing.compute_us.last_us {
+                search_last = Some(search_last.map_or(last, |value| value.max(last)));
+            }
+            if let Some(max) = timing.compute_us.max_us {
+                search_max = Some(search_max.map_or(max, |value| value.max(max)));
+            }
+            if report.submitted > 0
+                || report.published > 0
+                || report.consumed > 0
+                || report.settled > 0
+                || report.depth > 0
+                || delta.submitted > 0
+                || timing.compute_us.n > 0
+            {
+                lines.push_str(&format!(
+                    " | discovery_kind {} started {} full {} partial {} cand {} nocand {} queue_timeout {} hard_deadline {} compute_budget {} partial_budget {} cancelled {} invalid {} replaced {} worker_error {} expired_result {} replaced_result {} stale {} | queue_ms {} | compute_ms {} | e2e_ms {} | delta sub {} pub {} consumed {} settled {} | total sub {} pub {} consumed {} settled {} pcm_peak_kb {} has_result {}",
+                    kind.id(),
+                    delta.started,
+                    delta.finished_full,
+                    delta.finished_partial,
+                    delta.has_candidate,
+                    delta.no_candidate_complete,
+                    delta.queue_timeout,
+                    delta.hard_deadline,
+                    delta.compute_budget,
+                    delta.partial_budget,
+                    delta.cancelled,
+                    delta.invalid_identity,
+                    delta.replaced_pending,
+                    delta.worker_error,
+                    delta.expired_result,
+                    delta.replaced_result,
+                    delta.stale_publish,
+                    timing.queue_us.ms(),
+                    timing.compute_us.ms(),
+                    timing.end_to_end_us.ms(),
+                    delta.submitted,
+                    delta.published,
+                    delta.consumed,
+                    delta.settled,
+                    report.submitted,
+                    report.published,
+                    report.consumed,
+                    report.settled,
+                    report.pcm_high_water_bytes / 1024,
+                    report.has_result
+                ));
+            }
         }
         per_kind.push_str(&format!(
             " view_conflict {}",
             self.mailbox.lock().view_conflicts
         ));
+        let show_ms = |value: Option<u64>| {
+            value.map_or_else(
+                || "NA".to_string(),
+                |us| format!("{:.1}", us as f64 / 1000.0),
+            )
+        };
+        let (lock_wait_ns, lock_wait_max_ns) = self.scheduler.lock_wait_ns();
         format!(
-            " discovery submitted {} replaced {} superseded {} searched {} stale {} search_ms last 0 max 0{}{}",
+            " discovery submitted {} replaced {} superseded {} searched {} stale {} search_ms last {} max {}{}{} lock_wait_us total {} max {}{}",
             submitted,
             replaced,
             superseded,
             searched,
             stale,
+            show_ms(search_last),
+            show_ms(search_max),
             per_kind,
+            lines,
+            lock_wait_ns / 1000,
+            lock_wait_max_ns / 1000,
             self.scheduler.detail()
         )
     }
@@ -4216,6 +4466,7 @@ fn discovery_loop(
     mailbox: Arc<Mailbox>,
     scheduler: Arc<Scheduler>,
     clock: Arc<SystemClock>,
+    worker_diag: Arc<Mutex<WindowDiagnostics>>,
     only: Option<SearchKind>,
     exclude: Option<SearchKind>,
 ) {
@@ -4249,7 +4500,7 @@ fn discovery_loop(
                 proposals: Vec::new(),
                 started_at: now,
                 finished_at: now,
-                skipped: None,
+                skipped: Some(SkipReason::WorkerError),
                 diagnostics: "missing payload".into(),
                 serial: task.serial,
                 generation: task.generation,
@@ -4284,15 +4535,23 @@ fn discovery_loop(
         }
         searcher.budget_deadline = None;
         searcher.budget_limited = false;
+        let mut failed = false;
         let matched = match found {
             Ok(found) => found,
             Err(error) => {
+                failed = true;
                 mailbox.fail(format!("Discovery failed: {error}"));
                 None
             }
         };
+        let has_candidate = matched.is_some();
         let partner = searcher.runner_up.take();
         let diagnostics = std::mem::take(&mut searcher.diag);
+        // V6 G03：worker 侧汇总，与 owner 是否 poll 这份结果无关。
+        worker_diag
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .merge(&diagnostics);
         let feed = searcher.exported.take().unwrap_or_default();
         let published = Published {
             generation: job.generation,
@@ -4327,13 +4586,27 @@ fn discovery_loop(
                 work_micros: micros,
             })
             .collect();
+        // V6 G01：按真实结果结算，不把超预算/异常算成「正常无候选」。
+        let skipped = if failed {
+            Some(SkipReason::WorkerError)
+        } else if budget_limited {
+            Some(if has_candidate {
+                SkipReason::PartialBudget
+            } else {
+                SkipReason::ComputeBudget
+            })
+        } else if has_candidate {
+            None
+        } else {
+            Some(SkipReason::NoCandidateComplete)
+        };
         scheduler.publish(SearchResult {
             key: task.key,
             kind: task.kind,
             proposals,
             started_at: job_started,
             finished_at: job_finished,
-            skipped: budget_limited.then_some(SkipReason::Budget),
+            skipped,
             diagnostics: String::new(),
             serial: task.serial,
             generation: task.generation,
@@ -6173,25 +6446,17 @@ impl Radio {
         if polled.proposal.is_none() && discovery.scheduler.has_result(self.poll_kind()) {
             self.diag.candidates.view += 1;
         }
-        let mut diagnostics = polled.diagnostics.take();
         // 警频：每一拍都收一次 Rescue 结果，不因为 Fast 有提案就把它留在
         // 结果槽里饿死。Fast 没提名时 Rescue 当主提名；Fast 已有提名时，
         // Rescue 的候选只作为第二路提名，交给 owner 侧重新做声学确认。
         if self.channel == Channel::Police {
-            let mut rescue = discovery.poll(SearchKind::PoliceRescue, time, ttl, view);
+            let rescue = discovery.poll(SearchKind::PoliceRescue, time, ttl, view);
             if rescue.expired {
                 self.diag.candidates.expired += 1;
             }
             if rescue.proposal.is_none() && discovery.scheduler.has_result(SearchKind::PoliceRescue)
             {
                 self.diag.candidates.view += 1;
-            }
-            if let Some(more) = rescue.diagnostics.take() {
-                if let Some(existing) = diagnostics.as_mut() {
-                    existing.merge(&more);
-                } else {
-                    diagnostics = Some(more);
-                }
             }
             if rescue.proposal.is_some() || rescue.partner.is_some() {
                 if polled.proposal.is_none() {
@@ -6231,9 +6496,6 @@ impl Radio {
             let (expired, budget) = Self::scheduler_delta(&mut self.scheduler_seen, &report, kind);
             self.diag.candidates.expired += expired;
             self.diag.candidates.budget += budget;
-        }
-        if let Some(diagnostics) = diagnostics.as_ref().or(polled.diagnostics.as_ref()) {
-            self.search_diag.merge(diagnostics);
         }
         // 首句探测结果在 owner 侧的最后一道有效期门：当前语境仍允许首句、
         // 且结果来自当前采集段、当前布局、当前采样率、不越过当前音频时刻。
@@ -6654,12 +6916,13 @@ impl Radio {
         ) {
             Ok(Some(rows)) => rows,
             _ => {
+                self.diag.npc_refbank_missing += 1;
                 return NpcReferenceCheck {
                     failure: Some(NpcReferenceFailure::MissingReference),
                     hashes: 0,
                     age: 0.0,
                     observed: 0.0,
-                }
+                };
             }
         };
         let Some((origin, count, end)) =
@@ -7743,14 +8006,18 @@ impl Radio {
         } else {
             None
         };
-        let count_hit = |upper: &mut HashMap<(i64, i64), usize>,
-                         postings: &[(i64, i64)],
-                         times: &BTreeSet<i32>| {
+        let mut scope_hits = 0u64;
+        let mut count_hit = |upper: &mut HashMap<(i64, i64), usize>,
+                             postings: &[(i64, i64)],
+                             times: &BTreeSet<i32>| {
             for &(track, reference) in postings {
                 if only_track.is_some_and(|id| track != id)
                     || scope.as_ref().is_some_and(|ids| !ids.contains(&track))
                 {
                     continue;
+                }
+                if scope.is_some() {
+                    scope_hits += 1;
                 }
                 for &offset in times {
                     // 只记**精确位移**。上游 `compact_postings.py:grouped_votes`
@@ -7787,6 +8054,10 @@ impl Radio {
             }
             cached.insert(*hash, postings.clone());
             count_hit(&mut upper, &postings, times);
+        }
+        if scope.is_some() {
+            self.diag.npc_scope_windows += 1;
+            self.diag.npc_scope_hits += scope_hits;
         }
         self.diag.anchors += upper.len() as u64;
         let floor = config.min_votes / 2;
@@ -7893,10 +8164,19 @@ impl Radio {
         // decoys for rescue verification. Bounded to a handful.
         let mut npc_decoys: Vec<(i64, f64)> = Vec::new();
         // 排名第一的那条，不管它过不过门：这个数才是「门槛 vs 数据」的判据。
-        if let Some(&((track, _), votes)) = ranked.first() {
+        if let Some(&((track, shift), votes)) = ranked.first() {
             if votes > self.diag.top_votes {
                 self.diag.top_votes = votes;
                 self.diag.top_track = track;
+            }
+            if npc {
+                let top2 = ranked.get(1).map_or(0, |&(_, v)| v);
+                if votes >= self.diag.npc_top1_votes {
+                    self.diag.npc_top1_votes = votes;
+                    self.diag.npc_top1_position = shift as f64 * frame + duration;
+                }
+                self.diag.npc_top2_votes = self.diag.npc_top2_votes.max(top2);
+                self.diag.npc_margin = self.diag.npc_margin.max(votes.saturating_sub(top2));
             }
         }
         for ((track, shift), votes) in ranked {
@@ -7999,6 +8279,10 @@ impl Radio {
                     (duration - f64::from(recent_span.1) * frame).max(0.0)
                 },
             };
+            if npc {
+                self.diag.npc_distinct_endpoints =
+                    self.diag.npc_distinct_endpoints.max(recent_ends.len());
+            }
             let rescue_ok =
                 npc && npc_rescue_eligible(npc_quality, fresh.len(), votes, floor_votes);
             if fresh.len() < 2 {
@@ -8095,19 +8379,22 @@ impl Radio {
                                 votes,
                             });
                             self.diag.npc_rescue_sample = Some(format!(
-                                "track {track} eligible {} hashes {} ends {} coverage {:.2} span {:.2} age {:.2} votes {votes} fresh_ends {}",
+                                "track {track} pos {position:.3} eligible {} hashes {} ends {} coverage {:.2} span {:.2} age {:.2} votes {votes} fresh_ends {}",
                                 quality.reject_reason(), quality.hashes, quality.ends, quality.coverage, quality.span, quality.age, fresh.len()
                             ));
                         }
                         self.diag.weak += 1;
-                        self.diag.npc_sample = Some(format!(
-                            "track {} hashes {} ends {} coverage {:.2} span {:.2} age {:.2}",
+                        self.diag.note_npc_reject(format!(
+                            "track {} pos {:.3} hashes {} ends {} coverage {:.2} span {:.2} age {:.2} votes {} fresh {}",
                             track,
+                            position,
                             quality.hashes,
                             quality.ends,
                             quality.coverage,
                             quality.span,
-                            quality.age
+                            quality.age,
+                            votes,
+                            fresh.len()
                         ));
                         weak = true;
                     }
@@ -8175,21 +8462,32 @@ impl Radio {
                     let check =
                         self.npc_reference_check(waveform_samples, rescue.track, rescue.position);
                     if !check.accepted() {
-                        match check.failure {
+                        let reason = match check.failure {
                             Some(NpcReferenceFailure::MissingReference) => {
                                 self.diag.npc_rescue_missing_reference += 1;
+                                "missing_reference"
                             }
                             Some(NpcReferenceFailure::Age) => {
                                 self.diag.npc_rescue_age += 1;
+                                "age"
                             }
                             _ => {
                                 self.diag.npc_rescue_alignment += 1;
+                                "alignment"
                             }
-                        }
+                        };
+                        self.diag.note_npc_reject(format!(
+                            "rescue track {} pos {:.3} rejected {} hashes {} age {:.2}",
+                            rescue.track, rescue.position, reason, check.hashes, check.age
+                        ));
                         continue;
                     }
                     if self.npc_competitor_accepted(waveform_samples, rescue.track, &npc_decoys) {
                         self.diag.npc_rescue_decoy += 1;
+                        self.diag.note_npc_reject(format!(
+                            "rescue track {} pos {:.3} rejected decoy",
+                            rescue.track, rescue.position
+                        ));
                         continue;
                     }
                     self.diag.npc_rescue_accepted += 1;
@@ -8198,6 +8496,7 @@ impl Radio {
                         "track {} accepted pos {:.3} hashes {} age {:.2} observed {:.3}",
                         rescue.track, rescue.position, check.hashes, check.age, check.observed
                     ));
+                    self.diag.npc_reject_samples.clear();
                     let shift = ((rescue.position - duration) / frame).round() as i64;
                     candidates.push((rescue.votes, rescue.track, shift, rescue.position));
                     candidates.sort_unstable_by_key(|&(votes, track, shift, _)| {
@@ -8907,7 +9206,24 @@ impl Radio {
         self.library.config.coast.max(MUSIC_MATCH_COAST)
     }
 
-    fn reset(&mut self) {
+    /// 只重置本频道的声学状态。静音边沿/保持超时走这里：不清全局共享特征
+    /// 缓存（内容寻址，跨频道复用），也不动警情事实。
+    fn reset(&mut self, reason: ResetReason) {
+        self.reset_segment(reason, false);
+    }
+
+    /// 真实采集段变化（格式变化、断流重开）：无条件开新段，并清全局共享
+    /// 特征缓存，避免不同采集格式的旧特征继续命中。
+    fn reset_capture(&mut self, reason: ResetReason) {
+        self.reset_segment(reason, true);
+    }
+
+    fn reset_segment(&mut self, reason: ResetReason, clear_shared_cache: bool) {
+        let old_epoch = self.acoustic_epoch;
+        let quiet_duration = self
+            .quiet_since
+            .map(|since| (self.audio_time - since).max(0.0))
+            .unwrap_or(0.0);
         self.startup_probe = false;
         self.last_sequence_feed = None;
         self.police_rescue_at = None;
@@ -8931,7 +9247,8 @@ impl Radio {
         self.last_caption_position = None;
         self.shown = None;
         self.continuing = false;
-        self.quiet_since = None;
+        // 不在这里清 `quiet_since`/`quiet_latched`：静音重置由边沿状态机管，
+        // 连续静音拍必须看到同一个 latch 才能保持「最多一次」。
         self.bridge = None;
         self.bridged = false;
         self.bridge_plan = None;
@@ -8942,8 +9259,10 @@ impl Radio {
         self.media_pairs.clear();
         self.media_queried = 0;
         self.view_hint = None;
-        // 采集重开＝新的音频段：上一段的查询特征与参考侧缓存都不该继续命中。
-        crate::fingerprint::forget_shared();
+        if clear_shared_cache {
+            // 采集重开＝新的音频段：上一段的查询特征与参考侧缓存都不该继续命中。
+            crate::fingerprint::forget_shared();
+        }
         // 采集段换了：旧 epoch 的在途任务、待办与结论全部作废。
         self.acoustic_epoch = self.acoustic_epoch.wrapping_add(1);
         if let Some(discovery) = &self.discovery {
@@ -8959,6 +9278,25 @@ impl Radio {
             if let Some(sequence) = &mut police.sequence {
                 sequence.reset();
             }
+        }
+        self.reset_counts.record(reason);
+        self.last_reset = Some(ResetEvent {
+            reason,
+            old_epoch,
+            new_epoch: self.acoustic_epoch,
+            view: self.view_probe,
+            layout: self.layout_id,
+            quiet_duration,
+            cleared_shared_cache: clear_shared_cache,
+            cleared_facts: false,
+        });
+    }
+
+    /// Stream::reset 在清声学段之外还会调用 `police.status.forget()`；把事实
+    /// 清理如实记到最近一次重置事件里，供日志区分「声学段重置」和「事实清空」。
+    fn mark_facts_cleared(&mut self) {
+        if let Some(event) = self.last_reset.as_mut() {
+            event.cleared_facts = true;
         }
     }
 }
@@ -9478,6 +9816,7 @@ mod tests {
         Discovery {
             mailbox: Arc::new(Mailbox::new()),
             scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
+            worker_diag: Arc::new(Mutex::new(WindowDiagnostics::default())),
             clock: Arc::new(SystemClock::new()),
             thread: None,
             rescue_thread: None,
@@ -10854,6 +11193,10 @@ pub struct Stream {
     /// 和「离线快放」：离线回放时音频比墙钟走得快得多，降频会拖慢基准。
     push_started: Option<std::time::Instant>,
     pushed_seconds: f64,
+    /// 离线回放（基准测试）标记：设置后不按墙钟判断实时过载与降频。
+    /// 机器负载会让同一段录音的推入速度慢于音频时长，不能因此把离线基准
+    /// 误判成实时追帧，否则串行/并发会得到不同结果。
+    offline_replay: bool,
     /// 上一次报告时共享特征缓存的累计命中/未命中，用来印每 12 秒的增量。
     /// 命中说明同一个窗被别的频道或别的相位复用过了，不必重算。
     shared_hits: u64,
@@ -10910,15 +11253,16 @@ impl Stream {
         self.limit = frames(config.window);
         self.until_query = frames(warmup);
         self.rate = rate;
-        self.reset_acoustic_segment();
+        self.reset_acoustic_segment(ResetReason::Init);
         self.format = None;
     }
 
     /// 新的声学段：连续重采样、流式会话、证据身份与在途提名全部作废。
     ///
     /// 只清与音频段相关的状态；警情业务状态由 `Radio::reset` 那一层管
-    /// （`status.forget()` 不在这里）。
-    fn reset_acoustic_segment(&mut self) {
+    /// （`status.forget()` 不在这里）。这里是真实采集段/格式变化入口，
+    /// 无条件开新 epoch 并清全局共享特征缓存，静音 latch 不能屏蔽它。
+    fn reset_acoustic_segment(&mut self, reason: ResetReason) {
         for view in &mut self.views {
             view.clear();
         }
@@ -10931,7 +11275,8 @@ impl Stream {
         self.pushed_seconds = 0.0;
         // 声学层全部作废：锁定录音、第二路与桥接、视图提示、发现线程、序列、
         // 待定候选……业务事实（警情卡）不在这里动。
-        self.radio.reset();
+        self.radio.reset_capture(reason);
+        self.radio.quiet_since = None;
     }
     /// 这一拍是不是插在正常查询中间的路人探测。
     ///
@@ -11014,7 +11359,7 @@ impl Stream {
         // 采集率或视图布局变了：旧段的声学状态（含在途发现结果）全部作废。
         let format = CaptureFormat::new(self.rate, views.len(), channel_mask);
         if self.format.is_some_and(|old| old != format) {
-            self.reset_acoustic_segment();
+            self.reset_acoustic_segment(ResetReason::FormatChange);
         }
         self.format = Some(format);
         // 布局身份随实际格式更新；首包就绑定，后续窗口 key 都带真实布局。
@@ -11028,13 +11373,14 @@ impl Stream {
         self.push_started
             .get_or_insert_with(std::time::Instant::now);
         self.pushed_seconds += pushed;
-        let catching_up = self
-            .push_started
-            .map(|started| {
-                let wall = started.elapsed().as_secs_f64();
-                wall > 0.0 && self.pushed_seconds > wall * 1.05
-            })
-            .unwrap_or(false);
+        let catching_up = self.offline_replay
+            || self
+                .push_started
+                .map(|started| {
+                    let wall = started.elapsed().as_secs_f64();
+                    wall > 0.0 && self.pushed_seconds > wall * 1.05
+                })
+                .unwrap_or(false);
         let clean = |sample: f32| {
             if sample.is_finite() {
                 sample.clamp(-1.0, 1.0)
@@ -11258,6 +11604,12 @@ impl Stream {
         }
     }
 
+    /// 标记离线回放（基准测试）：不按墙钟触发实时过载降频，保证同一输入
+    /// 在串行与并发回放下得到一致结果。
+    pub fn set_offline_replay(&mut self, offline: bool) {
+        self.offline_replay = offline;
+    }
+
     pub fn set_media_stereo_filter(&mut self, enabled: bool) {
         self.radio.media_filter = enabled;
     }
@@ -11306,7 +11658,7 @@ impl Stream {
     /// channel that recognises nothing says why instead of just staying quiet.
     pub fn diagnostics(&self) -> String {
         // 主线程那份（窗口计数）与 `police` 里那份（精验阶段的中间量）合并；
-        // 发现线程的计数在 `poll()` 收到提案时并进 `diag`。
+        // 发现线程的计数由 `Discovery::worker_diag` 单独提供（G03）。
         let mut diagnostics = self.radio.diag.clone();
         if let Some(police) = &self.radio.police {
             diagnostics.merge(&police.diagnostics);
@@ -11319,6 +11671,73 @@ impl Stream {
             text.push_str(&discovery.detail(false));
         }
         text
+    }
+
+    /// V6 G01：启动与日志轮转后固定打印的一行 session header——版本/构建、
+    /// 实际采集格式与视图、有效调度视图、资源库加载概况、NPC 开关与各队列
+    /// 预算/配置版本。`sched_views` 是调度器允许的视图数，不等于物理声道数。
+    pub fn session_header(&self) -> String {
+        let library = &self.radio.library;
+        let waveform_rev = library
+            .waveform_binding()
+            .map(|(_id, revision, _sig)| revision)
+            .unwrap_or_else(|_| "missing".into());
+        let (views, mask) = self
+            .format
+            .map(|format| (format.views, format.channel_mask))
+            .unwrap_or((self.views.len(), None));
+        let sched_views = self
+            .radio
+            .discovery
+            .as_ref()
+            .map(|discovery| discovery.scheduler.effective_views())
+            .unwrap_or(0);
+        let config_version = self
+            .radio
+            .discovery
+            .as_ref()
+            .map(|discovery| discovery.scheduler.config_version())
+            .unwrap_or(0);
+        let view_ids: Vec<usize> = (0..self.views.len()).collect();
+        format!(
+            "channel {} version {} build {} capture_rate {} physical_views {} capture_mask {} layout {} view_ids {:?} sched_views {} tracks {} npc_scope {} conversation {} waveform_bank {} rev {} spectral {} catalog {} police_meta {} reference_notice {} npc_notice {} config_version {} npc_mode {} startup_enabled {} budgets_ms fast {}/{} rescue {}/{} npc {}/{} startup {}/{}",
+            self.radio.channel.id(),
+            env!("CARGO_PKG_VERSION"),
+            option_env!("HEARCLEAR_BUILD_SHA").unwrap_or("unknown"),
+            self.rate,
+            views,
+            mask.map_or_else(|| "none".to_string(), |mask| format!("0x{mask:x}")),
+            self.radio.layout_id,
+            view_ids,
+            sched_views,
+            library.tracks.len(),
+            library.npc_scope.len(),
+            library.conversation.is_some(),
+            library.waveform_path.is_some(),
+            waveform_rev,
+            library.spectral_path.is_some(),
+            self.radio
+                .police
+                .as_ref()
+                .is_some_and(|police| police.catalog.is_some()),
+            library.police_metadata_path.is_some(),
+            library.reference_notice.as_deref().unwrap_or("none"),
+            library.npc_notice.as_deref().unwrap_or("none"),
+            config_version,
+            match self.radio.npc_mode {
+                NpcMode::Precision => "precision",
+                NpcMode::Completion => "completion",
+            },
+            self.radio.startup_enabled(),
+            SearchKind::PoliceFast.max_queue_wait_ms(),
+            SearchKind::PoliceFast.max_compute_ms(),
+            SearchKind::PoliceRescue.max_queue_wait_ms(),
+            SearchKind::PoliceRescue.max_compute_ms(),
+            SearchKind::NpcNormal.max_queue_wait_ms(),
+            SearchKind::NpcNormal.max_compute_ms(),
+            SearchKind::NpcStartup.max_queue_wait_ms(),
+            SearchKind::NpcStartup.max_compute_ms(),
+        )
     }
 
     /// Same text as [`Stream::diagnostics`], but clears the per-window maxima so
@@ -11385,8 +11804,14 @@ impl Stream {
         if self.radio.discovery.is_some() {
             // 搜索线程那一半单独印：它探的窗数和播放线程的失败率是两件事，
             // 混在一行里会把「主线程一个候选都没收到」读成「一直在探、就是
-            // 不出字」。只留能判断瓶颈的几项，不印整份。
-            let search = self.radio.search_diag.clone();
+            // 不出字」。数据来自 worker 侧汇总（G03），结果是否被 owner 收取
+            // 都不丢，也不会与 poll 重复计数。
+            let search = self
+                .radio
+                .discovery
+                .as_ref()
+                .map(|discovery| discovery.worker_diag_snapshot())
+                .unwrap_or_default();
             let delta = search.since(&self.radio.search_reported);
             self.radio.search_reported = search;
             text.push_str(&format!(
@@ -11403,9 +11828,87 @@ impl Stream {
                 delta.query_hashes,
                 delta.anchors
             ));
+            if self.radio.channel == Channel::Npc {
+                // V6 G03：后台搜索侧的完整准入门与救援诊断（含排名/范围/拒绝样本），
+                // 与 owner 侧确认诊断分开输出。
+                text.push_str(&format!(
+                    " | search_npc gate nom {} rej_fresh {} rej_span {} rej_hashes {} rej_ends {} rej_cov {} rej_age {} rej_vol {} rej_votes {} rej_text {} rescue elig {} att {} miss_ref {} decoy {} align {} age {} view {} ok {} regular {} rank top1 {} top2 {} margin {} pos {:.3} endpoints {} scope {} hits {} ref_missing {}",
+                    delta.npc_nominated,
+                    delta.npc_reject_fresh,
+                    delta.npc_reject_span,
+                    delta.npc_reject_hashes,
+                    delta.npc_reject_ends,
+                    delta.npc_reject_coverage,
+                    delta.npc_reject_age,
+                    delta.npc_reject_volume,
+                    delta.npc_reject_votes,
+                    delta.npc_reject_text_consensus,
+                    delta.npc_rescue_eligible,
+                    delta.npc_rescue_attempted,
+                    delta.npc_rescue_missing_reference,
+                    delta.npc_rescue_decoy,
+                    delta.npc_rescue_alignment,
+                    delta.npc_rescue_age,
+                    delta.npc_rescue_view_conflict,
+                    delta.npc_rescue_accepted,
+                    delta.npc_accepted_regular,
+                    delta.npc_top1_votes,
+                    delta.npc_top2_votes,
+                    delta.npc_margin,
+                    delta.npc_top1_position,
+                    delta.npc_distinct_endpoints,
+                    delta.npc_scope_windows,
+                    delta.npc_scope_hits,
+                    delta.npc_refbank_missing
+                ));
+                if let Some(sample) = &delta.npc_rescue_sample {
+                    text.push_str(&format!(" | search_npc last rescue {sample}"));
+                }
+                if !delta.npc_reject_samples.is_empty() {
+                    text.push_str(&format!(
+                        " | search_npc rejects [{}]",
+                        delta.npc_reject_samples.join(" ; ")
+                    ));
+                }
+            }
         }
         if let Some(discovery) = &self.radio.discovery {
             text.push_str(&discovery.detail(true));
+        }
+        {
+            // V6 G06：重置原因按区间增量打印；持续静音不会每拍刷日志。
+            let delta = self.radio.reset_counts.since(&self.radio.reset_reported);
+            if delta.total() > 0 {
+                let last = self
+                    .radio
+                    .last_reset
+                    .as_ref()
+                    .map(|event| {
+                        format!(
+                            "{} {}->{} quiet_ms {} cache {} facts {} layout {} view {}",
+                            event.reason.id(),
+                            event.old_epoch,
+                            event.new_epoch,
+                            (event.quiet_duration * 1000.0).round() as u64,
+                            event.cleared_shared_cache,
+                            event.cleared_facts,
+                            event.layout,
+                            event.view
+                        )
+                    })
+                    .unwrap_or_else(|| "none".into());
+                text.push_str(&format!(
+                    " | reset quiet {} hold {} fmt {} cap {} init {} epoch {} last {}",
+                    delta.quiet,
+                    delta.silence_hold,
+                    delta.format_change,
+                    delta.capture_reset,
+                    delta.init,
+                    self.radio.acoustic_epoch,
+                    last
+                ));
+            }
+            self.radio.reset_reported = self.radio.reset_counts;
         }
         self.radio.diag.probe_micros_max = 0;
         self.radio.diag.probe_micros_last = 0;
@@ -11413,10 +11916,6 @@ impl Stream {
         // `top` 数的是「这十二秒里最好的一条」，所以要清零；`best` 是过门之后
         // 的结论，留着当历史最好成绩。
         self.radio.diag.top_votes = 0;
-        self.radio.search_diag.probe_micros_max = 0;
-        self.radio.search_diag.probe_micros_last = 0;
-        self.radio.search_diag.sample = None;
-        self.radio.search_diag.top_votes = 0;
         if let Some(police) = self.radio.police.as_mut() {
             police.diagnostics.probe_micros_max = 0;
             police.diagnostics.probe_micros_last = 0;
@@ -11455,9 +11954,15 @@ impl Stream {
         for view in &mut self.views {
             view.clear();
         }
-        self.reset_acoustic_segment();
-        if let Some(police) = self.radio.police.as_mut() {
+        self.reset_acoustic_segment(ResetReason::CaptureReset);
+        let had_police = if let Some(police) = self.radio.police.as_mut() {
             police.status.forget();
+            true
+        } else {
+            false
+        };
+        if had_police {
+            self.radio.mark_facts_cleared();
         }
     }
 }
@@ -12977,6 +13482,7 @@ mod v5_radio_tests {
         Discovery {
             mailbox: Arc::new(Mailbox::new()),
             scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
+            worker_diag: Arc::new(Mutex::new(WindowDiagnostics::default())),
             clock: Arc::new(SystemClock::new()),
             thread: None,
             rescue_thread: None,
@@ -13905,6 +14411,433 @@ mod v5_radio_tests {
             std::fs::write(dir.join("v5_second_lane_candidates.jsonl"), out)
                 .expect("write candidate trace");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod g06_tests {
+    use super::*;
+
+    fn seeded(tag: &str, channel: Channel) -> (std::path::PathBuf, Radio) {
+        let dir = std::env::temp_dir().join(format!("hearclear-g06-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, channel, 2, 3.0).expect("fixture");
+        let radio = Radio::open_channel(&dir, "zh-Hans", channel).expect("opens");
+        (dir, radio)
+    }
+
+    fn quiet_views(rate: u32) -> Vec<f32> {
+        vec![0.0f32; rate as usize]
+    }
+
+    fn tone(rate: u32) -> Vec<f32> {
+        (0..rate as usize)
+            .map(|index| {
+                let t = index as f64 / f64::from(rate);
+                (0.2 * (std::f64::consts::TAU * 440.0 * t).sin()) as f32
+            })
+            .collect()
+    }
+
+    /// V6 G06 / S23：同一段静音 1000 拍最多一次警频声学重置，且静音重置
+    /// 不清全局共享缓存、不清警情事实。
+    #[test]
+    fn g06_thousand_quiet_frames_reset_police_acoustics_at_most_once() {
+        let (dir, mut radio) = seeded("quiet1000", Channel::Police);
+        let rate = radio.library.config.rate;
+        let views = quiet_views(rate);
+        let refs: [&[f32]; 1] = [&views];
+        let epoch0 = radio.acoustic_epoch;
+        for frame in 0..1000 {
+            radio
+                .analyze(&refs, rate, 10.0 + frame as f64 * 0.125)
+                .expect("quiet frame");
+        }
+        assert_eq!(
+            radio.acoustic_epoch,
+            epoch0.wrapping_add(1),
+            "1000 quiet frames must bump the epoch exactly once"
+        );
+        assert_eq!(radio.reset_counts.quiet, 1);
+        assert!(radio.quiet_latched, "still inside the same silence");
+        let event = radio.last_reset.as_ref().expect("reset recorded");
+        assert_eq!(event.reason, ResetReason::Quiet);
+        assert_eq!(event.old_epoch, epoch0);
+        assert_eq!(event.new_epoch, epoch0.wrapping_add(1));
+        assert!(
+            !event.cleared_shared_cache,
+            "quiet reset keeps shared cache"
+        );
+        assert!(!event.cleared_facts, "quiet does not end a pursuit");
+        // 卡片历史时钟不会被重置清掉：quiet_since 仍指向这次静音的起点。
+        assert_eq!(radio.quiet_since, Some(10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 两次独立静音各一次；中间有声恢复清 latch 且不额外增 epoch。
+    #[test]
+    fn g06_two_separate_silences_each_reset_once() {
+        let (dir, mut radio) = seeded("twice", Channel::Police);
+        let rate = radio.library.config.rate;
+        let quiet = quiet_views(rate);
+        let loud = tone(rate);
+        let epoch0 = radio.acoustic_epoch;
+        for frame in 0..50 {
+            radio
+                .analyze(&[&quiet], rate, 10.0 + frame as f64 * 0.125)
+                .expect("quiet");
+        }
+        assert_eq!(radio.acoustic_epoch, epoch0.wrapping_add(1));
+        radio.analyze(&[&loud], rate, 20.0).expect("audible");
+        assert!(!radio.quiet_latched, "audible clears the latch");
+        assert_eq!(
+            radio.acoustic_epoch,
+            epoch0.wrapping_add(1),
+            "returning to audible must not bump the epoch by itself"
+        );
+        for frame in 0..50 {
+            radio
+                .analyze(&[&quiet], rate, 30.0 + frame as f64 * 0.125)
+                .expect("quiet again");
+        }
+        assert_eq!(
+            radio.acoustic_epoch,
+            epoch0.wrapping_add(2),
+            "second silence is a second reset"
+        );
+        assert_eq!(radio.reset_counts.quiet, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 静音中发生真实采集格式变化：无条件新段、新 epoch，不被 latch 屏蔽；
+    /// 之后继续静音拍不再叠加 quiet 重置。
+    #[test]
+    fn g06_format_change_during_quiet_still_starts_a_new_epoch() {
+        let (dir, radio) = seeded("fmt", Channel::Police);
+        let mut stream = radio.stream(48_000).expect("stream");
+        let rate = stream.radio.library.config.rate;
+        let quiet = quiet_views(rate);
+        stream.radio.analyze(&[&quiet], rate, 10.0).expect("quiet");
+        assert!(stream.radio.quiet_latched);
+        let epoch = stream.radio.acoustic_epoch;
+        let chunk = vec![0.0f32; 4_800];
+        let views = [&chunk[..], &chunk[..], &chunk[..]];
+        stream
+            .push_views_layout(&views, 0.1, Some(0x3))
+            .expect("push");
+        stream
+            .push_views_layout(&views, 0.2, Some(0x7))
+            .expect("push");
+        assert_eq!(
+            stream.radio.acoustic_epoch,
+            epoch.wrapping_add(1),
+            "format change must reset even while quiet-latched"
+        );
+        let event = stream.radio.last_reset.as_ref().expect("event");
+        assert_eq!(event.reason, ResetReason::FormatChange);
+        assert!(
+            event.cleared_shared_cache,
+            "capture segment change clears shared cache"
+        );
+        let after_format = stream.radio.acoustic_epoch;
+        let quiet_again = quiet_views(rate);
+        for frame in 0..10 {
+            stream
+                .radio
+                .analyze(&[&quiet_again], rate, 11.0 + frame as f64 * 0.125)
+                .expect("quiet after format");
+        }
+        assert_eq!(
+            stream.radio.acoustic_epoch, after_format,
+            "format change already reset; continued silence must not add quiet resets"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 多声道反相：mid 抵消成 0 但原始声道有声，不能当成静音触发重置。
+    #[test]
+    fn g06_inverted_stereo_is_not_quiet_and_does_not_reset() {
+        let (dir, mut radio) = seeded("inverted", Channel::Police);
+        let rate = radio.library.config.rate;
+        let mid = vec![0.0f32; rate as usize];
+        let loud = tone(rate);
+        let inverted: Vec<f32> = loud.iter().map(|sample| -sample).collect();
+        let views: [&[f32]; 3] = [&mid, &loud, &inverted];
+        let epoch0 = radio.acoustic_epoch;
+        radio.analyze(&views, rate, 10.0).expect("analyze");
+        assert!(
+            !radio.quiet_latched,
+            "inverted channels are audible; the cancelled mid is not silence"
+        );
+        assert_eq!(radio.acoustic_epoch, epoch0);
+        assert_eq!(radio.reset_counts.quiet, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stream::reset 是采集段重置：记录 CaptureReset、清共享缓存并如实标记
+    /// 清事实；随后可再次进入静音边沿（新流）。
+    #[test]
+    fn g06_stream_reset_is_a_capture_reset_and_marks_fact_clear() {
+        let (dir, radio) = seeded("capture", Channel::Police);
+        let mut stream = radio.stream(48_000).expect("stream");
+        let epoch = stream.radio.acoustic_epoch;
+        stream.reset();
+        assert_eq!(stream.radio.acoustic_epoch, epoch.wrapping_add(1));
+        let event = stream.radio.last_reset.as_ref().expect("event");
+        assert_eq!(event.reason, ResetReason::CaptureReset);
+        assert!(event.cleared_shared_cache);
+        assert!(event.cleared_facts);
+        let rate = stream.radio.library.config.rate;
+        let quiet = quiet_views(rate);
+        stream.radio.analyze(&[&quiet], rate, 1.0).expect("quiet");
+        assert_eq!(stream.radio.reset_counts.quiet, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V6 G06：reset 原因按区间增量输出；同一段静音 1000 拍只出现一次
+    /// quiet=1，下一区间不再重复打印。设置 HEARCLEAR_V6_ARTIFACTS_DIR 时
+    /// 写出修复后实际 epoch/cache 证据。
+    #[test]
+    fn g06_reset_reason_log_reports_once_per_interval() {
+        let (dir, radio) = seeded("resetlog", Channel::Police);
+        let rate = radio.library.config.rate;
+        let mut stream = radio.stream(rate).expect("stream");
+        let views = quiet_views(rate);
+        let refs: [&[f32]; 1] = [&views];
+        let epoch0 = stream.radio.acoustic_epoch;
+        for frame in 0..1000 {
+            stream
+                .radio
+                .analyze(&refs, rate, 10.0 + frame as f64 * 0.125)
+                .expect("quiet frame");
+        }
+        let text = stream.take_diagnostics();
+        assert!(
+            text.contains("reset quiet 1 hold 0 fmt 0 cap 0") && text.contains(" | reset "),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("epoch {}", epoch0.wrapping_add(1))),
+            "{text}"
+        );
+        let next = stream.take_diagnostics();
+        assert!(
+            !next.contains(" | reset "),
+            "no repeated quiet reset: {next}"
+        );
+        if let Ok(artifact_dir) = std::env::var("HEARCLEAR_V6_ARTIFACTS_DIR") {
+            let path = std::path::PathBuf::from(artifact_dir).join("g06_quiet_reset.txt");
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let line = text
+                .lines()
+                .find(|line| line.contains(" | reset "))
+                .unwrap_or("");
+            let event = stream.radio.last_reset.as_ref().expect("event");
+            let content = format!(
+                "scenario: 1000 quiet frames via production Stream/Radio::analyze (inverted/mid not used)
+channel: police
+epoch_before: {}
+epoch_after: {}
+reset_counts: quiet={} hold={} fmt={} cap={} init={}
+last_reset: reason={:?} old_epoch={} new_epoch={} cleared_shared_cache={} cleared_facts={} quiet_since={:?}
+log_line: {line}
+next_interval_reset_line_present: false
+",
+                epoch0,
+                stream.radio.acoustic_epoch,
+                stream.radio.reset_counts.quiet,
+                stream.radio.reset_counts.silence_hold,
+                stream.radio.reset_counts.format_change,
+                stream.radio.reset_counts.capture_reset,
+                stream.radio.reset_counts.init,
+                event.reason,
+                event.old_epoch,
+                event.new_epoch,
+                event.cleared_shared_cache,
+                event.cleared_facts,
+                stream.radio.quiet_since,
+            );
+            std::fs::write(path, content).expect("g06 artifact");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod g01_g03_tests {
+    use super::*;
+
+    fn discovery_for_tests() -> Discovery {
+        Discovery {
+            mailbox: Arc::new(Mailbox::new()),
+            scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
+            worker_diag: Arc::new(Mutex::new(WindowDiagnostics::default())),
+            clock: Arc::new(SystemClock::new()),
+            thread: None,
+            rescue_thread: None,
+            startup_thread: None,
+        }
+    }
+
+    fn seeded(tag: &str, channel: Channel) -> (std::path::PathBuf, Radio) {
+        let dir = std::env::temp_dir().join(format!("hearclear-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, channel, 2, 3.0).expect("fixture");
+        let radio = Radio::open_channel(&dir, "zh-Hans", channel).expect("opens");
+        (dir, radio)
+    }
+
+    /// V6 G01：detail 打印真实搜索耗时；没有样本时打印 NA，不再硬编码 0。
+    #[test]
+    fn g01_detail_reports_real_timing_and_na_without_samples() {
+        let discovery = discovery_for_tests();
+        let text = discovery.detail(false);
+        assert!(
+            text.contains("search_ms last NA max NA"),
+            "no samples must be NA: {text}"
+        );
+        assert!(
+            !text.contains("search_ms last 0 max 0"),
+            "hardcoded zero timings are gone: {text}"
+        );
+        let key = WindowKey::new(0, 7, 9.0, 10.0, 48_000, 1);
+        discovery.scheduler.publish_test(SearchResult {
+            key,
+            kind: SearchKind::PoliceFast,
+            proposals: Vec::new(),
+            started_at: 10.0,
+            finished_at: 10.03,
+            skipped: None,
+            diagnostics: String::new(),
+            serial: 0,
+            generation: 0,
+            payload: None,
+        });
+        let text = discovery.detail(true);
+        assert!(text.contains("search_ms last 30.0 max 30.0"), "{text}");
+        assert!(text.contains("discovery_kind police_fast"), "{text}");
+        assert!(text.contains("compute_ms n 1 last 30.0"), "{text}");
+        let text = discovery.detail(true);
+        assert!(
+            text.contains("search_ms last NA max NA"),
+            "interval consumed -> NA: {text}"
+        );
+        assert!(
+            text.contains("total sub 0 pub 1 consumed 0 settled 1"),
+            "cumulative stays visible: {text}"
+        );
+    }
+
+    /// V6 G01：session header 记录版本、采集格式/视图、NPC 开关与队列预算。
+    #[test]
+    fn g01_session_header_records_capture_library_and_npc_switches() {
+        let (dir, radio) = seeded("g01-header", Channel::Npc);
+        let mut stream = radio.stream(48_000).expect("stream");
+        let chunk = vec![0.01f32; 4_800];
+        stream
+            .push_views_layout(&[&chunk[..], &chunk[..], &chunk[..]], 0.1, Some(0x3))
+            .expect("push");
+        let header = stream.session_header();
+        assert!(header.contains("channel npc"), "{header}");
+        assert!(
+            header.contains(concat!("version ", env!("CARGO_PKG_VERSION"))),
+            "{header}"
+        );
+        assert!(header.contains("capture_rate 48000"), "{header}");
+        assert!(header.contains("physical_views 3"), "{header}");
+        assert!(header.contains("capture_mask 0x3"), "{header}");
+        assert!(header.contains("view_ids [0, 1, 2]"), "{header}");
+        assert!(header.contains("npc_mode completion"), "{header}");
+        assert!(header.contains("startup_enabled false"), "{header}");
+        assert!(header.contains("budgets_ms fast 100/150"), "{header}");
+        stream.radio.set_completion_startup(true);
+        assert!(
+            stream.session_header().contains("startup_enabled true"),
+            "header reflects actual runtime switch"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V6 G03：worker 侧诊断独立累计；poll 不重复合并；NPC 排名/范围/拒绝样本
+    /// 都出现在日志里。
+    #[test]
+    fn g03_worker_diagnostics_are_not_double_counted_by_poll() {
+        let (dir, mut radio) = seeded("g03-diag", Channel::Npc);
+        let discovery = discovery_for_tests();
+        {
+            let mut diag = discovery
+                .worker_diag
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            diag.npc_nominated = 5;
+            diag.npc_reject_fresh = 2;
+            diag.npc_top1_votes = 9;
+            diag.npc_top2_votes = 7;
+            diag.npc_margin = 2;
+            diag.npc_top1_position = 1.230;
+            diag.npc_distinct_endpoints = 4;
+            diag.npc_scope_windows = 1;
+            diag.npc_scope_hits = 12;
+            diag.npc_refbank_missing = 1;
+            diag.npc_reject_samples
+                .push("track 3 pos 1.100 hashes 3 ends 2 coverage 0.40 span 0.30 age 0.10 votes 4 fresh 2".into());
+            diag.npc_sample = diag.npc_reject_samples.last().cloned();
+        }
+        let key = WindowKey::new(0, 1, 9.0, 10.0, 48_000, 1);
+        let mut published_diag = WindowDiagnostics::default();
+        published_diag.npc_nominated = 7;
+        discovery.scheduler.publish_test(SearchResult {
+            key,
+            kind: SearchKind::NpcNormal,
+            proposals: Vec::new(),
+            started_at: 10.0,
+            finished_at: 10.01,
+            skipped: None,
+            diagnostics: String::new(),
+            serial: 0,
+            generation: 0,
+            payload: Some(Arc::new(Published {
+                generation: 0,
+                time: 10.0,
+                matched: None,
+                partner: None,
+                diagnostics: published_diag,
+                feed: WindowFeed::default(),
+                micros: 0,
+                key,
+                kind: SearchKind::NpcNormal,
+                view: ViewId::PRIMARY,
+            })),
+        });
+        let _polled = discovery.poll(SearchKind::NpcNormal, 10.0, 0.5, ViewId::PRIMARY);
+        radio.discovery = Some(discovery);
+        let mut stream = radio.stream(48_000).expect("stream");
+        let text = stream.take_diagnostics();
+        assert!(
+            text.contains("search_npc gate nom 5 rej_fresh 2"),
+            "worker diagnostics shown once: {text}"
+        );
+        assert!(
+            !text.contains("nom 12"),
+            "polled diagnostics must not double count: {text}"
+        );
+        assert!(
+            text.contains(
+                "rank top1 9 top2 7 margin 2 pos 1.230 endpoints 4 scope 1 hits 12 ref_missing 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("search_npc rejects [track 3 pos 1.100"),
+            "{text}"
+        );
+        let next = stream.take_diagnostics();
+        assert!(
+            next.contains("search_npc gate nom 0 rej_fresh 0"),
+            "delta counters reset between reports: {next}"
+        );
+        assert!(next.contains("rank top1 9"), "{next}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

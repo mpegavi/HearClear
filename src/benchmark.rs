@@ -1491,6 +1491,7 @@ pub mod replay {
                     if *channel == Channel::Npc {
                         stream.set_npc_mode(plan.npc_mode);
                     }
+                    stream.set_offline_replay(true);
                     reports.push(ChannelReport {
                         channel: channel.id().to_string(),
                         opened: true,
@@ -2151,6 +2152,7 @@ pub mod replay {
             if channel == Channel::Npc {
                 stream.set_npc_mode(npc_mode);
             }
+            stream.set_offline_replay(true);
             let name = channel.id().to_string();
             let mut lanes = LaneState::default();
             let mut detections: Vec<Detection> = Vec::new();

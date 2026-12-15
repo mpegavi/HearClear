@@ -1,0 +1,11 @@
+{"token":1,"kind":"police_fast","event":"submitted","audio_time":20.000,"detail":"normal"}
+{"token":1,"kind":"police_fast","event":"started","audio_time":20.030,"detail":"normal"}
+{"token":1,"kind":"police_fast","event":"settled","audio_time":20.060,"detail":"completed_candidate"}
+{"token":2,"kind":"police_fast","event":"submitted","audio_time":20.060,"detail":"partial"}
+{"token":2,"kind":"police_fast","event":"started","audio_time":20.060,"detail":"partial"}
+{"token":2,"kind":"police_fast","event":"settled","audio_time":20.160,"detail":"partial_budget"}
+{"token":3,"kind":"police_fast","event":"submitted","audio_time":20.160,"detail":"queue_timeout"}
+{"token":3,"kind":"police_fast","event":"settled","audio_time":20.310,"detail":"queue_timeout"}
+{"token":4,"kind":"police_fast","event":"submitted","audio_time":20.310,"detail":"no_candidate"}
+{"token":4,"kind":"police_fast","event":"started","audio_time":20.310,"detail":"no_candidate"}
+{"token":4,"kind":"police_fast","event":"settled","audio_time":20.310,"detail":"no_candidate_complete"}

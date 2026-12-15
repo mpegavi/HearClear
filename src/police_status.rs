@@ -14,6 +14,7 @@ pub(crate) mod fact_view;
 #[cfg(any(windows, test))]
 pub(crate) mod render_policy;
 
+mod color;
 mod keys;
 pub(crate) mod lifecycle;
 mod metadata;
@@ -3262,14 +3263,13 @@ impl Intelligence {
                 let slice = component_slice(key, &field.values, field.observed_at, now)?;
                 let mut text = field_text(key, &slice)?;
                 if key.target == "wantedPhase" && field.value("state") == "heat" {
-                    text = format!(
-                        "区域警戒 · {}",
-                        if traits {
-                            "已掌握目标特征"
-                        } else {
-                            "目标特征未知"
-                        }
-                    );
+                    // V6 G10：有可见有效特征时标题简化为「区域警戒」，不再重复
+                    // 已掌握特征的说明；没有可显示特征时仍明确提示未知。
+                    text = if traits {
+                        "区域警戒".to_owned()
+                    } else {
+                        "区域警戒 · 目标特征未知".to_owned()
+                    };
                     // 需求 §7.1：标题不再带「N 星」。
                 } else if key.target == "visual"
                     || (key.target == "wantedPhase" && field.value("state") == "visual_lost")
@@ -3578,7 +3578,11 @@ impl Intelligence {
 
 #[cfg(test)]
 fn visual_age_label(text: &str, now: f64, observed_at: f64) -> String {
-    if now - observed_at >= VISUAL_STALE_AFTER {
+    if now - observed_at >= VISUAL_STALE_AFTER
+        && !text.starts_with("上次通报")
+        && !text.starts_with("最后通报")
+        && !text.starts_with("最后已知")
+    {
         format!("上次通报 · {text}")
     } else {
         text.into()
@@ -3814,9 +3818,12 @@ fn traits_known(fields: &BTreeMap<FieldKey, KnownField>, now: f64) -> bool {
             "clothing" => !field.value("description").is_empty() || !field.value("type").is_empty(),
             "mobility" => {
                 !matches!(field.value("mode"), "foot" | "on_foot")
-                    && ["model", "vehicleClass", "colorKey"]
+                    && (["model", "vehicleClass"]
                         .into_iter()
                         .any(|name| !field.value(name).is_empty())
+                        || ["colorLabel", "colorKey"]
+                            .into_iter()
+                            .any(|name| color::localize_color(field.value(name)).is_some()))
             }
             _ => false,
         }
@@ -7349,10 +7356,7 @@ mod tests {
         );
         // The trait hint and the star level are both added by the card, so the
         // label must not carry either of them a second time.
-        assert_eq!(
-            status.card(12.0).unwrap().heading,
-            "区域警戒 · 已掌握目标特征"
-        );
+        assert_eq!(status.card(12.0).unwrap().heading, "区域警戒");
     }
 
     #[test]
@@ -7367,10 +7371,7 @@ mod tests {
             10.0,
             10.0,
         );
-        assert_eq!(
-            known.card(12.0).unwrap().heading,
-            "区域警戒 · 已掌握目标特征"
-        );
+        assert_eq!(known.card(12.0).unwrap().heading, "区域警戒");
 
         // With no description at all, the label says so instead of guessing.
         let mut unknown = Status::default();
@@ -10820,22 +10821,22 @@ mod tests {
                     assert!(text.contains("健壮，白人男性"));
                 }
                 9 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征", "seq 9");
+                    assert_eq!(heading, "区域警戒", "seq 9");
                     assert!(ctx.heat.is_some());
                     assert!(text.contains("健壮，白人男性"), "heat keeps appearance");
                 }
                 10 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert_eq!(heading, "区域警戒");
                     assert!(text.contains("载具 · 追踪器信号正常"), "seq 10: {text}");
                     assert!(!text.contains("收到追踪器通报"), "seq 10 duplicate: {text}");
                     assert!(!text.contains("追踪器通报"), "seq 10 duplicate: {text}");
                 }
                 11 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert_eq!(heading, "区域警戒");
                     assert!(text.contains("载具 · 追踪器信号正常"));
                 }
                 12 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert_eq!(heading, "区域警戒");
                     assert!(text.contains("通报方向：向西"), "seq 12: {text}");
                     assert!(text.contains("通报载具：超级跑车"), "seq 12: {text}");
                     assert!(!text.contains("通报地点"), "no fake place: {text}");
@@ -10892,12 +10893,12 @@ mod tests {
                     assert_eq!(tracker.value("state"), "lost");
                 }
                 16 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert_eq!(heading, "区域警戒");
                     assert!(text.contains("最后通报向西"), "stale direction: {text}");
                     assert!(text.contains("通报载具：匹西亚狂热"));
                 }
                 17 | 18 | 19 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征", "seq {seq}");
+                    assert_eq!(heading, "区域警戒", "seq {seq}");
                     assert!(text.contains("通报载具：匹西亚狂热"));
                     assert!(!text.contains("通报方向"), "direction hidden: {text}");
                     assert!(text.contains("追踪器信号丢失"), "seq {seq}: {text}");
@@ -10957,22 +10958,22 @@ mod tests {
                 }
                 31 => {
                     assert_eq!(
-                        heading, "区域警戒 · 已掌握目标特征",
+                        heading, "区域警戒",
                         "new heat after loss wins heading but loss stays in context"
                     );
                     assert!(ctx.loss.is_some());
                     assert!(!text.contains("通报地点"), "no fake search place");
                 }
                 32 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert_eq!(heading, "区域警戒");
                     assert!(text.contains("健壮，白人男性"));
                 }
                 33 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert_eq!(heading, "区域警戒");
                     assert!(ctx.search.is_none());
                 }
                 34 => {
-                    assert_eq!(heading, "区域警戒 · 已掌握目标特征");
+                    assert_eq!(heading, "区域警戒");
                     assert!(
                         text.contains("健壮，白人男性，金色短发"),
                         "seq 34 combined person: {text}"
@@ -10980,7 +10981,7 @@ mod tests {
                 }
                 35 => {
                     assert_eq!(
-                        heading, "区域警戒 · 已掌握目标特征",
+                        heading, "区域警戒",
                         "possible comment does not change heading"
                     );
                     assert!(text.contains("健壮，白人男性，金色短发"));
@@ -11822,5 +11823,246 @@ mod tests {
             signature,
             "same time compute must be side-effect free"
         );
+    }
+
+    /// V6 G09 / P03：L21 实际出现的 `brightly colored超级跑车` 本地化为
+    /// `亮色超级跑车`，不猜具体色相；事实原始值保持不变。
+    #[test]
+    fn g09_brightly_colored_vehicle_is_localized_without_guessing() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{"model":"超级跑车","colorLabel":"brightly colored","mode":"car"}},
+                {"target":"wantedPhase","values":{"state":"heat"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let card = status.display_card(105.0).expect("display card");
+        let text = snapshot(&card);
+        assert!(text.contains("驾驶亮色超级跑车"), "{text}");
+        assert!(!text.contains("brightly colored"), "{text}");
+        // 标题：本卡确实呈现了可见载具特征，简化为「区域警戒」。
+        let heading = card
+            .heading
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert_eq!(heading, "区域警戒");
+        // 原始事实不被改写，诊断仍能看到原值。
+        let raw = status.card(105.0).expect("legacy card");
+        assert!(
+            raw.fields
+                .iter()
+                .any(|field| field.value.contains("brightly colored")),
+            "{:?}",
+            raw.fields.iter().map(|f| &f.value).collect::<Vec<_>>()
+        );
+    }
+
+    /// V6 G09：colorKey 归一化映射、中文 label 原样保留、车型已含颜色不重复、
+    /// 未知颜色不猜色且省略显示（原始值保留）。
+    #[test]
+    fn g09_color_key_normalization_model_contains_color_and_unknown() {
+        let key_only = display_of(
+            json!([{"target":"mobility","values":{"model":"超级跑车","colorKey":"Brightly-Colored","mode":"car"}}]),
+            105.0,
+        );
+        assert!(key_only.contains("驾驶亮色超级跑车"), "{key_only}");
+        assert!(!key_only.contains("Brightly-Colored"), "{key_only}");
+
+        let chinese = display_of(
+            json!([{"target":"mobility","values":{"model":"轿车","colorLabel":"深蓝色","mode":"car"}}]),
+            105.0,
+        );
+        assert!(chinese.contains("驾驶深蓝色轿车"), "{chinese}");
+
+        let embedded = display_of(
+            json!([{"target":"mobility","values":{"model":"红色跑车","colorLabel":"红色","mode":"car"}}]),
+            105.0,
+        );
+        assert_eq!(embedded.matches("红色").count(), 1, "{embedded}");
+
+        let unknown = display_of(
+            json!([{"target":"mobility","values":{"model":"超级跑车","colorLabel":"Chartreuse Surprise","mode":"car"}}]),
+            105.0,
+        );
+        assert!(unknown.contains("驾驶超级跑车"), "{unknown}");
+        assert!(!unknown.contains("Chartreuse"), "{unknown}");
+        // 未知颜色不算「已掌握有效特征」：只剩未知颜色时标题仍提示未知。
+        let unknown_only = card_of(
+            json!([
+                {"target":"mobility","values":{"colorLabel":"Chartreuse Surprise"}},
+                {"target":"wantedPhase","values":{"state":"heat"}}
+            ]),
+            105.0,
+        );
+        let heading = unknown_only
+            .heading
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert_eq!(heading, "区域警戒 · 目标特征未知");
+    }
+
+    /// V6 G10 / P08：历史威胁只保留一个「上次通报：」前缀，不出现
+    /// 「上次通报：通报持械」；Tone 仍为历史威胁，新鲜时文案不变。
+    #[test]
+    fn g10_historical_threat_prefix_is_not_duplicated() {
+        let fresh = card_of(
+            json!([{"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}}]),
+            105.0,
+        );
+        assert!(has_span(
+            &fresh,
+            "通报持械",
+            display_model::Tone::ThreatPossible
+        ));
+
+        let stale = card_of(
+            json!([{"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}}]),
+            225.0,
+        );
+        let text = snapshot(&stale);
+        assert!(text.contains("上次通报：持械"), "{text}");
+        assert!(!text.contains("上次通报：通报"), "{text}");
+        // 现有渲染策略：历史化行的语气是 Historical（不篡改确定度）。
+        assert!(has_span(
+            &stale,
+            "上次通报：持械",
+            display_model::Tone::Historical
+        ));
+    }
+
+    /// V6 G09/G10：用 L21 实际出现的事实组合驱动生产 Status→Composer→
+    /// DisplayCard，验证新卡面文案；设置 HEARCLEAR_V6_ARTIFACTS_DIR 时导出
+    /// before（L21 原日志）/after（当前实际输出）与颜色映射表。
+    #[test]
+    fn g09_g10_l21_card_before_after_uses_production_display_card() {
+        let effects = json!([
+            {"target":"wantedPhase","values":{"state":"heat"}},
+            {"target":"location","values":{"role":"incident","place":"24-7"}},
+            {"target":"mobility","values":{"model":"超级跑车","colorLabel":"brightly colored","mode":"car"}},
+            {"target":"appearance","values":{"subjectId":"first","description":"30多岁，白人男性，金色短发"}},
+            {"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}}
+        ]);
+        let fresh = card_of(effects.clone(), 105.0);
+        let fresh_text = snapshot(&fresh);
+        assert!(fresh_text.contains("标题：区域警戒"), "{fresh_text}");
+        assert!(fresh_text.contains("亮色超级跑车"), "{fresh_text}");
+        assert!(!fresh_text.contains("brightly colored"), "{fresh_text}");
+        assert!(fresh_text.contains("通报持械"), "{fresh_text}");
+        assert!(!fresh_text.contains("已掌握目标特征"), "{fresh_text}");
+
+        let aged = card_of(effects, 225.0);
+        let aged_text = snapshot(&aged);
+        assert!(
+            aged_text.contains("标题：上次通报：区域警戒"),
+            "{aged_text}"
+        );
+        assert_eq!(
+            aged_text.matches("上次通报：区域警戒").count(),
+            1,
+            "heading must render exactly once in one card: {aged_text}"
+        );
+        assert!(
+            aged_text.contains("最后已知载具：亮色超级跑车"),
+            "{aged_text}"
+        );
+        assert!(aged_text.contains("上次通报：持械"), "{aged_text}");
+        assert!(!aged_text.contains("上次通报：通报"), "{aged_text}");
+
+        if let Ok(artifact_dir) = std::env::var("HEARCLEAR_V6_ARTIFACTS_DIR") {
+            let dir = std::path::PathBuf::from(artifact_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let cases = [
+                "case_id: L21-card-fresh",
+                "source_timing: synthetic (facts=production reviewed report, onset=100s, now=105s)",
+                "before_l21: 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+                "after_production_display_card:",
+                fresh_text.trim_end(),
+                "",
+                "case_id: L21-card-aged",
+                "source_timing: synthetic (same facts, now=225s)",
+                "before_l21: 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+                "after_production_display_card:",
+                aged_text.trim_end(),
+                "",
+                "assertions: title simplified only when traits visible; 亮色 localized; historical threat single 上次通报 prefix",
+                "status: PASS",
+            ]
+            .join("\n")
+                + "\n";
+            std::fs::write(dir.join("police_card_cases.txt"), cases).expect("card cases");
+            let mut csv = String::from("raw_key,normalized_key,zh_display,source\n");
+            for (key, zh) in super::color::table() {
+                csv.push_str(&format!(
+                    "{key},{},{zh},color_vocab_enum\n",
+                    super::color::normalize_key(key)
+                ));
+            }
+            csv.push_str("brightly colored,brightly colored,亮色,observed_L21_colorLabel\n");
+            csv.push_str("红色,红色,红色,observed_metadata_zh_label\n");
+            csv.push_str("深蓝色,深蓝色,深蓝色,observed_zh_label\n");
+            csv.push_str("black,black,黑色,metadata_fixture_key\n");
+            csv.push_str(
+                "chartreuse surprise,chartreuse surprise,,unknown_omitted_raw_preserved\n",
+            );
+            std::fs::write(dir.join("color_mapping.csv"), csv).expect("color mapping");
+        }
+    }
+
+    /// 检查同类重复：车型/衣着已经含颜色时不再前置颜色；历史前缀不会叠加。
+    #[test]
+    fn g10_no_duplicate_color_or_historical_prefix_in_card_text() {
+        // 深蓝色 + 车型「蓝色轿车」：不再拼成「深蓝色蓝色轿车」。
+        let deep = display_of(
+            json!([{"target":"mobility","values":{"model":"蓝色轿车","colorLabel":"深蓝色","mode":"car"}}]),
+            105.0,
+        );
+        assert!(deep.contains("深蓝色轿车"), "{deep}");
+        assert!(!deep.contains("深蓝色蓝色"), "{deep}");
+
+        // 颜色「红色」+ 车型「深红色跑车」：车型已有红色系，不再前置。
+        let embedded_deep = display_of(
+            json!([{"target":"mobility","values":{"model":"深红色跑车","colorLabel":"红色","mode":"car"}}]),
+            105.0,
+        );
+        assert!(embedded_deep.contains("驾驶深红色跑车"), "{embedded_deep}");
+        assert_eq!(embedded_deep.matches("红色").count(), 1, "{embedded_deep}");
+
+        // 衣着款式已含颜色时不重复。
+        let clothing = display_of(
+            json!([{
+                "target":"clothing",
+                "values":{"subjectId":"first","colorLabel":"红色","type":"红色夹克"}
+            }]),
+            105.0,
+        );
+        assert!(clothing.contains("红色夹克"), "{clothing}");
+        assert!(!clothing.contains("红色红色"), "{clothing}");
+
+        // 整卡老化后不出现任何双前缀。
+        let aged = snapshot(&card_of(
+            json!([
+                {"target":"wantedPhase","values":{"state":"heat"}},
+                {"target":"location","values":{"role":"incident","place":"24-7"}},
+                {"target":"mobility","values":{"model":"超级跑车","colorLabel":"brightly colored","mode":"car"}},
+                {"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}},
+                {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}}
+            ]),
+            225.0,
+        ));
+        for doubled in [
+            "上次通报：上次通报",
+            "最后已知载具：最后已知",
+            "最后通报：最后通报",
+            "上次通报：最后已知",
+        ] {
+            assert!(!aged.contains(doubled), "{doubled} in {aged}");
+        }
+        assert!(!aged.contains("上次通报：通报"), "{aged}");
     }
 }

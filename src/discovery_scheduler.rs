@@ -17,6 +17,7 @@
 
 use std::any::Any;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// 搜索种类。数值越小优先级越高。
@@ -267,13 +268,244 @@ impl fmt::Debug for SearchTask {
     }
 }
 
-/// 任务为什么没跑完。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 任务为什么没跑完（V6 G01：按真实生命周期拆分结算原因）。
+///
+/// `None` 表示完整跑完且有候选；`NoCandidateComplete` 表示完整跑完且没有
+/// 候选（正常结论，不是失败）。其余原因都意味着任务没有完整跑完，不能
+/// 当成「无候选」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(dead_code)] // 全部原因保留稳定 id；部分原因只由调度器内部直接计数结算。
 pub enum SkipReason {
-    /// 超过预算，按检查点放弃剩余部分。
-    Budget,
-    /// 超过硬截止。
-    Deadline,
+    /// 待办超过队列等待上限，从未开始执行。
+    QueueTimeout,
+    /// 取出前已经过了端到端硬截止，从未开始执行。
+    HardDeadlineBeforeStart,
+    /// 开始执行但计算预算耗尽，且没有拿到完整结果。
+    ComputeBudget,
+    /// 预算耗尽前已经得到候选，剩余阶段没有跑完（部分结果）。
+    PartialBudget,
+    /// 取消 / epoch / generation 失效（在途回交时结算）。
+    Cancelled,
+    /// 待办身份（epoch / config / generation）不匹配。
+    InvalidIdentity,
+    /// 待办被同类别的更新提交顶掉（latest-only）。
+    ReplacedPending,
+    /// worker 异常或缺失载荷。
+    WorkerError,
+    /// 完整跑完且没有候选（正常结论）。
+    NoCandidateComplete,
+}
+
+impl SkipReason {
+    #[allow(dead_code)] // 诊断/日志使用稳定 id。
+    pub fn id(self) -> &'static str {
+        match self {
+            SkipReason::QueueTimeout => "queue_timeout",
+            SkipReason::HardDeadlineBeforeStart => "hard_deadline_before_start",
+            SkipReason::ComputeBudget => "compute_budget",
+            SkipReason::PartialBudget => "partial_budget",
+            SkipReason::Cancelled => "cancelled",
+            SkipReason::InvalidIdentity => "invalid_identity",
+            SkipReason::ReplacedPending => "replaced_pending",
+            SkipReason::WorkerError => "worker_error",
+            SkipReason::NoCandidateComplete => "no_candidate_complete",
+        }
+    }
+
+    /// 是否属于预算/时限导致的未完成。
+    pub fn is_budget(self) -> bool {
+        matches!(
+            self,
+            SkipReason::QueueTimeout
+                | SkipReason::HardDeadlineBeforeStart
+                | SkipReason::ComputeBudget
+                | SkipReason::PartialBudget
+        )
+    }
+}
+
+/// 有界耗时统计（V6 G01）：固定 256 样本环形缓冲，分位数为近似值，样本
+/// 为空时所有分位/最大/最近值都是 `None`（日志打印 NA，不用 0 冒充）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimingSummary {
+    pub n: u64,
+    pub last_us: Option<u64>,
+    pub max_us: Option<u64>,
+    pub p50_us: Option<u64>,
+    pub p95_us: Option<u64>,
+    pub p99_us: Option<u64>,
+}
+
+impl TimingSummary {
+    pub fn ms(&self) -> String {
+        let show = |value: Option<u64>| {
+            value.map_or_else(|| "NA".to_string(), |v| format!("{:.1}", v as f64 / 1000.0))
+        };
+        format!(
+            "n {} last {} p50 {} p95 {} p99 {} max {}",
+            self.n,
+            show(self.last_us),
+            show(self.p50_us),
+            show(self.p95_us),
+            show(self.p99_us),
+            show(self.max_us)
+        )
+    }
+}
+
+const TIMING_RING: usize = 256;
+
+#[derive(Clone, Debug, Default)]
+struct TimingTracker {
+    /// 最近样本（累计视角的分位数）。
+    recent: std::collections::VecDeque<u64>,
+    /// 上一次报告以来的样本（区间增量的分位数）。
+    interval: std::collections::VecDeque<u64>,
+    total_n: u64,
+    total_max: u64,
+    total_last: Option<u64>,
+    interval_n: u64,
+    interval_max: u64,
+    interval_last: Option<u64>,
+}
+
+impl TimingTracker {
+    fn record(&mut self, micros: u64) {
+        if self.recent.len() == TIMING_RING {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(micros);
+        self.total_n += 1;
+        self.total_max = self.total_max.max(micros);
+        self.total_last = Some(micros);
+        if self.interval.len() == TIMING_RING {
+            self.interval.pop_front();
+        }
+        self.interval.push_back(micros);
+        self.interval_n += 1;
+        self.interval_max = self.interval_max.max(micros);
+        self.interval_last = Some(micros);
+    }
+
+    fn summary(
+        ring: &std::collections::VecDeque<u64>,
+        n: u64,
+        last: Option<u64>,
+        max: u64,
+    ) -> TimingSummary {
+        if n == 0 || ring.is_empty() {
+            return TimingSummary::default();
+        }
+        let mut sorted: Vec<u64> = ring.iter().copied().collect();
+        sorted.sort_unstable();
+        let pick = |fraction: f64| -> Option<u64> {
+            if sorted.is_empty() {
+                None
+            } else {
+                let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
+                Some(sorted[index.min(sorted.len() - 1)])
+            }
+        };
+        TimingSummary {
+            n,
+            last_us: last,
+            max_us: Some(max),
+            p50_us: pick(0.50),
+            p95_us: pick(0.95),
+            p99_us: pick(0.99),
+        }
+    }
+
+    fn cumulative(&self) -> TimingSummary {
+        Self::summary(&self.recent, self.total_n, self.total_last, self.total_max)
+    }
+
+    fn interval(&mut self, consume: bool) -> TimingSummary {
+        let summary = Self::summary(
+            &self.interval,
+            self.interval_n,
+            self.interval_last,
+            self.interval_max,
+        );
+        if consume {
+            self.interval.clear();
+            self.interval_n = 0;
+            self.interval_max = 0;
+            self.interval_last = None;
+        }
+        summary
+    }
+}
+
+/// 上一次报告以来的增量计数（V6 G01）：累计值保留在 [`KindReport`]，区间
+/// 增量用于 12 秒日志，二者可对账。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KindDelta {
+    pub submitted: u64,
+    pub started: u64,
+    pub finished: u64,
+    pub published: u64,
+    pub consumed: u64,
+    pub expired_result: u64,
+    pub replaced_result: u64,
+    pub stale_publish: u64,
+    pub settled: u64,
+    pub finished_full: u64,
+    pub finished_partial: u64,
+    pub has_candidate: u64,
+    pub no_candidate_complete: u64,
+    pub queue_timeout: u64,
+    pub hard_deadline: u64,
+    pub compute_budget: u64,
+    pub partial_budget: u64,
+    pub cancelled: u64,
+    pub invalid_identity: u64,
+    pub replaced_pending: u64,
+    pub worker_error: u64,
+}
+
+impl KindDelta {
+    fn since(&self, earlier: &Self) -> Self {
+        Self {
+            submitted: self.submitted.saturating_sub(earlier.submitted),
+            started: self.started.saturating_sub(earlier.started),
+            finished: self.finished.saturating_sub(earlier.finished),
+            published: self.published.saturating_sub(earlier.published),
+            consumed: self.consumed.saturating_sub(earlier.consumed),
+            expired_result: self.expired_result.saturating_sub(earlier.expired_result),
+            replaced_result: self.replaced_result.saturating_sub(earlier.replaced_result),
+            stale_publish: self.stale_publish.saturating_sub(earlier.stale_publish),
+            settled: self.settled.saturating_sub(earlier.settled),
+            finished_full: self.finished_full.saturating_sub(earlier.finished_full),
+            finished_partial: self
+                .finished_partial
+                .saturating_sub(earlier.finished_partial),
+            has_candidate: self.has_candidate.saturating_sub(earlier.has_candidate),
+            no_candidate_complete: self
+                .no_candidate_complete
+                .saturating_sub(earlier.no_candidate_complete),
+            queue_timeout: self.queue_timeout.saturating_sub(earlier.queue_timeout),
+            hard_deadline: self.hard_deadline.saturating_sub(earlier.hard_deadline),
+            compute_budget: self.compute_budget.saturating_sub(earlier.compute_budget),
+            partial_budget: self.partial_budget.saturating_sub(earlier.partial_budget),
+            cancelled: self.cancelled.saturating_sub(earlier.cancelled),
+            invalid_identity: self
+                .invalid_identity
+                .saturating_sub(earlier.invalid_identity),
+            replaced_pending: self
+                .replaced_pending
+                .saturating_sub(earlier.replaced_pending),
+            worker_error: self.worker_error.saturating_sub(earlier.worker_error),
+        }
+    }
+}
+
+/// 分队列的耗时区间统计（V6 G01）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KindTiming {
+    pub queue_us: TimingSummary,
+    pub compute_us: TimingSummary,
+    pub end_to_end_us: TimingSummary,
 }
 
 /// 搜索回执。带上 token 与富载荷，生命周期与任务同源。
@@ -344,6 +576,10 @@ struct Inflight {
     generation: u64,
     key: WindowKey,
     cancelled: bool,
+    /// 提交时的单调时钟（0.0 表示手工任务未记录），用于计算端到端耗时。
+    enqueued_at: f64,
+    /// 在途任务持有的 PCM 字节数（物理容量直到回交才释放）。
+    pcm_bytes: usize,
 }
 
 /// 每种搜索种类的队列状态。
@@ -380,9 +616,57 @@ struct KindState {
     consumed: u64,
     expired_result: u64,
     cancelled_inflight: u64,
+    /// V6 G01：任务结算（每个 token 只结算一次）与耗时统计。
+    settled: u64,
+    finished_full: u64,
+    finished_partial: u64,
+    has_candidate: u64,
+    no_candidate_complete: u64,
+    queue_timeout: u64,
+    hard_deadline: u64,
+    compute_budget: u64,
+    partial_budget: u64,
+    cancelled: u64,
+    invalid_identity: u64,
+    replaced_pending: u64,
+    worker_error: u64,
+    queue_us: TimingTracker,
+    compute_us: TimingTracker,
+    end_to_end_us: TimingTracker,
+    /// 待办/在途持有的 PCM 字节与历史峰值。
+    pending_pcm_bytes: usize,
+    inflight_pcm_bytes: usize,
+    pcm_high_water_bytes: usize,
+    last_reported: KindDelta,
 }
 
 impl KindState {
+    fn delta(&self) -> KindDelta {
+        KindDelta {
+            submitted: self.submitted,
+            started: self.started,
+            finished: self.finished,
+            published: self.published,
+            consumed: self.consumed,
+            expired_result: self.expired_result,
+            replaced_result: self.replaced_result,
+            stale_publish: self.stale_publish,
+            settled: self.settled,
+            finished_full: self.finished_full,
+            finished_partial: self.finished_partial,
+            has_candidate: self.has_candidate,
+            no_candidate_complete: self.no_candidate_complete,
+            queue_timeout: self.queue_timeout,
+            hard_deadline: self.hard_deadline,
+            compute_budget: self.compute_budget,
+            partial_budget: self.partial_budget,
+            cancelled: self.cancelled,
+            invalid_identity: self.invalid_identity,
+            replaced_pending: self.replaced_pending,
+            worker_error: self.worker_error,
+        }
+    }
+
     fn report(&self) -> KindReport {
         KindReport {
             submitted: self.submitted,
@@ -406,6 +690,47 @@ impl KindState {
             consumed: self.consumed,
             expired_result: self.expired_result,
             cancelled_inflight: self.cancelled_inflight,
+            settled: self.settled,
+            finished_full: self.finished_full,
+            finished_partial: self.finished_partial,
+            has_candidate: self.has_candidate,
+            no_candidate_complete: self.no_candidate_complete,
+            queue_timeout: self.queue_timeout,
+            hard_deadline: self.hard_deadline,
+            compute_budget: self.compute_budget,
+            partial_budget: self.partial_budget,
+            cancelled: self.cancelled,
+            invalid_identity: self.invalid_identity,
+            replaced_pending: self.replaced_pending,
+            worker_error: self.worker_error,
+            queue_us: self.queue_us.cumulative(),
+            compute_us: self.compute_us.cumulative(),
+            end_to_end_us: self.end_to_end_us.cumulative(),
+            pending_pcm_bytes: self.pending_pcm_bytes,
+            inflight_pcm_bytes: self.inflight_pcm_bytes,
+            pcm_high_water_bytes: self.pcm_high_water_bytes,
+            has_result: self.result.is_some(),
+        }
+    }
+
+    fn timing(&mut self, consume: bool) -> KindTiming {
+        KindTiming {
+            queue_us: self.queue_us.interval(consume),
+            compute_us: self.compute_us.interval(consume),
+            end_to_end_us: self.end_to_end_us.interval(consume),
+        }
+    }
+
+    /// 更新 PCM 占用峰值（提交、取出、释放载荷后调用）。
+    fn note_pcm(&mut self) {
+        let pending = self
+            .pending
+            .as_ref()
+            .map_or(0, |task| task.pcm.len().saturating_mul(4));
+        self.pending_pcm_bytes = pending;
+        let current = pending.saturating_add(self.inflight_pcm_bytes);
+        if current > self.pcm_high_water_bytes {
+            self.pcm_high_water_bytes = current;
         }
     }
 }
@@ -435,6 +760,27 @@ pub struct KindReport {
     pub consumed: u64,
     pub expired_result: u64,
     pub cancelled_inflight: u64,
+    /// V6 G01：结算（每个任务恰好一次）与耗时/内存占用。
+    pub settled: u64,
+    pub finished_full: u64,
+    pub finished_partial: u64,
+    pub has_candidate: u64,
+    pub no_candidate_complete: u64,
+    pub queue_timeout: u64,
+    pub hard_deadline: u64,
+    pub compute_budget: u64,
+    pub partial_budget: u64,
+    pub cancelled: u64,
+    pub invalid_identity: u64,
+    pub replaced_pending: u64,
+    pub worker_error: u64,
+    pub queue_us: TimingSummary,
+    pub compute_us: TimingSummary,
+    pub end_to_end_us: TimingSummary,
+    pub pending_pcm_bytes: usize,
+    pub inflight_pcm_bytes: usize,
+    pub pcm_high_water_bytes: usize,
+    pub has_result: bool,
 }
 
 /// V5 E11：预算过载分级状态。
@@ -507,11 +853,23 @@ pub struct Scheduler {
     state: Mutex<SchedulerState>,
     wake: Condvar,
     config: SchedulerConfig,
+    /// 共享调度锁的等待时间（纳秒）：记录真实等待，不用轮询冒充延迟。
+    lock_wait_ns: AtomicU64,
+    lock_wait_max_ns: AtomicU64,
 }
 
 impl Default for Scheduler {
     fn default() -> Self {
         Self::new(SchedulerConfig::default())
+    }
+}
+
+/// 记录一次真实的队列等待（提交单调时钟 → 取出/过期时刻）。手工任务没带
+/// `enqueued_at`（0.0）时不留样本，日志显示 NA 而不是 0。
+fn record_queue_wait(slot: &mut KindState, now: f64, enqueued_at: f64) {
+    if enqueued_at > 0.0 {
+        let micros = ((now - enqueued_at).max(0.0) * 1e6) as u64;
+        slot.queue_us.record(micros);
     }
 }
 
@@ -529,13 +887,23 @@ impl Scheduler {
             }),
             wake: Condvar::new(),
             config,
+            lock_wait_ns: AtomicU64::new(0),
+            lock_wait_max_ns: AtomicU64::new(0),
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SchedulerState> {
-        self.state
+        let started = std::time::Instant::now();
+        let guard = self
+            .state
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(|poison| poison.into_inner());
+        let waited = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if waited > 0 {
+            self.lock_wait_ns.fetch_add(waited, Ordering::Relaxed);
+            self.lock_wait_max_ns.fetch_max(waited, Ordering::Relaxed);
+        }
+        guard
     }
 
     /// 当前音频段 epoch。
@@ -561,12 +929,15 @@ impl Scheduler {
             if kind.pending.take().is_some() {
                 kind.skipped += 1;
                 kind.cancelled_pending += 1;
+                kind.cancelled += 1;
+                kind.settled += 1;
             }
             kind.result = None;
             kind.last_submitted = None;
             if let Some(inflight) = kind.inflight.as_mut() {
                 inflight.cancelled = true;
             }
+            kind.note_pcm();
         }
         self.wake.notify_all();
     }
@@ -581,12 +952,15 @@ impl Scheduler {
             if kind.pending.take().is_some() {
                 kind.skipped += 1;
                 kind.cancelled_pending += 1;
+                kind.cancelled += 1;
+                kind.settled += 1;
             }
             kind.result = None;
             kind.last_submitted = None;
             if let Some(inflight) = kind.inflight.as_mut() {
                 inflight.cancelled = true;
             }
+            kind.note_pcm();
         }
         self.wake.notify_all();
         state.config_version
@@ -626,8 +1000,11 @@ impl Scheduler {
         let replaced = slot.pending.is_some();
         if replaced {
             slot.replaced += 1;
+            slot.replaced_pending += 1;
+            slot.settled += 1;
         }
         slot.pending = Some(task);
+        slot.note_pcm();
         self.wake.notify_all();
         if replaced {
             SubmitOutcome::ReplacedPending
@@ -668,10 +1045,15 @@ impl Scheduler {
                 || pending.config_version != config_version
                 || pending.generation != slot.generation;
             if stale_identity {
+                let enqueued_at = pending.enqueued_at;
                 let _expired = slot.pending.take();
+                record_queue_wait(slot, now, enqueued_at);
                 slot.invalid += 1;
                 slot.skipped += 1;
                 slot.cancelled_pending += 1;
+                slot.invalid_identity += 1;
+                slot.settled += 1;
+                slot.note_pcm();
                 continue;
             }
             // 队列等待上限：生产任务带单调时钟 enqueued_at；手工/模拟任务
@@ -679,27 +1061,43 @@ impl Scheduler {
             if pending.enqueued_at > 0.0
                 && now > pending.enqueued_at + kind.max_queue_wait_ms() as f64 / 1000.0
             {
+                let enqueued_at = pending.enqueued_at;
                 let _expired = slot.pending.take();
+                record_queue_wait(slot, now, enqueued_at);
                 slot.skipped += 1;
                 slot.expired_pending += 1;
                 slot.budget_skipped += 1;
+                slot.queue_timeout += 1;
+                slot.settled += 1;
+                slot.note_pcm();
                 continue;
             }
             if now > pending.deadline {
+                let enqueued_at = pending.enqueued_at;
                 let _expired = slot.pending.take();
+                record_queue_wait(slot, now, enqueued_at);
                 slot.skipped += 1;
                 slot.expired_pending += 1;
                 slot.budget_skipped += 1;
+                slot.hard_deadline += 1;
+                slot.settled += 1;
+                slot.note_pcm();
                 continue;
             }
             let task = slot.pending.take().expect("pending checked above");
+            record_queue_wait(slot, now, task.enqueued_at);
+            let pcm_bytes = task.pcm.len().saturating_mul(4);
             slot.inflight = Some(Inflight {
                 serial: task.serial,
                 generation: task.generation,
                 key: task.key,
                 cancelled: false,
+                enqueued_at: task.enqueued_at,
+                pcm_bytes,
             });
+            slot.inflight_pcm_bytes = pcm_bytes;
             slot.started += 1;
+            slot.note_pcm();
             return Some(task);
         }
         None
@@ -788,6 +1186,8 @@ impl Scheduler {
                 generation: result.generation,
                 key: result.key,
                 cancelled: false,
+                enqueued_at: 0.0,
+                pcm_bytes: 0,
             });
         }
         let Some(inflight) = slot.inflight else {
@@ -803,25 +1203,70 @@ impl Scheduler {
         }
         // token 匹配：物理在途结束，释放容量。
         slot.inflight = None;
+        slot.inflight_pcm_bytes = slot.inflight_pcm_bytes.saturating_sub(inflight.pcm_bytes);
         slot.finished += 1;
+        // V6 G01：真实耗时来自任务的单调时钟时间戳，不把音频时间当系统时间。
+        if result.finished_at >= result.started_at && result.finished_at > 0.0 {
+            let compute_us = ((result.finished_at - result.started_at).max(0.0) * 1e6) as u64;
+            slot.compute_us.record(compute_us);
+        }
+        if inflight.enqueued_at > 0.0 && result.finished_at >= inflight.enqueued_at {
+            let end_to_end_us = ((result.finished_at - inflight.enqueued_at).max(0.0) * 1e6) as u64;
+            slot.end_to_end_us.record(end_to_end_us);
+        }
         if inflight.cancelled || result.generation != slot.generation {
             slot.cancelled_inflight += 1;
             slot.skipped += 1;
+            slot.cancelled += 1;
+            slot.settled += 1;
+            slot.note_pcm();
             self.wake.notify_all();
             return;
         }
         slot.published += 1;
-        if let Some(reason) = result.skipped {
-            slot.skipped += 1;
-            if reason == SkipReason::Budget || reason == SkipReason::Deadline {
+        let reason = result.skipped;
+        if let Some(reason) = reason {
+            if reason != SkipReason::NoCandidateComplete {
+                slot.skipped += 1;
+            }
+            if reason.is_budget() {
                 slot.budget_skipped += 1;
             }
+            match reason {
+                SkipReason::QueueTimeout => slot.queue_timeout += 1,
+                SkipReason::HardDeadlineBeforeStart => slot.hard_deadline += 1,
+                SkipReason::ComputeBudget => slot.compute_budget += 1,
+                SkipReason::PartialBudget => slot.partial_budget += 1,
+                SkipReason::Cancelled => slot.cancelled += 1,
+                SkipReason::InvalidIdentity => slot.invalid_identity += 1,
+                SkipReason::ReplacedPending => slot.replaced_pending += 1,
+                SkipReason::WorkerError => slot.worker_error += 1,
+                SkipReason::NoCandidateComplete => slot.no_candidate_complete += 1,
+            }
         }
+        let has_candidate = !result.proposals.is_empty();
+        if has_candidate {
+            slot.has_candidate += 1;
+        }
+        match reason {
+            None => {
+                slot.finished_full += 1;
+                if !has_candidate {
+                    slot.no_candidate_complete += 1;
+                }
+            }
+            Some(SkipReason::NoCandidateComplete) => slot.finished_full += 1,
+            Some(SkipReason::PartialBudget) => slot.finished_partial += 1,
+            Some(_) => {}
+        }
+        // 每个 token 在回交时恰好结算一次。
+        slot.settled += 1;
         if slot.result.is_some() {
             slot.superseded += 1;
             slot.replaced_result += 1;
         }
         slot.result = Some(result);
+        slot.note_pcm();
         self.wake.notify_all();
     }
 
@@ -833,10 +1278,15 @@ impl Scheduler {
             inflight.serial == serial && inflight.generation == generation && inflight.key == key
         });
         if matches {
+            let inflight_bytes = slot.inflight.map_or(0, |inflight| inflight.pcm_bytes);
             slot.inflight = None;
+            slot.inflight_pcm_bytes = slot.inflight_pcm_bytes.saturating_sub(inflight_bytes);
             slot.finished += 1;
             slot.cancelled_inflight += 1;
             slot.skipped += 1;
+            slot.worker_error += 1;
+            slot.settled += 1;
+            slot.note_pcm();
             self.wake.notify_all();
         }
     }
@@ -914,6 +1364,8 @@ impl Scheduler {
         if slot.pending.take().is_some() {
             slot.skipped += 1;
             slot.cancelled_pending += 1;
+            slot.cancelled += 1;
+            slot.settled += 1;
         }
         if slot.result.take().is_some() {
             slot.expired_result += 1;
@@ -924,6 +1376,7 @@ impl Scheduler {
                 slot.skipped += 1;
             }
         }
+        slot.note_pcm();
         self.wake.notify_all();
     }
 
@@ -977,6 +1430,33 @@ impl Scheduler {
         self.lock().kinds[kind as usize].report()
     }
 
+    /// V6 G01：区间增量计数（`consume=true` 时把区间基线推进到当前值）。
+    pub fn report_interval(&self, kind: SearchKind, consume: bool) -> KindDelta {
+        let mut state = self.lock();
+        let slot = &mut state.kinds[kind as usize];
+        let current = slot.delta();
+        let delta = current.since(&slot.last_reported);
+        if consume {
+            slot.last_reported = current;
+        }
+        delta
+    }
+
+    /// V6 G01：分队列耗时统计。`consume=true` 取走区间样本（12 秒日志），
+    /// 否则只读区间快照。
+    pub fn timing(&self, kind: SearchKind, consume: bool) -> KindTiming {
+        let mut state = self.lock();
+        state.kinds[kind as usize].timing(consume)
+    }
+
+    /// 共享调度锁的累计/最大等待（纳秒）。
+    pub fn lock_wait_ns(&self) -> (u64, u64) {
+        (
+            self.lock_wait_ns.load(Ordering::Relaxed),
+            self.lock_wait_max_ns.load(Ordering::Relaxed),
+        )
+    }
+
     /// 诊断文本：各类队列的计数、预算跳过与过载退让状态。
     ///
     /// `budget` 是过载或超预算导致没跑的任务数，`skip` 含预算与无效任务；
@@ -1011,7 +1491,7 @@ impl Scheduler {
                 continue;
             }
             text.push_str(&format!(
-                " {} sub {} rep {} sup {} pub {} exp {} skip {} inv {} rate {} budget {} depth {}",
+                " {} sub {} rep {} sup {} pub {} exp {} skip {} inv {} rate {} budget {} depth {} settled {} full {} part {} cand {} nocand {} qto {} hd {} cb {} pb {} can {} invid {} rp {} werr {} pcm_peak_kb {}",
                 kind.id(),
                 report.submitted,
                 report.replaced,
@@ -1022,7 +1502,21 @@ impl Scheduler {
                 report.invalid,
                 report.rate_limited,
                 report.budget_skipped,
-                report.depth
+                report.depth,
+                report.settled,
+                report.finished_full,
+                report.finished_partial,
+                report.has_candidate,
+                report.no_candidate_complete,
+                report.queue_timeout,
+                report.hard_deadline,
+                report.compute_budget,
+                report.partial_budget,
+                report.cancelled,
+                report.invalid_identity,
+                report.replaced_pending,
+                report.worker_error,
+                report.pcm_high_water_bytes / 1024
             ));
         }
         text
@@ -1036,11 +1530,14 @@ impl Scheduler {
             if kind.pending.take().is_some() {
                 kind.skipped += 1;
                 kind.cancelled_pending += 1;
+                kind.cancelled += 1;
+                kind.settled += 1;
             }
             kind.result = None;
             if let Some(inflight) = kind.inflight.as_mut() {
                 inflight.cancelled = true;
             }
+            kind.note_pcm();
         }
         self.wake.notify_all();
     }
@@ -1735,7 +2232,7 @@ mod scheduler_simulation {
             SearchKind::PoliceRescue,
             key,
             vec![weak_proposal],
-            Some(SkipReason::Budget),
+            Some(SkipReason::PartialBudget),
             clock.now(),
         );
         scheduler.publish_test(weak_result);
@@ -1743,7 +2240,7 @@ mod scheduler_simulation {
         sim.check(
             clock.now(),
             Some(SearchKind::PoliceRescue),
-            "publish weak probe with SkipReason::Budget",
+            "publish weak probe with SkipReason::PartialBudget",
             "skipped=1 budget_skipped=1",
             &format!(
                 "skipped={} budget_skipped={}",
@@ -1759,9 +2256,9 @@ mod scheduler_simulation {
             clock.now(),
             Some(SearchKind::PoliceRescue),
             "poll budget-skipped result",
-            "skipped=Some(Budget)",
+            "skipped=Some(PartialBudget)",
             &format!("{:?}", got.skipped),
-            got.skipped == Some(SkipReason::Budget),
+            got.skipped == Some(SkipReason::PartialBudget),
         );
         sim.check(
             clock.now(),
@@ -3485,9 +3982,9 @@ mod v5_tests {
         assert_eq!(scheduler.submit(next, clock.now()), SubmitOutcome::Accepted);
         let taken_next = scheduler.take_next(clock.now()).expect("recovered");
         assert_eq!(taken_next.key.window_id, 2);
-        // 预算超限结果仍可交付，但带 SkipReason::Budget 计数。
+        // 预算超限结果仍可交付，但带 SkipReason::ComputeBudget 计数。
         let mut res = result_for(&taken_next, clock.now());
-        res.skipped = Some(SkipReason::Budget);
+        res.skipped = Some(SkipReason::ComputeBudget);
         scheduler.publish(res);
         assert_eq!(scheduler.report(kind).budget_skipped, 1);
         assert_conserved(&scheduler, kind);
@@ -3927,5 +4424,426 @@ mod v5_tests {
             }
             std::fs::write(dir.join("v5_task_trace.jsonl"), out).expect("write trace");
         }
+    }
+}
+
+#[cfg(test)]
+mod g01_tests {
+    use super::*;
+
+    fn key(epoch: u64, id: u64, end: f64) -> WindowKey {
+        WindowKey::new(epoch, id, end - 1.0, end, 48_000, 1)
+    }
+
+    fn task(
+        scheduler: &Scheduler,
+        kind: SearchKind,
+        key: WindowKey,
+        enqueued_at: f64,
+        samples: usize,
+    ) -> SearchTask {
+        SearchTask {
+            key,
+            kind,
+            view: ViewId::PRIMARY,
+            extraction: ExtractionKind::Raw,
+            pcm: Arc::new(vec![0.0f32; samples]),
+            enqueued_at,
+            deadline: enqueued_at + 10.0,
+            config_version: scheduler.config_version(),
+            min_interval: 0.0,
+            generation: 0,
+            serial: 0,
+            payload: None,
+        }
+    }
+
+    fn proposal(key: WindowKey, kind: SearchKind) -> CandidateProposal {
+        CandidateProposal {
+            key,
+            view: ViewId::PRIMARY,
+            source: kind,
+            track: 1,
+            variant: 0,
+            position_at_capture_end: 1.0,
+            distinct_hashes: 4,
+            votes: 4,
+            margin: 2,
+            evidence_time: key.capture_end,
+            work_micros: 1,
+        }
+    }
+
+    fn result(
+        task: &SearchTask,
+        started_at: f64,
+        finished_at: f64,
+        skipped: Option<SkipReason>,
+        with_candidate: bool,
+    ) -> SearchResult {
+        let proposals = if with_candidate {
+            vec![proposal(task.key, task.kind)]
+        } else {
+            Vec::new()
+        };
+        SearchResult {
+            key: task.key,
+            kind: task.kind,
+            proposals,
+            started_at,
+            finished_at,
+            skipped,
+            diagnostics: String::new(),
+            serial: task.serial,
+            generation: task.generation,
+            payload: None,
+        }
+    }
+
+    fn assert_reconciled(scheduler: &Scheduler, kind: SearchKind) {
+        let r = scheduler.report(kind);
+        assert_eq!(
+            r.submitted,
+            r.settled + u64::from(r.pending) + u64::from(r.inflight),
+            "submitted == settled + pending + inflight: {r:?}"
+        );
+        // finished_full/finished_partial 是完成形态；partial_budget 等是结算
+        // 原因。一个部分预算任务既计入 finished_partial 也计入 partial_budget，
+        // 所以原因之和用 finished_full（完整）而非 finished_partial。
+        assert_eq!(
+            r.settled,
+            r.finished_full
+                + r.queue_timeout
+                + r.hard_deadline
+                + r.compute_budget
+                + r.partial_budget
+                + r.cancelled
+                + r.invalid_identity
+                + r.replaced_pending
+                + r.worker_error,
+            "settled == sum of settlement reasons: {r:?}"
+        );
+    }
+
+    /// V6 G01 / S01：真实时间戳决定 queue/compute/e2e 耗时与分位数，无样本
+    /// 输出 None（NA），区间读取后清零但累计保留；结算原因逐类计数且可对账。
+    #[test]
+    fn g01_timings_percentiles_and_settlement_reasons() {
+        let clock = ManualClock::new(10.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::NpcNormal;
+        // 正常完成（有候选）。
+        let a = task(&scheduler, kind, key(0, 1, 10.0), clock.now(), 16);
+        assert_eq!(scheduler.submit(a, clock.now()), SubmitOutcome::Accepted);
+        clock.advance(0.03);
+        let a = scheduler.take_job(kind, clock.now()).expect("A runs");
+        clock.advance(0.03);
+        scheduler.publish(result(&a, 10.03, 10.06, None, true));
+        let r = scheduler.report(kind);
+        assert_eq!(r.settled, 1);
+        assert_eq!(r.finished_full, 1);
+        assert_eq!(r.has_candidate, 1);
+        assert_eq!(r.no_candidate_complete, 0);
+        let q = r.queue_us;
+        assert_eq!(q.n, 1);
+        assert!((29_990..=30_000).contains(&q.last_us.unwrap()));
+        let c = r.compute_us;
+        assert!((29_990..=30_000).contains(&c.last_us.unwrap()));
+        let e = r.end_to_end_us;
+        assert!((59_980..=60_000).contains(&e.last_us.unwrap()));
+
+        // 部分预算：有候选但预算耗尽前没跑完。
+        let b = task(&scheduler, kind, key(0, 2, 10.1), clock.now(), 16);
+        scheduler.submit(b, clock.now());
+        clock.advance(0.02);
+        let b = scheduler.take_job(kind, clock.now()).expect("B runs");
+        scheduler.publish(result(
+            &b,
+            10.08,
+            10.16,
+            Some(SkipReason::PartialBudget),
+            true,
+        ));
+        // 计算预算耗尽且无候选：不能算 no_candidate_complete。
+        let c = task(&scheduler, kind, key(0, 3, 10.2), clock.now(), 16);
+        scheduler.submit(c, clock.now());
+        let c = scheduler.take_job(kind, clock.now()).expect("C runs");
+        scheduler.publish(result(
+            &c,
+            10.16,
+            10.31,
+            Some(SkipReason::ComputeBudget),
+            false,
+        ));
+        // 正常完整跑完但无候选。
+        let d = task(&scheduler, kind, key(0, 4, 10.32), clock.now(), 16);
+        scheduler.submit(d, clock.now());
+        let d = scheduler.take_job(kind, clock.now()).expect("D runs");
+        scheduler.publish(result(
+            &d,
+            10.31,
+            10.32,
+            Some(SkipReason::NoCandidateComplete),
+            false,
+        ));
+        let r = scheduler.report(kind);
+        assert_eq!(r.finished_full, 2);
+        assert_eq!(r.finished_partial, 1);
+        assert_eq!(r.partial_budget, 1);
+        assert_eq!(r.compute_budget, 1);
+        assert_eq!(r.no_candidate_complete, 1);
+        assert_eq!(r.has_candidate, 2);
+        assert_eq!(r.budget_skipped, 2);
+        assert_eq!(r.skipped, 2, "no_candidate_complete is not a skip");
+
+        // 替换待办。
+        let e1 = task(&scheduler, kind, key(0, 5, 10.33), clock.now(), 16);
+        scheduler.submit(e1, clock.now());
+        let e2 = task(&scheduler, kind, key(0, 6, 10.34), clock.now(), 16);
+        assert_eq!(
+            scheduler.submit(e2, clock.now()),
+            SubmitOutcome::ReplacedPending
+        );
+        assert_eq!(scheduler.report(kind).replaced_pending, 1);
+        let e2 = scheduler.take_job(kind, clock.now()).expect("E2 runs");
+        scheduler.publish(result(&e2, 10.32, 10.33, None, true));
+
+        // 队列超时：从未开始。
+        let f = task(&scheduler, kind, key(0, 7, 10.34), clock.now(), 16);
+        scheduler.submit(f, clock.now());
+        clock.advance(0.15);
+        assert!(scheduler.take_job(kind, clock.now()).is_none());
+        assert_eq!(scheduler.report(kind).queue_timeout, 1);
+
+        // 硬截止先于开始。
+        let mut g = task(&scheduler, kind, key(0, 8, 10.5), 0.0, 16);
+        g.deadline = clock.now() - 0.001;
+        scheduler.submit(g, clock.now());
+        assert!(scheduler.take_job(kind, clock.now()).is_none());
+        assert_eq!(scheduler.report(kind).hard_deadline, 1);
+
+        // 待办身份失效（例如外部改了 generation）。
+        let h = task(&scheduler, kind, key(0, 9, 10.51), clock.now(), 16);
+        scheduler.submit(h, clock.now());
+        {
+            let mut state = scheduler.lock();
+            let slot = &mut state.kinds[kind as usize];
+            slot.pending.as_mut().expect("pending").generation += 1;
+        }
+        assert!(scheduler.take_job(kind, clock.now()).is_none());
+        assert_eq!(scheduler.report(kind).invalid_identity, 1);
+
+        // 在途取消。
+        let i = task(&scheduler, kind, key(0, 10, 10.52), clock.now(), 16);
+        scheduler.submit(i, clock.now());
+        let i = scheduler.take_job(kind, clock.now()).expect("I runs");
+        scheduler.cancel(kind);
+        scheduler.publish(result(&i, clock.now(), clock.now(), None, true));
+        assert_eq!(scheduler.report(kind).cancelled, 1);
+
+        // worker 异常（abandon）。
+        let j = task(&scheduler, kind, key(0, 11, 10.53), clock.now(), 16);
+        scheduler.submit(j, clock.now());
+        let j = scheduler.take_job(kind, clock.now()).expect("J runs");
+        scheduler.abandon(kind, j.key, j.serial, j.generation);
+        assert_eq!(scheduler.report(kind).worker_error, 1);
+
+        assert_reconciled(&scheduler, kind);
+
+        // 区间耗时：读取后区间清零（显示 NA），累计仍在。
+        let interval = scheduler.timing(kind, false);
+        assert!(interval.compute_us.n >= 3);
+        let consumed = scheduler.timing(kind, true);
+        assert_eq!(consumed.compute_us.n, interval.compute_us.n);
+        let empty = scheduler.timing(kind, false);
+        assert_eq!(empty.compute_us.n, 0);
+        assert_eq!(empty.compute_us.last_us, None);
+        assert!(empty.compute_us.ms().contains("last NA"));
+        let cumulative = scheduler.report(kind).compute_us;
+        assert_eq!(cumulative.n, consumed.compute_us.n);
+        assert!(cumulative.last_us.is_some());
+        // 区间计数增量：第一次读全部，第二次读为 0。
+        let delta = scheduler.report_interval(kind, true);
+        assert_eq!(delta.settled, scheduler.report(kind).settled);
+        let delta2 = scheduler.report_interval(kind, true);
+        assert_eq!(delta2.settled, 0);
+        assert_eq!(delta2.submitted, 0);
+    }
+
+    /// 区间分位数：30ms / 100ms / 250ms 注入任务的 P50/P95/P99 与 max。
+    #[test]
+    fn g01_injected_30ms_100ms_over_budget_percentiles() {
+        let clock = ManualClock::new(1.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::PoliceFast;
+        for (index, ms) in [(1u64, 30u64), (2, 100), (3, 250)] {
+            let t = task(&scheduler, kind, key(0, index, clock.now()), clock.now(), 8);
+            scheduler.submit(t, clock.now());
+            let t = scheduler.take_job(kind, clock.now()).expect("runs");
+            let started = clock.now();
+            let finished = started + ms as f64 / 1000.0;
+            let skipped = (ms > kind.max_compute_ms()).then_some(SkipReason::ComputeBudget);
+            scheduler.publish(result(&t, started, finished, skipped, false));
+        }
+        let interval = scheduler.timing(kind, true);
+        let c = interval.compute_us;
+        assert_eq!(c.n, 3);
+        assert_eq!(c.last_us, Some(250_000));
+        assert_eq!(c.max_us, Some(250_000));
+        assert_eq!(c.p50_us, Some(100_000));
+        assert_eq!(c.p95_us, Some(250_000));
+        assert_eq!(c.p99_us, Some(250_000));
+        let r = scheduler.report(kind);
+        assert_eq!(r.compute_budget, 1);
+        assert_eq!(r.finished_full, 2);
+        assert_eq!(r.partial_budget, 0);
+        assert_reconciled(&scheduler, kind);
+    }
+
+    /// 视图路由、结果过期/替换与 PCM 字节峰值有界。
+    #[test]
+    fn g01_wrong_view_expired_replaced_and_pcm_high_water() {
+        let clock = ManualClock::new(5.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::NpcNormal;
+        // 第一次：结果被下一份完整结果替换。
+        for id in 1..=2u64 {
+            let t = task(&scheduler, kind, key(0, id, 5.0), clock.now(), 256);
+            scheduler.submit(t, clock.now());
+            let t = scheduler.take_job(kind, clock.now()).expect("runs");
+            scheduler.publish(result(&t, 5.0, 5.01, None, true));
+        }
+        let r = scheduler.report(kind);
+        assert_eq!(r.replaced_result, 1);
+        assert_eq!(r.superseded, 1);
+        assert_eq!(r.has_result, true);
+        // 错视图：不取走结果，不改变 consumed。
+        let (ready, taken) = scheduler.poll_where(kind, 5.1, 0.75, |_| false);
+        assert!(!ready && taken.is_none());
+        assert_eq!(scheduler.report(kind).consumed, 0);
+        assert!(scheduler.has_result(kind));
+        // 正确视图取走。
+        let (ready, taken) = scheduler.poll_where(kind, 5.1, 0.75, |_| true);
+        assert!(ready && taken.is_some());
+        assert_eq!(scheduler.report(kind).consumed, 1);
+        // 过期结果。
+        let t = task(&scheduler, kind, key(0, 3, 5.0), clock.now(), 256);
+        scheduler.submit(t, clock.now());
+        let t = scheduler.take_job(kind, clock.now()).expect("runs");
+        scheduler.publish(result(&t, 5.0, 5.01, None, true));
+        let (ready, taken) = scheduler.poll_where(kind, 6.0, 0.75, |_| true);
+        assert!(ready && taken.is_none());
+        assert_eq!(scheduler.report(kind).expired_result, 1);
+
+        // PCM 有界峰值：1 在途 + 1 待办。
+        let inflight = task(&scheduler, kind, key(0, 4, 7.0), 7.0, 1024);
+        scheduler.submit(inflight, 7.0);
+        let inflight = scheduler.take_job(kind, 7.0).expect("runs");
+        let pending = task(&scheduler, kind, key(0, 5, 7.1), 7.0, 2048);
+        scheduler.submit(pending, 7.0);
+        let r = scheduler.report(kind);
+        assert_eq!(r.pending_pcm_bytes, 2048 * 4);
+        assert_eq!(r.inflight_pcm_bytes, 1024 * 4);
+        assert_eq!(r.pcm_high_water_bytes, (1024 + 2048) * 4);
+        scheduler.publish(result(&inflight, 7.0, 7.01, None, true));
+        let r = scheduler.report(kind);
+        assert_eq!(r.inflight_pcm_bytes, 0);
+        assert_eq!(r.pcm_high_water_bytes, (1024 + 2048) * 4);
+        assert_reconciled(&scheduler, kind);
+    }
+
+    /// V6 交付物导出：设置 HEARCLEAR_V6_ARTIFACTS_DIR 时把本测试驱动的生产
+    /// Scheduler 生命周期写入 task_trace.jsonl 与 worker_timing.csv。
+    #[test]
+    fn v6_export_task_trace_and_worker_timing() {
+        let Ok(dir) = std::env::var("HEARCLEAR_V6_ARTIFACTS_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("artifacts dir");
+        let clock = ManualClock::new(20.0);
+        let scheduler = Scheduler::default();
+        let kind = SearchKind::PoliceFast;
+        let mut trace = String::new();
+        let mut push = |token: u64, event: &str, at: f64, detail: &str| {
+            trace.push_str(&format!(
+                "{{\"token\":{token},\"kind\":\"police_fast\",\"event\":\"{event}\",\"audio_time\":{at:.3},\"detail\":\"{detail}\"}}\n"
+            ));
+        };
+        // 正常完成。
+        let a = task(&scheduler, kind, key(0, 1, 20.0), clock.now(), 64);
+        push(1, "submitted", clock.now(), "normal");
+        scheduler.submit(a, clock.now());
+        clock.advance(0.03);
+        let a_run = scheduler.take_job(kind, clock.now()).expect("A runs");
+        push(a_run.serial, "started", clock.now(), "normal");
+        clock.advance(0.03);
+        scheduler.publish(result(&a_run, 20.03, 20.06, None, true));
+        push(a_run.serial, "settled", clock.now(), "completed_candidate");
+        // 计算预算超限的部分预算。
+        let b = task(&scheduler, kind, key(0, 2, 20.1), clock.now(), 64);
+        push(2, "submitted", clock.now(), "partial");
+        scheduler.submit(b, clock.now());
+        let b_run = scheduler.take_job(kind, clock.now()).expect("B runs");
+        push(b_run.serial, "started", clock.now(), "partial");
+        clock.advance(0.1);
+        scheduler.publish(result(
+            &b_run,
+            clock.now() - 0.1,
+            clock.now(),
+            Some(SkipReason::PartialBudget),
+            true,
+        ));
+        push(b_run.serial, "settled", clock.now(), "partial_budget");
+        // 队列超时。
+        let c = task(&scheduler, kind, key(0, 3, 20.2), clock.now(), 64);
+        push(3, "submitted", clock.now(), "queue_timeout");
+        scheduler.submit(c, clock.now());
+        clock.advance(0.15);
+        assert!(scheduler.take_job(kind, clock.now()).is_none());
+        push(3, "settled", clock.now(), "queue_timeout");
+        // 无候选完整完成。
+        let d = task(&scheduler, kind, key(0, 4, 20.4), clock.now(), 64);
+        push(4, "submitted", clock.now(), "no_candidate");
+        scheduler.submit(d, clock.now());
+        let d_run = scheduler.take_job(kind, clock.now()).expect("D runs");
+        push(d_run.serial, "started", clock.now(), "no_candidate");
+        scheduler.publish(result(
+            &d_run,
+            20.4,
+            20.42,
+            Some(SkipReason::NoCandidateComplete),
+            false,
+        ));
+        push(
+            d_run.serial,
+            "settled",
+            clock.now(),
+            "no_candidate_complete",
+        );
+
+        std::fs::write(dir.join("task_trace.jsonl"), trace).expect("task trace");
+        let timing = scheduler.timing(kind, false);
+        let mut csv = String::from("kind,stage,n,p50_ms,p95_ms,p99_ms,max_ms,last_ms\n");
+        for (stage, summary) in [
+            ("queue", &timing.queue_us),
+            ("compute", &timing.compute_us),
+            ("end_to_end", &timing.end_to_end_us),
+        ] {
+            let ms = |v: Option<u64>| {
+                v.map_or("NA".to_string(), |x| format!("{:.3}", x as f64 / 1000.0))
+            };
+            csv.push_str(&format!(
+                "police_fast,{stage},{},{},{},{},{},{}\n",
+                summary.n,
+                ms(summary.p50_us),
+                ms(summary.p95_us),
+                ms(summary.p99_us),
+                ms(summary.max_us),
+                ms(summary.last_us)
+            ));
+        }
+        std::fs::write(dir.join("worker_timing.csv"), csv).expect("worker timing");
+        assert_reconciled(&scheduler, kind);
     }
 }

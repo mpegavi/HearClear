@@ -1,0 +1,28 @@
+case_id: L21-card-fresh
+source_timing: synthetic (facts=production reviewed report, onset=100s, now=105s)
+before_l21: 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械
+after_production_display_card:
+标题：区域警戒 [5秒前]
+[现场]
+  事发地：24-7 [5秒前]
+  驾驶亮色超级跑车
+[人物]
+  ：
+    30多岁，白人男性，金色短发
+    通报持械
+
+case_id: L21-card-aged
+source_timing: synthetic (same facts, now=225s)
+before_l21: 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械
+after_production_display_card:
+标题：上次通报：区域警戒 [2分钟前]
+[现场]
+  事发地：24-7 [2分钟前]
+  最后已知载具：亮色超级跑车
+[人物]
+  ：
+    30多岁，白人男性，金色短发
+    上次通报：持械
+
+assertions: title simplified only when traits visible; 亮色 localized; historical threat single 上次通报 prefix
+status: PASS

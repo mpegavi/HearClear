@@ -1,0 +1,370 @@
+{
+  "source_log": "hearclear-82b7e32f6bec.log",
+  "source_lines": 178,
+  "channels": {
+    "npc": {
+      "reports": 40,
+      "analyses_sum": 3760,
+      "interval_queries_sum": 0,
+      "matched_observations_sum": 0,
+      "caption_true_reports": 0,
+      "gaps_sum": 0,
+      "late_sum": 0,
+      "probe_last_ms_median": 2.0,
+      "probe_max_ms_max": 9,
+      "first_line": 4,
+      "last_line": 175
+    },
+    "radio": {
+      "reports": 40,
+      "analyses_sum": 1547,
+      "interval_queries_sum": 471,
+      "matched_observations_sum": 5,
+      "caption_true_reports": 3,
+      "gaps_sum": 0,
+      "late_sum": 0,
+      "probe_last_ms_median": 23.0,
+      "probe_max_ms_max": 73,
+      "first_line": 5,
+      "last_line": 176
+    },
+    "music": {
+      "reports": 40,
+      "analyses_sum": 940,
+      "interval_queries_sum": 845,
+      "matched_observations_sum": 175,
+      "caption_true_reports": 14,
+      "gaps_sum": 0,
+      "late_sum": 0,
+      "probe_last_ms_median": 37.0,
+      "probe_max_ms_max": 227,
+      "first_line": 6,
+      "last_line": 177
+    },
+    "police": {
+      "reports": 40,
+      "analyses_sum": 3665,
+      "interval_queries_sum": 0,
+      "matched_observations_sum": 56,
+      "caption_true_reports": 12,
+      "gaps_sum": 0,
+      "late_sum": 0,
+      "probe_last_ms_median": 3.0,
+      "probe_max_ms_max": 87,
+      "first_line": 7,
+      "last_line": 178
+    }
+  },
+  "police_cumulative_delta": {
+    "note": "first-to-last diagnostics delta; pre-first-report volume excluded",
+    "discovery_submitted": {
+      "first": 5075,
+      "last": 7680,
+      "delta": 2605
+    },
+    "sched_epoch": {
+      "first": 558,
+      "last": 628,
+      "delta": 70
+    },
+    "police_fast_sub": {
+      "first": 3423,
+      "last": 5190,
+      "delta": 1767
+    },
+    "police_fast_rep": {
+      "first": 8,
+      "last": 8,
+      "delta": 0
+    },
+    "police_fast_sup": {
+      "first": 3,
+      "last": 7,
+      "delta": 4
+    },
+    "police_fast_pub": {
+      "first": 3315,
+      "last": 5054,
+      "delta": 1739
+    },
+    "police_fast_exp": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "police_fast_skip": {
+      "first": 453,
+      "last": 696,
+      "delta": 243
+    },
+    "police_fast_inv": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "police_fast_rate": {
+      "first": 3396,
+      "last": 5146,
+      "delta": 1750
+    },
+    "police_fast_budget": {
+      "first": 452,
+      "last": 695,
+      "delta": 243
+    },
+    "police_fast_depth": {
+      "first": 0,
+      "last": 1,
+      "delta": 1
+    },
+    "police_rescue_sub": {
+      "first": 1652,
+      "last": 2490,
+      "delta": 838
+    },
+    "police_rescue_rep": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "police_rescue_sup": {
+      "first": 0,
+      "last": 2,
+      "delta": 2
+    },
+    "police_rescue_pub": {
+      "first": 1647,
+      "last": 2483,
+      "delta": 836
+    },
+    "police_rescue_exp": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "police_rescue_skip": {
+      "first": 1595,
+      "last": 2405,
+      "delta": 810
+    },
+    "police_rescue_inv": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "police_rescue_rate": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "police_rescue_budget": {
+      "first": 1590,
+      "last": 2399,
+      "delta": 809
+    },
+    "police_rescue_depth": {
+      "first": 0,
+      "last": 1,
+      "delta": 1
+    },
+    "residual_req": {
+      "first": 5,
+      "last": 0,
+      "delta": -5
+    },
+    "residual_nom": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "residual_ver": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "residual_rej": {
+      "first": 4,
+      "last": 0,
+      "delta": -4
+    },
+    "residual_pub": {
+      "first": 0,
+      "last": 0,
+      "delta": 0
+    },
+    "residual_att": {
+      "first": 42,
+      "last": 0,
+      "delta": -42
+    },
+    "residual_sup": {
+      "first": 4,
+      "last": 0,
+      "delta": -4
+    },
+    "residual_thr": {
+      "first": 33,
+      "last": 0,
+      "delta": -33
+    },
+    "residual_que": {
+      "first": 5,
+      "last": 0,
+      "delta": -5
+    },
+    "residual_exp": {
+      "first": 1,
+      "last": 0,
+      "delta": -1
+    },
+    "sched_epoch_note": {
+      "first": 558,
+      "last": 628,
+      "delta": 70
+    }
+  },
+  "police_residual_interval_totals": {
+    "req": 29,
+    "nom": 2,
+    "ver": 1,
+    "rej": 24,
+    "pub": 0,
+    "att": 253,
+    "sup": 26,
+    "thr": 194,
+    "que": 29,
+    "exp": 2
+  },
+  "police_cands_interval_totals": {
+    "fast": 488,
+    "rescue": 126,
+    "residual": 2,
+    "stream": 0,
+    "dup": 60,
+    "view": 103,
+    "exp": 0,
+    "budget": 1070,
+    "ver": 2,
+    "vfail": 32,
+    "main": 249,
+    "second": 1,
+    "second_rej": 0
+  },
+  "police_stage_reports": {
+    "normal": 35,
+    "recovery": 3,
+    "degraded": 2
+  },
+  "police_caption_matched_events": [
+    {
+      "line": 1,
+      "kind": "caption_matched",
+      "audio_id": "audio_6849d000_107dc9fe"
+    },
+    {
+      "line": 2,
+      "kind": "caption_matched",
+      "audio_id": "audio_d969a000_09a3983c"
+    },
+    {
+      "line": 3,
+      "kind": "caption_matched",
+      "audio_id": "audio_935f2000_09a112a8"
+    },
+    {
+      "line": 20,
+      "kind": "caption_matched",
+      "audio_id": "audio_573f9d000_0dc3fbd9"
+    },
+    {
+      "line": 21,
+      "kind": "caption_matched",
+      "audio_id": "audio_df9de000_00a4a372"
+    },
+    {
+      "line": 34,
+      "kind": "caption_matched",
+      "audio_id": "audio_dcbb1000_1537722c"
+    },
+    {
+      "line": 97,
+      "kind": "caption_matched",
+      "audio_id": "audio_3ffccc000_10896339"
+    },
+    {
+      "line": 107,
+      "kind": "caption_matched",
+      "audio_id": "audio_58f408000_0dc3fbd9"
+    },
+    {
+      "line": 110,
+      "kind": "caption_matched",
+      "audio_id": "audio_58f408000_0b82a64e"
+    },
+    {
+      "line": 112,
+      "kind": "caption_matched",
+      "audio_id": "audio_3ffccc000_0cb24034"
+    },
+    {
+      "line": 120,
+      "kind": "caption_matched",
+      "audio_id": "audio_669422000_0fa0515b"
+    },
+    {
+      "line": 130,
+      "kind": "caption_matched",
+      "audio_id": "audio_66be6b000_124144e1"
+    },
+    {
+      "line": 132,
+      "kind": "caption_matched",
+      "audio_id": "audio_93d1c000_192a22fd"
+    },
+    {
+      "line": 135,
+      "kind": "caption_matched",
+      "audio_id": "audio_70d09000_0a6de72b"
+    },
+    {
+      "line": 145,
+      "kind": "caption_matched",
+      "audio_id": "audio_71c48000_111a55b6"
+    },
+    {
+      "line": 149,
+      "kind": "caption_matched",
+      "audio_id": "audio_d78d6000_0bbc43de"
+    }
+  ],
+  "police_caption_state_lines": [],
+  "police_card_texts_observed": [
+    "10秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "15秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "1分20秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "1分40秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "1分钟前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "20秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "25秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "2分20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "2分20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械 | 上次通报：空中单位在途",
+    "2分40秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "2分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "2分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械 | 上次通报：空中单位在途",
+    "30秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "3分20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "3分40秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "3分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "40秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "4分20秒前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "4分钟前 | 上次通报：区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "50秒前 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械",
+    "刚刚 | 区域警戒 · 已掌握目标特征 | 事发地：24-7 | 最后已知载具：brightly colored超级跑车 | 30多岁，白人男性，金色短发 | 上次通报：通报持械"
+  ],
+  "known_baseline_defects": [
+    "search_ms last/max hardcoded 0 despite real worker work",
+    "npc_startup submitted/run always 0 (Completion mode default)",
+    "police epoch 558->628 caused by per-tick quiet reset (source defect, verified by G06 tests)",
+    "published/run counters are result-envelope counts, not confirmed recognitions"
+  ]
+}

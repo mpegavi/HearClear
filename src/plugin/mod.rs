@@ -222,6 +222,9 @@ impl LiveControls {
     }
 }
 
+/// 最近一次会话头（V6 G01）：日志轮转裁掉旧文件后重新写回一行简版 session header。
+static SESSION_HEADER: Mutex<String> = Mutex::new(String::new());
+
 fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     use windows_sys::Win32::UI::HiDpi::{
         SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -432,6 +435,19 @@ impl ChannelWorker<'_> {
                             },
                         ),
                     );
+                    let header = stream.session_header();
+                    record(
+                        self.log,
+                        &format!("{} session header: {header}", self.channel.id()),
+                    );
+                    {
+                        let mut slot = SESSION_HEADER
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        if slot.is_empty() {
+                            *slot = format!("HearClear session header: {header}");
+                        }
+                    }
                     match_audio(
                         stream,
                         self.channel,
@@ -486,6 +502,7 @@ fn record(path: &Path, message: &str) {
     // single malformed line.
     static LOG_LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOG_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut rotated = false;
     if std::fs::metadata(path).is_ok_and(|info| info.len() > 256 * 1024) {
         if let Ok(bytes) = std::fs::read(path) {
             let tail = bytes.len().saturating_sub(64 * 1024);
@@ -494,10 +511,19 @@ fn record(path: &Path, message: &str) {
                 .position(|byte| *byte == b'\n')
                 .map_or(tail, |index| tail + index + 1);
             let _ = std::fs::write(path, &bytes[start..]);
+            rotated = true;
         }
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{message}");
+        if rotated {
+            let header = SESSION_HEADER
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !header.is_empty() {
+                let _ = writeln!(file, "{}", *header);
+            }
+        }
     }
 }
 

@@ -1174,7 +1174,7 @@ fn vehicle_text_pieces(view: &FactView) -> Vec<(String, &'static [&'static str])
     let model = text("model");
     // §07.4 / E09：年代是型号的补充，不能顶掉型号；型号已经报出年代时也不重复。
     let era = text("era").filter(|era| !model.is_some_and(|model| model.contains(era)));
-    let mut base: Vec<(String, &'static [&'static str])> = match (model, era) {
+    let base: Vec<(String, &'static [&'static str])> = match (model, era) {
         (Some(model), Some(era)) => vec![(format!("{model}（{era}）"), MODEL_TEXT_COMPONENTS)],
         (Some(model), None) => vec![(model.to_owned(), MODEL_TEXT_COMPONENTS)],
         (None, Some(era)) => vec![(era.to_owned(), ERA_TEXT_COMPONENTS)],
@@ -1192,14 +1192,41 @@ fn vehicle_text_pieces(view: &FactView) -> Vec<(String, &'static [&'static str])
     };
     let base_text: String = base.iter().map(|(text, _)| text.as_str()).collect();
     // 颜色用显示名优先（`colorLabel` 是「红色」，`colorKey` 可能只是 `red`），
-    // 型号里已经带了颜色就不再重复。
-    let color = text("colorLabel").or_else(|| text("colorKey"));
+    // 型号里已经带了颜色就不再重复。V6 G09：英文 label/key 经集中枚举表本地化
+    //（`brightly colored` → `亮色`）；未知颜色不猜色，卡片只显示可确定的车型，
+    // 原始值仍保留在事实字段中供诊断。
+    let raw_color = text("colorLabel").or_else(|| text("colorKey"));
+    let color = raw_color.and_then(super::color::localize_color);
+    // 车型文本已经包含颜色时不再重复拼色；若车型只含基础色（「蓝色轿车」）
+    // 而通报颜色更具体（「深蓝色」），把车型里的基础色替换为具体色，既不丢
+    // 修饰也不拼出「深蓝色蓝色轿车」。
     let painted: Vec<(String, &'static [&'static str])> = match color {
-        Some(color) if base_text.contains(color) => base,
+        Some(color) if base_text.contains(&color) => base,
         Some(color) => {
-            let mut pieces = vec![(color.to_owned(), COLOR_TEXT_COMPONENTS)];
-            pieces.append(&mut base);
-            pieces
+            let plain = color
+                .strip_prefix('深')
+                .or_else(|| color.strip_prefix('浅'))
+                .filter(|plain| !plain.is_empty());
+            let mut base = base;
+            let replaced = plain.is_some_and(|plain| {
+                if !base_text.contains(plain) {
+                    return false;
+                }
+                for (text, _) in &mut base {
+                    if text.contains(plain) {
+                        *text = text.replacen(plain, &color, 1);
+                        return true;
+                    }
+                }
+                false
+            });
+            if replaced {
+                base
+            } else {
+                let mut pieces = vec![(color, COLOR_TEXT_COMPONENTS)];
+                pieces.append(&mut base);
+                pieces
+            }
         }
         None => base,
     };
@@ -1303,19 +1330,31 @@ fn tone_for(view: &FactView) -> Tone {
     }
 }
 
+/// 给历史化文字加一次「上次通报：」前缀；已经带历史前缀的保持原样。
+///
+/// 统一入口同时服务标题（`heading` 的 `stale`）和正文行（`aged_line`），
+/// 防止任何调用方把「上次通报：上次通报：…」拼出来。
+fn with_historical_prefix(text: &str) -> String {
+    if text.starts_with("上次通报") || text.starts_with("最后通报") || text.starts_with("最后已知")
+    {
+        text.to_owned()
+    } else {
+        format!("上次通报：{text}")
+    }
+}
+
 /// 过期事实的行内读法（U01）：文字也要历史化，不能只换颜色。
 /// 已经带「上次通报 / 最后通报 / 最后已知」前缀的保持原样。
 fn aged_line(view: &FactView, text: String, tone: Tone) -> (String, Tone) {
     if !dimmed(view) {
         return (text, tone);
     }
-    let text = if text.starts_with("上次通报")
-        || text.starts_with("最后通报")
-        || text.starts_with("最后已知")
-    {
-        text
+    let text = if view.kind == CardFieldKind::Threat && !text.starts_with("上次通报") {
+        // V6 G10：历史威胁统一一个前缀，避免「上次通报：通报持械」重复。
+        let rest = text.strip_prefix("通报").unwrap_or(text.as_str());
+        with_historical_prefix(rest)
     } else {
-        format!("上次通报：{text}")
+        with_historical_prefix(&text)
     };
     let tone = match tone {
         Tone::Historical | Tone::ThreatHistorical => tone,
@@ -1695,11 +1734,13 @@ fn person_text(view: &FactView) -> String {
         CardFieldKind::Clothing => {
             // §07.4：颜色 + 款式直接连写（「棕色开衫」），不再用「上装 · 棕色 · 开衫」
             // 这种把部位标签当内容的写法；部位本身由行身份承担。
-            let color = view
+            let raw_color = view
                 .value("colorLabel")
                 .or_else(|| view.value("colorKey"))
                 .map(str::trim)
                 .filter(|text| !text.is_empty());
+            let color = raw_color
+                .map(|raw| super::color::localize_color(raw).unwrap_or_else(|| raw.to_owned()));
             let garment = view
                 .value("type")
                 .or_else(|| view.value("typeKey"))
@@ -1713,8 +1754,15 @@ fn person_text(view: &FactView) -> String {
                 .filter(|text| !text.is_empty())
                 .filter(|text| !garment.is_some_and(|garment| garment.contains(text)));
             let mut text = String::new();
+            // 款式文字已经含颜色（如「红色夹克」）时不再前置颜色，避免
+            // 「红色红色夹克」重复。
+            let color_inside_garment = color
+                .as_deref()
+                .is_some_and(|color| garment.is_some_and(|garment| garment.contains(color)));
             if let Some(color) = color {
-                text.push_str(color);
+                if !color_inside_garment {
+                    text.push_str(&color);
+                }
             }
             if let Some(garment) = garment {
                 if !text.contains(garment) {
@@ -2163,7 +2211,7 @@ pub(crate) fn heading(
     let stale = |text: String, tone: Tone, signal: &super::PhaseSignal| {
         if signal.is_stale() {
             titled(
-                format!("上次通报：{text}"),
+                with_historical_prefix(&text),
                 Tone::Historical,
                 signal.observed_at,
             )
@@ -2262,12 +2310,14 @@ pub(crate) fn heading(
             }
         }
         Some(Core::Heat(signal)) => {
-            let traits = if traits_known {
-                "已掌握目标特征"
+            // V6 G10：本卡确实呈现有效人物/载具特征时，标题只写「区域警戒」；
+            // 没有任何可显示特征时保留「目标特征未知」提示。
+            let text = if traits_known {
+                "区域警戒".to_owned()
             } else {
-                "目标特征未知"
+                "区域警戒 · 目标特征未知".to_owned()
             };
-            return stale(format!("区域警戒 · {traits}"), Tone::Search, signal);
+            return stale(text, Tone::Search, signal);
         }
         None => {}
     }
@@ -2301,4 +2351,23 @@ pub(crate) fn heading(
         return stale("疑似发现目标".to_owned(), Tone::Uncertain, suspected);
     }
     heading("警情动态".to_owned(), Tone::Primary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_historical_prefix;
+
+    #[test]
+    fn historical_prefix_is_applied_at_most_once() {
+        assert_eq!(with_historical_prefix("区域警戒"), "上次通报：区域警戒");
+        assert_eq!(
+            with_historical_prefix("上次通报：区域警戒"),
+            "上次通报：区域警戒"
+        );
+        assert_eq!(
+            with_historical_prefix("最后已知载具：跑车"),
+            "最后已知载具：跑车"
+        );
+        assert_eq!(with_historical_prefix("最后通报向北"), "最后通报向北");
+    }
 }

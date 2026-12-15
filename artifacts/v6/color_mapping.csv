@@ -1,0 +1,44 @@
+raw_key,normalized_key,zh_display,source
+brightly colored,brightly colored,亮色,color_vocab_enum
+bright colored,bright colored,亮色,color_vocab_enum
+black,black,黑色,color_vocab_enum
+white,white,白色,color_vocab_enum
+grey,grey,灰色,color_vocab_enum
+gray,gray,灰色,color_vocab_enum
+silver,silver,银色,color_vocab_enum
+red,red,红色,color_vocab_enum
+blue,blue,蓝色,color_vocab_enum
+green,green,绿色,color_vocab_enum
+yellow,yellow,黄色,color_vocab_enum
+orange,orange,橙色,color_vocab_enum
+purple,purple,紫色,color_vocab_enum
+pink,pink,粉色,color_vocab_enum
+brown,brown,棕色,color_vocab_enum
+beige,beige,米色,color_vocab_enum
+cream,cream,奶油色,color_vocab_enum
+gold,gold,金色,color_vocab_enum
+golden,golden,金色,color_vocab_enum
+tan,tan,棕褐色,color_vocab_enum
+maroon,maroon,栗色,color_vocab_enum
+teal,teal,青色,color_vocab_enum
+turquoise,turquoise,绿松石色,color_vocab_enum
+navy,navy,藏青色,color_vocab_enum
+bronze,bronze,青铜色,color_vocab_enum
+chrome,chrome,铬色,color_vocab_enum
+dark blue,dark blue,深蓝色,color_vocab_enum
+light blue,light blue,浅蓝色,color_vocab_enum
+dark green,dark green,深绿色,color_vocab_enum
+light green,light green,浅绿色,color_vocab_enum
+dark red,dark red,深红色,color_vocab_enum
+light red,light red,浅红色,color_vocab_enum
+dark grey,dark grey,深灰色,color_vocab_enum
+dark gray,dark gray,深灰色,color_vocab_enum
+light grey,light grey,浅灰色,color_vocab_enum
+light gray,light gray,浅灰色,color_vocab_enum
+dark purple,dark purple,深紫色,color_vocab_enum
+light pink,light pink,浅粉色,color_vocab_enum
+brightly colored,brightly colored,亮色,observed_L21_colorLabel
+红色,红色,红色,observed_metadata_zh_label
+深蓝色,深蓝色,深蓝色,observed_zh_label
+black,black,黑色,metadata_fixture_key
+chartreuse surprise,chartreuse surprise,,unknown_omitted_raw_preserved
