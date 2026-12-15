@@ -73,6 +73,8 @@ macOS 无法编译，已由 Windows CI（`workflow_dispatch`）验证：
   - https://github.com/mpegavi/HearClear/actions/runs/49588535308
 - 批次 3（V7-01 诊断基线）追加：run `49590898708`（head `ff4be00`），结论 `success`
   - https://github.com/mpegavi/HearClear/actions/runs/49590898708
+- 批次 4（上游匹配算法六项补强，见第 8 节）：run `49596696927`（head `e405533`），结论 `success`
+  - https://github.com/mpegavi/HearClear/actions/runs/49596696927
 
 ## 5. 尚存限制（如实）
 
@@ -240,8 +242,9 @@ Rescue/Fast 的预算数值、阶段顺序、提前返回条件或提交间隔�
 - `cargo test -- --test-threads=1`：**717 passed / 0 failed**（124.09 s）
 - `git diff --check`：通过
 
-Windows 侧 `#[cfg(windows)]` 代码未在本轮改动，但合并后的 Windows 构建需在提交后由
-`workflow_dispatch` 再跑一次确认（记录见提交后的 CI run）。
+Windows 侧 `#[cfg(windows)]` 代码未在本轮改动，但合并后的 Windows 构建已由
+`workflow_dispatch` 再跑一次确认：run `49596696927`（head `e405533`），结论 `success`
+  - https://github.com/mpegavi/HearClear/actions/runs/49596696927
 
 ### 尚存限制（如实）
 
