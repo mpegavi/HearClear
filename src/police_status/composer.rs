@@ -1193,10 +1193,9 @@ fn vehicle_text_pieces(view: &FactView) -> Vec<(String, &'static [&'static str])
     let base_text: String = base.iter().map(|(text, _)| text.as_str()).collect();
     // 颜色用显示名优先（`colorLabel` 是「红色」，`colorKey` 可能只是 `red`），
     // 型号里已经带了颜色就不再重复。V6 G09：英文 label/key 经集中枚举表本地化
-    //（`brightly colored` → `亮色`）；未知颜色不猜色，卡片只显示可确定的车型，
-    // 原始值仍保留在事实字段中供诊断。
-    let raw_color = text("colorLabel").or_else(|| text("colorKey"));
-    let color = raw_color.and_then(super::color::localize_color);
+    //（`brightly colored` → `亮色`）；V7-08：label 未知或为空时回退到 key，
+    // 两者都未知不猜色，卡片只显示可确定的车型，原始值仍保留在事实字段中供诊断。
+    let color = super::color::resolve_color(text("colorLabel"), text("colorKey"));
     // 车型文本已经包含颜色时不再重复拼色；若车型只含基础色（「蓝色轿车」）
     // 而通报颜色更具体（「深蓝色」），把车型里的基础色替换为具体色，既不丢
     // 修饰也不拼出「深蓝色蓝色轿车」。
@@ -1734,13 +1733,10 @@ fn person_text(view: &FactView) -> String {
         CardFieldKind::Clothing => {
             // §07.4：颜色 + 款式直接连写（「棕色开衫」），不再用「上装 · 棕色 · 开衫」
             // 这种把部位标签当内容的写法；部位本身由行身份承担。
-            let raw_color = view
-                .value("colorLabel")
-                .or_else(|| view.value("colorKey"))
-                .map(str::trim)
-                .filter(|text| !text.is_empty());
-            let color = raw_color
-                .map(|raw| super::color::localize_color(raw).unwrap_or_else(|| raw.to_owned()));
+            // V7-08：与载具共用同一个解析入口；label 未知时回退到 key，
+            // 两者都未知就省略颜色词，不把未知英文颜色混进中文卡。
+            let color =
+                super::color::resolve_color(view.value("colorLabel"), view.value("colorKey"));
             let garment = view
                 .value("type")
                 .or_else(|| view.value("typeKey"))

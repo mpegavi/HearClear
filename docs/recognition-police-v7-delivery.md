@@ -1,0 +1,73 @@
+# HearClear v2.22.0 V7 专项改进交付记录（第 1 批）
+
+依据：`/Users/mpeg/Downloads/HearClear_v2.22.0_识别调度与警情卡收尾整改方案_V7.txt`
+（V7-01～V7-10）。基线：`v2.22.0`（`5da1f54` 之后的工作树）。
+
+本轮优先处理用户实机反馈的 **NPC 不出字幕**：把「Completion 模式下额外首句探测」
+开关从配置、插件、设置界面到 CLI/回放全链路接通（V7-02），并同步完成
+V7-06 会话头、V7-07 回放策略、V7-08 颜色回退。其余条目按实际情况标记
+`NOT_RUN` / `BLOCKED`，没有伪造结果。
+
+## 1. 状态总表
+
+| 编号 | 状态 | 说明 |
+| --- | --- | --- |
+| V7-01 | NOT_RUN | Rescue 分阶段预算/触发/过载控制未实现；需要配合真实警频日志重建结算基线。 |
+| V7-02 | PASS（跨平台配置/CLI/回放测试通过；Windows UI/插件编译待 Windows CI；真实音频 A/B/C 对照 BLOCKED） | `Settings.npc_completion_startup`（serde default=false，旧 JSON 可读）；`Stream::set_completion_startup`；插件 `LiveControls` 热更新并在建流时先应用再取 `session_header`；设置窗口新增复选框，Precision 下停用但保留已存偏好、不因保存重置；`hearclear-check --npc-completion-startup true\|false` 贯通串行/并发/manifest/报告；Precision 下切换开关不再误取消 Precision 自己的首句任务。 |
+| V7-03 | NOT_RUN | 第二路正式提交/来源追踪未实现。 |
+| V7-04 | NOT_RUN | 五来源统一候选池/跨视图消费未实现。 |
+| V7-05 | NOT_RUN | `ObserveOutcome` 逐事件追踪与 L21 16 条真实回放未实现（L21 日志不在工作区）。 |
+| V7-06 | PASS（代码已改；Windows 宿主编译/实机日志 BLOCKED） | 会话头拆成 bootstrap 行 + 四频道各自最新的有效头（按频道 upsert），日志轮转后写回全部当前头；NPC 模式/首句开关热更新生效时重写该频道头，不每拍打印。 |
+| V7-07 | PASS（策略记录与两条回放路径接线测试通过；注入慢计算实测 BLOCKED） | 新增 `ReplayPolicy { Deterministic, Production }`，默认 deterministic；`--replay-policy deterministic\|production`（多段回放、manifest、报告、CSV 均记录）；deterministic 关闭墙钟过载退让，production 保留真实负载检测、退避与 TTL。 |
+| V7-08 | PASS（颜色回退跨平台测试通过；多分辨率 Windows 实绘 BLOCKED） | 新增共用 `resolve_color(label, key)`：中文 label 优先，label 为空/未知回退 key，两者都未知省略颜色词；载具与衣着共用；未知英文颜色不再混入中文卡。 |
+| V7-09 | NOT_RUN | 音乐耗时剖析未实现。 |
+| V7-10 | BLOCKED | 缺带标注的同源游戏录音、真实游戏环境与 Windows 实机；30 分钟 soak 未执行。 |
+
+## 2. 修改文件与函数
+
+### V7-02 Completion+Startup 配置贯通
+- `src/settings.rs`：`Settings.npc_completion_startup: bool`（`#[serde(default)]`，默认 `false`）。
+- `src/radio.rs`：`Stream::set_completion_startup`（转发 `Radio::set_completion_startup`）；`Radio::set_completion_startup` 关闭时只在 `NpcMode::Completion` 下取消 `SearchKind::NpcStartup`，Precision 的首句任务不受该开关影响。
+- `src/plugin/mod.rs`（`#[cfg(windows)]`）：`LiveControls` 增加 `AtomicBool npc_completion_startup`（启动初始化、启动日志、热更新 `apply`）；NPC 建流后、取 `session_header` 前先应用 `set_npc_mode` 与 `set_completion_startup`；`match_audio` 每拍同步两个值。
+- `src/bin/hearclear-setup/preferences.rs` / `window.rs`（`#[cfg(windows)]`）：新增复选框「补全模式：额外首句探测（实验，会多占一点 CPU）」；NPC 模式下拉框获得真实控件号，`CBN_SELCHANGE` 时切换复选框启用状态；Precision 下复选框停用但保留勾选状态与保存值。
+- `src/benchmark.rs`：`replay::Plan.npc_completion_startup`、`Replay.npc_completion_startup`，串行与并发两条回放路径均调用 `stream.set_completion_startup(...)`；`manifest::ManifestSample.npc_completion_startup` 可按样本覆盖。
+- `src/bin/hearclear-check.rs`：`--npc-completion-startup true|false`（`--score-multi` 与 `--manifest`，显式值校验），报告/CSV 记录；`--artifacts` 基线强制关闭。
+- `docs/settings.md`、`hearclear.example.json` 同步新键。
+
+### V7-06 会话头 / 轮转
+- `src/plugin/mod.rs`：`SESSION_BOOTSTRAP` + `SESSION_HEADERS: Mutex<Vec<(Channel, String)>>` 取代单一 `SESSION_HEADER`；`record()` 轮转后写回 bootstrap 与全部频道头；NPC 热更新导致模式/开关变化时重写该频道头。
+
+### V7-07 回放策略
+- `src/benchmark.rs`：`ReplayPolicy`；`Plan.replay_policy`；`Replay.replay_policy` / `Replay.speed`；`set_offline_replay(policy == Deterministic)`（串行 + 并发）。
+- `src/bin/hearclear-check.rs`：`--replay-policy deterministic|production`，帮助文本、manifest 列。
+
+### V7-08 颜色回退
+- `src/police_status/color.rs`：`resolve_color(label, key)` + 单测。
+- `src/police_status/composer.rs`：载具 `vehicle_text_pieces` 与衣着 `person_text` 改用 `resolve_color`；衣着未知英文色不再原样进卡。
+
+## 3. 新增测试
+
+- `settings::tests::v7_02_npc_completion_startup_defaults_off_and_round_trips`
+- `radio::…::v7_02_precision_keeps_its_startup_work_when_the_completion_switch_changes`
+- `benchmark::replay_tests::v7_02_the_completion_startup_switch_is_recorded_by_both_replay_paths`
+- `hearclear-check::tests::v7_02_npc_completion_startup_is_explicit_and_defaults_off`
+- `benchmark::replay_tests::v7_07_the_replay_policy_is_recorded_by_both_replay_paths`
+- `hearclear-check::tests::v7_07_replay_policy_defaults_to_deterministic_and_rejects_typos`
+- `police_status::color::tests::resolve_color_falls_back_to_the_key_only_when_the_label_cannot_be_used`
+- `police_status::tests::v7_08_unknown_color_label_falls_back_to_key_and_unknown_colors_are_omitted`
+
+## 4. 验证命令与结果
+
+见 `artifacts/v7/test_summary.json`（由 `scripts/v7_export_tests.py` 生成）。
+本机（macOS）执行：`cargo fmt --check`、`cargo check --locked --all-targets`、
+`cargo test --locked -- --test-threads=1`。
+Windows 侧 `src/plugin/**` 与 `src/bin/hearclear-setup/**` 为 `#[cfg(windows)]`，
+macOS 无法编译，需由 Windows CI（`workflow_dispatch`）验证。
+
+## 5. 尚存限制（如实）
+
+- NPC 实机 0 匹配的根因需要用户机器新日志中的 `search_npc gate ...` 计数才能逐项定位；
+  V7-02 提供了此前无法开启的 Completion+Startup 对照开关与 CLI 入口，但真实音频 A/B/C
+  召回对比缺素材 → BLOCKED。
+- V7-01 / V7-03 / V7-04 / V7-05 / V7-09 未在本批实现。
+- V7-10 的全部真实音频与压力项 BLOCKED。

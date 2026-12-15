@@ -1241,6 +1241,31 @@ pub mod replay {
         Concurrent,
     }
 
+    /// V7-07：回放面对墙钟负载时怎么表现。
+    ///
+    /// `Deterministic` 关掉按墙钟的过载退让，保证同一输入逐次一致（自动化
+    /// 回归的默认）。`Production` 保留真实负载检测、过载退让、节拍与任务
+    /// 有效期，只有它能用来验收生产实时策略。两者都不会关闭 TTL 或放宽
+    /// 声学/事实准入。
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum ReplayPolicy {
+        /// Wall-clock-independent: no overload back-off (the default).
+        #[default]
+        Deterministic,
+        /// The live policy: overload feedback, probe pacing and TTL all active.
+        Production,
+    }
+
+    impl ReplayPolicy {
+        pub fn name(self) -> &'static str {
+            match self {
+                ReplayPolicy::Deterministic => "deterministic",
+                ReplayPolicy::Production => "production",
+            }
+        }
+    }
+
     /// How a recording is fed to the matcher.
     #[derive(Clone, Debug)]
     pub struct Plan {
@@ -1262,6 +1287,8 @@ pub mod replay {
         pub npc_mode: NpcMode,
         /// Whether the completion mode also runs the extra first-line probe.
         pub npc_completion_startup: bool,
+        /// How the replay responds to wall-clock load (V7-07).
+        pub replay_policy: ReplayPolicy,
         /// Whether the per-tick diagnostics are collected.
         pub collect_diagnostics: bool,
     }
@@ -1277,6 +1304,7 @@ pub mod replay {
                 queue_depth: DEFAULT_QUEUE_DEPTH,
                 npc_mode: NpcMode::default(),
                 npc_completion_startup: false,
+                replay_policy: ReplayPolicy::default(),
                 collect_diagnostics: false,
             }
         }
@@ -1346,6 +1374,10 @@ pub mod replay {
         pub npc_mode: String,
         /// Whether the completion mode also ran the extra first-line probe.
         pub npc_completion_startup: bool,
+        /// The replay policy the run used (V7-07).
+        pub replay_policy: String,
+        /// How fast the wall clock ran against the audio.
+        pub speed: f64,
         /// How the channels consumed the recording.
         pub concurrency: Concurrency,
         /// How many slices could wait for a channel.
@@ -1497,7 +1529,7 @@ pub mod replay {
                         stream.set_npc_mode(plan.npc_mode);
                         stream.set_completion_startup(plan.npc_completion_startup);
                     }
-                    stream.set_offline_replay(true);
+                    stream.set_offline_replay(plan.replay_policy == ReplayPolicy::Deterministic);
                     reports.push(ChannelReport {
                         channel: channel.id().to_string(),
                         opened: true,
@@ -1652,6 +1684,8 @@ pub mod replay {
                 NpcMode::Precision => "precision".to_string(),
             },
             npc_completion_startup: plan.npc_completion_startup,
+            replay_policy: plan.replay_policy.name().to_string(),
+            speed: plan.speed,
             concurrency: plan.concurrency,
             queue_depth: plan.queue_depth,
             audio_seconds,
@@ -1966,7 +2000,7 @@ pub mod replay {
     pub mod concurrent {
         use super::{
             lane_for, mix_at, ChannelReport, Collector, LaneState, Mixed, Plan, Prepared, Replay,
-            TickRecord,
+            ReplayPolicy, TickRecord,
         };
         use crate::{
             radio::{Channel, Radio},
@@ -2035,6 +2069,7 @@ pub mod replay {
                 let mixes = mixes.clone();
                 let npc_mode = plan.npc_mode;
                 let npc_completion_startup = plan.npc_completion_startup;
+                let replay_policy = plan.replay_policy;
                 let collect = plan.collect_diagnostics;
                 let channel = *channel;
                 let handle = thread::spawn(move || {
@@ -2047,6 +2082,7 @@ pub mod replay {
                         mixes,
                         npc_mode,
                         npc_completion_startup,
+                        replay_policy,
                         collect,
                         receiver,
                     )
@@ -2146,6 +2182,7 @@ pub mod replay {
             mixes: Vec<Mixed>,
             npc_mode: NpcMode,
             npc_completion_startup: bool,
+            replay_policy: ReplayPolicy,
             collect: bool,
             receiver: mpsc::Receiver<Slice>,
         ) -> Result<Outcome> {
@@ -2171,7 +2208,7 @@ pub mod replay {
                 stream.set_npc_mode(npc_mode);
                 stream.set_completion_startup(npc_completion_startup);
             }
-            stream.set_offline_replay(true);
+            stream.set_offline_replay(replay_policy == ReplayPolicy::Deterministic);
             let name = channel.id().to_string();
             let mut lanes = LaneState::default();
             let mut detections: Vec<Detection> = Vec::new();
@@ -3924,6 +3961,40 @@ mod replay_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// V7-07：回放策略缺省是 deterministic；显式选 production 时报告如实记录，
+    /// 串行与并发两条路径都认。
+    #[test]
+    fn v7_07_the_replay_policy_is_recorded_by_both_replay_paths() {
+        let dir = scratch("replay-policy");
+        write_fixture(&dir, 2, 2.0).unwrap();
+        let labels = fixture_labels(&dir);
+        let recording = dir.join("fixture.wav");
+        let default = run(&dir, "zh-Hans", &recording, &labels, Plan::default()).unwrap();
+        assert_eq!(default.replay_policy, "deterministic");
+        assert_eq!(default.speed, 1.0);
+        for concurrency in [
+            super::replay::Concurrency::Serial,
+            super::replay::Concurrency::Concurrent,
+        ] {
+            let report = run(
+                &dir,
+                "zh-Hans",
+                &recording,
+                &labels,
+                Plan {
+                    replay_policy: super::replay::ReplayPolicy::Production,
+                    concurrency,
+                    ..Plan::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(report.replay_policy, "production");
+            assert_eq!(report.concurrency, concurrency);
+            assert!(report.channels.iter().any(|channel| channel.opened));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// V7-02：补全模式的额外首句探测开关必须被串行与并发两条回放路径一起
     /// 认到，并且原样写进报告；缺省是关。
     #[test]
@@ -4201,6 +4272,8 @@ pub mod manifest {
         pub npc_mode: Option<crate::NpcMode>,
         #[serde(default)]
         pub npc_completion_startup: Option<bool>,
+        #[serde(default)]
+        pub replay_policy: Option<replay::ReplayPolicy>,
         #[serde(default)]
         pub concurrency: Option<replay::Concurrency>,
         #[serde(default)]

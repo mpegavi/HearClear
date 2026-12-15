@@ -227,8 +227,27 @@ impl LiveControls {
     }
 }
 
-/// 最近一次会话头（V6 G01）：日志轮转裁掉旧文件后重新写回一行简版 session header。
-static SESSION_HEADER: Mutex<String> = Mutex::new(String::new());
+/// 会话头（V7-06）：启动引导行 + 四个频道各自最新的有效会话头。
+/// 日志轮转裁掉旧文件后写回全部当前头，而不是只保留最先初始化的那一个；
+/// 热更新改了 NPC 模式/首句开关时相应频道的最新头会被替换。
+static SESSION_BOOTSTRAP: Mutex<String> = Mutex::new(String::new());
+static SESSION_HEADERS: Mutex<Vec<(Channel, String)>> = Mutex::new(Vec::new());
+
+fn store_session_bootstrap(line: String) {
+    *SESSION_BOOTSTRAP
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = line;
+}
+
+fn store_session_header(channel: Channel, header: String) {
+    let mut headers = SESSION_HEADERS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    match headers.iter_mut().find(|(known, _)| *known == channel) {
+        Some((_, current)) => *current = header,
+        None => headers.push((channel, header)),
+    }
+}
 
 fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     use windows_sys::Win32::UI::HiDpi::{
@@ -247,22 +266,21 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         }
     }
     let root = settings.resource_root(directory);
-    record(
-        log,
-        &format!(
-            "HearClear {} build {} starting: resource_root={} language={} channels={:?} npc_mode={:?} npc_completion_startup={} media_stereo_filter={} police_idle_seconds={} capture_rate={} downmix=channel-masked mid + raw views (one physical stream)",
-            env!("CARGO_PKG_VERSION"),
-            option_env!("HEARCLEAR_BUILD_SHA").unwrap_or("unknown"),
-            root.display(),
-            settings.language,
-            settings.channels,
-            settings.npc_mode,
-            settings.npc_completion_startup,
-            settings.media_stereo_filter,
-            settings.subtitle_styles.police_idle_seconds(),
-            audio::RATE,
-        ),
+    let bootstrap = format!(
+        "HearClear {} build {} starting: resource_root={} language={} channels={:?} npc_mode={:?} npc_completion_startup={} media_stereo_filter={} police_idle_seconds={} capture_rate={} downmix=channel-masked mid + raw views (one physical stream)",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("HEARCLEAR_BUILD_SHA").unwrap_or("unknown"),
+        root.display(),
+        settings.language,
+        settings.channels,
+        settings.npc_mode,
+        settings.npc_completion_startup,
+        settings.media_stereo_filter,
+        settings.subtitle_styles.police_idle_seconds(),
+        audio::RATE,
     );
+    store_session_bootstrap(format!("HearClear session bootstrap: {bootstrap}"));
+    record(log, &bootstrap);
     record(
         log,
         "recognition profile: police sequence=enabled residual=enabled; media mix fast path=enabled; reference waveform/spectrum availability is reported by each channel once it opens",
@@ -458,14 +476,10 @@ impl ChannelWorker<'_> {
                         self.log,
                         &format!("{} session header: {header}", self.channel.id()),
                     );
-                    {
-                        let mut slot = SESSION_HEADER
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
-                        if slot.is_empty() {
-                            *slot = format!("HearClear session header: {header}");
-                        }
-                    }
+                    store_session_header(
+                        self.channel,
+                        format!("HearClear session header: {header}"),
+                    );
                     match_audio(
                         stream,
                         self.channel,
@@ -535,11 +549,17 @@ fn record(path: &Path, message: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{message}");
         if rotated {
-            let header = SESSION_HEADER
+            let bootstrap = SESSION_BOOTSTRAP
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            if !header.is_empty() {
-                let _ = writeln!(file, "{}", *header);
+            if !bootstrap.is_empty() {
+                let _ = writeln!(file, "{}", *bootstrap);
+            }
+            let headers = SESSION_HEADERS
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for (_, header) in headers.iter() {
+                let _ = writeln!(file, "{header}");
             }
         }
     }
@@ -688,6 +708,14 @@ fn match_audio(
     let mut dropped_reported = 0u64;
     let mut stable = StableCaption::default();
     let mut timing = SubtitleTiming::default();
+    // 打开流时已经按当前配置设过一遍，所以这里先记下生效值；只有热更新真的
+    // 改了模式或首句开关时才重新写头，不每拍打印。
+    let mut effective_npc: Option<(NpcMode, bool)> = (channel == Channel::Npc).then(|| {
+        (
+            npc_mode_from(controls.npc_mode.load(Ordering::Relaxed)),
+            controls.npc_completion_startup.load(Ordering::Relaxed),
+        )
+    });
     while is_enabled(&controls.enabled, channel) {
         // Notices are one-shot facts about the stream (bank unavailable, reset
         // stingers ready, ...). Drain them every tick, not just once at open, or
@@ -700,10 +728,24 @@ fn match_audio(
         } else if matches!(channel, Channel::Radio | Channel::Music) {
             stream.set_media_stereo_filter(controls.media_stereo_filter.load(Ordering::Relaxed));
         } else if channel == Channel::Npc {
-            stream.set_npc_mode(npc_mode_from(controls.npc_mode.load(Ordering::Relaxed)));
+            let mode = npc_mode_from(controls.npc_mode.load(Ordering::Relaxed));
+            let startup = controls.npc_completion_startup.load(Ordering::Relaxed);
+            stream.set_npc_mode(mode);
             // 补全模式的额外首句探测（实验开关）：只在值真的变化时才会作废
             // 在途的首句任务，重复下发同一个值不会打断正在算的首句。
-            stream.set_completion_startup(controls.npc_completion_startup.load(Ordering::Relaxed));
+            stream.set_completion_startup(startup);
+            if effective_npc != Some((mode, startup)) {
+                effective_npc = Some((mode, startup));
+                let header = stream.session_header();
+                record(
+                    log,
+                    &format!(
+                        "npc config effective: {} session header: {header}",
+                        channel.id()
+                    ),
+                );
+                store_session_header(channel, format!("HearClear session header: {header}"));
+            }
         }
         // A gap means the audio after it cannot be attributed to the lines that
         // were on screen, so their reading deadlines stop counting from there.

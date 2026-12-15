@@ -1,7 +1,7 @@
 use hearclear::{
     benchmark::{
         artifacts, manifest,
-        replay::{self, Concurrency, Plan},
+        replay::{self, Concurrency, Plan, ReplayPolicy},
         score_at, Labels, MultiLabels, Outcome, Pace, RegionScore,
     },
     hud_layout::{HudLayout, Module},
@@ -21,13 +21,14 @@ const USAGE: &str = r#"Usage: hearclear-check <GameSub directory> [16-bit PCM WA
        hearclear-check --score <GameSub directory> <WAV> <regions.json> [zh-Hans|zh-Hant]
        hearclear-check --score-multi [--pace realtime|offline] [--interval <seconds>] [--single-push] [--speed <x>]
                          [--npc-mode completion|precision] [--npc-completion-startup true|false]
+                         [--replay-policy deterministic|production]
                          [--concurrency serial|concurrent] [--concurrent]
                          [--queue-depth <n>] [--artifacts <dir>]
                          [--mix <WAV> [--mix-offset <seconds>] [--mix-gain <x>] [--mix-channel police|npc|music|radio] [--mix-lane main|second]]...
                          <GameSub directory> <WAV> <labels.json> [zh-Hans|zh-Hant]
        hearclear-check --manifest <manifest.json> [--root <GameSub directory>] [--language zh-Hans|zh-Hant]
                          [--artifacts <dir>] [--pace realtime|offline] [--npc-mode completion|precision]
-                         [--npc-completion-startup true|false]
+                         [--npc-completion-startup true|false] [--replay-policy deterministic|production]
                          [--concurrency serial|concurrent] [--queue-depth <n>]
        hearclear-check --layout <hud-layout.json> [width height]
        hearclear-check --fixture <directory> [tracks] [seconds]
@@ -51,6 +52,14 @@ CPU and a few extra lookups. It is off by default, it is written as an
 explicit "true" or "false", and the value the run used is recorded in the
 report. "precision" ignores it: precision always keeps its own first-line
 strategy.
+
+--replay-policy says how the replay answers wall-clock load. "deterministic"
+(the default) turns off the live overload back-off so the same input scores
+the same way every run; it is for accuracy and logic regressions.
+"production" keeps the real load detection, overload back-off, probe pacing
+and task TTL — use it for real-time acceptance. Neither policy turns TTL off
+or relaxes any acoustic or fact admission rule. The policy the run used is
+recorded in the report.
 
 --concurrency sets how the channels consume the recording: "serial" (the
 default) feeds one channel after the other on one thread, "concurrent" feeds
@@ -195,14 +204,16 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
         queue_depth: parsed.queue_depth,
         npc_mode: parsed.npc_mode,
         npc_completion_startup: parsed.npc_completion_startup,
+        replay_policy: parsed.replay_policy,
         collect_diagnostics: artifacts_dir.is_some(),
     };
     // The mode is part of what the run did, so it is said out loud before
     // the report; the report carries it as well.
     eprintln!(
-        "npc mode: {} (completion startup: {}, concurrency: {}, queue depth: {})",
+        "npc mode: {} (completion startup: {}, replay policy: {}, concurrency: {}, queue depth: {})",
         npc_mode_name(plan.npc_mode),
         plan.npc_completion_startup,
+        plan.replay_policy.name(),
         concurrency_name(plan.concurrency),
         plan.queue_depth
     );
@@ -213,6 +224,7 @@ fn score_multi_recording(args: &[OsString]) -> Result<()> {
             concurrency: Concurrency::Serial,
             npc_mode: NpcMode::Completion,
             npc_completion_startup: false,
+            replay_policy: ReplayPolicy::Deterministic,
             collect_diagnostics: true,
             ..plan.clone()
         };
@@ -251,6 +263,7 @@ struct ManifestSampleResult {
     pace: Option<String>,
     npc_mode: Option<String>,
     npc_completion_startup: Option<bool>,
+    replay_policy: Option<String>,
     concurrency: Option<String>,
     score: Option<serde_json::Value>,
     artifact: Option<String>,
@@ -273,6 +286,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
     let mut pace: Option<Pace> = None;
     let mut npc_mode: Option<NpcMode> = None;
     let mut npc_completion_startup: Option<bool> = None;
+    let mut replay_policy: Option<ReplayPolicy> = None;
     let mut concurrency: Option<Concurrency> = None;
     let mut queue_depth: Option<usize> = None;
     let mut index = 0;
@@ -319,6 +333,14 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
                 npc_completion_startup = Some(match text(next()?)?.as_str() {
                     "true" => true,
                     "false" => false,
+                    _ => return Err(usage.into()),
+                });
+                index += 2;
+            }
+            "--replay-policy" => {
+                replay_policy = Some(match text(next()?)?.as_str() {
+                    "deterministic" => ReplayPolicy::Deterministic,
+                    "production" => ReplayPolicy::Production,
                     _ => return Err(usage.into()),
                 });
                 index += 2;
@@ -380,6 +402,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
             pace: None,
             npc_mode: None,
             npc_completion_startup: None,
+            replay_policy: None,
             concurrency: None,
             score: None,
             artifact: None,
@@ -438,6 +461,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
                 .npc_completion_startup
                 .or(npc_completion_startup)
                 .unwrap_or(false),
+            replay_policy: sample.replay_policy.or(replay_policy).unwrap_or_default(),
             collect_diagnostics: artifacts_dir.is_some(),
         };
         result.pace = Some(
@@ -449,6 +473,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
         );
         result.npc_mode = Some(npc_mode_name(plan.npc_mode).into());
         result.npc_completion_startup = Some(plan.npc_completion_startup);
+        result.replay_policy = Some(plan.replay_policy.name().into());
         result.concurrency = Some(concurrency_name(plan.concurrency).into());
         match replay::replay(Path::new(root), &language, &wav_path, &labels, plan) {
             Ok(report) => {
@@ -486,7 +511,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
         std::fs::write(&jsonl, lines).map_err(|error| format!("{}: {error}", jsonl.display()))?;
         let csv = PathBuf::from(dir).join("v5_recognition_comparison.csv");
         let mut out = String::from(
-            "sample_id,status,pace,npc_mode,npc_completion_startup,concurrency,correct,matched,truths,missed,wrong_id,wrong_timeline,false_positive,negative_violations,duplicate_publish,reason\n",
+            "sample_id,status,pace,npc_mode,npc_completion_startup,replay_policy,concurrency,correct,matched,truths,missed,wrong_id,wrong_timeline,false_positive,negative_violations,duplicate_publish,reason\n",
         );
         for result in &results {
             let score = result.score.as_ref();
@@ -497,7 +522,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
                     .map_or_else(String::new, |value| value.to_string())
             };
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 result.sample_id,
                 result.status,
                 result.pace.as_deref().unwrap_or(""),
@@ -506,6 +531,7 @@ fn score_manifest(args: &[OsString]) -> Result<()> {
                     .npc_completion_startup
                     .map(|value| if value { "true" } else { "false" })
                     .unwrap_or(""),
+                result.replay_policy.as_deref().unwrap_or(""),
                 result.concurrency.as_deref().unwrap_or(""),
                 field("correct"),
                 field("matched"),
@@ -644,6 +670,8 @@ struct MultiArgs {
     npc_mode: NpcMode,
     /// Whether the completion mode also runs the extra first-line probe.
     npc_completion_startup: bool,
+    /// How the replay responds to wall-clock load (V7-07).
+    replay_policy: ReplayPolicy,
     /// Where the artefacts are written, when the caller asked for them.
     artifacts: Option<String>,
     /// The recordings folded into the channels.
@@ -673,6 +701,7 @@ fn parse_multi_args(args: &[OsString]) -> Result<MultiArgs> {
         queue_depth: replay::DEFAULT_QUEUE_DEPTH,
         npc_mode: NpcMode::default(),
         npc_completion_startup: false,
+        replay_policy: ReplayPolicy::default(),
         artifacts: None,
         mix: Vec::new(),
         positional: Vec::new(),
@@ -724,6 +753,14 @@ fn parse_multi_args(args: &[OsString]) -> Result<MultiArgs> {
                 parsed.npc_completion_startup = match next().and_then(|value| value.to_str()) {
                     Some("true") => true,
                     Some("false") => false,
+                    _ => return Err(usage.into()),
+                };
+                index += 2;
+            }
+            Some("--replay-policy") => {
+                parsed.replay_policy = match next().and_then(|value| value.to_str()) {
+                    Some("deterministic") => ReplayPolicy::Deterministic,
+                    Some("production") => ReplayPolicy::Production,
                     _ => return Err(usage.into()),
                 };
                 index += 2;
@@ -1124,6 +1161,48 @@ mod tests {
             assert!(
                 parse_multi_args(&args(&[
                     "--npc-completion-startup",
+                    bad,
+                    "root",
+                    "recording.wav",
+                    "labels.json",
+                ]))
+                .is_err(),
+                "value {bad:?} must be refused"
+            );
+        }
+    }
+
+    /// V7-07：`--replay-policy` 缺省是 deterministic（可复现），production 必须
+    /// 显式写出，写错的值直接拒绝。
+    #[test]
+    fn v7_07_replay_policy_defaults_to_deterministic_and_rejects_typos() {
+        let default = parse_multi_args(&args(&["root", "recording.wav", "labels.json"])).unwrap();
+        assert_eq!(default.replay_policy, ReplayPolicy::Deterministic);
+
+        let production = parse_multi_args(&args(&[
+            "--replay-policy",
+            "production",
+            "root",
+            "recording.wav",
+            "labels.json",
+        ]))
+        .unwrap();
+        assert_eq!(production.replay_policy, ReplayPolicy::Production);
+
+        let deterministic = parse_multi_args(&args(&[
+            "--replay-policy",
+            "deterministic",
+            "root",
+            "recording.wav",
+            "labels.json",
+        ]))
+        .unwrap();
+        assert_eq!(deterministic.replay_policy, ReplayPolicy::Deterministic);
+
+        for bad in ["live", "Production", "prod", ""] {
+            assert!(
+                parse_multi_args(&args(&[
+                    "--replay-policy",
                     bad,
                     "root",
                     "recording.wav",

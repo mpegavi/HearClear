@@ -12065,4 +12065,27 @@ mod tests {
         }
         assert!(!aged.contains("上次通报：通报"), "{aged}");
     }
+
+    /// V7-08：label 为空或未知时回退到 key；两者都未知时中文卡省略颜色词，
+    /// 车型/衣物仍在卡上，未知英文颜色不混进中文卡。
+    #[test]
+    fn v7_08_unknown_color_label_falls_back_to_key_and_unknown_colors_are_omitted() {
+        let rendered = snapshot(&card_of(
+            json!([
+                {"target":"mobility","values":{"model":"超级跑车","colorLabel":"colour-unknown","colorKey":"dark blue","mode":"car"}},
+                {"target":"clothing","values":{"subjectId":"first","parts":{
+                    "top":{"type":"夹克","colorLabel":"mystery hue","colorKey":"red"},
+                    "bottom":{"type":"长裤","colorLabel":"mystery hue","colorKey":"mystery key"}
+                }}}
+            ]),
+            102.0,
+        ));
+        assert!(rendered.contains("深蓝色"), "{rendered}");
+        assert!(rendered.contains("超级跑车"), "{rendered}");
+        assert!(!rendered.contains("colour-unknown"), "{rendered}");
+        assert!(rendered.contains("红色"), "{rendered}");
+        assert!(rendered.contains("夹克"), "{rendered}");
+        assert!(rendered.contains("长裤"), "{rendered}");
+        assert!(!rendered.contains("mystery"), "{rendered}");
+    }
 }

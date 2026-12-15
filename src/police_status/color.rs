@@ -135,6 +135,15 @@ pub(crate) fn localize_color(raw: &str) -> Option<String> {
     None
 }
 
+/// 共用颜色解析（V7-08）：先识别可用的中文 `label` 或枚举映射；`label` 为空
+/// 或未知时再尝试 `key`；两者都未知返回 `None`（中文卡面省略颜色词，原始值仍
+/// 保留在事实里供诊断）。
+pub(crate) fn resolve_color(label: Option<&str>, key: Option<&str>) -> Option<String> {
+    label
+        .and_then(localize_color)
+        .or_else(|| key.and_then(localize_color))
+}
+
 /// 诊断用：未知颜色的规范 key（已知或中文 label 返回 None）。
 #[cfg(test)]
 pub(crate) fn unknown_color_key(raw: &str) -> Option<String> {
@@ -261,5 +270,43 @@ mod tests {
         assert_eq!(localize_color("a dark blue").as_deref(), Some("深蓝色"));
         assert_eq!(localize_color("dark-colored").as_deref(), Some("深色"));
         assert_eq!(localize_color("khaki-brown").as_deref(), Some("卡其棕色"));
+    }
+
+    /// V7-08：label 为空或未知时回退到 key；label 可用时 label 优先；
+    /// 两者都未知返回 None，绝不把未知英文颜色塞进中文卡。
+    #[test]
+    fn resolve_color_falls_back_to_the_key_only_when_the_label_cannot_be_used() {
+        // label 未知英文、key 有效 → 用 key
+        assert_eq!(
+            resolve_color(Some("colour-unknown"), Some("dark blue")).as_deref(),
+            Some("深蓝色")
+        );
+        // label 未知中文？含中文即视为有效本地化，原样保留
+        assert_eq!(
+            resolve_color(Some("深蓝色"), Some("red")).as_deref(),
+            Some("深蓝色")
+        );
+        // label 为空 → 用 key
+        assert_eq!(
+            resolve_color(Some("  "), Some("red")).as_deref(),
+            Some("红色")
+        );
+        assert_eq!(resolve_color(None, Some("red")).as_deref(), Some("红色"));
+        // label 有效 → label 优先，key 不覆盖
+        assert_eq!(
+            resolve_color(Some("红色"), Some("blue")).as_deref(),
+            Some("红色")
+        );
+        // 两者都未知 → None
+        assert_eq!(
+            resolve_color(Some("mauve surprise"), Some("taupe surprise")),
+            None
+        );
+        assert_eq!(resolve_color(None, None), None);
+        // 深浅色合并：label 未知、key 是「深蓝」类组合也照常本地化
+        assert_eq!(
+            resolve_color(Some("a dark gray"), None).as_deref(),
+            Some("深灰色")
+        );
     }
 }
