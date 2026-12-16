@@ -52,8 +52,29 @@
   为 803，新增 4 个 composer C04/C05 单元测试）。
 - `rustfmt --edition 2021 --check src/plugin/mod.rs`、`rustfmt --edition 2021 --check
   src/plugin/overlay.rs` 通过（仅格式/语法检查，macOS 不编译 Windows 模块）。
-- Windows 专属改动（`plugin/mod.rs` 断流锁存、`plugin/overlay.rs` 快照/幽灵行）仅由 Windows
-  CI 编译验证，未做 Windows 实机绘制与截图验收；后续发布记录补充 CI 结果。
+- Windows 专属改动（`plugin/mod.rs` 断流锁存、`plugin/overlay.rs` 快照/幽灵行）由 Windows
+  CI 编译验证（run `49761132535` success），未做 Windows 实机绘制与截图验收。
+
+## 发布记录
+
+- 分支：`main` 发布提交 `5f59cd83c0a0390f9f6983e8c30aa51885e2abf2` 已同步至
+  `task/audio-v2-v4`；annotated tag `v2.34.0`（tag 对象
+  `d99c9db4573982d2231482ef34b9a1de8920385c`）指向
+  `5f59cd83c0a0390f9f6983e8c30aa51885e2abf2`。本段发布记录提交不在 tag 内。
+- Windows tag 发布构建：run `49761132535`
+  （https://github.com/mpegavi/HearClear/actions/runs/49761132535），success
+  （created_at 2026-12-16T09:11:49Z，updated_at 2026-12-16T09:14:47Z）。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.34.0
+  （published_at 2026-12-16T09:14:40Z），资产 `HearClear-v2.34.0-windows-x64.zip`
+  （31,624,054 字节，sha256 `dd308d11e82be3b59240cb00321266263e44d1fc04c18e35dd31280584c3a5b5`）。
+  已通过认证 API 资产地址（`Accept: application/octet-stream`）下载复核：下载大小
+  31,624,054 字节、sha256 与 Release API 报告的 `size` / `digest` 一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.34.0（commit
+  `7d66b7e70d15`，2026-12-16T09:14:44Z，zip/size/sha256 与 Release 资产一致）；镜像
+  Release `v2.34.0`（https://github.com/mpegavi/hearclear-updates/releases/tag/v2.34.0，
+  published_at 2026-12-16T09:14:41Z）资产大小与 sha256 同样一致（镜像资产已通过认证 API
+  下载复核，31,624,054 字节，sha256
+  `dd308d11e82be3b59240cb00321266263e44d1fc04c18e35dd31280584c3a5b5`）。
 
 ## 如实保留的阻塞与后续建议
 
