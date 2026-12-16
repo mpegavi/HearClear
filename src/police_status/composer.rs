@@ -1362,10 +1362,16 @@ fn tone_for(view: &FactView) -> Tone {
 fn with_historical_prefix(text: &str) -> String {
     if text.starts_with("上次通报") || text.starts_with("最后通报") || text.starts_with("最后已知")
     {
-        text.to_owned()
-    } else {
-        format!("上次通报：{text}")
+        return text.to_owned();
     }
+    // 「警力部署点：贝尔岬」老化后如果直接套前缀会变成两个冒号；角色与
+    // 地点改用括号连接。
+    if let Some((label, rest)) = text.split_once('：') {
+        if !label.is_empty() && !rest.is_empty() && !rest.contains('：') {
+            return format!("上次通报：{label}（{rest}）");
+        }
+    }
+    format!("上次通报：{text}")
 }
 
 /// 过期事实的行内读法（U01）：文字也要历史化，不能只换颜色。
@@ -2556,6 +2562,10 @@ mod tests {
             "最后已知载具：跑车"
         );
         assert_eq!(with_historical_prefix("最后通报向北"), "最后通报向北");
+        assert_eq!(
+            with_historical_prefix("警力部署点：贝尔岬"),
+            "上次通报：警力部署点（贝尔岬）"
+        );
     }
 
     /// C04：组件按自己的时钟预约下一次变化，不拿整条事实的 observed_at 顶替。

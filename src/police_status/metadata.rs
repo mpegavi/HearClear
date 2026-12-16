@@ -1231,6 +1231,25 @@ fn player_effects(doc: &Value, annotation: &Value, effects: Vec<Value>) -> Vec<V
     sanitize_player_effects(result, &names)
 }
 
+/// Machine translation left a few place names with English words inside the
+/// Chinese label. Only the known wrong variants are replaced, keyed by the
+/// normalized English place name; a reviewed translation is left untouched.
+pub(super) fn repair_place_label(place: &str, english: Option<&str>) -> String {
+    let key = english.map(normalize).unwrap_or_default();
+    let mixed = place.chars().any(|c| c.is_ascii_alphabetic())
+        && place
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if matches!(
+        key.as_str(),
+        "vc international airport" | "vice city international airport"
+    ) && mixed
+    {
+        return "罪恶城国际机场".to_string();
+    }
+    place.to_string()
+}
+
 /// LocalizationPlus `sanitize_player_effects`: enforce the HUD display
 /// vocabulary and drop what the HUD cannot show.
 fn sanitize_player_effects(effects: Vec<Value>, names: &[String]) -> Vec<Value> {
@@ -1303,6 +1322,10 @@ fn sanitize_player_effects(effects: Vec<Value>, names: &[String]) -> Vec<Value> 
         if target == "location" {
             if let Some(place) = effect["values"]["place"].as_str() {
                 let place = strip_place_prefix(place);
+                let english = effect["values"]["placeLabelEn"]
+                    .as_str()
+                    .or_else(|| effect["values"]["placeKey"].as_str());
+                let place = repair_place_label(&place, english);
                 if !place.is_empty() {
                     effect["values"]["place"] = Value::String(place);
                 }
@@ -1575,7 +1598,9 @@ fn bind(value: &Value, slots: &[&Value]) -> Option<Value> {
                     let text = match transform {
                         "strip_article" | "vehicle_name" => bare(text).to_owned(),
                         "color_key" => normalize(bare(text)),
-                        "identity" | "place_name" => text.trim().to_owned(),
+                        "identity" => text.trim().to_owned(),
+                        "place_name" if english => text.trim().to_owned(),
+                        "place_name" => repair_place_label(text.trim(), row["value_en"].as_str()),
                         _ => return None,
                     };
                     candidates.insert(text);
@@ -1840,10 +1865,11 @@ pub(super) fn native_place(confirmed: &Value, rules: &BTreeSet<&str>) -> Option<
     let mut slots = Vec::new();
     verified_slots(&confirmed["parameters"], false, &mut slots);
     let value = |names: &[&str]| -> Option<String> {
-        agreed_slot(&slots, names)
-            .and_then(|row| row["value_zh"].as_str().or(row["value_en"].as_str()))
-            .map(|text| bare(text).to_string())
-            .filter(|text| !text.is_empty())
+        agreed_slot(&slots, names).and_then(|row| {
+            let text = row["value_zh"].as_str().or(row["value_en"].as_str())?;
+            let text = repair_place_label(bare(text), row["value_en"].as_str());
+            (!text.is_empty()).then_some(text)
+        })
     };
     let place = value(&[
         "in area",

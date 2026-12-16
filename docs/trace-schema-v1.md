@@ -52,9 +52,11 @@
 - 单事件序列化后超过 `max_event_bytes` 时，按 UTF-8 字符边界把原始字段载荷分片，输出
   同一 `event_seq` 的多条记录，带 `snapshot_id`、`part_index`、`parts`、`payload_part`，
   不静默截断 JSON。
-- `emit_once(key, ...)` 对同一 key 只在字段签名变化时输出（用于 `police.heading`、
-  `card.model`、`card.render`），内部缓存上限 256 个 key；签名忽略每拍变化的
+- `emit_once(key, ...)` 对同一 key 只在字段签名变化时输出（用于 `police.incident`、
+  `police.heading`、`card.model`、`card.render`），内部缓存上限 256 个 key；签名忽略每拍变化的
   `audio_time`、`built_at`、`present_seq`、`dirty`，否则周期重建会让去重失效。
+- 同一发生实例（同一 `audio_id`，onset 容差 0.65 秒内）只输出一次识别/报告查询，
+  续验窗不重复输出。
 
 ## 4. 已接入事件
 
@@ -71,11 +73,11 @@
 | L11 | `police.report` | Normal | `police_status.rs` | `channel`、`report_id`、`occurrence_id`、`audio_id`、`onset`、`confirmed_at`、`lookup`（`too_old`/`duplicate`/`read_error`/`empty`/`found`/`not_found`/`no_catalog`）、`alias_count`、`fact_count`、`accepted`、`terminal`、`audio_time`；应用阶段拒绝时带 `outcome`（`no_effect`/`before_boundary`/`before_checkpoint`） |
 | L12 | `police.fact_delta` | Normal/Debug | `police_status.rs` | `report_id`、`fact_id`、`op`（`ADD`/`UPDATE`/`RECONFIRM`/`CLEAR`）、`before`/`after`、`observed_at`、`last_reported_at`、`last_changed_at`、`audio_time`（`RECONFIRM` 与 `CLEAR` 为 Debug） |
 | L14 | `police.heading` | Normal（去重） | `police_status.rs` | `incident_id`、`display_epoch`、`title`、`tone`、`headline_at`、`last_effective_report_at`、`heading_time`、`heading_reference_at`、`audio_time` |
-| L15 | `police.incident` | Normal | `police_status.rs` | `action`（`open`/`end`/`reset`/`ignored_after_end`）、`reason`、`incident_id`、`display_epoch`、`onset`、`trigger_report_id`、`facts_cleared`、`retained_terminal`、`audio_time` |
+| L15 | `police.incident` | Normal（去重） | `police_status.rs` | `action`（`open`/`end`/`reset`/`ignored_after_end`）、`reason`、`incident_id`、`display_epoch`、`onset`、`trigger_report_id`、`facts_cleared`、`retained_terminal`、`audio_time` |
 | L16 | `card.model` | Normal（去重） | `police_status.rs` | `incident_id`、`display_epoch`、`built_at`、`heading`、`heading_time`、`line_ids`、`lines`、`semantic_signature`、`visible_signature`、`temporal_signature`、`layout_signature`、`next_change_at`、`audio_time` |
 | L18 | `card.layout` | Debug | `plugin/overlay.rs` | `built_at`、`viewport`、`layout_height`、`bottom`、`limit`、`logical_rows`、`selected_ids`、`folded_ids`、`folded_count`（Debug 模式下每次布局输出） |
 | L19 | `card.render` | Normal（去重）/Debug | `plugin/overlay.rs` | `outcome`（`Presented`/`Hidden`/`Skipped`/`Failed` 等）、`present_seq`、`built_at`、`actual_visible_ids`、`presented_height`、`target_height`、`folded_pages`、`dirty` |
-| L21 | `perf.window` | Normal | `plugin/mod.rs` | `channel`、`audio_time`、`detail`（周期窗口统计文本） |
+| L21 | `perf.window` | Normal | `plugin/mod.rs` | `channel`、`audio_time`、`detail_bytes`、`detail_event`（完整统计文本只在同一 `audio_time` 的 `capture.health.detail` 输出一次） |
 | L22 | `trace.health` / `trace.health/rotate` / `trace.loss` | Normal | `trace.rs` writer | `segments`、`bytes`、`written_lines`、`dropped_by_type`、`queue_highwater_bytes`、`writer_errors`、`trace_complete`、`seq_range_start`/`seq_range_end`；`trace.loss` 带增量与累计丢弃数 |
 | 补充 | `police.replay` | Debug | `police_status.rs` | `report_id`、`audio_time`、`replay_from`、`replayed_count`、`settled_count`、`checkpoint_at`、`incident_id`、`fields_before`、`fields_after` |
 | C06 补充 | `police.fact_suppressed` | Debug | `police_status.rs` | `channel`、`reason`（`unsupported_category`/`micro_location`/`non_support_unit`/`third_suspect`/`unowned_tracker`/`no_renderable_payload`/`unsupported_value`）、`target`、`detail`、`subject`、`values` |

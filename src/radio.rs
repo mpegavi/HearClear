@@ -2486,6 +2486,9 @@ struct Police {
     catalog_error_reported: bool,
     /// 已提示过「没有任何复核源」。降级本身要可见，但只提示一次。
     degraded_notice: bool,
+    /// 最近交给警情状态机的发生实例。同一句在后续探测窗里被反复续验时
+    /// 不再重放识别事件与报告查询。
+    recent_observations: Vec<(String, f64)>,
 }
 
 impl Police {
@@ -2607,12 +2610,32 @@ impl Police {
             spectral_error_reported: false,
             catalog_error_reported: false,
             degraded_notice: false,
+            recent_observations: Vec::new(),
         }
+    }
+
+    /// 同一录音实例（同一 audio_id，onset 在去重容差内）只受理一次。
+    fn begin_observation(&mut self, audio_id: &str, onset: f64) -> bool {
+        let seen = self
+            .recent_observations
+            .iter()
+            .any(|(id, time)| id == audio_id && (onset - time).abs() < 0.65);
+        if seen {
+            return false;
+        }
+        self.recent_observations.push((audio_id.to_string(), onset));
+        if self.recent_observations.len() > 16 {
+            self.recent_observations.remove(0);
+        }
+        true
     }
 
     fn observe(&mut self, library: &Library, matched: Match) {
         let audio_id = &library.tracks[&matched.track].id;
         let onset = matched.observed_at - matched.position;
+        if !self.begin_observation(audio_id, onset) {
+            return;
+        }
         if crate::trace::is_enabled() {
             let lane = if matched.continuation {
                 "continuation"
@@ -4130,10 +4153,6 @@ impl Radio {
                 self.last_committed_evidence_end =
                     self.last_committed_evidence_end.max(matched.observed_at);
                 self.continuing = true;
-                if let Some(police) = self.police.as_mut().filter(|_| !matched.continuation) {
-                    self.diag.candidates.facts += 1;
-                    police.observe(&self.library, matched);
-                }
                 self.commit_lane(time, matched)?;
                 self.observe_media(time, Some(matched), sides, rate);
                 return Ok(());
@@ -21545,6 +21564,30 @@ mod r_fix_tests {
         assert_eq!(radio.diag.candidates.continuation_low_correlation, 0);
         let trace = radio.diag.candidates.trace.as_deref().unwrap_or_default();
         assert!(trace.contains("r01"), "{trace}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_continuation_windows_do_not_reobserve_the_same_occurrence() {
+        let (dir, mut radio) = seeded("observe-dedupe", Channel::Police);
+        let police = radio.police.as_mut().expect("police");
+        assert!(police.begin_observation("audio_a", 10.0));
+        assert!(
+            !police.begin_observation("audio_a", 10.2),
+            "same audio within the 0.65s tolerance is the same occurrence"
+        );
+        assert!(
+            !police.begin_observation("audio_a", 10.0),
+            "replaying the same onset stays deduped"
+        );
+        assert!(
+            police.begin_observation("audio_a", 11.0),
+            "a later repeat is new"
+        );
+        assert!(
+            police.begin_observation("audio_b", 10.2),
+            "a different audio is new"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

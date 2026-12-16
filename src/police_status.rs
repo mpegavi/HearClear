@@ -566,6 +566,24 @@ impl Report {
             }
         }
         report.apply_speech_refs(annotation);
+        for fact in report
+            .facts
+            .iter_mut()
+            .filter(|fact| fact.target == "location")
+        {
+            let Some(place) = fact.values.get("place").cloned() else {
+                continue;
+            };
+            let english = fact
+                .values
+                .get("placeLabelEn")
+                .or_else(|| fact.values.get("placeKey"))
+                .cloned();
+            let repaired = metadata::repair_place_label(&place, english.as_deref());
+            if repaired != place {
+                fact.values.insert("place".into(), repaired);
+            }
+        }
         Some(report)
     }
 
@@ -2882,7 +2900,15 @@ impl Intelligence {
         if !crate::trace::is_enabled() {
             return;
         }
-        crate::trace::emit(
+        // Replay applies recent reports again whenever a new one arrives. The
+        // state transition itself is identical, so key it by the event identity
+        // and let emit_once suppress the recomputed duplicate rows.
+        let key = format!(
+            "police.incident:{action}:{}:{onset:.3}:{trigger}",
+            self.logical_round_id()
+        );
+        crate::trace::emit_once(
+            &key,
             "police.incident",
             serde_json::json!({
                 "channel": "police",
@@ -7595,6 +7621,43 @@ mod tests {
         assert_eq!(
             document["confirmed"]["parameters"][0]["children"][0]["value_zh"],
             "45 号码头"
+        );
+    }
+
+    #[test]
+    fn a_mixed_english_airport_label_is_repaired() {
+        let report = reviewed(json!([{
+            "target": "location",
+            "values": {
+                "place": "罪恶城International机场",
+                "placeKey": "vice city international airport",
+                "placeLabelEn": "Vice City International Airport",
+                "role": "incident"
+            }
+        }]));
+        let place = report
+            .facts
+            .iter()
+            .find(|fact| fact.target == "location")
+            .and_then(|fact| fact.values.get("place"))
+            .expect("location fact");
+        assert_eq!(place, "罪恶城国际机场");
+        let correct = reviewed(json!([{
+            "target": "location",
+            "values": {
+                "place": "罪恶城国际机场",
+                "placeKey": "vice city international airport",
+                "placeLabelEn": "Vice City International Airport"
+            }
+        }]));
+        assert_eq!(
+            correct
+                .facts
+                .iter()
+                .find(|fact| fact.target == "location")
+                .and_then(|fact| fact.values.get("place"))
+                .map(String::as_str),
+            Some("罪恶城国际机场")
         );
     }
 

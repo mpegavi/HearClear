@@ -1085,6 +1085,7 @@ fn match_audio(
                 detail.push_str(&card_summary(card.as_ref()));
             }
             stats.report(log, channel, stream.attempted_windows(), &detail);
+            let detail_bytes = detail.len();
             crate::trace::emit(
                 "capture.health",
                 serde_json::json!({
@@ -1095,12 +1096,15 @@ fn match_audio(
                     "audio_time": audio_now,
                 }),
             );
+            // 完整统计文本只在 capture.health 里输出一次；这里只留长度与引用，
+            // 避免每 12 秒把同一份几 KB 的文本再写一遍。
             crate::trace::emit(
                 "perf.window",
                 serde_json::json!({
                     "channel": channel.id(),
                     "audio_time": audio_now,
-                    "detail": detail,
+                    "detail_bytes": detail_bytes,
+                    "detail_event": "capture.health",
                 }),
             );
             report_at = now + Duration::from_secs(12);
