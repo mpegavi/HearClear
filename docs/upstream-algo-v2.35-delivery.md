@@ -1,0 +1,86 @@
+# 警情卡 12 项问题修复与全链路追踪交付（v2.35.0）
+
+基线 v2.34.0（发布提交 `5f59cd83c0a0390f9f6983e8c30aa51885e2abf2`）。本批修复操作者给出的
+12 项警情卡问题清单，并继续落地 `HearClear_v2.33.0_警情卡显示逻辑与全链路日志追踪专项方案`
+的 C02/C03/C06/C07/C09 与 L/M/T 系列中可在本地验证的部分。结构化追踪日志的完整事件覆盖、
+全量 Metadata 回放、T01–T28 全矩阵与 Windows 实机验收仍有缺口，下面逐项如实列出。
+
+## 12 项问题交付状态
+
+| # | 问题 | 状态 | 关键改动 | 测试/证据 |
+|---|---|---|---|---|
+| 01 | Metadata 未查到仍进入去重集合 → 已识别警频没有生成情报（P0） | 已修复 | `Status::observe` 仅把成功解析后的报告写入 `recent`；失败查找保持可重试；`observe_rejection`/`remember_report` 统一去重记账；`Status::apply` 写 `police.report` 事件（`lookup`/`outcome`） | `p12_same_occurrence_observed_once`、`synthetic_observe_dedupes_same_instance_and_allows_late_replay` |
+| 02 | 新旧警情轮次隔离不够可靠 → 上一轮人物/载具残留（P0） | 已修复核心 | `Intelligence.round_id` / `logical_round_id`；`reset_incident` 递增；活动警情遇到新警情事实且距上次更新 ≥ `FACT_HISTORY`(90s) 时清理旧轮次；`police.incident` 记录 `open/end/reset/ignored_after_end` | `the_logical_round_id_survives_the_end_summary_and_changes_on_a_new_round`、`a_new_incident_after_the_history_window_clears_the_old_round` |
+| 03 | 多人物目视确认范围过宽 → 一人被发现其他人也变已知（P0） | 已修复 | `observed_person_subjects` 返回 `None`（无观察）/ 空（未限定）/ 主体列表；只标记被观察主体的外观字段为已知，单主体观察才建占位 | `a_visual_confirmation_only_marks_the_observed_subject_known` |
+| 04 | 高度不足时情报仍可能被部分裁切（P0） | 已修复（Windows 渲染） | `draw_card_dim` 按逻辑组预演 `top/end` 与分隔线，整组完整落在 `limit` 内才绘制；否则整组折叠并计入「还有 N 条」 | 仅 `rustfmt --check` + Windows CI 编译；未做截图验收 |
+| 05 | 缺少警情卡完整事件追踪（P0） | 部分实现 | 新增 `src/trace.rs`（schema v1，异步有界队列、轮转、丢失记账、UTF-8 分片）与 `docs/trace-schema-v1.md`；已接入 L01–L03、L08–L09、L11–L12、L14–L16、L18–L19、L21–L22 及补充 `police.replay`/`police.fact_suppressed` | `src/trace.rs` 6 个单测；未接入 L04–L07、L10、L13、L17、L20 |
+| 06 | 重绘时间基准不一致 → 提前重绘/重复绘制（P1） | 已修复（Windows 渲染） | 只在 `built_at` 或 `incident_epoch` 变化时重置 `card_arrived`；`card_temporal_fired` 记录已强制的 `built_at`，同一模型只到点重绘一次 | 仅 `rustfmt --check` + Windows CI 编译 |
+| 07 | 布局折叠被当成事实删除 → 不必要淡出残影（P1） | 已修复（Windows 渲染） | `draw_card_dim` 通过 `folded_rows` 返回被整组折叠的行身份，提交快照时过滤，折叠行不进入幽灵淡出 | 仅 `rustfmt --check` + Windows CI 编译 |
+| 08 | 自然过期可能改变语义签名 → 误判内容变化（P1） | 已修复 | `Intelligence::fact_revision` 只哈希轮次/事件/终止信息/事实键值，排除时钟；`DisplayCard.fact_revision` 参与 `semantic_signature`；标题 span 修订改为标题文本+语气哈希 | `a_naturally_expired_component_does_not_change_the_semantic_signature`、`the_heading_span_revision_follows_title_changes` |
+| 09 | 情报优先级选择算法不够完善（P1） | 已修复 | `render_policy::select_visible_lines` 改为优先级优先贪心选取再按原顺序输出 | `an_urgent_line_is_not_folded_because_an_earlier_candidate_cannot_fit` |
+| 10 | 短暂采集断流清空整张卡片（P1） | 已修复（Windows 采集循环） | 首次超时/普通跳变只 `stream.reset_acoustic()` 保留事实；持续断流 ≥5s 才完整 `stream.reset()` 一次并记 `capture.gap` `long_gap`；`radio.rs` 暴露 `reset_acoustic()` | 仅 `rustfmt --check` + Windows CI 编译 |
+| 11 | 部分显示设置已经失效（P2） | 已修复说明与界面 | `police_idle_seconds` 确认不再影响卡片显示；设置界面标签/说明改为「兼容保留」（不再生效），校验错误文案同步；`docs/settings.md`/`README.md` 更新；字段保留以兼容旧配置 | 设置界面/文档文本更新 |
+| 12 | 全量 Metadata 及真实警频回放不足（P0 验收项） | 部分实现 | 使用真实 `police-metadata.sqlite` 跑通 16 条主字幕 ID 与 35 条夹具事件回放，导出 before/after/readable 与 `police_replay_16.jsonl` | 见下方「真实回放」；未做全库逐条音频回放 |
+
+## 全链路追踪（C03/C06/C07/C09 与 L 系列衔接）
+
+- 新增跨平台 `src/trace.rs`：`Mode::{Off,Normal,Debug}`，环境变量 `HEARCLEAR_TRACE`、
+  `HEARCLEAR_TRACE_CHANNELS`、`HEARCLEAR_TRACE_MAX_MIB`、`HEARCLEAR_TRACE_ARCHIVES`、
+  `HEARCLEAR_TRACE_QUEUE`、`HEARCLEAR_TRACE_MAX_EVENT_BYTES`、`HEARCLEAR_TRACE_BATCH`；
+  固定 8MiB 队列字节上限、200ms 刷新、12s 健康摘要；非阻塞 `try_send` 与丢弃记账；
+  `trace.health`/`trace.health/rotate`/`trace.loss`；超长事件按 UTF-8 边界分片不静默截断。
+- `emit_once` 按内容签名去重并忽略 `audio_time`/`built_at`/`present_seq`/`dirty` 等每拍变化字段。
+- `police_status.rs`：`police.report`（lookup/outcome）、`police.fact_delta`（ADD/UPDATE 为
+  Normal，RECONFIRM/CLEAR 为 Debug）、`police.incident`、`police.heading`、`card.model`、
+  `police.replay`（Debug）、`police.fact_suppressed`（Debug）。
+- `radio.rs`：`recognition.accept`、`lane.state`。
+- `plugin/mod.rs`（Windows）：`session.start/channel/settings`、`capture.resume/gap/health`、
+  `perf.window`，并在 `run()` 初始化 trace。
+- `plugin/overlay.rs`（Windows）：`card.render`、`card.layout`（Debug）。
+- 文档：`docs/trace-schema-v1.md`（含明确未接入事件清单）、`docs/police-card-trace-requirements.md`
+  （方案需求原文留档）。
+
+## 真实回放
+
+真实数据库：`/Users/mpeg/Develop/ai/ai-gta6-hud/police-db/police-metadata.sqlite`
+（测试输出 sha256 `588be8103b9065cc9bbdf2a6ab59b33f58f376bcdd84f260b7a2dfc224d62711`）。
+夹具：`tests/data/police_log_20261215.json`（35 条，sha256
+`402c8b5e402287d6f2600656ae93060223895f548d1f61335c11bf5f2a8778af`）。
+
+- `real_catalog_replay_trace_exports_before_after_snapshots`：35 条夹具事件全部经过真实
+  `Catalog::resolve`、生产 `Status::observe` 与 `display_card`，额外导出 20/60/120/180/300/600s
+  时间推进快照；生成 `police_replay_before.jsonl`、`police_replay_after.jsonl`（各 41 行）、
+  `police_replay_readable.txt` 共 7.7KB（位于 `artifacts/card-trace/after/`）。
+- `real_catalog_replays_all_35_fixture_events`：35 events，`resolved_some=35`，
+  `resolved_none=0`，`reports_with_facts=22`，`total_facts=33`，`rejected_effects=0`。
+- `real_catalog_replays_the_16_main_caption_ids`：16 条主字幕 ID 全部命中真实 Metadata，
+  7 条被生产 `Status::observe` 接受，16 条均生成卡片；输出
+  `artifacts/card-trace/after/police_replay_16.jsonl`。该测试使用等间隔 12s 的合成时间轴
+  （`synthetic_timing=true`），原始日志文件本轮不在本地，因此 16 条回放不代表原始时间戳复现。
+
+## 本地验证
+
+- `cargo fmt`、`cargo fmt --check` 通过。
+- `rustfmt --edition 2021 --check src/plugin/mod.rs src/plugin/overlay.rs` 通过（Windows 文件
+  本地仅格式检查，macOS 不编译）。
+- `cargo check --all-targets --locked` 通过（v2.35.0）。
+- `cargo test --locked -- --test-threads=1`：**820 passed / 0 failed**（10 个测试目标）。
+- 真实 Metadata 回放（设置 `HEARCLEAR_POLICE_METADATA` 与 `HEARCLEAR_POLICE_REPLAY_DIR`）：
+  3 个回放测试全部通过（132.75s）。
+- 既有 v2.34.0 修复（C01/C04/C05/C08 最小修复）回归测试全部通过。
+
+## 如实保留的阻塞与未完成项
+
+- Windows 专属改动（`plugin/mod.rs` 的断流/会话/perf 追踪与 `reset_acoustic`，`plugin/overlay.rs`
+  的整组折叠、幽灵行过滤、重绘基准、`card.render`/`card.layout`）在 macOS 未编译，只做
+  `rustfmt --check`；最终正确性依赖 Windows tag CI 编译，尚未做实机运行、截图或性能数据。
+- L04–L07、L10、L13、L17、L20 事件尚未接入；`police.report` 未输出完整别名列表与原始
+  Metadata 字段；`card.*` 仍以业务键去重，未统一 `model_seq`/`model_id`。
+- 无 T01–T28 逐条矩阵报告；现有测试覆盖部分场景，未把未测项目写成通过。
+- 未做整个 Metadata 全量音频回放；16 条主字幕为合成时间轴，35 条夹具是回归数据而非全量。
+- 04 未实现 `layout_oversize` 明确降级提示/诊断；02 轮次隔离依赖 90s 历史窗口。
+- 未实测 Normal 零关键事件丢失、p95 ≤5% 且 ≤2ms 等性能目标。
+
+## 发布记录
+
+（发布与公开镜像验证完成后追加）

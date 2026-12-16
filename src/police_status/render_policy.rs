@@ -177,44 +177,23 @@ pub fn select_visible_lines(lines: &[LogicalLine], capacity: i32) -> Vec<usize> 
     if total <= capacity {
         return (0..lines.len()).collect();
     }
-    // 先取按顺序能放下的最长前缀，保证内容顺序稳定。
+    // 按重要性优先贪心选择：先试更重要的（priority 小优先，同级按原始
+    // 顺序），放得下就选，放不下再试后面的；最后按原始顺序输出，保证
+    // 渲染顺序稳定。这样后面的重要情报不会因为前面次要情报占位而被
+    // 永久折叠，小条目也能利用大条目留下/占不下的剩余高度。
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|&index| (lines[index].priority, index));
     let mut kept: Vec<usize> = Vec::new();
     let mut used = 0;
-    for (index, line) in lines.iter().enumerate() {
-        let height = line.height.max(0);
+    for index in order {
+        let height = lines[index].height.max(0);
         if used + height > capacity {
-            break;
+            continue;
         }
         used += height;
         kept.push(index);
     }
-    // 跨区域取舍：被丢下的情报里如果有更重要的，顶掉已选里最不重要的那条。
-    for _ in 0..lines.len() {
-        let Some(worst) = kept
-            .iter()
-            .copied()
-            .max_by_key(|&index| (lines[index].priority, index))
-        else {
-            break;
-        };
-        let Some(candidate) = (0..lines.len())
-            .find(|&index| !kept.contains(&index) && lines[index].priority < lines[worst].priority)
-        else {
-            break;
-        };
-        let mut trial: Vec<usize> = kept
-            .iter()
-            .copied()
-            .filter(|&index| index != worst)
-            .collect();
-        trial.push(candidate);
-        let trial_used: i32 = trial.iter().map(|&index| lines[index].height.max(0)).sum();
-        if trial_used > capacity {
-            break;
-        }
-        trial.sort_unstable();
-        kept = trial;
-    }
+    kept.sort_unstable();
     kept
 }
 
@@ -523,5 +502,34 @@ mod tests {
         ];
         // 前一条次要、后一条更要：只放得下一条时留更要的那条。
         assert_eq!(select_visible_lines(&lines, 10), vec![1]);
+    }
+
+    #[test]
+    fn an_urgent_line_is_not_folded_because_an_earlier_candidate_cannot_fit() {
+        let lines = [
+            LogicalLine {
+                id: 1,
+                priority: 3,
+                height: 4,
+            },
+            LogicalLine {
+                id: 2,
+                priority: 1,
+                height: 10,
+            },
+            LogicalLine {
+                id: 3,
+                priority: 2,
+                height: 6,
+            },
+            LogicalLine {
+                id: 4,
+                priority: 0,
+                height: 4,
+            },
+        ];
+        // 放得下两条 4：最重要的第 4 条必须留下，不能被更大但放不下的
+        // 第 2 条卡住；返回顺序仍按原始行序。
+        assert_eq!(select_visible_lines(&lines, 8), vec![0, 3]);
     }
 }

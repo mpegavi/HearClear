@@ -2542,6 +2542,29 @@ impl Police {
     fn observe(&mut self, library: &Library, matched: Match) {
         let audio_id = &library.tracks[&matched.track].id;
         let onset = matched.observed_at - matched.position;
+        if crate::trace::is_enabled() {
+            let lane = if matched.continuation {
+                "continuation"
+            } else if matched.alternate {
+                "alternate"
+            } else {
+                "main"
+            };
+            crate::trace::emit(
+                "recognition.accept",
+                serde_json::json!({
+                    "channel": "police",
+                    "lane": lane,
+                    "audio_id": audio_id,
+                    "track_id": matched.track,
+                    "onset": onset,
+                    "position": matched.position,
+                    "confirmed_at": matched.observed_at,
+                    "waveform": matched.waveform,
+                    "audio_time": matched.observed_at,
+                }),
+            );
+        }
         let result = self.status.observe(
             self.catalog.as_ref(),
             audio_id,
@@ -4643,11 +4666,56 @@ impl Radio {
     }
 
     fn clear_partner(&mut self) {
+        if crate::trace::is_enabled() {
+            if let Some(partner) = self.partner {
+                let audio_id = self
+                    .library
+                    .tracks
+                    .get(&partner.track)
+                    .map(|track| track.id.clone())
+                    .unwrap_or_default();
+                crate::trace::emit(
+                    "lane.state",
+                    serde_json::json!({
+                        "channel": "police",
+                        "lane": "partner",
+                        "action": "end",
+                        "reason": "cleared",
+                        "audio_id": audio_id,
+                        "track_id": partner.track,
+                        "onset": partner.origin(),
+                    }),
+                );
+            }
+        }
         self.partner = None;
         self.partner_view = None;
     }
 
     fn set_partner(&mut self, candidate: Match, view: ViewId) {
+        if crate::trace::is_enabled() {
+            let audio_id = self
+                .library
+                .tracks
+                .get(&candidate.track)
+                .map(|track| track.id.clone())
+                .unwrap_or_default();
+            crate::trace::emit(
+                "lane.state",
+                serde_json::json!({
+                    "channel": "police",
+                    "lane": "partner",
+                    "action": "confirmed",
+                    "reason": "commit",
+                    "audio_id": audio_id,
+                    "track_id": candidate.track,
+                    "onset": candidate.origin(),
+                    "observed_at": candidate.observed_at,
+                    "waveform": candidate.waveform,
+                    "view": format!("{view:?}"),
+                }),
+            );
+        }
         self.partner = Some(candidate);
         self.partner_view = Some(view);
     }
@@ -4657,6 +4725,26 @@ impl Radio {
     fn expire_partner_lane(&mut self, time: f64) {
         if let Some(partner) = self.partner {
             if self.lane_end(&partner).is_some_and(|end| time > end) {
+                if crate::trace::is_enabled() {
+                    let audio_id = self
+                        .library
+                        .tracks
+                        .get(&partner.track)
+                        .map(|track| track.id.clone())
+                        .unwrap_or_default();
+                    crate::trace::emit(
+                        "lane.state",
+                        serde_json::json!({
+                            "channel": "police",
+                            "lane": "partner",
+                            "action": "end",
+                            "reason": "duration",
+                            "audio_id": audio_id,
+                            "track_id": partner.track,
+                            "audio_time": time,
+                        }),
+                    );
+                }
                 self.partner = None;
                 self.partner_view = None;
                 self.partner_cached = None;
@@ -15011,6 +15099,14 @@ impl Stream {
             .discovery
             .as_ref()
             .map_or((0, 0, 0), |discovery| discovery.stats())
+    }
+
+    /// 短暂采集断流：只作废在途声学证据，保留已经确认的警情事实与卡片。
+    ///
+    /// 和 `reset()` 的区别是不调用 `status.forget()`；长时间断流由上层在
+    /// 超过宽限期后显式调用 `reset()`。
+    pub fn reset_acoustic(&mut self) {
+        self.reset_acoustic_segment(ResetReason::CaptureReset);
     }
 
     /// 采集流断开之后重新开始。

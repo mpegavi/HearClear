@@ -1287,6 +1287,9 @@ struct Intelligence {
     several_people: bool,
     /// The one named person anonymous appearance and clothing attach to.
     sole_person: Option<String>,
+    /// 稳定的逻辑轮次 ID：只有新一轮开始（Idle/Ended → Active）才递增，
+    /// 结束摘要和 `incident_start` 的时间格式化都不改写它（C03）。
+    round_id: u64,
 }
 
 /// 证据来源的分类（方案 V4 §05.1 / §06）。
@@ -1674,7 +1677,12 @@ fn synthesized(target: &str, state: &[(&str, &str)]) -> Fact {
 /// Whether the report puts eyes on a person (as opposed to a vehicle):
 /// a visual whose target is a person, or a visual together with on-foot
 /// movement in the same report (upstream `police_ui_metadata.py:524-527`).
-fn report_observes_person(report: &Report) -> bool {
+/// 这条报告是否目视确认了人物，以及确认的是哪些主体。
+///
+/// 返回 `None` 表示没有人物目视；`Some(空)` 表示未限定主体的目视（例如旧的
+/// 无 subjectId 事实，沿用整卡标记）；`Some([subject...])` 表示只确认了这些
+/// 主体，不能把其他人物也标成「已知」。
+fn observed_person_subjects(report: &Report) -> Option<Vec<String>> {
     let mut visual = false;
     let mut person = false;
     let mut on_foot = false;
@@ -1693,7 +1701,39 @@ fn report_observes_person(report: &Report) -> bool {
             _ => {}
         }
     }
-    person || (visual && on_foot)
+    if !(person || (visual && on_foot)) {
+        return None;
+    }
+    let mut subjects: Vec<String> = Vec::new();
+    let mut unscoped = false;
+    for fact in &report.facts {
+        let observing = match fact.target.as_str() {
+            "visual" => {
+                matches!(
+                    fact.value("targetKind"),
+                    "person" | "suspect" | "individual"
+                ) || (visual && on_foot)
+            }
+            "mobility" if visual && on_foot => {
+                matches!(fact.value("mode"), "foot" | "on_foot")
+            }
+            _ => false,
+        };
+        if !observing {
+            continue;
+        }
+        let subject = fact.key().map(|key| key.subject).unwrap_or_default();
+        if subject.is_empty() {
+            unscoped = true;
+        } else if !subjects.contains(&subject) {
+            subjects.push(subject);
+        }
+    }
+    if unscoped || subjects.is_empty() {
+        Some(Vec::new())
+    } else {
+        Some(subjects)
+    }
 }
 
 fn sighting(detail: &str) -> bool {
@@ -2000,6 +2040,8 @@ impl Status {
     /// **`idle_seconds` 故意不清**：那是用户设置（警情卡翻页时长），不是情报。
     /// 清掉会悄悄把翻页节奏重置回默认值。
     pub fn forget(&mut self) {
+        let cleared = self.facts.fields.len();
+        let round = self.facts.logical_round_id();
         self.recent.clear();
         self.reports.clear();
         self.checkpoint = Intelligence::default();
@@ -2007,6 +2049,21 @@ impl Status {
         self.facts = Intelligence::default();
         self.pursuit_boundary = None;
         self.wanted_stars = None;
+        if crate::trace::is_enabled() {
+            crate::trace::emit(
+                "police.incident",
+                serde_json::json!({
+                    "channel": "police",
+                    "action": "reset",
+                    "reason": "capture_reset",
+                    "incident_id": round,
+                    "display_epoch": "capture_reset",
+                    "facts_cleared": cleared,
+                    "caption_cleared": true,
+                    "audio_time": null,
+                }),
+            );
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -2021,15 +2078,21 @@ impl Status {
         if !stamp.is_finite() || self.pursuit_boundary.is_some_and(|bound| stamp <= bound) {
             return false;
         }
+        let cleared = self.facts.fields.len();
+        let round_id = self.facts.round_id;
         self.pursuit_boundary = Some(stamp);
         self.reports.retain(|(onset, _)| *onset > stamp);
         // 方案 V3 §05.2：结束快照要进检查点，否则后续重放会把「追捕已结束」
         // 这句摘要洗掉，卡片变成空白。
-        let mut ended = Intelligence::default();
+        let mut ended = Intelligence {
+            round_id,
+            ..Default::default()
+        };
         ended.terminal = Some(("追捕已结束", stamp));
         ended.incident = Incident::Ended;
         ended.updated = Some(stamp);
         ended.incident_start = Some(stamp);
+        ended.trace_incident("end", stamp, "pursuit_stinger", cleared);
         self.checkpoint = ended.clone();
         self.checkpoint_at = Some(stamp);
         self.facts = ended;
@@ -2044,6 +2107,64 @@ impl Status {
         self.wanted_stars = stars.filter(|level| *level <= 6);
     }
 
+    /// 检查 `(id, onset)` 是否该被去重窗口拒绝；返回拒绝原因。
+    fn observe_rejection(&mut self, id: &str, onset: f64, now: f64) -> Option<&'static str> {
+        self.recent.retain(|(_, time)| now - time < FACT_HISTORY);
+        if now - onset >= FACT_HISTORY {
+            return Some("too_old");
+        }
+        if self
+            .recent
+            .iter()
+            .any(|(seen, time)| seen == id && (onset - time).abs() < 0.65)
+        {
+            return Some("duplicate");
+        }
+        None
+    }
+
+    /// 只有成功解析出报告的实例才进入去重窗口；查找失败/无 Metadata 保持可重试。
+    fn remember_report(&mut self, id: &str, onset: f64) {
+        self.recent.push_back((id.to_string(), onset));
+        if self.recent.len() > REPORT_LIMIT {
+            self.recent.pop_front();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trace_report(
+        &self,
+        id: &str,
+        onset: f64,
+        now: f64,
+        outcome: &str,
+        aliases: usize,
+        facts: usize,
+        accepted: bool,
+        terminal: bool,
+    ) {
+        if !crate::trace::is_enabled() {
+            return;
+        }
+        crate::trace::emit(
+            "police.report",
+            serde_json::json!({
+                "channel": "police",
+                "report_id": format!("rep-{id}@{onset:.3}"),
+                "occurrence_id": format!("occ-{id}@{onset:.3}"),
+                "audio_id": id,
+                "onset": onset,
+                "confirmed_at": now,
+                "lookup": outcome,
+                "alias_count": aliases,
+                "fact_count": facts,
+                "accepted": accepted,
+                "terminal": terminal,
+                "audio_time": now,
+            }),
+        );
+    }
+
     pub fn observe(
         &mut self,
         catalog: Option<&Catalog>,
@@ -2052,40 +2173,193 @@ impl Status {
         now: f64,
         aliases: impl FnOnce() -> Result<Vec<String>>,
     ) -> Result<()> {
-        self.recent.retain(|(_, time)| now - time < FACT_HISTORY);
-        if now - onset >= FACT_HISTORY
-            || self
-                .recent
-                .iter()
-                .any(|(seen, time)| seen == id && (onset - time).abs() < 0.65)
-        {
+        if let Some(reason) = self.observe_rejection(id, onset, now) {
+            self.trace_report(id, onset, now, reason, 0, 0, false, false);
             return Ok(());
         }
-        let report = match catalog {
-            Some(catalog) => catalog.resolve(&aliases()?)?,
-            None => None,
+        let (report, alias_count, outcome) = match catalog {
+            Some(catalog) => {
+                let aliases = match aliases() {
+                    Ok(aliases) => aliases,
+                    Err(error) => {
+                        self.trace_report(id, onset, now, "read_error", 0, 0, false, false);
+                        return Err(error);
+                    }
+                };
+                let alias_count = aliases.len();
+                match catalog.resolve(&aliases) {
+                    Ok(Some(report)) => {
+                        let empty = report.facts.is_empty() && report.terminal.is_none();
+                        let outcome = if empty { "empty" } else { "found" };
+                        (Some(report), alias_count, outcome)
+                    }
+                    Ok(None) => (None, alias_count, "not_found"),
+                    Err(error) => {
+                        self.trace_report(
+                            id,
+                            onset,
+                            now,
+                            "read_error",
+                            alias_count,
+                            0,
+                            false,
+                            false,
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+            None => (None, 0, "no_catalog"),
         };
-        // A failed lookup must remain eligible for the next confirmed window.
-        self.recent.push_back((id.to_string(), onset));
-        if self.recent.len() > REPORT_LIMIT {
-            self.recent.pop_front();
-        }
-        if let Some(mut report) = report {
-            report.asset_id = id.to_string();
-            self.apply(report, onset, now);
+        match report {
+            Some(mut report) => {
+                let facts = report.facts.len();
+                let terminal = report.terminal.is_some();
+                report.asset_id = id.to_string();
+                // 只有真正解析出报告的发生实例才进去重窗口。
+                self.remember_report(id, onset);
+                self.trace_report(id, onset, now, outcome, alias_count, facts, true, terminal);
+                self.apply(report, onset, now);
+            }
+            None => self.trace_report(id, onset, now, outcome, alias_count, 0, false, false),
         }
         Ok(())
     }
 
+    fn fact_key_id(key: &FieldKey) -> String {
+        if key.subject.is_empty() {
+            format!("{}/{}", key.target, key.detail)
+        } else {
+            format!("{}/{}/{}", key.target, key.detail, key.subject)
+        }
+    }
+
+    fn emit_fact_deltas(
+        &self,
+        before: &BTreeMap<FieldKey, KnownField>,
+        report_id: &str,
+        onset: f64,
+        now: f64,
+    ) {
+        if !crate::trace::is_enabled() {
+            return;
+        }
+        let incident_id = self.facts.logical_round_id();
+        for (key, field) in &self.facts.fields {
+            let base = |op: &str, old: Option<&KnownField>, field: &KnownField| {
+                let mut object = serde_json::Map::new();
+                object.insert("channel".into(), serde_json::json!("police"));
+                object.insert("report_id".into(), serde_json::json!(report_id));
+                object.insert("incident_id".into(), serde_json::json!(incident_id));
+                object.insert("fact_key".into(), serde_json::json!(Self::fact_key_id(key)));
+                object.insert("target".into(), serde_json::json!(key.target));
+                object.insert("detail".into(), serde_json::json!(key.detail));
+                object.insert("subject".into(), serde_json::json!(key.subject));
+                object.insert("op".into(), serde_json::json!(op));
+                object.insert(
+                    "before".into(),
+                    old.map(|old| serde_json::json!(old.values))
+                        .unwrap_or(Value::Null),
+                );
+                object.insert("after".into(), serde_json::json!(field.values));
+                object.insert("observed_at".into(), serde_json::json!(field.observed_at));
+                object.insert(
+                    "last_reported_at".into(),
+                    serde_json::json!(field.last_reported_at),
+                );
+                object.insert(
+                    "last_changed_at".into(),
+                    serde_json::json!(field.last_changed_at),
+                );
+                object.insert("revision".into(), serde_json::json!(field.revision));
+                object.insert("applied_at".into(), serde_json::json!(now));
+                object.insert("audio_time".into(), serde_json::json!(onset));
+                Value::Object(object)
+            };
+            match before.get(key) {
+                None => crate::trace::emit("police.fact_delta", base("ADD", None, field)),
+                Some(old) if old.values != field.values => {
+                    crate::trace::emit("police.fact_delta", base("UPDATE", Some(old), field))
+                }
+                Some(old)
+                    if old.last_reported_at != field.last_reported_at
+                        || old.revision != field.revision =>
+                {
+                    let mut event = base("RECONFIRM", Some(old), field);
+                    if let Value::Object(object) = &mut event {
+                        object.insert("level_hint".into(), serde_json::json!("debug"));
+                    }
+                    crate::trace::debug("police.fact_delta", event);
+                }
+                Some(_) => {}
+            }
+        }
+        for (key, old) in before {
+            if !self.facts.fields.contains_key(key) {
+                let mut object = serde_json::Map::new();
+                object.insert("channel".into(), serde_json::json!("police"));
+                object.insert("report_id".into(), serde_json::json!(report_id));
+                object.insert("incident_id".into(), serde_json::json!(incident_id));
+                object.insert("fact_key".into(), serde_json::json!(Self::fact_key_id(key)));
+                object.insert("target".into(), serde_json::json!(key.target));
+                object.insert("detail".into(), serde_json::json!(key.detail));
+                object.insert("subject".into(), serde_json::json!(key.subject));
+                object.insert("op".into(), serde_json::json!("CLEAR"));
+                object.insert("before".into(), serde_json::json!(old.values));
+                object.insert("after".into(), Value::Null);
+                object.insert("applied_at".into(), serde_json::json!(now));
+                object.insert("audio_time".into(), serde_json::json!(onset));
+                crate::trace::emit("police.fact_delta", Value::Object(object));
+            }
+        }
+    }
+
     fn apply(&mut self, report: Report, onset: f64, now: f64) {
+        let report_id = format!("rep-{}@{:.3}", report.asset_id, onset);
         if report.facts.is_empty() && report.terminal.is_none() {
+            if crate::trace::is_enabled() {
+                crate::trace::emit(
+                    "police.report",
+                    serde_json::json!({
+                        "channel": "police",
+                        "report_id": report_id,
+                        "audio_id": report.asset_id,
+                        "onset": onset,
+                        "lookup": "empty",
+                        "accepted": false,
+                        "outcome": "no_effect",
+                        "audio_time": onset,
+                    }),
+                );
+            }
             return;
         }
         if self.pursuit_boundary.is_some_and(|bound| onset <= bound)
             || self.checkpoint_at.is_some_and(|time| onset <= time)
         {
+            if crate::trace::is_enabled() {
+                let outcome = if self.pursuit_boundary.is_some_and(|bound| onset <= bound) {
+                    "before_boundary"
+                } else {
+                    "before_checkpoint"
+                };
+                crate::trace::emit(
+                    "police.report",
+                    serde_json::json!({
+                        "channel": "police",
+                        "report_id": report_id,
+                        "audio_id": report.asset_id,
+                        "onset": onset,
+                        "accepted": false,
+                        "outcome": outcome,
+                        "audio_time": onset,
+                    }),
+                );
+            }
             return;
         }
+        let tracing = crate::trace::is_enabled();
+        let before_fields = tracing.then(|| self.facts.fields.clone());
         let index = self.reports.partition_point(|(time, _)| *time <= onset);
         self.reports.insert(index, (onset, report));
         let settled = self
@@ -2101,6 +2375,24 @@ impl Status {
         self.facts.clone_from(&self.checkpoint);
         for (time, report) in &self.reports {
             self.facts.apply(report, *time);
+        }
+        if let Some(before) = before_fields {
+            self.emit_fact_deltas(&before, &report_id, onset, now);
+            crate::trace::debug(
+                "police.replay",
+                serde_json::json!({
+                    "channel": "police",
+                    "report_id": report_id,
+                    "audio_time": onset,
+                    "replay_from": self.reports.first().map(|(time, _)| *time),
+                    "replayed_count": self.reports.len(),
+                    "settled_count": settled,
+                    "checkpoint_at": self.checkpoint_at,
+                    "incident_id": self.facts.logical_round_id(),
+                    "fields_before": before.len(),
+                    "fields_after": self.facts.fields.len(),
+                }),
+            );
         }
     }
 
@@ -2405,12 +2697,10 @@ impl Intelligence {
                 headline_at: Some(time),
                 next_change_at: None,
             };
-            return Some(composer::compose(
-                &[],
-                &heading,
-                &self.incident_epoch(),
-                now,
-            ));
+            let mut card = composer::compose(&[], &heading, &self.incident_epoch(), now);
+            card.fact_revision = self.fact_revision();
+            self.trace_display_card(&card, &heading, now);
+            return Some(card);
         }
         let views = self.fact_views(now);
         if views.is_empty() {
@@ -2419,12 +2709,114 @@ impl Intelligence {
         let traits = traits_known(&self.fields, now);
         let context = self.status_context(now);
         let heading = composer::heading(&context, traits, self.updated);
-        Some(composer::compose(
-            &views,
-            &heading,
-            &self.incident_epoch(),
-            now,
-        ))
+        let mut card = composer::compose(&views, &heading, &self.incident_epoch(), now);
+        card.fact_revision = self.fact_revision();
+        self.trace_display_card(&card, &heading, now);
+        Some(card)
+    }
+
+    /// 输入事实的真实语义修订指纹：覆盖所有尚未被删除的事实（包括因自然
+    /// 老化/组件过期而暂时不显示的），不包含时间时钟，所以重复报告同内容、
+    /// 时间推进和组件自然隐藏都不会改变它；事实增删改或换轮才改变（C07）。
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    fn fact_revision(&self) -> u64 {
+        fn mix(hash: &mut u64, bytes: &[u8]) {
+            for byte in bytes {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        mix(&mut hash, &self.round_id.to_le_bytes());
+        mix(&mut hash, format!("{:?}", self.incident).as_bytes());
+        if let Some((label, time)) = &self.terminal {
+            mix(&mut hash, label.as_bytes());
+            mix(&mut hash, &time.to_bits().to_le_bytes());
+        }
+        for (key, field) in &self.fields {
+            mix(&mut hash, key.target.as_bytes());
+            mix(&mut hash, &[0]);
+            mix(&mut hash, key.detail.as_bytes());
+            mix(&mut hash, &[0]);
+            mix(&mut hash, key.subject.as_bytes());
+            mix(&mut hash, &[1]);
+            for (name, value) in &field.values {
+                mix(&mut hash, name.as_bytes());
+                mix(&mut hash, &[0]);
+                mix(&mut hash, value.as_bytes());
+                mix(&mut hash, &[1]);
+            }
+        }
+        hash.max(1)
+    }
+
+    /// L14/L16：标题与卡面模型变化时输出一次（同一轮内签名不变不重复）。
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    fn trace_display_card(
+        &self,
+        card: &display_model::DisplayCard,
+        heading: &composer::Heading,
+        now: f64,
+    ) {
+        if !crate::trace::is_enabled() {
+            return;
+        }
+        let line_ids: Vec<String> = card
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.lines.iter().map(|line| line.id.clone()).chain(
+                    block
+                        .people
+                        .iter()
+                        .flat_map(|person| person.lines.iter().map(|line| line.id.clone())),
+                )
+            })
+            .collect();
+        let heading_text: String = card
+            .heading
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        crate::trace::emit_once(
+            &format!("police.heading:{}", card.incident_epoch),
+            "police.heading",
+            serde_json::json!({
+                "channel": "police",
+                "incident_id": self.logical_round_id(),
+                "display_epoch": card.incident_epoch,
+                "title": heading_text,
+                "tone": format!("{:?}", heading.tone),
+                "headline_at": heading.headline_at,
+                "last_effective_report_at": heading.last_report_at,
+                "heading_time": card.heading.time.as_ref().map(|time| time.bucket_text.clone()),
+                "heading_reference_at": card.heading.time.as_ref().map(|time| time.reference_at),
+                "audio_time": now,
+            }),
+        );
+        crate::trace::emit_once(
+            &format!("card.model:{}", card.incident_epoch),
+            "card.model",
+            serde_json::json!({
+                "channel": "police",
+                "incident_id": self.logical_round_id(),
+                "display_epoch": card.incident_epoch,
+                "built_at": card.built_at,
+                "heading": heading_text,
+                "heading_time": card.heading.time.as_ref().map(|time| time.bucket_text.clone()),
+                "line_ids": line_ids,
+                "lines": card.line_texts(),
+                "semantic_signature": card.semantic_signature().to_string(),
+                "visible_signature": card.visible_signature().to_string(),
+                "temporal_signature": card.temporal_signature().to_string(),
+                "layout_signature": card.layout_signature().to_string(),
+                "next_change_at": card.next_temporal_change_at,
+                "audio_time": now,
+            }),
+        );
     }
 
     /// 本轮警情的标识：同一轮里不变，换轮就变。
@@ -2453,6 +2845,32 @@ impl Intelligence {
         self.sole_person = None;
         self.incident = Incident::Active;
         self.incident_start = Some(onset);
+        self.round_id = self.round_id.wrapping_add(1);
+    }
+
+    fn logical_round_id(&self) -> String {
+        format!("round-{:03}", self.round_id)
+    }
+
+    fn trace_incident(&self, action: &str, onset: f64, trigger: &str, cleared: usize) {
+        if !crate::trace::is_enabled() {
+            return;
+        }
+        crate::trace::emit(
+            "police.incident",
+            serde_json::json!({
+                "channel": "police",
+                "action": action,
+                "reason": trigger,
+                "incident_id": self.logical_round_id(),
+                "display_epoch": format!("incident-{:.3}", self.incident_start.unwrap_or_default()),
+                "onset": onset,
+                "trigger_report_id": trigger,
+                "facts_cleared": cleared,
+                "retained_terminal": self.terminal.is_some(),
+                "audio_time": onset,
+            }),
+        );
     }
 
     fn apply(&mut self, report: &Report, onset: f64) {
@@ -2465,6 +2883,7 @@ impl Intelligence {
         });
         if let Some(label) = terminal {
             // 结束：清掉活动事实，留下结束摘要。摘要一直显示到下一轮。
+            let cleared = self.fields.len();
             self.fields.clear();
             self.terminal = Some((label, onset));
             self.updated = Some(onset);
@@ -2475,6 +2894,7 @@ impl Intelligence {
             self.pursuit_active = false;
             self.several_people = false;
             self.sole_person = None;
+            self.trace_incident("end", onset, &report.asset_id, cleared);
             return;
         }
         if report.facts.is_empty() {
@@ -2489,9 +2909,23 @@ impl Intelligence {
         // 追踪器或疑似通报留在结束摘要之外，不复活旧事实，也不继承旧轮。
         if self.incident == Incident::Ended {
             if !report.facts.iter().any(fact_starts_incident) {
+                self.trace_incident("ignored_after_end", onset, &report.asset_id, 0);
                 return;
             }
             self.reset_incident(onset);
+            self.trace_incident("open", onset, &report.asset_id, 0);
+        } else if self.incident == Incident::Active
+            && report.facts.iter().any(fact_starts_incident)
+            && self
+                .updated
+                .is_some_and(|updated| onset - updated >= FACT_HISTORY)
+        {
+            // 上一轮没有明确的结束播报，但已经超过历史窗口；新的可靠警情
+            // 事件（追捕/警戒阶段、警方目视、现场地点）开启新一轮，清掉
+            // 上一轮残留的人物/载具/主体归并状态。
+            let cleared = self.fields.len();
+            self.reset_incident(onset);
+            self.trace_incident("open", onset, &report.asset_id, cleared);
         }
         if report.facts.iter().any(Fact::starts_pursuit) {
             self.pursuit_active = true;
@@ -2526,21 +2960,31 @@ impl Intelligence {
             *self = before;
             return;
         }
+        let was_idle = self.incident == Incident::Idle;
         self.incident = Incident::Active;
         self.incident_start.get_or_insert(onset);
+        if was_idle {
+            self.round_id = self.round_id.max(1);
+            self.trace_incident("open", onset, &report.asset_id, 0);
+        }
         // Seeing the person (a visual of a person, or a visual plus on-foot in
         // the same report) is what makes the appearance "known" upstream
         // (`police_ui_metadata.py:524-527`), which lights the heat card's
         // "known appearance" badge. Without this the `known` branch never fires.
-        if report_observes_person(report) {
-            self.mark_appearance_known(onset);
+        if let Some(subjects) = observed_person_subjects(report) {
+            self.mark_appearance_known(&subjects, onset);
         }
     }
 
-    fn mark_appearance_known(&mut self, onset: f64) {
+    /// 把被目视确认的主体的外貌标成「已知」；其它主体保持未确认。
+    fn mark_appearance_known(&mut self, subjects: &[String], onset: f64) {
+        let scoped = !subjects.is_empty();
         let mut marked = false;
         for (key, field) in &mut self.fields {
             if key.target != "appearance" || field.value("evidenceCertainty") == "possible" {
+                continue;
+            }
+            if scoped && !subjects.iter().any(|subject| subject == &key.subject) {
                 continue;
             }
             field.values.insert("known".into(), "true".into());
@@ -2549,9 +2993,17 @@ impl Intelligence {
         if marked {
             return;
         }
+        let subject = if scoped {
+            if subjects.len() != 1 {
+                return;
+            }
+            subjects[0].clone()
+        } else {
+            self.sole_person.clone().unwrap_or_default()
+        };
         let key = FieldKey {
             target: "appearance".into(),
-            subject: self.sole_person.clone().unwrap_or_default(),
+            subject,
             detail: String::new(),
         };
         let mut values = BTreeMap::new();
@@ -2655,6 +3107,33 @@ impl Intelligence {
         }
     }
 
+    /// C06：事实被作用域/白名单/无效内容过滤时记录原因（Debug 模式）。
+    fn trace_suppressed(&self, reason: &str, fact: &Fact, key: Option<&FieldKey>) {
+        if !crate::trace::is_debug() {
+            return;
+        }
+        let (target, detail, subject) = key
+            .map(|key| {
+                (
+                    key.target.as_str(),
+                    key.detail.as_str(),
+                    key.subject.as_str(),
+                )
+            })
+            .unwrap_or((fact.target.as_str(), "", ""));
+        crate::trace::debug(
+            "police.fact_suppressed",
+            serde_json::json!({
+                "channel": "police",
+                "reason": reason,
+                "target": target,
+                "detail": detail,
+                "subject": subject,
+                "values": fact.values,
+            }),
+        );
+    }
+
     fn bind_subject(&self, key: &mut FieldKey) {
         if key.subject.is_empty() && person_fact(&key.target) {
             if let Some(subject) = &self.sole_person {
@@ -2689,6 +3168,7 @@ impl Intelligence {
         let renamed = canonical_fact(fact);
         let fact = renamed.as_ref().unwrap_or(fact);
         let Some(mut key) = fact.key() else {
+            self.trace_suppressed("unsupported_category", fact, None);
             return false;
         };
         self.bind_subject(&mut key);
@@ -2702,6 +3182,7 @@ impl Intelligence {
                 .iter()
                 .any(|word| strip_place_lead(fact.value("place")) == *word)
         {
+            self.trace_suppressed("micro_location", fact, Some(&key));
             return false;
         }
         // Patrol strength and the other services are not backup units; the
@@ -2713,6 +3194,7 @@ impl Intelligence {
                 .iter()
                 .any(|unit| key.subject.contains(unit))
         {
+            self.trace_suppressed("non_support_unit", fact, Some(&key));
             return false;
         }
         // A report about one aircraft, or about some of a fleet, is a notice
@@ -2741,6 +3223,7 @@ impl Intelligence {
         // One threat line, and never one for the third suspect
         // (`police_ui_metadata.py:530-536,950-960`).
         if key.target == "threat" && key.subject == "suspect_c" {
+            self.trace_suppressed("third_suspect", fact, Some(&key));
             return false;
         }
         // An unowned tracker effect must not be pinned on a random person when
@@ -2751,6 +3234,7 @@ impl Intelligence {
             && matches!(fact.value("trackedObject"), "person" | "suspect")
             && self.several_people
         {
+            self.trace_suppressed("unowned_tracker", fact, Some(&key));
             return false;
         }
         if key.target == "deployment" {
@@ -3001,8 +3485,14 @@ impl Intelligence {
         // 方案 V2 §3.4：结构化有效性检查取代「拼不出文字就没有事实」。
         // 方向可以单独成立，地点类仍需要真实地点，其余类别沿用原来的判断。
         match keys::has_renderable_payload(key.target.as_str(), key.detail.as_str(), &values) {
-            Some(false) => return false,
-            None if field_text(&key, &values).is_none() => return false,
+            Some(false) => {
+                self.trace_suppressed("no_renderable_payload", fact, Some(&key));
+                return false;
+            }
+            None if field_text(&key, &values).is_none() => {
+                self.trace_suppressed("unsupported_value", fact, Some(&key));
+                return false;
+            }
             _ => {}
         }
         if (key.target == "wantedPhase" && state == "heat")
@@ -10716,29 +11206,182 @@ mod tests {
     #[test]
     fn synthetic_observe_dedupes_same_instance_and_allows_late_replay() -> Result<()> {
         let mut status = Status::default();
+        // C02：查找失败（catalog 缺失 / 无报告）不进入去重窗口，下一次确认窗仍可重试。
         status.observe(None, "seg-1", 100.0, 100.0, || unreachable!())?;
-        assert_eq!(status.recent.len(), 1);
+        assert_eq!(status.recent.len(), 0, "failed lookup must stay eligible");
         status.observe(None, "seg-1", 100.3, 100.3, || unreachable!())?;
+        assert_eq!(status.recent.len(), 0);
+        // 只有解析成功的实例才记入去重窗口；同实例容差内拒绝，真正再次播报放行。
+        status.remember_report("seg-1", 100.0);
+        assert_eq!(status.recent.len(), 1);
         assert_eq!(
-            status.recent.len(),
-            1,
+            status.observe_rejection("seg-1", 100.3, 100.3),
+            Some("duplicate"),
             "same instance inside tolerance is deduped"
         );
-        status.observe(None, "seg-1", 100.0, 101.0, || unreachable!())?;
         assert_eq!(
-            status.recent.len(),
-            1,
+            status.observe_rejection("seg-1", 100.0, 101.0),
+            Some("duplicate"),
             "same instance at same onset stays deduped"
         );
-        status.observe(None, "seg-1", 101.0, 101.0, || unreachable!())?;
+        assert_eq!(status.observe_rejection("seg-1", 101.0, 101.0), None);
+        status.remember_report("seg-1", 101.0);
         assert_eq!(
             status.recent.len(),
             2,
             "a later true replay is a new instance"
         );
-        status.observe(None, "seg-2", 20.0, 140.1, || unreachable!())?;
-        assert_eq!(status.recent.len(), 2, "outside FACT_HISTORY is rejected");
+        assert_eq!(
+            status.observe_rejection("seg-2", 20.0, 140.1),
+            Some("too_old"),
+            "outside FACT_HISTORY is rejected"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn the_logical_round_id_survives_the_end_summary_and_changes_on_a_new_round() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{"target":"visual","values":{"state":"visual"}}])),
+            100.0,
+            100.0,
+        );
+        assert_eq!(status.facts.round_id, 1);
+        status.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"standdown"}}])),
+            130.0,
+            130.0,
+        );
+        assert_eq!(
+            status.facts.round_id, 1,
+            "an end summary is not a new logical round"
+        );
+        // 无关的结束摘要期播报不得开启新轮。
+        status.apply(
+            reviewed(json!([{"target":"appearance","values":{"description":"新风貌"}}])),
+            140.0,
+            140.0,
+        );
+        assert_eq!(status.facts.round_id, 1);
+        // 可靠的新阶段才开启新一轮。
+        status.apply(
+            reviewed(json!([{"target":"visual","values":{"state":"visual"}}])),
+            150.0,
+            150.0,
+        );
+        assert_eq!(status.facts.round_id, 2);
+        let _ = status.display_card(151.0);
+    }
+
+    #[test]
+    fn the_heading_span_revision_follows_title_changes() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{
+                "target":"visual","values":{"state":"visual"},
+                "qualifiers":{"evidence_source":"officer"}
+            }])),
+            100.0,
+            100.0,
+        );
+        let first = status.display_card(101.0).expect("card");
+        status.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"visual_lost"}}])),
+            105.0,
+            105.0,
+        );
+        let second = status.display_card(106.0).expect("card");
+        assert_ne!(
+            first.heading.spans[0].semantic_revision, second.heading.spans[0].semantic_revision,
+            "heading text change must change the heading span revision (C07)"
+        );
+    }
+
+    #[test]
+    fn a_naturally_expired_component_does_not_change_the_semantic_signature() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"location","values":{
+                    "place":"显化水库","role":"reported",
+                    "direction":"向北"
+                }}
+            ])),
+            100.0,
+            100.0,
+        );
+        let before = status.display_card(119.999).expect("before");
+        let after = status.display_card(120.0).expect("after");
+        assert!(display_card_text(&before).contains("向北"));
+        assert!(!display_card_text(&after).contains("向北"));
+        assert_ne!(
+            before.visible_signature(),
+            after.visible_signature(),
+            "the expired direction must still trigger a visible redraw"
+        );
+        assert_eq!(
+            before.semantic_signature(),
+            after.semantic_signature(),
+            "natural expiry is not a new fact change and must not replay highlights"
+        );
+    }
+
+    #[test]
+    fn a_visual_confirmation_only_marks_the_observed_subject_known() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","description":"短发"}},
+                {"target":"appearance","values":{"subjectId":"second","description":"戴眼镜"}},
+                {"target":"visual","values":{
+                    "subjectId":"first",
+                    "targetKind":"person",
+                    "state":"visual"
+                }}
+            ])),
+            100.0,
+            100.0,
+        );
+        let known = |subject: &str| {
+            status.facts.fields.iter().any(|(key, field)| {
+                key.target == "appearance"
+                    && key.subject == subject
+                    && field.value("known") == "true"
+            })
+        };
+        assert!(known("suspect_a"), "the observed subject is known");
+        assert!(
+            !known("suspect_b"),
+            "an unobserved subject must not be marked known"
+        );
+    }
+
+    #[test]
+    fn a_new_incident_after_the_history_window_clears_the_old_round() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"appearance","values":{"description":"旧风貌"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        assert_eq!(status.facts.round_id, 1);
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat"}},
+                {"target":"appearance","values":{"description":"新风貌"}}
+            ])),
+            200.0,
+            200.0,
+        );
+        assert_eq!(status.facts.round_id, 2);
+        let text = display_card_text(&status.display_card(201.0).unwrap());
+        assert!(text.contains("新风貌"), "{text}");
+        assert!(!text.contains("旧风貌"), "{text}");
     }
 
     fn display_card_text(card: &display_model::DisplayCard) -> String {
@@ -10769,6 +11412,100 @@ mod tests {
             .iter()
             .map(|span| span.text.as_str())
             .collect()
+    }
+
+    /// issue 12：用真实 metadata 回放基线日志中的 16 条主显示字幕匹配音频 ID。
+    /// 旧日志没有精确 onset/间隔，这里按顺序合成等间隔时间并标注 synthetic_timing=true；
+    /// 每条都经过真实 Catalog::resolve、Status::observe 与 display_card。
+    #[test]
+    fn real_catalog_replays_the_16_main_caption_ids() {
+        let Some(db) = std::env::var_os("HEARCLEAR_POLICE_METADATA") else {
+            eprintln!(
+                "SKIP real_catalog_replays_the_16_main_caption_ids: \
+                 set HEARCLEAR_POLICE_METADATA to police-metadata.sqlite to enable"
+            );
+            return;
+        };
+        let ids = [
+            "audio_6849d000_107dc9fe",
+            "audio_d969a000_09a3983c",
+            "audio_935f2000_09a112a8",
+            "audio_573f9d000_0dc3fbd9",
+            "audio_df9de000_00a4a372",
+            "audio_dcbb1000_1537722c",
+            "audio_3ffccc000_10896339",
+            "audio_58f408000_0dc3fbd9",
+            "audio_58f408000_0b82a64e",
+            "audio_3ffccc000_0cb24034",
+            "audio_669422000_0fa0515b",
+            "audio_66be6b000_124144e1",
+            "audio_93d1c000_192a22fd",
+            "audio_70d09000_0a6de72b",
+            "audio_71c48000_111a55b6",
+            "audio_d78d6000_0bbc43de",
+        ];
+        let catalog = Catalog::open(std::path::Path::new(&db)).unwrap();
+        let mut status = Status::default();
+        let mut rows: Vec<Value> = Vec::new();
+        let mut resolved = 0usize;
+        for (index, id) in ids.iter().enumerate() {
+            let onset = 100.0 + index as f64 * 12.0;
+            let confirmed = onset + 0.5;
+            let report = catalog.resolve(&[id.to_string()]).unwrap();
+            let metadata_found = report.is_some();
+            let (fact_count, terminal) = report
+                .as_ref()
+                .map(|report| (report.facts.len(), report.terminal.is_some()))
+                .unwrap_or((0, false));
+            if metadata_found {
+                resolved += 1;
+            }
+            status
+                .observe(Some(&catalog), id, onset, confirmed, || {
+                    Ok(vec![id.to_string()])
+                })
+                .unwrap();
+            let card = status.display_card(confirmed + 0.1);
+            let heading = card
+                .as_ref()
+                .map(|card| {
+                    card.heading
+                        .spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            let lines = card
+                .as_ref()
+                .map(|card| card.line_texts())
+                .unwrap_or_default();
+            rows.push(json!({
+                "event_seq": index + 1,
+                "audio_id": id,
+                "onset": onset,
+                "confirmed_at": confirmed,
+                "synthetic_timing": true,
+                "metadata_found": metadata_found,
+                "fact_count": fact_count,
+                "terminal": terminal,
+                "accepted": metadata_found && (fact_count > 0 || terminal),
+                "card_present": card.is_some(),
+                "heading": heading,
+                "lines": lines,
+            }));
+        }
+        assert_eq!(
+            resolved,
+            ids.len(),
+            "all 16 caption IDs should resolve in metadata"
+        );
+        if let Some(dir) = std::env::var_os("HEARCLEAR_POLICE_REPLAY_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("create replay artifact dir");
+            let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            std::fs::write(dir.join("police_replay_16.jsonl"), body).unwrap();
+        }
     }
 
     /// C11/C12：用真实 Catalog 归一化 + Status 观察回放 35 条夹具。
@@ -11747,10 +12484,16 @@ mod tests {
     #[test]
     fn p12_same_occurrence_observed_once() {
         let mut status = Status::default();
-        // 同一 (asset, onset) 重复确认只算一个实例。
+        // C02：没有 catalog / 查找失败不登记成功去重，同一实例保持可重试。
         status
             .observe(None, "seg-1", 10.0, 10.5, || unreachable!())
             .unwrap();
+        status
+            .observe(None, "seg-1", 10.0, 10.6, || unreachable!())
+            .unwrap();
+        assert_eq!(status.recent.len(), 0, "failed lookup must remain eligible");
+        // 成功解析出报告后，同一 (asset, onset) 重复确认只算一个实例。
+        status.remember_report("seg-1", 10.0);
         status
             .observe(None, "seg-1", 10.0, 10.6, || unreachable!())
             .unwrap();

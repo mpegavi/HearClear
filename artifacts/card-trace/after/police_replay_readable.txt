@@ -1,0 +1,162 @@
+# HearClear V5 Police Replay (real Catalog, production Status::observe/display_card)
+fixture_sha256=402c8b5e402287d6f2600656ae93060223895f548d1f61335c11bf5f2a8778af
+metadata_sha256=588be8103b9065cc9bbdf2a6ab59b33f58f376bcdd84f260b7a2dfc224d62711
+
+## #1 t=2.0s asset=audio_10947000_0e735720 onset=1.0s line=4
+radio: Suspect is athletic, caucasian male.
+card: 健壮，白人男性
+
+## #2 t=6.0s asset=audio_46c9d000_1181fbb0 onset=5.0s line=6
+radio: Feels like our perp.
+card: 健壮，白人男性
+
+## #3 t=10.0s asset=audio_c2307000_04d35a99 onset=9.0s line=17
+radio: Any officers on scene, please radio in.
+card: 健壮，白人男性
+
+## #4 t=14.0s asset=audio_43f6a2000_10896339 onset=13.0s line=19
+radio: Three one three, responding right now.
+card: 健壮，白人男性
+
+## #5 t=18.0s asset=audio_3f8ccf000_11e22d40 onset=17.0s line=20
+radio: No sign of suspect. Gonna keep lookin'.
+card: 健壮，白人男性
+
+## #6 t=22.0s asset=audio_7f0c7000_176486b8 onset=21.0s line=21
+radio: Copy 2-8-4. Arrival.
+card: 健壮，白人男性
+
+## #7 t=26.0s asset=audio_ecdc3000_0517953e onset=25.0s line=26
+radio: Units please be advised.
+card: 健壮，白人男性
+
+## #8 t=30.0s asset=audio_71c48000_0a771787 onset=29.0s line=28
+radio: Receiving reports of an assault in the area, might be our suspect.
+card: 健壮，白人男性
+
+## #9 t=34.0s asset=audio_6a2b4000_1cb36e86 onset=33.0s line=35
+radio: Units be advised, suspect has evaded pursuit.
+card: 健壮，白人男性
+
+## #10 t=38.0s asset=audio_9d5d2000_1d93ad9f onset=37.0s line=57
+radio: All units, we got a ping on a presumed stolen super car and are tracking its location. Standby for details.
+card: 健壮，白人男性 | 载具 · 追踪器信号正常
+
+## #11 t=42.0s asset=audio_84413000_148584b1 onset=41.0s line=62
+radio: Units be advised.
+card: 健壮，白人男性 | 载具 · 追踪器信号正常
+
+## #12 t=46.0s asset=audio_9bebe000_14b5c86b onset=45.0s line=63
+radio: Suspect vehicle reported to be a super car traveling Westbound.
+card: 通报方向：向西 | 通报载具：超级跑车 | 健壮，白人男性 | 载具 · 追踪器信号正常
+
+## #13 t=50.0s asset=audio_1fb19000_1f26deee onset=49.0s line=65
+radio: Reports indicate the vehicle is a Piccia Furia.
+card: 通报方向：向西 | 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号正常
+
+## #14 t=54.0s asset=audio_60c8d000_1d6b37aa onset=53.0s line=68
+radio: Tracker signal restored, standby for further details.
+card: 通报方向：向西 | 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号恢复
+
+## #15 t=58.0s asset=audio_15520000_0af41f74 onset=57.0s line=70
+radio: Be advised, we've lost tracker signal on the stolen vehicle.
+card: 通报方向：向西 | 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号丢失
+
+## #16 t=62.0s asset=audio_35fbee000_10896339 onset=61.0s line=74
+radio: Four three nine, heading to scene.
+card: 最后通报向西 | 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号丢失
+
+## #17 t=66.0s asset=audio_f6cad000_0cf9b7f9 onset=65.0s line=78
+radio: Receiving reports of a stolen vehicle, could be our perp.
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号丢失
+
+## #18 t=70.0s asset=audio_57921f000_0dc3fbd9 onset=69.0s line=87
+radio: Seven two four on scene.
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号丢失
+
+## #19 t=74.0s asset=audio_bdfb9000_0d5358a9 onset=73.0s line=90
+radio: 10-4 arrival.
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号丢失
+
+## #20 t=78.0s asset=audio_3635af000_1584304b onset=77.0s line=96
+radio: I see the suspect!
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号丢失
+
+## #21 t=82.0s asset=audio_df9de000_1984cb82 onset=81.0s line=98
+radio: 10-4, visual established. Proceed with caution.
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号丢失
+
+## #22 t=86.0s asset=audio_66a8e0000_056d873d onset=85.0s line=110
+radio: Lost sight of perps' vehicle.
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 载具 · 追踪器信号丢失
+
+## #23 t=90.0s asset=audio_1ebb4000_1cd494da onset=89.0s line=111
+radio: Copy 4-1-2. No visual. Please continue to advise.
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #24 t=94.0s asset=audio_66b481000_1ebaaf8d onset=93.0s line=116
+radio: Two nine five. I'll keep an eye out.
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #25 t=98.0s asset=audio_431803000_15636454 onset=97.0s line=121
+radio: Yo! I see him! I see him!
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #26 t=102.0s asset=audio_66aff8000_056d873d onset=101.0s line=127
+radio: Don't got eyes on perp's vehicle.
+card: 通报载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #27 t=106.0s asset=audio_5d7d8000_1b7a0025 onset=105.0s line=130
+radio: Copy 8-9-4. Lost visual.
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #28 t=110.0s asset=audio_3fa2f8000_1d42e262 onset=109.0s line=133
+radio: Anyone see him?
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #29 t=114.0s asset=audio_669a90000_0473a945 onset=113.0s line=137
+radio: Sorry, dispatch. Perp unreachable.
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #30 t=118.0s asset=audio_66672000_06fd5f7b onset=117.0s line=139
+radio: All units maintain 10-3.
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #31 t=122.0s asset=audio_d620f000_16b17fcf onset=121.0s line=142
+radio: Officers lost visual, nearby units be on the lookout for our suspect.
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #32 t=126.0s asset=audio_d4af9000_062ea69d onset=125.0s line=228
+radio: All units please be advised.
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #33 t=130.0s asset=audio_66e1c000_07d01f27 onset=129.0s line=230
+radio: Suspect is a caucasian male.
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性 | 上次通报：载具 · 追踪器信号丢失
+
+## #34 t=134.0s asset=audio_4de0b000_05023e1f onset=133.0s line=231
+radio: They have short blonde hair.
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性，金色短发 | 上次通报：载具 · 追踪器信号丢失
+
+## #35 t=138.0s asset=audio_4bf96000_128af8cf onset=137.0s line=232
+radio: Be advised, might be our perp.
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性，金色短发 | 上次通报：载具 · 追踪器信号丢失
+
+## time +20s t=158.0s
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性，金色短发 | 上次通报：载具 · 追踪器信号丢失
+
+## time +60s t=198.0s
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性，金色短发
+
+## time +120s t=258.0s
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性，金色短发
+
+## time +180s t=318.0s
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性，金色短发
+
+## time +300s t=438.0s
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性，金色短发
+
+## time +600s t=738.0s
+card: 最后已知载具：匹西亚狂热 | 健壮，白人男性，金色短发
+

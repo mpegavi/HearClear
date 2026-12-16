@@ -136,6 +136,8 @@ struct CaptionWindow {
     card_first_shown: Option<Instant>,
     /// 上一帧画过的行（指纹、文字、纵坐标）。事实被删除时用它在原位淡出。
     last_rows: Vec<(u64, String, i32)>,
+    /// 成功上屏（Presented）的序号；只有真正提交画面才递增（L19）。
+    card_present_seq: u64,
     /// 正在淡出的已删除行（文字、纵坐标、出现时刻）。
     ghost_rows: Vec<(String, i32, Instant)>,
     /// 每个文字片段指纹第一次出现的时刻；用于局部淡入/高亮，卡片清空时一并清掉。
@@ -152,6 +154,9 @@ struct CaptionWindow {
     /// 这一版卡片到货的时刻。用来判断"卡片说的下一次时间变化"是不是已经到了
     /// （音频时钟与渲染时钟不直接相减，只比时长，方案 V4 §04.4）。
     card_arrived: Option<Instant>,
+    /// 已经为哪一版模型（built_at）做过"到点强制重画"，同一旧模型只强制
+    /// 一次，避免模型没到时每拍重复重画（issue 06）。
+    card_temporal_fired: Option<f64>,
     /// 动画终态帧的待提交状态：上一帧上屏时动画没结束，动画走完后还要再提交一帧。
     animation_settlement: render_policy::AnimationSettlement,
     panel: Option<HudPanel>,
@@ -215,6 +220,7 @@ impl CaptionWindow {
             card_since: None,
             card_first_shown: None,
             last_rows: Vec::new(),
+            card_present_seq: 0,
             ghost_rows: Vec::new(),
             line_since: std::collections::HashMap::new(),
             card_height: None,
@@ -224,6 +230,7 @@ impl CaptionWindow {
             card_pages: 1,
             card_exit_started: None,
             card_arrived: None,
+            card_temporal_fired: None,
             animation_settlement: render_policy::AnimationSettlement::default(),
             panel: None,
             visible: false,
@@ -522,6 +529,7 @@ impl CaptionWindow {
                         |surface, style| card_height(surface, style, &previous),
                         |surface, style| {
                             let mut discarded = Vec::new();
+                            let mut discarded_folded = Vec::new();
                             draw_card_dim(
                                 surface,
                                 style,
@@ -533,6 +541,7 @@ impl CaptionWindow {
                                 now,
                                 255,
                                 &[],
+                                &mut discarded_folded,
                                 &mut discarded,
                             );
                         },
@@ -589,6 +598,7 @@ impl CaptionWindow {
                 self.card_since = None;
                 self.card_first_shown = None;
                 self.card_arrived = None;
+                self.card_temporal_fired = None;
             }
         }
         // 卡片自己说的"下一次时间变化"到了没有。
@@ -598,16 +608,25 @@ impl CaptionWindow {
         // 兜底强制重画。只比两个时长：卡片里剩下的音频秒、到货后过去的墙钟秒
         // ——两种时钟不直接相减（方案 V4 §04.4）。
         if let Some(next) = &card {
-            if reasons.content_changed || reasons.visible_changed || reasons.temporal_changed {
+            // 新模型真正到达（built_at/轮次变化）才重置到货基准；同一旧模型
+            // 重复对比不能把经过的时间清零，否则会一直提前或重复重绘。
+            let new_model = self.card.as_ref().is_none_or(|previous| {
+                previous.built_at != next.built_at || previous.incident_epoch != next.incident_epoch
+            });
+            if new_model {
                 self.card_arrived = Some(now);
+                self.card_temporal_fired = None;
             }
             if let Some(remaining) = next.seconds_until_temporal_change() {
                 let arrived = *self.card_arrived.get_or_insert(now);
                 let elapsed = now.saturating_duration_since(arrived).as_secs_f64();
-                if elapsed >= remaining {
+                if elapsed >= remaining && self.card_temporal_fired != Some(next.built_at) {
+                    self.card_temporal_fired = Some(next.built_at);
                     reasons.temporal_changed = true;
                 }
             }
+        } else {
+            self.card_temporal_fired = None;
         }
         let elapsed = if card.is_some() && panel.is_some() {
             let since = *self.card_since.get_or_insert(now);
@@ -696,6 +715,9 @@ impl CaptionWindow {
         let mut target_height: Option<i32> = None;
         let mut presented_height: Option<i32> = None;
         let mut drawn_rows: Vec<(u64, String, i32)> = Vec::new();
+        // 因为容量/高度被折叠（仍存在于卡面逻辑里）的行身份：它们不是
+        // 被删除的事实，不能生成幽灵行（issue 07）。
+        let mut folded_rows: Vec<u64> = Vec::new();
         let mut pages = self.card_pages;
         // 不再按时间自动翻页：卡片始终显示第一页，剩下的折叠成「还有 N 条」。
         let outcome = self.render_content(
@@ -742,6 +764,7 @@ impl CaptionWindow {
                         now,
                         fade_in,
                         &ghosts,
+                        &mut folded_rows,
                         &mut drawn_rows,
                     );
                 }
@@ -760,8 +783,27 @@ impl CaptionWindow {
                     .iter()
                     .map(|(identity, _, _)| *identity)
                     .collect();
+                self.card_present_seq = self.card_present_seq.wrapping_add(1);
+                let built_at = card.as_ref().map(|card| card.built_at);
+                crate::trace::emit_once(
+                    "card.render",
+                    "card.render",
+                    serde_json::json!({
+                        "channel": "police",
+                        "outcome": "Presented",
+                        "present_seq": self.card_present_seq,
+                        "built_at": built_at,
+                        "actual_visible_ids": live_rows,
+                        "presented_height": presented_height,
+                        "target_height": target_height,
+                        "folded_pages": card_pages,
+                    }),
+                );
                 let mut ghosts = ghosts;
-                for (_, text, y) in render_policy::removed_rows(&self.last_rows, &live_rows) {
+                for (_, text, y) in render_policy::removed_rows(&self.last_rows, &live_rows)
+                    .into_iter()
+                    .filter(|(identity, _, _)| !folded_rows.contains(identity))
+                {
                     ghosts.push((text, y, now));
                 }
                 self.last_rows = drawn_rows;
@@ -780,6 +822,15 @@ impl CaptionWindow {
                 self.card_page = 0;
             }
             render_policy::SnapshotAction::Reset => {
+                crate::trace::emit(
+                    "card.render",
+                    serde_json::json!({
+                        "channel": "police",
+                        "outcome": "Hidden",
+                        "present_seq": self.card_present_seq,
+                        "actual_visible_ids": Vec::<u64>::new(),
+                    }),
+                );
                 self.last_rows.clear();
                 self.ghost_rows.clear();
                 self.line_since.clear();
@@ -791,9 +842,20 @@ impl CaptionWindow {
                 self.card_target = None;
                 self.card_size_from = None;
                 self.card_arrived = None;
+                self.card_temporal_fired = None;
             }
             // 这一帧没画：上一帧的快照原样留着（行、幽灵、动画时刻都不动）。
-            render_policy::SnapshotAction::Keep => {}
+            render_policy::SnapshotAction::Keep => {
+                crate::trace::debug(
+                    "card.render",
+                    serde_json::json!({
+                        "channel": "police",
+                        "outcome": format!("{outcome:?}"),
+                        "present_seq": self.card_present_seq,
+                        "dirty": dirty,
+                    }),
+                );
+            }
         }
         self.animation_settlement.after(outcome, animation_active);
     }
@@ -2381,6 +2443,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            fact_revision: 0,
         }
     }
 
@@ -2428,6 +2491,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            fact_revision: 0,
         }
     }
 
@@ -2520,6 +2584,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            fact_revision: 0,
         };
         let mut surface = Surface::new(420, 260)?;
         let panel = HudPanel::place(
@@ -2606,6 +2671,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            fact_revision: 0,
         };
         let panel = HudPanel::place(
             Module::PoliceStatus,
@@ -3487,6 +3553,7 @@ fn sample_display_card() -> DisplayCard {
         last_effective_report_at: Some(0.0),
         next_temporal_change_at: None,
         built_at: 0.0,
+        fact_revision: 0,
     }
 }
 
@@ -3549,6 +3616,7 @@ fn draw_card(
     now: Instant,
     fade_in: u8,
     ghosts: &[(String, i32, Instant)],
+    folded_rows: &mut Vec<u64>,
     out_rows: &mut Vec<(u64, String, i32)>,
 ) -> usize {
     draw_card_dim(
@@ -3562,6 +3630,7 @@ fn draw_card(
         now,
         fade_in,
         ghosts,
+        folded_rows,
         out_rows,
     )
 }
@@ -3609,6 +3678,7 @@ fn draw_card_dim(
     now: Instant,
     fade_in: u8,
     ghosts: &[(String, i32, Instant)],
+    folded_rows: &mut Vec<u64>,
     out_rows: &mut Vec<(u64, String, i32)>,
 ) -> usize {
     let dim = (u16::from(dim) * u16::from(fade_in) / 255) as u8;
@@ -3675,17 +3745,90 @@ fn draw_card_dim(
         0
     };
     let limit = bottom - padding - footer;
+    if crate::trace::is_debug() {
+        let visible_ids: Vec<u64> = visible_rows
+            .iter()
+            .map(|&index| layout.rows[index].identity)
+            .collect();
+        let folded_ids: Vec<u64> = layout
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !visible_rows.contains(index))
+            .map(|(_, row)| row.identity)
+            .collect();
+        crate::trace::debug(
+            "card.layout",
+            serde_json::json!({
+                "channel": "police",
+                "built_at": card.built_at,
+                "viewport": [width, height],
+                "layout_height": layout.height(),
+                "bottom": bottom,
+                "limit": limit,
+                "logical_rows": layout.rows.len(),
+                "selected_ids": visible_ids,
+                "folded_ids": folded_ids,
+                "folded_count": remaining,
+            }),
+        );
+    }
     let mut top = layout.rows_top();
-    let mut previous = None;
-    // 真正画出来（end > top）的行边界：幽灵行不得盖住这些有效文字。
-    let mut drawn_rects: Vec<(i32, i32)> = Vec::new();
-    for row in visible_rows.iter().map(|&index| &layout.rows[index]) {
-        let text = row_text(row);
-        top += layout.before_row(row.block, previous);
-        let end = (top + row.body.height()).min(limit);
-        if end <= top {
-            break;
+    let mut previous: Option<usize> = None;
+    let chosen: Vec<bool> = {
+        let mut flags = vec![false; layout.rows.len()];
+        for &index in &visible_rows {
+            if let Some(slot) = flags.get_mut(index) {
+                *slot = true;
+            }
         }
+        flags
+    };
+    // 一条逻辑情报要么整条放得下，要么整条折叠：先按真实分隔线与高度计算
+    // 每组的落点，超出 limit 的组整组不画（issue 04），并记入 folded_rows
+    // 以便不生成删除幽灵行（issue 07）。
+    let mut scheduled: Vec<(usize, i32, i32)> = Vec::new();
+    let mut dropped_lines = 0usize;
+    for group in layout.groups() {
+        let selected = group
+            .rows
+            .iter()
+            .any(|&index| chosen.get(index).copied().unwrap_or(false));
+        if !selected {
+            continue;
+        }
+        let mut trial_top = top;
+        let mut trial_previous = previous;
+        let mut positions = Vec::with_capacity(group.rows.len());
+        let mut fits = true;
+        for &index in &group.rows {
+            let row = &layout.rows[index];
+            trial_top += layout.before_row(row.block, trial_previous);
+            let end = trial_top + row.body.height();
+            if end > limit {
+                fits = false;
+                break;
+            }
+            positions.push((index, trial_top, end));
+            trial_previous = Some(row.block);
+        }
+        if fits {
+            scheduled.extend(positions);
+            top = trial_top;
+            previous = trial_previous;
+        } else {
+            dropped_lines += 1;
+            for &index in &group.rows {
+                folded_rows.push(layout.rows[index].identity);
+            }
+        }
+    }
+    let remaining = remaining + dropped_lines;
+    // 真正画出来（整条完整落入 limit）的行边界：幽灵行不得盖住这些有效文字。
+    let mut drawn_rects: Vec<(i32, i32)> = Vec::new();
+    for &(index, top, end) in &scheduled {
+        let row = &layout.rows[index];
+        let text = row_text(row);
         // 快照记的是"这一行的身份"，不是行号：下一帧拿它判断哪一行真的
         // 消失了，消失的才安排淡出（方案 V4 §04.3 / E02）。必须等分隔线与
         // 高度检查之后才记：没画出来的行不是已上屏内容，y 也要用实际绘制
@@ -3772,8 +3915,6 @@ fn draw_card_dim(
                 }
             }
         }
-        previous = Some(row.block);
-        top = end;
     }
     // 需求 §7.7：被删除的事实在原位淡出，而不是瞬间消失。
     for (text, y, since) in ghosts {
@@ -3962,6 +4103,7 @@ fn draw_sample(
                 Instant::now(),
                 255,
                 &[],
+                &mut Vec::new(),
                 &mut Vec::new(),
             );
         }

@@ -2099,6 +2099,21 @@ pub(crate) fn compose(
     if let Some(at) = heading.next_change_at {
         change_candidates.push(at);
     }
+    // 标题片段没有 fact_refs：修订号取标题文字 + 语气的语义指纹，标题真正改字
+    // 时才变化（C07）；同一标题在时间桶/老化里反复重建不会乱重播高亮。
+    let heading_revision = {
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in heading
+            .text
+            .as_bytes()
+            .iter()
+            .chain(std::iter::once(&(heading.tone as u8)))
+        {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash.max(1)
+    };
     let heading_spans = vec![DisplaySpan {
         id: "heading/s0".to_owned(),
         fact_refs: Vec::new(),
@@ -2106,10 +2121,13 @@ pub(crate) fn compose(
         tone: heading.tone,
         freshness: lifecycle::Freshness::Fresh,
         certainty: Certainty::Unknown,
-        semantic_revision: 0,
+        semantic_revision: heading_revision,
         component: String::new(),
         component_revision: 0,
-        last_changed_at: heading.last_report_at.unwrap_or_default(),
+        last_changed_at: heading
+            .headline_at
+            .or(heading.last_report_at)
+            .unwrap_or_default(),
     }];
     DisplayCard {
         incident_epoch: incident_epoch.to_owned(),
@@ -2131,6 +2149,7 @@ pub(crate) fn compose(
         blocks,
         last_effective_report_at: heading.last_report_at,
         built_at: now,
+        fact_revision: 0,
         next_temporal_change_at: change_candidates
             .into_iter()
             .min_by(|left, right| left.total_cmp(right)),

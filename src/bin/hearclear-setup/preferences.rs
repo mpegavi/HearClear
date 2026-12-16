@@ -656,7 +656,7 @@ impl PolicePage {
         form.group([20, 300, 521, 126], "警情卡")?;
         form.label(
             [34, settings_layout::field_label_y(332), 122, 22],
-            "翻页时长",
+            "兼容保留",
         )?;
         let idle_seconds = form.edit(
             [163, 332, 66, 24],
@@ -664,12 +664,12 @@ impl PolicePage {
         )?;
         form.label(
             [244, settings_layout::field_label_y(332), 250, 22],
-            "秒（10–90）",
+            "秒（10–90，不再生效）",
         )?;
         form.label(
             [34, 368, 493, 44],
-            "卡片内容多于一页时按这个节奏自动翻页（上限 18 秒）。\r\n\
-卡片不会自己消失；字号和颜色在「配色与字号」页统一设置。",
+            "警情卡当前不分页，此值仅作为旧配置兼容保留，不再影响显示。\r\n\
+字号和颜色在「配色与字号」页统一设置。",
         )?;
         Ok(Self {
             controls: form.controls,
@@ -711,7 +711,7 @@ impl PolicePage {
             self.idle_seconds,
             POLICE_IDLE_SECONDS_RANGE,
             DEFAULT_POLICE_IDLE_SECONDS,
-            "警情卡翻页时长请输入 10 到 90 秒。",
+            "警情卡兼容保留值（旧翻页时长）请输入 10 到 90 秒。",
         )?;
         styles.police_recent_lines = recent_lines;
         styles.police_idle_seconds = idle_seconds;

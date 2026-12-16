@@ -282,6 +282,29 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     );
     store_session_bootstrap(format!("HearClear session bootstrap: {bootstrap}"));
     record(log, &bootstrap);
+    // L01：结构化追踪的启动快照（配置、资源路径、模式）。未设置 HEARCLEAR_TRACE=off
+    // 时默认 normal；写入 hearclear-trace.jsonl，与人类可读日志并存。
+    crate::trace::init(directory);
+    let mut settings_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in format!("{settings:?}").as_bytes() {
+        settings_hash ^= u64::from(*byte);
+        settings_hash = settings_hash.wrapping_mul(0x100_0000_01b3);
+    }
+    crate::trace::emit(
+        "session.start",
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "build_sha": option_env!("HEARCLEAR_BUILD_SHA").unwrap_or("unknown"),
+            "pid": std::process::id(),
+            "resource_root": root.display().to_string(),
+            "language": format!("{:?}", settings.language),
+            "channels": format!("{:?}", settings.channels),
+            "police_idle_seconds": settings.subtitle_styles.police_idle_seconds(),
+            "settings_hash": format!("{settings_hash:016x}"),
+            "audio_rate": audio::RATE,
+            "trace_mode": crate::trace::mode_name(),
+        }),
+    );
     record(
         log,
         "recognition profile: police sequence=enabled residual=enabled; media mix fast path=enabled; reference waveform/spectrum availability is reported by each channel once it opens",
@@ -493,6 +516,16 @@ impl ChannelWorker<'_> {
                     record(
                         self.log,
                         &format!("{} session header: {header}", self.channel.id()),
+                    );
+                    crate::trace::emit(
+                        "session.channel",
+                        serde_json::json!({
+                            "channel": self.channel.id(),
+                            "header": header,
+                            "resource_version": loaded,
+                            "reference_source": reference_source.to_string(),
+                            "audio_rate": audio::RATE,
+                        }),
                     );
                     store_session_header(
                         self.channel,
@@ -720,6 +753,8 @@ fn match_audio(
     // 警情事实），恢复首个包才重新武装；否则每 25ms 一拍都会重复 reset、重复
     // 记 gap、重复清事实。
     let mut disconnected = false;
+    // 短暂断流只重置声学时已经保留事实；持续超过宽限期才清一次事实。
+    let mut gap_forgotten = false;
     let mut stats = AudioStats::new(stream.attempted_windows());
     let mut last_audio_id = None;
     let mut report_at = Instant::now() + Duration::from_secs(4);
@@ -738,6 +773,13 @@ fn match_audio(
             controls.npc_completion_startup.load(Ordering::Relaxed),
         )
     });
+    // 同理：空闲关门秒数与媒体滤波也只在热更新真的改变时下发，避免每拍
+    // 都去碰状态。
+    let mut effective_idle: Option<u8> =
+        (channel == Channel::Police).then(|| controls.police_idle_seconds.load(Ordering::Relaxed));
+    let mut effective_media_filter: Option<bool> =
+        matches!(channel, Channel::Radio | Channel::Music)
+            .then(|| controls.media_stereo_filter.load(Ordering::Relaxed));
     while is_enabled(&controls.enabled, channel) {
         // Notices are one-shot facts about the stream (bank unavailable, reset
         // stingers ready, ...). Drain them every tick, not just once at open, or
@@ -746,13 +788,31 @@ fn match_audio(
             record(log, &notice);
         }
         if channel == Channel::Police {
-            stream.set_police_idle_seconds(controls.police_idle_seconds.load(Ordering::Relaxed));
+            let idle = controls.police_idle_seconds.load(Ordering::Relaxed);
+            if effective_idle != Some(idle) {
+                effective_idle = Some(idle);
+                stream.set_police_idle_seconds(idle);
+                crate::trace::debug(
+                    "session.settings",
+                    serde_json::json!({
+                        "channel": channel.id(),
+                        "setting": "police_idle_seconds",
+                        "value": idle,
+                    }),
+                );
+            }
         } else if matches!(channel, Channel::Radio | Channel::Music) {
-            stream.set_media_stereo_filter(controls.media_stereo_filter.load(Ordering::Relaxed));
+            let enabled = controls.media_stereo_filter.load(Ordering::Relaxed);
+            if effective_media_filter != Some(enabled) {
+                effective_media_filter = Some(enabled);
+                stream.set_media_stereo_filter(enabled);
+            }
         } else if channel == Channel::Npc {
             let mode = npc_mode_from(controls.npc_mode.load(Ordering::Relaxed));
             let startup = controls.npc_completion_startup.load(Ordering::Relaxed);
-            stream.set_npc_mode(mode);
+            if effective_npc.map(|(m, _)| m) != Some(mode) {
+                stream.set_npc_mode(mode);
+            }
             // 补全模式的额外首句探测（实验开关）：只在值真的变化时才会作废
             // 在途的首句任务，重复下发同一个值不会打断正在算的首句。
             stream.set_completion_startup(startup);
@@ -780,6 +840,7 @@ fn match_audio(
                 last_arrival = Instant::now();
                 let resumed = disconnected;
                 disconnected = false;
+                gap_forgotten = false;
                 // 迟到的包也要喂给识别器。丢掉它等于把警频那句的中间挖空：
                 // 匹配线程一旦跟不上采集，最先被丢的就是识别最需要的音频。
                 // 这里只记账，不丢音频。
@@ -797,7 +858,8 @@ fn match_audio(
                     || previous.is_some_and(|(_, end)| (start - end).abs() > 0.15);
                 if jumped && !resumed {
                     stats.gaps += 1;
-                    stream.reset();
+                    // 短暂跳变只作废声学证据；已确认的警情事实保留。
+                    stream.reset_acoustic();
                     gapped = true;
                 }
                 if resumed {
@@ -812,6 +874,17 @@ fn match_audio(
                             packet.end,
                             packet.discontinuity
                         ),
+                    );
+                    crate::trace::emit(
+                        "capture.resume",
+                        serde_json::json!({
+                            "channel": channel.id(),
+                            "packet_sequence": packet.sequence,
+                            "packet_end": packet.end,
+                            "arrival_gap_ms": arrival_gap_ms as u64,
+                            "discontinuity": packet.discontinuity,
+                            "audio_time": packet.end,
+                        }),
                     );
                 }
                 stats.packet(mid);
@@ -829,22 +902,63 @@ fn match_audio(
             Popped::Timeout => {
                 // 断流看的是「多久没收到包」，不是包里那个时间戳：包迟到时，
                 // 戳仍然是旧的，用它判断会把每一次排队都当成断流。
-                if !disconnected && last_arrival.elapsed() > Duration::from_millis(250) {
+                let quiet = last_arrival.elapsed();
+                if !disconnected && quiet > Duration::from_millis(250) {
                     disconnected = true;
-                    let gap_ms = last_arrival.elapsed().as_millis();
+                    gap_forgotten = false;
+                    let gap_ms = quiet.as_millis();
                     let (last_sequence, last_packet_end) = previous
                         .map(|(sequence, end)| (Some(sequence), Some(end)))
                         .unwrap_or((None, None));
                     stats.gaps += 1;
                     previous = None;
+                    // 短暂断流：只作废在途声学证据，已确认的警情事实与卡片保留。
+                    stream.reset_acoustic();
+                    gapped = true;
+                    record(
+                        log,
+                        &format!(
+                            "{} capture gap (arrival_gap_ms={gap_ms}, last_sequence={last_sequence:?}, last_packet_end={last_packet_end:?}): acoustic reset, facts kept",
+                            channel.id()
+                        ),
+                    );
+                    crate::trace::emit(
+                        "capture.gap",
+                        serde_json::json!({
+                            "channel": channel.id(),
+                            "reason": "timeout",
+                            "arrival_gap_ms": gap_ms as u64,
+                            "last_sequence": last_sequence,
+                            "last_packet_end": last_packet_end,
+                            "facts_cleared": false,
+                            "caption_cleared": true,
+                            "acoustic_reset": true,
+                        }),
+                    );
+                } else if disconnected && !gap_forgotten && quiet >= Duration::from_secs(5) {
+                    // 持续断流超过宽限期：清一次事实并显示退场，只发生一次。
+                    gap_forgotten = true;
+                    let gap_ms = quiet.as_millis();
                     stream.reset();
                     gapped = true;
                     record(
                         log,
                         &format!(
-                            "{} capture gap (arrival_gap_ms={gap_ms}, last_sequence={last_sequence:?}, last_packet_end={last_packet_end:?}): one full reset",
+                            "{} capture gap extended (arrival_gap_ms={gap_ms}): facts cleared once",
                             channel.id()
                         ),
+                    );
+                    crate::trace::emit(
+                        "capture.gap",
+                        serde_json::json!({
+                            "channel": channel.id(),
+                            "reason": "long_gap",
+                            "arrival_gap_ms": gap_ms as u64,
+                            "facts_cleared": channel == Channel::Police,
+                            "caption_cleared": true,
+                            "acoustic_reset": true,
+                            "audio_time": serde_json::Value::Null,
+                        }),
                     );
                 }
             }
@@ -952,6 +1066,7 @@ fn match_audio(
         if now >= report_at {
             let mut detail = stream.take_diagnostics();
             let dropped = queue.dropped();
+            let dropped_delta = dropped.saturating_sub(dropped_reported);
             if dropped != dropped_reported {
                 detail.push_str(&format!(" queue_dropped {}", dropped - dropped_reported));
                 dropped_reported = dropped;
@@ -964,6 +1079,24 @@ fn match_audio(
                 detail.push_str(&card_summary(card.as_ref()));
             }
             stats.report(log, channel, stream.attempted_windows(), &detail);
+            crate::trace::emit(
+                "capture.health",
+                serde_json::json!({
+                    "channel": channel.id(),
+                    "attempted_windows": stream.attempted_windows(),
+                    "queue_dropped_delta": dropped_delta,
+                    "detail": detail,
+                    "audio_time": audio_now,
+                }),
+            );
+            crate::trace::emit(
+                "perf.window",
+                serde_json::json!({
+                    "channel": channel.id(),
+                    "audio_time": audio_now,
+                    "detail": detail,
+                }),
+            );
             report_at = now + Duration::from_secs(12);
         }
     }

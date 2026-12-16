@@ -395,8 +395,9 @@ pub struct SubtitleStyles {
     pub police_feed: PoliceFeedMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_recent_lines: Option<u8>,
-    /// 警情卡翻页时长（秒，10–90）：卡片内容多于一页时按这个节奏翻页，
-    /// 上限是 `CARD_LIFE`（18 秒）。它不再决定卡片何时消失。
+    /// 旧配置的兼容字段（秒，10–90）：警情卡当前不分页，该值不再影响
+    /// 显示结果，仅保留读写兼容与校验范围；真正的寿命由事实生命周期规则
+    /// 与 `police_lifecycle.json` 决定。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_idle_seconds: Option<u8>,
     /// 旧配置的兼容字段：警情卡正文字号的百分比（30–250）。只有在外观页
@@ -745,7 +746,7 @@ impl Settings {
             return Err("警频多条模式请输入 2 到 12 条。".into());
         }
         if !POLICE_IDLE_SECONDS_RANGE.contains(&self.subtitle_styles.police_idle_seconds()) {
-            return Err("警情卡翻页时长请输入 10 到 90 秒。".into());
+            return Err("警情卡兼容保留值（旧翻页时长）请输入 10 到 90 秒。".into());
         }
         if !POLICE_CARD_WIDTH_RANGE.contains(&self.subtitle_styles.police_card_width()) {
             return Err(format!(

@@ -222,6 +222,10 @@ pub struct DisplayCard {
     /// 渲染端用它把"下一次变化"换算成时长：两个时钟不直接相减，只比时长
     /// （方案 V4 §04.4）。
     pub built_at: f64,
+    /// 输入事实的真实语义修订指纹（由 `Intelligence` 计算，覆盖尚未删除但
+    /// 因自然老化/组件过期而暂时不显示的事实）。0 表示未提供，退回按可见
+    /// 片段计算（仅测试手工构造的卡使用）。
+    pub fact_revision: u64,
 }
 
 impl DisplayCard {
@@ -296,6 +300,14 @@ impl DisplayCard {
     /// 指纹按「事实 → 修订号」排序去重，所以组件到期、文字改写不会误报成
     /// 新情报；事实增删改才会变。
     pub fn semantic_signature(&self) -> u64 {
+        // 生产卡带输入事实修订指纹：组件自然过期隐藏、时间桶变化不会改变
+        // 它，只有事实真实增删改才会变（C07/T20）。
+        if self.fact_revision != 0 {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            feed(&mut hash, self.incident_epoch.as_bytes());
+            feed(&mut hash, &self.fact_revision.to_le_bytes());
+            return hash;
+        }
         let mut facts: Vec<(String, u32)> = Vec::new();
         for span in &self.heading.spans {
             for fact in &span.fact_refs {
@@ -517,6 +529,7 @@ mod tests {
             last_effective_report_at: Some(10.0),
             next_temporal_change_at: None,
             built_at: 0.0,
+            fact_revision: 0,
         }
     }
 
