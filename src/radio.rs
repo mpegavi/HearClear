@@ -340,15 +340,19 @@ enum PartnerRefresh {
     Skipped,
 }
 
-/// Q02: why a directed police verification did not return a match.
+/// Q02/R01: why a directed police verification did not return a match.
 /// `Insufficient` means the window did not contain enough usable evidence to
 /// judge (too little overlap, incomplete short coverage, missing template or
-/// reference); `Contradicted` means the reference was actually evaluated over
-/// enough overlap and clearly failed (low correlation / decoy).
+/// reference); `LowCorrelation` means a full window was evaluated but its
+/// correlation stayed below threshold (e.g. strong music masking), which is
+/// not explicit counter-evidence and must keep the active lane/caption;
+/// `Contradicted` means a full window passed the correlation floor but failed
+/// the decoy comparison (another time explains the window better).
 #[derive(Clone, Copy)]
 enum DirectedVerdict {
     Matched(Match),
     Insufficient,
+    LowCorrelation,
     Contradicted,
 }
 
@@ -356,7 +360,7 @@ impl DirectedVerdict {
     fn matched(self) -> Option<Match> {
         match self {
             Self::Matched(matched) => Some(matched),
-            Self::Insufficient | Self::Contradicted => None,
+            Self::Insufficient | Self::LowCorrelation | Self::Contradicted => None,
         }
     }
 }
@@ -407,6 +411,19 @@ pub struct Radio {
     /// feed, so a window with no >=5-vote sequence proposals still carries its
     /// lower-vote candidates home.
     exported_candidate_votes: Vec<(i64, f64, usize)>,
+    /// R04: which analysis-window time the exported candidate votes belong
+    /// to. Synchronous search has no per-job `begin_job`, so the window
+    /// identity is what stops votes accumulating across windows.
+    exported_candidate_votes_at: Option<f64>,
+    /// R06: actual directed-verification time already spent in this analysis
+    /// window. Main-lane verification and second-lane continuation share this
+    /// 200 ms budget; a Hold or accumulated overrun leaves nothing fresh for
+    /// the continuation to spend.
+    verify_spent: std::time::Duration,
+    /// R06 test hook: simulate verification time already spent in the next
+    /// window (`analyze` seeds `verify_spent` from it and clears the hook).
+    #[cfg(test)]
+    simulate_verify_spent: Option<std::time::Duration>,
     /// Q01 test hook: make the main probe return `Heard::Hold` deterministically.
     #[cfg(test)]
     simulate_main_hold: bool,
@@ -1409,6 +1426,28 @@ struct CandidateStats {
     continuation_failed: u64,
     continuation_missing: u64,
     continuation_ended: u64,
+    /// R01: full-window waveform rejections whose failure was low correlation
+    /// rather than an explicit decoy contradiction. They keep the lane and
+    /// caption instead of counting as `continuation_failed`.
+    continuation_low_correlation: u64,
+    /// R06: second-lane continuation skipped because the shared actual-time
+    /// verification budget for this window was already spent by the main lane.
+    continuation_budget_skipped: u64,
+    /// R02: spectral-only/waveform-backed second lanes accepted without waveform
+    /// reference lookup or joint fit.
+    second_spectral_commit: u64,
+    /// R03: Rescue stages whose candidates/evidence were merged with earlier
+    /// stages instead of replacing them.
+    rescue_stage_merged: u64,
+    /// R04: candidate vote export reset because the search moved to a new
+    /// analysis window, preventing cross-window accumulation.
+    export_window_resets: u64,
+    /// R05: brief police silence kept the confirmed caption/lane lifecycle
+    /// instead of clearing it on the quiet edge.
+    quiet_captions_kept: u64,
+    /// Latest bounded R-fix evidence line, printed at the end of police
+    /// diagnostics so each changed decision is traceable in the periodic log.
+    trace: Option<String>,
     /// 最近一次第二路裁决的样本：`{来源} lane cand {track} pos …`。
     sample: Option<String>,
 }
@@ -1436,6 +1475,15 @@ impl CandidateStats {
         self.continuation_failed += other.continuation_failed;
         self.continuation_missing += other.continuation_missing;
         self.continuation_ended += other.continuation_ended;
+        self.continuation_low_correlation += other.continuation_low_correlation;
+        self.continuation_budget_skipped += other.continuation_budget_skipped;
+        self.second_spectral_commit += other.second_spectral_commit;
+        self.rescue_stage_merged += other.rescue_stage_merged;
+        self.export_window_resets += other.export_window_resets;
+        self.quiet_captions_kept += other.quiet_captions_kept;
+        if other.trace.is_some() {
+            self.trace = other.trace.clone();
+        }
         self.sample = other.sample.clone();
     }
 
@@ -1470,6 +1518,22 @@ impl CandidateStats {
             continuation_failed: delta(self.continuation_failed, previous.continuation_failed),
             continuation_missing: delta(self.continuation_missing, previous.continuation_missing),
             continuation_ended: delta(self.continuation_ended, previous.continuation_ended),
+            continuation_low_correlation: delta(
+                self.continuation_low_correlation,
+                previous.continuation_low_correlation,
+            ),
+            continuation_budget_skipped: delta(
+                self.continuation_budget_skipped,
+                previous.continuation_budget_skipped,
+            ),
+            second_spectral_commit: delta(
+                self.second_spectral_commit,
+                previous.second_spectral_commit,
+            ),
+            rescue_stage_merged: delta(self.rescue_stage_merged, previous.rescue_stage_merged),
+            export_window_resets: delta(self.export_window_resets, previous.export_window_resets),
+            quiet_captions_kept: delta(self.quiet_captions_kept, previous.quiet_captions_kept),
+            trace: self.trace.clone(),
             sample: self.sample.clone(),
         }
     }
@@ -1825,8 +1889,21 @@ impl WindowDiagnostics {
                 Some(sample) => format!("{police} last residual {sample}"),
                 None => police,
             };
-            return match &self.sample {
+            let police = format!(
+                "{police} fixes lowcorr {} cbudget {} scommit {} rmerge {} xreset {} qkeep {}",
+                self.candidates.continuation_low_correlation,
+                self.candidates.continuation_budget_skipped,
+                self.candidates.second_spectral_commit,
+                self.candidates.rescue_stage_merged,
+                self.candidates.export_window_resets,
+                self.candidates.quiet_captions_kept
+            );
+            let police = match &self.sample {
                 Some(sample) => format!("{police} last {sample}"),
+                None => police,
+            };
+            return match &self.candidates.trace {
+                Some(trace) => format!("{police} trace {trace}"),
                 None => police,
             };
         }
@@ -2969,6 +3046,10 @@ impl Radio {
             scheduler_seen: SchedulerSeen::default(),
             exported: None,
             exported_candidate_votes: Vec::new(),
+            exported_candidate_votes_at: None,
+            verify_spent: std::time::Duration::ZERO,
+            #[cfg(test)]
+            simulate_verify_spent: None,
             #[cfg(test)]
             simulate_main_hold: false,
             session_nominated: 0,
@@ -3484,6 +3565,17 @@ impl Radio {
         self.pool_verify_attempts = 0;
         // N04: 联合拟合预算也按窗重置，提案与备选共用。
         self.lane_joint_fits = 0;
+        // R06: every window starts with one shared actual verification budget.
+        self.verify_spent = {
+            #[cfg(test)]
+            {
+                self.simulate_verify_spent.take().unwrap_or_default()
+            }
+            #[cfg(not(test))]
+            {
+                std::time::Duration::ZERO
+            }
+        };
         self.window_stream_hits.clear();
         self.window_stream_alternates.clear();
         // 拷一份，避免后面 `npc_startup_verify(&mut self)` 与这里对库配置的
@@ -3535,12 +3627,34 @@ impl Radio {
                 {
                     self.reset(ResetReason::SilenceHold);
                 }
-            } else if !self.quiet_latched {
-                // V6 G06：静音是边沿事件。原来这里每拍 `reset()`，把刚记下的
-                // `quiet_since` 清掉、再递增 epoch、再清全局共享缓存：L21 警频
-                // 70 次 epoch 增长就是这么来的。进入静音只重置一次，之后的静音
-                // 拍什么都不做（保留卡片历史时钟），直到再次有声或采集格式变化。
-                self.reset(ResetReason::Quiet);
+            } else {
+                // R05: brief audio silence must not erase a confirmed police
+                // caption or second-lane caption. Stop advancing continuation
+                // and keep the confirmed caption snapshot; the quiet reset
+                // still invalidates acoustic/search state once on the edge,
+                // but `reset_segment` preserves the confirmed caption/lane for
+                // its own cue/lane lifetime. `caption()` will naturally clear
+                // it at the cue end.
+                self.continuing = false;
+                self.bridge = None;
+                self.hold_confirmed_caption(time);
+                let kept = self.locked.is_some() || self.shown.is_some() || self.partner.is_some();
+                if !self.quiet_latched {
+                    if kept {
+                        self.diag.candidates.quiet_captions_kept += 1;
+                        self.note_fix_trace(format!(
+                            "r05 quiet keep caption locked {} shown {} partner {}",
+                            self.locked.is_some(),
+                            self.shown.is_some(),
+                            self.partner.is_some()
+                        ));
+                    }
+                    // V6 G06：静音是边沿事件。原来这里每拍 `reset()`，把刚记下的
+                    // `quiet_since` 清掉、再递增 epoch、再清全局共享缓存：L21 警频
+                    // 70 次 epoch 增长就是这么来的。进入静音只重置一次，之后的静音
+                    // 拍什么都不做（保留卡片历史时钟），直到再次有声或采集格式变化。
+                    self.reset(ResetReason::Quiet);
+                }
             }
             self.quiet_latched = true;
             self.observe_media(time, None, sides, rate);
@@ -4161,7 +4275,10 @@ impl Radio {
             self.pending = None;
             return Ok(matched);
         }
-        if let Some(verified) = self.directed(samples, time, pending, PoliceStandard::Candidate)? {
+        let started = std::time::Instant::now();
+        let verified = self.directed(samples, time, pending, PoliceStandard::Candidate)?;
+        self.record_verify_elapsed(started.elapsed());
+        if let Some(verified) = verified {
             return Ok(Some(verified));
         }
         // 这一窗自己已经用波形确认过的结果仍然有效。没确认过的地标票不能给候选加一票。
@@ -4505,7 +4622,10 @@ impl Radio {
         time: f64,
         candidate: Match,
     ) -> Result<Option<Match>> {
-        match self.directed(samples, time, candidate, PoliceStandard::Base)? {
+        let started = std::time::Instant::now();
+        let verified = self.directed(samples, time, candidate, PoliceStandard::Base)?;
+        self.record_verify_elapsed(started.elapsed());
+        match verified {
             Some(matched) => Ok(Some(matched)),
             None => Ok(self.landmark_only(candidate, time)),
         }
@@ -4666,22 +4786,6 @@ impl Radio {
                 reject(self, "partner_duration");
                 continue;
             };
-            let references = self
-                .police
-                .as_mut()
-                .and_then(|police| police.bank.as_mut())
-                .and_then(|bank| {
-                    let first = bank.reference(main.track, main_duration).ok().flatten()?;
-                    let second = bank
-                        .reference(partner.track, partner_duration)
-                        .ok()
-                        .flatten()?;
-                    Some((first, second))
-                });
-            let Some(references) = references else {
-                reject(self, "no_reference");
-                continue;
-            };
             // 上游的双卡不要求两条参考联合拟合：每张卡有自己的 `Engine`，靠自己的
             // 参考证据成立（`police_sequence.py:399-458`）。只有两条录音属于同一个
             // 声学组（同一句话的不同变体）时，才必须过联合拟合——否则同一个声音
@@ -4693,20 +4797,49 @@ impl Radio {
             // bounded joint-fit budget, so a stack of backups cannot trigger an
             // unbounded number of fits.
             let need_joint = same_group || !partner.waveform;
-            let joint = if need_joint {
+            // R02: a different-group partner already confirmed acoustically
+            // (`partner.waveform`, including spectral-only confirmation) does
+            // not need waveform references. Looking them up unconditionally
+            // rejected the first commit of a spectral-only second lane as
+            // `no_reference` even though no joint fit was required.
+            let references = if need_joint {
+                let references = self
+                    .police
+                    .as_mut()
+                    .and_then(|police| police.bank.as_mut())
+                    .and_then(|bank| {
+                        let first = bank.reference(main.track, main_duration).ok().flatten()?;
+                        let second = bank
+                            .reference(partner.track, partner_duration)
+                            .ok()
+                            .flatten()?;
+                        Some((first, second))
+                    });
+                let Some(references) = references else {
+                    reject(self, "no_reference");
+                    continue;
+                };
+                Some(references)
+            } else {
+                None
+            };
+            let joint = if let Some(references) = references.as_ref() {
                 if self.lane_joint_fits >= LANE_JOINT_FIT_LIMIT {
                     reject(self, "joint_budget");
                     continue;
                 }
                 self.lane_joint_fits += 1;
                 let query = police_waveform::filter(&proposal.samples);
-                police_waveform::two_sources(
+                let started = std::time::Instant::now();
+                let joint = police_waveform::two_sources(
                     &query,
                     &references.0,
                     &references.1,
                     main.position_at(time),
                     partner.position_at(time),
-                )
+                );
+                self.record_verify_elapsed(started.elapsed());
+                joint
             } else {
                 true
             };
@@ -4722,6 +4855,15 @@ impl Radio {
                 }
                 if accepted {
                     self.diag.candidates.second_published += 1;
+                    if !need_joint {
+                        self.diag.candidates.second_spectral_commit += 1;
+                        self.note_fix_trace(format!(
+                            "r02 partner commit no_joint track {} pos {:.3} waveform {}",
+                            partner.track,
+                            partner.position_at(time),
+                            partner.waveform
+                        ));
+                    }
                     break;
                 }
                 self.diag.candidates.second_rejected += 1;
@@ -4831,8 +4973,28 @@ enum Verification {
     Search,
 }
 
+/// R06: one verification may take at most this long; a slower check is held
+/// instead of being used.
+///
+/// Test builds scale the budget up: a debug-build DCT check is an order of
+/// magnitude slower than the release build, so raw wall-clock must not decide
+/// a test outcome. The boundary itself is unit-tested against this constant
+/// and the Hold path is exercised through the deterministic test hooks.
+const VERIFICATION_BUDGET: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200 * 100)
+} else {
+    std::time::Duration::from_millis(200)
+};
+
+/// R06: the whole window shares one verification budget between the main
+/// lane and the second-lane continuation. A single verification that runs
+/// longer than [`VERIFICATION_BUDGET`] is held; when the main lane already
+/// used that much of the window, the second lane does not start another
+/// unbudgeted check.
+const WINDOW_VERIFICATION_BUDGET: std::time::Duration = VERIFICATION_BUDGET;
+
 fn verification_budget(elapsed: std::time::Duration, matched: bool) -> Verification {
-    if elapsed > std::time::Duration::from_millis(200) {
+    if elapsed > VERIFICATION_BUDGET {
         Verification::Hold
     } else if matched {
         Verification::Use
@@ -6823,6 +6985,8 @@ impl Radio {
         // 判断新旧，留着旧提案会让同一窗被喂两次。
         self.exported = None;
         self.exported_candidate_votes.clear();
+        self.exported_candidate_votes_at = None;
+        self.verify_spent = std::time::Duration::ZERO;
     }
 
     fn probe(&mut self, samples: &[f32], time: f64) -> Result<Heard> {
@@ -6831,6 +6995,25 @@ impl Radio {
             return Ok(Heard::Hold);
         }
         self.probe_channel(samples, time, true)
+    }
+
+    /// R06: add the actual elapsed time of one main-lane verification step to
+    /// this window's shared budget.
+    fn record_verify_elapsed(&mut self, elapsed: std::time::Duration) {
+        self.verify_spent = self.verify_spent.saturating_add(elapsed);
+    }
+
+    /// R06: time left from the shared verification budget for second-lane
+    /// continuation.
+    fn verify_budget_remaining(&self) -> std::time::Duration {
+        WINDOW_VERIFICATION_BUDGET.saturating_sub(self.verify_spent)
+    }
+
+    /// R01-R07: keep one bounded human-readable sample of the latest fix
+    /// decision, so the periodic diagnostics line says why a lane/candidate
+    /// was kept, reset, or skipped instead of only changing a counter.
+    fn note_fix_trace(&mut self, detail: String) {
+        self.diag.candidates.trace = Some(detail);
     }
 
     /// N02: 这一窗收集到的、属于指定视图的流式提名。
@@ -6978,7 +7161,9 @@ impl Radio {
             {
                 let started = std::time::Instant::now();
                 let directed = self.directed(samples, time, seed, PoliceStandard::Candidate)?;
-                match verification_budget(started.elapsed(), directed.is_some()) {
+                let elapsed = started.elapsed();
+                self.record_verify_elapsed(elapsed);
+                match verification_budget(elapsed, directed.is_some()) {
                     Verification::Hold => return Ok(Heard::Hold),
                     Verification::Use => {
                         if directed.is_some() {
@@ -7149,7 +7334,9 @@ impl Radio {
         if let Some(seed) = seed {
             let started = std::time::Instant::now();
             single = self.directed(samples, time, seed, PoliceStandard::Candidate)?;
-            let budget = verification_budget(started.elapsed(), single.is_some());
+            let elapsed = started.elapsed();
+            self.record_verify_elapsed(elapsed);
+            let budget = verification_budget(elapsed, single.is_some());
             // 超时又没结论：序列要是有话说仍然用它，没有就照旧收手。
             if single.is_none()
                 && matches!(budget, Verification::Hold)
@@ -7257,10 +7444,9 @@ impl Radio {
                     Some(matched) => Some(matched),
                     None => self.landmark_only(seed, time),
                 };
-                match (
-                    checked,
-                    verification_budget(started.elapsed(), checked.is_some()),
-                ) {
+                let elapsed = started.elapsed();
+                self.record_verify_elapsed(elapsed);
+                match (checked, verification_budget(elapsed, checked.is_some())) {
                     (Some(matched), _) => main = Some(matched),
                     (None, _) => {
                         self.diag.confirm_failed += 1;
@@ -7378,6 +7564,8 @@ impl Radio {
                 None
             };
             let matched = witness_verdict(directed, witness);
+            let elapsed = started.elapsed();
+            self.record_verify_elapsed(elapsed);
             if let Some(matched) = matched {
                 // E08：这里只是提名确认，正式提交（analyze 的 lock 事件）才取消
                 // 首句探测队列；多视图/最终门拒绝时不能提前取消。
@@ -7385,7 +7573,7 @@ impl Radio {
                 self.diag.candidates.main_chosen += 1;
                 return finish(self, Heard::Found(Some(matched)));
             }
-            match verification_budget(started.elapsed(), matched.is_some()) {
+            match verification_budget(elapsed, matched.is_some()) {
                 Verification::Hold => return finish(self, Heard::Hold),
                 Verification::Use | Verification::Search => {}
             }
@@ -7413,7 +7601,9 @@ impl Radio {
                     None => self.landmark_only(seed, time),
                 },
             };
-            match verification_budget(started.elapsed(), directed.is_some()) {
+            let elapsed = started.elapsed();
+            self.record_verify_elapsed(elapsed);
+            match verification_budget(elapsed, directed.is_some()) {
                 Verification::Hold => return finish(self, Heard::Hold),
                 Verification::Use => {
                     // E08：正式锁定在 analyze 的 commit 处统一取消首句探测。
@@ -7538,11 +7728,28 @@ impl Radio {
             self.diag.candidates.continuation_missing += 1;
             return Ok(PartnerRefresh::Missing);
         }
+        if self.verify_budget_remaining().is_zero() {
+            // R06: main-lane verification already used the whole per-window
+            // elapsed budget; keep the confirmed lane and report the skip
+            // instead of running an unbudgeted second verification.
+            self.diag.candidates.continuation_missing += 1;
+            self.diag.candidates.continuation_budget_skipped += 1;
+            self.note_fix_trace(format!(
+                "r06 partner budget skipped track {} pos {:.3} spent_ms {}",
+                partner.track,
+                partner.position_at(time),
+                self.verify_spent.as_millis()
+            ));
+            return Ok(PartnerRefresh::Missing);
+        }
         self.pool_verify_attempts += 1;
         // P03: pass the original partner unchanged. `directed` computes the
         // current position from `observed_at`, while the original observation
         // time supplies the real evidence age for short-track spectral rescue.
-        let now = match self.directed_verdict(samples, time, partner, PoliceStandard::Candidate)? {
+        let started = std::time::Instant::now();
+        let verdict = self.directed_verdict(samples, time, partner, PoliceStandard::Candidate)?;
+        self.record_verify_elapsed(started.elapsed());
+        let now = match verdict {
             DirectedVerdict::Matched(now) => now,
             DirectedVerdict::Insufficient => {
                 // Q02: not enough usable evidence in this window (too little
@@ -7550,10 +7757,33 @@ impl Radio {
                 // lane and its previous observation so the caption does not
                 // flicker; a later full window can verify it again.
                 self.diag.candidates.continuation_missing += 1;
+                self.note_fix_trace(format!(
+                    "r01 partner keep insufficient track {} pos {:.3}",
+                    partner.track,
+                    partner.position_at(time)
+                ));
+                return Ok(PartnerRefresh::Missing);
+            }
+            DirectedVerdict::LowCorrelation => {
+                // R01: a full window with low correlation is not explicit
+                // counter-evidence. Keep the lane/caption and count it apart
+                // from both a real failure and missing PCM/budget.
+                self.diag.candidates.continuation_missing += 1;
+                self.diag.candidates.continuation_low_correlation += 1;
+                self.note_fix_trace(format!(
+                    "r01 partner keep low_corr track {} pos {:.3}",
+                    partner.track,
+                    partner.position_at(time)
+                ));
                 return Ok(PartnerRefresh::Missing);
             }
             DirectedVerdict::Contradicted => {
                 self.diag.candidates.continuation_failed += 1;
+                self.note_fix_trace(format!(
+                    "r01 partner clear contradicted track {} pos {:.3}",
+                    partner.track,
+                    partner.position_at(time)
+                ));
                 self.clear_partner();
                 return Ok(PartnerRefresh::Failed);
             }
@@ -7610,13 +7840,16 @@ impl Radio {
                 (first, second)
             };
             let query = police_waveform::filter(samples);
-            police_waveform::two_sources(
+            let started = std::time::Instant::now();
+            let joint = police_waveform::two_sources(
                 &query,
                 &references.0,
                 &references.1,
                 main.position_at(time),
                 now.position_at(time),
-            )
+            );
+            self.record_verify_elapsed(started.elapsed());
+            joint
         } else {
             true
         };
@@ -8497,6 +8730,7 @@ impl Radio {
         let fresh = self.library.config.fresh;
         let rate_matches = self.library.config.rate as usize == police_waveform::RATE;
         let mut contradicted = false;
+        let mut low_correlation = false;
         if rate_matches
             && self
                 .police
@@ -8527,16 +8761,22 @@ impl Radio {
                             )));
                         }
                         Some(tried) => {
-                            // Q02: only a full-overlap rejection is explicit
-                            // counter-evidence. Too little overlap or a short
-                            // reference without the required coverage is
-                            // insufficient evidence, so an active lane is kept
-                            // instead of flickering away on a partial window.
+                            // R01: a full-overlap rejection is only explicit
+                            // counter-evidence when the correlation floor was
+                            // passed but the decoy comparison failed. A low
+                            // correlation can come from music masking or a
+                            // degraded window, so it is insufficient evidence
+                            // and keeps the lane/caption; too little overlap or
+                            // short coverage are insufficient as before.
                             if tried.overlap + 1e-9 >= tried.minimum
                                 && tried.can_confirm
                                 && !tried.accepted
                             {
-                                contradicted = true;
+                                if tried.score < tried.correlation {
+                                    low_correlation = true;
+                                } else {
+                                    contradicted = true;
+                                }
                             }
                             police.diagnostics.confirm_failed += 1;
                             police.diagnostics.confirm_sample = Some(format!(
@@ -8563,6 +8803,8 @@ impl Radio {
         let verdict = || {
             if contradicted {
                 DirectedVerdict::Contradicted
+            } else if low_correlation {
+                DirectedVerdict::LowCorrelation
             } else {
                 DirectedVerdict::Insufficient
             }
@@ -9384,6 +9626,75 @@ impl Radio {
         false
     }
 
+    /// R03: one Rescue job runs up to three extraction stages. Earlier stages
+    /// may nominate candidates without clearing the main admission gate; later
+    /// stages must merge with them instead of replacing `alternates`,
+    /// `runner_up` and their evidence. `exported_candidate_votes` already keeps
+    /// the max votes per occurrence at the same time (Q05), so rebuilding from
+    /// it gives the cross-stage ranking without losing any stage's candidates.
+    fn absorb_rescue_stage(
+        &mut self,
+        time: f64,
+        before: &[(i64, f64, usize)],
+        stage_had_candidates: bool,
+    ) {
+        if self.exported_candidate_votes.is_empty() {
+            return;
+        }
+        // Any stage that runs after a stage with evidence is a cross-stage
+        // merge: the earlier candidates and their votes stay, even when this
+        // stage itself found nothing.
+        let merged = !before.is_empty();
+        let mut votes = self.exported_candidate_votes.clone();
+        votes.sort_by(|left, right| {
+            right
+                .2
+                .cmp(&left.2)
+                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| left.1.total_cmp(&right.1))
+        });
+        self.alternates = votes
+            .iter()
+            .take(CANDIDATE_ALTERNATES_LIMIT)
+            .map(|&(track, position, _)| Match {
+                track,
+                position,
+                observed_at: time,
+                waveform: false,
+                alternate: false,
+                continuation: false,
+            })
+            .collect();
+        let top = votes[0];
+        let top_group = variant_of(&self.library, top.0);
+        let runner = votes
+            .iter()
+            .skip(1)
+            .find(|&&(track, _, _)| variant_of(&self.library, track) != top_group)
+            .copied();
+        self.runner_up = runner.map(|(track, position, _)| Match {
+            track,
+            position,
+            observed_at: time,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        });
+        self.last_votes = top.2;
+        self.last_runner_up_votes = runner.map_or(0, |(_, _, count)| count);
+        if merged {
+            self.diag.candidates.rescue_stage_merged += 1;
+            self.note_fix_trace(format!(
+                "r03 rescue merge cands {} top {} votes {} runner_votes {} stage_cands {}",
+                self.exported_candidate_votes.len(),
+                top.0,
+                top.2,
+                self.last_runner_up_votes,
+                stage_had_candidates
+            ));
+        }
+    }
+
     fn discover_rescue(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
         let config = self.library.config.clone();
         let waveform = OnceCell::new();
@@ -9438,6 +9749,7 @@ impl Radio {
             }
             let speech = police_waveform::bandpass(samples);
             let voice_only = can_confirm;
+            let before_votes = self.exported_candidate_votes.clone();
             let found = match self.probe_pass(
                 &speech,
                 samples,
@@ -9462,6 +9774,8 @@ impl Radio {
                     return Err(error);
                 }
             };
+            let stage_had_candidates = !self.alternates.is_empty();
+            self.absorb_rescue_stage(time, &before_votes, stage_had_candidates);
             let expired = self.budget_exceeded();
             if expired {
                 self.budget_limited = true;
@@ -9505,6 +9819,7 @@ impl Radio {
         self.budget_deadline = extra_cap;
         if !self.trim {
             let extra = [HOP / 4, HOP * 3 / 4];
+            let before_votes = self.exported_candidate_votes.clone();
             let found = match self.probe_pass(
                 samples,
                 samples,
@@ -9529,6 +9844,8 @@ impl Radio {
                     return Err(error);
                 }
             };
+            let stage_had_candidates = !self.alternates.is_empty();
+            self.absorb_rescue_stage(time, &before_votes, stage_had_candidates);
             let expired = self.budget_exceeded();
             if expired {
                 self.budget_limited = true;
@@ -9570,6 +9887,7 @@ impl Radio {
             return Ok(None);
         }
         self.budget_deadline = high_density_cap;
+        let before_votes = self.exported_candidate_votes.clone();
         let rescue = match self.probe_pass(
             samples,
             samples,
@@ -9594,6 +9912,8 @@ impl Radio {
                 return Err(error);
             }
         };
+        let stage_had_candidates = !self.alternates.is_empty();
+        self.absorb_rescue_stage(time, &before_votes, stage_had_candidates);
         let expired = self.budget_exceeded();
         if expired {
             self.budget_limited = true;
@@ -9901,6 +10221,27 @@ impl Radio {
         hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
         counts: &HashMap<u32, usize>,
     ) {
+        // R04: candidate evidence belongs to one analysis window. The
+        // synchronous search path has no worker `begin_job` between windows,
+        // so a later window must start its own vote set instead of merging
+        // with (or reviving) the previous window's candidates. Multiple
+        // Rescue stages/views at the same audio time still merge (Q05).
+        if self.exported_candidate_votes_at != Some(time) {
+            let prior = self.exported_candidate_votes.len();
+            let had_window = self.exported_candidate_votes_at.is_some();
+            self.exported_candidate_votes.clear();
+            self.exported_candidate_votes_at = Some(time);
+            if had_window && prior > 0 {
+                self.diag.candidates.export_window_resets += 1;
+                self.diag.candidates.trace = Some(format!(
+                    "r04 export reset window {:.3} prior_votes {}",
+                    time, prior
+                ));
+            }
+        }
+        if self.exported.as_ref().is_some_and(|feed| feed.time != time) {
+            self.exported = None;
+        }
         let props = self.police_proposals(candidates, hits);
         if !props.is_empty() {
             let new_counts = self.police_counts(counts, hits, candidates);
@@ -11528,6 +11869,39 @@ impl Radio {
         self.library.config.coast.max(MUSIC_MATCH_COAST)
     }
 
+    /// R05: before the quiet-edge reset, materialize the currently confirmed
+    /// police cue into `shown` when the display tick has not filled it yet.
+    /// The snapshot then survives the acoustic reset and is returned by
+    /// `caption()` until its own cue end (same keepConfirmedText lifecycle as
+    /// Radio/Npc).
+    fn hold_confirmed_caption(&mut self, time: f64) {
+        if self.channel != Channel::Police || self.shown.is_some() {
+            return;
+        }
+        let Some(locked) = self.locked else {
+            return;
+        };
+        let Some(data) = self.cached.as_ref() else {
+            return;
+        };
+        let cues = Arc::clone(&data.cues);
+        let podcast = data.podcast;
+        let Some(track) = self.library.tracks.get(&locked.track) else {
+            return;
+        };
+        let audio_id = track.id.clone();
+        let position = caption_position(locked.position_at(time), self.last_caption_position);
+        self.last_caption_position = Some(position);
+        if let Some(cue) = speech_cue(&cues, position, position, 0.95) {
+            self.shown = Some(Caption {
+                audio_id,
+                cue: cue.clone(),
+                podcast,
+                predicted: false,
+            });
+        }
+    }
+
     /// 只重置本频道的声学状态。静音边沿/保持超时走这里：不清全局共享特征
     /// 缓存（内容寻址，跨频道复用），也不动警情事实。
     fn reset(&mut self, reason: ResetReason) {
@@ -11561,24 +11935,34 @@ impl Radio {
         if let Some(worker) = &self.residual {
             worker.mailbox.reset(self.residual_epoch);
         }
+        // R05: a quiet-edge reset invalidates acoustic/search state but keeps
+        // the already confirmed police caption and second lane so their own
+        // cue/lane lifetime decides when they leave the screen.
+        let keep_confirmed = reason == ResetReason::Quiet && self.channel == Channel::Police;
         self.pending = None;
-        self.locked = None;
+        if !keep_confirmed {
+            self.locked = None;
+        }
         // 新的音频段：上一段的流式提名与证据身份不能带进来。
         self.session_hits.clear();
         self.window_stream_hits.clear();
         self.window_stream_alternates.clear();
         self.session_evidence.clear();
-        self.last_music_position = None;
-        self.last_caption_position = None;
-        self.shown = None;
+        if !keep_confirmed {
+            self.last_music_position = None;
+            self.last_caption_position = None;
+            self.shown = None;
+        }
         self.continuing = false;
         // 不在这里清 `quiet_since`/`quiet_latched`：静音重置由边沿状态机管，
         // 连续静音拍必须看到同一个 latch 才能保持「最多一次」。
         self.bridge = None;
         self.conversation.reset();
-        self.partner = None;
-        self.partner_view = None;
-        self.partner_cached = None;
+        if !keep_confirmed {
+            self.partner = None;
+            self.partner_view = None;
+            self.partner_cached = None;
+        }
         self.lane_proposals.clear();
         self.media_gate.reset();
         self.media_pairs.clear();
@@ -12127,11 +12511,11 @@ mod tests {
     fn a_late_verification_does_not_confirm_or_count_as_a_miss() {
         use std::time::Duration;
         assert!(matches!(
-            verification_budget(Duration::from_millis(200), true),
+            verification_budget(VERIFICATION_BUDGET, true),
             Verification::Use
         ));
         assert!(matches!(
-            verification_budget(Duration::from_millis(201), true),
+            verification_budget(VERIFICATION_BUDGET + Duration::from_millis(1), true),
             Verification::Hold
         ));
         assert!(matches!(
@@ -15278,29 +15662,33 @@ mod police_candidates {
         let _ = std::fs::remove_dir_all(&dir);
         crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 3.0).expect("fixture");
         let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        // R02: 只有同一声学组的第二路才需要联合拟合。把这两条录音放进同一组，
+        // 提案才是「取不到波形参考就过不了门」的那一类。
+        radio.library.inject_variant_groups(&[&[0, 1]]);
         let samples = vec![0.01f32; 1600];
-        let lane = |track: i64| Match {
+        let lane = |track: i64, position: f64| Match {
             track,
-            position: 0.0,
+            position,
             observed_at: 10.0,
             waveform: true,
             alternate: false,
             continuation: false,
         };
+        // 第二路落在另一个位置：是另一个发生实例，不是主路的重复。
         radio
-            .check_partner_confirmed(&samples, lane(0), lane(1), false)
+            .check_partner_confirmed(&samples, lane(0, 0.0), lane(1, 1.0), false)
             .expect("stages");
         assert!(radio.partner.is_none(), "提议要等主路确认");
         assert!(radio.partner_cached.is_none());
         assert!(!radio.lane_proposals.is_empty());
         // 同一窗里再提一个：第一个胜出。
         radio
-            .check_partner_confirmed(&samples, lane(0), lane(1), true)
+            .check_partner_confirmed(&samples, lane(0, 0.0), lane(1, 1.0), true)
             .expect("ignored");
         let staged = radio.lane_proposals.first().expect("still staged");
         assert!(!staged.residual, "后来的提名不该覆盖第一个");
         // 主路这一窗确认落位：没有波形库时联合拟合过不了，提议丢掉，车道不变。
-        radio.commit_lane(10.0, lane(0)).expect("commits");
+        radio.commit_lane(10.0, lane(0, 0.0)).expect("commits");
         assert!(radio.partner.is_none());
         assert!(radio.lane_proposals.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -17672,6 +18060,10 @@ mod v5_radio_tests {
     #[test]
     fn a_second_lane_proposal_that_fails_the_commit_is_counted_as_rejected() {
         let (dir, mut radio) = seeded("v5-lane-commit", Channel::Police);
+        // R02: only a same-group partner needs the joint fit, so the proposal
+        // is put in the main lane's acoustic group: the missing waveform
+        // reference is still a real rejection reason here.
+        radio.library.inject_variant_groups(&[&[0, 1]]);
         let main = lane_candidate(0, 0.0, 10.0);
         radio.pool_push(CandidateSource::Fast, lane_candidate(1, 0.0, 11.0));
         let samples = vec![0.01f32; 1600];
@@ -18117,6 +18509,10 @@ mod v5_radio_tests {
     #[test]
     fn m06_commit_failure_tries_bounded_backup_proposals() {
         let (dir, mut radio) = seeded("m06-backup", Channel::Police);
+        // R02: a different-group partner commits without references, so the
+        // commit failure these backups depend on needs the same-group joint
+        // fit (and its missing references).
+        radio.library.inject_variant_groups(&[&[0, 1, 2, 3]]);
         radio.pool_window = WindowKey::new(0, 1, 9.0, 10.0, 11025, 0);
         radio.view_probe = 0;
         let main = lane_candidate(0, 0.0, 10.0);
@@ -19161,8 +19557,10 @@ mod v5_radio_tests {
         assert_eq!(radio.diag.candidates.continuation_ended, 1);
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Genuine acoustic failure clears the lane and counts failed.
-        let (dir, mut radio) = seeded("p02-failure", Channel::Police);
+        // R01: a full window without the line (silence) is low correlation,
+        // not explicit counter-evidence. The lane survives and the failure
+        // counter stays clean.
+        let (dir, mut radio) = seeded("p02-silence", Channel::Police);
         radio.discovery = None;
         radio.residual = None;
         radio.library.inject_variant_groups(&[]);
@@ -19183,9 +19581,13 @@ mod v5_radio_tests {
                 12.25,
                 Some(main),
             )
-            .expect("failed acoustic check is handled");
-        assert!(radio.partner.is_none());
-        assert_eq!(radio.diag.candidates.continuation_failed, 1);
+            .expect("silent window is handled");
+        assert!(
+            radio.partner.is_some(),
+            "R01: a full window with low correlation is not counter-evidence"
+        );
+        assert_eq!(radio.diag.candidates.continuation_low_correlation, 1);
+        assert_eq!(radio.diag.candidates.continuation_failed, 0);
         assert_eq!(radio.diag.candidates.continuation_verified, 0);
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -19682,7 +20084,8 @@ mod v5_radio_tests {
         assert_eq!(radio.diag.candidates.continuation_verified, 1);
         assert_eq!(radio.diag.candidates.continuation_missing, 1);
         assert_eq!(radio.diag.candidates.continuation_failed, 0);
-        // Full-overlap zero signal is explicit contradiction and clears.
+        // R01: a full window of silence is low correlation, not an explicit
+        // contradiction: the lane and its caption stay on screen.
         // Reset the per-window shared pool budget as `analyze` does each tick.
         radio.pool_verify_attempts = 0;
         let wrong = vec![0.0f32; 2 * rate];
@@ -19693,10 +20096,15 @@ mod v5_radio_tests {
                 12.75,
                 Some(main),
             )
-            .expect("contradiction handled");
-        assert!(radio.partner.is_none());
-        assert_eq!(radio.diag.candidates.continuation_failed, 1);
-        assert!(radio.partner_caption(12.75, 0.0).is_none());
+            .expect("silent window is handled");
+        let partner = radio.partner.expect("R01: silence keeps the second lane");
+        assert_eq!(partner.track, 1);
+        assert_eq!(radio.diag.candidates.continuation_low_correlation, 1);
+        assert_eq!(radio.diag.candidates.continuation_failed, 0);
+        assert!(
+            radio.partner_caption(12.75, 0.0).is_some(),
+            "R01: the second-lane caption stays on screen"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -20537,6 +20945,445 @@ mod j_delivery_tests {
         for stage in RescueStage::ALL {
             assert_eq!(radio.diag.rescue_stages[stage.index()].not_run, 1);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod r_fix_tests {
+    use super::*;
+
+    fn seeded(tag: &str, channel: Channel) -> (std::path::PathBuf, Radio) {
+        let dir = std::env::temp_dir().join(format!("hearclear-r-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, channel, 2, 3.0).expect("fixture");
+        let radio = Radio::open_channel(&dir, "zh-Hans", channel).expect("opens");
+        (dir, radio)
+    }
+
+    /// Deterministic noise: a repeatable "recording" that has no structure
+    /// for the decoy comparison to latch onto.
+    fn synthetic_reference(seed: u64, len: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((state >> 33) as f64 / (1u64 << 31) as f64) - 0.5) as f32 * 0.8
+            })
+            .collect()
+    }
+
+    fn lane_match(track: i64, position: f64, observed_at: f64) -> Match {
+        Match {
+            track,
+            position,
+            observed_at,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        }
+    }
+
+    /// A steady tone: its own circular shifts correlate just as well as the
+    /// reference itself, so it fails the decoy comparison instead of the
+    /// correlation floor. That is the one production path that really
+    /// contradicts a confirmed second lane.
+    fn tone_signal(freq: f64, len: usize, rate: usize) -> Vec<f32> {
+        (0..len)
+            .map(|index| {
+                let t = index as f64 / rate as f64;
+                (0.6 * (std::f64::consts::TAU * freq * t).sin()) as f32
+            })
+            .collect()
+    }
+
+    /// R02: a second lane confirmed by the spectral rule alone (the bank has
+    /// no waveform reference for it) commits on its first try. The old code
+    /// looked both references up unconditionally and rejected the proposal as
+    /// `no_reference` even though no joint fit was required.
+    #[test]
+    fn r02_spectral_only_second_lane_commits_on_the_first_try() {
+        let dir = std::env::temp_dir().join(format!("hearclear-r02-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 1.5, 44_100);
+        crate::builder::build_resource(&dir, Channel::Police, &config, &recordings)
+            .expect("resource");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = radio.library.config.rate as usize;
+        let mut spectral_rows = Vec::new();
+        let mut track_ids = Vec::new();
+        for recording in &recordings {
+            let track = radio
+                .library
+                .tracks
+                .iter()
+                .find(|(_, entry)| entry.id == recording.audio_id)
+                .map(|(&id, _)| id)
+                .expect("synthetic track in library");
+            let pcm = crate::fingerprint::resample(&recording.samples, recording.rate, rate as u32);
+            let spectrum = Arc::new(
+                crate::spectral::decode(&crate::spectral::encode(&pcm).expect("encode"))
+                    .expect("decode"),
+            );
+            spectral_rows.push((track, spectrum));
+            track_ids.push(track);
+        }
+        {
+            let police = radio.police.as_mut().expect("police");
+            // No waveform reference at all: only the spectral templates exist.
+            police.bank = Some(Bank::with_cached(Vec::new()));
+            police.spectral = Some(crate::spectral::Bank::with_cached(spectral_rows));
+        }
+        // The second line sits at the tail of a two-second window.
+        let window_len = 2 * rate;
+        let partner_pcm =
+            crate::fingerprint::resample(&recordings[1].samples, recordings[1].rate, rate as u32);
+        let mut window = vec![0.0f32; window_len];
+        window[window_len - partner_pcm.len()..].copy_from_slice(&partner_pcm);
+        let time = 10.0;
+        let main = lane_match(track_ids[0], 1.5, time);
+        radio.locked = Some(main);
+        assert!(radio.pool_push(CandidateSource::Fast, lane_match(track_ids[1], 1.5, time)));
+        radio
+            .adjudicate_second_lane(&window, time, main)
+            .expect("adjudicates");
+        assert_eq!(
+            radio.lane_proposals.len(),
+            1,
+            "the spectral-only candidate passed its own acoustic gate"
+        );
+        radio.commit_lane(time, main).expect("commits");
+        let partner = radio
+            .partner
+            .expect("R02: the spectral-only second lane commits on the first try");
+        assert_eq!(partner.track, track_ids[1]);
+        assert_eq!(radio.diag.candidates.second_published, 1);
+        assert_eq!(radio.diag.candidates.second_spectral_commit, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R03: a later Rescue stage keeps the candidates and the evidence of the
+    /// earlier stages instead of replacing them.
+    #[test]
+    fn r03_rescue_stages_keep_candidates_and_evidence() {
+        let (dir, mut radio) = seeded("r03-rescue", Channel::Police);
+        let hits: std::collections::HashMap<(i64, i64), Vec<(u32, i32)>> =
+            std::collections::HashMap::new();
+        let counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        // Stage one nominates track 1 with five votes.
+        radio.export_window_feed(10.0, 11025, &[(5, 1, 0, 1.0)], &hits, &counts);
+        radio.absorb_rescue_stage(10.0, &[], true);
+        assert_eq!(radio.alternates.len(), 1);
+        assert_eq!(radio.last_votes, 5);
+        // Stage two nominates track 2 with two votes: the earlier candidate and
+        // its evidence stay, and the runner-up is the other recording.
+        radio.export_window_feed(10.0, 11025, &[(2, 2, 0, 1.0)], &hits, &counts);
+        radio.absorb_rescue_stage(10.0, &[(1, 1.0, 5)], true);
+        assert_eq!(
+            radio.diag.candidates.rescue_stage_merged, 1,
+            "the second stage merged with the first one"
+        );
+        assert_eq!(radio.alternates.len(), 2, "both candidates are kept");
+        assert_eq!(radio.last_votes, 5);
+        assert_eq!(radio.last_runner_up_votes, 2);
+        assert_eq!(radio.runner_up.map(|runner| runner.track), Some(2));
+        let trace = radio.diag.candidates.trace.as_deref().unwrap_or_default();
+        assert!(trace.contains("r03"), "{trace}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R04: candidate evidence belongs to one analysis window. A new window
+    /// starts a new vote set instead of accumulating the previous one.
+    #[test]
+    fn r04_candidate_votes_do_not_accumulate_across_windows() {
+        let (dir, mut radio) = seeded("r04-window", Channel::Police);
+        let hits: std::collections::HashMap<(i64, i64), Vec<(u32, i32)>> =
+            std::collections::HashMap::new();
+        let counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        radio.export_window_feed(10.0, 11025, &[(5, 1, 0, 1.0)], &hits, &counts);
+        assert_eq!(radio.exported_candidate_votes, vec![(1, 1.0, 5)]);
+        // A later window must not revive the previous window's candidate.
+        radio.export_window_feed(11.0, 11025, &[(2, 2, 0, 1.0)], &hits, &counts);
+        assert_eq!(
+            radio.exported_candidate_votes,
+            vec![(2, 1.0, 2)],
+            "the new window starts its own vote set"
+        );
+        assert_eq!(radio.diag.candidates.export_window_resets, 1);
+        let trace = radio.diag.candidates.trace.as_deref().unwrap_or_default();
+        assert!(trace.contains("r04"), "{trace}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R05: a brief silence keeps the confirmed police caption and the second
+    /// lane. The quiet reset still happens once, but it no longer erases the
+    /// confirmed caption lifecycle.
+    #[test]
+    fn r05_quiet_keeps_the_confirmed_caption_and_second_lane() {
+        let (dir, mut radio) = seeded("r05-quiet", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main_raw = synthetic_reference(0x5205_0001, rate * 3);
+        let main_ref = police_waveform::filter(&main_raw);
+        let side_raw = synthetic_reference(0x5205_0002, rate * 3);
+        let side_ref = police_waveform::filter(&side_raw);
+        radio.police.as_mut().expect("police").bank =
+            Some(Bank::with_cached(vec![(0, main_ref), (1, side_ref)]));
+        let first_time = 12.0;
+        let main = lane_match(0, 2.0, first_time);
+        radio.locked = Some(main);
+        let main_cues: Arc<[Cue]> = radio.library.cues(0).expect("cues").into();
+        radio.cached = Some(Playable {
+            track: 0,
+            cues: main_cues,
+            song: None,
+            podcast: false,
+        });
+        radio.session_hits = vec![SessionHit {
+            view: ViewId(1),
+            votes: 20,
+            track: 1,
+            position: 2.0,
+            latest_end: 12,
+            fresh_ends: 3,
+            age: 0.0,
+            support_span: 1.0,
+        }];
+        let window_len = 2 * rate;
+        radio
+            .analyze(
+                &[&main_raw[..window_len], &side_raw[..window_len]],
+                rate as u32,
+                first_time,
+            )
+            .expect("dual lane establishes");
+        assert_eq!(radio.partner.map(|partner| partner.track), Some(1));
+        let main_id = radio.library.tracks[&0].id.clone();
+        let partner_id = radio.library.tracks[&1].id.clone();
+        // A short silence: both confirmed captions stay on screen.
+        let quiet_time = 12.25;
+        let quiet = vec![0.0f32; window_len];
+        radio
+            .analyze(
+                &[quiet.as_slice(), quiet.as_slice()],
+                rate as u32,
+                quiet_time,
+            )
+            .expect("quiet window runs");
+        assert_eq!(
+            radio.reset_counts.quiet, 1,
+            "the quiet edge still resets once"
+        );
+        assert_eq!(radio.diag.candidates.quiet_captions_kept, 1);
+        let caption = radio
+            .caption(quiet_time, 0.0)
+            .expect("R05: the confirmed caption survives the silence");
+        assert_eq!(caption.audio_id, main_id);
+        let (partner_caption, _) = radio
+            .partner_caption(quiet_time, 0.0)
+            .expect("R05: the second-lane caption survives the silence");
+        assert_eq!(partner_caption.audio_id, partner_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R06: the main lane and the second-lane continuation share one actual
+    /// verification budget per window. When the main lane already used it,
+    /// the continuation is skipped instead of running an unbudgeted check, and
+    /// the lane and its caption stay.
+    #[test]
+    fn r06_shared_verification_budget_skips_the_second_lane() {
+        let (dir, mut radio) = seeded("r06-budget", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main_raw = synthetic_reference(0x5206_0001, rate * 3);
+        let main_ref = police_waveform::filter(&main_raw);
+        let side_raw = synthetic_reference(0x5206_0002, rate * 3);
+        let side_ref = police_waveform::filter(&side_raw);
+        radio.police.as_mut().expect("police").bank =
+            Some(Bank::with_cached(vec![(0, main_ref), (1, side_ref)]));
+        let first_time = 12.0;
+        let main = lane_match(0, 2.0, first_time);
+        radio.locked = Some(main);
+        radio.session_hits = vec![SessionHit {
+            view: ViewId(1),
+            votes: 20,
+            track: 1,
+            position: 2.0,
+            latest_end: 12,
+            fresh_ends: 3,
+            age: 0.0,
+            support_span: 1.0,
+        }];
+        let window_len = 2 * rate;
+        radio
+            .analyze(
+                &[&main_raw[..window_len], &side_raw[..window_len]],
+                rate as u32,
+                first_time,
+            )
+            .expect("dual lane establishes");
+        assert_eq!(radio.partner.map(|partner| partner.track), Some(1));
+        // The main lane used the whole window budget: the second lane must not
+        // start another verification.
+        let busy_time = 12.25;
+        let start = ((busy_time - first_time) * rate as f64).round() as usize;
+        radio.simulate_verify_spent = Some(WINDOW_VERIFICATION_BUDGET);
+        radio
+            .analyze(
+                &[
+                    &main_raw[start..start + window_len],
+                    &side_raw[start..start + window_len],
+                ],
+                rate as u32,
+                busy_time,
+            )
+            .expect("busy window runs");
+        assert_eq!(radio.diag.candidates.continuation_budget_skipped, 1);
+        assert_eq!(radio.diag.candidates.continuation_missing, 1);
+        assert_eq!(radio.diag.candidates.continuation_failed, 0);
+        let partner = radio
+            .partner
+            .expect("R06: the skipped continuation keeps the second lane");
+        assert_eq!(partner.track, 1);
+        let trace = radio.diag.candidates.trace.as_deref().unwrap_or_default();
+        assert!(trace.contains("r06"), "{trace}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R07: strong music masking is not counter-evidence. The second lane and
+    /// its caption stay, and a clean window recovers the lane.
+    #[test]
+    fn r07_strong_music_masking_keeps_the_second_lane_and_recovers() {
+        let (dir, mut radio) = seeded("r07-masking", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main_raw = synthetic_reference(0x5207_0001, rate * 3);
+        let main_ref = police_waveform::filter(&main_raw);
+        let side_raw = synthetic_reference(0x5207_0002, rate * 3);
+        let side_ref = police_waveform::filter(&side_raw);
+        radio.police.as_mut().expect("police").bank =
+            Some(Bank::with_cached(vec![(0, main_ref), (1, side_ref)]));
+        let first_time = 12.0;
+        let main = lane_match(0, 2.0, first_time);
+        radio.locked = Some(main);
+        radio.session_hits = vec![SessionHit {
+            view: ViewId(1),
+            votes: 20,
+            track: 1,
+            position: 2.0,
+            latest_end: 12,
+            fresh_ends: 3,
+            age: 0.0,
+            support_span: 1.0,
+        }];
+        let window_len = 2 * rate;
+        radio
+            .analyze(
+                &[&main_raw[..window_len], &side_raw[..window_len]],
+                rate as u32,
+                first_time,
+            )
+            .expect("dual lane establishes");
+        assert_eq!(radio.partner.map(|partner| partner.track), Some(1));
+        let partner_id = radio.library.tracks[&1].id.clone();
+        // Loud music drowns the second view: the window cannot be verified.
+        let masked_time = 12.25;
+        let start = ((masked_time - first_time) * rate as f64).round() as usize;
+        let main_window = &main_raw[start..start + window_len];
+        let music = synthetic_reference(0x5207_00aa, window_len);
+        let mut side_window: Vec<f32> = side_raw[start..start + window_len].to_vec();
+        for (sample, bed) in side_window.iter_mut().zip(&music) {
+            *sample += 3.0 * bed;
+        }
+        radio
+            .analyze(
+                &[main_window, side_window.as_slice()],
+                rate as u32,
+                masked_time,
+            )
+            .expect("masked window runs");
+        let partner = radio.partner.expect("R07: masking keeps the second lane");
+        assert_eq!(partner.track, 1);
+        assert_eq!(radio.diag.candidates.continuation_low_correlation, 1);
+        assert_eq!(radio.diag.candidates.continuation_missing, 1);
+        assert_eq!(radio.diag.candidates.continuation_failed, 0);
+        assert_eq!(
+            radio.diag.candidates.continuation_verified, 0,
+            "the masked window verifies nothing"
+        );
+        let (caption, _) = radio
+            .partner_caption(masked_time, 0.0)
+            .expect("R07: the second-lane caption stays on screen");
+        assert_eq!(caption.audio_id, partner_id);
+        // A clean window recovers the lane.
+        let recovery_time = 12.5;
+        let recovery_start = ((recovery_time - first_time) * rate as f64).round() as usize;
+        radio
+            .analyze(
+                &[
+                    &main_raw[recovery_start..recovery_start + window_len],
+                    &side_raw[recovery_start..recovery_start + window_len],
+                ],
+                rate as u32,
+                recovery_time,
+            )
+            .expect("recovery window runs");
+        let partner = radio.partner.expect("R07: the lane recovers");
+        assert!((partner.observed_at - recovery_time).abs() < 1e-9);
+        assert_eq!(
+            radio.diag.candidates.continuation_verified, 1,
+            "the clean window verifies the lane again"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R07: a real contradiction still clears the second lane. The window
+    /// matches the reference, but the reference's own decoy positions explain
+    /// it better, so the lane's evidence is broken.
+    #[test]
+    fn r07_contradiction_clears_the_second_lane() {
+        let (dir, mut radio) = seeded("r07-contradiction", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main_raw = synthetic_reference(0x5207_0101, rate * 3);
+        let main_ref = police_waveform::filter(&main_raw);
+        let tone = tone_signal(1000.0, rate * 3, rate);
+        let tone_ref = police_waveform::filter(&tone);
+        radio.police.as_mut().expect("police").bank =
+            Some(Bank::with_cached(vec![(0, main_ref), (1, tone_ref)]));
+        let main = lane_match(0, 2.0, 12.0);
+        radio.locked = Some(main);
+        assert!(radio.note_lane_in_view(lane_match(1, 2.0, 12.0), 12.0, ViewId(1)));
+        radio
+            .continue_partner_lane(
+                &[&main_raw[..2 * rate], &tone[..2 * rate]],
+                rate as u32,
+                12.25,
+                Some(main),
+            )
+            .expect("contradiction handled");
+        assert!(
+            radio.partner.is_none(),
+            "R07: a contradiction clears the second lane"
+        );
+        assert_eq!(radio.diag.candidates.continuation_failed, 1);
+        assert_eq!(radio.diag.candidates.continuation_low_correlation, 0);
+        let trace = radio.diag.candidates.trace.as_deref().unwrap_or_default();
+        assert!(trace.contains("r01"), "{trace}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
