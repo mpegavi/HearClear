@@ -351,18 +351,56 @@ fn subtract_mean(frames: &mut Vec<[f64; BINS + 1]>, pole: f64) {
 
 fn temporal_median(frames: &mut [[f64; BINS + 1]], size: usize) {
     let half = size / 2;
-    let source = frames.to_vec();
     let count = frames.len();
-    let mut window = Vec::with_capacity(size);
-    for (time, frame) in frames.iter_mut().enumerate() {
-        for bin in 0..BINS {
-            window.clear();
-            for other in time.saturating_sub(half)..(time + half + 1).min(count) {
-                window.push(source[other][bin]);
-            }
-            window.sort_by(f64::total_cmp);
-            frame[bin] -= 0.65 * window[window.len() / 2];
+    if count == 0 {
+        return;
+    }
+    let source = frames.to_vec();
+    // 滑动中值：每个 bin 一条有序数组，值进来二分插入、值出去二分删除。
+    // 原实现对每个 (帧, bin) 都重新收集 21 个值再整体排序——一次窗口要排
+    // 26,112 次，是救援查询里最大的一笔开销（实测 6.07 ms / 8.5 ms）。
+    // 这里维护的是同一个多重集，中值仍是同一个有序数组的同一个下标，
+    // 所以结果与原实现**逐位相同**，只是不再反复排序。
+    let mut sorted: Vec<f64> = Vec::with_capacity(size + 1);
+    for bin in 0..BINS {
+        sorted.clear();
+        // t = 0 的窗口是 [0, min(count - 1, half)]。
+        for other in 0..(half + 1).min(count) {
+            insert_sorted(&mut sorted, source[other][bin]);
         }
+        for time in 0..count {
+            if time > 0 {
+                // 左边界右移一帧时，最老的那一个值离开窗口。
+                if time - 1 >= half {
+                    remove_sorted(&mut sorted, source[time - 1 - half][bin]);
+                }
+                // 右边界走到末尾之后窗口不再增长。
+                if time + half < count {
+                    insert_sorted(&mut sorted, source[time + half][bin]);
+                }
+            }
+            let median = sorted[sorted.len() / 2];
+            frames[time][bin] -= 0.65 * median;
+        }
+    }
+}
+
+/// 按 `f64::total_cmp` 的全序把一个值插进有序数组。
+///
+/// 全序和 `sort_by(f64::total_cmp)` 一致，`-0.0` 与 `0.0`、NaN 的位置都不会变。
+fn insert_sorted(values: &mut Vec<f64>, value: f64) {
+    let at = values
+        .binary_search_by(|probe| probe.total_cmp(&value))
+        .unwrap_or_else(|at| at);
+    values.insert(at, value);
+}
+
+/// 从有序数组里删掉一个值。
+///
+/// 按多重集语义处理：删掉任意一个相等的元素，剩下的多重集都一样，中值也不会变。
+fn remove_sorted(values: &mut Vec<f64>, value: f64) {
+    if let Ok(at) = values.binary_search_by(|probe| probe.total_cmp(&value)) {
+        values.remove(at);
     }
 }
 
@@ -816,6 +854,59 @@ mod tests {
         let extracted = TargetExtractor::new(Extraction::Raw).hashes(&samples, 20.0);
         assert_eq!(plain, extracted);
         assert!(!plain.is_empty());
+    }
+
+    /// 滑动中值的新实现必须与「每个 (帧, bin) 重新收集再排序」的老实现
+    /// 逐位相同：查询侧的哈希因此一个字节都不会变。
+    #[test]
+    fn the_sliding_median_is_bit_identical_to_the_sorting_median() {
+        // 老实现：每次重新收集窗口内的值并整体排序，取中位数。
+        fn sorting_median(frames: &mut [[f64; BINS + 1]], size: usize) {
+            let half = size / 2;
+            let source = frames.to_vec();
+            let count = frames.len();
+            let mut window = Vec::with_capacity(size);
+            for (time, frame) in frames.iter_mut().enumerate() {
+                for bin in 0..BINS {
+                    window.clear();
+                    for other in time.saturating_sub(half)..(time + half + 1).min(count) {
+                        window.push(source[other][bin]);
+                    }
+                    window.sort_by(f64::total_cmp);
+                    frame[bin] -= 0.65 * window[window.len() / 2];
+                }
+            }
+        }
+
+        // 覆盖三种长度：比窗口长、刚好等于窗口、比窗口短（窗口两端会被截断）。
+        for count in [37usize, 21, 9] {
+            // 故意造重复值和负零，逼中值落在「相等元素」的中间那条缝上。
+            let mut frames: Vec<[f64; BINS + 1]> = (0..count)
+                .map(|frame| {
+                    std::array::from_fn(|bin| {
+                        let raw = ((frame * 7 + bin * 13) % 11) as f64 * 0.25 - 1.0;
+                        if raw == 0.0 {
+                            -0.0
+                        } else {
+                            raw
+                        }
+                    })
+                })
+                .collect();
+            let mut expected = frames.clone();
+            sorting_median(&mut expected, 21);
+            temporal_median(&mut frames, 21);
+            assert_eq!(frames.len(), expected.len());
+            for (time, (actual, want)) in frames.iter().zip(expected.iter()).enumerate() {
+                for bin in 0..BINS {
+                    assert_eq!(
+                        actual[bin].to_bits(),
+                        want[bin].to_bits(),
+                        "count {count} frame {time} bin {bin}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
