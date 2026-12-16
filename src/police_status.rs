@@ -1780,6 +1780,32 @@ fn strip_place_lead(place: &str) -> String {
     text.to_string()
 }
 
+/// 地点名末尾的句末标点去掉。
+///
+/// 中文库里的地点常写成整句：「在汤普森大街上的蟹蟹妈妈！」。地点在卡上
+/// 是名词短语（后面还要接「（监控）」这类来源），带着句号会变成
+/// 「最后已知位置：…蟹蟹妈妈！（监控）」，标点卡在词中间。
+fn strip_place_tail(place: &str) -> String {
+    place
+        .trim()
+        .trim_end_matches(&['！', '!', '。', '.'][..])
+        .trim_end()
+        .to_string()
+}
+
+/// 方向统一成中文说法。
+///
+/// 库里既有「北」也有「向北」，直接显示会出现「最后通报北」这种半截话。
+pub(crate) fn normalize_direction(direction: &str) -> String {
+    match direction.trim() {
+        "北" => "向北".to_owned(),
+        "南" => "向南".to_owned(),
+        "东" => "向东".to_owned(),
+        "西" => "向西".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// One place written two ways, as a key for comparing two aliases.
 ///
 /// A grammar slot can be read as `Windward Islands` in one alias and
@@ -4472,21 +4498,24 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
         "location" => {
             let place = value("place")
                 .or_else(|| value("placeLabelEn"))
-                .map(strip_place_lead)
+                .map(|text| strip_place_tail(&strip_place_lead(text)))
                 .filter(|text| !text.trim().is_empty());
             // 方案 V2 §3.3：只报方向、没有地点时也照样显示（独立成行）。
             let Some(place) = place else {
                 let direction = value("direction")
                     .or_else(|| value("heading"))
-                    .map(str::to_string)
+                    .map(normalize_direction)
                     .filter(|text| !text.trim().is_empty())?;
                 return Some(format!("通报方向：{direction}"));
             };
             let place = place.as_str();
-            let direction = value("direction").filter(|direction| *direction != place);
-            let heading =
-                value("heading").filter(|heading| *heading != place && Some(*heading) != direction);
-            let location = [Some(place), direction, heading]
+            let direction = value("direction")
+                .filter(|direction| *direction != place)
+                .map(normalize_direction);
+            let heading = value("heading")
+                .filter(|heading| *heading != place && Some(*heading) != direction.as_deref())
+                .map(normalize_direction);
+            let location = [Some(place.to_owned()), direction, heading]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -11101,6 +11130,109 @@ mod tests {
         assert!(text.contains("30多岁，瘦削，白人男性，金色短发"), "{text}");
         assert!(!text.contains("健壮"), "{text}");
         assert_eq!(text.matches("白人男性").count(), 1, "{text}");
+    }
+
+    /// 族裔描述本身已经写了性别时，性别属性不再单列（实机曾显示「男性，白人男性」）。
+    #[test]
+    fn a_demographics_description_that_already_states_gender_is_not_repeated() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","attribute":"age","description":"30多岁"}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"gender","description":"男性"}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"demographics","description":"白人男性"}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"hair_color","description":"金色"}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"hair","description":"短发"}}
+            ])),
+            200.0,
+            200.0,
+        );
+        let text = display_card_text(&status.display_card(205.0).unwrap());
+        assert!(text.contains("白人男性"), "{text}");
+        assert!(!text.contains("男性，白人男性"), "{text}");
+        assert_eq!(text.matches("白人男性").count(), 1, "{text}");
+        assert!(text.contains("30多岁"), "{text}");
+        assert!(text.contains("金色短发"), "{text}");
+    }
+
+    /// 族裔与性别互相矛盾时只留信息更全的族裔描述，不两句都留。
+    #[test]
+    fn a_contradicting_gender_attribute_is_dropped_when_the_demographics_state_one() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","attribute":"gender","description":"男性"}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"demographics","description":"拉丁裔女性"}}
+            ])),
+            200.0,
+            200.0,
+        );
+        let text = display_card_text(&status.display_card(205.0).unwrap());
+        assert!(text.contains("拉丁裔女性"), "{text}");
+        assert!(!text.contains("拉丁裔女性，男性"), "{text}");
+        assert!(!text.contains("男性，拉丁裔女性"), "{text}");
+    }
+
+    /// 只有移动方式、没有具体车时不说「驾驶乘车」（实机曾显示「驾驶乘车」）。
+    #[test]
+    fn a_movement_mode_without_a_vehicle_is_not_written_as_driving() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"place":"市中心","role":"incident"}},
+                {"target":"mobility","values":{"mode":"vehicle","source":"officer"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let text = display_card_text(&status.display_card(11.0).unwrap());
+        assert!(text.contains("乘车"), "{text}");
+        assert!(!text.contains("驾驶乘车"), "{text}");
+    }
+
+    /// 单字方向统一成中文说法：库里既有「北」也有「向北」。
+    #[test]
+    fn a_single_character_direction_is_written_as_chinese() {
+        assert_eq!(normalize_direction("北"), "向北");
+        assert_eq!(normalize_direction(" 南 "), "向南");
+        assert_eq!(normalize_direction("东"), "向东");
+        assert_eq!(normalize_direction("西"), "向西");
+        assert_eq!(normalize_direction("东北"), "东北");
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"place":"市中心","role":"last_seen","direction":"北"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let text = display_card_text(&status.display_card(11.0).unwrap());
+        assert!(text.contains("向北"), "{text}");
+        assert!(!text.contains("· 北"), "{text}");
+    }
+
+    /// 地点在库里是整句（「…蟹蟹妈妈！」），显示时去掉句末标点，别把标点卡在词中间。
+    #[test]
+    fn a_place_written_as_a_sentence_loses_its_trailing_punctuation() {
+        assert_eq!(
+            strip_place_tail("汤普森大街上的蟹蟹妈妈！"),
+            "汤普森大街上的蟹蟹妈妈"
+        );
+        assert_eq!(strip_place_tail("蟹蟹妈妈。"), "蟹蟹妈妈");
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"place":"汤普森大街上的蟹蟹妈妈！","role":"last_sighting","source":"cctv"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let text = display_card_text(&status.display_card(11.0).unwrap());
+        assert!(
+            text.contains("最后已知位置：汤普森大街上的蟹蟹妈妈（监控）"),
+            "{text}"
+        );
+        assert!(!text.contains("！"), "{text}");
     }
 
     #[test]

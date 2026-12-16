@@ -1047,7 +1047,7 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
         // §07.2 / E03：方向过期后写「最后通报向北」，不再用现在时。
         let text = match direction_of(view) {
             Some(direction) if dimmed(view) || view.component_dimmed("direction") => {
-                format!("最后通报{direction}")
+                format!("最后通报{}", super::normalize_direction(direction))
             }
             _ => fact_text(view),
         };
@@ -1123,7 +1123,11 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
                 let walking = matches!(view.value("mode"), Some("foot" | "on_foot"));
                 pieces.push(SpanPiece {
                     view: direction,
-                    text: format!("{word}{}", if walking { "移动" } else { "行驶" }),
+                    text: format!(
+                        "{}{}",
+                        super::normalize_direction(word),
+                        if walking { "移动" } else { "行驶" }
+                    ),
                     tone: tone_for(direction),
                     components: Some(&["direction"]),
                 });
@@ -1267,30 +1271,45 @@ fn vehicle_text_pieces(view: &FactView) -> Vec<(String, &'static [&'static str])
 }
 
 /// 载具前缀：历史、疑似、以及「有没有驾驶关系」都由结构化字段决定。
-#[allow(dead_code)]
 fn vehicle_prefix(view: &FactView) -> (String, Tone) {
     let mode = view.value("mode").unwrap_or_default();
     let walking = matches!(
         mode,
         "foot" | "on_foot" | "swimming" | "parachute" | "parachuting"
     );
+    // 有没有具体的车：只有型号或车型才算「载具」，只有移动方式（乘车、摩托车、
+    // 空中）时说「驾驶乘车」这种半截话。
+    let has_vehicle = view.value("model").is_some() || view.value("vehicleClass").is_some();
     if dimmed(view) {
         if view.is_possible() {
             // 历史 + 疑似都要保留：不能降级成确定的「最后已知载具」。
-            return ("此前通报的疑似载具：".to_owned(), Tone::Uncertain);
+            return (
+                if has_vehicle {
+                    "此前通报的疑似载具："
+                } else {
+                    "此前通报的疑似移动方式："
+                }
+                .to_owned(),
+                Tone::Uncertain,
+            );
         }
         // §07.2：历史载具写「最后已知载具」，只有移动方式时写「最后已知移动方式」。
-        let named = view.value("model").is_some()
-            || view.value("vehicleClass").is_some()
-            || (!walking && !mode.is_empty());
-        return if named {
+        return if has_vehicle {
             ("最后已知载具：".to_owned(), Tone::Historical)
         } else {
             ("最后已知移动方式：".to_owned(), Tone::Historical)
         };
     }
     if view.is_possible() {
-        return ("疑似载具：".to_owned(), Tone::Uncertain);
+        return (
+            if has_vehicle {
+                "疑似载具："
+            } else {
+                "疑似移动方式："
+            }
+            .to_owned(),
+            Tone::Uncertain,
+        );
     }
     // 只有警方现场观察到的载具才写成「驾驶」。来源不明/转述
     // （reported、source=unknown、dispatch、witness 转述）只能说通报载具。
@@ -1304,7 +1323,10 @@ fn vehicle_prefix(view: &FactView) -> (String, Tone) {
     match mode {
         _ if walking => (String::new(), Tone::Primary),
         "car" | "vehicle" | "truck" | "bus" | "motorcycle" | "boat" | "aircraft" | "train" => {
-            if confirmed_observation {
+            if !has_vehicle {
+                // 只有移动方式：直接说「乘车」「摩托车」，不写「驾驶」。
+                (String::new(), Tone::Primary)
+            } else if confirmed_observation {
                 ("驾驶".to_owned(), Tone::Primary)
             } else {
                 ("通报载具：".to_owned(), Tone::Primary)
@@ -1479,6 +1501,57 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
                 .then_with(|| left.0.fact_id().cmp(&right.0.fact_id()))
         });
         appearance_attributes.dedup_by(|left, right| left.2 == right.2);
+        // 同一人物里属性之间可能互相重复甚至互相矛盾：族裔描述本身已经写了
+        // 性别（「白人男性」），再单列一条性别就变成了「男性，白人男性」；族裔与
+        // 性别打架时（性别说男性、族裔说拉丁裔女性）两句都留只会自相矛盾。
+        // 规则：一条属性文字被另一条包含时，保留信息更全的那条（被包含的删掉，
+        // 除非它更新）；性别与族裔互相矛盾时保留更新的那条，同样新时保留族裔。
+        let mut dropped = vec![false; appearance_attributes.len()];
+        for (index, (_, attribute, text)) in appearance_attributes.iter().enumerate() {
+            let text = text.trim();
+            if text.is_empty() {
+                dropped[index] = true;
+                continue;
+            }
+            let time = appearance_attributes[index].0.observed_at;
+            let gender = matches!(attribute.as_str(), "gender" | "sex");
+            for (other, (_, other_attribute, other_text)) in
+                appearance_attributes.iter().enumerate()
+            {
+                if other == index {
+                    continue;
+                }
+                let other_text = other_text.trim();
+                let other_time = appearance_attributes[other].0.observed_at;
+                let other_gender = matches!(other_attribute.as_str(), "gender" | "sex");
+                let contained = other_text.len() > text.len() && other_text.contains(text);
+                let contradiction = gender != other_gender
+                    && (text.contains('男') || text.contains('女'))
+                    && (other_text.contains('男') || other_text.contains('女'));
+                if contained {
+                    // 被包含的短句是冗余：留长的那条；短句本身更新时留短句。
+                    if other_time >= time {
+                        dropped[index] = true;
+                    } else {
+                        dropped[other] = true;
+                    }
+                    continue;
+                }
+                if contradiction {
+                    if time > other_time {
+                        dropped[other] = true;
+                    } else if other_time > time {
+                        dropped[index] = true;
+                    } else if gender {
+                        dropped[index] = true;
+                    } else {
+                        dropped[other] = true;
+                    }
+                }
+            }
+        }
+        let mut dropped_iter = dropped.into_iter();
+        appearance_attributes.retain(|_| !dropped_iter.next().unwrap_or(false));
         let combined_appearance_texts: Vec<&str> = appearance_attributes
             .iter()
             .map(|(_, _, t)| t.as_str())
