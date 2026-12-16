@@ -432,3 +432,32 @@ NPC 3.5 万条），实机耗时 9~23 秒。这期间采集线程（WASAPI 进�
   published_at 2026-12-16T13:24:31Z，release id 484840103）资产大小与 sha256 同样一致
   （镜像资产已通过认证 API 下载复核，31,720,423 字节，sha256
   `7c92d5b4c0da8f64fa85c9c091aa4d10fb0937672c9d9c614ac85d5e99a2665c`）。
+
+### v2.36.0 发布记录
+
+- 分支：`main` 发布提交 `417050a13c2571ce5f54b7761f2023c8a2c0f0e1` 已同步至
+  `task/audio-v2-v4`；annotated tag `v2.36.0`（tag 对象
+  `78613ccbfce23c5009ddd4db0e54bf7814105dbd`）指向
+  `417050a13c2571ce5f54b7761f2023c8a2c0f0e1`。本段发布记录提交不在 tag 内。
+- 变更提交：设置界面 `a613b4b`、`80356e3`，构建警告修复 `fc209f0`。
+- Windows 设置窗口测试（临时分支 `task/settings-ui-preview-test`，基于 `80356e3`，
+  仅运行 `cargo test --locked --release --bin hearclear-setup --target x86_64-pc-windows-msvc`）：
+  run `49866247897`，success，日志显示 `running 11 tests`、
+  `test result: ok. 11 passed; 0 failed`。临时分支及 workflow 修改均已删除，未进入发布。
+- Windows tag 发布构建：run `49868588670`
+  （https://github.com/mpegavi/HearClear/actions/runs/49868588670），success
+  （created_at 2026-12-16T18:11:27Z，updated_at 2026-12-16T18:15:43Z），build 与 publish
+  job 均 success。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.36.0
+  （published_at 2026-12-16T18:15:36Z，release id 485251957），资产
+  `HearClear-v2.36.0-windows-x64.zip`（31,745,532 字节，sha256
+  `274bcd4f52db1767674438f254c34322e489d8eb18a4491a1fda3b5fce0b47f1`）。
+  已通过认证 API 资产地址（`Accept: application/octet-stream`）下载复核：下载大小
+  31,745,532 字节、sha256 与 Release API 报告的 `size` / `digest` 一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.36.0（commit
+  `cdfb68d61690dd570345a1bc26e8ce1ea2da6066`，2026-12-16T18:15:40Z，zip/size/sha256
+  与 Release 资产一致）；镜像 Release `v2.36.0`
+  （https://github.com/mpegavi/hearclear-updates/releases/tag/v2.36.0，
+  published_at 2026-12-16T18:15:37Z，release id 485252104）资产大小与 sha256 同样一致
+  （镜像资产已通过认证 API 下载复核，31,745,532 字节，sha256
+  `274bcd4f52db1767674438f254c34322e489d8eb18a4491a1fda3b5fce0b47f1`）。
