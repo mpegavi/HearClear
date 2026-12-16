@@ -199,8 +199,12 @@ NPC 3.5 万条），实机耗时 9~23 秒。这期间采集线程（WASAPI 进�
 - 本地 `cargo fmt --check`、`cargo check --all-targets --locked` 通过；
   `cargo test --locked -- --test-threads=1`：**829 passed / 0 failed**（10 个测试目标，
   较 v2.35.4 增加 3 个队列测试：启动积压不丢、积压消化后回到稳态语义、积压有上限）。
-- Windows 专属改动在 `src/plugin/mod.rs`（macOS 不编译该模块），由 workflow_dispatch
-  编译验证；实机效果需要 Windows 上再跑一局确认启动窗口的 `queue_dropped` 为 0。
+- Windows 专属改动在 `src/plugin/mod.rs`（macOS 不编译该模块），已用 workflow_dispatch
+  编译验证：run `49848271262`
+  （https://github.com/mpegavi/HearClear/actions/runs/49848271262，compile_only=true），
+  success（created_at 2026-12-16T16:36:46Z，updated_at 2026-12-16T16:40:21Z），
+  build job success、publish job skipped（未发布任何 Release）。
+- 实机效果需要 Windows 上再跑一局确认启动窗口的 `queue_dropped` 为 0（尚未验证）。
 
 ### 状态
 
