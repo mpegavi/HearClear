@@ -6,13 +6,17 @@
 //! 消息字体创建一套随 DPI 变形的界面字体。
 
 use std::{
+    collections::HashMap,
     mem::{size_of, zeroed},
     sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 use windows_sys::Win32::{
     Foundation::{BOOL, HWND, LPARAM},
-    Graphics::Gdi::{CreateFontW, DeleteObject, GetStockObject, DEFAULT_GUI_FONT, HFONT, HGDIOBJ},
+    Graphics::Gdi::{
+        CreateFontW, DeleteObject, GetStockObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_GUI_FONT, FW_NORMAL, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    },
     UI::{
         HiDpi::{
             GetDpiForSystem, SetProcessDpiAwarenessContext,
@@ -35,6 +39,10 @@ static FONT_OWNED: AtomicBool = AtomicBool::new(false);
 static DESIGN_FONT: AtomicIsize = AtomicIsize::new(0);
 /// 记住每个控件的设计稿坐标，DPI 变化后按新密度重新摆放。
 static LAYOUTS: Mutex<Vec<(isize, [i32; 4])>> = Mutex::new(Vec::new());
+/// 说明文字（灰字提示）的控件句柄；`theme::handle_color` 给它们用次要文字色。
+static DIM_LABELS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// 字体预览用的字体句柄：按（字体名, 高度）缓存，进程结束时由系统回收。
+static NAMED_FONTS: OnceLock<Mutex<HashMap<(String, i32), isize>>> = OnceLock::new();
 
 /// 进程启动时调用一次：先声明 DPI 感知，再记下当前 DPI。
 ///
@@ -128,6 +136,61 @@ pub fn apply_font_to_children(parent: HWND) {
     unsafe {
         EnumChildWindows(parent, Some(apply_font_proc), 0);
     }
+}
+
+/// 把标签标成说明文字：文字用次要颜色，和正式标签区分开。
+pub fn mark_dim(hwnd: HWND) {
+    if let Ok(mut labels) = DIM_LABELS.lock() {
+        let handle = hwnd;
+        if !labels.contains(&handle) {
+            labels.push(handle);
+        }
+    }
+}
+
+/// `theme::handle_color` 用：这个静态控件是不是说明文字。
+pub fn is_dim(hwnd: HWND) -> bool {
+    DIM_LABELS
+        .lock()
+        .map_or(false, |labels| labels.contains(&(hwnd as isize)))
+}
+
+/// 按字体名和高度取一个（缓存的）字体句柄，用于字体下拉列表和预览示例。
+/// 取不到时退回界面字体。
+pub fn named_font(face: &str, height: i32) -> HFONT {
+    let key = (face.to_owned(), height);
+    if let Some(cache) = NAMED_FONTS.get() {
+        if let Ok(mut fonts) = cache.lock() {
+            if let Some(&handle) = fonts.get(&key) {
+                return handle as HFONT;
+            }
+            let wide: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
+            let handle = unsafe {
+                CreateFontW(
+                    height,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL as i32,
+                    0,
+                    0,
+                    0,
+                    u32::from(DEFAULT_CHARSET),
+                    u32::from(OUT_DEFAULT_PRECIS),
+                    u32::from(CLIP_DEFAULT_PRECIS),
+                    u32::from(CLEARTYPE_QUALITY),
+                    0,
+                    wide.as_ptr(),
+                )
+            };
+            if handle == 0 {
+                return font();
+            }
+            fonts.insert(key, handle);
+            return handle;
+        }
+    }
+    font()
 }
 
 /// 记住控件的设计稿坐标，DPI 变化后按新密度重新摆放。

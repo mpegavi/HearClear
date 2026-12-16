@@ -84,6 +84,7 @@ struct Look {
     page: COLORREF,
     field: COLORREF,
     ink: COLORREF,
+    dim: COLORREF,
     track: COLORREF,
     accent: COLORREF,
     page_brush: HBRUSH,
@@ -98,12 +99,13 @@ static CONTEXT: Mutex<Option<(isize, PathBuf)>> = Mutex::new(None);
 pub fn install() {
     let themed = act_context();
     let dark = themed;
-    let (page, field, ink, _, track, accent) = if dark { DARK } else { LIGHT };
+    let (page, field, ink, dim, track, accent) = if dark { DARK } else { LIGHT };
     let look = Look {
         dark,
         page,
         field,
         ink,
+        dim,
         track,
         accent,
         page_brush: unsafe { CreateSolidBrush(page) },
@@ -121,6 +123,41 @@ pub fn background_brush() -> HBRUSH {
     // 拿不到配色时退回系统底色，Windows 自己会画背景。
     LOOK.get()
         .map_or((COLOR_WINDOW + 1) as HBRUSH, |look| look.page_brush)
+}
+
+/// 窗口底色（RGB 分量），给设置页画色块时做半透明混合用。
+pub fn page_rgb() -> [u8; 3] {
+    let page = LOOK.get().map_or(rgb(0x1b, 0x1a, 0x18), |look| look.page);
+    [page as u8, (page >> 8) as u8, (page >> 16) as u8]
+}
+
+/// 窗口底色。
+pub fn page() -> COLORREF {
+    LOOK.get().map_or(rgb(0x1b, 0x1a, 0x18), |look| look.page)
+}
+
+/// 输入框底色（自绘下拉列表、色块的内底色）。
+pub fn field() -> COLORREF {
+    LOOK.get().map_or(rgb(0x2d, 0x2b, 0x28), |look| look.field)
+}
+
+/// 正文文字色。
+pub fn ink() -> COLORREF {
+    LOOK.get().map_or(rgb(0xf1, 0xec, 0xe6), |look| look.ink)
+}
+
+/// 自绘列表高亮项的前景/背景色。
+pub fn selection() -> (COLORREF, COLORREF) {
+    match LOOK.get() {
+        Some(look) if look.dark => (look.accent, look.page),
+        Some(look) => (look.accent, rgb(0xff, 0xff, 0xff)),
+        None => (rgb(0x00, 0x78, 0xd7), rgb(0xff, 0xff, 0xff)),
+    }
+}
+
+/// 输入有误时色块边框的颜色。
+pub fn warning() -> COLORREF {
+    rgb(0xd9, 0x5a, 0x4a)
 }
 
 /// 进度条的填充色：深色底上是暖橙，浅色底上是压深一档的橙。
@@ -173,7 +210,7 @@ unsafe extern "system" fn theme_child(child: HWND, _: LPARAM) -> BOOL {
 
 /// 处理 `WM_CTLCOLOR*`：标签、分组框、按钮铺同一个底色，输入框铺亮一档的
 /// 底色并统一文字颜色。返回 `None` 表示这条消息不归这里管。
-pub fn handle_color(message: u32, wparam: WPARAM) -> Option<LRESULT> {
+pub fn handle_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let look = LOOK.get()?;
     let device = wparam as HDC;
     let (page, brush) = match message {
@@ -183,8 +220,14 @@ pub fn handle_color(message: u32, wparam: WPARAM) -> Option<LRESULT> {
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => (look.field, look.field_brush),
         _ => return None,
     };
+    // 说明文字（灰字提示）比正式标签淡一档，页面才有主次。
+    let ink = if message == WM_CTLCOLORSTATIC && super::ui::is_dim(lparam as HWND) {
+        look.dim
+    } else {
+        look.ink
+    };
     unsafe {
-        SetTextColor(device, look.ink);
+        SetTextColor(device, ink);
         SetBkColor(device, page);
         if message == WM_CTLCOLORSTATIC {
             // 标签不留背景，露出窗口自己铺的底色，字之间不会有色块。

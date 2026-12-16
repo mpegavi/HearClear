@@ -1,4 +1,7 @@
-use super::window::{control, set_text};
+use super::{
+    theme, ui,
+    window::{control, set_text},
+};
 use hearclear::{
     hotkey::{Hotkey, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
@@ -10,28 +13,41 @@ use hearclear::{
     POLICE_IDLE_SECONDS_RANGE, RECOMMENDED_FONT_FAMILY, RECOMMENDED_LATIN_FONT_FAMILY,
 };
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     ffi::{c_void, OsString},
     mem::{size_of, zeroed},
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT},
+        Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT},
         Graphics::Gdi::{
-            EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+            AddFontResourceExW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW,
+            EnumFontFamiliesExW, FillRect, GetDC, InvalidateRect, ReleaseDC, SelectObject,
+            SetBkMode, SetTextColor, DEFAULT_CHARSET, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT,
+            DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FR_PRIVATE, LOGFONTW, TEXTMETRICW, TRANSPARENT,
         },
-        System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+        System::{
+            Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+            SystemServices::SS_OWNERDRAW,
+        },
         UI::{
-            Controls::Dialogs::{
-                ChooseColorW, CommDlgExtendedError, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT,
-                CHOOSECOLORW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            Controls::{
+                Dialogs::{
+                    ChooseColorW, CommDlgExtendedError, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT,
+                    CHOOSECOLORW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+                    OPENFILENAMEW,
+                },
+                DRAWITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX,
+                ODT_STATIC,
             },
             Input::KeyboardAndMouse::{
-                GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
-                VK_SHIFT, VK_TAB,
+                GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU,
+                VK_RWIN, VK_SHIFT, VK_TAB,
             },
             Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS},
             WindowsAndMessaging::*,
@@ -51,6 +67,15 @@ pub(super) const FIT_TEXT: usize = 205;
 const CHECKED: usize = 1;
 pub(super) const FIRST_COLOR_PICKER: usize = 300;
 pub(super) const LAST_COLOR_PICKER: usize = FIRST_COLOR_PICKER + 2 * Module::ALL.len() - 1;
+/// 五个字体下拉框的控件 ID（400–404，避开 100–309）。
+pub(super) const FIRST_FONT_COMBO: usize = 400;
+pub(super) const LAST_FONT_COMBO: usize = FIRST_FONT_COMBO + Module::ALL.len() - 1;
+/// 字体预览示例行。
+const FONT_PREVIEW: usize = LAST_FONT_COMBO + 1;
+const MODULE_NAMES: [&str; Module::ALL.len()] =
+    ["电台与播客", "音乐歌词", "路人对白", "警频播报", "警情卡"];
+/// 已用 AddFontResourceExW 临时注册的随包字体家族。
+static BUNDLED_FONTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub(super) struct Preferences {
     controls: Vec<HWND>,
@@ -104,7 +129,7 @@ impl Preferences {
             &["中文优先", "仅显示原文", "中英双语"],
             display_index(settings.display),
         )?;
-        form.label(
+        form.hint(
             [34, 138, 490, 22],
             "字号请在「配色与字号」页按区域设置（五个区域可以各不相同）。",
         )?;
@@ -141,7 +166,7 @@ impl Preferences {
         let layout_file = form.edit([34, 289, 400, 24], &layout_text)?;
         set_cue(layout_file, "自动查找 hud-layout.json");
         form.button([445, 288, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
-        let layout_hint = form.label([34, 318, 487, 28], "")?;
+        let layout_hint = form.hint([34, 318, 487, 28], "")?;
 
         form.label(
             [34, settings_layout::field_label_y(388), 122, 22],
@@ -153,7 +178,7 @@ impl Preferences {
             "切换字幕",
         )?;
         let toggle_hotkey = form.hotkey([400, 388, 126, 24], settings.toggle_hotkey)?;
-        form.label(
+        form.hint(
             [34, 420, 490, 22],
             "点击输入框后按组合键。退格或 Delete 清空。",
         )?;
@@ -400,6 +425,94 @@ fn installed_fonts(window: HWND, directory: &Path) -> Vec<String> {
     choices
 }
 
+/// 随包字体没有装进系统：用 FR_PRIVATE 临时注册，GDI 才能在下拉列表和预览里画出来。
+fn register_bundled_fonts(directory: &Path) {
+    for (family, file) in [
+        (RECOMMENDED_FONT_FAMILY, "SourceHanSansSC-Regular.otf"),
+        (RECOMMENDED_LATIN_FONT_FAMILY, "RobotoCondensed-Regular.ttf"),
+    ] {
+        let path = directory.join("HearClear-fonts").join(file);
+        if !path.is_file() {
+            continue;
+        }
+        let wide_path = wide(&path.to_string_lossy());
+        let added = unsafe { AddFontResourceExW(wide_path.as_ptr(), FR_PRIVATE, std::ptr::null()) };
+        if added > 0 {
+            if let Ok(mut loaded) = BUNDLED_FONTS.lock() {
+                if !loaded.iter().any(|name| name == family) {
+                    loaded.push(family.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// 预览某个字体时实际拿去画字的字体名。「自动（中英分开）」没有单一字体名：
+/// 有随包思源黑体就用它，否则退回系统雅黑。
+fn preview_face(family: Option<&str>) -> String {
+    match family {
+        Some(name) if !name.is_empty() && name != AUTO_FONT_FAMILY && name != "默认字体" => {
+            name.to_owned()
+        }
+        _ => {
+            let bundled = BUNDLED_FONTS.lock().map_or(false, |fonts| {
+                fonts.iter().any(|name| name == RECOMMENDED_FONT_FAMILY)
+            });
+            if bundled {
+                RECOMMENDED_FONT_FAMILY.to_owned()
+            } else {
+                DEFAULT_FONT_FAMILY.to_owned()
+            }
+        }
+    }
+}
+
+fn font_family_name(text: &str) -> Option<&str> {
+    let name = text.trim();
+    if name.is_empty() || name == AUTO_FONT_FAMILY || name == "默认字体" {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn combo_item_text(control: HWND, index: i32) -> String {
+    if index < 0 {
+        return String::new();
+    }
+    let length = unsafe { SendMessageW(control, CB_GETLBTEXTLEN, index as usize, 0) };
+    if length < 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; length as usize + 1];
+    unsafe {
+        SendMessageW(
+            control,
+            CB_GETLBTEXT,
+            index as usize,
+            buffer.as_mut_ptr() as isize,
+        )
+    };
+    let end = buffer
+        .iter()
+        .position(|&code| code == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..end])
+}
+
+fn combo_text(control: HWND) -> String {
+    let index = current(control);
+    if index >= 0 {
+        combo_item_text(control, index as i32)
+    } else {
+        entered(control)
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
 pub(super) struct StylesPage {
     controls: Vec<HWND>,
     original: SubtitleStyles,
@@ -408,6 +521,9 @@ pub(super) struct StylesPage {
     fonts: [HWND; Module::ALL.len()],
     spacing: [HWND; Module::ALL.len()],
     lyrics_mode: HWND,
+    /// 字体示例行：用当前那一行的字体画「中文示例 Abc 123」。
+    preview_label: HWND,
+    preview_row: Cell<usize>,
 }
 
 impl StylesPage {
@@ -428,7 +544,7 @@ impl StylesPage {
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
         form.group([20, 54, 521, 266], "分频道字体与语言")?;
-        form.group([20, 335, 521, 82], "歌词")?;
+        form.group([20, 358, 521, 82], "歌词")?;
         form.label([34, 78, 86, 22], "区域")?;
         form.label([126, 78, 140, 22], "字体")?;
         form.label([272, 78, 56, 22], "字间距")?;
@@ -437,11 +553,11 @@ impl StylesPage {
 
         let mut fonts = [0; Module::ALL.len()];
         let mut spacing = [0; Module::ALL.len()];
+        register_bundled_fonts(directory);
         let installed = installed_fonts(parent, directory);
         let font_names: Vec<_> = installed.iter().map(String::as_str).collect();
         let mut displays = [0; 4];
         let mut offsets = [0; 4];
-        let names = ["电台与播客", "音乐歌词", "路人对白", "警频播报", "警情卡"];
         for (i, block) in Module::ALL.into_iter().enumerate() {
             let style = styles.blocks.get(block);
             let y = 106 + i as i32 * 33;
@@ -452,12 +568,13 @@ impl StylesPage {
                     86,
                     settings_layout::LABEL_HEIGHT,
                 ],
-                names[i],
+                MODULE_NAMES[i],
             )?;
             fonts[i] = form.font_combo(
                 [126, y, 140, 235],
                 style.font_family.as_deref(),
                 &font_names,
+                FIRST_FONT_COMBO + i,
             )?;
             spacing[i] = form.edit([272, y, 56, 24], &style.letter_spacing.to_string())?;
             if let Some(&channel) = Channel::ALL.get(i) {
@@ -475,26 +592,27 @@ impl StylesPage {
                 offsets[i] = form.edit([442, y, 84, 24], &style.offset_ms.to_string())?;
             }
         }
-        form.label(
+        form.hint(
             [34, 272, 493, 20],
             "自动＝中英文各取一款（思源黑体＋Roboto Condensed）。字间距 −2 至 12 px。",
         )?;
-        form.label(
+        form.hint(
             [34, 296, 493, 20],
             "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。",
         )?;
+        let preview_label = form.owner_static([34, 320, 493, 24])?;
 
         form.label(
             [
                 34,
-                settings_layout::combo_label_y(361),
+                settings_layout::combo_label_y(384),
                 92,
                 settings_layout::LABEL_HEIGHT,
             ],
             "歌词样式",
         )?;
         let lyrics_mode = form.combo(
-            [126, 361, 401, 96],
+            [126, 384, 400, 96],
             &["QQ 式滚动歌词", "单行歌词"],
             usize::from(styles.lyrics_mode(layout.as_ref()) == LyricsMode::SingleLine),
         )?;
@@ -506,12 +624,148 @@ impl StylesPage {
             fonts,
             spacing,
             lyrics_mode,
+            preview_label,
+            preview_row: Cell::new(0),
         })
     }
 
     pub fn show(&self, show: bool) {
         for &control in &self.controls {
             unsafe { ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE }) };
+        }
+    }
+
+    /// 用户选了或点了哪一行的字体：把预览切到那一行并重画。
+    pub fn focus_font(&self, id: usize) {
+        let row = id.saturating_sub(FIRST_FONT_COMBO);
+        if row < self.fonts.len() && self.preview_row.get() != row {
+            self.preview_row.set(row);
+            self.repaint();
+        }
+    }
+
+    pub fn repaint(&self) {
+        unsafe { InvalidateRect(self.preview_label, std::ptr::null(), 0) };
+    }
+
+    /// 字体下拉列表和预览行的自绘。
+    pub fn draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
+        match item.CtlType {
+            ODT_STATIC => {
+                if item.hwndItem != self.preview_label {
+                    return false;
+                }
+                self.paint_preview(item);
+                true
+            }
+            ODT_COMBOBOX => {
+                if !self.fonts.contains(&item.hwndItem) {
+                    return false;
+                }
+                self.paint_font_item(item);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn preview_family(&self) -> Option<String> {
+        let row = self.preview_row.get().min(self.fonts.len() - 1);
+        let text = combo_text(self.fonts[row]);
+        font_family_name(&text).map(str::to_owned)
+    }
+
+    fn paint_preview(&self, item: &DRAWITEMSTRUCT) {
+        let dc = item.hDC;
+        let rc = item.rcItem;
+        let row = self.preview_row.get().min(MODULE_NAMES.len() - 1);
+        unsafe {
+            let brush = CreateSolidBrush(theme::page());
+            FillRect(dc, &rc, brush);
+            DeleteObject(brush);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, theme::ink());
+            let prefix = wide(&format!("字体预览（{}）：", MODULE_NAMES[row]));
+            let ui_font = SelectObject(dc, ui::font());
+            let mut measured = rc;
+            DrawTextW(
+                dc,
+                prefix.as_ptr(),
+                -1,
+                &mut measured,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+            );
+            let mut prefix_rect = RECT {
+                left: rc.left,
+                top: rc.top,
+                right: measured.right,
+                bottom: rc.bottom,
+            };
+            DrawTextW(
+                dc,
+                prefix.as_ptr(),
+                -1,
+                &mut prefix_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let family = self.preview_family();
+            let face = preview_face(family.as_deref());
+            let sample_font = ui::named_font(&face, -ui::scale(16));
+            SelectObject(dc, sample_font);
+            let sample = wide("中文示例 Abc 123");
+            let mut sample_rect = RECT {
+                left: measured.right + ui::scale(4),
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            DrawTextW(
+                dc,
+                sample.as_ptr(),
+                -1,
+                &mut sample_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(dc, ui_font);
+        }
+    }
+
+    fn paint_font_item(&self, item: &DRAWITEMSTRUCT) {
+        let closed = item.itemID == u32::MAX || item.itemState & ODS_COMBOBOXEDIT != 0;
+        let index = if closed {
+            current(item.hwndItem) as i32
+        } else {
+            item.itemID as i32
+        };
+        let text = combo_item_text(item.hwndItem, index);
+        let highlighted = !closed && item.itemState & ODS_SELECTED != 0;
+        let (background, foreground) = if highlighted {
+            theme::selection()
+        } else {
+            (theme::field(), theme::ink())
+        };
+        unsafe {
+            let dc = item.hDC;
+            let brush = CreateSolidBrush(background);
+            FillRect(dc, &item.rcItem, brush);
+            DeleteObject(brush);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, foreground);
+            let face = preview_face(font_family_name(&text));
+            let font = ui::named_font(&face, -ui::scale(15));
+            let old = SelectObject(dc, font);
+            let line = wide(&text);
+            let mut rect = item.rcItem;
+            rect.left += ui::scale(4);
+            rect.right -= ui::scale(4);
+            DrawTextW(
+                dc,
+                line.as_ptr(),
+                -1,
+                &mut rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
         }
     }
 
@@ -524,14 +778,9 @@ impl StylesPage {
         });
         for (i, module) in Module::ALL.into_iter().enumerate() {
             let block = styles.blocks.get_mut(module);
-            let name = entered(self.fonts[i]);
+            let name = combo_text(self.fonts[i]);
             let name = name.trim();
-            block.font_family = if name.is_empty() || name == AUTO_FONT_FAMILY || name == "默认字体"
-            {
-                None
-            } else {
-                Some(name.into())
-            };
+            block.font_family = font_family_name(name).map(Into::into);
             if let Ok(value) = parse_spacing(&entered(self.spacing[i])) {
                 block.letter_spacing = value;
             }
@@ -648,7 +897,7 @@ impl PolicePage {
             [244, settings_layout::field_label_y(219), 250, 22],
             "条（2–12）",
         )?;
-        form.label(
+        form.hint(
             [34, 252, 493, 22],
             "画面上实际显示的条数也取决于预览区域的高度。",
         )?;
@@ -666,7 +915,7 @@ impl PolicePage {
             [244, settings_layout::field_label_y(332), 250, 22],
             "秒（10–90，不再生效）",
         )?;
-        form.label(
+        form.hint(
             [34, 368, 493, 44],
             "警情卡当前不分页，此值仅作为旧配置兼容保留，不再影响显示。\r\n\
 字号和颜色在「配色与字号」页统一设置。",
@@ -749,6 +998,7 @@ fn parse_spacing(value: &str) -> Result<i32> {
 pub(super) struct AppearancePage {
     controls: Vec<HWND>,
     rows: [[HWND; 6]; Module::ALL.len()],
+    swatches: [[HWND; 2]; Module::ALL.len()],
     secondary: [HWND; 2],
     /// 警情卡标题字号（留空＝按正文字号自动排版）。
     heading: HWND,
@@ -768,17 +1018,18 @@ impl AppearancePage {
             module,
             controls: Vec::new(),
         };
-        // 列宽先算好：六个输入框加两个取色按钮，从 34 排到 482；段名组与正文组
+        // 列宽先算好：六个输入框加两个色块，从 34 排到 482；段名组与正文组
         // 之间留 8 px 空档，视觉上就是两栏，不用画分隔线。
         const COLUMNS: [[i32; 2]; 6] = [
-            [106, 66],
+            [106, 62],
             [198, 44],
             [246, 44],
-            [298, 66],
+            [298, 62],
             [390, 44],
             [438, 44],
         ];
-        const PICKERS: [i32; 2] = [174, 366];
+        const PICKERS: [i32; 2] = [170, 362];
+        const SWATCH: [i32; 2] = [24, 24];
         // 表头只在页顶出现一次，两节共用：省掉重复两遍的「颜色 / 不透明度 / 字号」。
         form.label([34, 54, 68, 20], "区域")?;
         form.label([106, 54, 192, 20], "段名／分组标题")?;
@@ -795,8 +1046,9 @@ impl AppearancePage {
         }
         form.group([20, 96, 521, 18], "字幕区域（对白与歌词）")?;
         let mut rows = [[0; 6]; Module::ALL.len()];
+        let mut swatches = [[0; 2]; Module::ALL.len()];
         for (i, row) in rows.iter_mut().take(3).enumerate() {
-            let y = 118 + i as i32 * 30;
+            let y = 116 + i as i32 * 29;
             form.label(
                 [
                     34,
@@ -809,15 +1061,21 @@ impl AppearancePage {
             for (field, [x, width]) in row.iter_mut().zip(COLUMNS) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
-            form.button([PICKERS[0], y, 20, 24], FIRST_COLOR_PICKER + i * 2, "…")?;
-            form.button([PICKERS[1], y, 20, 24], FIRST_COLOR_PICKER + i * 2 + 1, "…")?;
+            swatches[i][0] = form.swatch(
+                [PICKERS[0], y, SWATCH[0], SWATCH[1]],
+                FIRST_COLOR_PICKER + i * 2,
+            )?;
+            swatches[i][1] = form.swatch(
+                [PICKERS[1], y, SWATCH[0], SWATCH[1]],
+                FIRST_COLOR_PICKER + i * 2 + 1,
+            )?;
             hint_appearance_row(row);
         }
-        form.group([20, 200, 521, 18], "警频与警情卡")?;
+        form.group([20, 208, 521, 18], "警频与警情卡")?;
         // 警频播报：段名/正文六格 + 时间列小字一号。
         let mut secondary = [0; 2];
         for (offset, area) in [3usize, 4].into_iter().enumerate() {
-            let y = 224 + offset as i32 * 58;
+            let y = 228 + offset as i32 * 54;
             form.label(
                 [
                     34,
@@ -830,11 +1088,13 @@ impl AppearancePage {
             for (field, [x, width]) in rows[area].iter_mut().zip(COLUMNS) {
                 *field = form.edit([x, y, width, 24], "")?;
             }
-            form.button([PICKERS[0], y, 20, 24], FIRST_COLOR_PICKER + area * 2, "…")?;
-            form.button(
-                [PICKERS[1], y, 20, 24],
+            swatches[area][0] = form.swatch(
+                [PICKERS[0], y, SWATCH[0], SWATCH[1]],
+                FIRST_COLOR_PICKER + area * 2,
+            )?;
+            swatches[area][1] = form.swatch(
+                [PICKERS[1], y, SWATCH[0], SWATCH[1]],
                 FIRST_COLOR_PICKER + area * 2 + 1,
-                "…",
             )?;
             hint_appearance_row(&rows[area]);
             // 小字对齐「段名字号」那一列，标题对齐「正文字号」那一列。
@@ -851,7 +1111,7 @@ impl AppearancePage {
             secondary[offset] = form.edit([246, under, 44, 24], "")?;
             set_cue(secondary[offset], "px");
         }
-        let card_under = 224 + 58 + 26;
+        let card_under = 228 + 54 + 26;
         form.label(
             [
                 298,
@@ -863,24 +1123,25 @@ impl AppearancePage {
         )?;
         let heading = form.edit([438, card_under, 44, 24], "")?;
         set_cue(heading, "px");
-        form.group([20, 344, 521, 18], "排版")?;
+        form.group([20, 342, 521, 18], "排版")?;
         let fit = form.checkbox(
-            [34, 364, 493, 22],
+            [34, 362, 493, 24],
             FIT_TEXT,
             "放不下时自动缩字（关掉＝严格按字号，多了换行或分页）",
             false,
         )?;
-        // 说明放在最下面，四行，整行宽。
-        form.label(
-            [34, 392, 493, 84],
-            "「段名」＝说话人／标题那一行；「正文」＝滚动字幕主体。\r\n\
-「小字」＝时间列、年龄、标签与页码；「标题」只给警情卡顶部，留空＝正文 × 8/7。\r\n\
-点「…」选色或输入 #RRGGBB；字号按 1080p 像素。\r\n灰字＝不填时用的默认值；清空＝跟默认走，数字不会被改。",
+        // 说明放在最下面，三行，整行宽；比底部状态行高 12 px。
+        form.hint(
+            [34, 392, 493, 52],
+            "「段名」＝说话人／标题；「正文」＝滚动字幕主体；「小字」＝时间列、年龄、标签与页码。\r\n\
+「标题」只给警情卡顶部，留空＝正文 × 8/7。点色块或输入 #RRGGBB；字号按 1080p 像素。\r\n\
+灰字＝不填时的默认值；清空＝跟默认走，未填的数字不会写成固定值。",
         )?;
 
         let mut page = Self {
             controls: form.controls,
             rows,
+            swatches,
             secondary,
             heading,
             fit,
@@ -949,12 +1210,110 @@ impl AppearancePage {
                 .iter()
                 .any(|area| settings.subtitle_styles.blocks.get(*area).fit_text()),
         );
+        self.repaint();
     }
 
     pub fn show(&self, show: bool) {
         for &control in &self.controls {
             unsafe { ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE }) };
         }
+    }
+
+    pub fn repaint(&self) {
+        for swatch in self.swatches.iter().flatten() {
+            unsafe { InvalidateRect(*swatch, std::ptr::null(), 0) };
+        }
+    }
+
+    /// 某个颜色或透明度输入框改了：重画同一格的色块，更新即时预览。
+    pub fn input_changed(&self, control: HWND) -> bool {
+        for (area, row) in self.rows.iter().enumerate() {
+            for side in 0..2 {
+                if control == row[side * 3] || control == row[side * 3 + 1] {
+                    unsafe { InvalidateRect(self.swatches[area][side], std::ptr::null(), 0) };
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 色块自绘：外圈是细边框（输入的色值不合法时变红），里面填按不透明度
+    /// 叠在页面底色上的颜色，也就是实际看起来的颜色。
+    pub fn draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
+        if item.CtlType != ODT_BUTTON {
+            return false;
+        }
+        let id = item.CtlID as usize;
+        if !(FIRST_COLOR_PICKER..=LAST_COLOR_PICKER).contains(&id)
+            || !self
+                .swatches
+                .iter()
+                .flatten()
+                .any(|&handle| handle == item.hwndItem)
+        {
+            return false;
+        }
+        let index = id - FIRST_COLOR_PICKER;
+        let (color, valid) = self.swatch_effective(index);
+        let border = if valid {
+            theme::track()
+        } else {
+            theme::warning()
+        };
+        let inset = ui::scale(2).max(1);
+        let width = ui::scale(1).max(1);
+        let rc = item.rcItem;
+        let outer = RECT {
+            left: rc.left + inset,
+            top: rc.top + inset,
+            right: rc.right - inset,
+            bottom: rc.bottom - inset,
+        };
+        let inner = RECT {
+            left: outer.left + width,
+            top: outer.top + width,
+            right: outer.right - width,
+            bottom: outer.bottom - width,
+        };
+        unsafe {
+            let dc = item.hDC;
+            let page_brush = CreateSolidBrush(theme::page());
+            FillRect(dc, &rc, page_brush);
+            DeleteObject(page_brush);
+            let border_brush = CreateSolidBrush(border);
+            FillRect(dc, &outer, border_brush);
+            DeleteObject(border_brush);
+            let fill =
+                u32::from(color[0]) | (u32::from(color[1]) << 8) | (u32::from(color[2]) << 16);
+            let color_brush = CreateSolidBrush(fill);
+            FillRect(dc, &inner, color_brush);
+            DeleteObject(color_brush);
+            if GetFocus() == item.hwndItem {
+                DrawFocusRect(dc, &rc);
+            }
+        }
+        true
+    }
+
+    fn swatch_effective(&self, index: usize) -> ([u8; 3], bool) {
+        let area = index / 2;
+        let side = index % 2;
+        let row = &self.rows[area];
+        let [prefix, body] = Module::ALL[area].default_inks();
+        let default = if side == 0 { prefix } else { body };
+        let (base, valid) = match parse_color(&entered(row[side * 3])) {
+            Ok(Some(color)) => (color, true),
+            Ok(None) => (default, true),
+            Err(_) => (default, false),
+        };
+        let opacity = entered(row[side * 3 + 1])
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|value| *value <= 100)
+            .unwrap_or(100);
+        (blend_color(base, theme::page_rgb(), opacity), valid)
     }
 
     pub fn choose_color(&self, owner: HWND, id: usize) {
@@ -978,6 +1337,7 @@ impl AppearancePage {
         if unsafe { ChooseColorW(&mut request) } != 0 {
             let [r, g, b, _] = request.rgbResult.to_le_bytes();
             set_text(control, &format_color([r, g, b]));
+            unsafe { InvalidateRect(self.swatches[index / 2][index % 2], std::ptr::null(), 0) };
         }
     }
 
@@ -1041,6 +1401,19 @@ impl AppearancePage {
         styles.lyrics_size = legacy_lyrics;
         Ok(())
     }
+}
+
+/// 把半透明的前景色叠到底色上，返回看起来的颜色。`opacity` 是 0–100。
+fn blend_color(foreground: [u8; 3], background: [u8; 3], opacity: u8) -> [u8; 3] {
+    let alpha = u32::from(opacity.min(100));
+    let mix = |front: u8, back: u8| -> u8 {
+        ((u32::from(front) * alpha + u32::from(back) * (100 - alpha) + 50) / 100) as u8
+    };
+    [
+        mix(foreground[0], background[0]),
+        mix(foreground[1], background[1]),
+        mix(foreground[2], background[2]),
+    ]
 }
 
 fn format_color([r, g, b]: [u8; 3]) -> String {
@@ -1113,6 +1486,29 @@ impl Form {
         self.add(w!("STATIC"), 0, bounds, 0, text)
     }
 
+    /// 说明文字：沿用标签控件，但文字颜色淡一档（`ui::mark_dim`）。
+    fn hint(&mut self, bounds: [i32; 4], text: &str) -> Result<HWND> {
+        let hwnd = self.label(bounds, text)?;
+        ui::mark_dim(hwnd);
+        Ok(hwnd)
+    }
+
+    /// 由父窗口自绘的静态控件。
+    fn owner_static(&mut self, bounds: [i32; 4]) -> Result<HWND> {
+        self.add(w!("STATIC"), SS_OWNERDRAW as u32, bounds, FONT_PREVIEW, "")
+    }
+
+    /// 颜色色块按钮：点它打开取色对话框，外观由 `AppearancePage::draw_item` 画。
+    fn swatch(&mut self, bounds: [i32; 4], id: usize) -> Result<HWND> {
+        self.add(
+            w!("BUTTON"),
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            bounds,
+            id,
+            "",
+        )
+    }
+
     /// 分组标题。这里原本放的是 `BS_GROUPBOX`：经典外观画一圈刻线、视觉样式画
     /// 一圈浅色描边，深色底上那就是"贴了一块纸"。现在只留一行标题，分组靠
     /// 留白和标题本身表达，整个页面只有一个底色。
@@ -1158,20 +1554,37 @@ impl Form {
         bounds: [i32; 4],
         family: Option<&str>,
         options: &[&str],
+        id: usize,
     ) -> Result<HWND> {
+        // 下拉列表自绘（`StylesPage::draw_item`）：列表里每个字体名用该字体
+        // 本身画出来，收起时选中的字体名也用它自己的字形显示。
         let control = self.add(
             w!("COMBOBOX"),
-            WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            WS_TABSTOP
+                | WS_VSCROLL
+                | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
             bounds,
-            0,
+            id,
             "",
         )?;
-        unsafe { SendMessageW(control, CB_LIMITTEXT, 31, 0) };
-        unsafe { SendMessageW(control, CB_SETDROPPEDWIDTH, 260, 0) };
+        unsafe { SendMessageW(control, CB_SETDROPPEDWIDTH, ui::scale(260) as usize, 0) };
         Self::populate_combo(control, options, 0)?;
+        let mut selected = 0;
         if let Some(family) = family {
-            set_text(control, family);
+            if let Some(index) = options.iter().position(|option| *option == family) {
+                selected = index;
+            } else if font_family_name(family).is_some() {
+                // 配置里存的字体不在本机列表里（例如从装了别的字体的机器
+                // 拷来的配置）：补一行，别在保存时把它悄悄丢掉。
+                let text = wide(family);
+                let index =
+                    unsafe { SendMessageW(control, CB_ADDSTRING, 0, text.as_ptr() as isize) };
+                if index >= 0 {
+                    selected = index as usize;
+                }
+            }
         }
+        unsafe { SendMessageW(control, CB_SETCURSEL, selected, 0) };
         Ok(control)
     }
 
@@ -1411,6 +1824,22 @@ mod tests {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
     #[test]
+    fn a_swatch_blends_the_colour_with_its_opacity() {
+        assert_eq!(
+            blend_color([200, 100, 50], [0x1b, 0x1a, 0x18], 100),
+            [200, 100, 50]
+        );
+        assert_eq!(
+            blend_color([0xff, 0xff, 0xff], [0x00, 0x00, 0x00], 0),
+            [0, 0, 0]
+        );
+        assert_eq!(
+            blend_color([0x64, 0x32, 0x00], [0x00, 0x00, 0x00], 50),
+            [0x32, 0x19, 0x00]
+        );
+    }
+
+    #[test]
     fn native_controls_save_user_preferences() -> Result<()> {
         let directory =
             std::env::temp_dir().join(format!("gamesub-form-test-{}", std::process::id()));
@@ -1444,6 +1873,20 @@ mod tests {
             };
             let form = Preferences::create(parent, module, &initial, &directory)?;
             let styles = StylesPage::create(parent, module, &initial, &directory)?;
+            // 字体下拉框是自绘的下拉列表：默认的随包字体不在本机字体列表里时
+            // 也要补进去并选中，保存后不能悄悄变成「自动」。
+            assert_eq!(combo_text(styles.fonts[0]), RECOMMENDED_FONT_FAMILY);
+            assert!(unsafe { SendMessageW(styles.fonts[0], CB_GETCOUNT, 0, 0) } >= 2);
+            unsafe { SendMessageW(styles.fonts[1], CB_SETCURSEL, 0, 0) };
+            assert_eq!(styles.values()?.blocks.lyrics.font_family, None);
+            let mut custom = initial.clone();
+            custom.subtitle_styles.blocks.dialogue.font_family = Some("Unlisted Test Font".into());
+            let custom_page = StylesPage::create(parent, module, &custom, &directory)?;
+            assert_eq!(combo_text(custom_page.fonts[0]), "Unlisted Test Font");
+            assert_eq!(
+                custom_page.values()?.blocks.dialogue.font_family.as_deref(),
+                Some("Unlisted Test Font")
+            );
             let police = PolicePage::create(parent, module, &initial.subtitle_styles)?;
             let mut police_styles = styles.values()?;
             assert_eq!(entered(police.recent_lines), "6");
@@ -1488,6 +1931,10 @@ mod tests {
             appearance.apply(&mut draft)?;
             assert_eq!(draft.blocks.police_radio.secondary_text_size, Some(25));
             assert_eq!(draft.blocks.police_status.secondary_text_size, Some(21));
+            set_text(appearance.rows[0][0], "#998877");
+            assert_eq!(appearance.swatch_effective(0), ([0x99, 0x88, 0x77], true));
+            set_text(appearance.rows[0][0], "#99");
+            assert!(!appearance.swatch_effective(0).1);
             set_text(appearance.rows[0][0], "#998877");
             appearance.apply(&mut draft)?;
             assert_eq!(

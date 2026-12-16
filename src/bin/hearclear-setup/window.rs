@@ -36,6 +36,7 @@ use windows_sys::{
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::CREATE_NO_WINDOW},
         UI::{
+            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_COMBOBOX},
             Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE},
             Shell::ShellExecuteW,
             WindowsAndMessaging::*,
@@ -353,6 +354,7 @@ impl SetupWindow {
             [20, 56, 521, 37],
             "拖动字幕移动。拖右边或下边改变宽高，右下角可一起调。空格选区，方向键微调。",
         )?;
+        ui::mark_dim(position_hint);
         let position_readout = text([169, 413, 363, 23], "")?;
         let preview = LayoutPreview::create(hwnd, module, settings, position_readout)?;
         let reset_positions = button([20, 408, 133, 28], RESET_POSITIONS, "重置位置与大小")?;
@@ -361,9 +363,11 @@ impl SetupWindow {
             "显示设置即时生效。更换目录或数据库语言后重启游戏。",
         )?;
 
+        // 第二组整体上移 15 px：「额外首句探测」复选框底边 450，
+        // 让出底部状态行（456）的位置，不再和它叠在一起。
         let channel_groups = [
             group([20, 54, 521, 258], "频道")?,
-            group([20, 327, 521, 147], "其他显示选项")?,
+            group([20, 312, 521, 147], "其他显示选项")?,
         ];
         let channel_hint = text([34, 76, 493, 34], CHANNEL_HINT)?;
         let default_display_heading = text([34, 118, 110, 22], "默认开启")?;
@@ -401,20 +405,20 @@ impl SetupWindow {
             channel_live[i] = text([396, y + 4, 120, 22], "")?;
         }
         let steady_lyrics = checkbox(
-            [34, 345, 493, 28],
+            [34, 334, 493, 26],
             "减少歌词动态效果（换句时直接切换）",
             settings.steady_lyrics,
         )?;
         let media_stereo_filter = checkbox(
-            [34, 379, 493, 28],
+            [34, 364, 493, 26],
             "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
-        let npc_mode_hint = text([34, 413, 110, 22], "路人对白模式")?;
+        let npc_mode_hint = text([34, 397, 110, 22], "路人对白模式")?;
         let npc_mode = preferences::dropdown(
             hwnd,
             module,
-            [149, 409, 377, 120],
+            [149, 396, 377, 120],
             &[
                 "补全下一句（听不清时按对白目录补）",
                 "只显示有音频依据的句子（可能漏句）",
@@ -426,7 +430,7 @@ impl SetupWindow {
         // 补全模式的额外首句探测（实验）：多派一条 125 ms 的首句搜索，
         // 代价是一点 CPU 与后台查询量，收益是「先说一句」的对白也能被听见。
         let npc_completion_startup = checkbox(
-            [34, 437, 493, 28],
+            [34, 424, 493, 26],
             "补全模式：额外首句探测（实验，会多占一点 CPU）",
             settings.npc_completion_startup,
         )?;
@@ -435,6 +439,7 @@ impl SetupWindow {
             [20, 62, 521, 42],
             "下载后自动安装：完整库按上到下的顺序装，增量更新包永远最后装。游戏已打开时，关掉再打开该频道即可。警频解包需要时间，建议预留 12 GB 空间。",
         )?;
+        ui::mark_dim(download_hint);
         let mut packs = [0; 4];
         for (index, pack) in Pack::ALL.into_iter().enumerate() {
             packs[index] = control(
@@ -586,6 +591,7 @@ impl SetupWindow {
         if page == Page::Styles {
             self.styles
                 .refresh_defaults(self.preferences.display_mode());
+            self.styles.repaint();
         }
         preferences::set_checked(self.appearance_tab, page == Page::Appearance);
         self.appearance.show(page == Page::Appearance);
@@ -596,6 +602,7 @@ impl SetupWindow {
                 let (settings, layout) = self.preferences.preview_settings(&self.directory, styles);
                 self.appearance.fill(&settings, layout.as_ref());
             }
+            self.appearance.repaint();
         }
         preferences::set_checked(self.police_tab, page == Page::Police);
         self.police.show(page == Page::Police);
@@ -843,6 +850,14 @@ impl SetupWindow {
 
     fn is_hotkey_input(&self, input: HWND) -> bool {
         self.preferences.is_hotkey_input(input) || self.channel_hotkeys.contains(&input)
+    }
+
+    /// 父窗口自绘：颜色色块（`AppearancePage`）与字体下拉列表/预览行（`StylesPage`）。
+    fn draw_item(&self, lparam: LPARAM) -> bool {
+        let Some(item) = (unsafe { (lparam as *const DRAWITEMSTRUCT).as_ref() }) else {
+            return false;
+        };
+        self.styles.draw_item(item) || self.appearance.draw_item(item)
     }
 
     fn check_catalog(&mut self) {
@@ -1490,8 +1505,30 @@ unsafe extern "system" fn window_proc(
         unsafe { PostQuitMessage(0) };
         return 0;
     }
+    // 自绘下拉列表的行高：设计稿 24 px，跟着 DPI 放大。控件创建时父窗口
+    // 还没挂上状态，所以要在取 GWLP_USERDATA 之前处理。
+    if message == WM_MEASUREITEM {
+        if let Some(item) = unsafe { (lparam as *mut MEASUREITEMSTRUCT).as_mut() } {
+            if item.CtlType == ODT_COMBOBOX {
+                item.itemHeight = ui::scale(24) as u32;
+                return 1;
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    if message == WM_DRAWITEM {
+        let handled = unsafe {
+            (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SetupWindow>).as_ref()
+        }
+        .and_then(|state| state.try_borrow().ok())
+        .is_some_and(|state| state.draw_item(lparam));
+        if handled {
+            return 1;
+        }
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
     // 底色与文字色：标签、分组框、按钮铺同一个底色，输入框亮一档。
-    if let Some(result) = theme::handle_color(message, wparam) {
+    if let Some(result) = theme::handle_color(message, wparam, lparam) {
         return result;
     }
     if matches!(
@@ -1556,6 +1593,15 @@ unsafe extern "system" fn window_proc(
                         }
                         (CLOSE, BN_CLICKED) => state.close(hwnd),
                         (NPC_MODE_COMBO, CBN_SELCHANGE) => state.sync_npc_completion_startup(),
+                        (
+                            id @ preferences::FIRST_FONT_COMBO..=preferences::LAST_FONT_COMBO,
+                            CBN_SELCHANGE,
+                        )
+                        | (
+                            id @ preferences::FIRST_FONT_COMBO..=preferences::LAST_FONT_COMBO,
+                            CBN_SETFOCUS,
+                        ) => state.styles.focus_font(id),
+                        (_, EN_CHANGE) if state.appearance.input_changed(lparam) => {}
                         (_, EN_CHANGE) if state.preferences.layout_input_changed(lparam) => {
                             state.preferences.refresh_layout(&state.directory);
                         }
@@ -1592,6 +1638,8 @@ unsafe extern "system" fn window_proc(
                     }
                     state.layout_position_page(state.page == Page::Position);
                     state.preview.repaint();
+                    state.styles.repaint();
+                    state.appearance.repaint();
                 }
                 WM_SIZE if state.page == Page::Position && wparam != SIZE_MINIMIZED as usize => {
                     state.layout_position_page(true);
