@@ -28,3 +28,23 @@
 - **Q07 独立句首指纹索引实验为 DEFERRED**：缺少实验协议、验收指标与真实标注素材，未接入生产路径。
 - **闭源上游 native 前端与索引格式不移植**；只按 GPL Python 规则重写。
 - **Opus 解码、真实 unified 资源包、Windows 实机长时验收**仍需真实素材/环境。
+
+## 发布记录
+
+- 分支：`main` 发布提交 `159502530492c83f075351634fc572d16da2dac9` 已同步至
+  `task/audio-v2-v4`；annotated tag `v2.32.0` 指向
+  `159502530492c83f075351634fc572d16da2dac9`（tag 对象
+  `a8283a8024e59154dfba616da6a4dc8e31266fa9`）。本段发布记录提交不在 tag 内。
+- Windows tag 发布构建：run `49736135259`
+  （https://github.com/mpegavi/HearClear/actions/runs/49736135259），success
+  （created_at 2026-12-16T06:35:09Z，updated_at 2026-12-16T06:39:01Z）。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.32.0
+  （published_at 2026-12-16T06:38:52Z），资产 `HearClear-v2.32.0-windows-x64.zip`
+  （31,596,059 字节，sha256 `8cf38c96862efa7a7b4af08698607c289578bc7f61097342c8b80acbe5a40634`）。
+  已通过认证 API 资产地址下载复核：下载大小 31,596,059 字节、sha256 与 Release API
+  报告的 `size` / `digest` 一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.32.0（commit
+  `5988ddafc4e1`，published 2026-12-16，zip/size/sha256 与 Release 资产一致）；镜像
+  Release `v2.32.0`（https://github.com/mpegavi/hearclear-updates/releases/tag/v2.32.0）
+  资产大小与 sha256 同样一致（镜像资产已通过认证 API 下载复核，31,596,059 字节，sha256
+  `8cf38c96862efa7a7b4af08698607c289578bc7f61097342c8b80acbe5a40634`）。
