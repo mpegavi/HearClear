@@ -189,6 +189,23 @@ pub fn resource_present(root: &Path, channel: Channel) -> Result<bool> {
 
 impl Library {
     pub fn open(root: &Path, language: &str, channel: Channel) -> Result<Self> {
+        Self::open_with_policy(root, language, channel, true)
+    }
+
+    /// L02: open a library for the realtime (player) thread. Its compact
+    /// postings index is opened with the reference scan forbidden from the
+    /// start, so opening never joins a background reference transpose and the
+    /// thread never waits for one.
+    pub fn open_player(root: &Path, language: &str, channel: Channel) -> Result<Self> {
+        Self::open_with_policy(root, language, channel, false)
+    }
+
+    fn open_with_policy(
+        root: &Path,
+        language: &str,
+        channel: Channel,
+        allow_reference_scan: bool,
+    ) -> Result<Self> {
         let root = resource_root(root, channel)?;
         let id = channel.id();
         let mut waveform_path = None;
@@ -322,13 +339,23 @@ impl Library {
         }
 
         let mut postings = if let Some(path) = index {
-            let compact = Compact::open(
-                &path,
-                &database_path,
-                &database,
-                &signature,
-                config.max_postings,
-            )?;
+            let compact = if allow_reference_scan {
+                Compact::open(
+                    &path,
+                    &database_path,
+                    &database,
+                    &signature,
+                    config.max_postings,
+                )?
+            } else {
+                Compact::open_for_player(
+                    &path,
+                    &database_path,
+                    &database,
+                    &signature,
+                    config.max_postings,
+                )?
+            };
             warm_index(&path);
             Postings::Compact(compact)
         } else {

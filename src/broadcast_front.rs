@@ -147,6 +147,17 @@ struct FrontState {
     views: HashMap<(u32, usize), ViewTimeline>,
 }
 
+/// Move the shared generation to a new segment starting at `at`: every
+/// consumer resets its votes and the shared extraction restarts from `at`.
+fn advance_generation(state: &mut FrontState, at: f64) {
+    state.generation = state.generation.wrapping_add(1);
+    state.break_at = Some(at);
+    let generation = state.generation;
+    for timeline in state.views.values_mut() {
+        timeline.reset(generation);
+    }
+}
+
 /// One shared streaming front for all broadcast (radio + music) consumers.
 pub struct BroadcastFront {
     state: Mutex<FrontState>,
@@ -187,12 +198,7 @@ impl BroadcastFront {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        state.generation = state.generation.wrapping_add(1);
-        state.break_at = Some(at);
-        let generation = state.generation;
-        for timeline in state.views.values_mut() {
-            timeline.reset(generation);
-        }
+        advance_generation(&mut state, at);
     }
 
     /// Feed one chunk covering input time `[start, end]` at capture `rate`
@@ -202,6 +208,20 @@ impl BroadcastFront {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        // L01: a hole in the shared input timeline is a discontinuity of the
+        // shared capture, exactly like a reported break. Before this, only
+        // the view that noticed the hole restarted its timeline; every other
+        // consumer (and its stream session) kept the old segment's evidence
+        // and generation. The shared generation moves here so every consumer
+        // sees the hole and resets together.
+        let gap = state.views.get(&(rate, view)).is_some_and(|timeline| {
+            timeline
+                .covered_end
+                .is_some_and(|covered| start > covered + GAP_SECONDS)
+        });
+        if gap {
+            advance_generation(&mut state, start);
+        }
         let generation = state.generation;
         // Audio before the last reported break belongs to the old segment and
         // is not part of this timeline any more.
@@ -211,16 +231,6 @@ impl BroadcastFront {
             .entry((rate, view))
             .or_insert_with(|| ViewTimeline::new(rate, generation));
         if timeline.generation != generation {
-            timeline.reset(generation);
-        }
-        // A hole in the input time line restarts this view's resampler so the
-        // samples before and after the gap are never fed as contiguous audio.
-        // It is a property of the capture, not of one consumer, and it does
-        // not move the shared generation.
-        if timeline
-            .covered_end
-            .is_some_and(|covered| start > covered + GAP_SECONDS)
-        {
             timeline.reset(generation);
         }
         let covered = timeline.covered_end;
@@ -328,23 +338,37 @@ mod tests {
         assert_eq!(leader, follower);
     }
 
-    /// K01: a hole in the input time line restarts that view's resampler so
-    /// the samples before and after the gap are not fed as contiguous audio.
+    /// L01: a hole in the input time line is a discontinuity of the shared
+    /// capture: it restarts the view's resampler so samples before and after
+    /// the gap are never fed as contiguous audio, and it moves the shared
+    /// generation so every consumer (radio, music, and each view) drops the
+    /// evidence collected before the hole together.
     #[test]
-    fn a_gap_in_the_input_restarts_that_view_timeline() {
+    fn a_gap_in_the_input_moves_the_shared_generation_for_every_view() {
         let front = BroadcastFront::new();
         let pcm = tone(48_000);
         let first = front.process(48_000, 0, 0.0, 0.25, &pcm[..12_000]);
         assert!(!first.prints.is_empty());
+        // Another view (music) also has a timeline in the same shared front.
+        let other = front.process(48_000, 1, 0.0, 0.25, &pcm[..12_000]);
+        assert_eq!(other.generation, 0);
+        assert!(!other.prints.is_empty());
         // Nothing covers 0.25..0.75: the next chunk starts at 0.75 s.
         let after = front.process(48_000, 0, 0.75, 1.0, &pcm[12_000..24_000]);
         assert_eq!(
-            after.generation, 0,
-            "a gap does not move the shared generation"
+            after.generation, 1,
+            "a gap moves the shared generation like any other break"
         );
-        // The old interval is not replayed from the restarted timeline.
+        assert_eq!(front.generation(), 1);
+        // The consumer that did not see the hole still observes the new
+        // generation on its next chunk, so it resets its session too.
+        let other_after = front.process(48_000, 1, 0.75, 1.0, &pcm[12_000..24_000]);
+        assert_eq!(other_after.generation, 1);
+        // Audio from before the hole belongs to the discarded segment and is
+        // never replayed from the restarted timeline.
         let stale = front.process(48_000, 0, 0.0, 0.25, &pcm[..12_000]);
         assert!(stale.prints.is_empty(), "prints before the gap are gone");
+        assert_eq!(stale.generation, 1);
     }
 
     /// K01: a break reported by one consumer moves the shared generation and

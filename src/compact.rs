@@ -164,6 +164,30 @@ impl Compact {
         signature: &str,
         cap: usize,
     ) -> Result<Self> {
+        Self::open_with_policy(path, database, metadata, signature, cap, true)
+    }
+
+    /// L02: open a compact index for the realtime (player) thread. The
+    /// instance may not transpose recordings out of the forward index and may
+    /// not wait for a background reference scan while opening or querying.
+    pub fn open_for_player(
+        path: &Path,
+        database: &Path,
+        metadata: &crate::sqlite::Db,
+        signature: &str,
+        cap: usize,
+    ) -> Result<Self> {
+        Self::open_with_policy(path, database, metadata, signature, cap, false)
+    }
+
+    fn open_with_policy(
+        path: &Path,
+        database: &Path,
+        metadata: &crate::sqlite::Db,
+        signature: &str,
+        cap: usize,
+        scan_allowed: bool,
+    ) -> Result<Self> {
         let resolve = |leaf: &str| -> Result<PathBuf> {
             if path.is_dir() {
                 return Ok(path.join(leaf));
@@ -256,9 +280,13 @@ impl Compact {
             source_sha256: index.source_sha256,
             full_postings: index.full_postings,
             shared_reference: shared_reference_cache(reference_key),
-            scan_allowed: true,
+            scan_allowed,
         };
-        compact.prepare_reference_cache();
+        // L02: the player thread never joins a background reference scan, not
+        // even while opening; it only reads what is already cached.
+        if scan_allowed {
+            compact.prepare_reference_cache();
+        }
         Ok(compact)
     }
 
@@ -274,7 +302,8 @@ impl Compact {
     /// Populate the shared full map once for a small full-postings index.
     /// Large indices skip this and transpose per recording on demand.
     fn prepare_reference_cache(&mut self) {
-        if !self.full_postings || self.postings.values() > TRANSPOSE_ROW_LIMIT {
+        if !self.scan_allowed || !self.full_postings || self.postings.values() > TRANSPOSE_ROW_LIMIT
+        {
             return;
         }
         {
@@ -440,6 +469,15 @@ impl Compact {
                     guard.recent.push_front(entry);
                     break rows;
                 }
+                if !self.scan_allowed {
+                    // K03/L02: no whole-library pass on this thread, and no
+                    // waiting for a background scan either. A player thread
+                    // that blocked on another thread's transpose would stall
+                    // the audio path, so the rows are simply unavailable here.
+                    // A pack that ships a per-recording index (or rows already
+                    // in the shared cache above) never reaches this branch.
+                    return Err("Reference scan is not allowed on this thread".into());
+                }
                 if guard.pending.contains(&track) {
                     // Single-flight: whoever is scanning this recording will
                     // insert it; wake up and re-check the cache. The wait is
@@ -454,12 +492,6 @@ impl Compact {
                         return Err("Timed out waiting for the shared reference scan".into());
                     }
                     continue;
-                }
-                if !self.scan_allowed {
-                    // K03: no whole-library pass on this thread. The rows are
-                    // simply unavailable here; a pack that ships a per-recording
-                    // index never reaches this branch.
-                    return Err("Reference scan is not allowed on this thread".into());
                 }
                 guard.pending.insert(track);
                 drop(guard);
@@ -1203,6 +1235,37 @@ mod tests {
             1,
             "the recording is transposed once for both workers"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// L02: the player-thread instance never waits for a background reference
+    /// scan: even while another thread holds the recording in `pending`, the
+    /// forbidden instance returns immediately instead of blocking on `ready`.
+    #[test]
+    fn l02_forbidden_player_never_waits_for_a_background_scan() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-compact-l02-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut player = compact_for_lru(&dir);
+        let shared = Arc::clone(&player.shared_reference);
+        player.forbid_reference_scan();
+        // A background scan is in flight for track 1 and has not published yet.
+        shared.lock().pending.insert(1);
+        let started = std::time::Instant::now();
+        let error = player.reference_rows(1, 0, 100).unwrap_err();
+        assert!(
+            error.to_string().contains("not allowed"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(20),
+            "the player thread must not wait for the background scan: {:?}",
+            started.elapsed()
+        );
+        // Rows already in the shared cache are still served without scanning.
+        shared.lock().pending.remove(&1);
+        shared.lock().recent.push_front((1, vec![(10, 5)]));
+        assert_eq!(player.reference_rows(1, 0, 100).unwrap(), vec![(10, 5)]);
         let _ = fs::remove_dir_all(&dir);
     }
 }
