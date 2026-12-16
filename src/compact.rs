@@ -61,6 +61,9 @@ pub struct Compact {
     /// pass over the whole posting array, and it would stall the audio path.
     /// A pack that ships a per-recording index never needs the scan at all.
     scan_allowed: bool,
+    /// Reusable scratch buffer for `lookup_scoped`: the per-hash row decode
+    /// would otherwise allocate a fresh `Vec<u32>` on every query hash.
+    scratch: Vec<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -281,6 +284,7 @@ impl Compact {
             full_postings: index.full_postings,
             shared_reference: shared_reference_cache(reference_key),
             scan_allowed,
+            scratch: Vec::new(),
         };
         // L02: the player thread never joins a background reference scan, not
         // even while opening; it only reads what is already cached.
@@ -408,9 +412,12 @@ impl Compact {
         }
         let start = self.postings.data + self.offsets[hash] * 4;
         let count = count as usize;
-        let mut rows: Vec<u32> = Vec::with_capacity(count);
+        // 复用实例上的临时缓冲，避免每个 hash 都新分配一条 `Vec<u32>`。
+        // 查询链一次要过几十到几百个 hash，这个分配会反复进分配器。
+        self.scratch.clear();
+        self.scratch.reserve(count);
         if let Some(bytes) = self.postings.bytes(start, count * 4) {
-            rows.extend(
+            self.scratch.extend(
                 bytes
                     .as_chunks::<4>()
                     .0
@@ -421,7 +428,7 @@ impl Compact {
             self.postings.file.seek(SeekFrom::Start(start))?;
             let mut bytes = vec![0; count * 4];
             self.postings.file.read_exact(&mut bytes)?;
-            rows.extend(
+            self.scratch.extend(
                 bytes
                     .as_chunks::<4>()
                     .0
@@ -429,7 +436,7 @@ impl Compact {
                     .map(|bytes| u32::from_le_bytes(*bytes)),
             );
         }
-        scoped_rows(&rows, self.frame_bits, cap, tracks, output);
+        scoped_rows(&self.scratch, self.frame_bits, cap, tracks, output);
         Ok(())
     }
 
@@ -1029,6 +1036,7 @@ mod tests {
             full_postings: true,
             shared_reference: new_shared_reference(),
             scan_allowed: true,
+            scratch: Vec::new(),
         };
         assert!(compact.serves_reference_rows());
         let rows = compact.reference_rows(1, 0, 100).unwrap();
@@ -1070,6 +1078,7 @@ mod tests {
             full_postings: false,
             shared_reference: new_shared_reference(),
             scan_allowed: true,
+            scratch: Vec::new(),
         };
         assert!(!compact.serves_reference_rows());
         assert!(compact.reference_rows(0, 0, 100).is_err());
@@ -1106,6 +1115,7 @@ mod tests {
             full_postings: true,
             shared_reference: new_shared_reference(),
             scan_allowed: true,
+            scratch: Vec::new(),
         }
     }
 

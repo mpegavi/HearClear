@@ -211,6 +211,32 @@ NPC 3.5 万条），实机耗时 9~23 秒。这期间采集线程（WASAPI 进�
 按用户要求**本版暂不发版**：`Cargo.toml` 仍是 2.35.4，没有新 tag，Release 与公开更新源
 未变。改动已在 `main`（并同步 `task/audio-v2-v4`），下次发版时随新版本一起出。
 
+## 识别热路径去重复计算（2026-12-17，改动已提交，**尚未发版**）
+
+### 改了什么
+
+只删重复计算，**不改变任何判定规则、阈值或输出顺序**：
+
+- `src/radio.rs` `rank_candidates`：原先把 `score()` 写在 `sort_by` 的比较器里，
+  每次比较调两次、每次现建 `BTreeSet` 遍历整条 `hits`，一次排序重复打分
+  O(n log n) 次；现在每个候选只算一次分数再排序，各哈希的稀有度权重也先算好
+  （`rare_weight` 不再对每条命中重复算）。合成数据微基准（4,000 个候选，
+  每个 3 条命中，release 构建）：29.7ms → 6.9ms（约 **4.3 倍**），排序结果逐项相同。
+- `src/radio.rs` `probe_pass`：倒排表直接写进 `cached` 自己的槽位，去掉每个哈希
+  一次整表 `clone`；第二遍先按「过了提名门限的曲目」`keep_tracks` 过滤，绝大多数
+  倒排行不再进入「每个偏移一次哈希查找」的内层循环；两处 `HashMap` 按
+  `query.len()` 预分配。
+- `src/compact.rs` `lookup_scoped`：复用 `Compact` 实例上的 `scratch: Vec<u32>`
+  临时缓冲，去掉每个查询哈希一次 `Vec<u32>` 分配（scoped 倒排查询每次要过
+  几十到几百个哈希）。
+
+### 验证
+
+- 本地 `cargo fmt --check`、`cargo check --all-targets --locked`、`cargo clippy --all-targets --locked`
+  通过（clippy 仅剩既有告警，无新增）；`cargo test --locked -- --test-threads=1`：
+  **829 passed / 0 failed**（10 个测试目标）。
+- 未发版：`Cargo.toml` 仍是 2.35.4，没有新 tag。
+
 ## 发布记录
 
 - 分支：`main` 发布提交 `aea7828b970aa80ce7a1cb210084d3adc869d64c` 已同步至

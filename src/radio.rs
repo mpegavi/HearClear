@@ -1195,32 +1195,41 @@ fn rank_candidates(
     counts: &std::collections::HashMap<u32, usize>,
     cap: usize,
 ) -> Vec<((i64, i64), usize)> {
-    let weight = |hash: u32| {
-        let seen = counts.get(&hash).copied().unwrap_or(cap);
-        rare_weight(seen.min(cap).max(1), cap)
-    };
-    // 排名用的票数是三连合并后的值：表里存的是精确票，合并只在这一步算。
-    let mut ranked: Vec<((i64, i64), usize)> = upper
+    // 每个哈希的稀有度权重只取决于它在库里出现的次数，先一次算好，
+    // 不要在每个候选的每条命中上重复算 `ln_1p`。
+    let weights: std::collections::HashMap<u32, f64> = counts
         .iter()
-        .map(|(&key, _)| (key, merged_votes(upper, key.0, key.1)))
+        .map(|(&hash, &seen)| (hash, rare_weight(seen.min(cap).max(1), cap)))
         .collect();
-    let score = |key: &(i64, i64)| {
-        hits.get(key).map_or(0.0, |shared| {
-            let mut distinct = std::collections::BTreeSet::new();
-            shared
-                .iter()
-                .filter(|(hash, _)| distinct.insert(*hash))
-                .map(|(hash, _)| weight(*hash))
-                .sum::<f64>()
+    // 库里查不到的哈希按上限处理（即最低权重），和原先 `unwrap_or(cap)` 一致。
+    let missing_weight = rare_weight(cap.max(1), cap);
+    // 排名用的票数是三连合并后的值：表里存的是精确票，合并只在这一步算。
+    // 分数也每个候选只算一次再排序；原先 `score` 写在比较器里，一次排序会
+    // 重复打分 O(n log n) 次，每次还要现建一个 `BTreeSet` 遍历整条 `hits`。
+    let mut ranked: Vec<((i64, i64), usize, f64)> = upper
+        .iter()
+        .map(|(&key, _)| {
+            let votes = merged_votes(upper, key.0, key.1);
+            let score = hits.get(&key).map_or(0.0, |shared| {
+                let mut distinct = std::collections::BTreeSet::new();
+                shared
+                    .iter()
+                    .filter(|(hash, _)| distinct.insert(*hash))
+                    .map(|(hash, _)| weights.get(hash).copied().unwrap_or(missing_weight))
+                    .sum::<f64>()
+            });
+            (key, votes, score)
         })
-    };
+        .collect();
     ranked.sort_by(|a, b| {
-        score(&b.0)
-            .total_cmp(&score(&a.0))
+        b.2.total_cmp(&a.2)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.0.cmp(&b.0))
     });
     ranked
+        .into_iter()
+        .map(|(key, votes, _)| (key, votes))
+        .collect()
 }
 
 /// 这一窗是否所有视图都低于静音门限。
@@ -10723,7 +10732,6 @@ impl Radio {
         }
 
         self.diag.query_hashes += query.len() as u64;
-        let mut postings = Vec::new();
         let mut upper = HashMap::<(i64, i64), usize>::new();
         let scope = if self.channel == Channel::Npc && only_track.is_none() {
             self.npc_scope_for_nomination()
@@ -10764,7 +10772,7 @@ impl Radio {
             tracks.sort_unstable();
             tracks
         });
-        let mut cached = HashMap::<u32, Vec<(i64, i64)>>::new();
+        let mut cached = HashMap::<u32, Vec<(i64, i64)>>::with_capacity(query.len());
         for (index, (hash, times)) in query.iter().enumerate() {
             // 算力预算：这一遍搜索不是无底洞。预算到了就把这一遍掐掉，
             // 让位给下一拍——慢一拍只是这一窗没提案，不会把整条流水线拖住。
@@ -10772,12 +10780,14 @@ impl Radio {
                 self.budget_limited = true;
                 return Ok(None);
             }
+            // 倒排表直接写进 `cached` 自己的槽位，省掉一次整表 clone。
+            // 每个 hash 在 `query` 里只出现一次，所以这个槽位不会被复用。
+            let list = cached.entry(*hash).or_default();
             match &scope_sorted {
-                Some(tracks) => self.library.postings_scoped(*hash, tracks, &mut postings)?,
-                None => self.library.postings(*hash, &mut postings)?,
+                Some(tracks) => self.library.postings_scoped(*hash, tracks, list)?,
+                None => self.library.postings(*hash, list)?,
             }
-            cached.insert(*hash, postings.clone());
-            count_hit(&mut upper, &postings, times);
+            count_hit(&mut upper, list, times);
         }
         if scope.is_some() {
             self.diag.npc_scope_windows += 1;
@@ -10786,10 +10796,14 @@ impl Radio {
         self.diag.anchors += upper.len() as u64;
         let floor = config.min_votes / 2;
         let mut keep = HashSet::<(i64, i64)>::new();
+        // 过了门限的曲目集合：第二遍先在曲目这一层过滤，绝大多数倒排行
+        // 不必再进「每个偏移一次哈希查找」的内层循环。
+        let mut keep_tracks = HashSet::<i64>::new();
         for (&(track, shift), _) in &upper {
             // 门限看的是三连合并后的票数（和展开 ±1 时算出来的一样），
             // 但表里只留精确位移。
             if merged_votes(&upper, track, shift) >= floor {
+                keep_tracks.insert(track);
                 for adjacent in shift - 1..=shift + 1 {
                     keep.insert((track, adjacent));
                 }
@@ -10798,13 +10812,14 @@ impl Radio {
         let mut hits = HashMap::<(i64, i64), Vec<(u32, i32)>>::new();
         // How many recordings carry each hash, for the rarity weight. The
         // postings list is already in hand, so this costs nothing extra.
-        let mut counts = std::collections::HashMap::<u32, usize>::new();
+        let mut counts = HashMap::<u32, usize>::with_capacity(query.len());
         for (hash, times) in &query {
             let postings = cached.get(hash).map(Vec::as_slice).unwrap_or(&[]);
             counts.insert(*hash, postings.len());
             for &(track, reference) in postings {
                 if only_track.is_some_and(|id| track != id)
                     || scope.as_ref().is_some_and(|ids| !ids.contains(&track))
+                    || !keep_tracks.contains(&track)
                 {
                     continue;
                 }
