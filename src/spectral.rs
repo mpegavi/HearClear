@@ -477,7 +477,15 @@ pub fn verify(
         return None;
     }
 
-    let boundary = (n - rounded(age.min(0.35) * RATE as f64)).max(0);
+    // Q04: age 0 means a fresh candidate observed in the current window, not
+    // an empty fresh tail. Carried candidates pass their real age; both go
+    // through the same bounded fresh-tail check (at most 0.35 s).
+    let fresh_age = if age.is_finite() && age > 0.0 {
+        age
+    } else {
+        n as f64 / RATE as f64
+    };
+    let boundary = (n - rounded(fresh_age.min(0.35) * RATE as f64)).max(0);
     let fresh: Vec<usize> = (0..frame_count)
         .filter(|&row| {
             let sample = all_index[row] * GRID as i64;
