@@ -41,7 +41,17 @@ PCM 的绑定。仍然只移植 Python 规则，不复制闭源 native 代码与
 
 ## 发布记录
 
-- 待 CI 完成后填写（分支、tag、Windows 构建、Release 资产、公开更新源）。
+- 分支：`main` 发布提交 `4402409` 同步至 `task/audio-v2-v4`；annotated tag `v2.27.0` 指向
+  `4402409`（tag 对象 `17361ee51a2565fdf42ce0b8fcedd561ef67eed6`）。本段发布记录提交不在 tag 内。
+- Windows tag 发布构建：run `49710145818`
+  （https://github.com/mpegavi/HearClear/actions/runs/49710145818），success。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.27.0
+  （published_at 2026-12-16T03:31:19Z），资产 `HearClear-v2.27.0-windows-x64.zip`
+  （31,600,224 字节，sha256 `dc691521ff07d742c8eaa62de9319d736ea1ee9950713d4e442d100fdc7371b8`）。
+  已通过认证 API 资产地址下载复核：下载大小 31,600,224 字节、sha256 与 Release API 报告的
+  `size` / `digest` 一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.27.0（published 2026-12-16，
+  zip/size/sha256 与 Release 资产一致）；镜像 Release `v2.27.0` 资产大小与 sha256 同样一致。
 
 ## 如实保留的差异与阻塞
 
