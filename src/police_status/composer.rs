@@ -722,10 +722,12 @@ fn fact_text(view: &FactView) -> String {
     }
     // A13：普通位置自然老化后改成「最后已知位置：…」；搜寻区域、部署点、
     // 历史位置等其它地点槽位有各自的语义，不在这里统一加前缀。
+    // 监控发现的行已经自带「监控曾发现：」角色（§7.2），老化后不再套一层。
     if view.kind == CardFieldKind::Location && view.slot == "known" && dimmed(view) {
         let text = view.text.trim();
         if !text.is_empty() {
-            return if text.starts_with("最后已知位置") {
+            return if text.starts_with("最后已知位置") || text.starts_with("监控曾发现")
+            {
                 text.to_owned()
             } else {
                 format!("最后已知位置：{text}")

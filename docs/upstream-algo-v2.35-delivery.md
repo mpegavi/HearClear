@@ -132,6 +132,33 @@ src/plugin/overlay.rs`、`cargo check --all-targets --locked` 通过；
 - Windows 实机画面无法在 macOS 复核，本次改动全部落在跨平台逻辑（`src/police_status.rs`、
   `src/police_status/composer.rs`），Windows 编译与发布由 tag CI 验证。
 
+## v2.35.4 监控目击文案修正（2026-12-16）
+
+用户反馈卡片第一行显示「汤普森大街上的蟹蟹妈妈！（监控）」，但人一直在高架上、从没去过该街道。
+核查实机日志与元数据后确认：
+
+- 该行来自 `audio_9813f000_1776fa4d`（`police.fact_delta` 中 `fact_key=location/known`、
+  `role=recorded_sighting`、`source=cctv`），对应的电台原文是
+  「Suspect spotted on CCTV at Craw Mama on Thompson Ave. Standby for description.」——
+  是**监控拍到嫌犯**的地点，不是玩家坐标；插件只读电台字幕，不读玩家位置。
+- 问题在显示层：`known` 槽位且 `role=recorded_sighting` 时 `field_text` 没有角色前缀，
+  只输出「地名（监控）」，看起来像「你现在的位置」；老化后又被套成
+  「最后已知位置：…（监控）」。方案 V4 §7.2 要求此类来源写「监控曾发现于」等。
+
+修正：
+
+- `src/police_status.rs` `field_text` 的 location 分支：`recorded_sighting` /
+  `camera_sighting` 统一输出「监控曾发现：<地点>」；角色已写明「监控」时不再重复
+  「（监控）」后缀。
+- `src/police_status/composer.rs` `fact_text`：老化时若文字已以「监控曾发现」开头，
+  不再套「最后已知位置：」。
+- 新增回归测试 `a_cctv_sighting_says_it_was_a_camera_report_not_the_players_position`
+  （新鲜与老化两种状态）。
+
+本地验证：`cargo fmt --check`、`cargo check --all-targets --locked` 通过；
+`cargo test --locked -- --test-threads=1`：**826 passed / 0 failed**（10 个测试目标）。
+回放夹具不含监控目击场景，`artifacts/card-trace/after/` 已按 v2.35.4 重新生成，内容行为不变。
+
 ## 发布记录
 
 - 分支：`main` 发布提交 `aea7828b970aa80ce7a1cb210084d3adc869d64c` 已同步至

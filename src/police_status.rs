@@ -4526,6 +4526,15 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
             let reported_role = value("role").unwrap_or_default();
             let possible = value("evidenceCertainty") == Some("possible")
                 || reported_role.starts_with("possible_");
+            let source = match value("source").or_else(|| value("sourceType")) {
+                Some("officer" | "police" | "unit") => "警员",
+                Some("witness" | "caller") => "目击者",
+                Some("cctv" | "camera") => "监控",
+                Some("tracker" | "gps") => "追踪器",
+                Some("dispatch" | "dispatcher") => "调度中心",
+                Some("unknown" | "unspecified" | "") | None => "",
+                Some(label) => label,
+            };
             let role = match (key.detail.as_str(), possible) {
                 ("destination", _) => "预计目的地",
                 ("search_area", true) => "可能的搜寻范围",
@@ -4547,22 +4556,24 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 {
                     "最后已知位置"
                 }
+                // 方案 V4 §7.2：监控发现的行必须写清是「监控曾发现」，
+                // 不能只留一个光秃秃的地名——那会被当成「你现在的位置」。
+                _ if matches!(reported_role, "recorded_sighting" | "camera_sighting") => {
+                    "监控曾发现"
+                }
                 _ if value("timeScope") == Some("historical") => "最后已知位置",
                 _ => "",
-            };
-            let source = match value("source").or_else(|| value("sourceType")) {
-                Some("officer" | "police" | "unit") => "警员",
-                Some("witness" | "caller") => "目击者",
-                Some("cctv" | "camera") => "监控",
-                Some("tracker" | "gps") => "追踪器",
-                Some("dispatch" | "dispatcher") => "调度中心",
-                Some("unknown" | "unspecified" | "") | None => "",
-                Some(label) => label,
             };
             let location = if role.is_empty() {
                 location
             } else {
                 format!("{role}：{location}")
+            };
+            // 角色本身已经写明「监控」时，不再重复「（监控）」后缀。
+            let source = if source.is_empty() || (role == "监控曾发现" && source == "监控") {
+                ""
+            } else {
+                source
             };
             return Some(if source.is_empty() {
                 location
@@ -11233,6 +11244,35 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("！"), "{text}");
+    }
+
+    /// 方案 V4 §7.2：监控发现的行要写明「监控曾发现」，不能只留一个光秃秃的地名，
+    /// 否则会被当成玩家自己的位置（实机曾把 CCTV 目击地点误读成「我在高架上」）。
+    #[test]
+    fn a_cctv_sighting_says_it_was_a_camera_report_not_the_players_position() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"place":"在汤普森大街上的蟹蟹妈妈！","role":"recorded_sighting","source":"cctv"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let text = display_card_text(&status.display_card(11.0).unwrap());
+        assert!(
+            text.contains("监控曾发现：汤普森大街上的蟹蟹妈妈"),
+            "{text}"
+        );
+        assert!(!text.contains("（监控）"), "{text}");
+        assert!(!text.contains("最后已知位置"), "{text}");
+
+        // 老化后仍保持「监控曾发现：」，不再套一层「最后已知位置：」。
+        let stale = display_card_text(&status.display_card(28.0).unwrap());
+        assert!(
+            stale.contains("监控曾发现：汤普森大街上的蟹蟹妈妈"),
+            "{stale}"
+        );
+        assert!(!stale.contains("最后已知位置"), "{stale}");
     }
 
     #[test]
