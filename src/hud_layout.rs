@@ -357,7 +357,10 @@ impl HudPanel {
                     || module == Module::PoliceRadio && recent_police)
                     .then_some((4.0 * viewport_scale).round() as i32)
             });
-        let max_height = if block.size.is_some() {
+        let max_height = if module == Module::PoliceStatus || block.size.is_some() {
+            // 方案 §06.2 / T25：警情卡动态高度最高 420（1080p 基准，按窗口高度
+            // 缩放），超过时折叠成「还有 N 条」，不能被 top_inset 放宽到整屏。
+            // 用户固定尺寸/导入布局同理，不超出面板自身高度。
             panel_height
         } else if top_inset.is_some() {
             height - y
@@ -378,7 +381,7 @@ impl HudPanel {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn fit_content(&mut self, required_height: i32) {
         let previous = self.bounds[3];
         let height = required_height.clamp(previous, self.max_height);
@@ -465,12 +468,25 @@ mod tests {
         let mut settings = Settings::default();
         settings.subtitle_styles.blocks.police_status.text_size =
             Some(crate::settings::MAX_FONT_SIZE);
-        let card = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
+        let mut card = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
         assert!(
             card.bounds[3] <= 420,
             "card height {} must stay within 420",
             card.bounds[3]
         );
+        // 内容再多，窗口也只在 420 内长高；超出部分由卡片折叠成「还有 N 条」。
+        card.fit_content(20_000);
+        assert_eq!(card.bounds[3], 420);
+    }
+
+    #[test]
+    fn the_police_card_height_cap_scales_with_the_viewport() {
+        let settings = Settings::default();
+        for ([width, height], cap) in [([1920, 1080], 420), ([2560, 1440], 560)] {
+            let mut card = HudPanel::place(Module::PoliceStatus, [width, height], &settings, None);
+            card.fit_content(20_000);
+            assert_eq!(card.bounds[3], cap, "{width}x{height}");
+        }
     }
 
     #[test]

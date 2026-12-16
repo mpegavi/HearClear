@@ -1888,11 +1888,11 @@ type ToneInk<'a> = &'a dyn Fn(Tone) -> [u8; 4];
 
 /// 逐字符宽度。中英文都按字符累加即可，`Surface::text_width` 本身就是整段度量，
 /// 单个字符量出来的和整段差在 1px 内，够用来做贪心折行。
-fn run_widths(surface: &mut Surface, text: &str, font: i32) -> Vec<(char, i32)> {
+fn run_widths(surface: &mut Surface, text: &str, font: i32, bold: bool) -> Vec<(char, i32)> {
     text.chars()
         .map(|ch| {
             let mut buffer = [0u16; 2];
-            let width = surface.text_width(ch.encode_utf16(&mut buffer), font, false);
+            let width = surface.text_width(ch.encode_utf16(&mut buffer), font, bold);
             (ch, width)
         })
         .collect()
@@ -1995,6 +1995,20 @@ impl CardText {
         sizes: [i32; 2],
         age_column: i32,
     ) -> Vec<Self> {
+        Self::measure_spans_weighted(surface, spans, time, width, sizes, age_column, false)
+    }
+
+    /// 按实际字重测量折行：标题绘制用粗体，测量也必须用粗体，否则换行位置
+    /// 与绘制宽度不一致会把最后一个字裁掉（T24）。
+    fn measure_spans_weighted(
+        surface: &mut Surface,
+        spans: &[DisplaySpan],
+        time: Option<&DisplayTime>,
+        width: i32,
+        sizes: [i32; 2],
+        age_column: i32,
+        bold: bool,
+    ) -> Vec<Self> {
         let [font, age_size] = sizes;
         let age = time.map_or_else(Vec::new, |value| encode(&value.bucket_text));
         let age_column = if age.is_empty() { 0 } else { age_column };
@@ -2006,7 +2020,7 @@ impl CardText {
             let motion = fragment_key(span);
             let mut buffer: Vec<(char, i32)> = Vec::new();
             let mut buffer_width = 0;
-            for (ch, ch_width) in run_widths(surface, &span.text, font) {
+            for (ch, ch_width) in run_widths(surface, &span.text, font, bold) {
                 if used + buffer_width + ch_width > text_width && (buffer_width > 0 || used > 0) {
                     // 行首禁则：别把标点甩到下一行开头，把上一个字一起带下去。
                     let mut carry = None;
@@ -2053,7 +2067,7 @@ impl CardText {
                 .map(|run| String::from_utf16_lossy(&run.text))
                 .collect();
             let text = encode(&joined);
-            let text_height = surface.measure(&text, text_width, font, false, LEFT | SINGLE);
+            let text_height = surface.measure(&text, text_width, font, bold, LEFT | SINGLE);
             let row_age = if index == 0 { age.clone() } else { Vec::new() };
             let age_height = surface.measure(&row_age, width, age_size, false, LEFT | SINGLE);
             let row_column = if row_age.is_empty() { 0 } else { age_column };
@@ -2806,12 +2820,15 @@ fn fragment_ink(base: [u8; 4], age: Option<Duration>) -> [u8; 4] {
     if highlight == 0 {
         scaled
     } else {
-        [
-            scaled[0],
-            scaled[1],
-            scaled[2],
-            scaled[3].saturating_add(highlight),
-        ]
+        // 255 透明度的文字再加 alpha 上限仍是 255，画面上完全看不见高亮。
+        // 改为短暂提升 RGB 亮度（等比放大，保留色相；威胁/支援语义色不变），
+        // 峰值 +60/255 ≈ 24%（方案 V4 §09.2 / T24）。
+        let lift = |channel: u8| -> u8 {
+            let value = u16::from(channel);
+            let boosted = value + value * u16::from(highlight) / 255;
+            boosted.min(255) as u8
+        };
+        [lift(scaled[0]), lift(scaled[1]), lift(scaled[2]), scaled[3]]
     }
 }
 
@@ -2882,8 +2899,8 @@ struct CardLayout {
     line_gap: i32,
     title_size: i32,
     label_size: i32,
-    /// 段名那一列的宽度；没有任何段名时为 0。
-    label_column: i32,
+    /// 每个块自己的段名列宽；段名只缩进本块，不让最宽的标签压缩其它区域。
+    label_columns: Vec<i32>,
     footer_height: i32,
     /// 人物双列的列宽与列间距。
     columns: Option<(i32, i32)>,
@@ -2920,13 +2937,14 @@ impl CardLayout {
         let heading = if style.paint.body.opacity == 0 || card.heading.spans.is_empty() {
             Vec::new()
         } else {
-            CardText::measure_spans(
+            CardText::measure_spans_weighted(
                 surface,
                 &card.heading.spans,
                 card.heading.time.as_ref(),
                 content_width,
                 [title_size, age_size],
                 age_column(title_size * 6),
+                true,
             )
         };
         let heading_height = heading.iter().map(|part| part.height).sum::<i32>();
@@ -2937,10 +2955,11 @@ impl CardLayout {
             false,
             LEFT | SINGLE,
         );
-        // 段名不再单占一行：先量出最宽的段名，留一条缩进列，段名画在每段
-        // 第一行的左侧，正文从列后开始折行。人物块的块名留空（人名单独一行）。
+        // 段名不再单占一行：每段按自己的段名宽度留一条缩进列（上限为内容区
+        // 的三分之一，避免一个长段名压缩其他行的正文宽度），段名画在每段第一行
+        // 的左侧，正文从列后开始折行。人物块的块名留空（人名单独一行）。
         let mut labels = Vec::with_capacity(card.blocks.len());
-        let mut widest = 0;
+        let mut label_columns = Vec::with_capacity(card.blocks.len());
         for block in &card.blocks {
             let text = if style.paint.prefix.opacity == 0
                 || block.label.is_empty()
@@ -2950,16 +2969,15 @@ impl CardLayout {
             } else {
                 encode(&block.label)
             };
-            if !text.is_empty() {
-                widest = widest.max(surface.text_width(&text, label_size, true));
-            }
+            let column = if text.is_empty() {
+                0
+            } else {
+                (surface.text_width(&text, label_size, true) + line_gap)
+                    .min((content_width / 3).max(1))
+            };
             labels.push(text);
+            label_columns.push(column);
         }
-        let label_column = if widest == 0 {
-            0
-        } else {
-            (widest + line_gap).min((content_width / 3).max(1))
-        };
         let mut rows = Vec::new();
         let mut columns = None;
         for (index, block) in card.blocks.iter().enumerate() {
@@ -3129,6 +3147,7 @@ impl CardLayout {
                 continue;
             }
             let narrow = !labels[index].is_empty();
+            let label_column = label_columns[index];
             let mut first = true;
             for line in &block.lines {
                 let first_width = if first && narrow {
@@ -3164,13 +3183,13 @@ impl CardLayout {
             heading,
             heading_height,
             labels,
+            label_columns,
             rows,
             padding,
             gap,
             line_gap,
             title_size,
             label_size,
-            label_column,
             footer_height,
             columns,
         }
@@ -3674,7 +3693,11 @@ fn draw_card_dim(
         if end <= top {
             break;
         }
-        let offset = if row.label { layout.label_column } else { 0 };
+        let offset = if row.label {
+            layout.label_columns[row.block]
+        } else {
+            0
+        };
         if row.label {
             // 段名画在缩进列里：基线跟着正文首行走，高度给足，别把下半截切掉。
             let label_top = top + (style.font_size - layout.label_size).max(0) * 88 / 100;
