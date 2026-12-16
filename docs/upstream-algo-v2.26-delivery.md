@@ -44,7 +44,16 @@ native 代码与上游资产。
 
 ## 发布记录
 
-（发布后补记：分支同步、annotated tag、Windows CI run、Release 资产与 sha256、镜像 version.json。）
+- 分支：`main` 发布提交 `754978a` 同步至 `task/audio-v2-v4`；annotated tag `v2.26.0` 指向
+  `754978a`（tag 对象 `57bb56f445bf5864984011242d753a3bfd46f424`）。本段发布记录提交不在 tag 内。
+- Windows tag 发布构建：run `49705604613`
+  （https://github.com/mpegavi/HearClear/actions/runs/49705604613），success。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.26.0
+  （published_at 2026-12-16T02:59:19Z），资产 `HearClear-v2.26.0-windows-x64.zip`
+  （31,588,753 字节，sha256 `798cb55cf8d6e43e617ae7080bdb3756dbc3c17fa9a6619ab9a3631c037fd50f`）。
+  已下载资产复核：大小与 sha256 和 Release API 报告一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.26.0，zip/size/sha256 与
+  GitHub Release 资产一致；镜像 Release `v2.26.0` 资产大小与 sha256 同样一致。
 
 ## 如实保留的差异与阻塞
 
