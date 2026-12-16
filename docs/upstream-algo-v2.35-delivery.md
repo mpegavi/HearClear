@@ -295,6 +295,49 @@ NPC 3.5 万条），实机耗时 9~23 秒。这期间采集线程（WASAPI 进�
   （10 个测试目标，较上一段 +1，即上面那条逐位比对测试）。
 - 未发版：`Cargo.toml` 仍是 2.35.4，没有新 tag。
 
+## 整库查询的计票表与排序优化（2026-12-17，改动已提交，**尚未发版**）
+
+### 实机热点
+
+真实 trace（`/Users/mpeg/Downloads/hearclear-trace.jsonl` 中 v2.35.1/2/4
+三个 pid 的 `perf.window` 明细）显示：一局 31 分钟里触发 **10 次**整库
+`police_unified` 查询（`search windows 74 queries 10`），每次 `search_ms`
+**614–794 ms**，单次 `anchors` 约 **128 万**（`anchors 12779444`，
+`query 35604` 个查询哈希）。这不是识别决策问题，而是纯数据结构开销：
+每行倒排都要在 SipHash 的 `HashMap<(i64,i64), usize>` 里做一次随机访问
+插入，之后还要对全表键做一次稳定排序。
+
+合成基准（release，350 万次插入 / 128 万键 / 384 万次查询）：
+
+| 操作 | 现状（SipHash） | 改后 |
+| --- | --- | --- |
+| 计票表插入 | 462 ms | 191 ms（FxHash） |
+| 计票表查询（合并票） | 270 ms | 64 ms（FxHash） |
+| 1.28M anchor 排序 | 168 ms（`sort_by`） | 129 ms（`sort_unstable_by`） |
+| 集合成员判断（3.5M） | 25 ms（std `HashSet<i64>`） | 4.3 ms（FxHashSet） |
+
+### 改动
+
+- `src/radio.rs`：新增 FxHash 风格的 `FxHasher`（`BuildHasherDefault`），
+  把查询期纯内部的整数键表切过去：`upper`/`hits`（`VoteMap`/`HitMap`）、
+  `cached` 倒排缓存、`keep`/`keep_tracks` 过滤集合、
+  `elect_variant_votes` 的 `best`/`elected`、`rank_candidates` 的 `weights`。
+  `counts`（只由查询哈希构成的小表）保持标准哈希。
+- 迭代顺序本来就不保证（`RandomState` 每次进程随机播种），换哈希器不引入
+  新的不确定性；下游比较器都是全序。
+- `rank_candidates` 的排名排序改为 `sort_unstable_by`：比较器在
+  `(score, votes, key)` 上是全序，`key` 是 map 键互不相同，稳定排序对结果
+  没有影响，却要为 128 万项额外分配等大缓冲。排序结果逐项一致。
+- 行为等价：未改动任何投票阈值、权重、排名比较或选举逻辑。
+
+### 验证
+
+- 本地 `cargo fmt --check`、`cargo check --all-targets --locked`、clippy
+  （改动区域无新增警告）通过；
+  `cargo test --locked -- --test-threads=1`：**830 passed / 0 failed**
+  （10 个测试目标，与上一段持平，本段未新增测试，已有排序/投票测试覆盖）。
+- 未发版：`Cargo.toml` 仍是 2.35.4，没有新 tag。
+
 ## 发布记录
 
 - 分支：`main` 发布提交 `aea7828b970aa80ce7a1cb210084d3adc869d64c` 已同步至

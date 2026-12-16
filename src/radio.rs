@@ -25,6 +25,69 @@ use std::{
     sync::{mpsc, Arc, Condvar, Mutex},
 };
 
+/// 快速、非密码学的哈希器（FxHash 风格），只用于查询期的计票与命中映射。
+///
+/// 这些映射是每次整库查询的绝对热点：实机一局 10 次整库查询、每次约 128 万
+/// 个 `(track, shift)` anchor、351 万行倒排。标准库 `HashMap` 的 SipHash
+/// 在这种纯内部、键是整数对的表上开销占大头。合成基准（350 万次插入、
+/// 128 万键，release）：SipHash 插入 462 ms / 3.8M 次查询 270 ms →
+/// Fx 插入 191 ms / 查询 64 ms。
+///
+/// 迭代顺序本来就不保证（`RandomState` 每次进程随机播种），换哈希器不会
+/// 引入新的不确定性；下游所有排序都有全序比较器兜底。
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(FX_SEED);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+    #[inline]
+    fn write_i64(&mut self, value: i64) {
+        self.add(value as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+/// 计票表：`(track, shift)` → 票数。
+type VoteMap = HashMap<(i64, i64), usize, FxBuild>;
+/// 命中表：`(track, shift)` → 命中的 `(hash, offset)`。
+type HitMap = HashMap<(i64, i64), Vec<(u32, i32)>, FxBuild>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuild>;
+type FxHashSet<K> = HashSet<K, FxBuild>;
+
 const MUSIC_MATCH_COAST: f64 = 5.0;
 const MUSIC_SILENCE_HOLD: f64 = 1.5;
 /// How far a fresh lock may pull a speech caption's clock back.
@@ -1179,25 +1242,21 @@ fn rare_weight(count: usize, cap: usize) -> f64 {
 ///
 /// 上游 `rolling_votes::top_if` 只对头部候选做这个合并，我们现在也一样：
 /// 表里存精确票，要比较时才合并。
-fn merged_votes(
-    upper: &std::collections::HashMap<(i64, i64), usize>,
-    track: i64,
-    shift: i64,
-) -> usize {
+fn merged_votes(upper: &VoteMap, track: i64, shift: i64) -> usize {
     upper.get(&(track, shift - 1)).copied().unwrap_or(0)
         + upper.get(&(track, shift)).copied().unwrap_or(0)
         + upper.get(&(track, shift + 1)).copied().unwrap_or(0)
 }
 
 fn rank_candidates(
-    upper: &std::collections::HashMap<(i64, i64), usize>,
-    hits: &std::collections::HashMap<(i64, i64), Vec<(u32, i32)>>,
+    upper: &VoteMap,
+    hits: &HitMap,
     counts: &std::collections::HashMap<u32, usize>,
     cap: usize,
 ) -> Vec<((i64, i64), usize)> {
     // 每个哈希的稀有度权重只取决于它在库里出现的次数，先一次算好，
     // 不要在每个候选的每条命中上重复算 `ln_1p`。
-    let weights: std::collections::HashMap<u32, f64> = counts
+    let weights: FxHashMap<u32, f64> = counts
         .iter()
         .map(|(&hash, &seen)| (hash, rare_weight(seen.min(cap).max(1), cap)))
         .collect();
@@ -1221,7 +1280,10 @@ fn rank_candidates(
             (key, votes, score)
         })
         .collect();
-    ranked.sort_by(|a, b| {
+    // 比较器在 `(score, votes, key)` 上是全序（`key` 是 map 的键，互不相同），
+    // 不需要稳定排序；整库查询一次要对约 128 万个 anchor 排序，稳定排序还要
+    // 额外分配一份同样大的缓冲。实测 168 ms → 129 ms（release，1.28M 项）。
+    ranked.sort_unstable_by(|a, b| {
         b.2.total_cmp(&a.2)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.0.cmp(&b.0))
@@ -2807,15 +2869,11 @@ fn variant_of(library: &crate::library::Library, track: i64) -> i64 {
 /// highest merged vote count wins (ties: earliest hit, then smallest row), and
 /// only that variant's postings/hits are kept. Votes and hits from different
 /// recordings of one source are never summed.
-fn elect_variant_votes(
-    library: &crate::library::Library,
-    upper: &mut HashMap<(i64, i64), usize>,
-    hits: &mut HashMap<(i64, i64), Vec<(u32, i32)>>,
-) {
+fn elect_variant_votes(library: &crate::library::Library, upper: &mut VoteMap, hits: &mut HitMap) {
     if !library.has_variant_representatives() {
         return;
     }
-    let mut best: HashMap<i64, (usize, i32, i64)> = HashMap::new();
+    let mut best: FxHashMap<i64, (usize, i32, i64)> = FxHashMap::default();
     for &(track, shift) in upper.keys() {
         let merged = merged_votes(upper, track, shift);
         let earliest = hits
@@ -2833,7 +2891,7 @@ fn elect_variant_votes(
     // Keep a bounded list of variants per canonical group: the best variant
     // first, then up to VARIANT_ALTERNATE_LIMIT - 1 alternates. The verifier
     // tries each in turn; votes stay per variant and are never summed.
-    let mut elected: HashMap<i64, Vec<(usize, i32, i64)>> = HashMap::new();
+    let mut elected: FxHashMap<i64, Vec<(usize, i32, i64)>> = FxHashMap::default();
     for (&track, &row) in &best {
         let group = library.canonical_track(track);
         let list = elected.entry(group).or_default();
@@ -6565,7 +6623,7 @@ fn switch_needs_distinct_evidence(channel: Channel) -> bool {
 }
 
 fn switch_allowed(
-    hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+    hits: &HitMap,
     current: i64,
     expected_position: f64,
     winner: i64,
@@ -10124,7 +10182,7 @@ impl Radio {
             return None;
         }
         let main_id = self.library.tracks.get(&main.track)?.id.clone();
-        let mut tally: HashMap<(i64, i64), usize> = HashMap::new();
+        let mut tally: VoteMap = VoteMap::default();
         let mut postings = Vec::new();
         for (index, (frame, hash)) in hashes.into_iter().enumerate() {
             if index % 64 == 0 && self.budget_exceeded() {
@@ -10188,8 +10246,8 @@ impl Radio {
     fn supplement_short(
         &mut self,
         query: &BTreeMap<u32, BTreeSet<i32>>,
-        hits: &mut HashMap<(i64, i64), Vec<(u32, i32)>>,
-        upper: &mut HashMap<(i64, i64), usize>,
+        hits: &mut HitMap,
+        upper: &mut VoteMap,
         duration: f64,
         frame: f64,
         fresh: f64,
@@ -10280,7 +10338,7 @@ impl Radio {
     fn police_proposals(
         &self,
         candidates: &[(usize, i64, i64, f64)],
-        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        hits: &HitMap,
     ) -> Vec<Proposal> {
         let mut props = Vec::new();
         for &(count, track, shift, position) in candidates {
@@ -10315,7 +10373,7 @@ impl Radio {
         time: f64,
         winlen: usize,
         candidates: &[(usize, i64, i64, f64)],
-        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        hits: &HitMap,
         counts: &HashMap<u32, usize>,
     ) {
         // R04: candidate evidence belongs to one analysis window. The
@@ -10400,7 +10458,7 @@ impl Radio {
     fn police_counts(
         &self,
         counts: &HashMap<u32, usize>,
-        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        hits: &HitMap,
         candidates: &[(usize, i64, i64, f64)],
     ) -> Vec<(u32, usize)> {
         let mut used = HashSet::<u32>::new();
@@ -10558,7 +10616,7 @@ impl Radio {
         samples: &[f32],
         time: f64,
         candidates: &[(usize, i64, i64, f64)],
-        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        hits: &HitMap,
         counts: &HashMap<u32, usize>,
     ) -> (Option<Match>, usize) {
         let cap = self.library.config.max_postings;
@@ -10732,36 +10790,35 @@ impl Radio {
         }
 
         self.diag.query_hashes += query.len() as u64;
-        let mut upper = HashMap::<(i64, i64), usize>::new();
+        let mut upper = VoteMap::default();
         let scope = if self.channel == Channel::Npc && only_track.is_none() {
             self.npc_scope_for_nomination()
         } else {
             None
         };
         let mut scope_hits = 0u64;
-        let mut count_hit = |upper: &mut HashMap<(i64, i64), usize>,
-                             postings: &[(i64, i64)],
-                             times: &BTreeSet<i32>| {
-            for &(track, reference) in postings {
-                if only_track.is_some_and(|id| track != id)
-                    || scope.as_ref().is_some_and(|ids| !ids.contains(&track))
-                {
-                    continue;
+        let mut count_hit =
+            |upper: &mut VoteMap, postings: &[(i64, i64)], times: &BTreeSet<i32>| {
+                for &(track, reference) in postings {
+                    if only_track.is_some_and(|id| track != id)
+                        || scope.as_ref().is_some_and(|ids| !ids.contains(&track))
+                    {
+                        continue;
+                    }
+                    if scope.is_some() {
+                        scope_hits += 1;
+                    }
+                    for &offset in times {
+                        // 只记**精确位移**。上游 `compact_postings.py:grouped_votes`
+                        // 也是这么存的：±1 的合并推迟到排名那一步
+                        // （`rolling_votes::top_if`）。我们原来在计票时就展开 ±1，
+                        // 一次查询能把表撑到 250 万条，整库扫描因此要 0.2–1.7 秒，
+                        // 被 `trim` 裁掉的窗就变成「警频那句话没上屏」。
+                        let shift = reference - i64::from(offset);
+                        *upper.entry((track, shift)).or_default() += 1;
+                    }
                 }
-                if scope.is_some() {
-                    scope_hits += 1;
-                }
-                for &offset in times {
-                    // 只记**精确位移**。上游 `compact_postings.py:grouped_votes`
-                    // 也是这么存的：±1 的合并推迟到排名那一步
-                    // （`rolling_votes::top_if`）。我们原来在计票时就展开 ±1，
-                    // 一次查询能把表撑到 250 万条，整库扫描因此要 0.2–1.7 秒，
-                    // 被 `trim` 裁掉的窗就变成「警频那句话没上屏」。
-                    let shift = reference - i64::from(offset);
-                    *upper.entry((track, shift)).or_default() += 1;
-                }
-            }
-        };
+            };
         // 一次查询把每个哈希的倒排表缓存下来，第二遍直接用，免得同一窗对同一个
         // 哈希各查一次索引（上游 `compact_postings.py:106-110` 的 counts 是 O(1)）。
         // 路人按对话范围查倒排：范围里有多少行才和 `max_postings` 比
@@ -10772,7 +10829,10 @@ impl Radio {
             tracks.sort_unstable();
             tracks
         });
-        let mut cached = HashMap::<u32, Vec<(i64, i64)>>::with_capacity(query.len());
+        let mut cached = FxHashMap::<u32, Vec<(i64, i64)>>::with_capacity_and_hasher(
+            query.len(),
+            FxBuild::default(),
+        );
         for (index, (hash, times)) in query.iter().enumerate() {
             // 算力预算：这一遍搜索不是无底洞。预算到了就把这一遍掐掉，
             // 让位给下一拍——慢一拍只是这一窗没提案，不会把整条流水线拖住。
@@ -10795,10 +10855,10 @@ impl Radio {
         }
         self.diag.anchors += upper.len() as u64;
         let floor = config.min_votes / 2;
-        let mut keep = HashSet::<(i64, i64)>::new();
+        let mut keep = FxHashSet::<(i64, i64)>::default();
         // 过了门限的曲目集合：第二遍先在曲目这一层过滤，绝大多数倒排行
         // 不必再进「每个偏移一次哈希查找」的内层循环。
-        let mut keep_tracks = HashSet::<i64>::new();
+        let mut keep_tracks = FxHashSet::<i64>::default();
         for (&(track, shift), _) in &upper {
             // 门限看的是三连合并后的票数（和展开 ±1 时算出来的一样），
             // 但表里只留精确位移。
@@ -10809,7 +10869,7 @@ impl Radio {
                 }
             }
         }
-        let mut hits = HashMap::<(i64, i64), Vec<(u32, i32)>>::new();
+        let mut hits = HitMap::default();
         // How many recordings carry each hash, for the rarity weight. The
         // postings list is already in hand, so this costs nothing extra.
         let mut counts = HashMap::<u32, usize>::with_capacity(query.len());
@@ -11700,13 +11760,7 @@ impl Radio {
     }
 
     /// 记下这一条录音在查询里对上的峰。左右差只认这些峰，不认整段频谱。
-    fn remember_media_pairs(
-        &mut self,
-        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
-        track: i64,
-        shift: i64,
-        queried: usize,
-    ) {
+    fn remember_media_pairs(&mut self, hits: &HitMap, track: i64, shift: i64, queried: usize) {
         if !matches!(self.channel, Channel::Radio | Channel::Music) {
             return;
         }
@@ -13403,11 +13457,11 @@ mod tests {
         // hash values that appear throughout the library.
         use std::collections::HashMap;
         let cap = 240;
-        let mut upper = HashMap::new();
+        let mut upper = VoteMap::default();
         upper.insert((1i64, 0i64), 2usize);
         upper.insert((2i64, 0i64), 2usize);
 
-        let mut hits: HashMap<(i64, i64), Vec<(u32, i32)>> = HashMap::new();
+        let mut hits: HitMap = HitMap::default();
         // Track 1: two hashes that appear in one recording each.
         hits.insert((1, 0), vec![(10, 0), (11, 4)]);
         // Track 2: two hashes that appear at the posting cap.
@@ -13431,9 +13485,9 @@ mod tests {
         // so it must contribute its weight once, not once per hit.
         use std::collections::HashMap;
         let cap = 240;
-        let mut upper = HashMap::new();
+        let mut upper = VoteMap::default();
         upper.insert((1i64, 0i64), 3usize);
-        let mut hits: HashMap<(i64, i64), Vec<(u32, i32)>> = HashMap::new();
+        let mut hits: HitMap = HitMap::default();
         hits.insert((1, 0), vec![(10, 0), (10, 4), (10, 8)]);
         let mut counts = HashMap::new();
         counts.insert(10u32, 1usize);
@@ -13442,9 +13496,9 @@ mod tests {
         let single = rare_weight(1, cap);
         assert!(ranked.len() == 1);
         // Compared against a candidate with two unique hashes, one counts less.
-        let mut upper2 = HashMap::new();
+        let mut upper2 = VoteMap::default();
         upper2.insert((2i64, 0i64), 3usize);
-        let mut hits2: HashMap<(i64, i64), Vec<(u32, i32)>> = HashMap::new();
+        let mut hits2: HitMap = HitMap::default();
         hits2.insert((2, 0), vec![(11, 0), (12, 4)]);
         let mut counts2 = HashMap::new();
         counts2.insert(11u32, 1usize);
@@ -13629,7 +13683,7 @@ mod tests {
         let duration = 2.0;
         let position = 10.0 * frame + duration;
         let shared = vec![(1u32, 80), (2, 84), (3, 88), (4, 92)];
-        let mut hits = HashMap::new();
+        let mut hits = HitMap::default();
         hits.insert((1i64, 10i64), shared.clone());
         hits.insert((2, 10), shared);
         assert!(!switch_allowed(
@@ -19792,8 +19846,7 @@ mod v5_radio_tests {
         let (dir, mut radio) = seeded("p04-independent-evidence", Channel::Police);
         radio.discovery = Some(discovery_for_tests());
         radio.view_probe = 0;
-        let hits: std::collections::HashMap<(i64, i64), Vec<(u32, i32)>> =
-            std::collections::HashMap::new();
+        let hits: HitMap = HitMap::default();
         let counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let low = [(3usize, 1i64, 0i64, 1.0f64)];
         radio.export_window_feed(10.0, 11025, &low, &hits, &counts);
@@ -20320,8 +20373,7 @@ mod v5_radio_tests {
     #[test]
     fn q05_rescue_stage_votes_are_merged() {
         let (dir, mut radio) = seeded("q05-rescue-merge", Channel::Police);
-        let hits: std::collections::HashMap<(i64, i64), Vec<(u32, i32)>> =
-            std::collections::HashMap::new();
+        let hits: HitMap = HitMap::default();
         let counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         // Stage 1: enough for a sequence feed on track 1.
         radio.export_window_feed(10.0, 11025, &[(5, 1, 0, 1.0)], &hits, &counts);
@@ -20922,8 +20974,8 @@ mod j_delivery_tests {
     fn j05_variant_election_keeps_bounded_alternates() {
         let (dir, mut radio) = seeded("variants", Channel::Police);
         radio.library.inject_variant_groups(&[&[1, 2, 3, 4]]);
-        let mut upper: HashMap<(i64, i64), usize> = HashMap::new();
-        let mut hits: HashMap<(i64, i64), Vec<(u32, i32)>> = HashMap::new();
+        let mut upper: VoteMap = VoteMap::default();
+        let mut hits: HitMap = HitMap::default();
         for (index, &track) in [1i64, 2, 3, 4].iter().enumerate() {
             upper.insert((track, 0), 10 - index);
             hits.insert((track, 0), vec![(100 + index as u32, 50 + index as i32)]);
@@ -21184,8 +21236,7 @@ mod r_fix_tests {
     #[test]
     fn r03_rescue_stages_keep_candidates_and_evidence() {
         let (dir, mut radio) = seeded("r03-rescue", Channel::Police);
-        let hits: std::collections::HashMap<(i64, i64), Vec<(u32, i32)>> =
-            std::collections::HashMap::new();
+        let hits: HitMap = HitMap::default();
         let counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         // Stage one nominates track 1 with five votes.
         radio.export_window_feed(10.0, 11025, &[(5, 1, 0, 1.0)], &hits, &counts);
@@ -21214,8 +21265,7 @@ mod r_fix_tests {
     #[test]
     fn r04_candidate_votes_do_not_accumulate_across_windows() {
         let (dir, mut radio) = seeded("r04-window", Channel::Police);
-        let hits: std::collections::HashMap<(i64, i64), Vec<(u32, i32)>> =
-            std::collections::HashMap::new();
+        let hits: HitMap = HitMap::default();
         let counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         radio.export_window_feed(10.0, 11025, &[(5, 1, 0, 1.0)], &hits, &counts);
         assert_eq!(radio.exported_candidate_votes, vec![(1, 1.0, 5)]);
