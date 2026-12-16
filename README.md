@@ -13,6 +13,8 @@ HearClear 覆盖四类内容：
 
 字幕识别全部在本机完成，不上传音频。首次安装需要联网下载字幕库，之后即可离线使用。
 
+> 公开下载与更新源：[mpegavi/hearclear-updates](https://github.com/mpegavi/hearclear-updates/releases)。源码仓库为私有，用户请从该公开仓库的 Releases 下载安装包。
+
 ## 系统要求
 
 - 64 位 Windows 11（内部版本 20348 或更高；HearClear 使用 Windows 进程音频采集，参见 [Microsoft Application Loopback Audio 示例](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)）。
@@ -22,7 +24,7 @@ HearClear 覆盖四类内容：
 
 ## 安装
 
-1. 在 [Releases](https://github.com/mpegavi/HearClear/releases/latest) 页面下载最新的 `HearClear-vX.Y.Z-windows-x64.zip`。
+1. 在 [Releases](https://github.com/mpegavi/hearclear-updates/releases/latest) 页面下载最新的 `HearClear-vX.Y.Z-windows-x64.zip`。
 2. 右键解压。解压目录中包含 `HearClear.dll`、`HearClear-Setup.exe`、`HearClear-fonts` 文件夹以及许可说明文件。
 3. 退出游戏。把 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 文件夹一起复制到 DelusionFix 的 `DF\mods` 目录。字体文件夹保留在 DLL 旁边，不需要单独安装字体。
 4. 双击 `HearClear-Setup.exe` 打开设置程序，进入 **「资源下载」** 页。勾选需要的字幕库，点击 **「下载／更新所选」**，等待安装完成。
@@ -81,7 +83,7 @@ DF\mods\
 - **警频与警情**：警频显示模式（仅播报／播报＋警情卡／仅警情卡）、播报条数、列表翻页时长。
 - **位置预览**：拖动或缩放各字幕区域，导出 `hud-layout.json`；也可导入已有布局。
 - **资源下载**：下载或更新四个字幕库，显示上游版本与每个库的安装状态。
-- **关于**：版本信息、功能说明与许可。
+- **关于**：版本信息、功能说明与许可；「检查新版本」可下载并安装程序更新。
 
 修改后点击 **「保存设置」**，显示样式与快捷键会在游戏内立即生效。更换数据库语言或资源目录后需要重启游戏。
 
@@ -96,8 +98,12 @@ DF\mods\
 
 ## 更新
 
+**自动更新**：打开设置程序（游戏内按 `Ctrl + Shift + U` 或双击 `HearClear-Setup.exe`），进入 **「关于」** 页，点击 **「检查新版本」**。有新版本时会从公开更新源下载安装包，校验长度与 SHA-256 后自动替换。
+
+**手动更新**：
+
 1. 退出游戏。
-2. 下载新版本的 `windows-x64.zip` 并解压。
+2. 从 [Releases](https://github.com/mpegavi/hearclear-updates/releases/latest) 下载新版本的 `windows-x64.zip` 并解压。
 3. 用解压出的 `HearClear.dll`、`HearClear-Setup.exe` 与 `HearClear-fonts` 替换 `DF\mods` 中的同名文件。
 4. 重新启动游戏。已安装的字幕库和 `hearclear.json` 设置会保留。
 
@@ -118,6 +124,7 @@ DF\mods\
 | 频道显示「已加载」但没有字幕 | 检查该频道开关与「默认显示字幕」；确认游戏为窗口化或无边框窗口模式；先用有主持人说话的电台验证。库里没有收录的声音不会出字幕。 |
 | 有电台对白但没有歌词 | 电台与歌词是两个独立的库，请在「频道状态」分别检查两者的加载状态；只有收录的歌曲会显示歌词。 |
 | 资源下载失败 | 重新勾选同一个包继续下载，已下载并通过校验的部分会复用；检查磁盘剩余空间，警频包需要额外解压空间。 |
+| 「检查新版本」失败 | 确认网络能访问公开更新源（`raw.githubusercontent.com` 或镜像地址）；稍后重试，或按「更新」一节的步骤手动下载替换。 |
 | 加载失败或行为异常 | 用记事本打开 `DF\mods\hearclear.log`。`WASAPI process loopback ready` 表示音频采集已启动，`resource ready` 表示数据库已打开。反馈问题时请附上日志最后约 20 行，并说明涉及的频道。 |
 
 ## 从旧版（gamesub.dll）迁移
