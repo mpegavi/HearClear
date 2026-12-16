@@ -365,13 +365,13 @@ fn temporal_median(frames: &mut [[f64; BINS + 1]], size: usize) {
     for bin in 0..BINS {
         sorted.clear();
         // t = 0 的窗口是 [0, min(count - 1, half)]。
-        for other in 0..(half + 1).min(count) {
-            insert_sorted(&mut sorted, source[other][bin]);
+        for row in source.iter().take((half + 1).min(count)) {
+            insert_sorted(&mut sorted, row[bin]);
         }
         for time in 0..count {
             if time > 0 {
                 // 左边界右移一帧时，最老的那一个值离开窗口。
-                if time - 1 >= half {
+                if time > half {
                     remove_sorted(&mut sorted, source[time - 1 - half][bin]);
                 }
                 // 右边界走到末尾之后窗口不再增长。
