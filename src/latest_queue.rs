@@ -78,6 +78,7 @@ pub struct LatestQueue<T> {
 
 impl<T> LatestQueue<T> {
     /// 容量至少为 1。启动积压不额外保留（`hard_cap` 等于 `capacity`）。
+    #[cfg(test)]
     pub fn new(capacity: usize) -> Self {
         Self::with_startup_buffer(capacity, capacity)
     }

@@ -98,7 +98,7 @@ impl AnimationSettlement {
 
     /// 这一帧要不要画：任何重绘原因成立，或者还欠一帧动画终态。
     pub fn redraw(self, reasons: RedrawReasons) -> bool {
-        reasons.needs_redraw() || self.pending
+        reasons.needs_redraw() || self.pending()
     }
 
     /// 一次绘制尝试之后更新状态。
