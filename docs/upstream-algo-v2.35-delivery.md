@@ -86,6 +86,19 @@
 - 04 未实现 `layout_oversize` 明确降级提示/诊断；02 轮次隔离依赖 90s 历史窗口。
 - 未实测 Normal 零关键事件丢失、p95 ≤5% 且 ≤2ms 等性能目标。
 
+## v2.35.2 热修复（2026-12-16）
+
+实机日志（`hearclear.log`，版本 2.35.1）与截图显示多条警情文字堆叠。复核确认是 v2.35.0/2.35.1
+新增的整组排版循环里，`draw_card_dim` 在预演每行后把 `trial_top` 设成了行首而不是行底
+（缺少 `trial_top = end;`），后续逻辑行从上一行行首附近继续排，导致多组情报重叠绘制。
+修复为每行成功排下后推进 `trial_top = end`；整组折叠/幽灵过滤逻辑不变。
+
+本地验证：`cargo fmt --check`、`rustfmt --edition 2021 --check src/plugin/mod.rs
+src/plugin/overlay.rs`、`cargo check --all-targets --locked` 通过；
+`cargo test --locked -- --test-threads=1`：**820 passed / 0 failed**（10 个测试目标，
+跨平台逻辑与 v2.35.1 一致）。Windows 编译与发布由 tag CI 验证。`artifacts/card-trace/after/`
+回放产物仍为 v2.35.1 生成（本次只改 Windows 排版代码，未重跑真实回放）。
+
 ## 发布记录
 
 - 分支：`main` 发布提交 `aea7828b970aa80ce7a1cb210084d3adc869d64c` 已同步至

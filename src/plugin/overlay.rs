@@ -3810,6 +3810,8 @@ fn draw_card_dim(
                 break;
             }
             positions.push((index, trial_top, end));
+            // 下一行/下一组从这一行的底边继续，不能停在行首，否则后续行会叠上来。
+            trial_top = end;
             trial_previous = Some(row.block);
         }
         if fits {
