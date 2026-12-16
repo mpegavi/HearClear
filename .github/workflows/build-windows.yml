@@ -68,6 +68,7 @@ jobs:
           name: hearclear-windows-x64
           path: ${{ runner.temp }}/hearclear-package/
           if-no-files-found: error
+          retention-days: 1
 
   publish:
     if: github.ref_type == 'tag'
