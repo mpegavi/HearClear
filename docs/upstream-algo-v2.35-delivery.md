@@ -124,3 +124,26 @@ src/plugin/overlay.rs`、`cargo check --all-targets --locked` 通过；
   published_at 2026-12-16T10:08:12Z）资产大小与 sha256 同样一致（镜像资产已通过认证 API
   下载复核，31,721,172 字节，sha256
   `a9007bbb9b56d6ff5e23bbb47ca61a22d8869de908ab582462b0464aa82cfd29`）。
+
+### v2.35.2 发布记录
+
+- 分支：`main` 发布提交 `dc1f90deedafd137a4daed1c045512e65185a515` 已同步至
+  `task/audio-v2-v4`；annotated tag `v2.35.2`（tag 对象
+  `6f8711777177df1b36db2a48b70dd9f93f17e4c3`）指向
+  `dc1f90deedafd137a4daed1c045512e65185a515`。本段发布记录提交不在 tag 内。
+- Windows tag 发布构建：run `49789594288`
+  （https://github.com/mpegavi/HearClear/actions/runs/49789594288），success
+  （created_at 2026-12-16T11:49:03Z，updated_at 2026-12-16T11:51:56Z），build 与 publish
+  job 均 success。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.35.2
+  （published_at 2026-12-16T11:51:48Z），资产 `HearClear-v2.35.2-windows-x64.zip`
+  （31,721,126 字节，sha256
+  `e66f94f5041a19d3079de2400c7a165695cc18a4fa8500bb4fd9cb3d3db09488`）。
+  已通过认证 API 资产地址（`Accept: application/octet-stream`）下载复核：下载大小
+  31,721,126 字节、sha256 与 Release API 报告的 `size` / `digest` 一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.35.2（commit
+  `4a6a3da5c053`，2026-12-16T11:51:52Z，zip/size/sha256 与 Release 资产一致）；镜像
+  Release `v2.35.2`（https://github.com/mpegavi/hearclear-updates/releases/tag/v2.35.2，
+  published_at 2026-12-16T11:51:49Z）资产大小与 sha256 同样一致（镜像资产已通过认证 API
+  下载复核，31,721,126 字节，sha256
+  `e66f94f5041a19d3079de2400c7a165695cc18a4fa8500bb4fd9cb3d3db09488`）。
