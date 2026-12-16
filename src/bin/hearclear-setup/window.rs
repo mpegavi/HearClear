@@ -1531,6 +1531,24 @@ unsafe extern "system" fn window_proc(
     if let Some(result) = theme::handle_color(message, wparam, lparam) {
         return result;
     }
+    // 取色对话框是模态的，会继续泵消息给自绘色块（WM_DRAWITEM）。这里只拿
+    // 不可变借用：外层若拿着可变借用，模态期间色块就画不出来。
+    if message == WM_COMMAND {
+        let control_id = wparam & 0xffff;
+        let notification = (wparam >> 16) as u32;
+        if notification == BN_CLICKED
+            && (preferences::FIRST_COLOR_PICKER..=preferences::LAST_COLOR_PICKER)
+                .contains(&control_id)
+        {
+            let state = unsafe {
+                (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SetupWindow>).as_ref()
+            };
+            if let Some(state) = state.and_then(|state| state.try_borrow().ok()) {
+                state.appearance.choose_color(hwnd, control_id);
+            }
+            return 0;
+        }
+    }
     if matches!(
         message,
         WM_COMMAND | WM_TIMER | WM_CLOSE | WM_SIZE | WM_GETMINMAXINFO | WM_DPICHANGED
@@ -1548,12 +1566,6 @@ unsafe extern "system" fn window_proc(
                         (STYLES_TAB, BN_CLICKED) => state.show_page(Page::Styles),
                         (APPEARANCE_TAB, BN_CLICKED) => state.show_page(Page::Appearance),
                         (POLICE_TAB, BN_CLICKED) => state.show_page(Page::Police),
-                        (
-                            id @ preferences::FIRST_COLOR_PICKER..=preferences::LAST_COLOR_PICKER,
-                            BN_CLICKED,
-                        ) => {
-                            state.appearance.choose_color(hwnd, id);
-                        }
                         (POSITION_TAB, BN_CLICKED) => state.show_page(Page::Position),
                         (RESET_POSITIONS, BN_CLICKED) => state.preview.reset(),
                         (CHANNELS_TAB, BN_CLICKED) => state.show_page(Page::Channels),
