@@ -9777,6 +9777,8 @@ impl Radio {
         if voice_only || position > self.library.tracks[&track].duration + landmark_tail {
             return Ok(None);
         }
+        // J05：竞争者一律是另一条录音——同源变体备选不压低主候选的领先门。
+        // 没有变体时 variant_of 退化为自身，此口径与原来的「次席票数」完全一致。
         let runner_up = candidates
             .iter()
             .skip(1)
