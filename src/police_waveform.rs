@@ -30,7 +30,7 @@ struct Manifest {
 
 pub struct Bank {
     entries: Vec<u8>,
-    packets: File,
+    packets: Option<File>,
     packet_bytes: u64,
     full_basis: Vec<f32>,
     sparse_basis: Vec<f32>,
@@ -95,7 +95,7 @@ impl Bank {
         }
         Ok(Self {
             entries,
-            packets,
+            packets: Some(packets),
             packet_bytes: manifest.packet_bytes,
             full_basis: basis(176),
             sparse_basis: basis(352),
@@ -130,9 +130,12 @@ impl Bank {
         {
             return Err("Invalid waveform packet extent".into());
         }
+        let Some(packets) = self.packets.as_mut() else {
+            return Ok(None);
+        };
         let mut packet = vec![0; length];
-        self.packets.seek(SeekFrom::Start(offset))?;
-        self.packets.read_exact(&mut packet)?;
+        packets.seek(SeekFrom::Start(offset))?;
+        packets.read_exact(&mut packet)?;
         let maximum = ((duration + 1.0).min(60.0) * RATE as f64).ceil() as usize;
         let pcm = Arc::<[f32]>::from(self.decode(&packet, maximum)?);
         cache_admit(
@@ -143,6 +146,33 @@ impl Bank {
             Arc::clone(&pcm),
         );
         Ok(Some(pcm))
+    }
+
+    /// N05: test-only bank backed by already decoded (filtered) references.
+    /// `reference` checks the cache before touching packet storage, so a
+    /// synthetic bank needs no proprietary packet files.
+    #[cfg(test)]
+    pub(crate) fn with_cached(references: Vec<(i64, Vec<f32>)>) -> Self {
+        let mut cache = VecDeque::new();
+        let mut cache_bytes = 0;
+        for (track, pcm) in references {
+            cache_admit(
+                &mut cache,
+                &mut cache_bytes,
+                CACHE_BYTES,
+                track,
+                Arc::from(pcm),
+            );
+        }
+        Self {
+            entries: Vec::new(),
+            packets: None,
+            packet_bytes: 0,
+            full_basis: Vec::new(),
+            sparse_basis: Vec::new(),
+            cache,
+            cache_bytes,
+        }
     }
 
     fn decode(&self, packet: &[u8], max_samples: usize) -> Result<Vec<f32>> {
