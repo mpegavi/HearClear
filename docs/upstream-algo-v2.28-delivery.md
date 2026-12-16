@@ -44,7 +44,17 @@
 
 ## 发布记录
 
-待发布后补充。
+- 分支：`main` 发布提交 `f644135` 同步至 `task/audio-v2-v4`；annotated tag `v2.28.0` 指向
+  `f644135`（tag 对象 `6fcc6f1338fde9fc701d1adbefb1ec1016384407`）。本段发布记录提交不在 tag 内。
+- Windows tag 发布构建：run `49715279237`
+  （https://github.com/mpegavi/HearClear/actions/runs/49715279237），success。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.28.0
+  （published_at 2026-12-16T04:08:11Z），资产 `HearClear-v2.28.0-windows-x64.zip`
+  （31,604,903 字节，sha256 `8f5611aad1ea16d001ef45064fb31898fce4a0ee7fa12024ef1061a12e1a5602`）。
+  已通过认证 API 资产地址下载复核：下载大小 31,604,903 字节、sha256 与 Release API 报告的
+  `size` / `digest` 一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.28.0（published 2026-12-16，
+  zip/size/sha256 与 Release 资产一致）；镜像 Release `v2.28.0` 资产大小与 sha256 同样一致。
 
 ## 如实保留的差异与阻塞
 
