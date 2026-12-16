@@ -36,6 +36,19 @@
 - `cargo fmt`、`cargo check --all-targets --locked` 通过。
 - `cargo test --locked -- --test-threads=1`：**750 passed / 0 failed**（含新增 J02/J05/J07/J08/J09 用例）。
 
+## 发布记录
+
+- 分支：`main` 发布提交 `9a13286` 同步至 `task/audio-v2-v4`；annotated tag `v2.25.0` 指向
+  `9a13286`（tag 对象 `f6b8ef2283131ad6338cb22eabcbffc871b75afa`）。发布后 `3a0fd4c`
+  （runner-up 注释补充）已同步两个分支；该提交不在 tag 内。
+- Windows tag 发布构建：run `49688015898`
+  （https://github.com/mpegavi/HearClear/actions/runs/49688015898），success。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.25.0
+  （published_at 2026-12-16T00:59:19Z），资产 `HearClear-v2.25.0-windows-x64.zip`
+  （31,584,779 字节，sha256 `754eacfba7387dc3176c0c3f031ca8dca71687acf33480f937cbbdcc4486a1d5`）。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.25.0，zip/size/sha256 与
+  GitHub Release 资产一致。
+
 ## 如实保留的差异与阻塞
 
 - **闭源上游 native 前端与索引格式不移植**；只按 GPL Python 规则重写。
