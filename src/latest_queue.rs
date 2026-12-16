@@ -14,6 +14,13 @@
 //! 计数（`dropped()`），由调用方写进日志。丢包在时间轴上留下一个洞，识别侧
 //! 靠它原有的 gap 检测重新对齐——这正是上游 `invalidateGap("tap overflow")`
 //! 做的事。
+//!
+//! 但「丢最旧」只适用于**消费端已经跟得上**的时候。插件启动时，识别线程要先
+//! 加载通道资源库（警频 113 万条 track，实机 9~23 秒），这期间采集线程照常
+//! 推包，队列（稳态 256 包）会被塞满，于是**启动那几秒的音频整段被挤掉**：
+//! 实机两局分别丢了警频 645 / 1999 包、npc 868 包。
+//! `with_startup_buffer` 给队列留一个启动积压区：消费端还没开始取包时，队列
+//! 可以涨到 `hard_cap`；积压消化完（或涨过 `hard_cap`）才回到稳态的「丢最旧」。
 
 // 运行时只有 Windows 的 `plugin` 用它；在别的平台上编译测试目标以外的代码时
 // 这些 API 自然是「没用过」，不该变成警告。
@@ -47,39 +54,79 @@ struct State<T> {
     items: VecDeque<T>,
     closed: bool,
     dropped: u64,
+    /// 消费端还没开始取包时压进来的那批包，还剩几个没被取走。
+    ///
+    /// 它们是「启动积压」：识别线程正等着这段音频，把它按「丢最旧」挤掉，等于
+    /// 把插件启动那几秒的电台整段丢掉。
+    startup_pending: usize,
+    /// 消费端是不是已经开始取包了。
+    consumer_started: bool,
 }
 
 /// 单生产者、单消费者的有界队列：满了丢最旧的，留最新的。
+///
+/// `capacity` 是**稳态**的容量：消费端跟得上时，队列最多留这么多包，多了就丢
+/// 最旧的（上游语义：只识别最新的窗）。`with_startup_buffer` 另给一个
+/// `hard_cap`：消费端**还没开始取包**时，队列可以先涨到 `hard_cap`，把启动
+/// 积压保住；积压消化完（或涨过 `hard_cap`）才回到 `capacity` 的稳态语义。
 pub struct LatestQueue<T> {
     state: Mutex<State<T>>,
     wake: Condvar,
     capacity: usize,
+    hard_cap: usize,
 }
 
 impl<T> LatestQueue<T> {
-    /// 容量至少为 1。
+    /// 容量至少为 1。启动积压不额外保留（`hard_cap` 等于 `capacity`）。
     pub fn new(capacity: usize) -> Self {
+        Self::with_startup_buffer(capacity, capacity)
+    }
+
+    /// 稳态容量 `capacity`，启动积压最多留 `hard_cap` 个包。
+    pub fn with_startup_buffer(capacity: usize, hard_cap: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
             state: Mutex::new(State {
                 items: VecDeque::new(),
                 closed: false,
                 dropped: 0,
+                startup_pending: 0,
+                consumer_started: false,
             }),
             wake: Condvar::new(),
-            capacity: capacity.max(1),
+            capacity,
+            hard_cap: hard_cap.max(capacity),
         }
     }
 
-    /// 放进一个新包。队列满了就把最旧的一包丢掉。
+    /// 放进一个新包。
+    ///
+    /// 消费端还没开始取包时，这包是启动积压的一部分，队列涨到 `hard_cap` 为止
+    /// 都留着；消费端开始取包之后，稳态下满了就丢最旧的一包。积压还没消化完
+    /// 时同样不挤它——挤掉的正是识别线程正等着的那段音频。
     pub fn push(&self, item: T) -> Pushed {
         let mut state = self.lock();
         if state.closed {
             return Pushed::Kept;
         }
+        if !state.consumer_started && state.items.len() < self.hard_cap {
+            state.items.push_back(item);
+            state.startup_pending += 1;
+            self.wake.notify_one();
+            return Pushed::Kept;
+        }
+        let limit = if !state.consumer_started || state.startup_pending > 0 {
+            self.hard_cap
+        } else {
+            self.capacity
+        };
         let mut result = Pushed::Kept;
-        while state.items.len() >= self.capacity {
+        while state.items.len() >= limit {
             state.items.pop_front();
             state.dropped += 1;
+            if state.startup_pending > 0 {
+                state.startup_pending -= 1;
+            }
             result = Pushed::DroppedOldest;
         }
         state.items.push_back(item);
@@ -93,6 +140,10 @@ impl<T> LatestQueue<T> {
         let mut state = self.lock();
         loop {
             if let Some(item) = state.items.pop_front() {
+                state.consumer_started = true;
+                if state.startup_pending > 0 {
+                    state.startup_pending -= 1;
+                }
                 return Popped::Item(item);
             }
             if state.closed {
@@ -254,5 +305,71 @@ mod tests {
             queue.pop_timeout(Duration::from_millis(10)),
             Popped::Closed
         ));
+    }
+
+    /// 启动积压：消费端还没开始取包时，队列不能按「丢最旧」把这段音频挤掉。
+    ///
+    /// 实机情形：插件启动后警频库要加载 9~23 秒，这期间采集线程推了 900~2300
+    /// 包，稳态容量 256，于是启动那几秒的电台整段被丢掉（丢了 645~1999 包）。
+    #[test]
+    fn the_startup_backlog_is_kept_until_the_consumer_starts() {
+        let queue = LatestQueue::with_startup_buffer(2, 16);
+        for sequence in 0..12u64 {
+            assert_eq!(queue.push(sequence), Pushed::Kept);
+        }
+        assert_eq!(
+            queue.dropped(),
+            0,
+            "the startup backlog must not be dropped"
+        );
+        assert_eq!(queue.len(), 12);
+        // 消费端一上来拿到的就是最早那一包，中间没有被挤掉。
+        match queue.pop_timeout(Duration::from_millis(10)) {
+            Popped::Item(item) => assert_eq!(item, 0),
+            other => panic!("expected the oldest backlog item, got {other:?}"),
+        }
+        assert_eq!(queue.dropped(), 0);
+    }
+
+    /// 积压消化完之后，队列回到稳态语义：满了丢最旧的。
+    #[test]
+    fn the_steady_state_bound_returns_after_the_backlog_is_drained() {
+        let queue = LatestQueue::with_startup_buffer(2, 16);
+        for sequence in 0..3u64 {
+            queue.push(sequence);
+        }
+        for expected in 0..3u64 {
+            match queue.pop_timeout(Duration::from_millis(10)) {
+                Popped::Item(item) => assert_eq!(item, expected),
+                other => panic!("expected the backlog item {expected}, got {other:?}"),
+            }
+        }
+        // 积压清空：又开始按稳态容量丢最旧。
+        assert_eq!(queue.push(3), Pushed::Kept);
+        assert_eq!(queue.push(4), Pushed::Kept);
+        assert_eq!(queue.push(5), Pushed::DroppedOldest);
+        assert_eq!(queue.dropped(), 1);
+        match queue.pop_timeout(Duration::from_millis(10)) {
+            Popped::Item(item) => assert_eq!(item, 4),
+            other => panic!("expected the newer item, got {other:?}"),
+        }
+    }
+
+    /// 启动积压也有上限：内存不能无限涨，涨过上限才回到「丢最旧」。
+    #[test]
+    fn the_startup_buffer_is_bounded() {
+        let queue = LatestQueue::with_startup_buffer(2, 4);
+        for sequence in 0..10u64 {
+            queue.push(sequence);
+        }
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.dropped(), 6);
+        // 保住的是最新的几包。
+        for expected in 6..10u64 {
+            match queue.pop_timeout(Duration::from_millis(10)) {
+                Popped::Item(item) => assert_eq!(item, expected),
+                other => panic!("expected item {expected}, got {other:?}"),
+            }
+        }
     }
 }

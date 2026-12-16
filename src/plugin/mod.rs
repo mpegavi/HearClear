@@ -328,7 +328,13 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         // 溢出后重建并标 gap）。原来用 `mpsc::sync_channel(256)` 是反过来的：
         // 满了丢最新、留着最旧的 256 包，于是匹配线程永远在补历史，日志里的
         // `late` 只会越涨越大，而真正新采集的那句被丢掉了。
-        let queue = Arc::new(LatestQueue::new(256));
+        //
+        // 启动期另留一段积压区：识别线程要先加载通道资源库（警频 113 万条
+        // track，实机 9~23 秒），这期间采集线程照常推包，256 的稳态容量会被
+        // 塞满，启动那几秒的音频整段被挤掉（实机丢了警频 645~1999 包、npc
+        // 868 包）。所以消费端还没开始取包时，队列可以涨到 4096 包
+        // （约 40 秒音频、峰值约 20MB）；积压消化完就回到 256 的稳态语义。
+        let queue = Arc::new(LatestQueue::with_startup_buffer(256, 4096));
         let worker_queue = Arc::clone(&queue);
         let ended_queue = Arc::clone(&queue);
         let log = log.to_path_buf();
