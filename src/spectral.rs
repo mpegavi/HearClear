@@ -558,7 +558,7 @@ pub fn verify(
 
 pub struct Bank {
     entries: Vec<(u32, u32, u32)>,
-    packets: File,
+    packets: Option<File>,
     packet_bytes: u64,
     cache: VecDeque<(i64, Arc<Spectrum>)>,
 }
@@ -608,7 +608,7 @@ impl Bank {
         }
         Ok(Self {
             entries,
-            packets,
+            packets: Some(packets),
             packet_bytes: manifest.packet_bytes,
             cache: VecDeque::new(),
         })
@@ -634,9 +634,12 @@ impl Bank {
         if end > self.packet_bytes {
             return Err("Spectral template extends past the packet file".into());
         }
+        let Some(packets) = self.packets.as_mut() else {
+            return Ok(None);
+        };
         let mut packet = vec![0; bytes as usize];
-        self.packets.seek(SeekFrom::Start(u64::from(offset)))?;
-        self.packets.read_exact(&mut packet)?;
+        packets.seek(SeekFrom::Start(u64::from(offset)))?;
+        packets.read_exact(&mut packet)?;
         let spectrum =
             Arc::new(decode(&packet).map_err(|error| format!("track {track}: {error}"))?);
         self.cache.push_back((track, Arc::clone(&spectrum)));
@@ -644,6 +647,17 @@ impl Bank {
             self.cache.pop_front();
         }
         Ok(Some(spectrum))
+    }
+
+    /// Test-only bank backed by already decoded short-line templates.
+    #[cfg(test)]
+    pub(crate) fn with_cached(tracks: Vec<(i64, Arc<Spectrum>)>) -> Self {
+        Self {
+            entries: Vec::new(),
+            packets: None,
+            packet_bytes: 0,
+            cache: tracks.into(),
+        }
     }
 }
 

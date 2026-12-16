@@ -331,6 +331,15 @@ struct ResetEvent {
     cleared_facts: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartnerRefresh {
+    Verified,
+    Failed,
+    Missing,
+    Ended,
+    Skipped,
+}
+
 pub struct Radio {
     library: Library,
     /// Where the reference rows of a known recording come from. The NPC
@@ -373,6 +382,10 @@ pub struct Radio {
     /// 出来的：不留一个出口，主线程的序列就只能看见「单拍命中」那一条，认不出
     /// 「这一窗又看见上一句了」。只在警频、且是主视图那一遍里填。
     exported: Option<WindowFeed>,
+    /// P04: candidate evidence votes exported independently of the sequence
+    /// feed, so a window with no >=5-vote sequence proposals still carries its
+    /// lower-vote candidates home.
+    exported_candidate_votes: Vec<(i64, f64, usize)>,
     /// 会话层一共提名过多少次（累计）。日志里用来区分「会话没跑」和
     /// 「会话跑了但一窗都没够票」。
     session_nominated: u64,
@@ -973,6 +986,23 @@ fn pending_open(age: f64, ttl: f64) -> bool {
     age.is_finite() && ttl > 0.0 && age > 0.0 && age <= ttl
 }
 
+/// P05: age of evidence relative to the current audio time, measured from the
+/// original evidence window's capture end. Never negative.
+fn evidence_age(now: f64, capture_end: f64) -> f64 {
+    if now.is_finite() && capture_end.is_finite() {
+        (now - capture_end).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// P04/P05: a sequence candidate uses the feed's own original window and age,
+/// not the proposal's window when Fast/Rescue were merged.
+fn sequence_evidence_basis(polled: &Polled, now: f64, fallback: WindowKey) -> (WindowKey, f64) {
+    let window = polled.feed_key.unwrap_or(fallback);
+    (window, evidence_age(now, window.capture_end))
+}
+
 /// 路人额外探测能不能直接锁定。
 ///
 /// 至少 12 票，并且不少于第二名的两倍。第二名是 0 时按 1 算，所以 12 票仍然要压过「一个人」。
@@ -1348,6 +1378,13 @@ struct CandidateStats {
     second_rejected: u64,
     /// 警情事实提交（`Status::observe`）。
     facts: u64,
+    /// P02: second-lane continuation outcomes, kept apart so a missing
+    /// verification source or exhausted budget is never mistaken for a real
+    /// lane end or a failed acoustic check.
+    continuation_verified: u64,
+    continuation_failed: u64,
+    continuation_missing: u64,
+    continuation_ended: u64,
     /// 最近一次第二路裁决的样本：`{来源} lane cand {track} pos …`。
     sample: Option<String>,
 }
@@ -1371,6 +1408,10 @@ impl CandidateStats {
         self.second_published += other.second_published;
         self.second_rejected += other.second_rejected;
         self.facts += other.facts;
+        self.continuation_verified += other.continuation_verified;
+        self.continuation_failed += other.continuation_failed;
+        self.continuation_missing += other.continuation_missing;
+        self.continuation_ended += other.continuation_ended;
         self.sample = other.sample.clone();
     }
 
@@ -1398,6 +1439,13 @@ impl CandidateStats {
             second_published: delta(self.second_published, previous.second_published),
             second_rejected: delta(self.second_rejected, previous.second_rejected),
             facts: delta(self.facts, previous.facts),
+            continuation_verified: delta(
+                self.continuation_verified,
+                previous.continuation_verified,
+            ),
+            continuation_failed: delta(self.continuation_failed, previous.continuation_failed),
+            continuation_missing: delta(self.continuation_missing, previous.continuation_missing),
+            continuation_ended: delta(self.continuation_ended, previous.continuation_ended),
             sample: self.sample.clone(),
         }
     }
@@ -1705,7 +1753,7 @@ impl WindowDiagnostics {
                 self.residual_ref_micros_max / 1000
             );
             let police = format!(
-                "{police} cands fast {} rescue {} residual {} stream {} dup {} view {} exp {} budget {} ver {} vfail {} main {} second {} second_rej {} facts {}",
+                "{police} cands fast {} rescue {} residual {} stream {} dup {} view {} exp {} budget {} ver {} vfail {} main {} second {} second_rej {} facts {} cont {} cfail {} cmiss {} cend {}",
                 self.candidates.fast,
                 self.candidates.rescue,
                 self.candidates.residual,
@@ -1719,7 +1767,11 @@ impl WindowDiagnostics {
                 self.candidates.main_chosen,
                 self.candidates.second_published,
                 self.candidates.second_rejected,
-                self.candidates.facts
+                self.candidates.facts,
+                self.candidates.continuation_verified,
+                self.candidates.continuation_failed,
+                self.candidates.continuation_missing,
+                self.candidates.continuation_ended
             );
             // V7-01：Rescue 分阶段结局与耗时，以及触发/抑制原因。
             let police = format!(
@@ -2892,6 +2944,7 @@ impl Radio {
             search_reported: WindowDiagnostics::default(),
             scheduler_seen: SchedulerSeen::default(),
             exported: None,
+            exported_candidate_votes: Vec::new(),
             session_nominated: 0,
             session_votes: 0,
             session_lookups: 0,
@@ -3725,6 +3778,10 @@ impl Radio {
             } else {
                 matched
             };
+        // P01: continue an active second lane once per audible police window,
+        // even when this window has no main-lane match. It uses the partner's
+        // own source view PCM and never borrows the main view's samples.
+        self.continue_partner_lane(views, rate, time, matched.or(self.locked))?;
         // 路人快探测只有「强命中」能锁定。没到这个强度就原样返回，待确认的票数不动。
         let startup_commit = self.startup_probe
             && matched.is_some_and(|hit| {
@@ -4446,12 +4503,14 @@ impl Radio {
     }
 
     /// 第二路车道已到自己的录音结尾就释放槽位，不能靠主路还在播放续命。
+    /// P02: missing duration is missing evidence, not a real lane end.
     fn expire_partner_lane(&mut self, time: f64) {
         if let Some(partner) = self.partner {
-            if self.lane_end(&partner).is_none_or(|end| time > end) {
+            if self.lane_end(&partner).is_some_and(|end| time > end) {
                 self.partner = None;
                 self.partner_view = None;
                 self.partner_cached = None;
+                self.diag.candidates.continuation_ended += 1;
             }
         } else {
             self.partner_view = None;
@@ -4666,8 +4725,12 @@ impl Radio {
         }
         // A partner whose own lane has not ended and whose evidence is still
         // fresh survives the main switch; a third lane never evicts it.
-        let still_valid =
-            partner.observed_at <= time && self.lane_end(&partner).is_some_and(|end| time <= end);
+        // P02: unknown duration is missing evidence, not a lane end.
+        let still_valid = partner.observed_at <= time
+            && match self.lane_end(&partner) {
+                Some(end) => time <= end,
+                None => true,
+            };
         if !still_valid {
             self.partner = None;
             self.partner_view = None;
@@ -4781,6 +4844,9 @@ struct Published {
     /// 这一窗交给序列的原料。不是只有跑出来那一条：序列认得的是「哪一句、
     /// 从哪儿接」，单个 `matched` 说不了这件事。
     feed: WindowFeed,
+    /// P04/O05: bounded candidate votes `(track, position, votes)` for this
+    /// result, stored independently of the sequence proposal feed.
+    candidate_votes: Vec<(i64, f64, usize)>,
     #[allow(dead_code)]
     micros: u64,
     /// 这份结论的窗口身份。主线程只认与自己这一路视图对得上的。
@@ -4805,9 +4871,6 @@ struct WindowFeed {
     props: Vec<Proposal>,
     /// 命中哈希的稀有度（`hash -> 倒排表长度`），给 `Sequence` 的权重用。
     counts: Vec<(u32, usize)>,
-    /// O05: all bounded candidate votes from the worker pass `(track, position,
-    /// votes)`, independent of the sequence's >=5 vote proposal threshold.
-    candidate_votes: Vec<(i64, f64, usize)>,
 }
 
 /// 一次 `poll()` 的结果：可能什么都没回来，也可能只带回发现线程的计数
@@ -4958,6 +5021,9 @@ struct Polled {
     /// 搜索线程这一窗的提名与命中，按序列要的形状带回来。主线程拿它喂
     /// `Sequence::step_many`，序列才知道「这一窗又看见谁了、接在哪儿」。
     feed: Option<WindowFeed>,
+    /// P04/P05: original evidence window of `feed`, kept separate from the
+    /// proposal candidate's window when Fast and Rescue merge.
+    feed_key: Option<WindowKey>,
     /// 保留给协议完整；V6 G03 起 worker 诊断由 `Discovery::worker_diag` 汇总，
     /// owner 不再从 poll 合并（防止 publish/poll 重复计数）。
     #[allow(dead_code)]
@@ -5443,11 +5509,15 @@ impl Discovery {
         let source = published.kind;
         let key = published.key;
         let view = published.view;
-        // O05: compute each candidate's evidence from this result's own feed
-        // and diagnostics. Fast and Rescue never share one evidence lookup.
+        // P05: evidence age is measured from the original evidence window end,
+        // not fabricated as `published.time - observed_at` (both are result
+        // time after polling and would always be zero).
+        let evidence_age = evidence_age(now, key.capture_end);
+        // O05/P04: compute each candidate's evidence from this result's own
+        // candidate votes and diagnostics. Fast and Rescue never share one
+        // evidence lookup, and sequence proposals are not needed for it.
         let evidence = |matched: Match| -> PoolEvidence {
             let votes = published
-                .feed
                 .candidate_votes
                 .iter()
                 .filter(|&&(rid, position, _)| {
@@ -5477,7 +5547,7 @@ impl Discovery {
                 correlation: 0.0,
                 residual_correlation: 0.0,
                 verified: matched.waveform,
-                age: (published.time - matched.observed_at).max(0.0),
+                age: evidence_age,
             }
         };
         let candidate = |matched: Match| PolledCandidate {
@@ -5488,6 +5558,7 @@ impl Discovery {
             evidence: evidence(matched),
         };
         let feed = (source != SearchKind::PoliceRescue).then(|| published.feed.clone());
+        let feed_key = feed.as_ref().map(|_| key);
         Polled {
             proposal: published.matched.map(candidate),
             partner: published.partner.map(candidate),
@@ -5500,6 +5571,7 @@ impl Discovery {
             expired: false,
             // 提案一旦过期就不再进序列；rescue 的结果只提名，不喂序列。
             feed,
+            feed_key,
             diagnostics: Some(published.diagnostics.clone()),
             source: Some(source),
             key: Some(key),
@@ -5665,6 +5737,7 @@ fn discovery_loop(
             .unwrap_or_else(|poison| poison.into_inner())
             .merge(&diagnostics);
         let feed = searcher.exported.take().unwrap_or_default();
+        let candidate_votes = std::mem::take(&mut searcher.exported_candidate_votes);
         let published = Published {
             generation: job.generation,
             time: job.time,
@@ -5677,6 +5750,7 @@ fn discovery_loop(
                 winlen: task.pcm.len(),
                 ..feed
             },
+            candidate_votes,
             micros,
             key: task.key,
             kind: task.kind,
@@ -5763,7 +5837,6 @@ struct ResidualOutcome {
     epoch: u64,
     window: u64,
     view: usize,
-    time: f64,
     main_track: i64,
     main_position: f64,
     capture_start: f64,
@@ -6015,7 +6088,6 @@ fn residual_search(
                 epoch: task.epoch,
                 window: task.window,
                 view: task.view,
-                time: task.time,
                 main_track: task.main_track,
                 main_position: task.main_position,
                 capture_start: task.capture_start,
@@ -6720,6 +6792,7 @@ impl Radio {
         // 每个任务重新观测一遍，上一窗的提名不能带到下一窗：序列靠 `stamp`
         // 判断新旧，留着旧提案会让同一窗被喂两次。
         self.exported = None;
+        self.exported_candidate_votes.clear();
     }
 
     fn probe(&mut self, samples: &[f32], time: f64) -> Result<Heard> {
@@ -7025,6 +7098,10 @@ impl Radio {
         // M04: 搜索线程结论的原始证据窗口来自结果自带的 `key`；当前复核窗口
         // 由候选池在裁决时记录，两者分开保留。
         let worker_window = polled.key.unwrap_or(self.pool_window);
+        // P04/P05: the sequence feed keeps its own original window; a Rescue
+        // proposal merged into `polled.key` must not rewrite the Fast feed's
+        // identity or evidence age.
+        let (sequence_window, sequence_age) = sequence_evidence_basis(&polled, time, worker_window);
         // M02: 先把当前视图的 Stream 候选放进池子——普通主路（序列确认/单拍
         // 胜出/提案确认）随后提前返回时，Stream 候选已经在了。
         let stream_hit = self.push_stream_nomination(time);
@@ -7063,7 +7140,7 @@ impl Radio {
             correlation: 0.0,
             residual_correlation: 0.0,
             verified: candidate.waveform,
-            age: 0.0,
+            age: sequence_age,
         };
         let (winner, beat) =
             sequence_first(sequenced, single, &|track| variant_of(&self.library, track));
@@ -7076,7 +7153,7 @@ impl Radio {
                         CandidateSource::Sequence,
                         candidate,
                         sequence_evidence(candidate, seq_confirmed_votes),
-                        worker_window,
+                        sequence_window,
                     );
                 }
                 if let Some(candidate) = second {
@@ -7084,7 +7161,7 @@ impl Radio {
                         CandidateSource::Sequence,
                         candidate,
                         sequence_evidence(candidate, second_votes),
-                        worker_window,
+                        sequence_window,
                     );
                 }
             }
@@ -7094,7 +7171,7 @@ impl Radio {
                         CandidateSource::Sequence,
                         candidate,
                         sequence_evidence(candidate, seq_continued_votes),
-                        worker_window,
+                        sequence_window,
                     );
                 }
                 if let Some(candidate) = continued_second {
@@ -7102,7 +7179,7 @@ impl Radio {
                         CandidateSource::Sequence,
                         candidate,
                         sequence_evidence(candidate, continued_second_votes),
-                        worker_window,
+                        sequence_window,
                     );
                 }
             }
@@ -7320,67 +7397,140 @@ impl Radio {
         finish(self, Heard::Found(continued))
     }
 
+    /// P03: does this partner track have any acoustic verifier available?
+    /// Checked before spending the shared verification budget so a missing
+    /// bank/reference/template is reported as missing evidence, not a failed
+    /// acoustic check.
+    fn partner_verification_available(&mut self, track: i64, duration: f64) -> bool {
+        if self.library.config.rate as usize != police_waveform::RATE
+            || !duration.is_finite()
+            || duration <= 0.0
+        {
+            return false;
+        }
+        let Some(police) = self.police.as_mut() else {
+            return false;
+        };
+        if let Some(bank) = police.bank.as_mut() {
+            if matches!(bank.reference(track, duration), Ok(Some(_))) {
+                return true;
+            }
+        }
+        if (0.0..crate::spectral::SHORT_SECONDS).contains(&duration) {
+            if let Some(bank) = police.spectral.as_mut() {
+                if matches!(bank.get(track), Ok(Some(_))) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// P01/P02: run second-lane continuation once per audible police window,
+    /// independently of whether the current window matched a main lane. The
+    /// partner's own source-view PCM is resampled; never the main view's.
+    fn continue_partner_lane(
+        &mut self,
+        views: &[&[f32]],
+        rate: u32,
+        time: f64,
+        main: Option<Match>,
+    ) -> Result<()> {
+        if self.channel != Channel::Police || POLICE_LANES < 2 || self.partner.is_none() {
+            return Ok(());
+        }
+        let view = self.partner_view.unwrap_or(ViewId(self.view_probe as u16));
+        let samples = views
+            .get(view.0 as usize)
+            .copied()
+            .filter(|samples| !samples.is_empty())
+            .map(|samples| shared_resample(samples, rate, self.library.config.rate));
+        let _ = self.refresh_partner(samples.as_deref(), time, main, view)?;
+        Ok(())
+    }
+
     /// Re-check the second line in a later window using the source view that
-    /// established it (O01/O02). Runs at the cross-view final adjudication
-    /// stage, after every view's PCM is available.
+    /// established it (O01/O02/P01). Runs once per audible window independent
+    /// of the current main-lane hit.
     ///
     /// The continuation check spends the same per-window verification and
-    /// joint-fit budgets as second-lane adjudication/commit (O06). The partner
-    /// is only kept when its own reference still explains the sound alongside
-    /// the main line.
+    /// joint-fit budgets as second-lane adjudication/commit (O06/P02). Missing
+    /// source PCM, missing bank/reference/template or exhausted shared budgets
+    /// keep the lane and count `continuation_missing`; only a real lane end,
+    /// acoustic rejection/contradiction or failed joint fit clears it.
     fn refresh_partner(
         &mut self,
-        samples: &[f32],
+        samples: Option<&[f32]>,
         time: f64,
-        main: Match,
+        main: Option<Match>,
         view: ViewId,
-    ) -> Result<()> {
+    ) -> Result<PartnerRefresh> {
+        let had_partner = self.partner.is_some();
         self.expire_partner_lane(time);
         let Some(partner) = self.partner else {
-            return Ok(());
+            return Ok(if had_partner {
+                PartnerRefresh::Ended
+            } else {
+                PartnerRefresh::Skipped
+            });
         };
         if self.channel != Channel::Police
+            || POLICE_LANES < 2
             || self.library.config.rate as usize != police_waveform::RATE
             || partner.observed_at >= time
         {
-            return Ok(());
+            return Ok(PartnerRefresh::Skipped);
         }
+        let Some(samples) = samples.filter(|samples| !samples.is_empty()) else {
+            self.diag.candidates.continuation_missing += 1;
+            return Ok(PartnerRefresh::Missing);
+        };
         if self.pool_verify_attempts >= LANE_VERIFY_LIMIT {
             // Shared verification budget exhausted: leave the lane state alone
             // for this window instead of running an unbudgeted wave check.
-            return Ok(());
+            self.diag.candidates.continuation_missing += 1;
+            return Ok(PartnerRefresh::Missing);
+        }
+        let Some(partner_duration) = self
+            .library
+            .tracks
+            .get(&partner.track)
+            .map(|track| track.duration)
+        else {
+            self.diag.candidates.continuation_missing += 1;
+            return Ok(PartnerRefresh::Missing);
+        };
+        if !self.partner_verification_available(partner.track, partner_duration) {
+            self.diag.candidates.continuation_missing += 1;
+            return Ok(PartnerRefresh::Missing);
         }
         self.pool_verify_attempts += 1;
-        let seed = Match {
-            position: partner.position_at(time),
-            observed_at: time,
-            ..partner
-        };
-        let Some(now) = self.directed(samples, time, seed, PoliceStandard::Candidate)? else {
+        // P03: pass the original partner unchanged. `directed` computes the
+        // current position from `observed_at`, while the original observation
+        // time supplies the real non-zero evidence age that lets short-track
+        // spectral rescue run.
+        let Some(now) = self.directed(samples, time, partner, PoliceStandard::Candidate)? else {
+            self.diag.candidates.continuation_failed += 1;
             self.clear_partner();
-            return Ok(());
+            return Ok(PartnerRefresh::Failed);
         };
-        if self.same_occurrence(now, main) || now.track != partner.track {
+        if now.track != partner.track || main.is_some_and(|main| self.same_occurrence(now, main)) {
+            self.diag.candidates.continuation_failed += 1;
             self.clear_partner();
-            return Ok(());
+            return Ok(PartnerRefresh::Failed);
         }
+        let Some(main) = main else {
+            self.diag.candidates.continuation_missing += 1;
+            return Ok(PartnerRefresh::Missing);
+        };
         let Some(main_duration) = self
             .library
             .tracks
             .get(&main.track)
             .map(|track| track.duration)
         else {
-            self.clear_partner();
-            return Ok(());
-        };
-        let Some(partner_duration) = self
-            .library
-            .tracks
-            .get(&now.track)
-            .map(|track| track.duration)
-        else {
-            self.clear_partner();
-            return Ok(());
+            self.diag.candidates.continuation_missing += 1;
+            return Ok(PartnerRefresh::Missing);
         };
         // 上游每张卡靠自己的参考确认（`police_sequence.py:399-458`），不要求两条
         // 联合拟合。联合拟合只用来挡住「同一句话的两个变体各占一张卡」。
@@ -7389,25 +7539,26 @@ impl Radio {
         let joint = if same_group {
             if self.lane_joint_fits >= LANE_JOINT_FIT_LIMIT {
                 // Shared joint-fit budget exhausted: without the fit we cannot
-                // prove two same-group sources are independent.
-                self.clear_partner();
-                return Ok(());
+                // prove two same-group sources are independent. Keep the lane.
+                self.diag.candidates.continuation_missing += 1;
+                return Ok(PartnerRefresh::Missing);
             }
             self.lane_joint_fits += 1;
             let references = {
                 let Some(police) = self.police.as_mut() else {
-                    return Ok(());
+                    self.diag.candidates.continuation_missing += 1;
+                    return Ok(PartnerRefresh::Missing);
                 };
                 let Some(bank) = police.bank.as_mut() else {
-                    self.clear_partner();
-                    return Ok(());
+                    self.diag.candidates.continuation_missing += 1;
+                    return Ok(PartnerRefresh::Missing);
                 };
                 let (Ok(Some(first)), Ok(Some(second))) = (
                     bank.reference(main.track, main_duration),
                     bank.reference(now.track, partner_duration),
                 ) else {
-                    self.clear_partner();
-                    return Ok(());
+                    self.diag.candidates.continuation_missing += 1;
+                    return Ok(PartnerRefresh::Missing);
                 };
                 (first, second)
             };
@@ -7428,10 +7579,13 @@ impl Radio {
                 self.diag.candidates.facts += 1;
                 police.observe(&self.library, now);
             }
+            self.diag.candidates.continuation_verified += 1;
+            Ok(PartnerRefresh::Verified)
         } else {
+            self.diag.candidates.continuation_failed += 1;
             self.clear_partner();
+            Ok(PartnerRefresh::Failed)
         }
-        Ok(())
     }
 
     /// Confirm a second police line against its own reference, and keep it only
@@ -7521,23 +7675,8 @@ impl Radio {
     fn settle_window_views(&mut self, views: &[&[f32]], time: f64, main: Match) -> Result<()> {
         self.expire_partner_lane(time);
         let main_samples = views.get(self.view_probe).copied().unwrap_or(&[]);
-        // O02/O01: a still-active partner is re-verified here, where every
-        // view's PCM is available, using the partner's own source view.
-        if self.channel == Channel::Police && POLICE_LANES >= 2 {
-            if let Some(partner) = self.partner {
-                let view = self.partner_view.unwrap_or(ViewId(self.view_probe as u16));
-                if let Some(partner_samples) = views
-                    .get(view.0 as usize)
-                    .copied()
-                    .filter(|samples| !samples.is_empty())
-                {
-                    self.refresh_partner(partner_samples, time, main, view)?;
-                } else if partner.observed_at < time {
-                    // The source view is unavailable in this window; never
-                    // verify the partner against the main view's PCM.
-                }
-            }
-        }
+        // P01: partner continuation already ran once in `analyze` for this
+        // window (using its own source view), independently of `matched`.
         if self.residual_eligible() {
             self.diag.residual_attempted += 1;
             self.take_residual_nominations(main_samples, time, main)?;
@@ -7580,7 +7719,7 @@ impl Radio {
         let Some(outcome) = outcome else {
             return Ok(());
         };
-        let age = time - outcome.time;
+        let age = time - outcome.capture_end;
         if !age.is_finite() || age < 0.0 {
             self.diag.residual_age_rejected += 1;
             return Ok(());
@@ -7975,6 +8114,9 @@ impl Radio {
                         polled.proposal = Some(proposal);
                         polled.source = rescue.source;
                         polled.key = rescue.key;
+                        if rescue.feed_key.is_some() {
+                            polled.feed_key = rescue.feed_key;
+                        }
                         if rescue.feed.is_some() {
                             polled.feed = rescue.feed;
                         }
@@ -9658,6 +9800,34 @@ impl Radio {
     ///
     /// 只带用得到的那些：整窗的 `counts` 是给 `rank_candidates` 用的全集，
     /// 每 250 毫秒把几千条塞进邮件不值得。
+    /// P04: export the sequence feed and the candidate evidence separately.
+    /// Dropping the feed when no candidate reaches the sequence vote threshold
+    /// must not drop the lower-vote candidate evidence.
+    fn export_window_feed(
+        &mut self,
+        time: f64,
+        winlen: usize,
+        candidates: &[(usize, i64, i64, f64)],
+        hits: &HashMap<(i64, i64), Vec<(u32, i32)>>,
+        counts: &HashMap<u32, usize>,
+    ) {
+        let props = self.police_proposals(candidates, hits);
+        self.exported = if props.is_empty() {
+            None
+        } else {
+            Some(WindowFeed {
+                time,
+                winlen,
+                props,
+                counts: self.police_counts(counts, hits, candidates),
+            })
+        };
+        self.exported_candidate_votes = candidates
+            .iter()
+            .map(|&(count, track, _, position)| (track, position, count))
+            .collect();
+    }
+
     fn police_counts(
         &self,
         counts: &HashMap<u32, usize>,
@@ -10592,21 +10762,7 @@ impl Radio {
             && (self.search_kind == SearchKind::PoliceRescue
                 || (extraction.uses_main_pcm() && !enhanced));
         if export_feed {
-            let props = self.police_proposals(&candidates, &hits);
-            if props.is_empty() {
-                self.exported = None;
-            } else {
-                self.exported = Some(WindowFeed {
-                    time,
-                    winlen: samples.len(),
-                    props,
-                    counts: self.police_counts(&counts, &hits, &candidates),
-                    candidate_votes: candidates
-                        .iter()
-                        .map(|&(count, track, _, position)| (track, position, count))
-                        .collect(),
-                });
-            }
+            self.export_window_feed(time, samples.len(), &candidates, &hits, &counts);
         }
         // 主线程自己跑搜索（没有发现线程）时，序列就在这条线程上：直接喂，
         // 省掉一趟邮件。发现线程那条路已经把原料交回去了，这里不能重复喂。
@@ -11011,13 +11167,15 @@ impl Radio {
         // 车道放到它的录音结尾才让位（上游 `end = origin + duration`）：长句
         // 中间可能好几秒没有新证据，屏幕上那句话没读完，就不该因为「没再被
         // 观测到」而消失。
-        match self.lane_end(&partner) {
-            Some(end) if time <= end => {}
-            _ => {
-                self.clear_partner();
-                return None;
-            }
+        // P02: only a real lane end clears the partner; missing metadata is
+        // missing evidence and must not erase an active lane.
+        if self.lane_end(&partner).is_some_and(|end| time > end) {
+            self.clear_partner();
+            return None;
         }
+        let Some(track) = self.library.tracks.get(&partner.track) else {
+            return None;
+        };
         if self
             .partner_cached
             .as_ref()
@@ -11036,7 +11194,7 @@ impl Radio {
         let cue = speech_cue(&data.cues, position, position + lead, 0.95)?;
         Some((
             Caption {
-                audio_id: self.library.tracks[&partner.track].id.clone(),
+                audio_id: track.id.clone(),
                 cue: cue.clone(),
                 podcast: data.podcast,
                 predicted: false,
@@ -11643,8 +11801,8 @@ mod tests {
                             hits: vec![(200, 12)],
                         }],
                         counts: vec![(200, 2)],
-                        candidate_votes: Vec::new(),
                     },
+                    candidate_votes: Vec::new(),
                     micros: 0,
                     key,
                     kind: SearchKind::PoliceFast,
@@ -11898,6 +12056,7 @@ mod tests {
             alternates: Vec::new(),
             diagnostics: WindowDiagnostics::default(),
             feed: WindowFeed::default(),
+            candidate_votes: Vec::new(),
             micros: 0,
             key: window_key(1, time - 1.0, time),
             kind: SearchKind::PoliceFast,
@@ -12033,6 +12192,7 @@ mod tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key: first,
                 kind: SearchKind::PoliceFast,
@@ -12063,6 +12223,7 @@ mod tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key,
                 kind: SearchKind::PoliceFast,
@@ -12159,6 +12320,7 @@ mod tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key: first,
                 kind: SearchKind::PoliceFast,
@@ -12175,6 +12337,7 @@ mod tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key: next,
                 kind: SearchKind::PoliceFast,
@@ -12229,6 +12392,7 @@ mod tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key,
                 kind: SearchKind::PoliceFast,
@@ -12357,6 +12521,7 @@ mod tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key,
                 kind: SearchKind::PoliceFast,
@@ -12410,8 +12575,8 @@ mod tests {
                         hits: vec![(200, 12)],
                     }],
                     counts: vec![(200, 2)],
-                    candidate_votes: Vec::new(),
                 },
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key,
                 kind: SearchKind::PoliceRescue,
@@ -12442,6 +12607,7 @@ mod tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key,
                 kind: SearchKind::PoliceFast,
@@ -14619,6 +14785,7 @@ mod npc_startup {
                     alternates: Vec::new(),
                     diagnostics: WindowDiagnostics::default(),
                     feed: WindowFeed::default(),
+                    candidate_votes: Vec::new(),
                     micros: 1_000,
                     key,
                     kind: SearchKind::NpcStartup,
@@ -16007,7 +16174,6 @@ mod residual_worker {
             epoch,
             window,
             view: 0,
-            time: 1.0,
             main_track: 0,
             main_position: 0.0,
             capture_start: 0.0,
@@ -16210,7 +16376,6 @@ mod residual_worker {
         pending.view = 1;
         pending.main_id = radio.library.tracks[&0].id.clone();
         pending.main_variant = variant_of(&radio.library, 0);
-        pending.time = 1.0;
         mailbox.publish(pending);
         radio.take_residual(&[0.0; 16], 1.0, main).unwrap();
         assert_eq!(radio.diag.residual_view_rejected, 1);
@@ -16256,7 +16421,7 @@ mod residual_worker {
         let make = |main_position: f64, time: f64| {
             let mut out = outcome(0, 1, None);
             out.view = 0;
-            out.time = time;
+            out.capture_end = time;
             out.main_position = main_position;
             out.main_id = main_id.clone();
             out.main_variant = main_variant;
@@ -16369,6 +16534,7 @@ mod v5_radio_tests {
             alternates: Vec::new(),
             diagnostics: WindowDiagnostics::default(),
             feed: WindowFeed::default(),
+            candidate_votes: Vec::new(),
             micros: 0,
             key: key(1, time),
             kind: SearchKind::PoliceFast,
@@ -16780,6 +16946,7 @@ mod v5_radio_tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 1_000,
                 key,
                 kind: SearchKind::NpcStartup,
@@ -16862,6 +17029,7 @@ mod v5_radio_tests {
                 alternates: Vec::new(),
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key,
                 kind: SearchKind::NpcStartup,
@@ -16985,7 +17153,6 @@ mod v5_radio_tests {
             epoch: 0,
             window: 1,
             view: 0,
-            time: 10.0,
             main_track: 0,
             main_position: 0.0,
             capture_start: 9.0,
@@ -17767,7 +17934,6 @@ mod v5_radio_tests {
             epoch: 0,
             window: 1,
             view: 0,
-            time: 10.0,
             main_track: 0,
             main_position: 0.0,
             capture_start: 9.0,
@@ -18381,8 +18547,8 @@ mod v5_radio_tests {
         let side = &side_raw[start..start + 2 * police_waveform::RATE];
         let views = [zeros.as_slice(), side];
         radio
-            .settle_window_views(&views, 12.25, main)
-            .expect("cross-view settle runs");
+            .continue_partner_lane(&views, police_waveform::RATE as u32, 12.25, Some(main))
+            .expect("cross-view continuation runs");
         let partner = radio.partner.expect("partner kept by its own view");
         assert_eq!(partner.track, 1);
         assert_eq!(radio.partner_view, Some(ViewId(1)));
@@ -18591,11 +18757,11 @@ mod v5_radio_tests {
                         winlen: 11025,
                         props,
                         counts: Vec::new(),
-                        candidate_votes: candidate_votes
-                            .into_iter()
-                            .map(|(track, count)| (track, 1.0, count))
-                            .collect(),
                     },
+                    candidate_votes: candidate_votes
+                        .into_iter()
+                        .map(|(track, count)| (track, 1.0, count))
+                        .collect(),
                     micros: 0,
                     key,
                     kind,
@@ -18693,8 +18859,8 @@ mod v5_radio_tests {
         radio.pool_verify_attempts = LANE_VERIFY_LIMIT;
         let facts = radio.diag.candidates.facts;
         radio
-            .settle_window_views(&views, 12.25, main)
-            .expect("settle with exhausted verify budget");
+            .continue_partner_lane(&views, police_waveform::RATE as u32, 12.25, Some(main))
+            .expect("continuation with exhausted verify budget");
         assert_eq!(radio.pool_verify_attempts, LANE_VERIFY_LIMIT);
         assert_eq!(
             radio.partner.map(|partner| partner.observed_at),
@@ -18705,8 +18871,8 @@ mod v5_radio_tests {
         // One attempt left: continuation consumes it.
         radio.pool_verify_attempts = LANE_VERIFY_LIMIT - 1;
         radio
-            .settle_window_views(&views, 12.25, main)
-            .expect("settle with last verify attempt");
+            .continue_partner_lane(&views, police_waveform::RATE as u32, 12.25, Some(main))
+            .expect("continuation with last verify attempt");
         assert_eq!(radio.pool_verify_attempts, LANE_VERIFY_LIMIT);
         assert_eq!(
             radio.partner.map(|partner| partner.observed_at),
@@ -18737,8 +18903,8 @@ mod v5_radio_tests {
         let side = &side_raw[..2 * police_waveform::RATE];
         let views = [zeros.as_slice(), side];
         radio
-            .settle_window_views(&views, 12.5, main)
-            .expect("settle spends last joint fit");
+            .continue_partner_lane(&views, police_waveform::RATE as u32, 12.5, Some(main))
+            .expect("continuation spends last joint fit");
         assert_eq!(
             radio.lane_joint_fits, LANE_JOINT_FIT_LIMIT,
             "continuation consumed the shared joint-fit budget"
@@ -18756,6 +18922,542 @@ mod v5_radio_tests {
             radio.diag.candidates.second_rejected > rejected,
             "commit rejects the joint-needing proposal without a second budget"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P01：第二路续验在 analyze 的每一窗独立执行，不依赖这一窗主路命中；
+    /// 只使用第二路自己的来源声道 PCM。
+    #[test]
+    fn p01_partner_continuation_is_independent_of_current_main_match() {
+        let (dir, mut radio) = seeded("p01-partner-independent", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main_raw = synthetic_reference(0x5031_0101, rate * 3);
+        let main_ref = police_waveform::filter(&main_raw);
+        let side_raw = synthetic_reference(0x5031_0102, rate * 3);
+        let side_ref = police_waveform::filter(&side_raw);
+        radio.police.as_mut().expect("police").bank =
+            Some(Bank::with_cached(vec![(0, main_ref), (1, side_ref)]));
+        // Main lane ended at 12.5; partner lane runs to 13.0.
+        let main = lane_candidate(0, 2.5, 12.0);
+        radio.locked = Some(main);
+        assert!(radio.note_lane_in_view(lane_candidate(1, 2.0, 12.0), 12.0, ViewId(1)));
+        let time = 12.75;
+        let main_noise = synthetic_reference(0x5031_01ff, 2 * rate);
+        let start = ((time - 12.0) * rate as f64).round() as usize;
+        let side_window = &side_raw[start..start + 2 * rate];
+        let views = [main_noise.as_slice(), side_window];
+        let facts = radio.diag.candidates.facts;
+        radio
+            .analyze(&views, rate as u32, time)
+            .expect("analyze runs");
+        assert!(radio.lane_end(&main).is_some_and(|end| end < time));
+        assert_eq!(
+            radio.locked.map(|matched| matched.track),
+            Some(0),
+            "the main lane was not matched in this window"
+        );
+        let partner = radio.partner.expect("partner continues without a main hit");
+        assert_eq!(partner.track, 1);
+        assert!((partner.observed_at - time).abs() < 1e-9);
+        assert!((partner.position_at(time) - 2.75).abs() < 0.05);
+        assert_eq!(radio.partner_view, Some(ViewId(1)));
+        assert_eq!(radio.diag.candidates.continuation_verified, 1);
+        assert_eq!(radio.diag.candidates.continuation_failed, 0);
+        assert_eq!(radio.diag.candidates.continuation_missing, 0);
+        assert!(radio.diag.candidates.facts > facts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P02：续验分别记账：缺少来源 PCM/参考/预算不算失败，不清理车道；
+    /// 真实声学失败才清；真实录音结尾才到期。
+    #[test]
+    fn p02_partner_continuation_separates_missing_failure_and_end() {
+        let (dir, mut radio) = seeded("p02-outcomes", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main = lane_candidate(0, 2.0, 12.0);
+        radio.locked = Some(main);
+        assert!(radio.note_lane_in_view(lane_candidate(1, 2.0, 12.0), 12.0, ViewId(1)));
+        let main_samples = vec![0.0f32; 2 * rate];
+        let side_samples = vec![0.1f32; 2 * rate];
+        // Source view missing: keep the lane as missing evidence.
+        radio
+            .continue_partner_lane(&[main_samples.as_slice()], rate as u32, 12.25, Some(main))
+            .expect("missing source view is handled");
+        assert_eq!(radio.partner.map(|partner| partner.observed_at), Some(12.0));
+        assert_eq!(radio.diag.candidates.continuation_missing, 1);
+        assert_eq!(radio.diag.candidates.continuation_failed, 0);
+        // Shared verify budget exhausted: missing budget, still keep the lane.
+        radio.pool_verify_attempts = LANE_VERIFY_LIMIT;
+        radio
+            .continue_partner_lane(
+                &[main_samples.as_slice(), side_samples.as_slice()],
+                rate as u32,
+                12.25,
+                Some(main),
+            )
+            .expect("exhausted budget is handled");
+        assert!(radio.partner.is_some());
+        assert_eq!(radio.diag.candidates.continuation_missing, 2);
+        // No verifier/reference for the track: missing evidence, not a failure.
+        radio.pool_verify_attempts = 0;
+        radio
+            .continue_partner_lane(
+                &[main_samples.as_slice(), side_samples.as_slice()],
+                rate as u32,
+                12.25,
+                Some(main),
+            )
+            .expect("missing reference is handled");
+        assert!(radio.partner.is_some());
+        assert_eq!(radio.diag.candidates.continuation_missing, 3);
+        assert_eq!(radio.diag.candidates.continuation_failed, 0);
+        // True lane end (origin 10 + duration 3 = 13): clear and count ended.
+        radio
+            .continue_partner_lane(
+                &[main_samples.as_slice(), side_samples.as_slice()],
+                rate as u32,
+                13.25,
+                Some(main),
+            )
+            .expect("lane end is handled");
+        assert!(radio.partner.is_none());
+        assert_eq!(radio.diag.candidates.continuation_ended, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Genuine acoustic failure clears the lane and counts failed.
+        let (dir, mut radio) = seeded("p02-failure", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let main_raw = synthetic_reference(0x5032_0101, rate * 3);
+        let main_ref = police_waveform::filter(&main_raw);
+        let side_raw = synthetic_reference(0x5032_0102, rate * 3);
+        let side_ref = police_waveform::filter(&side_raw);
+        radio.police.as_mut().expect("police").bank =
+            Some(Bank::with_cached(vec![(0, main_ref), (1, side_ref)]));
+        let main = lane_candidate(0, 2.0, 12.0);
+        radio.locked = Some(main);
+        assert!(radio.note_lane_in_view(lane_candidate(1, 2.0, 12.0), 12.0, ViewId(1)));
+        let wrong = vec![0.0f32; 2 * rate];
+        radio
+            .continue_partner_lane(
+                &[main_samples.as_slice(), wrong.as_slice()],
+                rate as u32,
+                12.25,
+                Some(main),
+            )
+            .expect("failed acoustic check is handled");
+        assert!(radio.partner.is_none());
+        assert_eq!(radio.diag.candidates.continuation_failed, 1);
+        assert_eq!(radio.diag.candidates.continuation_verified, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Missing track metadata is missing evidence, not a lane end.
+        let (dir, mut radio) = seeded("p02-missing-duration", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let main = lane_candidate(0, 2.0, 12.0);
+        radio.locked = Some(main);
+        assert!(radio.note_lane_in_view(lane_candidate(1, 2.0, 12.0), 12.0, ViewId(1)));
+        radio.library.tracks.remove(&1);
+        radio.expire_partner_lane(99.0);
+        assert!(
+            radio.partner.is_some(),
+            "unknown duration must not clear the lane"
+        );
+        radio
+            .continue_partner_lane(
+                &[main_samples.as_slice(), side_samples.as_slice()],
+                rate as u32,
+                12.25,
+                Some(main),
+            )
+            .expect("missing duration is handled");
+        assert!(radio.partner.is_some());
+        assert_eq!(radio.diag.candidates.continuation_ended, 0);
+        assert_eq!(radio.diag.candidates.continuation_missing, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P03：短录音续验走频谱救援时，原始观测时间必须保留下来，不能被
+    /// 改写成当前时间导致 `age == 0` 而跳过频谱分支。
+    #[test]
+    fn p03_short_track_spectral_continuation_is_not_skipped() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-p03-short-spectral-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Police, 2, 1.5).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let reference: Vec<f32> = (0..(1.25 * rate as f64).round() as usize)
+            .map(|index| {
+                let time = index as f64 / rate as f64;
+                let sweep = 380.0 * time + 700.0 * time * time;
+                let gate = if (index / 900) % 2 == 0 { 1.0 } else { 0.35 };
+                (gate * (std::f64::consts::TAU * sweep).sin()
+                    + 0.2
+                        * (std::f64::consts::TAU * (900.0 * time + 40.0 * (time * 7.0).sin()))
+                            .sin()) as f32
+            })
+            .collect();
+        let spectrum = Arc::new(
+            crate::spectral::decode(&crate::spectral::encode(&reference).expect("encode"))
+                .expect("decode"),
+        );
+        radio.police.as_mut().expect("police").spectral =
+            Some(crate::spectral::Bank::with_cached(vec![(1, spectrum)]));
+        let main = lane_candidate(0, 1.0, 10.0);
+        radio.locked = Some(main);
+        let partner = lane_candidate(1, 1.0, 10.0);
+        assert!(radio.note_lane_in_view(partner, 10.0, ViewId(1)));
+        let time = 10.25;
+        let query_len = 2 * rate;
+        let mut query = vec![0.0f32; query_len];
+        let start = query_len - reference.len();
+        query[start..].copy_from_slice(&reference);
+        let main_noise = synthetic_reference(0x5033_ffff, query_len);
+        let views = [main_noise.as_slice(), query.as_slice()];
+        radio
+            .analyze(&views, rate as u32, time)
+            .expect("analyze runs");
+        let partner = radio.partner.expect("short spectral track keeps partner");
+        assert_eq!(partner.track, 1);
+        assert!((partner.observed_at - time).abs() < 1e-9);
+        assert!((partner.position_at(time) - 1.25).abs() < 0.05);
+        assert_eq!(radio.diag.candidates.continuation_verified, 1);
+        assert_eq!(radio.diag.candidates.continuation_failed, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P04：候选证据票数与序列提名 feed 独立存储；低于序列 5 票门槛时
+    /// feed 可以为空，但候选证据不能丢。
+    #[test]
+    fn p04_candidate_evidence_is_independent_of_sequence_feed() {
+        let (dir, mut radio) = seeded("p04-independent-evidence", Channel::Police);
+        radio.discovery = Some(discovery_for_tests());
+        radio.view_probe = 0;
+        let hits: std::collections::HashMap<(i64, i64), Vec<(u32, i32)>> =
+            std::collections::HashMap::new();
+        let counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let low = [(3usize, 1i64, 0i64, 1.0f64)];
+        radio.export_window_feed(10.0, 11025, &low, &hits, &counts);
+        assert!(
+            radio.exported.is_none(),
+            "below sequence threshold there is no proposal feed"
+        );
+        assert_eq!(radio.exported_candidate_votes, vec![(1, 1.0, 3)]);
+        let high = [(5usize, 1i64, 0i64, 1.0f64)];
+        radio.export_window_feed(11.0, 11025, &high, &hits, &counts);
+        assert_eq!(radio.exported.as_ref().expect("feed").props.len(), 1);
+        assert_eq!(radio.exported_candidate_votes, vec![(1, 1.0, 5)]);
+
+        let key = WindowKey::new(0, 1, 9.0, 10.0, 11025, 0);
+        let published = Published {
+            generation: 0,
+            time: 10.0,
+            matched: Some(lane_candidate(1, 1.0, 10.0)),
+            partner: None,
+            alternates: Vec::new(),
+            diagnostics: WindowDiagnostics::default(),
+            feed: WindowFeed {
+                time: 10.0,
+                winlen: 11025,
+                props: Vec::new(),
+                counts: Vec::new(),
+            },
+            candidate_votes: vec![(1, 1.0, 3)],
+            micros: 0,
+            key,
+            kind: SearchKind::PoliceFast,
+            view: ViewId(0),
+        };
+        {
+            let discovery = radio.discovery.as_ref().expect("discovery");
+            deliver(discovery, published.clone());
+        }
+        let polled = radio.poll_discovery(10.0, 0.75);
+        assert_eq!(
+            polled.proposal.map(|candidate| candidate.evidence.votes),
+            Some(3),
+            "candidate evidence stays even with empty sequence props"
+        );
+        assert!(polled
+            .feed
+            .as_ref()
+            .is_some_and(|feed| feed.props.is_empty()));
+        {
+            let discovery = radio.discovery.as_ref().expect("discovery");
+            deliver(discovery, published);
+        }
+        radio.pool_window = WindowKey::new(0, 99, 10.0, 11.0, 11025, 0);
+        let samples = vec![0.0f32; 1600];
+        let _ = radio
+            .probe_with_discovery(&samples, 10.0, false)
+            .expect("owner probe runs");
+        let entry = radio
+            .pool
+            .entries
+            .iter()
+            .find(|entry| entry.source == CandidateSource::Fast && entry.matched.track == 1)
+            .expect("fast candidate entered the pool");
+        assert_eq!(entry.evidence.votes, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P05：Fast/Rescue/Sequence/Residual 的证据年龄按原始证据窗口末端计算，
+    /// 不再造假 0 或只看当前复核窗。
+    #[test]
+    fn p05_candidate_evidence_age_is_true_window_age() {
+        let discovery = discovery_for_tests();
+        let old = WindowKey::new(0, 7, 8.5, 9.5, 11025, 0);
+        let make = |kind: SearchKind, track: i64| -> Published {
+            Published {
+                generation: 0,
+                time: 10.0,
+                matched: Some(lane_candidate(track, 1.0, 10.0)),
+                partner: Some(lane_candidate(track + 10, 1.0, 10.0)),
+                alternates: vec![lane_candidate(track + 20, 1.0, 10.0)],
+                diagnostics: WindowDiagnostics::default(),
+                feed: WindowFeed {
+                    time: 10.0,
+                    winlen: 11025,
+                    props: Vec::new(),
+                    counts: Vec::new(),
+                },
+                candidate_votes: vec![(track, 1.0, 5), (track + 10, 1.0, 4), (track + 20, 1.0, 3)],
+                micros: 0,
+                key: old,
+                kind,
+                view: ViewId(0),
+            }
+        };
+        deliver(&discovery, make(SearchKind::PoliceFast, 1));
+        deliver(&discovery, make(SearchKind::PoliceRescue, 2));
+        for kind in [SearchKind::PoliceFast, SearchKind::PoliceRescue] {
+            let polled = discovery.poll(kind, 10.25, 0.75, ViewId(0));
+            let candidates: Vec<_> = polled
+                .proposal
+                .iter()
+                .chain(polled.partner.iter())
+                .chain(polled.alternates.iter())
+                .collect();
+            assert_eq!(candidates.len(), 3, "{kind:?}");
+            for candidate in candidates {
+                assert!(
+                    (candidate.evidence.age - 0.75).abs() < 1e-9,
+                    "{kind:?} age {} must be 10.25 - 9.5",
+                    candidate.evidence.age
+                );
+            }
+            let expected_feed = (kind != SearchKind::PoliceRescue).then_some(old);
+            assert_eq!(polled.feed_key, expected_feed, "{kind:?}");
+        }
+        let merged = Polled {
+            feed_key: Some(old),
+            key: Some(WindowKey::new(0, 99, 9.0, 10.0, 11025, 0)),
+            feed: Some(WindowFeed::default()),
+            ..Polled::default()
+        };
+        let (window, age) =
+            sequence_evidence_basis(&merged, 10.25, WindowKey::new(0, 100, 10.0, 11.0, 11025, 0));
+        assert_eq!(window, old);
+        assert!((age - 0.75).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("hearclear-p05-age-{}", std::process::id())),
+        );
+    }
+
+    /// P06：主路真实结束后，第二路仍按自己的来源视图续验并留在屏上；双路
+    /// 切换主路到新录音时，旧第二路不被错误清掉。
+    #[test]
+    fn p06_main_lane_end_production_path_keeps_partner_lane() {
+        let (dir, mut radio) = seeded("p06-main-end", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main_ref = police_waveform::filter(&synthetic_reference(0x5036_0101, rate * 3));
+        let side_raw = synthetic_reference(0x5036_0102, rate * 3);
+        let side_ref = police_waveform::filter(&side_raw);
+        radio.police.as_mut().expect("police").bank =
+            Some(Bank::with_cached(vec![(0, main_ref), (1, side_ref)]));
+        let main = lane_candidate(0, 2.5, 12.0);
+        radio.locked = Some(main);
+        assert!(radio.note_lane_in_view(lane_candidate(1, 2.0, 12.0), 12.0, ViewId(1)));
+        let time = 12.75;
+        let main_noise = synthetic_reference(0x5036_01ff, 2 * rate);
+        let start = ((time - 12.0) * rate as f64).round() as usize;
+        let side_window = &side_raw[start..start + 2 * rate];
+        radio
+            .analyze(&[main_noise.as_slice(), side_window], rate as u32, time)
+            .expect("analyze runs after main end");
+        assert!(radio.lane_end(&main).is_some_and(|end| end < time));
+        assert_eq!(radio.locked.map(|matched| matched.track), Some(0));
+        let partner = radio.partner.expect("partner survives main lane end");
+        assert_eq!(partner.track, 1);
+        assert!((partner.observed_at - time).abs() < 1e-9);
+        assert!((partner.position_at(time) - 2.75).abs() < 0.05);
+        assert_eq!(radio.partner_view, Some(ViewId(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P06：生产 analyze 里双路切换主路（track 0 -> track 2），第二路仍按
+    /// 来源视图 1 继续，不能被旧主路/新主路身份覆盖。
+    #[test]
+    fn p06_dual_lane_switch_keeps_partner_through_analyze() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-p06-dual-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(3, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Police, &config, &recordings)
+            .expect("resource");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Police).expect("opens");
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main_raw = synthetic_reference(0x5036_0201, rate * 3);
+        let main_ref = police_waveform::filter(&main_raw);
+        let side_raw = synthetic_reference(0x5036_0202, rate * 3);
+        let side_ref = police_waveform::filter(&side_raw);
+        let actual2 = crate::fingerprint::resample(
+            &recordings[2].samples,
+            recordings[2].rate,
+            radio.library.config.rate,
+        );
+        let actual2_ref = police_waveform::filter(&actual2);
+        radio.police.as_mut().expect("police").bank = Some(Bank::with_cached(vec![
+            (0, main_ref),
+            (1, side_ref),
+            (2, actual2_ref),
+        ]));
+        let first_time = 12.0;
+        let window_len = 2 * rate;
+        let main = lane_candidate(0, 2.0, first_time);
+        radio.locked = Some(main);
+        radio.session_hits = vec![SessionHit {
+            view: ViewId(1),
+            votes: 20,
+            track: 1,
+            position: 2.0,
+            latest_end: 12,
+            fresh_ends: 3,
+            age: 0.0,
+            support_span: 1.0,
+        }];
+        radio
+            .analyze(
+                &[&main_raw[..window_len], &side_raw[..window_len]],
+                rate as u32,
+                first_time,
+            )
+            .expect("first dual-lane window runs");
+        assert_eq!(radio.locked.map(|matched| matched.track), Some(0));
+        assert_eq!(radio.partner.map(|partner| partner.track), Some(1));
+        radio.session_hits.clear();
+        let time = 12.25;
+        let start = ((time - first_time) * rate as f64).round() as usize;
+        let main2 = &actual2[start..start + window_len];
+        let side_window = &side_raw[start..start + window_len];
+        radio
+            .analyze(&[main2, side_window], rate as u32, time)
+            .expect("switch window runs");
+        assert_eq!(
+            radio.locked.map(|matched| matched.track),
+            Some(2),
+            "main lane switches to the new recording"
+        );
+        let partner = radio.partner.expect("old partner stays on its own lane");
+        assert_eq!(partner.track, 1);
+        assert!((partner.observed_at - time).abs() < 1e-9);
+        assert_eq!(radio.partner_view, Some(ViewId(1)));
+        assert_eq!(radio.diag.candidates.continuation_verified, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P07：双路持续播放时，production 的 caption / partner_caption 在每一窗
+    /// 都真实输出两张卡的文本与各自 audio_id/onset。
+    #[test]
+    fn p07_dual_lane_captions_are_emitted_continuously() {
+        let (dir, mut radio) = seeded("p07-dual-captions", Channel::Police);
+        radio.discovery = None;
+        radio.residual = None;
+        radio.library.inject_variant_groups(&[]);
+        let rate = police_waveform::RATE;
+        let main_raw = synthetic_reference(0x5037_0301, rate * 3);
+        let main_ref = police_waveform::filter(&main_raw);
+        let side_raw = synthetic_reference(0x5037_0302, rate * 3);
+        let side_ref = police_waveform::filter(&side_raw);
+        radio.police.as_mut().expect("police").bank =
+            Some(Bank::with_cached(vec![(0, main_ref), (1, side_ref)]));
+        let first_time = 12.0;
+        let main = lane_candidate(0, 2.0, first_time);
+        radio.locked = Some(main);
+        let main_cues: Arc<[Cue]> = radio.library.cues(0).expect("cues").into();
+        radio.cached = Some(Playable {
+            track: 0,
+            cues: main_cues,
+            song: None,
+            podcast: false,
+        });
+        radio.session_hits = vec![SessionHit {
+            view: ViewId(1),
+            votes: 20,
+            track: 1,
+            position: 2.0,
+            latest_end: 12,
+            fresh_ends: 3,
+            age: 0.0,
+            support_span: 1.0,
+        }];
+        let window_len = 2 * rate;
+        let main_id = radio.library.tracks[&0].id.clone();
+        let partner_id = radio.library.tracks[&1].id.clone();
+        assert_ne!(main_id, partner_id);
+        for (index, time) in [12.0, 12.25, 12.5].into_iter().enumerate() {
+            if index > 0 {
+                radio.session_hits.clear();
+            }
+            let start = ((time - first_time) * rate as f64).round() as usize;
+            let main_window = &main_raw[start..start + window_len];
+            let side_window = &side_raw[start..start + window_len];
+            radio
+                .analyze(&[main_window, side_window], rate as u32, time)
+                .expect("analyze runs");
+            let main_caption = radio
+                .caption(time, 0.0)
+                .expect("main lane caption is emitted");
+            let (partner_caption, onset) = radio
+                .partner_caption(time, 0.0)
+                .expect("partner lane caption is emitted");
+            assert_eq!(main_caption.audio_id, main_id, "window {index}");
+            assert_eq!(partner_caption.audio_id, partner_id, "window {index}");
+            assert_eq!(
+                main_caption.cue.source, "synthetic line 0",
+                "window {index}"
+            );
+            assert_eq!(
+                partner_caption.cue.source, "synthetic line 1",
+                "window {index}"
+            );
+            assert!(
+                (onset - 10.0).abs() < 0.05,
+                "window {index} partner onset {onset}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -19150,6 +19852,7 @@ mod g01_g03_tests {
                 alternates: Vec::new(),
                 diagnostics: published_diag,
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key,
                 kind: SearchKind::NpcNormal,
@@ -19313,6 +20016,7 @@ mod j_delivery_tests {
                 alternates: vec![alt],
                 diagnostics: WindowDiagnostics::default(),
                 feed: WindowFeed::default(),
+                candidate_votes: Vec::new(),
                 micros: 0,
                 key,
                 kind: SearchKind::PoliceRescue,
