@@ -132,6 +132,12 @@ pub(crate) struct FactView {
     /// 每个组件的内容修订号：组件语义值变了才变，时钟刷新、重新通报同样
     /// 内容和老化都不变（U04）。没有组件的目标为空。
     pub component_revisions: Vec<(String, u32)>,
+    /// 每个组件各自的时钟（组件名 → 该组件最后一次更新的音频时刻）。
+    ///
+    /// 与 `component_slice` / `component_states` 使用同一个 `keys::component_clock`
+    /// 口径：只更新了颜色的载具，车型仍按自己的旧时钟老化。组合器据此预约
+    /// 下一次生命周期变化，而不是拿整条事实的 `observed_at` 顶替。
+    pub component_clocks: Vec<(String, f64)>,
 }
 
 impl FactView {
@@ -167,6 +173,14 @@ impl FactView {
             .iter()
             .find(|(component, _)| component == name)
             .map(|(_, revision)| *revision)
+    }
+
+    /// 某个组件的更新时钟；没有登记组件的事实返回 `None`。
+    pub(crate) fn component_clock(&self, name: &str) -> Option<f64> {
+        self.component_clocks
+            .iter()
+            .find(|(component, _)| component == name)
+            .map(|(_, clock)| *clock)
     }
 
     /// 覆盖若干组件的合成身份与修订号（显示片段合并多个组件时使用）。

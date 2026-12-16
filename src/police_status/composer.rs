@@ -553,6 +553,8 @@ pub(crate) struct Heading {
     pub last_report_at: Option<f64>,
     /// 标题所对应事件自己的时间（V5 P14）：不被后来补充的外貌/载具事实刷新。
     pub headline_at: Option<f64>,
+    /// 标题状态自己下一次新鲜/历史边界变化的音频时刻。
+    pub next_change_at: Option<f64>,
 }
 
 /// 时间列：桶好的文字 + 它指向的时刻。
@@ -1998,7 +2000,10 @@ pub(crate) fn compose(
         for component in keys::component_names(&view.target, &view.values) {
             let rule =
                 lifecycle::component_rule(&view.target, component, &view.detail, &view.values);
-            if let Some(at) = lifecycle::next_change_from_rule(&rule, view.observed_at, now) {
+            // 组件各自从自己的时钟起算（与 component_slice / component_states
+            // 同一口径）：后来只更新了颜色的载具，车型仍按旧时钟到期。
+            let clock = view.component_clock(component).unwrap_or(view.observed_at);
+            if let Some(at) = lifecycle::next_change_from_rule(&rule, clock, now) {
                 change_candidates.push(at);
             }
         }
@@ -2083,10 +2088,15 @@ pub(crate) fn compose(
             }
         }
     }
+    // 标题时间显示的是 headline_at（见下方 DisplayHeading.time）；预约下一次
+    // 时间桶跳动必须用同一个时刻，不能用整卡最近一次通报时间。
     if let Some(at) = heading
-        .last_report_at
+        .headline_at
         .and_then(|at| lifecycle::next_bucket_change(at, now))
     {
+        change_candidates.push(at);
+    }
+    if let Some(at) = heading.next_change_at {
         change_candidates.push(at);
     }
     let heading_spans = vec![DisplaySpan {
@@ -2202,22 +2212,31 @@ pub(crate) fn heading(
         tone,
         last_report_at,
         headline_at: last_report_at,
+        next_change_at: None,
     };
-    let titled = |text: String, tone: Tone, at: f64| Heading {
+    let timed = |text: String, tone: Tone, at: f64, next_change_at: Option<f64>| Heading {
         text,
         tone,
         last_report_at,
         headline_at: Some(at),
+        next_change_at,
+    };
+    let titled = |text: String, tone: Tone, at: f64| timed(text, tone, at, None);
+    let earliest = |left: Option<f64>, right: Option<f64>| match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
     };
     let stale = |text: String, tone: Tone, signal: &super::PhaseSignal| {
         if signal.is_stale() {
-            titled(
+            timed(
                 with_historical_prefix(&text),
                 Tone::Historical,
                 signal.observed_at,
+                signal.next_change_at,
             )
         } else {
-            titled(text, tone, signal.observed_at)
+            timed(text, tone, signal.observed_at, signal.next_change_at)
         }
     };
 
@@ -2288,8 +2307,17 @@ pub(crate) fn heading(
                 if matches!(search.state.as_str(), "active" | "ordered" | "requested")
                     && !context.sighted_after_loss()
                 {
+                    // 组合标题只认参与它的两条信号自己的时间，不用整卡最近
+                    // 一次通报时间（那可能来自无关的外貌/载具补充）。
+                    let at = signal.observed_at.max(search.observed_at);
+                    let next = earliest(signal.next_change_at, search.next_change_at);
                     if search.is_stale() {
-                        return heading("上次通报：区域搜寻".to_owned(), Tone::Historical);
+                        return timed(
+                            with_historical_prefix("区域搜寻"),
+                            Tone::Historical,
+                            at,
+                            next,
+                        );
                     }
                     let text = match (search.state.as_str(), signal.is_stale()) {
                         ("active", true) => "正在搜寻 · 此前失去目视",
@@ -2299,11 +2327,7 @@ pub(crate) fn heading(
                         (_, true) => "已下令搜寻 · 此前失去目视",
                         (_, false) => "失去目视 · 已下令搜寻",
                     };
-                    return titled(
-                        text.to_owned(),
-                        Tone::Search,
-                        signal.observed_at.max(search.observed_at),
-                    );
+                    return timed(text.to_owned(), Tone::Search, at, next);
                 }
             }
             return stale("失去目视".to_owned(), Tone::Search, signal);
@@ -2359,7 +2383,72 @@ pub(crate) fn heading(
 
 #[cfg(test)]
 mod tests {
-    use super::with_historical_prefix;
+    use super::super::fact_view::{Certainty, CertaintyProfile, FactView};
+    use super::super::lifecycle::Freshness;
+    use super::super::{PhaseSignal, ReportSource, StatusContext};
+    use super::{compose, heading, with_historical_prefix, Heading};
+    use crate::police_status::display_model::Tone;
+    use crate::police_status::CardFieldKind;
+
+    fn fact_view(
+        target: &str,
+        kind: CardFieldKind,
+        values: &[(&str, &str)],
+        observed_at: f64,
+        clocks: &[(&str, f64)],
+    ) -> FactView {
+        FactView {
+            target: target.to_owned(),
+            detail: String::new(),
+            subject_id: "first".to_owned(),
+            subject: None,
+            slot: String::new(),
+            kind,
+            values: values
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            text: String::new(),
+            observed_at,
+            last_reported_at: observed_at,
+            last_changed_at: observed_at,
+            revision: 1,
+            report_source: "air-test".to_owned(),
+            freshness: Freshness::Fresh,
+            certainty_profile: CertaintyProfile {
+                evidence: Certainty::Confirmed,
+                evidence_raw: "confirmed".to_owned(),
+                domain: Certainty::Unknown,
+                domain_raw: String::new(),
+                time_scope: String::new(),
+                source: "police".to_owned(),
+            },
+            evidence_source: "police".to_owned(),
+            time_scope: String::new(),
+            action_phase: String::new(),
+            reported: false,
+            age_seconds: Some(0),
+            components: clocks
+                .iter()
+                .map(|(name, _)| ((*name).to_owned(), Freshness::Fresh))
+                .collect(),
+            component_revisions: Vec::new(),
+            component_clocks: clocks
+                .iter()
+                .map(|(name, clock)| ((*name).to_owned(), *clock))
+                .collect(),
+        }
+    }
+
+    fn heading_text(text: &str, headline_at: Option<f64>, last_report_at: Option<f64>) -> Heading {
+        Heading {
+            text: text.to_owned(),
+            tone: Tone::Primary,
+            last_report_at,
+            headline_at,
+            next_change_at: None,
+        }
+    }
 
     #[test]
     fn historical_prefix_is_applied_at_most_once() {
@@ -2373,5 +2462,85 @@ mod tests {
             "最后已知载具：跑车"
         );
         assert_eq!(with_historical_prefix("最后通报向北"), "最后通报向北");
+    }
+
+    /// C04：组件按自己的时钟预约下一次变化，不拿整条事实的 observed_at 顶替。
+    #[test]
+    fn a_component_is_scheduled_by_its_own_clock_not_the_fact_clock() {
+        let view = fact_view(
+            "mobility",
+            CardFieldKind::Mobility,
+            &[
+                ("mode", "car"),
+                ("model", "经典跑车"),
+                ("colorLabel", "红色"),
+            ],
+            100.0,
+            &[("mode", 100.0), ("model", 100.0), ("color", 120.0)],
+        );
+        let card = compose(
+            &[view],
+            &heading_text("警情动态", None, Some(120.0)),
+            "incident-test",
+            131.0,
+        );
+        // 车型/方式在 100 秒起算，130 秒已经走过新鲜边界（下一次 160 秒）；
+        // 颜色自己在 120 秒才更新，新鲜边界在 150 秒——旧算法用整条事实的
+        // 100 秒给颜色起算，会把 150 秒这次变化漏成 160 秒。
+        assert_eq!(card.next_temporal_change_at, Some(150.0));
+    }
+
+    /// C04：标题时间桶跟 headline_at 走，不跟整卡最近一次通报走。
+    #[test]
+    fn the_heading_time_bucket_follows_headline_at() {
+        let card = compose(
+            &[],
+            &heading_text("目视追捕", Some(100.0), Some(150.0)),
+            "incident-test",
+            125.0,
+        );
+        // 标题显示 100 秒的「25秒前」，下一档 30 秒在 130；后来的 150 秒
+        // 通报与标题无关。
+        assert_eq!(card.next_temporal_change_at, Some(130.0));
+    }
+
+    /// C04：标题自己的新鲜/历史边界也进入下一次变化的候选。
+    #[test]
+    fn the_heading_state_change_is_a_temporal_change_candidate() {
+        let mut heading = heading_text("目视追捕", Some(100.0), Some(100.0));
+        heading.next_change_at = Some(107.0);
+        let card = compose(&[], &heading, "incident-test", 105.0);
+        assert_eq!(card.next_temporal_change_at, Some(107.0));
+    }
+
+    /// C05：历史化的搜索标题使用参与它的信号时间，不用无关的最近通报时间。
+    #[test]
+    fn a_stale_search_heading_keeps_the_search_time_not_the_latest_report() {
+        let mut context = StatusContext::default();
+        context.loss = Some(PhaseSignal {
+            state: "visual_lost".to_owned(),
+            text: "失去目视".to_owned(),
+            observed_at: 100.0,
+            freshness: Freshness::Stale,
+            source: ReportSource::Police,
+            next_change_at: None,
+        });
+        context.search = Some(PhaseSignal {
+            state: "active".to_owned(),
+            text: "搜寻中".to_owned(),
+            observed_at: 120.0,
+            freshness: Freshness::Stale,
+            source: ReportSource::Police,
+            next_change_at: None,
+        });
+        let heading = heading(&context, false, Some(170.0));
+        assert_eq!(heading.text, "上次通报：区域搜寻");
+        assert_eq!(heading.tone, Tone::Historical);
+        assert_eq!(heading.headline_at, Some(120.0));
+        assert_eq!(
+            heading.last_report_at,
+            Some(170.0),
+            "整卡最近通报时间仍用于诊断，但不冒充标题时间"
+        );
     }
 }

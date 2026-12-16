@@ -1354,6 +1354,8 @@ pub(crate) struct PhaseSignal {
     pub observed_at: f64,
     pub freshness: lifecycle::Freshness,
     pub source: ReportSource,
+    /// 这条信号下一次新鲜/历史边界变化的音频时刻（供卡面预约重算）。
+    pub next_change_at: Option<f64>,
 }
 
 impl PhaseSignal {
@@ -2222,6 +2224,7 @@ impl Intelligence {
                     age_seconds: Some(age_seconds(now, field.observed_at)),
                     components: component_states(key, &field.values, field.observed_at, now),
                     component_revisions: component_revisions(key, &field.values),
+                    component_clocks: component_clocks(key, &field.values, field.observed_at),
                 })
             })
             .collect()
@@ -2261,6 +2264,13 @@ impl Intelligence {
             let possible = field.value("evidenceCertainty") == "possible";
             let state = field.value("state").to_owned();
             let visual_scope = key.detail.split("|source=").next().unwrap_or("");
+            // 与上面的 freshness 用同一条生命周期规则，保证标题到点变历史/
+            // 收起时渲染端能在正确的时刻重新取模型。
+            let next_change_at = lifecycle::next_change_from_rule(
+                &lifecycle::rule(&key.target, &key.detail, &field.values),
+                field.observed_at,
+                now,
+            );
             let signal = || {
                 let mut text = field_text(key, &field.values).unwrap_or_default();
                 if key.target == "visual" && state == "lost" && !visual_scope.is_empty() {
@@ -2276,6 +2286,7 @@ impl Intelligence {
                     observed_at: field.observed_at,
                     freshness,
                     source: report_source(field.value("source")),
+                    next_change_at,
                 }
             };
             match key.target.as_str() {
@@ -2392,6 +2403,7 @@ impl Intelligence {
                 tone: display_model::Tone::Ended,
                 last_report_at: Some(time),
                 headline_at: Some(time),
+                next_change_at: None,
             };
             return Some(composer::compose(
                 &[],
@@ -3712,6 +3724,23 @@ fn component_states(
             let stamp = keys::component_clock(&key.target, values, component, observed_at);
             let rule = lifecycle::component_rule(&key.target, component, &key.detail, values);
             Some((component.to_owned(), rule.at((now - stamp).max(0.0))))
+        })
+        .collect()
+}
+
+/// 每个组件的规范时钟（与 `component_slice` / `component_states` 同一口径）。
+fn component_clocks(
+    key: &FieldKey,
+    values: &BTreeMap<String, String>,
+    observed_at: f64,
+) -> Vec<(String, f64)> {
+    keys::component_names(&key.target, values)
+        .into_iter()
+        .map(|component| {
+            (
+                component.to_owned(),
+                keys::component_clock(&key.target, values, component, observed_at),
+            )
         })
         .collect()
 }

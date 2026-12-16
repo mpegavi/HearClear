@@ -3677,22 +3677,27 @@ fn draw_card_dim(
     let limit = bottom - padding - footer;
     let mut top = layout.rows_top();
     let mut previous = None;
+    // 真正画出来（end > top）的行边界：幽灵行不得盖住这些有效文字。
+    let mut drawn_rects: Vec<(i32, i32)> = Vec::new();
     for row in visible_rows.iter().map(|&index| &layout.rows[index]) {
         let text = row_text(row);
-        if !text.is_empty()
-            && !out_rows
-                .iter()
-                .any(|(identity, _, _)| *identity == row.identity)
-        {
-            // 快照记的是"这一行的身份"，不是行号：下一帧拿它判断哪一行真的
-            // 消失了，消失的才安排淡出（方案 V4 §04.3 / E02）。
-            out_rows.push((row.identity, text, top));
-        }
         top += layout.before_row(row.block, previous);
         let end = (top + row.body.height()).min(limit);
         if end <= top {
             break;
         }
+        // 快照记的是"这一行的身份"，不是行号：下一帧拿它判断哪一行真的
+        // 消失了，消失的才安排淡出（方案 V4 §04.3 / E02）。必须等分隔线与
+        // 高度检查之后才记：没画出来的行不是已上屏内容，y 也要用实际绘制
+        // 起点（加完 block separator 之后），否则幽灵行会落在错误高度。
+        if !text.is_empty()
+            && !out_rows
+                .iter()
+                .any(|(identity, _, _)| *identity == row.identity)
+        {
+            out_rows.push((row.identity, text, top));
+        }
+        drawn_rects.push((top, end));
         let offset = if row.label {
             layout.label_columns[row.block]
         } else {
@@ -3772,6 +3777,17 @@ fn draw_card_dim(
     }
     // 需求 §7.7：被删除的事实在原位淡出，而不是瞬间消失。
     for (text, y, since) in ghosts {
+        if *y >= limit {
+            continue;
+        }
+        // 布局变化后旧 y 可能已经压在新行上：那一行现在是有效文字，幽灵
+        // 不能被画到它上面去（否则会出现叠字/残影）。
+        if drawn_rects
+            .iter()
+            .any(|(top, end)| *y < *end && *top < (*y + style.font_size).min(limit))
+        {
+            continue;
+        }
         let age = now.saturating_duration_since(*since);
         let fade = CARD_EXIT_FADE.saturating_sub(age);
         if fade.is_zero() {

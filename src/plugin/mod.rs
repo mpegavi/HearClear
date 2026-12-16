@@ -716,6 +716,10 @@ fn match_audio(
     // 上一次收到包时的墙钟时刻。断流看的是「多久没收到包」，不是包里那个
     // 时间戳——包迟到时戳也旧，用它判断会把每一次排队都当成断流。
     let mut last_arrival = Instant::now();
+    // C01：断流边沿锁存。一次持续断流只在边沿做一次完整重置（清声学段/字幕/
+    // 警情事实），恢复首个包才重新武装；否则每 25ms 一拍都会重复 reset、重复
+    // 记 gap、重复清事实。
+    let mut disconnected = false;
     let mut stats = AudioStats::new(stream.attempted_windows());
     let mut last_audio_id = None;
     let mut report_at = Instant::now() + Duration::from_secs(4);
@@ -772,7 +776,10 @@ fn match_audio(
         let mut reframed = false;
         match queue.pop_timeout(Duration::from_millis(25)) {
             Popped::Item(packet) => {
+                let arrival_gap_ms = last_arrival.elapsed().as_millis();
                 last_arrival = Instant::now();
+                let resumed = disconnected;
+                disconnected = false;
                 // 迟到的包也要喂给识别器。丢掉它等于把警频那句的中间挖空：
                 // 匹配线程一旦跟不上采集，最先被丢的就是识别最需要的音频。
                 // 这里只记账，不丢音频。
@@ -786,12 +793,26 @@ fn match_audio(
                 stream.set_capture_rate(packet.rate)?;
                 // A full matcher queue drops packets. Continuous timestamps are
                 // the same stream; only a real time jump starts over.
-                if packet.discontinuity
-                    || previous.is_some_and(|(_, end)| (start - end).abs() > 0.15)
-                {
+                let jumped = packet.discontinuity
+                    || previous.is_some_and(|(_, end)| (start - end).abs() > 0.15);
+                if jumped && !resumed {
                     stats.gaps += 1;
                     stream.reset();
                     gapped = true;
+                }
+                if resumed {
+                    // 恢复首包：这一条是本次断流的同一次边沿（断流期间已经完整
+                    // 重置过）；首个包上的 discontinuity 标志不再重复触发 reset。
+                    record(
+                        log,
+                        &format!(
+                            "{} capture resume (sequence={}, packet_end={:.3}, arrival_gap_ms={arrival_gap_ms}, discontinuity={})",
+                            channel.id(),
+                            packet.sequence,
+                            packet.end,
+                            packet.discontinuity
+                        ),
+                    );
                 }
                 stats.packet(mid);
                 crate::runtime_status::note_level(level_db(mid));
@@ -808,11 +829,23 @@ fn match_audio(
             Popped::Timeout => {
                 // 断流看的是「多久没收到包」，不是包里那个时间戳：包迟到时，
                 // 戳仍然是旧的，用它判断会把每一次排队都当成断流。
-                if last_arrival.elapsed() > Duration::from_millis(250) {
+                if !disconnected && last_arrival.elapsed() > Duration::from_millis(250) {
+                    disconnected = true;
+                    let gap_ms = last_arrival.elapsed().as_millis();
+                    let (last_sequence, last_packet_end) = previous
+                        .map(|(sequence, end)| (Some(sequence), Some(end)))
+                        .unwrap_or((None, None));
                     stats.gaps += 1;
                     previous = None;
                     stream.reset();
                     gapped = true;
+                    record(
+                        log,
+                        &format!(
+                            "{} capture gap (arrival_gap_ms={gap_ms}, last_sequence={last_sequence:?}, last_packet_end={last_packet_end:?}): one full reset",
+                            channel.id()
+                        ),
+                    );
                 }
             }
             Popped::Closed => return Ok(false),
