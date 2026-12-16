@@ -1,6 +1,11 @@
-# 警情卡 12 项问题修复与全链路追踪交付（v2.35.0）
+# 警情卡 12 项问题修复与全链路追踪交付（v2.35.1）
 
-基线 v2.34.0（发布提交 `5f59cd83c0a0390f9f6983e8c30aa51885e2abf2`）。本批修复操作者给出的
+基线 v2.34.0（发布提交 `5f59cd83c0a0390f9f6983e8c30aa51885e2abf2`）。
+
+> v2.35.0 标签的 Windows tag CI（run `49768737615`）失败：`src/plugin/overlay.rs:799`
+> 在新加的 `card.render` 追踪里引用了未定义的 `card_pages`（该文件仅 Windows 编译，macOS
+> 本地检查未覆盖）。修复为局部变量 `pages` 后以 v2.35.1 重新发布；v2.35.0 未产生 Release。
+本批修复操作者给出的
 12 项警情卡问题清单，并继续落地 `HearClear_v2.33.0_警情卡显示逻辑与全链路日志追踪专项方案`
 的 C02/C03/C06/C07/C09 与 L/M/T 系列中可在本地验证的部分。结构化追踪日志的完整事件覆盖、
 全量 Metadata 回放、T01–T28 全矩阵与 Windows 实机验收仍有缺口，下面逐项如实列出。
@@ -63,10 +68,10 @@
 - `cargo fmt`、`cargo fmt --check` 通过。
 - `rustfmt --edition 2021 --check src/plugin/mod.rs src/plugin/overlay.rs` 通过（Windows 文件
   本地仅格式检查，macOS 不编译）。
-- `cargo check --all-targets --locked` 通过（v2.35.0）。
+- `cargo check --all-targets --locked` 通过（v2.35.1）。
 - `cargo test --locked -- --test-threads=1`：**820 passed / 0 failed**（10 个测试目标）。
 - 真实 Metadata 回放（设置 `HEARCLEAR_POLICE_METADATA` 与 `HEARCLEAR_POLICE_REPLAY_DIR`）：
-  3 个回放测试全部通过（132.75s）。
+  3 个回放测试全部通过（137.46s）。
 - 既有 v2.34.0 修复（C01/C04/C05/C08 最小修复）回归测试全部通过。
 
 ## 如实保留的阻塞与未完成项

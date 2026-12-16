@@ -796,7 +796,7 @@ impl CaptionWindow {
                         "actual_visible_ids": live_rows,
                         "presented_height": presented_height,
                         "target_height": target_height,
-                        "folded_pages": card_pages,
+                        "folded_pages": pages,
                     }),
                 );
                 let mut ghosts = ghosts;
