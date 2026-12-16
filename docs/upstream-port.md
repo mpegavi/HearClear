@@ -429,3 +429,14 @@ Residual 真正进入统一候选池（J06）；Fast/Rescue 候选跨 worker 边
 Rescue 阶段预算与精验截止检查补齐（J08）；电台与音乐共享同一套流式前端实例（J09，
 新增 `broadcast_front.rs`，对齐上游 `BroadcastFront`）。逐项交付与证据见
 `docs/upstream-algo-v2.25-delivery.md`。
+
+## 2026-12-16 · 同步与逐声道判定、候选池与位置验证（K01–K08，v2.26.0）
+
+按用户清单 K01–K08 继续补齐：共享 `BroadcastFront` 增加 generation 与断点同步（K01）；
+警频领先门与 margin 门按声道独立判定（K02）；旧 NPC 资源在播放线程禁止整库参考转置，
+共享参考索引的线程等待改为有上限（K03）；安装自检断言 NPC 包实际使用逐录音索引
+`track-postings`（K04）；候选池提升为这一窗的共享 `Radio::pool`，Residual 与其它来源
+真正进同一集合（K05）；第二路候选按质量序复核并保留同源变体备选（K06）；Rescue 阶段份额
+到点未轮到记 `NotRun` 而非开跑再被掐断（K07）；NPC 参考峰位置验证绑定同一观测并补齐
+`{hash_count, age, position_error}` 诊断（K08）。逐项交付与证据见
+`docs/upstream-algo-v2.26-delivery.md`。

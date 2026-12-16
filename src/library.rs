@@ -590,6 +590,18 @@ impl Library {
         }
     }
 
+    /// Forbid the on-demand full-library reference scan on this instance.
+    ///
+    /// K03: transposing one recording out of the forward index is a pass over
+    /// the whole posting array. The player thread may not do that — it would
+    /// stall the audio path — so a pack without a per-recording index simply
+    /// has no reference rows there. Background workers keep the scan.
+    pub fn forbid_full_reference_scan(&mut self) {
+        if let Postings::Compact(compact) = &mut self.postings {
+            compact.forbid_reference_scan();
+        }
+    }
+
     /// Reference hashes for one known recording. `None` means this library has no per-track index.
     pub fn reference_rows(
         &mut self,
@@ -1444,6 +1456,160 @@ mod compact_pack {
                 "track {track} lost rows on the way through the compact index"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// K04：安装好的 NPC 包带上逐录音索引以后，打开就必须真的走它：
+    /// `reference_source()` 是 `track-postings`，参考行来自逐录音索引，
+    /// 安装自检也放行。没有它，路人候选只能靠主线程整库转置来确认（K03
+    /// 已经禁止主线程做这件事）。
+    #[test]
+    fn k04_an_installed_npc_pack_uses_its_track_postings_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-npc-track-postings-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config = crate::radio::EngineConfig::default();
+        let (_, recordings, _) = crate::builder::synthesize(3, 1.5, config.rate);
+        crate::builder::build_resource(&dir, Channel::Npc, &config, &recordings).unwrap();
+
+        // 与打包器一致：把 `fp` 表按哈希分组成正向紧凑索引，同时按录音
+        // 分组写出逐录音索引三件套（`npc/track-postings.*`）。
+        let db = Db::open(&dir.join("library.sqlite")).unwrap();
+        let mut rows = db.prepare("SELECT h,n,t FROM fp").unwrap();
+        let mut per_hash: BTreeMap<u32, Vec<(i64, i32)>> = BTreeMap::new();
+        let mut per_track: BTreeMap<i64, Vec<(i32, u32)>> = BTreeMap::new();
+        while rows.step().unwrap() {
+            let hash = rows.integer(0) as u32;
+            let track = rows.integer(1);
+            let frame = rows.integer(2) as i32;
+            per_hash.entry(hash).or_default().push((track, frame));
+            per_track.entry(track).or_default().push((frame, hash));
+        }
+        drop(rows);
+        drop(db);
+        assert!(!per_hash.is_empty(), "the fixture has no fingerprints");
+
+        const FRAME_BITS: u32 = 16;
+        let mut counts = vec![0u32; crate::compact::HASHES];
+        let mut offsets = vec![0u64; crate::compact::HASHES + 1];
+        let mut packed = Vec::new();
+        for (hash, entries) in &per_hash {
+            counts[*hash as usize] = entries.len() as u32;
+            let mut sorted = entries.clone();
+            sorted.sort_unstable();
+            for (track, frame) in sorted {
+                packed.push(((track as u32) << FRAME_BITS) | (frame as u32));
+            }
+        }
+        for hash in 0..crate::compact::HASHES {
+            offsets[hash + 1] = offsets[hash] + u64::from(counts[hash]);
+        }
+        write_npy(&dir.join("compact.counts.npy"), &counts, 4);
+        write_npy(
+            &dir.join("compact.offsets.npy"),
+            &offsets
+                .iter()
+                .map(|value| *value as u32)
+                .collect::<Vec<u32>>(),
+            4,
+        );
+        write_npy(&dir.join("compact.packed.npy"), &packed, 4);
+
+        // 逐录音索引：每条录音的行按 (frame, hash) 升序，打包成
+        // `(frame << 20) | hash`。
+        let slots = per_track.keys().copied().max().unwrap_or(-1) + 1;
+        let mut track_packed = Vec::new();
+        let mut track_offsets = vec![0u32];
+        for track in 0..slots {
+            let mut entries = per_track.get(&track).cloned().unwrap_or_default();
+            entries.sort_unstable();
+            for (frame, hash) in entries {
+                track_packed.push(((frame as u32) << 20) | hash);
+            }
+            track_offsets.push(track_packed.len() as u32);
+        }
+        let npc_dir = dir.join("npc");
+        fs::create_dir_all(&npc_dir).unwrap();
+        write_npy(
+            &npc_dir.join("track-postings.offsets.npy"),
+            &track_offsets,
+            4,
+        );
+        write_npy(&npc_dir.join("track-postings.packed.npy"), &track_packed, 4);
+        fs::write(
+            npc_dir.join("track-postings.index.json"),
+            format!(
+                "{{\"version\":1,\"rows\":{},\"track_slots\":{},\"maximum_frame\":651}}",
+                track_packed.len(),
+                slots
+            ),
+        )
+        .unwrap();
+
+        let database_path = dir.join("library.sqlite");
+        let digest = {
+            use std::io::Read;
+            let mut file = fs::File::open(&database_path).unwrap();
+            let mut hasher = Sha256::new();
+            let mut buffer = Vec::new();
+            file.read_to_end(&mut buffer).unwrap();
+            hasher.update(&buffer);
+            format!("{:x}", hasher.finalize())
+        };
+        let signature = format!(
+            "[{},{},{},{},{}]",
+            1.0, config.rate, config.density, 512.0, 256.0
+        );
+        let index = serde_json::json!({
+            "binding": "metadata_sha256",
+            "metadata_bytes": fs::metadata(&database_path).unwrap().len(),
+            "metadata_sha256": digest,
+            "signature": signature,
+            "cap": config.max_postings,
+            "storage": "packed32",
+            "frame_bits": FRAME_BITS,
+            "full_postings": true,
+            "source_rows": packed.len(),
+        });
+        fs::write(
+            dir.join("compact.index.json"),
+            format!("{}\n", serde_json::to_string_pretty(&index).unwrap()),
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "resources": [{
+                "id": "npc",
+                "backend": "compact",
+                "database": "library.sqlite",
+                "index": "compact.index.json",
+                "track_index": "npc/track-postings.index.json",
+            }]
+        });
+        fs::write(
+            dir.join("resources.json"),
+            format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+        )
+        .unwrap();
+
+        let mut library = Library::open(&dir, "zh-Hans", Channel::Npc).expect("the pack opens");
+        assert_eq!(
+            library.reference_source(),
+            "track-postings",
+            "the installed NPC pack must actually use the per-recording index"
+        );
+        for (track, expected) in &per_track {
+            let rows = library
+                .reference_rows(*track, 0, 100_000)
+                .expect("rows for a track")
+                .expect("the per-recording index answers");
+            assert_eq!(rows.len(), expected.len(), "track {track}");
+        }
+        crate::radio::Radio::validate_installed(&dir, "zh-Hans", Channel::Npc)
+            .expect("the NPC pack passes the install self-check");
         let _ = fs::remove_dir_all(&dir);
     }
 }

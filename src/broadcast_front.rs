@@ -1,4 +1,4 @@
-//! Shared broadcast streaming front (J09).
+//! Shared broadcast streaming front (J09, K01).
 //!
 //! Upstream `broadcast_stream.py` defines `BroadcastFront` as "A mapped
 //! catalog and one mid-mix extractor shared by radio and music". Radio and
@@ -13,6 +13,13 @@
 //! timeline; the other consumer reads the fingerprints that fall in its own
 //! interval (and the extractor `seen` position at its interval end), even if
 //! it splits packets differently or runs slightly behind.
+//!
+//! K01: the front also owns a **segment generation**. A discontinuity
+//! (capture format change, stream reset, silence break) is a property of the
+//! shared capture, not of one channel: whichever consumer notices it calls
+//! `note_break`, the generation moves, and every consumer drops the evidence
+//! it collected before the break. Without this, one channel keeps voting on
+//! audio the other channel already declared invalid.
 
 use crate::pcm_stream::ContinuousPcm;
 use crate::stream_extract::{Extractor, Fingerprint, RATE};
@@ -22,7 +29,8 @@ use std::sync::Mutex;
 /// How far behind the shared timeline a consumer may be before the front
 /// treats its request as a new acoustic segment.
 const BACKLOG_SECONDS: f64 = 8.0;
-/// A gap between the covered end and a new chunk start starts a new segment.
+/// A gap between the covered end and a new chunk start restarts that view's
+/// resampler: the capture skipped audio without opening a new segment.
 const GAP_SECONDS: f64 = 0.03;
 const TIMELINE_ENTRIES: usize = 256;
 const PRINT_ENTRIES: usize = 8192;
@@ -35,6 +43,9 @@ pub struct FrontChunk {
     pub seen: i64,
     /// Resampler lag at this chunk's end, in seconds.
     pub lag: f64,
+    /// Shared segment generation (K01). Consumers compare it with the
+    /// generation they last saw and reset their own votes when it moved.
+    pub generation: u64,
 }
 
 struct ViewTimeline {
@@ -44,10 +55,12 @@ struct ViewTimeline {
     covered_end: Option<f64>,
     timeline: VecDeque<(f64, i64, f64)>,
     prints: VecDeque<(f64, Fingerprint)>,
+    /// Generation this timeline was built in.
+    generation: u64,
 }
 
 impl ViewTimeline {
-    fn new(rate: u32) -> Self {
+    fn new(rate: u32, generation: u64) -> Self {
         Self {
             rate,
             pcm: ContinuousPcm::new(rate, RATE),
@@ -55,15 +68,19 @@ impl ViewTimeline {
             covered_end: None,
             timeline: VecDeque::new(),
             prints: VecDeque::new(),
+            generation,
         }
     }
 
-    fn reset(&mut self, start: f64) {
+    /// A new acoustic segment: the resampler and the extractor restart, and
+    /// the fingerprints collected before the break are dropped.
+    fn reset(&mut self, generation: u64) {
         self.pcm = ContinuousPcm::new(self.rate, RATE);
         self.extractor.reset();
-        self.covered_end = Some(start);
+        self.covered_end = None;
         self.timeline.clear();
         self.prints.clear();
+        self.generation = generation;
     }
 
     fn feed(&mut self, samples: &[f32], end: f64) {
@@ -120,9 +137,19 @@ impl ViewTimeline {
     }
 }
 
+/// Shared front state: the segment generation and the break point.
+struct FrontState {
+    /// Bumped on every reported discontinuity.
+    generation: u64,
+    /// Audio time the last discontinuity happened at. Audio before it is
+    /// invalid for every consumer, not just the one that noticed.
+    break_at: Option<f64>,
+    views: HashMap<(u32, usize), ViewTimeline>,
+}
+
 /// One shared streaming front for all broadcast (radio + music) consumers.
 pub struct BroadcastFront {
-    views: Mutex<HashMap<(u32, usize), ViewTimeline>>,
+    state: Mutex<FrontState>,
 }
 
 impl Default for BroadcastFront {
@@ -134,59 +161,97 @@ impl Default for BroadcastFront {
 impl BroadcastFront {
     pub fn new() -> Self {
         Self {
-            views: Mutex::new(HashMap::new()),
+            state: Mutex::new(FrontState {
+                generation: 0,
+                break_at: None,
+                views: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Current segment generation. Consumers compare it with the generation
+    /// they last saw and reset their own votes when it moved.
+    pub fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .generation
+    }
+
+    /// Report a discontinuity in the shared capture (K01): the capture format
+    /// changed, the stream was reset, or the audio stopped. Every consumer
+    /// has to drop the evidence collected before `at`, and the shared
+    /// extraction restarts from that point.
+    pub fn note_break(&self, at: f64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.break_at = Some(at);
+        let generation = state.generation;
+        for timeline in state.views.values_mut() {
+            timeline.reset(generation);
         }
     }
 
     /// Feed one chunk covering input time `[start, end]` at capture `rate`
     /// for view `view`, and return the shared front output for that interval.
     pub fn process(&self, rate: u32, view: usize, start: f64, end: f64, pcm: &[f32]) -> FrontChunk {
-        let mut views = self
-            .views
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let state = views
+        let generation = state.generation;
+        // Audio before the last reported break belongs to the old segment and
+        // is not part of this timeline any more.
+        let floor = state.break_at.unwrap_or(f64::NEG_INFINITY);
+        let timeline = state
+            .views
             .entry((rate, view))
-            .or_insert_with(|| ViewTimeline::new(rate));
-        let reset = match state.covered_end {
-            None => true,
-            Some(covered) => start > covered + GAP_SECONDS || end + BACKLOG_SECONDS < covered,
-        };
-        if reset {
-            state.reset(start);
+            .or_insert_with(|| ViewTimeline::new(rate, generation));
+        if timeline.generation != generation {
+            timeline.reset(generation);
         }
-        match state.covered_end {
-            None => {}
-            Some(covered) => {
-                if end > covered + 1e-6 {
-                    let skip = if start >= covered - 1e-6 {
-                        0
-                    } else {
-                        ((covered - start) * f64::from(rate)).round().max(0.0) as usize
-                    };
-                    let skip = skip.min(pcm.len());
-                    if skip < pcm.len() {
-                        state.feed(&pcm[skip..], end);
-                    } else {
-                        // Entire chunk already covered by an overlapping
-                        // consumer; keep the later end recorded.
-                        state.covered_end = if end > covered {
-                            Some(end)
-                        } else {
-                            Some(covered)
-                        };
-                    }
-                }
+        // A hole in the input time line restarts this view's resampler so the
+        // samples before and after the gap are never fed as contiguous audio.
+        // It is a property of the capture, not of one consumer, and it does
+        // not move the shared generation.
+        if timeline
+            .covered_end
+            .is_some_and(|covered| start > covered + GAP_SECONDS)
+        {
+            timeline.reset(generation);
+        }
+        let covered = timeline.covered_end;
+        let feed_from = match covered {
+            None => floor,
+            Some(covered) => covered.max(floor),
+        };
+        if end > feed_from + 1e-6 {
+            let skip = if start >= feed_from - 1e-9 {
+                0
+            } else {
+                ((feed_from - start) * f64::from(rate)).round().max(0.0) as usize
+            };
+            let skip = skip.min(pcm.len());
+            if skip < pcm.len() {
+                timeline.feed(&pcm[skip..], end);
             }
         }
-        let prints: Vec<Fingerprint> = state
+        let prints: Vec<Fingerprint> = timeline
             .prints
             .iter()
             .filter(|&&(time, _)| time > start + 1e-9 && time <= end + 1e-9)
             .map(|&(_, print)| print)
             .collect();
-        let (seen, lag) = state.measure(end);
-        FrontChunk { prints, seen, lag }
+        let (seen, lag) = timeline.measure(end);
+        FrontChunk {
+            prints,
+            seen,
+            lag,
+            generation,
+        }
     }
 }
 
@@ -261,5 +326,51 @@ mod tests {
         }
         assert!(!leader.is_empty());
         assert_eq!(leader, follower);
+    }
+
+    /// K01: a hole in the input time line restarts that view's resampler so
+    /// the samples before and after the gap are not fed as contiguous audio.
+    #[test]
+    fn a_gap_in_the_input_restarts_that_view_timeline() {
+        let front = BroadcastFront::new();
+        let pcm = tone(48_000);
+        let first = front.process(48_000, 0, 0.0, 0.25, &pcm[..12_000]);
+        assert!(!first.prints.is_empty());
+        // Nothing covers 0.25..0.75: the next chunk starts at 0.75 s.
+        let after = front.process(48_000, 0, 0.75, 1.0, &pcm[12_000..24_000]);
+        assert_eq!(
+            after.generation, 0,
+            "a gap does not move the shared generation"
+        );
+        // The old interval is not replayed from the restarted timeline.
+        let stale = front.process(48_000, 0, 0.0, 0.25, &pcm[..12_000]);
+        assert!(stale.prints.is_empty(), "prints before the gap are gone");
+    }
+
+    /// K01: a break reported by one consumer moves the shared generation and
+    /// drops the fingerprints collected before it for every consumer.
+    #[test]
+    fn a_break_invalidates_the_shared_timeline_for_everyone() {
+        let front = BroadcastFront::new();
+        let pcm = tone(48_000);
+        let before = front.process(48_000, 0, 0.0, 0.25, &pcm[..12_000]);
+        assert!(!before.prints.is_empty());
+        assert_eq!(before.generation, 0);
+        // Radio reports a format change at 0.25 s.
+        front.note_break(0.25);
+        assert_eq!(front.generation(), 1);
+        // Music keeps pushing the same audio: the generation moved, so the
+        // evidence before the break is gone and no fingerprint is replayed.
+        let after = front.process(48_000, 0, 0.25, 0.5, &pcm[12_000..24_000]);
+        assert_eq!(after.generation, 1);
+        assert!(
+            after.prints.iter().all(|print| print.end > 0),
+            "prints after a break belong to the new segment"
+        );
+        // A consumer that is still behind the break gets nothing at all: its
+        // audio belongs to the discarded segment.
+        let stale = front.process(48_000, 0, 0.0, 0.25, &pcm[..12_000]);
+        assert!(stale.prints.is_empty(), "stale audio is not replayed");
+        assert_eq!(stale.generation, 1);
     }
 }

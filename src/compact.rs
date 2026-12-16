@@ -8,6 +8,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    time::Duration,
 };
 
 pub(crate) const HASHES: usize = 1 << 20;
@@ -55,6 +56,11 @@ pub struct Compact {
     /// open the same pack share one cache, so the transpose is done once
     /// (small packs) or per recording once across workers (large packs).
     shared_reference: Arc<SharedReference>,
+    /// Whether this instance may transpose a recording out of the forward
+    /// index. The player thread forbids it (K03): on a large pack that is one
+    /// pass over the whole posting array, and it would stall the audio path.
+    /// A pack that ships a per-recording index never needs the scan at all.
+    scan_allowed: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -67,6 +73,24 @@ struct ReferenceKey {
 /// Upstream keeps the last two transposed recordings
 /// (`compact_postings.py:190-191`).
 const REFERENCE_RECENT: usize = 2;
+
+/// How long a caller waits for another thread's reference transpose before it
+/// gives up and reports the rows as unavailable.
+///
+/// K03: the player thread must never block on the audio path. The wait used
+/// to be unbounded, so a thread that died while holding the scan left every
+/// later caller waiting forever.
+const REFERENCE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a caller actually waits for a shared transpose. Tests use a short
+/// wait so the timeout path does not have to sleep for seconds.
+fn reference_wait_timeout() -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(50)
+    } else {
+        REFERENCE_WAIT_TIMEOUT
+    }
+}
 
 #[derive(Default)]
 struct ReferenceCache {
@@ -232,9 +256,19 @@ impl Compact {
             source_sha256: index.source_sha256,
             full_postings: index.full_postings,
             shared_reference: shared_reference_cache(reference_key),
+            scan_allowed: true,
         };
         compact.prepare_reference_cache();
         Ok(compact)
+    }
+
+    /// Forbid the on-demand full-library transpose for this instance.
+    ///
+    /// K03: the player thread calls this. Rows that are already cached (the
+    /// shared full map of a small pack, or a recording another thread already
+    /// transposed) are still served; only the whole-library pass is refused.
+    pub fn forbid_reference_scan(&mut self) {
+        self.scan_allowed = false;
     }
 
     /// Populate the shared full map once for a small full-postings index.
@@ -246,11 +280,19 @@ impl Compact {
         {
             let shared = Arc::clone(&self.shared_reference);
             let mut guard = shared.lock();
+            // K03: bounded wait. The builder may die mid-way; a player thread
+            // that waits forever on it would take the whole audio path down.
             while guard.building_full {
-                guard = shared
+                let (next, timeout) = shared
                     .ready
-                    .wait(guard)
+                    .wait_timeout(guard, reference_wait_timeout())
                     .unwrap_or_else(|poison| poison.into_inner());
+                guard = next;
+                if timeout.timed_out() && guard.building_full {
+                    // Give up on the shared full map: the caller falls back to
+                    // the per-recording path.
+                    return;
+                }
             }
             if guard.full.is_some() {
                 return;
@@ -400,12 +442,24 @@ impl Compact {
                 }
                 if guard.pending.contains(&track) {
                     // Single-flight: whoever is scanning this recording will
-                    // insert it; wake up and re-check the cache.
-                    guard = shared
+                    // insert it; wake up and re-check the cache. The wait is
+                    // bounded (K03): a scanner that dies must not leave every
+                    // later caller waiting forever.
+                    let (next, timeout) = shared
                         .ready
-                        .wait(guard)
+                        .wait_timeout(guard, reference_wait_timeout())
                         .unwrap_or_else(|poison| poison.into_inner());
+                    guard = next;
+                    if timeout.timed_out() && guard.pending.contains(&track) {
+                        return Err("Timed out waiting for the shared reference scan".into());
+                    }
                     continue;
+                }
+                if !self.scan_allowed {
+                    // K03: no whole-library pass on this thread. The rows are
+                    // simply unavailable here; a pack that ships a per-recording
+                    // index never reaches this branch.
+                    return Err("Reference scan is not allowed on this thread".into());
                 }
                 guard.pending.insert(track);
                 drop(guard);
@@ -942,6 +996,7 @@ mod tests {
             source_sha256: None,
             full_postings: true,
             shared_reference: new_shared_reference(),
+            scan_allowed: true,
         };
         assert!(compact.serves_reference_rows());
         let rows = compact.reference_rows(1, 0, 100).unwrap();
@@ -982,6 +1037,7 @@ mod tests {
             source_sha256: None,
             full_postings: false,
             shared_reference: new_shared_reference(),
+            scan_allowed: true,
         };
         assert!(!compact.serves_reference_rows());
         assert!(compact.reference_rows(0, 0, 100).is_err());
@@ -1017,6 +1073,7 @@ mod tests {
             source_sha256: None,
             full_postings: true,
             shared_reference: new_shared_reference(),
+            scan_allowed: true,
         }
     }
 
@@ -1059,6 +1116,59 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             3
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// K03: 主线程禁止整库转置：已缓存的行照常给，没缓存的录音直接报不可用，
+    /// 不去扫整个倒排数组。
+    #[test]
+    fn k03_forbidden_scan_refuses_the_whole_library_transpose() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-compact-forbid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // 后台线程先把录音 1 转置进共享缓存。
+        let mut warm = compact_for_lru(&dir);
+        let shared = Arc::clone(&warm.shared_reference);
+        assert_eq!(warm.reference_rows(1, 0, 100).unwrap(), vec![(10, 5)]);
+
+        let mut player = compact_for_lru(&dir);
+        player.shared_reference = Arc::clone(&shared);
+        player.forbid_reference_scan();
+
+        assert_eq!(
+            player.reference_rows(1, 0, 100).unwrap(),
+            vec![(10, 5)],
+            "cached rows are still served"
+        );
+        let error = player.reference_rows(2, 0, 100).unwrap_err();
+        assert!(
+            error.to_string().contains("not allowed"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            shared.scans.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the forbidden instance must not scan"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// K03: 扫描线程中途死掉不能让等待者永久挂起：等待有上限，超时报错。
+    #[test]
+    fn k03_a_stuck_scanner_times_out_instead_of_waiting_forever() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-compact-stuck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut compact = compact_for_lru(&dir);
+        // 模拟一个拿了 pending 就再也没回来的扫描线程。
+        compact.shared_reference.lock().pending.insert(1);
+        let started = std::time::Instant::now();
+        let error = compact.reference_rows(1, 0, 100).unwrap_err();
+        assert!(
+            error.to_string().contains("Timed out"),
+            "unexpected error: {error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
         let _ = fs::remove_dir_all(&dir);
     }
 
