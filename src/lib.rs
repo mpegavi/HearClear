@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod bench_probe;
 pub mod benchmark;
+pub mod broadcast_front;
 pub mod builder;
 mod compact;
 mod conversation_catalog;

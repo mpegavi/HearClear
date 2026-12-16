@@ -899,6 +899,23 @@ impl Library {
         !self.variant_representative.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_variant_groups(&mut self, groups: &[&[i64]]) {
+        self.variant_representative.clear();
+        self.variant_groups.clear();
+        for members in groups {
+            let Some(&representative) = members.iter().min() else {
+                continue;
+            };
+            let mut sorted: Vec<i64> = members.to_vec();
+            sorted.sort_unstable();
+            for &member in &sorted {
+                self.variant_representative.insert(member, representative);
+            }
+            self.variant_groups.insert(representative, sorted);
+        }
+    }
+
     pub fn aliases(&self, audio_id: &str) -> Result<Vec<String>> {
         let mut ids = vec![audio_id.to_string()];
         if self.police_aliases {

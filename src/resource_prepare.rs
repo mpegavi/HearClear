@@ -48,6 +48,21 @@ pub const POLICE_PACKED: [&str; 10] = [
     ".distribution/recipe.json",
     "prepare-needed.txt",
 ];
+/// NPC 打包发行版里为预生成逐轨参考索引必须原样解出来的条目。
+///
+/// 上游 `prepare_resources.PREFIXES` 同样包含 `npc/`；展开后得到
+/// `npc/track-postings.{index.json,offsets.npy,packed.npy}`，运行时由
+/// `Library::reference_rows` 直接走 `TrackPostings`，不再对大型紧凑索引做
+/// 实时全库扫描（J01）。
+pub const NPC_PACKED: [&str; 6] = [
+    ".distribution/npc/track-postings.delta.zlib",
+    ".distribution/npc/track-postings.index.json",
+    ".distribution/npc/track-postings.offsets.npy",
+    ".distribution/npc/postings.index.json",
+    ".distribution/recipe.json",
+    "prepare-needed.txt",
+];
+
 /// 已经展开成普通文件的发行版。
 pub const POLICE_EXPANDED: [&str; 7] = [
     "police/{stem}.tracks.sqlite",
@@ -208,6 +223,22 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
     }
 
     status("正在重建警频音频指纹索引…".into());
+    restore_postings_prefix(root, &payload, &prefix, postings, cancel)?;
+    let manifest = payload.join("resources.json");
+    verify_file(&manifest, &recipe.manifest, cancel)?;
+    Ok(())
+}
+
+/// Copy the listed files, decode the delta blob into `track-postings.packed.npy`,
+/// rebuild the candidate postings, and verify every produced file against the
+/// recipe. Shared by the police (`police/{stem}.`) and NPC (`npc/`) prefixes.
+fn restore_postings_prefix(
+    root: &Path,
+    payload: &Path,
+    prefix: &str,
+    postings: &PostingSpec,
+    cancel: &AtomicBool,
+) -> Result<()> {
     for name in [POSTINGS[0], POSTINGS[1], POSTINGS[3]] {
         let path = payload.join(format!("{prefix}{name}"));
         verify_file(&path, &postings.files[name], cancel)?;
@@ -215,7 +246,7 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
     }
     let blob = payload.join(format!("{prefix}track-postings.delta.zlib"));
     verify_file(&blob, &postings.blob, cancel)?;
-    rebuild_indexes(root, &blob, &prefix, cancel)?;
+    rebuild_indexes(root, &blob, prefix, cancel)?;
     for name in [POSTINGS[2], POSTINGS[4], POSTINGS[5], POSTINGS[6]] {
         verify_file(
             &root.join(format!("{prefix}{name}")),
@@ -223,9 +254,39 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
             cancel,
         )?;
     }
-    let manifest = payload.join("resources.json");
-    verify_file(&manifest, &recipe.manifest, cancel)?;
     Ok(())
+}
+
+/// Expand the NPC half of a packed distribution: decode the bundled delta blob
+/// into the per-track reference index ahead of time, so the runtime never has
+/// to scan the large compact postings on a cache miss (J01).
+///
+/// Upstream's preparation recipe lists `npc/` alongside the police prefixes;
+/// the NPC library database itself is shipped directly, so only the postings
+/// triple is restored here.
+pub fn restore_npc(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String)) -> Result<()> {
+    let payload = root.join(".distribution");
+    let raw = fs::read(payload.join("recipe.json"))?;
+    let expected_token = format!("{:x}\n", Sha256::digest(&raw));
+    if fs::read(root.join("prepare-needed.txt"))? != expected_token.as_bytes() {
+        return Err("NPC preparation recipe checksum differs".into());
+    }
+    let recipe: Recipe = serde_json::from_slice(&raw)?;
+    let postings = recipe
+        .postings
+        .get("npc/")
+        .ok_or("NPC index recipe is missing")?;
+    if recipe.version != 1
+        || recipe.block_tracks != TRACK_BLOCK
+        || postings.files.len() != POSTINGS.len()
+        || POSTINGS
+            .iter()
+            .any(|name| !postings.files.contains_key(*name))
+    {
+        return Err("Unsupported NPC distribution recipe".into());
+    }
+    status("正在重建 NPC 音频指纹索引…".into());
+    restore_postings_prefix(root, &payload, "npc/", postings, cancel)
 }
 
 fn rebuild_indexes(root: &Path, blob: &Path, prefix: &str, cancel: &AtomicBool) -> Result<()> {
@@ -496,6 +557,20 @@ mod pack_layout_tests {
                 assert!(!filled.contains("{stem}"));
                 assert!(!filled.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn npc_packed_list_carries_every_file_restore_npc_reads() {
+        for name in [
+            ".distribution/npc/track-postings.delta.zlib",
+            ".distribution/npc/track-postings.index.json",
+            ".distribution/npc/track-postings.offsets.npy",
+            ".distribution/npc/postings.index.json",
+            ".distribution/recipe.json",
+            "prepare-needed.txt",
+        ] {
+            assert!(NPC_PACKED.contains(&name), "{name} missing from NPC_PACKED");
         }
     }
 

@@ -39,7 +39,7 @@ const NPC_FILES: [&str; 8] = [
 
 #[cfg(windows)]
 use hearclear::resource_prepare::{
-    POLICE_CORE, POLICE_EXPANDED, POLICE_OPTIONAL, POLICE_PACKED, POLICE_STEMS,
+    NPC_PACKED, POLICE_CORE, POLICE_EXPANDED, POLICE_OPTIONAL, POLICE_PACKED, POLICE_STEMS,
 };
 
 /// The four libraries, defined once in the library so the catalogue and the
@@ -842,20 +842,7 @@ fn install_database(
         #[cfg(windows)]
         Pack::Music => install_compact(&mut zip, &ready, "music", cancel)?,
         #[cfg(windows)]
-        Pack::Npc => {
-            for name in NPC_FILES {
-                extract(&mut zip, &ready, name, cancel)?;
-            }
-            serde_json::json!({
-                "id": "npc",
-                "backend": "compact",
-                "database": "npc/fingerprints.sqlite",
-                "index": "npc/npc.postings.index.json",
-                "config": "npc/engine.json",
-                "conversations": "npc/conversations.json",
-                "subtitles": {"default": "npc/subtitles.zh-Hans.sqlite"}
-            })
-        }
+        Pack::Npc => install_npc(&mut zip, &ready, cancel, status)?,
         #[cfg(windows)]
         Pack::Police => install_police(&mut zip, &ready, cancel, status)?,
         // The graphical installer only runs on Windows; the command line tool
@@ -930,6 +917,61 @@ fn install_compact(
             "default": format!("{name}/subtitles.zh-Hans.sqlite")
         }
     }))
+}
+
+/// Install the NPC pack. A packed distribution carries the upstream
+/// `track-postings.delta.zlib`; restoring it ahead of time produces the
+/// per-track reference index so the runtime never scans the large compact hash
+/// index for reference rows (J01). Expanded packs that already ship
+/// `npc/track-postings.*` are accepted as-is and the manifest points at them.
+#[cfg(windows)]
+fn install_npc(
+    zip: &mut ZipArchive<File>,
+    ready: &Path,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+) -> Result<serde_json::Value> {
+    for name in NPC_FILES {
+        extract(zip, ready, name, cancel)?;
+    }
+    let packed = zip
+        .file_names()
+        .any(|name| name == "GameSub/prepare-needed.txt");
+    if packed {
+        for name in NPC_PACKED {
+            extract(zip, ready, name, cancel)?;
+        }
+        resource_prepare::restore_npc(ready, cancel, status)?;
+        fs::remove_dir_all(ready.join(".distribution"))?;
+        fs::remove_file(ready.join("prepare-needed.txt"))?;
+    } else {
+        for name in [
+            "npc/track-postings.index.json",
+            "npc/track-postings.offsets.npy",
+            "npc/track-postings.packed.npy",
+        ] {
+            if zip
+                .file_names()
+                .any(|candidate| candidate == format!("GameSub/{name}"))
+            {
+                extract(zip, ready, name, cancel)?;
+            }
+        }
+    }
+    let mut entry = serde_json::json!({
+        "id": "npc",
+        "backend": "compact",
+        "database": "npc/fingerprints.sqlite",
+        "index": "npc/npc.postings.index.json",
+        "config": "npc/engine.json",
+        "conversations": "npc/conversations.json",
+        "subtitles": {"default": "npc/subtitles.zh-Hans.sqlite"}
+    });
+    let tracks = "npc/track-postings.index.json";
+    if ready.join(tracks).is_file() {
+        entry["track_index"] = tracks.into();
+    }
+    Ok(entry)
 }
 
 #[cfg(windows)]

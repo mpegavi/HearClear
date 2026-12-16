@@ -7,6 +7,7 @@ pub use font_render::initialize_hud_fonts;
 pub use overlay::PreviewPainter;
 
 use crate::{
+    broadcast_front::BroadcastFront,
     caption_timing::StableCaption,
     latest_queue::{LatestQueue, Popped, Pushed},
     police_feed::{self, Broadcast},
@@ -295,6 +296,10 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     }
     let mut queues = Vec::new();
     let mut workers = Vec::new();
+    // J09: radio and music share one actual streaming front (one resampler +
+    // extractor over the same captured audio), matching upstream
+    // `BroadcastFront`; votes stay in each channel's own session/library.
+    let broadcast_front = Arc::new(BroadcastFront::new());
     for channel in Channel::ALL {
         // 队列满了丢**最旧**的一包、留最新的（上游只识别最新的窗：新窗覆盖旧窗，
         // 溢出后重建并标 gap）。原来用 `mpsc::sync_channel(256)` 是反过来的：
@@ -310,6 +315,11 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         let controls = Arc::clone(&controls);
         let panic_state = Arc::clone(&shared);
         let panic_log = log.clone();
+        let front = if matches!(channel, Channel::Radio | Channel::Music) {
+            Some(Arc::clone(&broadcast_front))
+        } else {
+            None
+        };
         workers.push(
             thread::Builder::new()
                 .name(format!("GameSub {}", channel.id()))
@@ -325,6 +335,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
                             state: &state,
                             controls: &controls,
                             log: &log,
+                            front,
                         };
                         runner.run(worker_queue);
                     }));
@@ -391,6 +402,7 @@ struct ChannelWorker<'a> {
     state: &'a Mutex<Hud>,
     controls: &'a LiveControls,
     log: &'a Path,
+    front: Option<Arc<BroadcastFront>>,
 }
 
 impl ChannelWorker<'_> {
@@ -443,7 +455,7 @@ impl ChannelWorker<'_> {
                     // `none` in the log means the pack cannot confirm a known
                     // recording at all and every candidate is dropped.
                     let reference_source = radio.reference_source();
-                    let mut stream = radio.stream(audio::RATE)?;
+                    let mut stream = radio.stream_with_front(audio::RATE, self.front.clone())?;
                     // The NPC mode and the completion startup switch are applied
                     // before the session header is taken: the header reports what
                     // the stream is actually running, so it must not be read

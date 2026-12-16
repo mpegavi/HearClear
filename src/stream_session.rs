@@ -65,8 +65,16 @@ impl StreamSession {
     pub fn push<L: Lookup>(&mut self, samples: &[f32], library: &mut L) {
         let mut stamps: Vec<Fingerprint> = Vec::new();
         self.extractor.push(samples, |print| stamps.push(print));
+        self.push_prints(&stamps, self.extractor.seen(), library);
+    }
+
+    /// Apply fingerprints computed by a shared broadcast front (J09). The
+    /// votes and postings lookups stay in this channel's own session/library;
+    /// only the resampling + FFT extraction was shared with the other
+    /// broadcast channel. `seen` is the shared extractor's sample position.
+    pub fn push_prints<L: Lookup>(&mut self, prints: &[Fingerprint], seen: i64, library: &mut L) {
         let mut rows: Vec<(i64, i64)> = Vec::new();
-        for print in stamps {
+        for &print in prints {
             let (anchor, end) = (print.anchor, print.end);
             library.lookup(print.hash, &mut rows);
             for &(track, reference) in &rows {
@@ -74,7 +82,7 @@ impl StreamSession {
                 self.votes.add(track, reference, anchor, end, print.hash);
             }
         }
-        self.frame = self.extractor.seen() / HOP as i64;
+        self.frame = seen / HOP as i64;
         self.votes.advance(self.frame);
     }
 

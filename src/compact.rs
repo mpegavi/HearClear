@@ -3,11 +3,11 @@ use memmap2::Mmap;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
 };
 
 pub(crate) const HASHES: usize = 1 << 20;
@@ -54,7 +54,7 @@ pub struct Compact {
     /// Shared reference index for this packed file. All worker Libraries that
     /// open the same pack share one cache, so the transpose is done once
     /// (small packs) or per recording once across workers (large packs).
-    shared_reference: Arc<Mutex<ReferenceCache>>,
+    shared_reference: Arc<SharedReference>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -64,13 +64,38 @@ struct ReferenceKey {
     data: u64,
 }
 
+/// Upstream keeps the last two transposed recordings
+/// (`compact_postings.py:190-191`).
+const REFERENCE_RECENT: usize = 2;
+
 #[derive(Default)]
 struct ReferenceCache {
     /// Full per-recording map for small packs (`rows <= TRANSPOSE_ROW_LIMIT`).
     full: Option<HashMap<i64, Vec<(i32, u32)>>>,
-    /// On-demand transposes for large packs, bounded like upstream's two-entry
-    /// LRU (`compact_postings.py`).
+    /// On-demand transposes for large packs, most recently used first. Every
+    /// hit moves its recording back to the front (true LRU, not insertion
+    /// order), and the cache holds `REFERENCE_RECENT` entries.
     recent: VecDeque<(i64, Vec<(i32, u32)>)>,
+    /// Recordings whose transpose is running right now. A second worker asking
+    /// for the same recording waits on `ready` instead of scanning again.
+    pending: HashSet<i64>,
+    /// A small pack's full map is being built by one worker; other openers wait.
+    building_full: bool,
+}
+
+struct SharedReference {
+    cache: Mutex<ReferenceCache>,
+    ready: Condvar,
+    #[cfg(test)]
+    scans: std::sync::atomic::AtomicUsize,
+}
+
+impl SharedReference {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReferenceCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 impl ReferenceKey {
@@ -84,16 +109,25 @@ impl ReferenceKey {
     }
 }
 
-static REFERENCE_CACHES: OnceLock<Mutex<HashMap<ReferenceKey, Weak<Mutex<ReferenceCache>>>>> =
+static REFERENCE_CACHES: OnceLock<Mutex<HashMap<ReferenceKey, Weak<SharedReference>>>> =
     OnceLock::new();
 
-fn shared_reference_cache(key: ReferenceKey) -> Arc<Mutex<ReferenceCache>> {
+fn new_shared_reference() -> Arc<SharedReference> {
+    Arc::new(SharedReference {
+        cache: Mutex::new(ReferenceCache::default()),
+        ready: Condvar::new(),
+        #[cfg(test)]
+        scans: std::sync::atomic::AtomicUsize::new(0),
+    })
+}
+
+fn shared_reference_cache(key: ReferenceKey) -> Arc<SharedReference> {
     let registry = REFERENCE_CACHES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = registry.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some(shared) = guard.get(&key).and_then(Weak::upgrade) {
         return shared;
     }
-    let shared = Arc::new(Mutex::new(ReferenceCache::default()));
+    let shared = new_shared_reference();
     guard.insert(key, Arc::downgrade(&shared));
     shared
 }
@@ -209,21 +243,27 @@ impl Compact {
         if !self.full_postings || self.postings.values() > TRANSPOSE_ROW_LIMIT {
             return;
         }
-        let already = self
-            .shared_reference
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .full
-            .is_some();
-        if already {
-            return;
+        {
+            let shared = Arc::clone(&self.shared_reference);
+            let mut guard = shared.lock();
+            while guard.building_full {
+                guard = shared
+                    .ready
+                    .wait(guard)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+            if guard.full.is_some() {
+                return;
+            }
+            guard.building_full = true;
         }
-        if let Some(index) = self.build_reference_index() {
-            self.shared_reference
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .full = Some(index);
+        let built = self.build_reference_index();
+        let mut guard = self.shared_reference.lock();
+        guard.building_full = false;
+        if let Some(index) = built {
+            guard.full = Some(index);
         }
+        self.shared_reference.ready.notify_all();
     }
 
     /// Gather every recording's reference rows in one pass over the packed
@@ -346,20 +386,46 @@ impl Compact {
         }
         let rows: Vec<(i32, u32)> = {
             let shared = Arc::clone(&self.shared_reference);
-            let guard = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-            if let Some(full) = &guard.full {
-                full.get(&track).cloned().unwrap_or_default()
-            } else if let Some((_, rows)) = guard.recent.iter().find(|(id, _)| *id == track) {
-                rows.clone()
-            } else {
-                drop(guard);
-                let scanned = self.scan_reference_track(track)?;
-                let mut guard = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-                guard.recent.push_front((track, scanned.clone()));
-                while guard.recent.len() > 2 {
-                    guard.recent.pop_back();
+            let mut guard = shared.lock();
+            loop {
+                if let Some(full) = &guard.full {
+                    break full.get(&track).cloned().unwrap_or_default();
                 }
-                scanned
+                if let Some(position) = guard.recent.iter().position(|(id, _)| *id == track) {
+                    // True LRU: a hit becomes the most recently used entry.
+                    let entry = guard.recent.remove(position).expect("found above");
+                    let rows = entry.1.clone();
+                    guard.recent.push_front(entry);
+                    break rows;
+                }
+                if guard.pending.contains(&track) {
+                    // Single-flight: whoever is scanning this recording will
+                    // insert it; wake up and re-check the cache.
+                    guard = shared
+                        .ready
+                        .wait(guard)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    continue;
+                }
+                guard.pending.insert(track);
+                drop(guard);
+                let scanned = self.scan_reference_track(track);
+                let mut guard = shared.lock();
+                guard.pending.remove(&track);
+                match scanned {
+                    Ok(rows) => {
+                        guard.recent.push_front((track, rows.clone()));
+                        while guard.recent.len() > REFERENCE_RECENT {
+                            guard.recent.pop_back();
+                        }
+                        shared.ready.notify_all();
+                        break rows;
+                    }
+                    Err(error) => {
+                        shared.ready.notify_all();
+                        return Err(error);
+                    }
+                }
             }
         };
         Ok(rows
@@ -372,6 +438,10 @@ impl Compact {
     /// materialising the whole library. This is upstream
     /// `compact_postings.py:_load_reference_track`.
     fn scan_reference_track(&mut self, track: i64) -> Result<Vec<(i32, u32)>> {
+        #[cfg(test)]
+        self.shared_reference
+            .scans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let highest = i64::from(u32::MAX >> self.frame_bits);
         if !(0..=highest).contains(&track) {
             return Ok(Vec::new());
@@ -871,7 +941,7 @@ mod tests {
             source_rows: None,
             source_sha256: None,
             full_postings: true,
-            shared_reference: Arc::new(Mutex::new(ReferenceCache::default())),
+            shared_reference: new_shared_reference(),
         };
         assert!(compact.serves_reference_rows());
         let rows = compact.reference_rows(1, 0, 100).unwrap();
@@ -911,10 +981,118 @@ mod tests {
             source_rows: None,
             source_sha256: None,
             full_postings: false,
-            shared_reference: Arc::new(Mutex::new(ReferenceCache::default())),
+            shared_reference: new_shared_reference(),
         };
         assert!(!compact.serves_reference_rows());
         assert!(compact.reference_rows(0, 0, 100).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn compact_for_lru(dir: &Path) -> Compact {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("packed.npy");
+        let frame_bits = 10;
+        // Tracks 1, 2, 3 each have one reference row.
+        let packed = vec![
+            (1u32 << frame_bits) | 10,
+            (2u32 << frame_bits) | 20,
+            (3u32 << frame_bits) | 30,
+        ];
+        write_npy(&path, &packed);
+        let mut counts = vec![0u64; HASHES];
+        counts[5] = 1;
+        counts[6] = 1;
+        counts[7] = 1;
+        let mut offsets = vec![0u64; HASHES + 1];
+        for hash in 0..HASHES {
+            offsets[hash + 1] = offsets[hash] + counts[hash];
+        }
+        Compact {
+            counts,
+            offsets,
+            postings: Npy::open(&path, &[4]).unwrap(),
+            frame_bits,
+            metadata_sha256: None,
+            source_rows: None,
+            source_sha256: None,
+            full_postings: true,
+            shared_reference: new_shared_reference(),
+        }
+    }
+
+    /// J02: the on-demand reference cache is a true LRU (a hit moves the
+    /// recording to the front, so the least recently used one is evicted).
+    #[test]
+    fn j02_reference_cache_moves_hits_to_the_front() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-compact-lru-{}", std::process::id()));
+        let mut compact = compact_for_lru(&dir);
+        compact.reference_rows(1, 0, 100).unwrap();
+        compact.reference_rows(2, 0, 100).unwrap();
+        // Hit both in turn so 2 is most recent and 1 is least recent.
+        compact.reference_rows(1, 0, 100).unwrap();
+        compact.reference_rows(2, 0, 100).unwrap();
+        let ids = |compact: &Compact| -> Vec<i64> {
+            compact
+                .shared_reference
+                .lock()
+                .recent
+                .iter()
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        assert_eq!(
+            ids(&compact),
+            vec![2, 1],
+            "a hit moves the entry to the front"
+        );
+        compact.reference_rows(3, 0, 100).unwrap();
+        assert_eq!(
+            ids(&compact),
+            vec![3, 2],
+            "least recently used entry is evicted"
+        );
+        assert_eq!(
+            compact
+                .shared_reference
+                .scans
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// J02: concurrent askers for the same recording share one transpose
+    /// (single-flight), and both receive the same reference rows.
+    #[test]
+    fn j02_concurrent_reference_scans_are_deduplicated() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-compact-flight-{}", std::process::id()));
+        let probe = compact_for_lru(&dir);
+        let shared = Arc::clone(&probe.shared_reference);
+        drop(probe);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let dir = dir.clone();
+            let shared = Arc::clone(&shared);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut compact = compact_for_lru(&dir);
+                compact.shared_reference = shared;
+                barrier.wait();
+                compact.reference_rows(1, 0, 100).unwrap()
+            }));
+        }
+        let first = handles.remove(0).join().unwrap();
+        let second = handles.remove(0).join().unwrap();
+        assert_eq!(first, vec![(10, 5)]);
+        assert_eq!(first, second);
+        assert_eq!(
+            shared.scans.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the recording is transposed once for both workers"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

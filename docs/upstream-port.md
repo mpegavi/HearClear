@@ -419,3 +419,13 @@ Rust 侧 `src/police_status/scope.rs`：
 - **I11 同源真实音频对照 BLOCKED**：工作区与上游均无真实音频/标注素材，不伪造结果。
 - 上游 `conversation.py` 的 `details()` 诊断字段与 `_verify_position` 全路径仍未移植；
   Opus 解码与闭源 native 保持 BLOCKED/不移植。
+
+## 2026-12-16 · 索引预生成与统一候选整改（J01–J09，v2.25.0）
+
+按用户清单 J01–J09 继续移植上游规则：大型 NPC 参考索引在准备阶段预生成并随资源下发（J01），
+参考缓存改为真正 LRU 并对并发转置单飞去重（J02）；流式提名带视图身份、证据按视图独立（J03），
+流式候选在来源声道 PCM 上复核（J04）；同源变体保留有限备选而不跨变体求和（J05）；
+Residual 真正进入统一候选池（J06）；Fast/Rescue 候选跨 worker 边界保留（J07）；
+Rescue 阶段预算与精验截止检查补齐（J08）；电台与音乐共享同一套流式前端实例（J09，
+新增 `broadcast_front.rs`，对齐上游 `BroadcastFront`）。逐项交付与证据见
+`docs/upstream-algo-v2.25-delivery.md`。
