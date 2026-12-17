@@ -72,29 +72,49 @@
 | 衣着部位补稳定键 `typeKey` 与英文原名 `typeEn` | 等价：我们只存中文显示名 + 稳定键，不存英文原名（卡面不出英文） |
 | 原生地点补 `placeLabelEn` | 不适用：我们的卡面只出中文；地点的英文标签由 reviewed effects 提供 |
 
-## 二、识别侧（本次未移植，逐条列明）
+## 二、识别侧（v2.36.6 已移植）
 
-上游这一版的识别改动集中在 `police_sequence.py`，都作用在「两个声音同时出现」的联合确认上，
-以及「结果晚到」的宽限上：
+上游这一版的识别改动集中在 `police_sequence.py`，作用在「两个声音同时出现」的联合确认、
+「结果晚到」的宽限和「短候选回收」上，另有一条 `police_residual.py` 的逐块变增益相减。
+v2.36.6 已逐条移植：
 
-| 上游改动 | 作用 | 我们的情况 |
+| 上游改动 | 作用 | 我们的落地 |
 |---|---|---|
-| `_alternating()` | 交替说话的两个声音：把对方参考投影掉，在分开的短块上数各自的独立贡献 | 未移植。我们的 `src/police_sequence.rs` 有联合确认，但没有「交替说话」这一路 |
-| `_has_distinct_audio()` | 弱的一方只有在最近有一块与赢家不相交的声音时才保留 | 未移植 |
-| `_surrounds_last()` | 短促插话不能先锁定：要求插话开始前就有拟合、结束后还有不相交的正块 | 未移植 |
-| `_process()` 拆出 `_evaluate()` 重试 | 早期种子对齐差几个采样时，换一个对齐再验一次 | 未移植 |
-| `retrieval_lag` 宽限 | 晚到的救援结果按实测检索延迟给宽限，上限 750 ms | 未移植 |
-| `recover_short_candidates(early=True)` | 统一序列路径用更早的提名窗口：6 秒录音、0.16 秒跨度 | 未移植（我们没有 early sequence 开关） |
-| `police_residual._subtract()` | 残差提名里按块跟踪变化的增益再相减（只在 early sequence 下启用） | 未移植（我们没有 early sequence 开关） |
+| `_alternating()` | 交替说话的两个声音：恒增益联合检验不成立时，把对方参考投影掉，在分开的短块上数各自的独立贡献；拟合窗口不计入，对方范围之外的干净句首/句尾正块可补第二个证据块 | 已：`police_sequence.rs::alternating_joint()`，作为 `police_waveform::two_sources` 之后的补充路径，只对公开 ID 不同的两条假设尝试 |
+| `_has_distinct_audio()` | 被压制的弱假设，最近有一块与赢家参考不相交（相关系数 < 0.25）的声音才保留，不能凭它直接确认 | 已：`police_sequence.rs::has_distinct_audio()`；重置循环里据此跳过保留的假设 |
+| `_surrounds_last()` | 短促插话先锁定后，晚到的长句要重新显示，必须在插话开始前已拟合、上一句停止后又有一个不相交的正块（共享前缀不算） | 已：`police_sequence.rs::surrounds_last()`，接入可见性判断的 `revisit` |
+| `_process()` 拆出 `_evaluate()` 重试 | 早期种子对齐差几个采样时，换一个对齐（只用还没试过的块）再验一次；独立验证成功、位置动了超过 1 个采样、且原来没确认或新分数高 0.10 以上才替换 | 已：`evaluate()` + `process()` 包装；沿用原 `Hyp` 对象原地更新 |
+| `retrieval_lag` 宽限 | 晚到的救援结果按实测检索延迟给宽限：`0.35 + retrieval_lag`，上限 0.75 秒；提名时声音已经放完的窗口不给 | 已：`Hyp.retrieval_lag = end - arrival.stamp`；此前我们统一的 1.20 秒放行窗口被这条替换 |
+| 发布后从活动假设移除 | 已发布的那条假设从 `states` 拿走（留在 followers 续跟），否则它的旧结论留在 rows 里当「势均力敌的对手」 | 已：`self.states.retain(...)`；上游用例 `a_longer_voice_confirmed_after_a_short_interruption` 正是由此暴露我们此前缺这一步 |
+| `recover_short_candidates(early=True)` | 短候选回收放到 6 秒以内、跨度门 0.16 秒（上游统一序列路径默认开启） | 已部分：`radio.rs::supplement_short()` 的种子上限放到 6 秒、抬票跨度门降到 0.16 秒；但 `probe_pass` 的准入跨度门 `POLICE_MINIMUM_SUPPORT = 0.5` 保持不变——我们只有一条探针路径，候选门与流门共用，一起降到 0.16 会把大量噪声候选放进波形复核 |
+| `police_residual._subtract()` | 残差提名里按 90 ms 块估局部增益（向全局收缩、限幅 0.25–2×、相对全局变化不到 25% 仍走全局）再线性插值相减 | 已：`radio.rs::subtract_present()`，替换原先的单一全局增益相减 |
 | `spreadpeaksinvector()` | 高斯峰扩散改成一次 NumPy 运算 | 不适用：等价实现已在我们 `fingerprint.rs` 里（Rust 侧没有 Python 循环开销） |
 
-这些改动都在上游 Python 的联合确认实现内部，端口需要同时改 `src/police_sequence.rs` 的假设
-结构与门限，收益（多说话人场景少漏一条）与风险（放宽确认门限）都比卡面语义大得多，
-不适合和卡面修复混在同一个补丁版里。**建议单开一个版本做**，并在移植时同步移植上游
-`scripts/gamesub/tests/` 里对应的回归用例。
+### 保留的既有差异（不是漏移植）
+
+我们在更早的版本里为了让短促警频活下来，专门放宽过几道门限；这版只补上游的新语义，
+不把这些既有差异回退：
+
+- `strong` 强块和门限 0.50（上游 0.60）；
+- `ok` 的哈希数 `nh >= 4`、尾块时限 `end - last < 1.20`（上游 6 / 0.75）；
+- 活动假设修剪 `end - last <= 1.5`（上游 1.0）、续跟发布时限 0.60 秒（上游 0.35）。
+
+### 上游用例移植情况
+
+- 已移植并作为回归测试：`a_delayed_rescue_of_a_short_voice_does_not_replay_stale_audio`、
+  `a_longer_voice_confirmed_after_a_short_interruption`（`police_sequence.rs`），
+  `variable_gain_subtraction_reduces_the_known_voice_without_erasing_the_other`（`radio.rs`）。
+- 上游的端到端交替用例 `test_alternating_dominance_without_constant_gain` 依赖假指纹行
+  在 `verify_rows` 里碰巧命中的频谱复核，才能让两路同时达到 `ok`（我们的 `Analyzer` 与
+  上游 `stft` 实现不同，搭同一夹具时第二路走不到 `ok`，实际从未进入联合分支）。因此改成
+  直接验证 `alternating_joint` 的单元测试（交替确认、单路不确认、第二路证据过期需句尾正块），
+  外加端到端 `a_similar_prefix_then_wrong_tail_cannot_supply_an_independent_voice`
+  （共享前缀不能当第二路独立声音）。
 
 ## 三、结论
 
 - 卡面语义这一轮补齐了三处与上游的差距：字段级交集不再整条作废、地点凭标准化标识合并、
   英文原名只当显示数据（v2.36.5）。
-- 识别侧六项改动留到下一个版本逐条移植，不在本版冒险放宽确认门限。
+- 识别侧七项改动在 v2.36.6 逐条移植（交替说话联合确认、弱声保留、插话不先锁定、重拟合重试、
+  检索延迟宽限、发布后移出活动假设、残差逐块变增益），短候选回收只取 early 窗口、准入跨度门
+  维持我们的 0.5；`spreadpeaksinvector` 不适用。

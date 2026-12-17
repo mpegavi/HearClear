@@ -7087,6 +7087,74 @@ fn rescue_stage_cap(
     Some((started + span.mul_f64(fraction)).min(deadline))
 }
 
+/// 上游 `police_residual._subtract`：按 90 ms 一块估主路的局部增益，再减掉。
+///
+/// 音乐渐强、远处警笛忽大忽小的时候，一窗共用一个全局增益，减完总有一头
+/// 减不干净：残差里留下的是主路自己的残余，会被当成第二路警员提名。这里
+/// 逐块拟合局部增益、向全局拟合收缩（暂停段能量低，别让噪声说了算）；
+/// 局部增益相对全局变化不到 25% 时仍用全局增益，否则线性插值成平滑曲线。
+fn subtract_present(present: &[f32], reference: &[f32], gain: f64, sr: f64) -> Vec<f32> {
+    let global = || -> Vec<f32> {
+        present
+            .iter()
+            .zip(reference)
+            .map(|(p, r)| p - (gain * f64::from(*r)) as f32)
+            .collect()
+    };
+    let block = (0.09 * sr).round() as usize;
+    let size = if block > 0 {
+        reference.len() / block
+    } else {
+        0
+    };
+    if size < 3 || present.len() < reference.len() {
+        return global();
+    }
+    let mut energy = vec![0.0f64; size];
+    let mut local = vec![0.0f64; size];
+    for j in 0..size {
+        let (mut e, mut d) = (0.0f64, 0.0f64);
+        for i in 0..block {
+            let x = f64::from(reference[j * block + i]);
+            let y = f64::from(present[j * block + i]);
+            e += x * x;
+            d += x * y;
+        }
+        energy[j] = e;
+        local[j] = d;
+    }
+    let mean = energy.iter().sum::<f64>() / size as f64;
+    let prior = (0.08 * mean).max(1e-10);
+    for j in 0..size {
+        let fitted = (local[j] + prior * gain) / (energy[j] + prior);
+        local[j] = (fitted / gain).clamp(0.25, 2.0) * gain;
+    }
+    let low = local.iter().cloned().fold(f64::INFINITY, f64::min);
+    let high = local.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    if high - low < 0.25 * gain.abs() {
+        return global();
+    }
+    let centers: Vec<f64> = (0..size).map(|j| (j as f64 + 0.5) * block as f64).collect();
+    let mut out = Vec::with_capacity(present.len());
+    for (i, (p, r)) in present.iter().zip(reference).enumerate() {
+        let x = i as f64;
+        let smooth = if x <= centers[0] {
+            local[0]
+        } else if x >= centers[size - 1] {
+            local[size - 1]
+        } else {
+            let mut j = 1;
+            while j < size && centers[j] < x {
+                j += 1;
+            }
+            let t = (x - centers[j - 1]) / (centers[j] - centers[j - 1]);
+            local[j - 1] + t * (local[j] - local[j - 1])
+        };
+        out.push(p - (smooth * f64::from(*r)) as f32);
+    }
+    out
+}
+
 impl Radio {
     /// 这一条流式提名是否落在当前任务范围与库里（词表 + 位置界限）。
     fn session_hit_in_scope(&self, hit: &SessionHit) -> bool {
@@ -10173,9 +10241,11 @@ impl Radio {
         }
         let gain = dot / power;
         let mut residual = query.clone();
-        for (index, reference) in reference_slice.iter().enumerate() {
-            residual[query_first + index] -= (gain * f64::from(*reference)) as f32;
-        }
+        // 上游 `police_residual._subtract`（early sequence 路径）：主路增益在
+        // 一窗里会变（音乐渐强、警笛忽大忽小）。一个全局增益减不干净时，残差
+        // 里留着主路的残余，会被当成第二个声音提名。
+        let subtracted = subtract_present(present, reference_slice, gain, rate);
+        residual[query_first..query_first + length].copy_from_slice(&subtracted);
         let residual_energy: f64 = residual.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
         let query_energy: f64 = query.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
         if residual_energy < 0.03 * query_energy {
@@ -10276,12 +10346,18 @@ impl Radio {
         // 「候选票数 + 至少两个不同帧尾 + 时间跨度 ≥ 0.5s」三道门决定是否抬票。
         // 之前只按「唯一哈希 ≥ 4」直接抬票，单簇密集哈希就能把短句锁死（误报），
         // 且某条种子查不到参考行时 `break` 会中断后面所有种子（漏报）。
+        // 上游 2026-12 版的 early 窗口（统一序列路径默认开启）：短候选的上限
+        // 从 SHORT_SECONDS（2 秒）放到 6 秒，跨度门从 0.5 秒降到 0.16 秒——
+        // 2～6 秒的警频同样会被常见哈希的封顶挡在回收之外。抬票之后仍要过
+        // probe_pass 的准入（span ≥ POLICE_MINIMUM_SUPPORT 与波形复核）。
         const SHORT_CANDIDATE_VOTES: usize = 6;
+        const EARLY_MAX_SECONDS: f64 = 6.0;
+        const EARLY_MINIMUM_SPAN: f64 = 0.16;
         let seeds: Vec<(i64, i64)> = upper
             .iter()
             .filter_map(|(&(track, shift), _)| {
                 let length = self.library.tracks.get(&track)?.duration;
-                (length > 0.0 && length < crate::spectral::SHORT_SECONDS).then_some((track, shift))
+                (length > 0.0 && length < EARLY_MAX_SECONDS).then_some((track, shift))
             })
             .collect();
         for (track, shift) in seeds {
@@ -10336,7 +10412,10 @@ impl Radio {
             } else {
                 0.0
             };
-            if unique.len() >= SHORT_CANDIDATE_VOTES && ends.len() >= 2 && span >= 0.5 {
+            if unique.len() >= SHORT_CANDIDATE_VOTES
+                && ends.len() >= 2
+                && span >= EARLY_MINIMUM_SPAN
+            {
                 if let Some(votes) = upper.get_mut(&(track, shift)) {
                     *votes = (*votes).max(unique.len());
                 }
@@ -21589,5 +21668,104 @@ mod r_fix_tests {
             "a different audio is new"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 上游 `test_variable_gain_reduces_known_voice_without_erasing_other`：
+    /// 主路音量线性变化时，逐块局部增益比单一全局增益减得干净，另一路声音
+    /// 基本原样保留；音量恒定时走全局路径；反相输入精确抵消。
+    #[test]
+    fn variable_gain_subtraction_reduces_the_known_voice_without_erasing_the_other() {
+        let sr = 11025.0;
+        let n = 2 * sr as usize;
+        let noise = |seed: u64| -> Vec<f32> {
+            let mut state = seed
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493)
+                | 1;
+            (0..n)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (((state >> 33) as f64 / (1u64 << 31) as f64) - 0.5) as f32
+                })
+                .collect()
+        };
+        let reference = noise(924);
+        let other = noise(925);
+        let mixed: Vec<f32> = (0..n)
+            .map(|i| {
+                let gain = 0.15 + 1.35 * i as f64 / n as f64;
+                (gain as f32 * reference[i]) + 0.45 * other[i]
+            })
+            .collect();
+        let (mut cross, mut power) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let m = f64::from(mixed[i]);
+            let r = f64::from(reference[i]);
+            cross += m * r;
+            power += r * r;
+        }
+        let gain = cross / power;
+        let residual = subtract_present(&mixed, &reference, gain, sr);
+        let target: Vec<f32> = other.iter().map(|o| 0.45 * o).collect();
+        let error = (residual
+            .iter()
+            .zip(&target)
+            .map(|(a, b)| {
+                let d = f64::from(*a - *b);
+                d * d
+            })
+            .sum::<f64>()
+            / n as f64)
+            .sqrt();
+        assert!(
+            error < 0.09,
+            "residual differs from the other voice: {error}"
+        );
+        let (mut dot_ro, mut e_r, mut e_o) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..n {
+            let r = f64::from(residual[i]);
+            let o = f64::from(other[i]);
+            dot_ro += r * o;
+            e_r += r * r;
+            e_o += o * o;
+        }
+        let corr = dot_ro / (e_r * e_o).sqrt();
+        assert!(corr > 0.97, "the other voice must survive: r={corr}");
+
+        // 反相：精确抵消。
+        let inverted: Vec<f32> = reference.iter().map(|r| -r).collect();
+        let zero = subtract_present(&inverted, &reference, -1.0, sr);
+        assert!(
+            zero.iter().all(|v| v.abs() < 1e-6),
+            "inverted input cancels out"
+        );
+
+        // 音量恒定：局部拟合没有明显变化，走全局路径，残差就是另一路。
+        let steady: Vec<f32> = (0..n)
+            .map(|i| 0.6 * reference[i] + 0.4 * other[i])
+            .collect();
+        let (mut c2, mut p2) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let m = f64::from(steady[i]);
+            let r = f64::from(reference[i]);
+            c2 += m * r;
+            p2 += r * r;
+        }
+        let g = c2 / p2;
+        let flat = subtract_present(&steady, &reference, g, sr);
+        let worst = flat
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let global = (steady[i] as f64 - g * f64::from(reference[i])) as f32;
+                (f64::from(*a) - f64::from(global)).abs()
+            })
+            .fold(0.0f64, f64::max);
+        assert!(
+            worst < 1e-6,
+            "constant gain must use the global path: {worst}"
+        );
     }
 }

@@ -121,6 +121,10 @@ struct Hyp {
     spectrum_offsets: HashSet<i64>,
     consumed_until: f64,
     published_until: f64,
+    /// 提名送到序列时已经晚了几秒（`end - arrival.stamp`）。上游
+    /// `police_sequence.py` 的 `retrieval_lag`：晚到的结果只有按实测延迟
+    /// 才给可见宽限，不能拿它当「随便晚点也算新鲜」。
+    retrieval_lag: f64,
 }
 
 impl Hyp {
@@ -153,6 +157,7 @@ impl Hyp {
             spectrum_offsets: HashSet::new(),
             consumed_until: f64::NEG_INFINITY,
             published_until: f64::NEG_INFINITY,
+            retrieval_lag: 0.0,
         }
     }
 }
@@ -179,6 +184,8 @@ pub struct Row {
     pub independent_ok: bool,
     pub competitive_contradictions: usize,
     pub joint: bool,
+    /// 拟合窗口起止（秒）。上游 `_surrounds_last` 用它判断「插话之前就已经拟合」。
+    pub fit: (f64, f64),
     block_map: HashMap<i32, (u8, f64, f64)>,
 }
 
@@ -292,9 +299,11 @@ fn decoy(x: &[f32], r: &[f32], norm: f64, sr: f64) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// Classify/measure one hypothesis against the current window. Mutates the
-/// hypothesis (blocks, hashes, intervals, alignment) and returns its decision row.
-fn process(
+/// Measure one hypothesis against the current window. Mutates the hypothesis
+/// (blocks, hashes, intervals, alignment) and returns its decision row.
+///
+/// 上游 `_evaluate`：只算这一窗的结论，不做重试。
+fn evaluate(
     p: &Params,
     h: &mut Hyp,
     counters: &mut Counters,
@@ -540,6 +549,7 @@ fn process(
         independent_ok,
         competitive_contradictions: 0,
         joint: false,
+        fit: h.fit,
         block_map: h.blocks.clone(),
     };
     if !ok {
@@ -547,6 +557,224 @@ fn process(
     }
     row.score = score;
     Some(row)
+}
+
+/// 上游 `_process`：先按现有对齐算一窗；没确认、又有反证或正块不够时，
+/// 换一个对齐（只用还没试过的块）再算一次——早期短种子可能对在峰上差几个
+/// 采样，老对齐会把后面全判成 masked，换一个对齐独立验证成功且明显更好时
+/// 才替换原假设。原假设的对象留在活动列表里，状态原地更新。
+fn process(
+    p: &Params,
+    h: &mut Hyp,
+    counters: &mut Counters,
+    query: &[f32],
+    raw: &[f32],
+    analyzer: &crate::fingerprint::Analyzer,
+    end: f64,
+    reference: &[f32],
+    by: &HashMap<u32, Vec<i32>>,
+    pairs: &[(i32, u32)],
+    weights: &HashMap<u32, f64>,
+) -> Option<Row> {
+    let row = evaluate(
+        p, h, counters, query, raw, analyzer, end, reference, by, pairs, weights,
+    );
+    let settled = match &row {
+        None => true,
+        Some(row) => h.published_until >= 0.0 || (row.contrary == 0 && (row.ok || row.blocks >= 2)),
+    };
+    if settled {
+        return row;
+    }
+    let Some(current) = h.aligned else {
+        return row;
+    };
+    let mut trial = Hyp {
+        aligned: None,
+        fit: (0.0, 0.0),
+        tried: h.tried.clone(),
+        blocks: HashMap::new(),
+        intervals: Vec::new(),
+        spectrum_offsets: HashSet::new(),
+        spectral: 0,
+        spectrum_stamp: f64::NEG_INFINITY,
+        last: h.first,
+        ..h.clone()
+    };
+    let other = evaluate(
+        p, &mut trial, counters, query, raw, analyzer, end, reference, by, pairs, weights,
+    );
+    let Some(other) = other else {
+        return row;
+    };
+    let moved = trial
+        .aligned
+        .is_some_and(|aligned| (aligned - current).abs() > 1.0 / p.sr);
+    let better = row
+        .as_ref()
+        .is_none_or(|row| !row.ok || other.score > row.score + 0.10);
+    if other.ok && moved && better {
+        *h = trial;
+        return Some(other);
+    }
+    row
+}
+
+/// 上游 `cfg.fresh`（`config.py: fresh = 0.6`）：交替说话、弱声保留与
+/// `police_waveform` 的联合确认用的是同一个「足够新」窗口。
+const SEQUENCE_FRESH: f64 = 0.6;
+
+/// 上游 `_alternating`：两个人交替说话时，恒增益的联合检验不成立
+/// （任一时刻基本只有一个声音在响）。把对方参考投影掉以后，在每个短块上
+/// 看各自有没有独立的贡献，而且两个声音的贡献都要在时间上分开出现；
+/// 拟合窗口本身不计入；干净的句首/句尾正块也可以算作第二个证据块。
+///
+/// 只作为 `two_sources` 之后的补充路径，由调用方保证两个公开 ID 不同。
+fn alternating_joint(
+    p: &Params,
+    query: &[f32],
+    a: &Hyp,
+    b: &Hyp,
+    r1: &[f32],
+    r2: &[f32],
+    end: f64,
+) -> bool {
+    let (sr, block) = (p.sr, p.block);
+    let size = block / 2;
+    let (Some(a_aligned), Some(b_aligned)) = (a.aligned, b.aligned) else {
+        return false;
+    };
+    if size == 0 || query.is_empty() {
+        return false;
+    }
+    let start = end - query.len() as f64 / sr;
+    let lo = (start + 0.075).max(a_aligned).max(b_aligned);
+    let hi = end
+        .min(a_aligned + r1.len() as f64 / sr)
+        .min(b_aligned + r2.len() as f64 / sr);
+    if hi <= lo {
+        return false;
+    }
+    let mut hits: [Vec<(i64, f64)>; 2] = [Vec::new(), Vec::new()];
+    let blocks = ((hi - lo) * sr / size as f64) as i64;
+    for k in 0..blocks {
+        let ts = lo + k as f64 * size as f64 / sr;
+        let te = ts + size as f64 / sr;
+        // 拟合窗口本身不能算独立证据。
+        if [a, b]
+            .iter()
+            .any(|h| ts < h.fit.1 - 1e-6 && te > h.fit.0 + 1e-6)
+        {
+            continue;
+        }
+        let i = ((ts - a_aligned) * sr).round() as isize;
+        let j = ((ts - b_aligned) * sr).round() as isize;
+        let l = ((ts - start) * sr).round() as isize;
+        if i < 0 || j < 0 || l < 0 {
+            continue;
+        }
+        let (i, j, l) = (i as usize, j as usize, l as usize);
+        if i + size > r1.len() || j + size > r2.len() || l + size > query.len() {
+            continue;
+        }
+        let (x, y, z) = (&r1[i..i + size], &r2[j..j + size], &query[l..l + size]);
+        let (xx, yy, xy, zz) = (dot(x, x), dot(y, y), dot(x, y), dot(z, z));
+        let (zx, zy) = (dot(z, x), dot(z, y));
+        if xx.min(yy).min(zz) < 1e-8 || xy * xy > 0.64 * xx * yy {
+            continue;
+        }
+        for (lane, (polarity, power, other, direct, cross)) in
+            [(a.polarity, xx, yy, zx, zy), (b.polarity, yy, xx, zy, zx)]
+                .into_iter()
+                .enumerate()
+        {
+            let unique = polarity * (direct - cross * xy / other);
+            let reference_energy = power - xy * xy / other;
+            if unique > 0.0
+                && unique * unique >= 0.26 * 0.26 * reference_energy * zz
+                && unique * unique >= 0.36 * 0.36 * reference_energy * (zz - cross * cross / other)
+            {
+                hits[lane].push((k, te));
+            }
+        }
+    }
+    // 两个声音都要先在共享区间里有证据。
+    if hits.iter().any(Vec::is_empty) {
+        return false;
+    }
+    // 干净的句首/句尾正块可以补第二个证据块，但必须在对方声音的范围之外。
+    for (lane, (other_len, other)) in [(r2.len(), b), (r1.len(), a)].into_iter().enumerate() {
+        let source = if lane == 0 { a } else { b };
+        let (Some(source_aligned), Some(other_aligned)) = (source.aligned, other.aligned) else {
+            continue;
+        };
+        let other_end = other_aligned + other_len as f64 / sr;
+        for (index, (kind, corr, dec)) in source.blocks.iter() {
+            if *kind != 0 || *corr < 0.38 || *corr - *dec < 0.20 {
+                continue;
+            }
+            let t = source_aligned + f64::from(*index) * block as f64 / sr;
+            if t + block as f64 / sr <= other_aligned || t >= other_end {
+                hits[lane].push((
+                    ((t - lo) * sr / size as f64).round() as i64,
+                    t + block as f64 / sr,
+                ));
+            }
+        }
+        hits[lane].sort_by(|left, right| left.0.cmp(&right.0).then(left.1.total_cmp(&right.1)));
+    }
+    hits.iter().all(|lane| {
+        let first = lane[0];
+        let last = lane[lane.len() - 1];
+        last.0 - first.0 >= 3 && end - last.1 <= SEQUENCE_FRESH
+    })
+}
+
+/// 上游 `_has_distinct_audio`：被压制的弱假设，只要最近有一块与赢家
+/// 不相交的声音（两块参考本身不相关），就保留它——只保留假设，不能凭它
+/// 直接确认；共享前缀与赢家相关，照样会被重置。
+fn has_distinct_audio<S: Source>(
+    p: &Params,
+    source: &mut S,
+    candidate: &Hyp,
+    winner: &Hyp,
+    end: f64,
+) -> bool {
+    let (Some(candidate_aligned), Some(winner_aligned)) = (candidate.aligned, winner.aligned)
+    else {
+        return false;
+    };
+    let Some(reference) = source.reference(candidate.rid) else {
+        return false;
+    };
+    let Some(other) = source.reference(winner.rid) else {
+        return false;
+    };
+    let block = p.block;
+    for (index, (kind, corr, dec)) in candidate.blocks.iter() {
+        if *kind != 0 || *corr < 0.38 || *corr - *dec < 0.20 {
+            continue;
+        }
+        let t = candidate_aligned + f64::from(*index) * block as f64 / p.sr;
+        let j = ((t - winner_aligned) * p.sr).round() as isize;
+        if end - (t + block as f64 / p.sr) > SEQUENCE_FRESH
+            || j < 0
+            || j as usize + block > other.len()
+        {
+            continue;
+        }
+        let start = (*index as usize) * block;
+        if start + block > reference.len() {
+            continue;
+        }
+        let x = &reference[start..start + block];
+        let y = &other[j as usize..j as usize + block];
+        let norm = (dot(x, x) * dot(y, y)).max(1e-20).sqrt();
+        if dot(x, y).abs() < 0.25 * norm {
+            return true;
+        }
+    }
+    false
 }
 
 pub struct Sequence {
@@ -622,6 +850,7 @@ impl Sequence {
         stamp: f64,
         props: &[Proposal],
         winlen: usize,
+        lag: f64,
     ) {
         let dur = winlen as f64 / self.params.sr;
         for prop in props {
@@ -644,7 +873,7 @@ impl Sequence {
                 Some(i) => i,
                 None => {
                     let (public, variant) = source.identity(prop.rid);
-                    self.states.push(Hyp::new(
+                    let mut hyp = Hyp::new(
                         prop.rid,
                         if public.is_empty() {
                             prop.public.clone()
@@ -655,7 +884,9 @@ impl Sequence {
                         prop.view,
                         origin,
                         stamp,
-                    ));
+                    );
+                    hyp.retrieval_lag = lag;
+                    self.states.push(hyp);
                     self.counters.states += 1;
                     self.states.len() - 1
                 }
@@ -695,6 +926,34 @@ impl Sequence {
         self.states.len()
     }
 
+    /// 上游 `_hypothesis(row)`：结论行对应的活假设（按 rid + view + 对齐位置）。
+    fn hypothesis_of(&self, row: &Row) -> Option<&Hyp> {
+        self.states
+            .iter()
+            .chain(self.followers.iter())
+            .find(|h| h.rid == row.rid && h.view == row.view && h.aligned == Some(row.origin))
+    }
+
+    /// 上游 `_surrounds_last`：短促的插话可能先锁定。晚到的长句要重新拿到
+    /// 显示，必须在插话开始之前就已经拟合、在上一句停止之后又有一个不相交的
+    /// 正块——共享前缀不算，只有插话区间里的声音也不算。
+    fn surrounds_last<S: Source>(&self, source: &mut S, row: &Row) -> bool {
+        if row.fit.1 > self.last_origin {
+            return false;
+        }
+        let Some(previous) = self.decisions.back() else {
+            return false;
+        };
+        if previous.origin != self.last_origin || previous.public == row.public || previous.joint {
+            return false;
+        }
+        let stopped = previous.origin + Self::duration(source, previous.rid);
+        let block = self.params.block as f64 / self.params.sr;
+        row.block_map.iter().any(|(index, (kind, _, _))| {
+            *kind == 0 && row.origin + f64::from(*index) * block >= stopped
+        })
+    }
+
     /// Feed one filtered query window and its proposals; return confirmed matches.
     pub fn step_many<S: Source>(
         &mut self,
@@ -713,7 +972,13 @@ impl Sequence {
                 continue;
             }
             let props = arrival.props.clone();
-            self.nominate(source, arrival.stamp, &props, arrival.winlen);
+            self.nominate(
+                source,
+                arrival.stamp,
+                &props,
+                arrival.winlen,
+                end - arrival.stamp,
+            );
         }
 
         // Prune dead hypotheses.
@@ -906,13 +1171,25 @@ impl Sequence {
                 else {
                     continue;
                 };
-                if police_waveform::two_sources(
+                let mut joint = police_waveform::two_sources(
                     &query,
                     &ref_l,
                     &ref_r,
                     end - left.origin,
                     end - right.origin,
-                ) {
+                );
+                // 上游 `_joint` 的补充路径：恒增益混音检验不成、两边又不是同一句时，
+                // 再按「交替说话」检验一次（各自投影掉对方之后仍有独立贡献）。
+                if !joint && left.public != right.public {
+                    if let (Some(a), Some(b)) = (
+                        self.hypothesis_of(left).cloned(),
+                        self.hypothesis_of(right).cloned(),
+                    ) {
+                        joint =
+                            alternating_joint(&self.params, &query, &a, &b, &ref_l, &ref_r, end);
+                    }
+                }
+                if joint {
                     let mut l = left.clone();
                     let mut r = right.clone();
                     l.joint = true;
@@ -945,8 +1222,37 @@ impl Sequence {
             {
                 continue;
             }
+            // 上游 `_process`：`winner = self._hypothesis(row)`。下面的窄声保留
+            // 与可见宽限都要用赢家假设的提名时刻、检索延迟与拟合窗口。
+            let winner_hyp = self.hypothesis_of(&row).cloned();
             // A defeated hypothesis cannot later re-acquire the display via the
             // shared prefix that just lost this very comparison.
+            // 上游 `_has_distinct_audio`：被压制的弱假设只要最近还有一块与赢家
+            // 不相交的声音，就留着——共享前缀与赢家相关，照样重置。
+            let mut keep_alive: Vec<(i64, f64)> = Vec::new();
+            if let Some(winner) = winner_hyp.as_ref() {
+                let candidates: Vec<(i64, f64, Hyp)> = self
+                    .states
+                    .iter()
+                    .filter(|h| {
+                        rows.iter().any(|alt| {
+                            alt.competitive_contradictions > 0
+                                && alt.public != row.public
+                                && alt.rid == h.rid
+                                && (alt.origin - h.origin).abs() <= 0.08
+                                && !selected
+                                    .iter()
+                                    .any(|s| s.rid == alt.rid && s.origin == alt.origin)
+                        })
+                    })
+                    .map(|h| (h.rid, h.origin, h.clone()))
+                    .collect();
+                for (rid, origin, candidate) in &candidates {
+                    if has_distinct_audio(&self.params, source, candidate, winner, end) {
+                        keep_alive.push((*rid, *origin));
+                    }
+                }
+            }
             for alt in &rows {
                 if alt.competitive_contradictions == 0 || alt.public == row.public {
                     continue;
@@ -959,6 +1265,12 @@ impl Sequence {
                 }
                 for h in self.states.iter_mut() {
                     if h.rid == alt.rid && (h.origin - alt.origin).abs() <= 0.08 {
+                        if keep_alive
+                            .iter()
+                            .any(|(rid, origin)| *rid == h.rid && *origin == h.origin)
+                        {
+                            continue;
+                        }
                         h.consumed_until = end;
                         h.blocks.clear();
                         h.hashes.clear();
@@ -971,14 +1283,27 @@ impl Sequence {
                 }
             }
             self.emitted.push((row.public.clone(), row.origin));
+            // 上游 `_process`：已经发布的那条假设从活动列表里拿走（留在
+            // followers 里续跟），否则它的旧结论会留在 rows 里当「势均力敌的
+            // 对手」，把后面才确认的那句挡在门外。
+            self.states
+                .retain(|h| !(h.public == row.public && (h.origin - row.origin).abs() < 0.16));
             while self.emitted.len() > 64 {
                 self.emitted.remove(0);
             }
             let duration = Self::duration(source, row.rid);
-            // 只有「录音刚结束不久」才放行。0.35 秒太紧——识别晚半拍就直接把整句丢掉，
-            // 表现为漏识别。放宽到 1.2 秒，宁可晚一点显示，也别整句消失。
-            let visible = wall - row.origin - duration <= 1.20
-                && (row.origin >= self.last_origin - 0.18 || row.joint);
+            // 上游 `_process`：晚到的救援结果可能是在声音还在放的时候被提名的。
+            // 只按实测检索延迟给宽限（0.35 + retrieval_lag，上限 0.75 秒），
+            // 提名时声音已经放完的窗口不享受这份宽限。
+            let mut grace = 0.35;
+            if let Some(winner) = winner_hyp.as_ref() {
+                if winner.first <= row.origin + duration && row.blocks >= 2 {
+                    grace = (0.35 + winner.retrieval_lag).min(0.75);
+                }
+            }
+            let revisit = self.surrounds_last(source, &row);
+            let visible = wall - row.origin - duration <= grace
+                && (row.origin >= self.last_origin - 0.18 || row.joint || revisit);
             if !visible {
                 self.counters.late += 1;
                 continue;
@@ -1239,13 +1564,6 @@ mod tests {
     /// 上游 `police_sequence.py:309` 的 `continuations`：确认过的录音留成
     /// follower，之后每一窗只要出现新的对齐证据（`last > published_until` 且
     /// `end - last <= .35`）就更新位置并重新发布，不会再走一遍确认——也不该
-    /// 被当成「另一句刚开始」。这条钉的就是这个语义。
-    /// 第二段音频是同一句的后半截时，序列把它认成「上一句的延续」，而不是
-    /// 一条新的候选从头开始。
-    ///
-    /// 上游 `police_sequence.py:309` 的 `continuations`：确认过的录音留成
-    /// follower，之后每一窗只要出现新的对齐证据（`last > published_until` 且
-    /// `end - last <= .35`）就更新位置并重新发布，不会再走一遍确认——也不该
     /// 被当成「另一句刚刚开始」。这条钉的就是这个语义。
     #[test]
     fn a_second_stretch_of_the_same_line_continues_it_instead_of_restarting() {
@@ -1313,5 +1631,294 @@ mod tests {
         assert_eq!(block_class(-0.5, 0.1), 1);
         // Weak/incoherent is masked, never counted as counterevidence.
         assert_eq!(block_class(-0.2, 0.1), 2);
+    }
+
+    const RUN_RATE: f64 = 11025.0;
+
+    /// 上游测试夹具 `sig()`：宽带高斯噪声（幅度 .11），彼此不相关。
+    fn sig(seed: u64, seconds: f64) -> Vec<f32> {
+        speech(seed as f64, (seconds * RUN_RATE).round() as usize)
+            .into_iter()
+            .map(|value| value * 0.44)
+            .collect()
+    }
+
+    /// 上游测试夹具的假指纹行：200 个参考帧，每个帧带低位 4 的哈希。
+    fn harness_pairs() -> Vec<(i32, u32)> {
+        (0..200i32)
+            .map(|t| (t, ((((t * 17 + 9) as u32) << 6) | 4)))
+            .collect()
+    }
+
+    fn short_names(events: &[(String, f64)]) -> Vec<&str> {
+        events.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// 上游 `test_police_sequence.run()` 的端口：每 125 ms 一窗（2.35 秒窗口），
+    /// 按 `batches` 在指定 tick 用假指纹行提名（`(tick, 参考序号, origin)`），
+    /// `delay_ticks` 让提名晚到几拍，`wall_lag` 让显示时钟比音频时钟晚几秒。
+    /// 同一批提名、同一个 tick 各喂两遍：重复投递不该多出结论。
+    fn run_harness(
+        refs: &[Vec<f32>],
+        pcm: &[f32],
+        mode: u8,
+        batches: &[(usize, usize, f64)],
+        delay_ticks: usize,
+        wall_lag: f64,
+    ) -> (Vec<(String, f64)>, Sequence) {
+        let pairs = harness_pairs();
+        let mut refs_map = HashMap::new();
+        let mut rows = HashMap::new();
+        for (index, raw) in refs.iter().enumerate() {
+            let rid = index as i64 + 1;
+            let name = format!("{}", (b'A' + index as u8) as char);
+            refs_map.insert(
+                rid,
+                (
+                    police_waveform::filter(raw),
+                    raw.len() as f64 / RUN_RATE,
+                    name,
+                ),
+            );
+            rows.insert(rid, pairs.clone());
+        }
+        let mut source = Fake {
+            refs: refs_map,
+            rows,
+            cap: 1000,
+        };
+        let mut sequence = Sequence::new(RUN_RATE, mode);
+        let mut events = Vec::new();
+        let mut pending: std::collections::BTreeMap<usize, Vec<Arrival>> =
+            std::collections::BTreeMap::new();
+        let hop = HOP as f64;
+        let ticks = (pcm.len() as f64 / RUN_RATE / 0.125).round() as usize;
+        for k in 1..=ticks {
+            let end = k as f64 * 0.125;
+            let hi = ((end * RUN_RATE).round() as usize).min(pcm.len());
+            let lo = ((end - 2.35) * RUN_RATE).round().max(0.0) as usize;
+            let piece = &pcm[lo..hi];
+            let mut arrivals = Vec::new();
+            for &(tick, index, origin) in batches {
+                if tick != k {
+                    continue;
+                }
+                let rid = index as i64 + 1;
+                let window_start = end - piece.len() as f64 / RUN_RATE;
+                let shift = ((window_start - origin) * RUN_RATE / hop).round() as i32;
+                let last_frame = piece.len() as f64 / hop - 5.0;
+                let reference_frames = refs[index].len() as f64 / hop;
+                let hits: Vec<(u32, i32)> = pairs
+                    .iter()
+                    .filter(|(frame, _)| {
+                        let offset = frame - shift;
+                        offset >= 0
+                            && offset as f64 <= last_frame
+                            && f64::from(*frame) < reference_frames
+                    })
+                    .map(|(frame, hash)| (*hash, frame - shift))
+                    .collect();
+                let name = format!("{}", (b'A' + index as u8) as char);
+                arrivals.push(Arrival {
+                    stamp: end,
+                    winlen: piece.len(),
+                    props: vec![Proposal {
+                        rid,
+                        public: name,
+                        position: end - origin,
+                        count: hits.len(),
+                        view: 0,
+                        hits,
+                    }],
+                });
+            }
+            if delay_ticks > 0 {
+                pending.insert(k + delay_ticks, arrivals);
+            } else {
+                pending.insert(k, arrivals);
+            }
+            let delivered = pending.remove(&k).unwrap_or_default();
+            let mut doubled = delivered.clone();
+            doubled.extend(delivered.iter().cloned());
+            for matched in sequence.step_many(&mut source, piece, end, &doubled, end + wall_lag) {
+                events.push((matched.public, end));
+            }
+            for matched in sequence.step_many(&mut source, piece, end, &delivered, end + wall_lag) {
+                events.push((matched.public, end));
+            }
+        }
+        (events, sequence)
+    }
+
+    #[test]
+    fn a_delayed_rescue_of_a_short_voice_does_not_replay_stale_audio() {
+        // 上游 `test_delayed_rescue_of_short_voice_does_not_replay_stale_audio`：
+        // 提名晚到 4 拍（0.5 秒）时，按实测检索延迟给宽限 → 照常显示；
+        // 显示时钟再晚 0.4 秒（总迟到 0.775 秒）超出 0.75 上限 → 不再回放；
+        // 同一时刻才提名（不是晚到）也没有 0.5 秒宽限 → 不显示。
+        let a = sig(31, 1.125);
+        let mut pcm = a.clone();
+        pcm.resize(a.len() + RUN_RATE as usize, 0.0);
+        let refs = vec![a];
+        let batches = [(8usize, 0usize, 0.0f64)];
+        for mode in [1u8, 2u8] {
+            let (events, _) = run_harness(&refs, &pcm, mode, &batches, 4, 0.1);
+            assert_eq!(short_names(&events), vec!["A"]);
+            assert_eq!(events[0].1, 1.5);
+            let (stale, _) = run_harness(&refs, &pcm, mode, &batches, 4, 0.4);
+            assert!(
+                stale.is_empty(),
+                "stale audio must not be replayed: {stale:?}"
+            );
+            let (late, _) = run_harness(&refs, &pcm, mode, &[(12usize, 0usize, 0.0)], 0, 0.1);
+            assert!(
+                late.is_empty(),
+                "no in-time candidate means no lag grace: {late:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_longer_voice_confirmed_after_a_short_interruption() {
+        // 上游 `test_longer_voice_confirmed_after_short_interruption`：短插话先锁定，
+        // 周围那句长录音晚到，但插话前后都有它自己的声音 → 仍能显示；
+        // 插话之后只剩噪声时不能再露面。
+        let a = sig(31, 2.25);
+        let b = sig(97, 1.0);
+        let shift = (0.5 * RUN_RATE).round() as usize;
+        let mut pcm = a.clone();
+        for (index, value) in b.iter().enumerate() {
+            if shift + index < pcm.len() {
+                pcm[shift + index] += 1.5 * value;
+            }
+        }
+        let refs = vec![a, b.clone()];
+        let batches = [(10usize, 1usize, 0.5f64), (17usize, 0usize, 0.0f64)];
+        for mode in [1u8, 2u8] {
+            let (events, sequence) = run_harness(&refs, &pcm, mode, &batches, 0, 0.0);
+            assert_eq!(short_names(&events), vec!["B", "A"]);
+            assert!((sequence.last_origin - 0.5).abs() < 1e-3);
+            let mut masked = pcm.clone();
+            let tail = masked.len() - (shift + b.len());
+            let noise = sig(11, tail as f64 / RUN_RATE);
+            masked[shift + b.len()..].copy_from_slice(&noise);
+            let (events, _) = run_harness(&refs, &masked, mode, &batches, 0, 0.0);
+            assert_eq!(short_names(&events), vec!["B"]);
+        }
+    }
+
+    fn alt_hyp(rid: i64, public: &str) -> Hyp {
+        let mut h = Hyp::new(rid, public.to_string(), public.to_string(), 0, 0.0, 0.0);
+        h.aligned = Some(0.0);
+        h.polarity = 1.0;
+        h
+    }
+
+    /// 交替说话：两路在各自的主场时间里贡献独立声音，而且对方的范围之外
+    /// 还有干净的正块充当第二个证据块。
+    #[test]
+    fn alternating_voices_are_joint_when_each_has_separated_fresh_evidence() {
+        let rate = 11025.0;
+        let params = Sequence::new(rate, 2).params;
+        let len = (2.0 * rate) as usize;
+        let r1 = speech(201.0, len);
+        let r2 = speech(202.0, len);
+        let bar = (0.24 * rate).round() as usize;
+        let mix = |single: bool| -> Vec<f32> {
+            (0..len)
+                .map(|i| {
+                    if single {
+                        if (i / bar) % 2 == 0 {
+                            r1[i]
+                        } else {
+                            0.02 * r1[i]
+                        }
+                    } else if (i / bar) % 2 == 0 {
+                        r1[i] + 0.02 * r2[i]
+                    } else {
+                        0.02 * r1[i] + r2[i]
+                    }
+                })
+                .collect()
+        };
+        let a = alt_hyp(1, "A");
+        let b = alt_hyp(2, "B");
+        assert!(
+            alternating_joint(&params, &mix(false), &a, &b, &r1, &r2, 2.0),
+            "交替对话应当作为联合确认"
+        );
+        assert!(
+            !alternating_joint(&params, &mix(true), &a, &b, &r1, &r2, 2.0),
+            "只有一路的声音不能借另一路假设联合确认"
+        );
+    }
+
+    /// 第二路的证据必须新鲜：它最后一块正块离窗口末尾超过 0.6 秒就不能
+    /// 算数——除非对方声音的范围之外还有它自己的干净正块（句尾补足）。
+    #[test]
+    fn a_stale_second_voice_needs_a_clean_tail_block_outside_the_other_span() {
+        let rate = 11025.0;
+        let params = Sequence::new(rate, 2).params;
+        let r1 = speech(211.0, (2.0 * rate) as usize);
+        let r2 = speech(212.0, (1.5 * rate) as usize);
+        // 前 1.5 秒两路交替，之后只剩第一路。
+        let len = r1.len();
+        let half = (1.5 * rate) as usize;
+        let bar = (0.24 * rate).round() as usize;
+        let query: Vec<f32> = (0..len)
+            .map(|i| {
+                if i >= half {
+                    r1[i]
+                } else if (i / bar) % 2 == 0 {
+                    r1[i] + 0.02 * r2.get(i).copied().unwrap_or(0.0)
+                } else {
+                    0.02 * r1[i] + r2.get(i).copied().unwrap_or(0.0)
+                }
+            })
+            .collect();
+        let mut a = alt_hyp(1, "A");
+        let mut b = alt_hyp(2, "B");
+        assert!(
+            !alternating_joint(&params, &query, &a, &b, &r1, &r2, 2.0),
+            "第二路最后一块证据离末尾超过 0.6 秒，不能联合确认"
+        );
+        // 第一路在第二路范围之外（1.5 秒以后）有干净正块：作为句尾补足。
+        let block = params.block;
+        a.blocks
+            .insert((1.8 * rate / block as f64) as i32, (0, 0.9, 0.1));
+        b.blocks
+            .insert((0.6 * rate / block as f64) as i32, (0, 0.9, 0.1));
+        assert!(
+            alternating_joint(&params, &query, &a, &b, &r1, &r2, 2.0),
+            "句尾干净正块可以补足第二个证据块"
+        );
+    }
+
+    #[test]
+    fn a_similar_prefix_then_wrong_tail_cannot_supply_an_independent_voice() {
+        // 上游 `test_similar_prefix_then_wrong_tail_cannot_supply_an_independent_voice`：
+        // 第二路参考的前半截与第一路完全相同（同一段声音的共享前缀），
+        // 不能把它当成另一个人的独立声音来联合确认。
+        let mut a = sig(304, 2.0);
+        let mut b = sig(307, 2.0);
+        let half = RUN_RATE as usize;
+        b[..half].copy_from_slice(&a[..half]);
+        for value in &mut a[half..] {
+            *value *= 0.6;
+        }
+        let pcm = a.clone();
+        let batches: Vec<(usize, usize, f64)> = [6usize, 8, 10, 12, 14, 16]
+            .iter()
+            .flat_map(|&t| [(t, 0usize, 0.0), (t, 1, 0.0)])
+            .collect();
+        let refs = vec![a, b];
+        for mode in [1u8, 2u8] {
+            let (events, sequence) = run_harness(&refs, &pcm, mode, &batches, 0, 0.0);
+            assert_eq!(short_names(&events), vec!["A"]);
+            assert!(
+                !sequence.decisions.iter().any(|row| row.joint),
+                "共享前缀不能作为独立声音联合确认"
+            );
+        }
     }
 }
