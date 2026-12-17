@@ -991,7 +991,29 @@ fn consensus_scope(fact: &Fact) -> (String, String, String, String, String, Stri
     )
 }
 
+/// 载具「种类」字段：这些字段冲突说明两条说的是不同的车，不能靠字段交集凑成一条。
+const VEHICLE_KIND_FIELDS: [&str; 4] = ["mode", "reportedMode", "vehicleClass", "vehicleClassKey"];
+
+/// 两个地点是不是同一个地方。
+///
+/// 先比标准化地点标识（上游的 `placeKey`）：标识相同就是同一个地方的不同
+/// 叫法，凭标识合并，不靠名字相似。没有标识时才退回按名称比。
+fn same_place(left: &Fact, right: &Fact) -> bool {
+    let left_key = place_key(left.value("placeKey"));
+    let right_key = place_key(right.value("placeKey"));
+    if !left_key.is_empty() && !right_key.is_empty() {
+        return left_key == right_key;
+    }
+    let left_place = place_key(left.value("place"));
+    let right_place = place_key(right.value("place"));
+    !left_place.is_empty() && left_place == right_place
+}
+
 /// 只对 mobility / location 做字段级交集（需求 §4.2 第一版范围）。
+///
+/// 做法与上游 `common_effects()` 一致：逐字段求交集，只有两边都说出、而且
+/// 说得一致的值才写进共识；说不一致的字段丢掉这一项，不替它选一个。
+/// 载具种类冲突与地点冲突是例外：那是两件不同的事，整条不作废。
 fn merge_common_fact(left: &Fact, right: &Fact) -> Option<Fact> {
     if left.target != right.target || left.operation != "set" || right.operation != "set" {
         return None;
@@ -1006,9 +1028,7 @@ fn merge_common_fact(left: &Fact, right: &Fact) -> Option<Fact> {
         if location_role(left.value("role"))? != location_role(right.value("role"))? {
             return None;
         }
-        let left_key = place_key(left.value("place"));
-        let right_key = place_key(right.value("place"));
-        if left_key.is_empty() || right_key.is_empty() || left_key != right_key {
+        if !same_place(left, right) {
             return None;
         }
     }
@@ -1020,18 +1040,66 @@ fn merge_common_fact(left: &Fact, right: &Fact) -> Option<Fact> {
         };
         if other == value {
             values.insert(name.clone(), value.clone());
-        } else if matches!(name.as_str(), "model" | "modelKey") {
-            // 型号冲突：保留共同的颜色与移动方式，不替它选一个型号。
             continue;
-        } else {
+        }
+        if VEHICLE_KIND_FIELDS.contains(&name.as_str()) {
+            // 载具种类冲突：一条说轿车、一条说摩托，这是两辆车，不能合。
             return None;
         }
+        if name == "place" {
+            // 标识相同、名称不同：同一个地方的两种叫法，留下先读到的那一个。
+            let left_key = place_key(left.value("placeKey"));
+            let right_key = place_key(right.value("placeKey"));
+            if !left_key.is_empty() && left_key == right_key {
+                values.insert(name.clone(), value.clone());
+            }
+        }
+        // 型号冲突（轿车 / 跑车）：保留共同的颜色与移动方式，不替它选一个型号。
+        // 其余说不一致的字段（颜色、年代、朝向、英文标签…）同样只丢这一项，
+        // 保住其余共识——上游把英文原名当显示数据，不当独立证据。
     }
-    let merged = Fact {
+    let mut merged = Fact {
         target: left.target.clone(),
         operation: left.operation.clone(),
         values,
     };
+    // 合出来还得说得清一件事：地点要有名字，载具要剩下一样认得出的属性。
+    match merged.target.as_str() {
+        "location" => {
+            if merged.value("place").is_empty() {
+                let fallback = merged.value("placeLabelEn").to_string();
+                let fallback = if fallback.is_empty() {
+                    merged.value("placeKey").to_string()
+                } else {
+                    fallback
+                };
+                if fallback.is_empty() {
+                    return None;
+                }
+                merged.values.insert("place".into(), fallback);
+            }
+        }
+        "mobility" => {
+            if ![
+                "mode",
+                "model",
+                "modelKey",
+                "vehicleClass",
+                "vehicleClassKey",
+                "colorKey",
+                "colorLabel",
+                "description",
+                "modifier",
+                "era",
+            ]
+            .iter()
+            .any(|name| !merged.value(name).is_empty())
+            {
+                return None;
+            }
+        }
+        _ => {}
+    }
     let key = merged.key()?;
     // 方案 V3 §04.6：共识合并路径也走结构化有效性判断，不再靠中文拼不拼得出来。
     match keys::has_renderable_payload(key.target.as_str(), key.detail.as_str(), &merged.values) {
@@ -5272,6 +5340,75 @@ mod tests {
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].value("place"), "市中心");
         assert!(facts[0].value("direction").is_empty());
+    }
+
+    #[test]
+    fn a_shared_location_is_matched_by_its_place_key_not_only_by_its_name() {
+        // 同一个地方的两种叫法：凭标准化地点标识合并，不凭名字相似。
+        let one = reviewed(json!([
+            {"target":"location","values":{"place":"典当城","placeKey":"pawn shop","role":"last_seen"}}
+        ]));
+        let two = reviewed(json!([
+            {"target":"location","values":{"place":"典当行","placeKey":"pawn shop","role":"last_seen"}}
+        ]));
+        let facts = facts_common_to_all(&[one.facts, two.facts]);
+        assert_eq!(facts.len(), 1, "the same place key must survive the merge");
+        assert_eq!(facts[0].value("placeKey"), "pawn shop");
+        assert!(!facts[0].value("place").is_empty());
+    }
+
+    #[test]
+    fn locations_with_different_place_keys_do_not_merge() {
+        let one = reviewed(json!([
+            {"target":"location","values":{"place":"典当城","placeKey":"pawn shop","role":"last_seen"}}
+        ]));
+        let two = reviewed(json!([
+            {"target":"location","values":{"place":"典当城","placeKey":"south bank","role":"last_seen"}}
+        ]));
+        assert!(facts_common_to_all(&[one.facts, two.facts]).is_empty());
+    }
+
+    #[test]
+    fn a_disagreeing_direction_does_not_wipe_the_location() {
+        let one = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","role":"last_seen","direction":"North"}}
+        ]));
+        let two = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","role":"last_seen","direction":"South"}}
+        ]));
+        let facts = facts_common_to_all(&[one.facts, two.facts]);
+        assert_eq!(facts.len(), 1, "the shared place must survive");
+        assert_eq!(facts[0].value("place"), "市中心");
+        assert!(facts[0].value("direction").is_empty());
+    }
+
+    #[test]
+    fn a_disagreeing_colour_does_not_wipe_the_vehicle() {
+        let one = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"绝品APOC","modelKey":"apoc","colorKey":"red","colorLabel":"红色"}}
+        ]));
+        let two = reviewed(json!([
+            {"target":"mobility","values":{"mode":"car","model":"绝品APOC","modelKey":"apoc","colorKey":"blue","colorLabel":"蓝色"}}
+        ]));
+        let facts = facts_common_to_all(&[one.facts, two.facts]);
+        assert_eq!(facts.len(), 1, "the agreed vehicle must survive");
+        assert_eq!(facts[0].value("model"), "绝品APOC");
+        assert!(facts[0].value("colorKey").is_empty());
+    }
+
+    #[test]
+    fn an_english_label_difference_does_not_wipe_the_location() {
+        // 英文原名只是显示数据，不是另一份证据：说不一致也不能作废地点。
+        let one = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","placeKey":"city center","placeLabelEn":"City Center","role":"last_seen"}}
+        ]));
+        let two = reviewed(json!([
+            {"target":"location","values":{"place":"市中心","placeKey":"city center","placeLabelEn":"Downtown","role":"last_seen"}}
+        ]));
+        let facts = facts_common_to_all(&[one.facts, two.facts]);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].value("place"), "市中心");
+        assert!(facts[0].value("placeLabelEn").is_empty());
     }
 
     #[test]

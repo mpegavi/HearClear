@@ -23,16 +23,16 @@
 | `unified_catalog.py` | 151 | library.rs | 等价 | 我们用 SQLite catalog；统一变体按 canonical_source_id 并到最小代表行（`canonical_track`/`unified_variants`），投票/输出/复核池统一按代表行与全部变体展开 |
 | `npc_native.py` | 218 | library.rs | 等价 | 路人的整库查询在 Rust 里 |
 | `priority_verify.py` | 266 | radio.rs::nomination_votes / police_pass | 已 | 候选上限 3、票数门、fresh、position 门 |
-| `police_sequence.py` | 463 | police_sequence.rs | 已 | 因果假设、续跟、优先确认 |
+| `police_sequence.py` | 584 | police_sequence.rs | 部分 | 因果假设、续跟、优先确认已对齐 2026-07 快照；2026-12 新版新增的交替说话联合确认（`_alternating`）、弱声保留（`_has_distinct_audio`）、插话不先锁定（`_surrounds_last`）、重拟合重试、`retrieval_lag` 宽限尚未移植，见 `docs/upstream-vlp-2026-12-delta.md` |
 | `police_semantics.py` | 363 | `police_status/metadata.rs` | 已 | 句式作用域修正 + LP 的 `normalize_player_effects`/`sanitize_player_effects` 逐条移植 |
-| `police_metadata.py` | 652 | `police_status/metadata.rs` | 已 | 载具/移动/重要度投影；`project()` 各阶段逐条对齐 |
-| `police_ui_metadata.py` | 972 | `police_status/metadata.rs` | 已 | `materialize_effects`/`common_effects` 逐条移植；`apply_reviewed_effects` 的 HUD 侧由我们的 `Status` 承担 |
+| `police_metadata.py` | 673 | `police_status/metadata.rs` | 已 | 载具/移动/重要度投影；`project()` 各阶段逐条对齐；2026-12 新版的 10 个原生地点槽位、`unit_identity` 单位归并均已对齐，`*En` 英文原名为显示数据，我们的卡面只出中文故不产出 |
+| `police_ui_metadata.py` | 1028 | `police_status/metadata.rs` + `police_status.rs` | 已 | `materialize_effects`/`common_effects` 逐条移植；`apply_reviewed_effects` 的 HUD 侧由我们的 `Status` 承担；2026-12 新版的 `original_slot` 宽松绑定、英文标签只当显示数据（`report_fields`/`shared_labels` 语义）、地点按 `placeKey` 配对已在 `merge_common_fact`/`semantic_values` 落地（v2.36.5） |
 | `police_scope_recipes.py` | 3,324 | `police_status/scope.rs` + `assets/police_scope_recipes.json` | 已 | 196 条审核配方 + 分支索引 + 参数回收全部导出；`tools/export_scope_recipes.py` 可复现 |
-| `police_clothing.py` | 79 | police_status.rs | 已 | 衣着部位局部更新 |
-| `police_support.py` | 105 | police_status.rs | 已 | 支援阶段词 |
+| `police_clothing.py` | 80 | police_status.rs | 等价 | 衣着部位局部更新；2026-12 新版补的 `typeEn` 英文原名不产出（卡面只出中文），稳定键 `typeKey` 已有 |
+| `police_support.py` | 119 | police_status.rs | 已 | 支援阶段词；2026-12 新版的 `unit_identity`（稳定单位 ID）与我们的 `UNIT_ALIASES` 等价 |
 | `police_discovery_process.py` | 299 | radio.rs 发现线程 | 等价 | 我们用线程而不是子进程 |
-| `police_candidates.py` | 49 | radio.rs::recover_short | 已 | 短候选回收 |
-| `police_residual.py` | 48 | radio.rs::police_residual_nominate | 已 | 抑制后残差提名 |
+| `police_candidates.py` | 50 | radio.rs::recover_short | 部分 | 短候选回收已对齐 2026-07 快照；`early=True` 的更早提名窗口（6 秒录音、0.16 秒跨度）未移植 |
+| `police_residual.py` | 75 | radio.rs::police_residual_nominate | 部分 | 抑制后残差提名已对齐 2026-07 快照；`_subtract` 的逐块变增益相减（只在 early sequence 下启用）未移植 |
 | `police_reset_audio.py` | 117 | police_reset.rs | 已 | 追捕结束音匹配滤波 |
 | `spectral_templates.py` | 245 | spectral.rs | 已 | 短提示频谱模板 |
 | `waveform_templates.py` | 155 | police_waveform.rs | 已 | DCT 波形模板 |
@@ -44,7 +44,7 @@
 | `music.py` | 95 | radio.rs song/lyrics | 部分 | 歌曲快照与展示键 |
 | `recognition_groups.py` | 130 | pcm_stream.rs / shared_hashes | 部分 | ContinuousPCM 已抄；SharedFrontend 对应我们的特征缓存：单一 LRU(96) 跨 resample/hashes/extraction，Raw/adaptive 与 fast hashes 归一到 landmarks-fast 键，单飞计算与命中/未命中统计已移植；键不含采样率（我们的 Analyzer 无 rate 参数） |
 | `prepare_resources.py` | 253 | resource_prepare.rs | 已 | 展开/校验 |
-| `police_fingerprint.py` | 135 | resource_prepare.rs | 部分 | 准备侧重采样（Kaiser-5）已对齐；纯函数 `police_asset_ids` 命名规则（含同 bank 重号 `_sNNNNN` 后缀）已移植；Opus 解码需闭源 `提取单条原声.py`、libopus 与游戏资产，BLOCKED |
+| `police_fingerprint.py` | 151 | resource_prepare.rs | 部分 | 准备侧重采样（Kaiser-5）已对齐；纯函数 `police_asset_ids` 命名规则（含同 bank 重号 `_sNNNNN` 后缀）已移植；2026-12 新版的向量化 `spreadpeaksinvector` 是 Python 侧性能优化，Rust 侧不适用；Opus 解码需闭源 `提取单条原声.py`、libopus 与游戏资产，BLOCKED |
 | `police_landmark_fast.py` | 92 | fingerprint.rs | 已 | 三个热点循环的等价实现 |
 | `police_native_match.py` | 139 | — | 未抄 | 资源准备侧的语法展开 |
 | `resources.py` | 206 | library.rs / database_version.rs | 等价 | 版本化资源 |

@@ -34,6 +34,26 @@ const NOISE_KEYS: [&str; 13] = [
     "reportOccurrence",
 ];
 
+/// 原始语言标签：只是显示数据，不是另一份独立证据。
+///
+/// 上游把这些键（`modelEn`、`colorLabelEn`、`placeLabelEn` 之类）单列出来，
+/// 比较事实时不拿它们当依据：换个英文写法不等于换了一条情报。
+const PRESENTATION_LABELS: [&str; 13] = [
+    "typeEn",
+    "colorEn",
+    "modelEn",
+    "vehicleClassEn",
+    "descriptionEn",
+    "modifierEn",
+    "eraEn",
+    "colorLabelEn",
+    "markingEn",
+    "nameEn",
+    "labelEn",
+    "movementDetailEn",
+    "placeLabelEn",
+];
+
 /// 语义内容：去掉非语义键后的值集合。
 pub(super) fn semantic_values(values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     values
@@ -41,6 +61,8 @@ pub(super) fn semantic_values(values: &BTreeMap<String, String>) -> BTreeMap<Str
         // `*UpdatedAt`（`modelUpdatedAt`、`colorKeyUpdatedAt`、`directionUpdatedAt`
         // 之类）是组件时钟，每次播报都会变，但一个字的含义都没变。
         .filter(|(key, _)| !NOISE_KEYS.contains(&key.as_str()) && !key.ends_with("UpdatedAt"))
+        // 英文原名只是显示数据：换个写法不算内容变了，不该让卡片重新高亮。
+        .filter(|(key, _)| !PRESENTATION_LABELS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
