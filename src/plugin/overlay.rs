@@ -5,6 +5,7 @@ use super::{
 use crate::{
     hotkey::{KeyPress, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
+    hud_motion::{self, Reveal},
     police_feed::{complete_rows, FeedEntry},
     police_status::{
         card_review_window,
@@ -48,6 +49,15 @@ const WHITE: [u8; 3] = Module::Dialogue.default_inks()[1];
 const ORIGINAL: [u8; 3] = [208, 212, 215];
 const AMBER: [u8; 3] = Module::PoliceRadio.default_inks()[0];
 const POLICE_SCROLL_DURATION: Duration = Duration::from_millis(260);
+/// 警频切句：旧句退场，然后新句进入（跨身份 / 同身份两档）。
+const RADIO_EXIT: Duration = Duration::from_millis(60);
+const RADIO_ENTER_CROSS: Duration = Duration::from_millis(140);
+const RADIO_ENTER_SAME: Duration = Duration::from_millis(120);
+/// 跨身份进入：标签从下方 5px 浮上来；正文从左侧 6px 滑入。
+const RADIO_LABEL_RISE: i32 = 5;
+const RADIO_BODY_SLIDE_CROSS: i32 = 6;
+/// 同身份进入：标签留在原地，只有正文从左侧 4px 滑入。
+const RADIO_BODY_SLIDE_SAME: i32 = 4;
 
 fn place(
     module: Module,
@@ -127,6 +137,16 @@ struct CaptionWindow {
     companion: Option<Caption>,
     police_broadcasts: Vec<FeedEntry>,
     broadcast_slide: Option<BroadcastSlide>,
+    /// 警频切句的分层过渡：退场锁旧句，到点原子换新句。
+    radio_switch: Option<RadioSwitch>,
+    /// 警频面板的展开/收起阶段动效（点 → 竖线 → 横向）。
+    panel_motion: Option<PanelMotion>,
+    /// 收起期间保留的最后一帧，收完之前继续画它。
+    panel_collapse: Option<PanelCollapse>,
+    /// 这一帧交给 `render_content` 的面板裁切（比例 + 是否贴右边缘）。
+    reveal: Option<(Reveal, bool)>,
+    /// 上一帧真正画出来的警频行（切句退场时锁住整屏旧内容）。
+    last_shown: Vec<FeedEntry>,
     broadcast_heights: Vec<i32>,
     broadcast_parts: Vec<(String, usize)>,
     broadcast_pages: Vec<usize>,
@@ -167,10 +187,55 @@ struct CaptionWindow {
 #[derive(Clone, Copy)]
 struct BroadcastSlide {
     started: Instant,
-    /// The newest line grows up from the bottom edge.
-    grow_newest: bool,
     /// A departed line keeps this much space, then the rows above settle into it.
     leave: Option<(usize, i32)>,
+}
+
+/// 一次警频切句的分层过渡：旧句退场结束后原子换成新句，新句再进入。
+#[derive(Clone)]
+struct RadioSwitch {
+    started: Instant,
+    /// 退场阶段整屏锁住的旧行（第 0 行是旧句，排版与容器高度都按它量）；
+    /// `None` 表示面板上还没有旧内容（第一句）。
+    leaving: Option<Vec<FeedEntry>>,
+    /// 退场结束后接替的新句。快速连播时只把这一句换成最新的，不提交中间句。
+    incoming: FeedEntry,
+}
+
+/// 警频某一行这一帧的进入/退出状态。
+#[derive(Clone, Copy)]
+struct RadioFrame {
+    label_opacity: u8,
+    body_opacity: u8,
+    /// 标签向下偏移（像素），跨身份进入时从下方浮上来。
+    label_dy: i32,
+    /// 正文向右偏移（像素），切句时从左侧滑入。
+    body_dx: i32,
+}
+
+impl RadioFrame {
+    fn full() -> Self {
+        Self {
+            label_opacity: 255,
+            body_opacity: 255,
+            label_dy: 0,
+            body_dx: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PanelMotion {
+    started: Instant,
+    expanding: bool,
+    anchor_right: bool,
+}
+
+/// 面板收起期间保留的最后一帧：收完之前继续画它，不提前清空。
+#[derive(Clone)]
+struct PanelCollapse {
+    rows: Vec<FeedEntry>,
+    panel: HudPanel,
 }
 
 type PanelLayout = [Option<HudPanel>; Module::ALL.len()];
@@ -213,6 +278,11 @@ impl CaptionWindow {
             companion: None,
             police_broadcasts: Vec::new(),
             broadcast_slide: None,
+            radio_switch: None,
+            panel_motion: None,
+            panel_collapse: None,
+            reveal: None,
+            last_shown: Vec::new(),
             broadcast_heights: Vec::new(),
             broadcast_parts: Vec::new(),
             broadcast_pages: Vec::new(),
@@ -262,6 +332,8 @@ impl CaptionWindow {
         measure: impl FnOnce(&mut Surface, HudPanel) -> i32,
         draw: impl FnOnce(&mut Surface, HudPanel),
     ) -> RenderOutcome {
+        // 面板展开/收起的裁切只作用于这一帧；提前取走，命中缓存或隐藏时也不残留。
+        let reveal = self.reveal.take();
         let Some(panel) =
             panel.filter(|panel| panel.paint.prefix.opacity != 0 || panel.paint.body.opacity != 0)
         else {
@@ -315,6 +387,10 @@ impl CaptionWindow {
             surface.set_letter_spacing(fitted.letter_spacing);
             surface.clear();
             draw(surface, fitted);
+            if let Some((spec, anchor_right)) = reveal {
+                let clip = hud_motion::reveal_rect(surface.size(), spec, anchor_right);
+                surface.clip_to(clip);
+            }
             if surface.present(self.hwnd, x, y) {
                 if !self.visible {
                     unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
@@ -342,6 +418,10 @@ impl CaptionWindow {
             || !self.police_broadcasts.is_empty();
         self.police_broadcasts.clear();
         self.broadcast_slide = None;
+        self.radio_switch = None;
+        self.panel_motion = None;
+        self.panel_collapse = None;
+        self.last_shown.clear();
         let panel = panel.filter(|_| caption.is_some() || companion.is_some());
         self.render_content(
             panel,
@@ -395,10 +475,13 @@ impl CaptionWindow {
         display: Display,
         modified: bool,
         animate: bool,
+        anchor_right: bool,
         now: Instant,
     ) {
         let changed = self.caption.take().is_some() || self.police_broadcasts != broadcasts;
-        let was_animating = self.broadcast_slide.is_some();
+        let was_animating = self.broadcast_slide.is_some()
+            || self.radio_switch.is_some()
+            || self.panel_motion.is_some();
         let newest_arrived = match (broadcasts.first(), self.police_broadcasts.first()) {
             (Some(incoming), Some(old)) => incoming.broadcast.started_at > old.broadcast.started_at,
             (Some(_), None) => true,
@@ -411,16 +494,164 @@ impl CaptionWindow {
                 .filter(|height| *height > 0)
                 .map(|height| (index, height))
         });
-        if !animate || broadcasts.is_empty() || panel.is_none() {
+        if !animate {
+            // 关闭动效（reducedMotion）：展开/收起与切句分层都直接到终态。
             self.broadcast_slide = None;
-        } else if newest_arrived || leave.is_some() {
+            self.radio_switch = None;
+            self.panel_motion = None;
+            self.panel_collapse = None;
+        }
+        // 面板展开/收起：点（50 ms）→ 竖线（80 ms）→ 横向面板（230 ms），
+        // 收起反向 300 ms；收起期间保留最后一帧继续画。
+        let has_content = !broadcasts.is_empty() && panel.is_some();
+        if animate {
+            if has_content {
+                if self.panel_collapse.take().is_some()
+                    || (self.panel_motion.is_none() && !self.visible)
+                {
+                    self.panel_motion = Some(PanelMotion {
+                        started: now,
+                        expanding: true,
+                        anchor_right,
+                    });
+                }
+            } else if self.panel_motion.is_some() || self.panel_collapse.is_some() || self.visible {
+                if self.panel_collapse.is_none() {
+                    if let Some(stored) = self.panel {
+                        if !self.police_broadcasts.is_empty() {
+                            self.panel_collapse = Some(PanelCollapse {
+                                rows: self.police_broadcasts.clone(),
+                                panel: stored,
+                            });
+                        }
+                    }
+                }
+                if self.panel_collapse.is_some() {
+                    let anchor_right = self
+                        .panel_motion
+                        .map_or(anchor_right, |motion| motion.anchor_right);
+                    if !self.panel_motion.is_some_and(|motion| !motion.expanding) {
+                        self.radio_switch = None;
+                        self.broadcast_slide = None;
+                        self.panel_motion = Some(PanelMotion {
+                            started: now,
+                            expanding: false,
+                            anchor_right,
+                        });
+                    }
+                } else {
+                    self.panel_motion = None;
+                }
+            }
+        }
+        if animate {
+            if let Some(motion) = self.panel_motion.filter(|motion| !motion.expanding) {
+                let elapsed = now.saturating_duration_since(motion.started);
+                if let Some(reveal) = hud_motion::collapse_reveal(elapsed) {
+                    if let Some(collapse) = self.panel_collapse.clone() {
+                        // 收起阶段：最后一帧文字原样保留，只裁越来越小的可见区域。
+                        let pages = self.broadcast_page_indices(&collapse.rows, now);
+                        let rows = &collapse.rows;
+                        let mut drawn_heights = Vec::new();
+                        let mut drawn_parts = Vec::new();
+                        self.reveal = Some((reveal, motion.anchor_right));
+                        self.render_content(
+                            Some(collapse.panel),
+                            font_family,
+                            true,
+                            |surface, style| broadcast_panel_height(surface, style, rows, display),
+                            |surface, style| {
+                                let (_, heights, parts) = draw_broadcast_rows(
+                                    surface,
+                                    style,
+                                    rows,
+                                    &pages,
+                                    now,
+                                    display,
+                                    None,
+                                    RadioFrame::full(),
+                                );
+                                drawn_heights = heights;
+                                drawn_parts = parts;
+                            },
+                        );
+                        if !drawn_heights.is_empty() {
+                            self.broadcast_heights = drawn_heights;
+                        }
+                        if !drawn_parts.is_empty() {
+                            self.broadcast_parts = drawn_parts;
+                        }
+                        self.broadcast_pages = pages;
+                        self.broadcast_paginated = false;
+                        return;
+                    }
+                }
+                // 收起完成：清掉最后一帧并隐藏窗口。
+                self.panel_motion = None;
+                self.panel_collapse = None;
+                self.radio_switch = None;
+                self.broadcast_slide = None;
+                self.police_broadcasts.clear();
+                self.last_shown.clear();
+                self.broadcast_heights.clear();
+                self.broadcast_pages.clear();
+                self.broadcast_paginated = false;
+                self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
+                return;
+            }
+        }
+        if !has_content {
+            // 没有内容可画也没有开始时，任何未完成的切句过渡都立刻作废。
+            self.radio_switch = None;
+        }
+        if animate && has_content {
+            if let Some(motion) = self.panel_motion.filter(|motion| motion.expanding) {
+                let elapsed = now.saturating_duration_since(motion.started);
+                match hud_motion::expand_reveal(elapsed) {
+                    Some(reveal) => self.reveal = Some((reveal, motion.anchor_right)),
+                    None => self.panel_motion = None,
+                }
+            }
+        }
+        // 切句分层动效：新句到达时先让旧句退场（锁住旧排版），到点原子换新句；
+        // 快速连播只把待提交的一句换成最新的，中间句不单独上屏。
+        if animate {
+            if let Some(newest) = broadcasts.first() {
+                if newest_arrived {
+                    let exit_done = self.radio_switch.as_ref().is_none_or(|switch| {
+                        switch.leaving.is_none()
+                            || now.saturating_duration_since(switch.started) >= RADIO_EXIT
+                    });
+                    match self.radio_switch.take() {
+                        Some(switch) if !exit_done => {
+                            self.radio_switch = Some(RadioSwitch {
+                                incoming: newest.clone(),
+                                ..switch
+                            });
+                        }
+                        _ => {
+                            // 没有正在退场的旧句，或屏上那句已经在进入阶段：
+                            // 把当前这一帧整屏锁成旧内容，重新走退场。
+                            let leaving = self.leaving_rows();
+                            self.radio_switch = Some(RadioSwitch {
+                                started: now,
+                                leaving,
+                                incoming: newest.clone(),
+                            });
+                        }
+                    }
+                } else if let Some(switch) = self.radio_switch.as_mut() {
+                    // 同一句文字还在补全时，待提交的新句跟着刷新，不重新计时。
+                    switch.incoming = newest.clone();
+                }
+            }
+        }
+        if animate && has_content && (newest_arrived || leave.is_some()) {
             self.broadcast_slide = Some(BroadcastSlide {
                 started: now,
-                grow_newest: newest_arrived,
                 leave,
             });
         }
-        let mut grow = 1.0;
         let mut leave_gap = None;
         if let Some(slide) = self.broadcast_slide {
             let elapsed = now.saturating_duration_since(slide.started);
@@ -429,63 +660,112 @@ impl CaptionWindow {
             } else {
                 let time = elapsed.as_secs_f64() / POLICE_SCROLL_DURATION.as_secs_f64();
                 let settled = 1.0 - (1.0 - time).powi(3);
-                grow = if slide.grow_newest { settled } else { 1.0 };
-                leave_gap = slide.leave.map(|(index, height)| {
-                    (index, (f64::from(height) * (1.0 - settled)).round() as i32)
+                let exiting = self.radio_switch.as_ref().is_some_and(|switch| {
+                    switch.leaving.is_some()
+                        && now.saturating_duration_since(switch.started) < RADIO_EXIT
                 });
+                leave_gap = if exiting {
+                    None
+                } else {
+                    slide.leave.map(|(index, height)| {
+                        (index, (f64::from(height) * (1.0 - settled)).round() as i32)
+                    })
+                };
+            }
+        }
+        // 这一帧第 0 行画什么、怎么动：退场阶段画锁住的旧句，退场结束后换成新句。
+        let mut shown_entries: Vec<FeedEntry> = broadcasts.clone();
+        let mut frame = RadioFrame::full();
+        if animate {
+            if let Some(switch) = self.radio_switch.clone() {
+                let elapsed = now.saturating_duration_since(switch.started);
+                let same = switch
+                    .leaving
+                    .as_ref()
+                    .and_then(|rows| rows.first())
+                    .is_some_and(|leaving| {
+                        same_radio_identity(
+                            &leaving.broadcast.caption,
+                            &switch.incoming.broadcast.caption,
+                        )
+                    });
+                let exit = if switch.leaving.is_some() {
+                    RADIO_EXIT
+                } else {
+                    Duration::ZERO
+                };
+                let enter = if same {
+                    RADIO_ENTER_SAME
+                } else {
+                    RADIO_ENTER_CROSS
+                };
+                if elapsed < exit {
+                    if let Some(rows) = &switch.leaving {
+                        let fraction = elapsed.as_secs_f64() / exit.as_secs_f64();
+                        let fade = ((1.0 - fraction).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        frame = RadioFrame {
+                            label_opacity: if same { 255 } else { fade },
+                            body_opacity: fade,
+                            label_dy: 0,
+                            body_dx: 0,
+                        };
+                        // 退场这一小段整屏仍是旧内容，容器大小不会先跳。
+                        shown_entries = rows.clone();
+                    }
+                } else if elapsed >= exit + enter {
+                    self.radio_switch = None;
+                } else {
+                    let fraction =
+                        ((elapsed - exit).as_secs_f64() / enter.as_secs_f64()).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - fraction).powi(3);
+                    let opacity = (eased * 255.0).round() as u8;
+                    frame = if same {
+                        RadioFrame {
+                            label_opacity: 255,
+                            body_opacity: opacity,
+                            label_dy: 0,
+                            body_dx: -((1.0 - eased) * f64::from(RADIO_BODY_SLIDE_SAME)).round()
+                                as i32,
+                        }
+                    } else {
+                        RadioFrame {
+                            label_opacity: opacity,
+                            body_opacity: opacity,
+                            label_dy: ((1.0 - eased) * f64::from(RADIO_LABEL_RISE)).round() as i32,
+                            body_dx: -((1.0 - eased) * f64::from(RADIO_BODY_SLIDE_CROSS)).round()
+                                as i32,
+                        }
+                    };
+                }
             }
         }
         // A message that had to be split shares its reading time across its
         // pages, so a long line is not rushed by a fixed interval. The split is
         // matched by audio id, so a new line cannot inherit an old line's pages.
-        let pages: Vec<_> = broadcasts
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let id = &entry.broadcast.caption.audio_id;
-                let parts = self
-                    .broadcast_parts
-                    .get(index)
-                    .filter(|(known, _)| known == id)
-                    .map_or(1, |(_, parts)| (*parts).max(1));
-                let reading = crate::police_feed::reading_seconds(&entry.broadcast.caption);
-                let page_ms = crate::police_feed::page_seconds(reading, parts) * 1000.0;
-                let elapsed = now.saturating_duration_since(entry.arrived_at).as_millis() as f64;
-                (elapsed / page_ms) as usize
-            })
-            .collect();
+        let pages = self.broadcast_page_indices(&shown_entries, now);
         let mut paginated = self.broadcast_paginated;
         let advance = paginated && pages != self.broadcast_pages;
         let mut drawn_heights = Vec::new();
         let mut drawn_parts = Vec::new();
+        let rows = &shown_entries;
         self.render_content(
             panel.filter(|_| !broadcasts.is_empty()),
             font_family,
-            changed || modified || was_animating || self.broadcast_slide.is_some() || advance,
+            changed
+                || modified
+                || was_animating
+                || self.broadcast_slide.is_some()
+                || self.panel_motion.is_some()
+                || self.radio_switch.is_some()
+                || advance,
             // 面板高度是布局给的定额，能显示几行由它说了算——于是「设置 6 条」
             // 常常只画得出 4 条。这里按内容量体，窗口跟着行数长高（行数调用侧
             // 已按设置截断）。
+            |surface, style| broadcast_panel_height(surface, style, rows, display),
             |surface, style| {
-                let rows: Vec<&Caption> = broadcasts
-                    .iter()
-                    .map(|entry| &entry.broadcast.caption)
-                    .collect();
-                style.bounds[3].max(broadcast_stack_height(surface, style, &rows, display))
-            },
-            |surface, style| {
-                let lines = broadcasts
-                    .iter()
-                    .zip(pages.iter().copied())
-                    .map(|(entry, page)| {
-                        let age = now.saturating_duration_since(entry.arrived_at).as_secs();
-                        (
-                            &entry.broadcast.caption,
-                            page,
-                            age.min(u32::MAX as u64) as u32,
-                        )
-                    });
-                let (paged, heights, parts) =
-                    draw_broadcasts(surface, style, lines, display, grow, leave_gap);
+                let (paged, heights, parts) = draw_broadcast_rows(
+                    surface, style, rows, &pages, now, display, leave_gap, frame,
+                );
                 paginated = paged;
                 drawn_heights = heights;
                 drawn_parts = parts;
@@ -499,9 +779,34 @@ impl CaptionWindow {
         }
         self.broadcast_pages = pages;
         self.broadcast_paginated = paginated && !broadcasts.is_empty() && panel.is_some();
+        self.last_shown = shown_entries;
         if changed {
             self.police_broadcasts = broadcasts;
         }
+    }
+
+    /// 切句退场时要锁住的上一帧内容；面板上还没有内容时返回 `None`。
+    fn leaving_rows(&self) -> Option<Vec<FeedEntry>> {
+        (!self.last_shown.is_empty()).then(|| self.last_shown.clone())
+    }
+
+    /// 每条警频当前该显示第几页（按自己的阅读时长与音频 id 对应的切页数）。
+    fn broadcast_page_indices(&self, rows: &[FeedEntry], now: Instant) -> Vec<usize> {
+        rows.iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let id = &entry.broadcast.caption.audio_id;
+                let parts = self
+                    .broadcast_parts
+                    .get(index)
+                    .filter(|(known, _)| known == id)
+                    .map_or(1, |(_, parts)| (*parts).max(1));
+                let reading = crate::police_feed::reading_seconds(&entry.broadcast.caption);
+                let page_ms = crate::police_feed::page_seconds(reading, parts) * 1000.0;
+                let elapsed = now.saturating_duration_since(entry.arrived_at).as_millis() as f64;
+                (elapsed / page_ms) as usize
+            })
+            .collect()
     }
 
     fn card(
@@ -1113,6 +1418,13 @@ impl Window {
                         .take(usize::from(settings.subtitle_styles.recent_police_lines()))
                         .cloned()
                         .collect();
+                    // 面板贴屏幕哪一边：在视口右半边就贴右边缘向左展开。
+                    let anchor_right = match (panel, active_bounds) {
+                        (Some(panel), Some([x, _, width, _])) => {
+                            panel.bounds[0] + panel.bounds[2] / 2 >= x + width / 2
+                        }
+                        _ => true,
+                    };
                     window.broadcasts(
                         broadcasts,
                         panel,
@@ -1120,6 +1432,7 @@ impl Window {
                         displays[index],
                         modified,
                         allow_motion,
+                        anchor_right,
                         now,
                     );
                 } else {
@@ -1580,13 +1893,49 @@ fn broadcast_stack_height(
     lines + gap * (rows.len() as i32 - 1).max(0) + top + gap
 }
 
+fn broadcast_panel_height(
+    surface: &mut Surface,
+    style: HudPanel,
+    rows: &[FeedEntry],
+    display: Display,
+) -> i32 {
+    let captions: Vec<&Caption> = rows.iter().map(|entry| &entry.broadcast.caption).collect();
+    style.bounds[3].max(broadcast_stack_height(surface, style, &captions, display))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_broadcast_rows(
+    surface: &mut Surface,
+    style: HudPanel,
+    rows: &[FeedEntry],
+    pages: &[usize],
+    now: Instant,
+    display: Display,
+    leave: Option<(usize, i32)>,
+    newest: RadioFrame,
+) -> (bool, Vec<i32>, Vec<(String, usize)>) {
+    let lines = rows.iter().zip(pages.iter().copied()).map(|(entry, page)| {
+        let age = now.saturating_duration_since(entry.arrived_at).as_secs();
+        (
+            &entry.broadcast.caption,
+            page,
+            age.min(u32::MAX as u64) as u32,
+        )
+    });
+    draw_broadcasts(surface, style, lines, display, leave, newest)
+}
+
+fn same_radio_identity(left: &Caption, right: &Caption) -> bool {
+    police_label(&left.cue.speaker).0 == police_label(&right.cue.speaker).0
+}
+
 fn draw_broadcasts<'a>(
     surface: &mut Surface,
     style: HudPanel,
     broadcasts: impl IntoIterator<Item = (&'a Caption, usize, u32)>,
     display: Display,
-    grow: f64,
     leave: Option<(usize, i32)>,
+    newest: RadioFrame,
 ) -> (bool, Vec<i32>, Vec<(String, usize)>) {
     let height = surface.size()[1];
     let gap = (style.font_size / 3).max(4).min((height / 8).max(1));
@@ -1619,34 +1968,28 @@ fn draw_broadcasts<'a>(
     } else {
         count
     };
-    // The newest line grows up from the bottom edge. Older lines sit on top of
-    // whatever height it has reached, so they only move as it opens.
+    // 最新一行贴底；旧行在它上方，随被移走行留下的空隙收拢。
     let mut bottom = bottom_edge;
     for (index, (row, opacity)) in rows.iter().take(count).enumerate() {
         if leave.is_some_and(|(slot, _)| slot == index) {
             bottom -= leave.map(|(_, gap_left)| gap_left).unwrap_or(0);
         }
         let full = row.height();
-        let visible = if index == 0 {
-            (f64::from(full) * grow.clamp(0.0, 1.0)).round() as i32
-        } else {
-            full
-        };
-        if visible <= 0 {
+        if full <= 0 {
             continue;
         }
-        let top = bottom - visible;
+        let top = bottom - full;
         let clip_top = top.max(top_edge);
         let clip_bottom = bottom.min(height);
-        surface.with_vertical_text_clip([clip_top, clip_bottom], |surface| {
-            row.paint(surface, top, bottom, style, *opacity);
-        });
-        let spacing = if index == 0 {
-            (f64::from(gap) * grow.clamp(0.0, 1.0)).round() as i32
+        let frame = if index == 0 {
+            newest
         } else {
-            gap
+            RadioFrame::full()
         };
-        bottom = top - spacing;
+        surface.with_vertical_text_clip([clip_top, clip_bottom], |surface| {
+            row.paint(surface, top, bottom, style, *opacity, frame);
+        });
+        bottom = top - gap;
     }
     (paginated, heights, part_counts)
 }
@@ -1833,23 +2176,48 @@ impl BroadcastRow {
     }
 
     fn draw(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel, latest: bool) {
-        self.paint(surface, top, bottom, style, if latest { 255 } else { 205 });
+        self.paint(
+            surface,
+            top,
+            bottom,
+            style,
+            if latest { 255 } else { 205 },
+            RadioFrame::full(),
+        );
     }
 
-    fn paint(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel, opacity: u8) {
+    fn paint(
+        &self,
+        surface: &mut Surface,
+        top: i32,
+        bottom: i32,
+        style: HudPanel,
+        opacity: u8,
+        frame: RadioFrame,
+    ) {
         let [font, prefix_size, original_size] = self.sizes;
         let edge = self.edge;
-        let right = surface.size()[0] - edge;
-        let prefix = style.paint.prefix.bgra(self.accent, opacity);
+        let width = surface.size()[0];
+        let right = width - edge;
+        let scale = |value: u8, factor: u8| ((u32::from(value) * u32::from(factor)) / 255) as u8;
+        let label_opacity = scale(opacity, frame.label_opacity);
+        let body_opacity = scale(opacity, frame.body_opacity);
+        let prefix = style.paint.prefix.bgra(self.accent, label_opacity);
         let body = style.paint.body;
-        let ink = body.bgra(WHITE, opacity);
+        let ink = body.bgra(WHITE, body_opacity);
         let body_top = (top + self.label_height).min(bottom);
         let split = (body_top + self.main_height).min(bottom);
+        // 切句动效只挪绘制矩形：标签上下浮、正文左右滑，排版宽度保持不变。
+        let shift = |bounds: [i32; 4], dx: i32, dy: i32| -> [i32; 4] {
+            let left = (bounds[0] + dx).clamp(0, width);
+            let right = (bounds[2] + dx).clamp(left, width);
+            [left, bounds[1] + dy, right, bounds[3] + dy]
+        };
         if let Some(first) = &self.first {
             let [label, line, rest] = first.left_bounds([edge, top, right, split]);
             surface.text(
                 &self.label,
-                label,
+                shift(label, 0, frame.label_dy),
                 prefix_size,
                 true,
                 LEFT | SINGLE | MIDDLE,
@@ -1857,7 +2225,7 @@ impl BroadcastRow {
             );
             surface.text(
                 &self.primary[..first.first_end],
-                line,
+                shift(line, frame.body_dx, 0),
                 font,
                 false,
                 LEFT | SINGLE | MIDDLE,
@@ -1865,7 +2233,7 @@ impl BroadcastRow {
             );
             surface.text(
                 &self.primary[first.rest_start..],
-                rest,
+                shift(rest, frame.body_dx, 0),
                 font,
                 false,
                 LEFT | WRAP,
@@ -1874,7 +2242,7 @@ impl BroadcastRow {
         } else {
             surface.text(
                 &self.label,
-                [edge, top, right, body_top],
+                shift([edge, top, right, body_top], 0, frame.label_dy),
                 prefix_size,
                 true,
                 LEFT | WRAP,
@@ -1882,7 +2250,7 @@ impl BroadcastRow {
             );
             surface.text(
                 &self.primary,
-                [edge, body_top, right, split],
+                shift([edge, body_top, right, split], frame.body_dx, 0),
                 font,
                 false,
                 LEFT | WRAP,
@@ -1892,11 +2260,11 @@ impl BroadcastRow {
         surface.with_original(|surface| {
             surface.text(
                 &self.original,
-                [edge, split, right, bottom],
+                shift([edge, split, right, bottom], frame.body_dx, 0),
                 original_size,
                 false,
                 LEFT | WRAP,
-                body.bgra(ORIGINAL, opacity.min(215)),
+                body.bgra(ORIGINAL, body_opacity.min(215)),
             );
         });
     }
@@ -4091,8 +4459,8 @@ fn draw_sample(
                     panel,
                     broadcasts.iter().map(|caption| (caption, 0, 0)),
                     display,
-                    1.0,
                     None,
+                    RadioFrame::full(),
                 );
             } else {
                 draw_caption(surface, panel, &first, display, module);

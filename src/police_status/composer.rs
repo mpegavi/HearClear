@@ -555,6 +555,8 @@ pub(crate) struct Heading {
     pub headline_at: Option<f64>,
     /// 标题状态自己下一次新鲜/历史边界变化的音频时刻。
     pub next_change_at: Option<f64>,
+    /// 只是兜底的中性标题（「警情动态」）：卡上又没有正文块时整张卡不该显示。
+    pub neutral: bool,
 }
 
 /// 时间列：桶好的文字 + 它指向的时刻。
@@ -2326,6 +2328,7 @@ pub(crate) fn heading(
         last_report_at,
         headline_at: last_report_at,
         next_change_at: None,
+        neutral: false,
     };
     let timed = |text: String, tone: Tone, at: f64, next_change_at: Option<f64>| Heading {
         text,
@@ -2333,6 +2336,7 @@ pub(crate) fn heading(
         last_report_at,
         headline_at: Some(at),
         next_change_at,
+        neutral: false,
     };
     let titled = |text: String, tone: Tone, at: f64| timed(text, tone, at, None);
     let earliest = |left: Option<f64>, right: Option<f64>| match (left, right) {
@@ -2491,7 +2495,9 @@ pub(crate) fn heading(
     if let Some(suspected) = context.suspected.as_ref() {
         return stale("疑似发现目标".to_owned(), Tone::Uncertain, suspected);
     }
-    heading("警情动态".to_owned(), Tone::Primary)
+    let mut neutral = heading("警情动态".to_owned(), Tone::Primary);
+    neutral.neutral = true;
+    neutral
 }
 
 #[cfg(test)]
@@ -2560,6 +2566,7 @@ mod tests {
             last_report_at,
             headline_at,
             next_change_at: None,
+            neutral: false,
         }
     }
 

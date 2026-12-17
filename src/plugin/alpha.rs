@@ -152,6 +152,27 @@ impl Surface {
         self.canvas.pixels_mut().fill([0; 4]);
     }
 
+    /// 只保留矩形内的像素，其余清零（面板展开/收起时裁出可见区域）。
+    ///
+    /// 画完之后、`present` 之前调用；像素是预乘 BGRA，清零即全透明。
+    pub fn clip_to(&mut self, [left, top, right, bottom]: [i32; 4]) {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let left = left.clamp(0, self.width) as usize;
+        let right = right.clamp(left as i32, self.width) as usize;
+        let top = top.clamp(0, self.height) as usize;
+        let bottom = bottom.clamp(top as i32, self.height) as usize;
+        let pixels = self.canvas.pixels_mut();
+        for y in 0..height {
+            let row = &mut pixels[y * width..(y + 1) * width];
+            if y < top || y >= bottom {
+                row.fill([0; 4]);
+            } else {
+                row[..left].fill([0; 4]);
+                row[right..].fill([0; 4]);
+            }
+        }
+    }
+
     pub fn font_family(&self) -> &str {
         &self.font_family
     }

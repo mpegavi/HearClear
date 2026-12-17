@@ -3137,6 +3137,7 @@ impl Intelligence {
                 last_report_at: Some(time),
                 headline_at: Some(time),
                 next_change_at: None,
+                neutral: false,
             };
             let mut card = composer::compose(&[], &heading, &self.incident_epoch(), now);
             card.fact_revision = self.fact_revision();
@@ -3151,6 +3152,11 @@ impl Intelligence {
         let context = self.status_context(now);
         let heading = composer::heading(&context, traits, self.updated);
         let mut card = composer::compose(&views, &heading, &self.incident_epoch(), now);
+        // 空标题卡兜底：没有任何阶段/目视信号，只有兜底标题「警情动态」，
+        // 正文又全被生命周期或渲染规则挡掉时，不显示一张只有四个字的卡。
+        if heading.neutral && card.blocks.is_empty() {
+            return None;
+        }
         card.fact_revision = self.fact_revision();
         self.trace_card_projection(&views, &card, now);
         self.trace_display_card(&card, &heading, now);
@@ -14242,7 +14248,7 @@ mod projection_tests {
     use super::*;
     use serde_json::json;
 
-    fn report_of(effects: serde_json::Value, now: f64) -> Vec<display_model::Projection> {
+    fn status_with(effects: serde_json::Value) -> Status {
         let mut status = Status::default();
         let mut report = Report::from_document(&json!({
             "category": "dispatch_central",
@@ -14257,6 +14263,11 @@ mod projection_tests {
         .unwrap();
         report.asset_id = "projection".to_owned();
         status.apply(report, 100.0, 100.0);
+        status
+    }
+
+    fn report_of(effects: serde_json::Value, now: f64) -> Vec<display_model::Projection> {
+        let status = status_with(effects);
         let card = status.display_card(now).expect("display card");
         let views = status.facts.fact_views(now);
         status.facts.projection_report(&views, &card, now)
@@ -14328,5 +14339,42 @@ mod projection_tests {
         assert_eq!(request.decision, "filtered");
         assert_eq!(request.reason, "expired");
         assert_eq!(request.freshness, "hidden");
+    }
+
+    #[test]
+    fn a_neutral_heading_without_rows_does_not_show_a_card() {
+        // 只有车辆范围的目视：它既不是人物目视（不进标题），也不属于任何
+        // 正文块。标题只剩兜底的「警情动态」，正文为空——整张卡都不该出。
+        let status = status_with(json!([
+            {"target":"visual","values":{"state":"visual","subjectScope":"vehicle"}}
+        ]));
+        assert!(
+            status.display_card(105.0).is_none(),
+            "a fallback heading with no body must not render"
+        );
+    }
+
+    #[test]
+    fn a_neutral_heading_with_rows_still_shows() {
+        // 同样的兜底标题，但正文有警力行：卡要照常显示。
+        let status = status_with(json!([
+            {"target":"deployment","values":{"unit":"特警","stage":"requested"}}
+        ]));
+        let card = status.display_card(105.0).expect("display card");
+        let heading: String = card
+            .heading
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(heading, "警情动态");
+        let rows: String = card
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter())
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.text.as_str())
+            .collect();
+        assert!(rows.contains("特警"), "{rows}");
     }
 }

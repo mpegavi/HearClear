@@ -42,6 +42,8 @@ mod wanted;
 pub mod database_version;
 pub mod hotkey;
 pub mod hud_layout;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod hud_motion;
 pub mod radio;
 pub mod release_catalog;
 pub mod release_feed;
