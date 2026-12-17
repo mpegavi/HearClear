@@ -3427,6 +3427,7 @@ impl Radio {
             last_focus_end: None,
             focus_buffer: Vec::new(),
             query_buffers: Vec::new(),
+            raw_hits: Vec::new(),
         };
         stream.apply_rate(rate);
         Ok(stream)
@@ -14626,7 +14627,7 @@ struct SessionHit {
 /// combine votes in the rolling session either.
 fn elect_session_variant_hits(
     library: &crate::library::Library,
-    hits: Vec<SessionHit>,
+    hits: &[SessionHit],
 ) -> Vec<SessionHit> {
     // Each view runs its own StreamSession, so the same recording can arrive
     // from several views. Votes are never summed across views or variants, and
@@ -14634,7 +14635,7 @@ fn elect_session_variant_hits(
     // per (canonical source group, view), never dropping one view's evidence
     // because another view observed the same recording.
     let mut chosen: HashMap<(i64, ViewId), Vec<SessionHit>> = HashMap::new();
-    for hit in hits {
+    for &hit in hits {
         let group = if library.has_variant_representatives() {
             library.canonical_track(hit.track)
         } else {
@@ -14867,6 +14868,8 @@ pub struct Stream {
     focus_buffer: Vec<f32>,
     /// Reused per-view buffers for ordinary analysis windows.
     query_buffers: Vec<Vec<f32>>,
+    /// Reused per-view session nominations for one push.
+    raw_hits: Vec<SessionHit>,
 }
 
 /// A focused mission tick may follow the last ordinary window and previous
@@ -14955,6 +14958,7 @@ impl Stream {
         for buffer in &mut self.query_buffers {
             buffer.clear();
         }
+        self.raw_hits.clear();
         self.streams.clear();
         self.session_hits.clear();
         self.push_started = None;
@@ -15133,7 +15137,7 @@ impl Stream {
                 };
                 let hop =
                     crate::stream_extract::HOP as f64 / f64::from(crate::stream_extract::RATE);
-                let mut raw_hits: Vec<SessionHit> = Vec::new();
+                self.raw_hits.clear();
                 let shared_front = if matches!(channel, Channel::Music | Channel::Radio) {
                     self.front.clone()
                 } else {
@@ -15186,19 +15190,20 @@ impl Stream {
                         lag
                     };
                     let frame = stream.session.frame();
-                    raw_hits.extend(stream.session.query(floor, limit).into_iter().map(|rank| {
-                        SessionHit {
-                            view: stream.view,
-                            votes: rank.distinct_hashes as usize,
-                            track: i64::from(rank.track),
-                            position: (rank.offset_frames + frame) as f64 * hop + lag,
-                            latest_end: rank.latest_end,
-                            fresh_ends: rank.fresh_ends as usize,
-                            age: ((frame - rank.latest_end).max(0) as f64 * hop + lag).max(0.0),
-                            support_span: (rank.last_anchor - rank.first_anchor).max(0) as f64
-                                * hop,
-                        }
-                    }));
+                    self.raw_hits
+                        .extend(stream.session.query(floor, limit).into_iter().map(|rank| {
+                            SessionHit {
+                                view: stream.view,
+                                votes: rank.distinct_hashes as usize,
+                                track: i64::from(rank.track),
+                                position: (rank.offset_frames + frame) as f64 * hop + lag,
+                                latest_end: rank.latest_end,
+                                fresh_ends: rank.fresh_ends as usize,
+                                age: ((frame - rank.latest_end).max(0) as f64 * hop + lag).max(0.0),
+                                support_span: (rank.last_anchor - rank.first_anchor).max(0) as f64
+                                    * hop,
+                            }
+                        }));
                 }
                 if generation_changed {
                     if let Some(front) = &shared_front {
@@ -15210,7 +15215,7 @@ impl Stream {
                 }
                 // Vote election is per canonical source group and per view
                 // evidence, never a cross-view sum.
-                let hits = elect_session_variant_hits(&self.radio.library, raw_hits);
+                let hits = elect_session_variant_hits(&self.radio.library, &self.raw_hits);
                 self.session_hits = if channel == Channel::Police {
                     police_stream_eligible_grouped(
                         &hits,
@@ -21608,7 +21613,7 @@ mod j_delivery_tests {
         };
         let hits = elect_session_variant_hits(
             &radio.library,
-            vec![
+            &[
                 hit(ViewId::PRIMARY, 1, 9),
                 hit(ViewId::PRIMARY, 2, 8),
                 hit(ViewId::PRIMARY, 3, 7),

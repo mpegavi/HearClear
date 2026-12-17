@@ -39,11 +39,26 @@ struct Peak {
     power: f64,
 }
 
-#[derive(Clone, Debug)]
+impl Peak {
+    const SILENT: Self = Self {
+        frequency: 0,
+        power: 0.0,
+    };
+}
+
+/// One analysis frame keeps at most `PEAK_COUNT` selected peaks in a fixed
+/// array: the extractor emits a frame every hop, so a `Vec` per frame would
+/// allocate on the hot path.
+#[derive(Clone, Copy, Debug)]
 struct Frame {
     number: i64,
-    peaks: Vec<Peak>,
+    peaks: [Peak; PEAK_COUNT],
+    count: usize,
 }
+
+/// Local maxima are searched in bins `9..185`, so at most 176 candidates can
+/// be collected before sorting.
+const PEAK_CANDIDATES: usize = 185 - 9;
 
 #[derive(Clone, Copy)]
 struct Complex {
@@ -193,41 +208,46 @@ impl Extractor {
             power[bin] = values[bin].norm();
             largest = largest.max(power[bin]);
         }
-        let mut choices: Vec<Peak> = Vec::new();
+        let mut choices = [Peak::SILENT; PEAK_CANDIDATES];
+        let mut choice_count = 0usize;
         if largest > 1e-14 {
             for bin in 9..185 {
                 if power[bin] >= power[bin - 1]
                     && power[bin] > power[bin + 1]
                     && power[bin] >= largest * 0.015
                 {
-                    choices.push(Peak {
+                    choices[choice_count] = Peak {
                         frequency: bin as u16,
                         power: power[bin],
-                    });
+                    };
+                    choice_count += 1;
                 }
             }
         }
-        choices.sort_by(|a, b| {
+        choices[..choice_count].sort_by(|a, b| {
             b.power
                 .partial_cmp(&a.power)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.frequency.cmp(&b.frequency))
         });
-        let mut peaks: Vec<Peak> = Vec::new();
-        for peak in choices {
-            let close = peaks
+        let mut peaks = [Peak::SILENT; PEAK_COUNT];
+        let mut peak_count = 0usize;
+        for peak in &choices[..choice_count] {
+            let close = peaks[..peak_count]
                 .iter()
                 .any(|held| (i32::from(peak.frequency) - i32::from(held.frequency)).abs() < 4);
             if !close {
-                peaks.push(peak);
+                peaks[peak_count] = *peak;
+                peak_count += 1;
             }
-            if peaks.len() == PEAK_COUNT {
+            if peak_count == PEAK_COUNT {
                 break;
             }
         }
         Frame {
             number: self.next / HOP as i64,
             peaks,
+            count: peak_count,
         }
     }
 
@@ -237,15 +257,13 @@ impl Extractor {
                 continue;
             }
             let start = self.frames.len() - high - 1;
-            let first = self.frames[start].clone();
-            let mut best = Peak {
-                frequency: 0,
-                power: 0.0,
-            };
+            let first = self.frames[start];
+            let mut best = Peak::SILENT;
             let mut target: i64 = -1;
             for delta in low..=high {
-                for peak in &self.frames[start + delta].peaks {
-                    let time = self.frames[start + delta].number;
+                let frame = &self.frames[start + delta];
+                for peak in &frame.peaks[..frame.count] {
+                    let time = frame.number;
                     let better = peak.power > best.power
                         || (peak.power == best.power
                             && target >= 0
@@ -259,7 +277,7 @@ impl Extractor {
             if target < 0 {
                 continue;
             }
-            for peak in &first.peaks {
+            for peak in &first.peaks[..first.count] {
                 let hash = (u32::from(peak.frequency) << 16)
                     | (u32::from(best.frequency) << 8)
                     | u32::try_from(target - first.number).unwrap_or(0);
@@ -326,6 +344,24 @@ mod tests {
             "锚点首次出现必须递增"
         );
         assert!(extractor.seen() as usize >= samples.len(), "样本全部吃过");
+    }
+
+    #[test]
+    fn one_frame_never_exceeds_the_fixed_peak_slots() {
+        let samples = tones(
+            RATE,
+            0.4,
+            &[300.0, 700.0, 1100.0, 1500.0, 2000.0, 2600.0, 3200.0, 3800.0],
+        );
+        let mut extractor = Extractor::new();
+        extractor.push(&samples, |_| {});
+        assert!(!extractor.frames.is_empty(), "稳定音调应产生分析帧");
+        for frame in &extractor.frames {
+            assert!(frame.count <= PEAK_COUNT);
+            assert!(frame.peaks[..frame.count]
+                .iter()
+                .all(|peak| peak.frequency >= 9 && peak.frequency < 185));
+        }
     }
 
     #[test]

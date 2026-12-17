@@ -33,6 +33,8 @@ pub struct StreamSession {
     frame: i64,
     /// 上一次 `query` 报告给调用方的「最新证据帧」，用于 `evidence_serial` 去重。
     reported: i64,
+    /// 复用同一次 `push` / `push_prints` 里的 postings 查询结果，避免每条指纹分配。
+    rows: Vec<(i64, i64)>,
 }
 
 impl StreamSession {
@@ -46,6 +48,7 @@ impl StreamSession {
             votes: crate::rolling_votes::RollingVotes::new(window.max(1), fresh.max(1), budget),
             frame: 0,
             reported: -1,
+            rows: Vec::new(),
         }
     }
 
@@ -54,6 +57,7 @@ impl StreamSession {
         self.votes.reset();
         self.frame = 0;
         self.reported = -1;
+        self.rows.clear();
     }
 
     /// 当前已消费的帧号——查询位置就是这个值，与上游「位置钉在输入末端」一致。
@@ -63,9 +67,21 @@ impl StreamSession {
 
     /// 喂新样本：每条新定稿的指纹立刻进投票器（只查这一条哈希的 postings）。
     pub fn push<L: Lookup>(&mut self, samples: &[f32], library: &mut L) {
-        let mut stamps: Vec<Fingerprint> = Vec::new();
-        self.extractor.push(samples, |print| stamps.push(print));
-        self.push_prints(&stamps, self.extractor.seen(), library);
+        let Self {
+            extractor,
+            votes,
+            rows,
+            ..
+        } = self;
+        extractor.push(samples, |print| {
+            library.lookup(print.hash, rows);
+            for &(track, reference) in rows.iter() {
+                let track = u32::try_from(track).unwrap_or(u32::MAX);
+                votes.add(track, reference, print.anchor, print.end, print.hash);
+            }
+        });
+        self.frame = self.extractor.seen() / HOP as i64;
+        self.votes.advance(self.frame);
     }
 
     /// Apply fingerprints computed by a shared broadcast front (J09). The
@@ -73,13 +89,13 @@ impl StreamSession {
     /// only the resampling + FFT extraction was shared with the other
     /// broadcast channel. `seen` is the shared extractor's sample position.
     pub fn push_prints<L: Lookup>(&mut self, prints: &[Fingerprint], seen: i64, library: &mut L) {
-        let mut rows: Vec<(i64, i64)> = Vec::new();
+        let Self { votes, rows, .. } = self;
         for &print in prints {
             let (anchor, end) = (print.anchor, print.end);
-            library.lookup(print.hash, &mut rows);
-            for &(track, reference) in &rows {
+            library.lookup(print.hash, rows);
+            for &(track, reference) in rows.iter() {
                 let track = u32::try_from(track).unwrap_or(u32::MAX);
-                self.votes.add(track, reference, anchor, end, print.hash);
+                votes.add(track, reference, anchor, end, print.hash);
             }
         }
         self.frame = seen / HOP as i64;
@@ -181,6 +197,37 @@ mod tests {
         // 假索引里的哈希是 1000..1040，真实音频算出来的哈希对不上，所以这里只验证
         // 「不 panic 且帧号推进」；命中路径由上面的合成用例覆盖。
         assert!(session.query(4, 3).is_empty());
+    }
+
+    /// 直接喂样本的 `push` 与复用共享前端指纹的 `push_prints` 必须投票一致。
+    #[test]
+    fn direct_push_and_shared_prints_vote_the_same() {
+        struct Modulo;
+        impl Lookup for Modulo {
+            fn lookup(&mut self, hash: u32, output: &mut Vec<(i64, i64)>) {
+                output.clear();
+                output.push((0, i64::from(hash % 40)));
+            }
+        }
+        let rate = crate::stream_extract::RATE;
+        let samples: Vec<f32> = (0..rate)
+            .map(|index| {
+                let time = index as f64 / f64::from(rate);
+                ((2.0 * std::f64::consts::PI * 700.0 * time).sin() * 0.5) as f32
+            })
+            .collect();
+
+        let mut direct = StreamSession::new(2.35, 0.6, 1_000_000);
+        direct.push(&samples, &mut Modulo);
+
+        let mut extractor = Extractor::new();
+        let mut prints = Vec::new();
+        extractor.push(&samples, |print| prints.push(print));
+        let mut shared = StreamSession::new(2.35, 0.6, 1_000_000);
+        shared.push_prints(&prints, extractor.seen(), &mut Modulo);
+
+        assert_eq!(direct.frame(), shared.frame());
+        assert_eq!(direct.query(4, 3), shared.query(4, 3));
     }
 
     /// 同一份证据被判两次时，第二次不该再上屏。
