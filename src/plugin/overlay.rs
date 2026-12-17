@@ -11,6 +11,7 @@ use crate::{
         display_model::{
             self, BlockKind, DisplayCard, DisplayPerson, DisplaySpan, DisplayTime, Tone,
         },
+        lifecycle::AGE_COLUMN_EM,
         render_policy::{self, RedrawReasons, RenderOutcome},
     },
     radio::{Caption, Channel},
@@ -2994,7 +2995,10 @@ impl CardLayout {
             });
         let age_column = move |minimum: i32| {
             if timed {
-                minimum.max(age_size * 5).min((content_width / 3).max(1))
+                // 预留宽度用契约常量（覆盖所有可能出现的桶文字），不随当前文字
+                // 变——按当前文字预留会让每次跳桶都把整行宽度抖一下。
+                let reserved = (f64::from(age_size) * AGE_COLUMN_EM).round() as i32;
+                minimum.max(reserved).min((content_width / 3).max(1))
             } else {
                 0
             }

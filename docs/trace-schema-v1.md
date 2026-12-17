@@ -76,6 +76,7 @@
 | L14 | `police.heading` | Normal（去重） | `police_status.rs` | `incident_id`、`display_epoch`、`title`、`tone`、`headline_at`、`last_effective_report_at`、`heading_time`、`heading_reference_at`、`audio_time` |
 | L15 | `police.incident` | Normal（去重） | `police_status.rs` | `action`（`open`/`end`/`reset`/`ignored_after_end`）、`reason`、`incident_id`、`display_epoch`、`onset`、`trigger_report_id`、`facts_cleared`、`retained_terminal`、`audio_time` |
 | L16 | `card.model` | Normal（去重） | `police_status.rs` | `incident_id`、`display_epoch`、`built_at`、`heading`、`heading_time`、`line_ids`、`lines`、`semantic_signature`、`visible_signature`、`temporal_signature`、`layout_signature`、`next_change_at`、`audio_time` |
+| L17 | `card.projection` | Normal（去重） | `police_status.rs` | `display_epoch`、`fact_id`、`kind`（显示类别）、`decision`（`projected`/`heading`/`filtered`）、`reason`（`projected`/`heading`/`expired`/`no_payload`/`empty_text`/`not_rendered`/`unknown_kind`）、`freshness`、`observed_at`、`text`、`audio_time`；每条事实一行，结论变了才再写 |
 | L18 | `card.layout` | Debug | `plugin/overlay.rs` | `built_at`、`viewport`、`layout_height`、`bottom`、`limit`、`logical_rows`、`selected_ids`、`folded_ids`、`folded_count`（Debug 模式下每次布局输出） |
 | L19 | `card.render` | Normal（去重）/Debug | `plugin/overlay.rs` | `outcome`（`Presented`/`Hidden`/`Skipped`/`Failed` 等）、`present_seq`、`built_at`、`actual_visible_ids`、`presented_height`、`target_height`、`folded_pages`、`dirty` |
 | L21 | `perf.window` | Normal | `plugin/mod.rs` | `channel`、`audio_time`、`detail_bytes`、`detail_event`（完整统计文本只在同一 `audio_time` 的 `capture.health.detail` 输出一次） |
@@ -90,7 +91,6 @@
 - L04 `search.task`、L05 `search.candidate`、L06 `sequence.hypothesis`、L07 `verify.result`
   （搜索/序列/验证内部尚无埋点）。
 - L10 `caption.present`（字幕呈现事件）。
-- L17 `card.projection`（事实到投影行的逐项过滤/原因）。
 - L20 `card.animation`（动画/幽灵行细节）。
 
 `police.report` 的 `alias_count`/`fact_count` 为计数，未附完整别名列表与原始 Metadata

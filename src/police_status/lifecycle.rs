@@ -616,6 +616,30 @@ pub fn view(
     }
 }
 
+/// 时间列必须预留的宽度（以正文字号的 em 计）。
+///
+/// 时间列的文字是「刚刚」「N秒前」「N分M秒前」「N分钟前」「N小时前」这类桶
+/// 文字，宽度随桶变化。渲染端按**常量**预留这一列（不随当前文字变），否则
+/// 每次跳桶都会让整行宽度抖一下。这个常量必须覆盖所有可能出现的桶文字里最宽
+/// 的那一个：`age_text_em` 估算最宽约 4.65 em（「1分20秒前」），5 em 留一点余量。
+#[allow(dead_code)] // 只有 Windows 渲染端会调，测试里也用
+pub const AGE_COLUMN_EM: f64 = 5.0;
+
+/// 桶文字的宽度估算（em）：全角算 1.0，数字与拉丁字母算 0.55，空格算 0.3。
+///
+/// 这是给「预留宽度」用的估算，不是排版测量：预留只要保证不裁字，真实排版
+/// 仍由渲染端按字体测量。
+#[allow(dead_code)] // 只有 Windows 渲染端会调，测试里也用
+pub fn age_text_em(text: &str) -> f64 {
+    text.chars()
+        .map(|character| match character {
+            ' ' => 0.3,
+            character if (character as u32) < 0x80 => 0.55,
+            _ => 1.0,
+        })
+        .sum()
+}
+
 /// 方案 §07.3 的时间桶：0–4.999「刚刚」；5–29.999 每 5 秒向下取整；
 /// 30–59.999 每 10 秒；60–299.999 每 20 秒（`1分20秒前`）；300 秒以上按整分钟，
 /// 一小时以上按整小时。负数按 0 处理（调用方保证时间有效，未知则不调用）。
@@ -1023,6 +1047,29 @@ mod tests {
         assert_eq!(format_age(3_599.0), "59分钟前");
         assert_eq!(format_age(3_600.0), "1小时前");
         assert_eq!(format_age(-3.0), "刚刚");
+    }
+
+    #[test]
+    fn every_bucket_text_fits_the_reserved_time_column() {
+        // 时间列按常量预留宽度（不随当前文字变，否则每次跳桶都抖一下）。
+        // 这个常量必须覆盖所有可能出现的桶文字：留窄了，「1分20秒前」这类
+        // 最宽的文字会被裁掉。
+        let mut widest = (0.0_f64, String::new());
+        for step in 0..=4 * 60 * 60 * 2 {
+            let seconds = f64::from(step) / 2.0;
+            let text = format_age(seconds);
+            let width = age_text_em(&text);
+            if width > widest.0 {
+                widest = (width, text);
+            }
+        }
+        assert!(
+            widest.0 <= AGE_COLUMN_EM,
+            "the widest bucket text {:?} needs {:.2} em, more than the reserved {:.2}",
+            widest.1,
+            widest.0,
+            AGE_COLUMN_EM
+        );
     }
 
     #[test]

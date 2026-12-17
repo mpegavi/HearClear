@@ -714,7 +714,7 @@ fn try_line(
 /// 兜底只拼「上游确实说过」的字段，不做猜测：威胁没有 label/weapon 时宁可
 /// 返回空（那一行不出现），也不编一句「疑似持械」。
 #[allow(dead_code)]
-fn fact_text(view: &FactView) -> String {
+pub(super) fn fact_text(view: &FactView) -> String {
     // 威胁不看上游塞进 `label` 的中文：同一句「确认持械」既可能是警方确认，
     // 也可能是目击者转述，只有来源和确定度能区分（§7.4 / E07）。
     if view.kind == CardFieldKind::Threat {
@@ -1968,12 +1968,21 @@ fn support_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
 }
 
 /// 警力行的优先级：已到场最前，请求与预计最后。
+///
+/// 顺序对齐上游 `PoliceChannelOverlay.qml` 的 `supportPhase` 排序：已到场 →
+/// 在途/部署中 → 请求/已调派 → 仅通报 → 不可用/加油 → 撤离/返航 → 已撤离。
+/// 尾部这几档上游是分开排的（「空中单位加油中」该排在「特警已到场」后面，
+/// 但不该排在「已经撤了」前面），我们这里也分开。
 #[allow(dead_code)]
 fn support_priority(view: &FactView) -> u8 {
     match view.value("stage") {
         Some("on_scene" | "arrived" | "deployed" | "set") => 0,
         Some("en_route" | "responding" | "arriving" | "deploying") => 1,
         Some("requested" | "ordered" | "authorized" | "dispatched" | "expected") => 2,
+        Some("unavailable" | "refueling" | "out_of_fuel") => 4,
+        Some("returning" | "withdrawing" | "refueling_outbound") => 5,
+        Some("withdrawn") => 6,
+        // 「仅提到单位、没有行动阶段」和拿不准的阶段排在这里。
         _ => 3,
     }
 }
@@ -2490,7 +2499,7 @@ mod tests {
     use super::super::fact_view::{Certainty, CertaintyProfile, FactView};
     use super::super::lifecycle::Freshness;
     use super::super::{PhaseSignal, ReportSource, StatusContext};
-    use super::{compose, heading, with_historical_prefix, Heading};
+    use super::{compose, heading, support_priority, with_historical_prefix, Heading};
     use crate::police_status::display_model::Tone;
     use crate::police_status::CardFieldKind;
 
@@ -2552,6 +2561,30 @@ mod tests {
             headline_at,
             next_change_at: None,
         }
+    }
+
+    /// 上游把警力阶段排成：已到场 → 在途 → 请求 → 仅通报 → 不可用/加油 →
+    /// 撤离/返航 → 已撤离。尾部这几档分开排，「加油中」就不该排在「已撤离」
+    /// 前面。
+    #[test]
+    fn the_support_order_follows_the_upstream_stage_ranking() {
+        let priority = |stage: &str| {
+            support_priority(&fact_view(
+                "deployment",
+                CardFieldKind::Support,
+                &[("unit", "特警"), ("stage", stage)],
+                100.0,
+                &[],
+            ))
+        };
+        assert_eq!(priority("on_scene"), 0);
+        assert_eq!(priority("en_route"), 1);
+        assert_eq!(priority("requested"), 2);
+        assert_eq!(priority("reported"), 3);
+        assert_eq!(priority("unavailable"), 4);
+        assert_eq!(priority("refueling"), 4);
+        assert_eq!(priority("returning"), 5);
+        assert_eq!(priority("withdrawn"), 6);
     }
 
     #[test]

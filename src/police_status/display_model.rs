@@ -123,6 +123,29 @@ pub struct DisplayTime {
     pub bucket_text: String,
 }
 
+/// 一条事实在卡面上的投影结论（追踪用，L17 `card.projection`）。
+///
+/// 卡上现在有哪些行由 `card.model`（L16）给出；但「某条事实为什么没上卡」
+/// 只能逐条回答：每条事实要么进了标题、要么上了卡、要么被某一条规则挡掉
+/// （生命周期到期、没有可显示类别、没有可渲染内容、文字为空）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Projection {
+    /// 事实身份（`target/detail/subject`）。
+    pub fact_id: String,
+    /// 显示类别。
+    pub kind: &'static str,
+    /// `projected`（上了卡）/ `heading`（只进了标题）/ `filtered`（被挡掉）。
+    pub decision: &'static str,
+    /// `filtered` 时的原因。
+    pub reason: &'static str,
+    /// 生命周期档位。
+    pub freshness: &'static str,
+    /// 事实的观察时刻（音频时钟）。
+    pub observed_at: f64,
+    /// 上卡时的文字（被挡掉时为空）。
+    pub text: String,
+}
+
 /// 一个可单独上色的文字片段。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplaySpan {

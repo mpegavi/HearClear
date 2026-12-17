@@ -3152,8 +3152,137 @@ impl Intelligence {
         let heading = composer::heading(&context, traits, self.updated);
         let mut card = composer::compose(&views, &heading, &self.incident_epoch(), now);
         card.fact_revision = self.fact_revision();
+        self.trace_card_projection(&views, &card, now);
         self.trace_display_card(&card, &heading, now);
         Some(card)
+    }
+
+    /// 逐条事实的投影结论（L17）。
+    ///
+    /// 卡上现在有哪些行是 `card.model`（L16）给的；但「某条事实为什么没上卡」
+    /// 只能在这里回答：每条事实要么进了标题、要么上了卡、要么被某一条规则
+    /// 挡掉（生命周期到期、没有可显示类别、没有可渲染内容、文字为空）。
+    #[cfg(any(windows, test))]
+    fn projection_report(
+        &self,
+        views: &[fact_view::FactView],
+        card: &display_model::DisplayCard,
+        now: f64,
+    ) -> Vec<display_model::Projection> {
+        // 卡上真正出现过的事实：片段的 `fact_refs` 就是它们的身份。
+        let mut projected: BTreeSet<&str> = BTreeSet::new();
+        collect_span_refs(&card.heading.spans, &mut projected);
+        for block in &card.blocks {
+            for line in &block.lines {
+                collect_span_refs(&line.spans, &mut projected);
+            }
+            for person in &block.people {
+                for line in &person.lines {
+                    collect_span_refs(&line.spans, &mut projected);
+                }
+            }
+        }
+        let visible: BTreeMap<String, &fact_view::FactView> =
+            views.iter().map(|view| (view.fact_id(), view)).collect();
+        let mut report = Vec::new();
+        for (key, field) in &self.fields {
+            let fact_id = Status::fact_key_id(key);
+            let kind = display_kind(key);
+            let kind_name = kind.map(card_kind_name).unwrap_or("none");
+            let (decision, reason, freshness, text) = match visible.get(&fact_id) {
+                Some(view) => {
+                    let text = composer::fact_text(view);
+                    let freshness = view.freshness.name();
+                    if matches!(
+                        view.kind,
+                        CardFieldKind::Phase | CardFieldKind::Visual | CardFieldKind::Search
+                    ) {
+                        // 这些事实只驱动卡头，不占正文行。
+                        ("heading", "heading", freshness, text)
+                    } else if projected.contains(fact_id.as_str()) {
+                        ("projected", "projected", freshness, text)
+                    } else if text.trim().is_empty() {
+                        ("filtered", "empty_text", freshness, String::new())
+                    } else {
+                        // 有文字却没上卡：块级归并（同一句里的多个部署点）或
+                        // 高度裁剪把它折进了「还有 N 条」。
+                        ("filtered", "not_rendered", freshness, text)
+                    }
+                }
+                None => {
+                    let slice = component_slice(key, &field.values, field.observed_at, now);
+                    // 没上卡不等于已经过期：档位要按它自己的规则算，别一律写成
+                    // 「hidden」——否则日志里会把「没有可渲染内容」误读成过期。
+                    let freshness = match slice.as_ref() {
+                        Some(slice) => {
+                            lifecycle::view(&key.target, &key.detail, slice, field.observed_at, now)
+                                .state
+                                .name()
+                        }
+                        None => "hidden",
+                    };
+                    let reason = if kind.is_none() {
+                        "unknown_kind"
+                    } else if slice.is_none() {
+                        "expired"
+                    } else if keys::has_renderable_payload(
+                        &key.target,
+                        &key.detail,
+                        slice.as_ref().expect("checked above"),
+                    ) == Some(false)
+                    {
+                        "no_payload"
+                    } else {
+                        "empty_text"
+                    };
+                    ("filtered", reason, freshness, String::new())
+                }
+            };
+            report.push(display_model::Projection {
+                fact_id,
+                kind: kind_name,
+                decision,
+                reason,
+                freshness,
+                observed_at: field.observed_at,
+                text,
+            });
+        }
+        report
+    }
+
+    /// L17：把投影结论写进追踪（只在追踪开启时才算）。
+    #[cfg(any(windows, test))]
+    fn trace_card_projection(
+        &self,
+        views: &[fact_view::FactView],
+        card: &display_model::DisplayCard,
+        now: f64,
+    ) {
+        if !crate::trace::is_enabled() {
+            return;
+        }
+        for projection in self.projection_report(views, card, now) {
+            crate::trace::emit_once(
+                &format!(
+                    "card.projection:{}:{}",
+                    card.incident_epoch, projection.fact_id
+                ),
+                "card.projection",
+                serde_json::json!({
+                    "channel": "police",
+                    "display_epoch": card.incident_epoch,
+                    "fact_id": projection.fact_id,
+                    "kind": projection.kind,
+                    "decision": projection.decision,
+                    "reason": projection.reason,
+                    "freshness": projection.freshness,
+                    "observed_at": projection.observed_at,
+                    "text": projection.text,
+                    "audio_time": now,
+                }),
+            );
+        }
     }
 
     /// 输入事实的真实语义修订指纹：覆盖所有尚未被删除的事实（包括因自然
@@ -4903,6 +5032,36 @@ fn display_kind(key: &FieldKey) -> Option<CardFieldKind> {
         "deployment" => CardFieldKind::Support,
         _ => return None,
     })
+}
+
+/// 把片段引用的事实身份收进集合（片段的 `fact_refs` 就是事实身份）。
+#[cfg(any(windows, test))]
+fn collect_span_refs<'a>(spans: &'a [display_model::DisplaySpan], out: &mut BTreeSet<&'a str>) {
+    for span in spans {
+        for id in &span.fact_refs {
+            out.insert(id.as_str());
+        }
+    }
+}
+
+/// 显示类别的稳定名字（追踪里用英文小写，避免跟着界面文案变）。
+#[cfg(any(windows, test))]
+fn card_kind_name(kind: CardFieldKind) -> &'static str {
+    match kind {
+        CardFieldKind::Event => "event",
+        CardFieldKind::Location => "location",
+        CardFieldKind::Threat => "threat",
+        CardFieldKind::Mobility => "mobility",
+        CardFieldKind::Phase => "phase",
+        CardFieldKind::Visual => "visual",
+        CardFieldKind::Search => "search",
+        CardFieldKind::PoliceLocation => "police_location",
+        CardFieldKind::Support => "support",
+        CardFieldKind::Tracker => "tracker",
+        CardFieldKind::Suspects => "suspects",
+        CardFieldKind::Appearance => "appearance",
+        CardFieldKind::Clothing => "clothing",
+    }
 }
 
 /// 判断 tracker label 是否只是规范 state 的同义重复。
@@ -14071,5 +14230,103 @@ mod tests {
             stale.get("mobility/").map(|state| state.freshness),
             Some(lifecycle::Freshness::Stale)
         );
+    }
+}
+
+/// L17：逐条事实的投影结论——上了卡、只进了标题，还是被哪条规则挡掉了。
+///
+/// 显示问题最难查的地方是「某条事实为什么没上卡」：卡上现在有哪些行由
+/// `card.model` 给出，但被挡掉的事实和原因只有这里知道。
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn report_of(effects: serde_json::Value, now: f64) -> Vec<display_model::Projection> {
+        let mut status = Status::default();
+        let mut report = Report::from_document(&json!({
+            "category": "dispatch_central",
+            "ui_annotation": {
+                "review_status": "accepted",
+                "review_policy": "single_agent",
+                "reviewers": ["reviewer"],
+                "ui_relevance": "update",
+                "effects": effects
+            }
+        }))
+        .unwrap();
+        report.asset_id = "projection".to_owned();
+        status.apply(report, 100.0, 100.0);
+        let card = status.display_card(now).expect("display card");
+        let views = status.facts.fact_views(now);
+        status.facts.projection_report(&views, &card, now)
+    }
+
+    fn find<'a>(
+        report: &'a [display_model::Projection],
+        fact_id: &str,
+    ) -> &'a display_model::Projection {
+        report
+            .iter()
+            .find(|projection| projection.fact_id == fact_id)
+            .unwrap_or_else(|| {
+                let ids: Vec<&str> = report.iter().map(|p| p.fact_id.as_str()).collect();
+                panic!("{fact_id} missing from the projection report: {ids:?}")
+            })
+    }
+
+    #[test]
+    fn the_report_names_the_heading_the_rows_and_the_blocked_facts() {
+        let report = report_of(
+            json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"location","values":{"role":"observed","place":"北桥"}},
+                {"target":"mobility","values":{"mode":"car","model":"红色跑车"}},
+                {"target":"deployment","values":{"unit":"特警","stage":"requested"}},
+                {"target":"threat","values":{"certainty":"confirmed"}}
+            ]),
+            105.0,
+        );
+
+        // 追捕阶段只驱动标题，不占正文行。
+        let pursuit = find(&report, "wantedPhase/");
+        assert_eq!(pursuit.decision, "heading");
+        assert_eq!(pursuit.reason, "heading");
+        assert_eq!(pursuit.kind, "phase");
+
+        // 上卡的事实：结论是 projected，文字就是卡上那一句。
+        let place = find(&report, "location/known");
+        assert_eq!(place.decision, "projected");
+        assert!(place.text.contains("北桥"), "{place:?}");
+
+        let vehicle = find(&report, "mobility/");
+        assert_eq!(vehicle.decision, "projected");
+
+        // 威胁行也是普通事实：有内容就上卡。
+        let threat = find(&report, "threat/");
+        assert_eq!(threat.decision, "projected");
+        assert_eq!(threat.kind, "threat");
+
+        // 报告覆盖全部事实：一条不漏，事实多了也不会被悄悄丢掉。
+        assert_eq!(report.len(), 5, "{report:?}");
+    }
+
+    #[test]
+    fn an_expired_fact_is_reported_as_expired() {
+        // 「请求特警」按部署阶段表在 30 秒后收起：120 秒时它还在卡上，
+        // 140 秒时它已经不在了，报告要说清楚是被生命周期挡掉的。
+        let effects = json!([
+            {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+            {"target":"deployment","values":{"unit":"特警","stage":"requested"}}
+        ]);
+        let fresh = report_of(effects.clone(), 120.0);
+        let request = find(&fresh, "deployment/plan_bare/特警");
+        assert_eq!(request.decision, "projected", "{request:?}");
+
+        let aged = report_of(effects, 140.0);
+        let request = find(&aged, "deployment/plan_bare/特警");
+        assert_eq!(request.decision, "filtered");
+        assert_eq!(request.reason, "expired");
+        assert_eq!(request.freshness, "hidden");
     }
 }
