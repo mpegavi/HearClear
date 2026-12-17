@@ -517,3 +517,31 @@ NPC 3.5 万条），实机耗时 9~23 秒。这期间采集线程（WASAPI 进�
   published_at 2026-12-17T01:02:47Z，release id 485676455）资产大小与 sha256 与 API
   报告一致（31,747,283 字节，sha256
   `9091c5b32e820a3077d4abf6544fd260ff4af1282ec34f57e979da897d803671`）。
+
+### v2.36.3 发布记录
+
+- 分支：`main` 发布提交 `c9e2fbc04f96dc971111de2777999e32686265c6` 已同步至
+  `task/audio-v2-v4`；annotated tag `v2.36.3`（tag 对象
+  `dc5444f568b8bdcdd7499b1a7965e10481fae709`）指向
+  `c9e2fbc04f96dc971111de2777999e32686265c6`。本段发布记录提交不在 tag 内。
+- 内容：方向与载具配对的候选限定为 `travel_direction` 槽位。案发地等地点自带 `direction`
+  时不再被整行并进载具行（「事发地」从卡面消失）。
+- 本地验证：`cargo fmt --check`、`cargo check --locked --all-targets`、`cargo test --locked -- --test-threads=1`
+  （835 passed / 0 failed，10 个测试目标）。
+- Windows tag 发布构建：run `49955024668`
+  （https://github.com/mpegavi/HearClear/actions/runs/49955024668），success
+  （created_at 2026-12-17T01:56:48Z，updated_at 2026-12-17T02:00:06Z），build 与 publish
+  job 均 success。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.36.3
+  （published_at 2026-12-17T02:00:00Z，release id 485719794），资产
+  `HearClear-v2.36.3-windows-x64.zip`（31,747,187 字节，sha256
+  `5bf1b5656d41765519cbdbec2b10a99ecc9df89eb9e560dc3f887add70fe7549`）。
+  已通过认证 API 资产地址（`Accept: application/octet-stream`）下载复核：下载大小
+  31,747,187 字节、sha256 与 Release API 报告的 `size` / `digest` 一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.36.3（commit
+  `e541520663e246e6509ce06c123778062d4f019c`，2026-12-17T02:00:04Z，zip/size/sha256
+  与 Release 资产一致）；镜像 Release `v2.36.3`
+  （https://github.com/mpegavi/hearclear-updates/releases/tag/v2.36.3，
+  published_at 2026-12-17T02:00:01Z，release id 485719833）资产大小与 sha256 与 API
+  报告一致（31,747,187 字节，sha256
+  `5bf1b5656d41765519cbdbec2b10a99ecc9df89eb9e560dc3f887add70fe7549`）。
