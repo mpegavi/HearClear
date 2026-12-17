@@ -487,3 +487,33 @@ NPC 3.5 万条），实机耗时 9~23 秒。这期间采集线程（WASAPI 进�
   published_at 2026-12-16T19:19:46Z，release id 485334563）资产大小与 sha256 同样一致
   （镜像资产已通过认证 API 下载复核，31,749,226 字节，sha256
   `83784bee16e20b03eb1e7242a3eedce7eda89f0aeb1f5c224c5b0d266e71889b`）。
+
+### v2.36.2 发布记录
+
+- 分支：`main` 发布提交 `505a49918d982f3a7f189425499ee579041ea2f6` 已同步至
+  `task/audio-v2-v4`；annotated tag `v2.36.2`（tag 对象
+  `cb637bd3e92c5e270c9653f1930552d098c30f2b`）指向
+  `505a49918d982f3a7f189425499ee579041ea2f6`。本段发布记录提交不在 tag 内。
+- 内容：`historical` 位置槽位（role=last_seen 等）改显示「最后目击位置：…」，不再与已知地点
+  老化后的「最后已知位置：…」同名；笼统 `mode=vehicle` 且点名具体载具类别的通报
+  （如「开着一辆拖拉机」）按换车处理，旧型号/年代/颜色作废（对齐 Veyra 2.2.5
+  `_mobility` 的替换语义）。
+- 本地验证：`cargo fmt --check`、`cargo check --locked --all-targets`、`cargo test --locked -- --test-threads=1`
+  （834 passed / 0 failed，10 个测试目标）。
+- Windows tag 发布构建：run `49946349951`
+  （https://github.com/mpegavi/HearClear/actions/runs/49946349951），success
+  （created_at 2026-12-17T00:58:31Z，updated_at 2026-12-17T01:02:55Z），build 与 publish
+  job 均 success。
+- Release：https://github.com/mpegavi/HearClear/releases/tag/v2.36.2
+  （published_at 2026-12-17T01:02:45Z，release id 485676402），资产
+  `HearClear-v2.36.2-windows-x64.zip`（31,747,283 字节，sha256
+  `9091c5b32e820a3077d4abf6544fd260ff4af1282ec34f57e979da897d803671`）。
+  已通过认证 API 资产地址（`Accept: application/octet-stream`）下载复核：下载大小
+  31,747,283 字节、sha256 与 Release API 报告的 `size` / `digest` 一致。
+- 公开更新源 `hearclear-updates` 的 `version.json` 已更新为 2.36.2（commit
+  `23aa58239bab4fa10c67e255f44ca487b86746eb`，2026-12-17T01:02:51Z，zip/size/sha256
+  与 Release 资产一致）；镜像 Release `v2.36.2`
+  （https://github.com/mpegavi/hearclear-updates/releases/tag/v2.36.2，
+  published_at 2026-12-17T01:02:47Z，release id 485676455）资产大小与 sha256 与 API
+  报告一致（31,747,283 字节，sha256
+  `9091c5b32e820a3077d4abf6544fd260ff4af1282ec34f57e979da897d803671`）。
