@@ -112,7 +112,40 @@ v2.36.6 已逐条移植：
   外加端到端 `a_similar_prefix_then_wrong_tail_cannot_supply_an_independent_voice`
   （共享前缀不能当第二路独立声音）。
 
-## 三、结论
+## 三、音乐剧情字幕（mission lyrics）与上游资源线
+
+### 3.1 上游三套资源线
+
+| 资源线 | 内容 | 与剧情音乐的关系 |
+|---|---|---|
+| `localizationplus-db-*`（如 2026.12.7 数据库独立发行） | 四个整库 zip；Music 包只有 `tracks.sqlite`、`postings.*`、旧字幕库 | 不含 `mission-lyrics.json`，旧 Music 字幕库 32172 条 cue、无 mission cue；tracks 无 mission id |
+| 全功能发布 `v2.2.5.9`（应用三分卷约 5GB） | 完整 `GameSub/`：`resources.json`、`music/tracks.sqlite`、`music/mission-lyrics.json`、`languages/zh-Hans/music.sqlite` 等 | 含剧情音乐指纹库与新版字幕语言包；`resources.json` 的 music 行没有 `mission_lyrics` 字段，靠目录发现 `music/mission-lyrics.json` |
+| 翻译仓库 `GTAVI-LocalizationPlus-Translations`（v1.2.0） | `pack.zh-Hans.zip` / `pack.zh-Hant.zip` 与单库 `.sqlite.gz`，解压到 `GameSub/languages/` | 只有字幕（含 670 条 `mission_edit_*`/`mission_scene_*`），没有 `mission-lyrics.json` 和音频指纹；必须匹配识别库的 `audio_revision` |
+
+实测全功能包资源：`mission-lyrics.json`（v2，约 17.9 MB，fingerprint `[1,11025,70,512,256]`，29 edits / 18 scenes，约 118 万条指纹，不含 cues）；
+`languages/zh-Hans/music.sqlite`（32846 条 cue，其中 670 条 mission cue；`schema_version=1`、`subtitle_db_format=1`、`audio_revision` 与全功能 Music 指纹库一致）。
+
+### 3.2 已移植
+
+- **指纹探针**：`src/mission_song_probe.rs`——与上游 `mission_song_probe.py` 同口径的 5 kHz 带通/滤波、Kaiser-5 重采样、MSB-first packbits + base64 编解码与相关峰匹配，含 scipy 固定向量回归测试。
+- **剧情歌词银行**：`src/mission_lyrics.rs`——完整移植 edit/scene/takes/splices、focused 命中规则、播放时钟与预测、`shadows` 遮盖、edit/scene 切换及替代结尾规则，并保留上游校验错误语义；28 个合成用例覆盖主要分支（含上游 `weak_music` 与 worker 重启/语言切换后的会话恢复用例）。
+- **会话持久化/恢复**：`src/mission_lyrics.rs::persist()` / `restore_session()` 按上游格式原子写入 `armed`、`last_cue`、`scene`、`edit`（同目录临时文件 + rename，相同或近似状态跳过重写，失败即关闭持久化不影响识别）；`Radio::open_channel_with_session` 在 Music 频道加载时恢复；插件 `run()` 为每个应用实例创建独立临时目录 `hearclear-mission-session-<pid>`，退出时清理，因此 worker 重启/切换语言仍保留一次性剧情进度。
+- **focused 额外扫描**：`Stream::push_views_layout` 在 Music 频道 `mission.waiting()` 时，于普通窗口之间按 125 ms 插入 `Radio::mission_focus`（2.2 秒末尾 PCM、只查已 armed 目标、使用 `focused=true`），不改动 `until_query`、普通窗口时钟与锁定状态；正常窗口仍用 4 秒末尾 PCM、`focused=false`，两种路径都在 `mission_tick` 后调用 `persist()`。
+- **资源兼容**：`src/library.rs` 按上游规则发现并校验 `languages/<locale>/<rid>.sqlite` drop-in 语言包（优先于 manifest 字幕、拒绝 symlink 跳转、校验 `resource_id`/`audio_revision`/`language`/schema/必需列），实现 `source_only` 时清空译文；manifest 缺 `mission_lyrics` 时自动发现 `music/mission-lyrics.json`。
+- **播放集成与缓存优化**：`src/radio.rs` 在 Music 频道加载剧情银行，每个正常窗口用重采样末尾 4 秒 PCM/哈希调用 `mission.step`，采集重开时 `reset_capture`；`lyrics()` 优先输出剧情时钟/场景呈现，`shadows` 命中时抑制普通歌词，否则回退原音乐歌词。剧情倒排索引改为按哈希排序的扁平 `Vec<Posting>` + 两次二分定位；edit/scene/普通歌词/剧情呈现的 cue 列表改为 `Arc<[Cue]>` 并预生成跳过首句版本，避免每次呈现深拷贝整份歌词。
+- **安装器**：`src/bin/hearclear-setup/resources.rs` 的 Music 紧凑包解压遇到 `music/mission-lyrics.json` 或 `languages/<locale>/music.sqlite` 时一并解出，并在 manifest 写入 `mission_lyrics`；数据库独立发行旧包没有这些文件时保持原行为。
+- **独立字幕语言包与升级界面**：新增 `src/subtitle_updates.rs`，读取翻译仓库 `index.json`（protocol 1），校验格式/安全文件名/HTTPS/摘要，按已安装识别库的 `audio_revision` 计算每项状态（可更新 / 已最新 / 缺少识别库 / 音频修订不匹配 / 不同 tier）；下载 `.sqlite.gz` 基线后校验解压大小、`resource_id`/`language`/`pack_tier`/`audio_revision`/`structure_sha256`/`resource_revision` 与 SQLite `quick_check`，通过后才原子替换到 `<pack>/languages/<locale>/<resource>.sqlite`，拒绝 symlink 路径、活动 WAL/SHM/journal 与跨 tier 覆盖。设置窗口「资源下载」页新增「字幕语言包」复选框：显示可更新项数与体积、已是最新、需先更新识别库等状态，可与四个整库分开只更新语言包；检查数据库目录时并行检查语言包索引，失败不影响识别库目录。旧数据库包的旧升级流程、版本跳过、manifest 字段与旧字幕路径保持不动，新语言包只追加 drop-in 文件（老程序忽略，新程序优先并校验失败时回退旧字幕）；同样版本的旧 Music 包缺剧情音乐时，界面标注「不含剧情音乐」并提示需上游完整资源包。
+- **字幕增量补丁链**：`subtitle_updates.rs::plan_update()` 按上游 `select_assets` 做最少字节 Dijkstra 选路（只考虑解压后 ≤32 MiB 的补丁，同价保留完整基线，缺修订/跨 gap/更贵时回退基线，目标修订比索引新时不降级）；`Status::Available` 显示计划实际下载字节。`install_patch_chain()` 严格校验补丁解压大小、JSON 绑定（`patch_format=1`、`resource_id`/`language`/`pack_tier`/`audio_revision`/`structure_sha256`、起止修订号与操作数）、`set_translation`/`clear_translation` 规则与同补丁 cue 去重；在副本上用 `BEGIN IMMEDIATE` 事务逐条 `UPDATE subtitle_cue SET zh=? WHERE cue_id=? AND source_rev=?` 并校验 `changes()==1`，最后更新 `meta.resource_revision`，提交后走同一套完整性/绑定检查再原子替换，失败不改动原库。`install_subtitle_updates` 优先下载并应用补丁链，任一补丁下载/校验/应用失败（非用户取消）自动回退下载完整基线，并在结果消息区分增量/完整更新。
+- **真实资源校验**：用上游全功能包的真实 `mission-lyrics.json` + `music-zh-Hans.sqlite` 跑临时实测（未提交数据）：drop-in 语言包被优先选中并校验通过，mission cue 670 条，`MissionLyrics::load` 成功；全量测试 878 项通过，`cargo fmt --check`、`cargo check --locked --all-targets` 通过。
+
+### 3.3 尚未移植 / 已知限制
+
+- 剧情 focused 调度已接入滚动采集窗之间的 125 ms 额外扫描；离线回放也会在任务 armed 时按同样条件执行（不影响普通窗口时序）。
+- 当前上游数据库独立发行包不含剧情数据；安装器只有在压缩包实际携带上述文件时才能安装剧情字幕。全功能应用三分卷的下载/解压安装不在安装器流程内，仓库也不内置第三方数据。
+- 上游 `recognition_offers.py` / `recognition_queue.py` / `resource_updates.py` 的签名识别目录与整块资源增量更新仍属于安装器/更新基础设施，未纳入本地运行时识别算法。
+- 新版语言包更新界面与下载执行分支位于 Windows-only 的 `src/bin/hearclear-setup/*`，本机 macOS 只编译检查了库、CLI 与非 Windows 测试，Windows 图形界面与 `download` 分支需由 GitHub Windows CI/实机确认。
+
+## 四、结论
 
 - 卡面语义这一轮补齐了三处与上游的差距：字段级交集不再整条作废、地点凭标准化标识合并、
   英文原名只当显示数据（v2.36.5）。
@@ -121,3 +154,6 @@ v2.36.6 已逐条移植：
 - v2.36.7 再补三项：联合确认的 followers 上限守卫、候选准入跨度 0.16 与流式资格门 0.5 拆开、
   残差提名走 early `_candidates(early=True, short_rescue=True)`（4 票种子、轨道索引补常见哈希、
   6 哈希/2 帧尾/0.16 秒跨度/位置门）；`spreadpeaksinvector` 不适用。
+- 后续优化补齐剧情会话持久化、Music 125 ms focused 调度、扁平剧情索引与 cue 共享缓存，
+  以及字幕增量补丁链的规划/事务应用/自动回退；对应真实资源与 Windows-only 安装界面仍需
+  CI/实机确认。

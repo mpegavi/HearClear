@@ -11,6 +11,7 @@ use crate::{
         shared_extraction, shared_hashes, shared_resample, speech_band, Analyzer, Extraction, HOP,
     },
     library::Library,
+    mission_lyrics::{MissionLyrics, MissionPresentation, OrdinaryMusic, RadioLine},
     police_sequence::{Arrival, Proposal, Source},
     police_status::{Catalog, Status},
     police_waveform::{self, Bank, Standard as PoliceStandard},
@@ -647,6 +648,18 @@ pub struct Radio {
     /// 时打开它：宁可少开两道救援遍，也要让搜索频率跟得上采集。判据（票数门、
     /// 波形复核）不变，变的只是这一窗花多少钱。
     trim: bool,
+    /// Story-song mission bank (`mission-lyrics.json`), loaded for music only.
+    mission: Option<MissionLyrics>,
+    /// Last mission song snapshot, so equal lyric views share one Arc.
+    mission_song: Option<MissionSongCache>,
+}
+
+struct MissionSongCache {
+    audio_id: String,
+    title: String,
+    artist: String,
+    cues: Arc<[Cue]>,
+    song: Arc<Song>,
 }
 
 /// 主路这一窗确认之前，第二路只能先停在这里。
@@ -3087,15 +3100,32 @@ impl Radio {
     }
 
     pub fn open_channel(root: &Path, language: &str, channel: Channel) -> Result<Self> {
-        Self::open_with(root, language, channel, true)
+        Self::open_with(root, language, channel, true, None)
+    }
+
+    /// Open a player channel and resume one-shot mission state from `session_path`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn open_channel_with_session(
+        root: &Path,
+        language: &str,
+        channel: Channel,
+        session_path: Option<&Path>,
+    ) -> Result<Self> {
+        Self::open_with(root, language, channel, true, session_path)
     }
 
     /// Landmark search only. The player thread keeps the waveform banks and confirms proposals.
     fn open_searcher(root: &Path, language: &str, channel: Channel) -> Result<Self> {
-        Self::open_with(root, language, channel, false)
+        Self::open_with(root, language, channel, false, None)
     }
 
-    fn open_with(root: &Path, language: &str, channel: Channel, discover: bool) -> Result<Self> {
+    fn open_with(
+        root: &Path,
+        language: &str,
+        channel: Channel,
+        discover: bool,
+        mission_session: Option<&Path>,
+    ) -> Result<Self> {
         // L02: the NPC player thread opens its library with the reference scan
         // forbidden from the start, so even opening it never waits for a
         // background reference transpose.
@@ -3128,6 +3158,27 @@ impl Radio {
         };
         let residual = if discover && channel == Channel::Police {
             Some(ResidualWorker::spawn(root, language, channel)?)
+        } else {
+            None
+        };
+        let mission = if channel == Channel::Music {
+            library.mission_lyrics_path().and_then(|path| {
+                match MissionLyrics::load(
+                    path,
+                    &library.config,
+                    language,
+                    Some(&library),
+                    mission_session,
+                ) {
+                    Ok(mission) => Some(mission),
+                    Err(error) => {
+                        eprintln!(
+                            "GameSub mission lyrics unavailable; using radio lyrics: {error}"
+                        );
+                        None
+                    }
+                }
+            })
         } else {
             None
         };
@@ -3227,6 +3278,8 @@ impl Radio {
             probe_overruns: 0,
             probe_skips: 0,
             trim: false,
+            mission,
+            mission_song: None,
         })
     }
 
@@ -3288,6 +3341,8 @@ impl Radio {
             front,
             front_generation: 0,
             last_end: 0.0,
+            last_normal_end: None,
+            last_focus_end: None,
         };
         stream.apply_rate(rate);
         Ok(stream)
@@ -3770,6 +3825,10 @@ impl Radio {
                 }
             }
             self.quiet_latched = true;
+            if self.channel == Channel::Music && self.mission.is_some() {
+                let samples = shared_resample(input, rate, config.rate);
+                self.mission_tick(&samples, time, false);
+            }
             self.observe_media(time, None, sides, rate);
             return Ok(());
         }
@@ -4116,6 +4175,7 @@ impl Radio {
                     && predicted > duration
                     && (matched.position - predicted).abs() <= config.track_error
                 {
+                    self.mission_tick(&samples, time, false);
                     self.observe_media(time, None, sides, rate);
                     return Ok(());
                 }
@@ -4154,6 +4214,7 @@ impl Radio {
                     self.last_committed_evidence_end.max(matched.observed_at);
                 self.continuing = true;
                 self.commit_lane(time, matched)?;
+                self.mission_tick(&samples, time, false);
                 self.observe_media(time, Some(matched), sides, rate);
                 return Ok(());
             }
@@ -4265,6 +4326,7 @@ impl Radio {
                     police.observe(&self.library, matched);
                 }
                 self.commit_lane(time, matched)?;
+                self.mission_tick(&samples, time, false);
                 self.observe_media(time, Some(matched), sides, rate);
                 return Ok(());
             }
@@ -4294,6 +4356,7 @@ impl Radio {
                 .locked
                 .is_some_and(|locked| time - locked.observed_at <= coast);
         // 还没锁定的候选不能当成已经在听的节目。已有的锁定若这一窗没有新观测，只让恢复计时自然过期。
+        self.mission_tick(&samples, time, false);
         self.observe_media(time, None, sides, rate);
         Ok(())
     }
@@ -12200,7 +12263,156 @@ impl Radio {
         (active, index)
     }
 
+    /// Frozen music line for the mission bank, matching upstream `Display.line`.
+    fn mission_radio_line(&self, now: f64) -> RadioLine {
+        let Some(locked) = self.locked else {
+            return RadioLine::searching();
+        };
+        let expires = locked.observed_at + self.music_coast();
+        RadioLine {
+            locked: now < expires,
+            audio_id: self
+                .library
+                .tracks
+                .get(&locked.track)
+                .map(|track| track.id.clone()),
+            pos: locked.position,
+            stamp: locked.observed_at,
+            expires,
+        }
+    }
+
+    /// Feed the resampled tail to the mission bank (music channel only).
+    /// Focused ticks use the shorter 2.2 s window and only search armed
+    /// mission references; ordinary windows remain at 4.0 s and full scope.
+    fn mission_tick(&mut self, samples: &[f32], time: f64, focused: bool) {
+        if self.channel != Channel::Music {
+            return;
+        }
+        let Some(mission) = self.mission.as_ref() else {
+            return;
+        };
+        if focused && !mission.waiting() {
+            return;
+        }
+        let seconds = if focused { 2.2 } else { 4.0 };
+        let rate = self.library.config.rate;
+        let take = (seconds * f64::from(rate)).round() as usize;
+        let audio = if samples.len() > take {
+            &samples[samples.len() - take..]
+        } else {
+            samples
+        };
+        let marks = if audio.iter().any(|&value| value != 0.0) {
+            shared_hashes(audio, self.library.config.density).to_vec()
+        } else {
+            Vec::new()
+        };
+        let base = time - audio.len() as f64 / f64::from(rate);
+        let radio = self.mission_radio_line(time);
+        let duration = self
+            .locked
+            .and_then(|locked| self.library.tracks.get(&locked.track))
+            .map(|track| track.duration)
+            .unwrap_or(0.0);
+        if let Some(mission) = &mut self.mission {
+            mission.step(&marks, base, time, &radio, duration, Some(audio), focused);
+            mission.persist();
+        }
+    }
+
+    /// Extra mission-focused tick driven by the audio stream between normal
+    /// windows. It never changes the ordinary recognition clock or state.
+    fn mission_focus(&mut self, samples: &[f32], rate: u32, time: f64) {
+        if self.channel != Channel::Music || self.mission.is_none() {
+            return;
+        }
+        let samples = shared_resample(samples, rate, self.library.config.rate);
+        self.mission_tick(&samples, time, true);
+    }
+
+    fn ordinary_music(&self) -> Option<OrdinaryMusic> {
+        let locked = self.locked?;
+        let song = self.cached.as_ref()?.song.as_ref()?;
+        let duration = self.library.tracks.get(&locked.track)?.duration;
+        Some(OrdinaryMusic {
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            cues: Arc::clone(&song.cues),
+            duration,
+        })
+    }
+
+    fn mission_song(&mut self, present: &MissionPresentation) -> Arc<Song> {
+        if let Some(cache) = &self.mission_song {
+            if cache.audio_id == present.audio_id
+                && cache.title == present.title
+                && cache.artist == present.artist
+                && cache.cues == present.cues
+            {
+                return Arc::clone(&cache.song);
+            }
+        }
+        let song = Arc::new(Song {
+            id: present.audio_id.clone(),
+            title: present.title.clone(),
+            artist: present.artist.clone(),
+            cues: Arc::clone(&present.cues),
+        });
+        self.mission_song = Some(MissionSongCache {
+            audio_id: present.audio_id.clone(),
+            title: present.title.clone(),
+            artist: present.artist.clone(),
+            cues: Arc::clone(&present.cues),
+            song: Arc::clone(&song),
+        });
+        song
+    }
+
+    fn mission_lyrics(
+        &mut self,
+        present: &MissionPresentation,
+        now: f64,
+        lead: f64,
+    ) -> Option<Lyrics> {
+        let song = self.mission_song(present);
+        let position = present.position_at(now) + lead;
+        let (active, index) = Self::lyric_window(&song.cues, position);
+        let show_neighbors = song.cues.iter().any(Self::has_lyric_text);
+        let progress = active.then(|| {
+            let cue = &song.cues[index];
+            (((position - cue.start) / (cue.end - cue.start)) * 100.0).clamp(0.0, 100.0) as u8
+        });
+        (!self.hides_media()).then(|| Lyrics {
+            song,
+            index,
+            active,
+            show_neighbors,
+            progress,
+        })
+    }
+
     fn lyrics(&mut self, now: f64, lead: f64) -> Option<Lyrics> {
+        if self.channel == Channel::Music && self.mission.is_some() {
+            let radio = self.mission_radio_line(now);
+            let ordinary = self.ordinary_music();
+            let present = self
+                .mission
+                .as_ref()
+                .and_then(|mission| mission.presentation(&radio, ordinary.as_ref(), now));
+            if let Some(present) = present {
+                if present.active_at(now) {
+                    return self.mission_lyrics(&present, now, lead);
+                }
+            }
+            if self
+                .mission
+                .as_ref()
+                .is_some_and(|mission| mission.shadows(&radio, now))
+            {
+                return None;
+            }
+        }
         let locked = self.locked?;
         if now - locked.observed_at > self.music_coast() {
             return None;
@@ -12340,6 +12552,12 @@ impl Radio {
             self.partner_cached = None;
         }
         self.lane_proposals.clear();
+        self.mission_song = None;
+        if clear_shared_cache {
+            if let Some(mission) = &mut self.mission {
+                mission.reset_capture();
+            }
+        }
         self.media_gate.reset();
         self.media_pairs.clear();
         self.media_queried = 0;
@@ -14548,6 +14766,11 @@ pub struct Stream {
     front_generation: u64,
     /// Audio time of the last pushed packet: the anchor for a reported break.
     last_end: f64,
+    /// Audio time of the last ordinary analysis window.
+    last_normal_end: Option<f64>,
+    /// Audio time of the last mission-focused tick. Focused ticks live between
+    /// ordinary windows and never move the ordinary query cursor.
+    last_focus_end: Option<f64>,
 }
 
 impl Stream {
@@ -14620,6 +14843,8 @@ impl Stream {
         }
         self.until_query = self.warmup;
         self.regular_queries = 0;
+        self.last_normal_end = None;
+        self.last_focus_end = None;
         self.streams.clear();
         self.session_hits.clear();
         self.push_started = None;
@@ -14887,6 +15112,7 @@ impl Stream {
                     hits
                 };
             }
+            let chunk_end = end - (len - offset - take) as f64 / f64::from(self.rate);
             offset += take;
             self.until_query -= take;
             if self.until_query == 0 {
@@ -14919,7 +15145,8 @@ impl Stream {
                     continue;
                 }
                 self.radio.probe_skips = 0;
-                let time = end - (len - offset) as f64 / f64::from(self.rate);
+                let time = chunk_end;
+                self.last_normal_end = Some(time);
                 let windows: Vec<Vec<f32>> = self
                     .views
                     .iter()
@@ -14951,9 +15178,50 @@ impl Stream {
                 self.radio.startup_probe = false;
                 analyzed?;
                 self.until_query = self.next_gap();
+            } else {
+                self.mission_focus_tick(chunk_end);
             }
         }
         Ok(())
+    }
+
+    /// Focused mission scan between ordinary windows: every 125 ms when the
+    /// music channel has an armed mission waiting. It shares the rolling view
+    /// but does not alter `until_query`, ordinary timing, or lock state.
+    fn mission_focus_tick(&mut self, end: f64) {
+        const FOCUS_INTERVAL: f64 = 0.125;
+        if self.radio.channel != Channel::Music {
+            return;
+        }
+        let Some(last_normal) = self.last_normal_end else {
+            return;
+        };
+        if end - last_normal < FOCUS_INTERVAL - 1e-4 {
+            return;
+        }
+        if self
+            .last_focus_end
+            .is_some_and(|last| end - last < FOCUS_INTERVAL - 1e-4)
+        {
+            return;
+        }
+        if !self
+            .radio
+            .mission
+            .as_ref()
+            .is_some_and(|mission| mission.waiting())
+        {
+            return;
+        }
+        let Some(view) = self.views.first() else {
+            return;
+        };
+        if view.len() < self.warmup {
+            return;
+        }
+        let samples: Vec<f32> = view.iter().copied().collect();
+        self.last_focus_end = Some(end);
+        self.radio.mission_focus(&samples, self.rate, end);
     }
 
     pub fn caption(&mut self, now: f64) -> Option<Caption> {
@@ -15560,7 +15828,7 @@ mod npc_startup {
         let config = super::EngineConfig::default();
         let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Npc, &config, &recordings).unwrap();
-        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false, None).unwrap();
         (dir, radio, recordings)
     }
 
@@ -15804,7 +16072,7 @@ mod police_candidates {
         let config = EngineConfig::default();
         let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Police, &config, &recordings).unwrap();
-        let mut searcher = Radio::open_with(&dir, "zh-Hans", Channel::Police, false).unwrap();
+        let mut searcher = Radio::open_with(&dir, "zh-Hans", Channel::Police, false, None).unwrap();
         let rate = searcher.library.config.rate;
         let (other, _, _) = crate::builder::synthesize(4, 3.0, 44_100);
         let played = crate::fingerprint::resample(&timeline, 44_100, 48_000);
@@ -15848,7 +16116,7 @@ mod police_candidates {
         let config = EngineConfig::default();
         let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Police, &config, &recordings).unwrap();
-        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Police, true).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Police, true, None).unwrap();
         // 索引是打包产物：`build_resource` 用同一份 PCM 建好
         // `stream-index.bin`，`Library::open` 自己读上来。运行期不再从波形库
         // 现建——那是分钟级的工作，挂在打开路径上会把频道线程卡死。
@@ -15906,7 +16174,7 @@ mod police_candidates {
         // 模拟老包：索引文件不在。
         let _ = std::fs::remove_file(dir.join("stream-index.bin"));
         let started = std::time::Instant::now();
-        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Police, true).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Police, true, None).unwrap();
         let elapsed = started.elapsed();
         let notices = radio
             .police
@@ -15943,7 +16211,7 @@ mod police_candidates {
         let config = EngineConfig::default();
         let (timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
-        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true, None).unwrap();
         let index = radio.library.stream_index();
         let loaded = index
             .map(crate::stream_index::References::tracks)
@@ -16132,7 +16400,7 @@ mod audio_segment {
         let config = EngineConfig::default();
         let (_timeline, recordings, _regions) = crate::builder::synthesize(4, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
-        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true, None).unwrap();
         (dir, radio)
     }
 
@@ -16402,7 +16670,7 @@ mod audio_segment {
         let config = EngineConfig::default();
         let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
-        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true, None).unwrap();
         let track = radio
             .library
             .tracks
@@ -16498,7 +16766,7 @@ mod audio_segment {
             ]}]
         });
         std::fs::write(dir.join("conversations.json"), catalog.to_string()).unwrap();
-        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false).unwrap();
+        let radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false, None).unwrap();
         (dir, radio, recordings)
     }
 
@@ -16802,7 +17070,7 @@ mod audio_segment {
         let config = EngineConfig::default();
         let (_timeline, recordings, _regions) = crate::builder::synthesize(4, 5.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
-        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true, None).unwrap();
         let rate = radio.library.config.rate;
         let (track, recording) = recordings
             .iter()
@@ -18102,7 +18370,7 @@ mod v5_radio_tests {
         let config = EngineConfig::default();
         let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Npc, &config, &recordings).unwrap();
-        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false, None).unwrap();
         let track_of = |radio: &Radio, audio_id: &str| -> i64 {
             radio
                 .library
@@ -18142,7 +18410,7 @@ mod v5_radio_tests {
         let config = EngineConfig::default();
         let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Npc, &config, &recordings).unwrap();
-        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false, None).unwrap();
         radio.npc_mode = NpcMode::Precision;
         let track = radio
             .library
@@ -18219,7 +18487,7 @@ mod v5_radio_tests {
         let config = EngineConfig::default();
         let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
         crate::builder::build_resource(&dir, Channel::Npc, &config, &recordings).unwrap();
-        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Npc, false, None).unwrap();
         radio.npc_mode = NpcMode::Precision;
         let track = radio
             .library

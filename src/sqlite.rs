@@ -39,6 +39,7 @@ extern "C" {
     fn sqlite3_column_blob(stmt: *mut c_void, column: c_int) -> *const c_void;
     fn sqlite3_column_text(stmt: *mut c_void, column: c_int) -> *const c_uchar;
     fn sqlite3_column_bytes(stmt: *mut c_void, column: c_int) -> c_int;
+    fn sqlite3_changes(db: *mut c_void) -> c_int;
 }
 
 const SQLITE_OPEN_READONLY: c_int = 0x1;
@@ -80,6 +81,12 @@ impl Db {
             db: self,
             texts: Vec::new(),
         })
+    }
+
+    /// Rows changed by the most recent INSERT/UPDATE/DELETE on this connection.
+    pub fn changes(&self) -> u64 {
+        let changed = unsafe { sqlite3_changes(self.0.as_ptr()) };
+        u64::try_from(changed).unwrap_or(0)
     }
 
     pub fn table_exists(&self, name: &str) -> Result<bool> {

@@ -172,6 +172,40 @@ pub fn unmanaged_pack(root: &Path, channel: Channel) -> Result<Option<PathBuf>> 
     Ok(None)
 }
 
+/// The directory holding the enabled pack a channel would load right now:
+/// the managed version directory, a pack under its own name, or the legacy
+/// fixed directory / root manifest. `None` means no installed pack was found.
+pub fn installed_database_root(root: &Path, channel: Channel) -> Result<Option<PathBuf>> {
+    if let Some((_, path)) = managed_database(root, channel)? {
+        return Ok(Some(path));
+    }
+    if channel != Channel::Radio {
+        if let Some(pack) = unmanaged_pack(root, channel)? {
+            return Ok(Some(pack));
+        }
+        let legacy = root.join(channel.install_dir());
+        if legacy.join("resources.json").is_file() {
+            return Ok(Some(legacy));
+        }
+        return Ok(None);
+    }
+    let manifest = root.join("resources.json");
+    if manifest.is_file() {
+        if let Ok(source) = crate::library::read_json::<serde_json::Value>(&manifest) {
+            if source["version"] == 1
+                && source["resources"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|row| row["id"] == "radio")
+            {
+                return Ok(Some(root.to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub fn installed_version(root: &Path, channel: Channel) -> Result<Option<DatabaseVersion>> {
     if let Some((version, _)) = managed_database(root, channel)? {
         return Ok(Some(version));

@@ -3,7 +3,7 @@ use super::{
     layout_preview::LayoutPreview,
     preferences::{self, AppearancePage, PolicePage, Preferences, StylesPage},
     progress,
-    release_catalog::{Catalog, LIST_FRESHNESS},
+    release_catalog::{Catalog, SubtitleIndex, LIST_FRESHNESS},
     resources::{self, Pack},
     theme, ui,
 };
@@ -68,6 +68,8 @@ const NPC_MODE_COMBO: usize = 114;
 const PACK_BASE: usize = 120;
 /// 增量更新包那一行（`PACK_BASE + 4`，避开 100–119）。
 const UPGRADE: usize = PACK_BASE + 4;
+/// 独立字幕语言包那一行（`PACK_BASE + 5`）。
+const SUBTITLES_UPDATE: usize = PACK_BASE + 5;
 const CHECKED: usize = 1;
 const COMPACT_WINDOW: [i32; 2] = [580, 580];
 const POSITION_WINDOW: [i32; 2] = [880, 725];
@@ -81,6 +83,7 @@ enum Update {
     Progress(u64, u64),
     Installed(Pack),
     Upgraded,
+    SubtitlesDone,
     Finished(Result<String>),
 }
 
@@ -149,19 +152,23 @@ struct SetupWindow {
     npc_completion_startup: HWND,
     next_status: Instant,
     language: String,
-    download_controls: [HWND; 13],
+    download_controls: [HWND; 14],
     channel_groups: [HWND; 2],
     download_hint: HWND,
     download_selection: HWND,
     refresh_releases: HWND,
     catalog: Option<Catalog>,
-    catalog_lookup: Option<mpsc::Receiver<Catalog>>,
+    /// 独立字幕语言包索引；数据库目录和它可以分别成功或失败。
+    subtitle_catalog: Option<SubtitleIndex>,
+    subtitle_error: Option<String>,
+    catalog_lookup: Option<mpsc::Receiver<(Catalog, std::result::Result<SubtitleIndex, String>)>>,
     catalog_checked: Option<Instant>,
     resource_label: HWND,
     resource_dir: PathBuf,
     download_dir: PathBuf,
     packs: [HWND; 4],
     upgrade: HWND,
+    subtitles_update: HWND,
     status: HWND,
     download: HWND,
     close: HWND,
@@ -437,7 +444,7 @@ impl SetupWindow {
 
         let download_hint = text(
             [20, 62, 521, 42],
-            "下载后自动安装：完整库按上到下的顺序装，增量更新包永远最后装。游戏已打开时，关掉再打开该频道即可。警频解包需要时间，建议预留 12 GB 空间。",
+            "下载后自动安装：完整库按上到下的顺序装，增量更新包与字幕语言包最后装。游戏已打开时，关掉再打开该频道即可。警频解包需要时间，建议预留 12 GB 空间。",
         )?;
         ui::mark_dim(download_hint);
         let mut packs = [0; 4];
@@ -447,7 +454,7 @@ impl SetupWindow {
                 module,
                 w!("BUTTON"),
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                [20, 112 + 27 * index as i32, 521, 26],
+                [20, 110 + 27 * index as i32, 521, 26],
                 // 从 120 起编号：110 已经是 POLICE_TAB，若资源库复选框也用 110，
                 // 在「资源下载」页点第一个复选框会命中 `(POLICE_TAB, BN_CLICKED)`
                 // 而跳到「警频与警情」页。
@@ -456,25 +463,37 @@ impl SetupWindow {
             )?;
         }
         // 增量包单独一行：它挂在警频库上，装完整包才能装，所以永远排在最后。
+        let upgrade_y = 110 + 27 * Pack::ALL.len() as i32;
         let upgrade = control(
             hwnd,
             module,
             w!("BUTTON"),
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            [20, 112 + 27 * Pack::ALL.len() as i32, 521, 26],
+            [20, upgrade_y, 521, 26],
             UPGRADE,
             "增量更新包",
         )?;
+        // 字幕语言包是独立于识别库的 drop-in 语言库：识别库已经是新版本时，
+        // 只补字幕不用重下整库；旧识别库的音频修订不匹配会显示为不可用。
+        let subtitles_update = control(
+            hwnd,
+            module,
+            w!("BUTTON"),
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            [20, upgrade_y + 26, 521, 26],
+            SUBTITLES_UPDATE,
+            "字幕语言包",
+        )?;
         let resource_dir = settings.resource_root(&directory);
         let resource_label = text(
-            [20, 256, 521, 40],
+            [20, 274, 521, 38],
             &format!("资源安装目录：{}", resource_dir.display()),
         )?;
-        let open_resources = button([20, 300, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
-        let download_selection = text([153, 302, 388, 22], "")?;
-        let status = text([20, 356, 521, 92], "")?;
-        // 整包与增量包共用这一条进度条：下载时看它一点点长满，装完就清空。
-        let download_progress = progress::create(hwnd, module, [20, 456, 521, 10])?;
+        let open_resources = button([20, 310, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
+        let download_selection = text([153, 312, 388, 22], "")?;
+        let status = text([20, 340, 521, 92], "")?;
+        // 整包、增量包与字幕语言包共用这一条进度条：下载时看它一点点长满，装完就清空。
+        let download_progress = progress::create(hwnd, module, [20, 442, 521, 10])?;
         let apply = button([301, 492, 125, 30], preferences::SAVE, "保存设置")?;
         let download = button([301, 492, 125, 30], DOWNLOAD, "下载／更新所选")?;
         let refresh_releases = button([20, 492, 125, 30], REFRESH_RELEASES, "检查更新")?;
@@ -529,6 +548,8 @@ impl SetupWindow {
             download_selection,
             refresh_releases,
             catalog: None,
+            subtitle_catalog: None,
+            subtitle_error: None,
             catalog_lookup: None,
             catalog_checked: None,
             download_controls: [
@@ -538,6 +559,7 @@ impl SetupWindow {
                 packs[2],
                 packs[3],
                 upgrade,
+                subtitles_update,
                 resource_label,
                 open_resources,
                 download_selection,
@@ -551,6 +573,7 @@ impl SetupWindow {
             download_dir: directory.join("HearClear-downloads"),
             packs,
             upgrade,
+            subtitles_update,
             status,
             download,
             close,
@@ -869,7 +892,9 @@ impl SetupWindow {
         match thread::Builder::new()
             .name("HearClear database releases".into())
             .spawn(move || {
-                let _ = sender.send(super::release_catalog::check(Some(&cache)));
+                let catalog = super::release_catalog::check(Some(&cache));
+                let subtitles = super::release_catalog::subtitle_index();
+                let _ = sender.send((catalog, subtitles));
             }) {
             Ok(_) => {
                 self.catalog_lookup = Some(receiver);
@@ -889,14 +914,14 @@ impl SetupWindow {
             return;
         };
         let result = match receiver.try_recv() {
-            Ok(catalog) => Some(catalog),
+            Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
         self.catalog_lookup = None;
         self.catalog_checked = Some(Instant::now());
         match result {
-            Some(catalog) => {
+            Some((catalog, subtitles)) => {
                 let label = if catalog.offline {
                     "备用下载版本"
                 } else if catalog.cached {
@@ -904,25 +929,63 @@ impl SetupWindow {
                 } else {
                     "上游数据库最新版本"
                 };
+                let music_missing_mission = installed_version(&self.resource_dir, Channel::Music)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                    && !hearclear::subtitle_updates::music_features(
+                        &self.resource_dir,
+                        &self.language,
+                    )
+                    .mission_lyrics;
+                let note = if music_missing_mission {
+                    "当前音乐库不含剧情音乐（需上游完整资源包）；字幕可用下方语言包单独更新。"
+                } else {
+                    "安装后，游戏里关掉再打开该频道即可。警频解包建议预留 12 GB。"
+                };
                 set_text(
                     self.download_hint,
-                    &format!(
-                        "{label}  {}\n安装后，游戏里关掉再打开该频道即可。警频解包建议预留 12 GB。",
-                        catalog.newest
-                    ),
+                    &format!("{label}  {}\n{note}", catalog.newest),
                 );
                 set_text(self.status, catalog.status.as_deref().unwrap_or(""));
                 self.catalog = Some(catalog);
+                match subtitles {
+                    Ok(index) => {
+                        self.subtitle_catalog = Some(index);
+                        self.subtitle_error = None;
+                    }
+                    Err(error) => {
+                        self.subtitle_catalog = None;
+                        self.subtitle_error = Some(error);
+                    }
+                }
             }
             None => {
                 set_text(self.download_hint, "版本查询未完成，可以重新检查更新。");
                 set_text(self.status, "版本查询意外退出。");
+                self.subtitle_catalog = None;
+                self.subtitle_error = Some("字幕语言包查询意外退出。".into());
             }
         }
         self.refresh_download_options();
     }
 
+    fn subtitle_plan(&self) -> Vec<hearclear::subtitle_updates::Survey> {
+        let Some(index) = &self.subtitle_catalog else {
+            return Vec::new();
+        };
+        hearclear::subtitle_updates::survey(&self.resource_dir, &self.language, index)
+    }
+
+    fn subtitle_available(&self) -> bool {
+        self.subtitle_plan()
+            .iter()
+            .any(|item| item.status.available_bytes().is_some())
+    }
+
     fn refresh_download_options(&self) {
+        let music_features =
+            hearclear::subtitle_updates::music_features(&self.resource_dir, &self.language);
         for (pack, button) in Pack::ALL.into_iter().zip(self.packs) {
             let current = installed_version(&self.resource_dir, pack.channel())
                 .ok()
@@ -964,6 +1027,9 @@ impl SetupWindow {
                     let _ = write!(label, " · {:.1} MB", size as f64 / (1u64 << 20) as f64);
                 }
             }
+            if pack == Pack::Music && current.is_some() && !music_features.mission_lyrics {
+                label.push_str(" · 不含剧情音乐");
+            }
             set_text(button, &label);
         }
         let mut label = String::from("增量更新包");
@@ -998,6 +1064,75 @@ impl SetupWindow {
             }
         }
         set_text(self.upgrade, &label);
+        let plan = self.subtitle_plan();
+        let available = plan
+            .iter()
+            .filter_map(|item| item.status.available_bytes())
+            .collect::<Vec<_>>();
+        let incompatible = plan
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.status,
+                    hearclear::subtitle_updates::Status::IncompatibleAudio { .. }
+                )
+            })
+            .count();
+        let current = plan
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.status,
+                    hearclear::subtitle_updates::Status::Current { .. }
+                )
+            })
+            .count();
+        let missing = plan
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.status,
+                    hearclear::subtitle_updates::Status::MissingAudio
+                )
+            })
+            .count();
+        let mut subtitle_label = String::from("字幕语言包");
+        if self.catalog_lookup.is_some() {
+            subtitle_label.push_str(" · 正在检查…");
+        } else if self.subtitle_error.is_some() {
+            subtitle_label.push_str(" · 暂时查不到更新");
+        } else if self.subtitle_catalog.is_some() {
+            use std::fmt::Write;
+            if !available.is_empty() {
+                let bytes: u64 = available.iter().sum();
+                let _ = write!(subtitle_label, " · {} 项可更新 · ", available.len());
+                if bytes >= 1 << 20 {
+                    let _ = write!(
+                        subtitle_label,
+                        "{:.1} MB",
+                        bytes as f64 / (1u64 << 20) as f64
+                    );
+                } else {
+                    let _ = write!(subtitle_label, "{} KB", bytes.div_ceil(1024));
+                }
+            } else if incompatible > 0 {
+                let _ = write!(subtitle_label, " · {incompatible} 项需先更新识别库");
+            } else if current > 0 {
+                let _ = write!(subtitle_label, " · 已是最新（{current} 项）");
+            } else if missing > 0 {
+                subtitle_label.push_str(" · 安装识别库后可用");
+            } else {
+                subtitle_label.push_str(" · 暂无可更新项");
+            }
+        }
+        set_text(self.subtitles_update, &subtitle_label);
+        if available.is_empty()
+            && self.catalog_lookup.is_none()
+            && self.job.is_none()
+            && checked(self.subtitles_update)
+        {
+            preferences::set_checked(self.subtitles_update, false);
+        }
         self.refresh_download_selection();
     }
 
@@ -1039,6 +1174,12 @@ impl SetupWindow {
             .is_some_and(|catalog| catalog.upgrade.is_some());
         selected += usize::from(chosen_upgrade);
         unavailable += usize::from(chosen_upgrade && !upgrade_available);
+        let chosen_subtitles = checked(self.subtitles_update);
+        let subtitles_available = self.subtitle_available();
+        selected += usize::from(chosen_subtitles);
+        unavailable += usize::from(chosen_subtitles && !subtitles_available);
+        let selectable_subtitles = !busy && (checking || subtitles_available || chosen_subtitles);
+        unsafe { EnableWindow(self.subtitles_update, i32::from(selectable_subtitles)) };
         // 已经应用过的增量包不给再勾（点了也只是白跑一遍下载校验）。
         let upgrade_done = matches!(self.upgrade_state(), resources::UpgradeState::Applied(_));
         let selectable_upgrade = !upgrade_done
@@ -1052,7 +1193,7 @@ impl SetupWindow {
         } else if self.catalog.is_none() {
             "请先检查更新，可提前勾选资源。".into()
         } else if selected == 0 {
-            "勾选要下载的完整库；增量更新包需要先有警频库。".into()
+            "勾选要下载的完整库、字幕语言包；增量更新包需要先有警频库。".into()
         } else if unavailable != 0 {
             format!("已选 {selected} 项，其中 {unavailable} 项暂不可下载。请取消该项或重新检查。")
         } else {
@@ -1265,7 +1406,27 @@ impl SetupWindow {
                 return;
             }
         }
-        if selected.is_empty() && !wants_upgrade {
+        let wants_subtitles = checked(self.subtitles_update);
+        let subtitle_index = if wants_subtitles {
+            let Some(index) = self.subtitle_catalog.clone() else {
+                set_text(
+                    self.status,
+                    "字幕语言包索引还没查到，请先点「检查更新」；已安装的识别库本身仍可正常使用。",
+                );
+                return;
+            };
+            if !self.subtitle_available() {
+                set_text(
+                    self.status,
+                    "当前没有可安装的字幕语言包更新（可能已是最新，或需要先更新对应识别库）。",
+                );
+                return;
+            }
+            Some(index)
+        } else {
+            None
+        };
+        if selected.is_empty() && !wants_upgrade && !wants_subtitles {
             set_text(self.status, "请至少选择一个资源库。");
             return;
         }
@@ -1273,6 +1434,9 @@ impl SetupWindow {
         let mut names: Vec<&str> = selected.iter().map(|(pack, _)| pack.label()).collect();
         if wants_upgrade {
             names.push("增量更新包");
+        }
+        if wants_subtitles {
+            names.push("字幕语言包");
         }
         let names = names.join("、");
         if !confirm(
@@ -1292,6 +1456,7 @@ impl SetupWindow {
         let worker_cancel = Arc::clone(&cancel);
         let root = self.resource_dir.clone();
         let cache = self.download_dir.clone();
+        let subtitle_locale = self.language.clone();
         // 增量包按 mods 目录定位已装的库，和整包用的是同一个根。
         let mods = self.directory.clone();
         let spawn = thread::Builder::new()
@@ -1348,6 +1513,29 @@ impl SetupWindow {
                             Err(error) => failed.push(format!("{label}：{error}")),
                         }
                     }
+                    // 字幕语言包只写各识别库下的 languages/<locale>/ 独立文件，
+                    // 不碰旧包原有字幕；校验不通过就保留旧文件并报错。
+                    if let Some(index) = subtitle_index {
+                        match resources::install_subtitle_updates(
+                            &index,
+                            &root,
+                            &subtitle_locale,
+                            &cache,
+                            &worker_cancel,
+                            &status,
+                            &progress,
+                        ) {
+                            Ok(messages) if !messages.is_empty() => {
+                                installed.extend(messages);
+                                let _ = sender.send(Update::SubtitlesDone);
+                            }
+                            Ok(_) => {}
+                            Err(error) if worker_cancel.load(Ordering::Relaxed) => {
+                                return Err(error)
+                            }
+                            Err(error) => failed.push(format!("字幕语言包：{error}")),
+                        }
+                    }
                     if failed.is_empty() {
                         return Ok(installed.join("\n"));
                     }
@@ -1386,6 +1574,11 @@ impl SetupWindow {
                 Ok(Update::Upgraded) => {
                     preferences::set_checked(self.upgrade, false);
                     // 应用成功后重画增量那一行，让「已应用（警频库 → X）」立刻出现。
+                    self.refresh_download_options();
+                    continue;
+                }
+                Ok(Update::SubtitlesDone) => {
+                    preferences::set_checked(self.subtitles_update, false);
                     self.refresh_download_options();
                     continue;
                 }
@@ -1596,10 +1789,12 @@ unsafe extern "system" fn window_proc(
                         (DOWNLOAD, BN_CLICKED) => state.start(),
                         (REFRESH_RELEASES, BN_CLICKED) => state.check_catalog(),
                         (OPEN_RESOURCES, BN_CLICKED) => state.open_resources(),
-                        // 四个整库和增量包都要跟着刷新一次：它们共用「已选 N 项」
-                        // 和下载按钮的启用状态。
+                        // 四个整库、增量包和字幕语言包都要跟着刷新一次：它们共用
+                        // 「已选 N 项」和下载按钮的启用状态。
                         (_, BN_CLICKED)
-                            if state.packs.contains(&lparam) || lparam == state.upgrade =>
+                            if state.packs.contains(&lparam)
+                                || lparam == state.upgrade
+                                || lparam == state.subtitles_update =>
                         {
                             state.refresh_download_selection();
                         }

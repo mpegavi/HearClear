@@ -483,3 +483,25 @@ PCM 复核并保存该声道样本（N01）；流式候选在 `analyze` 入口�
 真实音频/标注素材保持 BLOCKED，未伪造结果（O07）。逐项交付与证据见
 `docs/upstream-algo-v2.30-delivery.md`。
 
+## 2026-12-17 · 剧情音乐字幕与上游资源线兼容
+
+按上游 `v2.2.5.9` 与 2026-12 资源梳理，移植 `mission_song_probe.py` / `mission_lyrics.py`
+到 `src/mission_song_probe.rs`、`src/mission_lyrics.rs`，并在 `Library` 中实现 drop-in 语言包
+发现/校验、`source_only` 与 `mission-lyrics.json` 自动发现，接入 Music 频道 `Radio` 的窗口推进
+与歌词输出；安装器在资源包携带可选剧情文件时一并提取。上游数据库独立包不含 `mission-lyrics.json`
+和 670 条 mission cue（全功能包/翻译仓库语言包才提供），真实资源已实测加载；随后补齐剧情
+会话持久化（应用实例临时目录、原子写入与 worker 重启/语言切换恢复）、Music 频道 125 ms
+focused 额外扫描（不改动普通窗口时序）以及扁平倒排索引和 `Arc` 歌词缓存，详见
+`docs/upstream-vlp-2026-12-delta.md` 第三节。
+
+## 2026-12-17 · 字幕语言包更新与升级界面
+
+在设置窗口「资源下载」页新增独立「字幕语言包」更新：`src/subtitle_updates.rs` 实现翻译仓库
+protocol 1 索引解析校验、按识别库 `audio_revision` 判定可用性、`.sqlite.gz` 基线解压/绑定/
+完整性校验以及原子 drop-in 安装；`release_catalog::subtitle_index` 拉取索引，
+`resources::install_subtitle_updates` 依次下载并安装；索引含 `patches` 时先按最少字节选链
+（同价取完整基线），严格校验补丁绑定/译文操作后在副本事务中应用并校验，失败自动回退完整
+基线。旧数据库包、增量更新包、旧 manifest 与旧字幕路径保持兼容，语言包只追加
+`languages/<locale>/<resource>.sqlite`；界面标注可更新项数/体积、已是最新、需先更新识别库，
+旧 Music 包缺剧情音乐时标注「不含剧情音乐」。真实翻译仓库 v1.2.0 的 Music 基线与旧 Music
+识别库已实测安装通过；Windows 图形分支需 CI/实机验证。

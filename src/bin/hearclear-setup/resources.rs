@@ -114,6 +114,154 @@ pub fn fetch(
     })
 }
 
+/// Download and install the available independent subtitle language packs for
+/// the selected language. Each baseline is a drop-in under the installed pack's
+/// `languages/<locale>/` directory, so older database packs stay usable and
+/// failed verification leaves the previously installed subtitle files untouched.
+#[cfg(windows)]
+pub fn install_subtitle_updates(
+    index: &hearclear::subtitle_updates::Index,
+    resource_root: &Path,
+    locale: &str,
+    cache: &Path,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
+) -> Result<Vec<String>> {
+    check_cancel(cancel)?;
+    let surveys = hearclear::subtitle_updates::survey(resource_root, locale, index);
+    let mut installed = Vec::new();
+    let mut failures = Vec::new();
+    for survey in surveys {
+        if survey.status.available_bytes().is_none() {
+            continue;
+        }
+        let Some(row) = index.row(&survey.locale, &survey.resource_id) else {
+            continue;
+        };
+        let label = subtitle_resource_label(&row.resource_id);
+        let plan = match hearclear::subtitle_updates::plan_update(row, resource_root) {
+            Ok(plan) => plan,
+            Err(error) => {
+                failures.push(format!("{label}：{error}"));
+                continue;
+            }
+        };
+        if plan.is_current() {
+            continue;
+        }
+        let bytes = plan.bytes();
+        status(format!(
+            "正在更新{label}字幕语言包（{}，约 {} KB）…",
+            row.locale,
+            bytes.div_ceil(1024)
+        ));
+        progress(0, bytes);
+        let mut patch_failure: Option<String> = None;
+        if plan.uses_patches() {
+            let mut archives = std::collections::BTreeMap::new();
+            let mut downloaded = true;
+            for asset in &plan.assets {
+                let download = Download {
+                    version: BUNDLED_VERSION,
+                    filename: asset.filename.clone(),
+                    digest: asset.sha256.clone(),
+                    size: Some(asset.bytes),
+                    url: asset.url.clone(),
+                    published: None,
+                };
+                let patch_label = format!("{label}字幕补丁");
+                match cache_archive(&download, cache, cancel, &patch_label, status, progress) {
+                    Ok(archive) => {
+                        archives.insert(asset.filename.clone(), archive);
+                    }
+                    Err(error) if cancel.load(Ordering::Relaxed) => return Err(error),
+                    Err(error) => {
+                        patch_failure = Some(error.to_string());
+                        downloaded = false;
+                        break;
+                    }
+                }
+            }
+            if downloaded {
+                status(format!("正在校验并应用{label}字幕补丁…"));
+                progress(0, 0);
+                match hearclear::subtitle_updates::install_patch_chain(
+                    row,
+                    resource_root,
+                    &plan,
+                    &archives,
+                ) {
+                    Ok(_) => {
+                        installed.push(format!(
+                            "{label}字幕语言包已更新到修订 {}（{}，增量补丁）。游戏已打开时，关掉再打开该频道即可。",
+                            row.resource_revision, row.locale
+                        ));
+                        continue;
+                    }
+                    Err(error) if cancel.load(Ordering::Relaxed) => return Err(error),
+                    Err(error) => patch_failure = Some(error.to_string()),
+                }
+            }
+        }
+        if let Some(error) = &patch_failure {
+            status(format!("{label}增量更新失败，改用完整语言包：{error}"));
+            progress(0, 0);
+        }
+        let download = Download {
+            version: BUNDLED_VERSION,
+            filename: row.baseline.filename.clone(),
+            digest: row.baseline.sha256.clone(),
+            size: Some(row.baseline.bytes),
+            url: row.baseline.url.clone(),
+            published: None,
+        };
+        let archive = match cache_archive(&download, cache, cancel, &label, status, progress) {
+            Ok(archive) => archive,
+            Err(error) if cancel.load(Ordering::Relaxed) => return Err(error),
+            Err(error) => {
+                failures.push(format!("{label}：{error}"));
+                continue;
+            }
+        };
+        status(format!("正在校验并安装{label}字幕语言包…"));
+        progress(0, 0);
+        match hearclear::subtitle_updates::install_baseline(row, resource_root, &archive) {
+            Ok(_) => installed.push(match &patch_failure {
+                Some(_) => format!(
+                    "{label}字幕语言包已更新到修订 {}（{}，完整语言包）。游戏已打开时，关掉再打开该频道即可。",
+                    row.resource_revision, row.locale
+                ),
+                None => format!(
+                    "{label}字幕语言包已更新到修订 {}（{}）。游戏已打开时，关掉再打开该频道即可。",
+                    row.resource_revision, row.locale
+                ),
+            }),
+            Err(error) if cancel.load(Ordering::Relaxed) => return Err(error),
+            Err(error) => failures.push(match &patch_failure {
+                Some(patch) => format!("{label}：{error}（增量更新：{patch}）"),
+                None => format!("{label}：{error}"),
+            }),
+        }
+    }
+    if !failures.is_empty() {
+        installed.extend(failures);
+        return Err(installed.join("\n").into());
+    }
+    Ok(installed)
+}
+
+#[cfg(windows)]
+fn subtitle_resource_label(resource_id: &str) -> &'static str {
+    match resource_id {
+        "radio" => "电台与播客",
+        "music" => "音乐歌词",
+        "npc" => "路人对白",
+        "police_unified" => "警频字幕",
+        _ => "识别库",
+    }
+}
+
 /// Download `item` into the cache (or reuse a verified copy) and hand back the path.
 #[cfg(windows)]
 fn cache_archive(
@@ -905,7 +1053,7 @@ fn install_compact(
     for file in RADIO_FILES {
         extract(zip, ready, &format!("{name}/{file}"), cancel)?;
     }
-    Ok(serde_json::json!({
+    let mut entry = serde_json::json!({
         "id": name,
         "backend": "compact",
         "database": format!("{name}/tracks.sqlite"),
@@ -916,7 +1064,38 @@ fn install_compact(
             "zh-Hant": format!("{name}/subtitles.zh-Hant.sqlite"),
             "default": format!("{name}/subtitles.zh-Hans.sqlite")
         }
-    }))
+    });
+    if name == "music" {
+        // The full GameSub distribution additionally carries the story-song
+        // bank and drop-in language packs. Older database-only archives omit
+        // them, so extract them only when the archive actually has them.
+        let mut optional = Vec::new();
+        if zip
+            .file_names()
+            .any(|candidate| candidate == "GameSub/music/mission-lyrics.json")
+        {
+            optional.push("music/mission-lyrics.json".to_string());
+        }
+        for locale in ["zh-Hans", "zh-Hant"] {
+            let relative = format!("languages/{locale}/music.sqlite");
+            if zip
+                .file_names()
+                .any(|candidate| candidate == format!("GameSub/{relative}"))
+            {
+                optional.push(relative);
+            }
+        }
+        for relative in &optional {
+            extract(zip, ready, relative, cancel)?;
+        }
+        if optional
+            .iter()
+            .any(|relative| relative == "music/mission-lyrics.json")
+        {
+            entry["mission_lyrics"] = "music/mission-lyrics.json".into();
+        }
+    }
+    Ok(entry)
 }
 
 /// Install the NPC pack. A packed distribution carries the upstream

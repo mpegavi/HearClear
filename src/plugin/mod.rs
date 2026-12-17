@@ -319,6 +319,10 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     }
     let mut queues = Vec::new();
     let mut workers = Vec::new();
+    // Per app instance: one-shot mission progress survives a channel worker
+    // restart or language switch, and disappears when this session ends.
+    let mission_session = MissionSession::create();
+    let mission_session_path = mission_session.path().map(Path::to_path_buf);
     // J09: radio and music share one actual streaming front (one resampler +
     // extractor over the same captured audio), matching upstream
     // `BroadcastFront`; votes stay in each channel's own session/library.
@@ -349,6 +353,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         } else {
             None
         };
+        let mission_session = mission_session_path.clone();
         workers.push(
             thread::Builder::new()
                 .name(format!("GameSub {}", channel.id()))
@@ -365,6 +370,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
                             controls: &controls,
                             log: &log,
                             front,
+                            mission_session,
                         };
                         runner.run(worker_queue);
                     }));
@@ -417,7 +423,47 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     for worker in workers {
         let _ = worker.join();
     }
+    drop(mission_session);
     Ok(())
+}
+
+/// Temporary directory holding this app instance's mission persistence file.
+struct MissionSession {
+    directory: Option<PathBuf>,
+    file: Option<PathBuf>,
+}
+
+impl MissionSession {
+    fn create() -> Self {
+        let pid = unsafe { GetCurrentProcessId() };
+        let directory = std::env::temp_dir().join(format!("hearclear-mission-session-{pid}"));
+        let _ = std::fs::remove_dir_all(&directory);
+        match std::fs::create_dir_all(&directory) {
+            Ok(()) => {
+                let file = directory.join("mission-session.json");
+                Self {
+                    directory: Some(directory),
+                    file: Some(file),
+                }
+            }
+            Err(_) => Self {
+                directory: None,
+                file: None,
+            },
+        }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+}
+
+impl Drop for MissionSession {
+    fn drop(&mut self) {
+        if let Some(directory) = &self.directory {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
 }
 
 fn is_enabled(mask: &AtomicU8, channel: Channel) -> bool {
@@ -432,6 +478,7 @@ struct ChannelWorker<'a> {
     controls: &'a LiveControls,
     log: &'a Path,
     front: Option<Arc<BroadcastFront>>,
+    mission_session: Option<PathBuf>,
 }
 
 impl ChannelWorker<'_> {
@@ -478,7 +525,12 @@ impl ChannelWorker<'_> {
                 self.publish(ChannelStatus::Missing, "", "");
             } else {
                 match (|| {
-                    let radio = Radio::open_channel(&self.root, &self.language, self.channel)?;
+                    let radio = Radio::open_channel_with_session(
+                        &self.root,
+                        &self.language,
+                        self.channel,
+                        self.mission_session.as_deref(),
+                    )?;
                     // Where the reference rows of a known recording come from.
                     // The NPC admission path needs them for every candidate, so
                     // `none` in the log means the pack cannot confirm a known

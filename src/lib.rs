@@ -16,6 +16,8 @@ mod latest_queue;
 mod library;
 pub mod lyric_text;
 mod media_balance;
+mod mission_lyrics;
+mod mission_song_probe;
 mod overlap;
 mod pcm_stream;
 #[cfg(any(windows, test))]
@@ -46,6 +48,7 @@ pub mod release_feed;
 pub mod resource_prepare;
 #[cfg(windows)]
 pub mod runtime_status;
+pub mod subtitle_updates;
 pub mod wav;
 
 pub use settings::{

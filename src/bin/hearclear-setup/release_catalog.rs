@@ -47,6 +47,17 @@ pub fn check(cache: Option<&Path>) -> Catalog {
     Catalog::check(&mut Curl, cache)
 }
 
+/// Independent subtitle language index from the translation repository.
+pub use hearclear::subtitle_updates::Index as SubtitleIndex;
+
+pub fn subtitle_index() -> std::result::Result<SubtitleIndex, String> {
+    let mut fetcher = Curl;
+    let text = fetcher
+        .get(hearclear::subtitle_updates::DEFAULT_INDEX)
+        .map_err(|error| error.to_string())?;
+    SubtitleIndex::parse(&text).map_err(|error| error.to_string())
+}
+
 /// 把 curl 的报错翻译成人能看懂的话。
 fn curl_error(stderr: &[u8]) -> String {
     let message: String = String::from_utf8_lossy(stderr)

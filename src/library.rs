@@ -32,6 +32,8 @@ pub struct Library {
     pub police_metadata_path: Option<PathBuf>,
     pub spectral_path: Option<PathBuf>,
     pub police_reset_path: Option<PathBuf>,
+    /// Where the story-song bank (`mission-lyrics.json`) lives, when present.
+    mission_lyrics_path: Option<PathBuf>,
     references: References,
     pub reference_notice: Option<String>,
     /// Why the NPC conversation data could not be loaded, if it failed.
@@ -45,6 +47,9 @@ pub struct Library {
     stream_stamp: Option<crate::stream_index::Stamp>,
     police_aliases: bool,
     preferred_subtitle: bool,
+    /// True when the selected subtitle database is for another locale, or
+    /// there is none: only the original text is shown.
+    subtitle_source_only: bool,
     /// Unified police packs keep several source recordings of one cue as
     /// separate `tracks` rows (`reference_sources`). Every variant votes for
     /// its representative — the smallest `n` of its `canonical_source_id`
@@ -82,6 +87,8 @@ struct Resource {
     database: PathBuf,
     subtitles: Option<SubtitlePaths>,
     config: Option<ConfigSource>,
+    #[serde(default)]
+    mission_lyrics: Option<PathBuf>,
     index: Option<PathBuf>,
     templates: Option<PathBuf>,
     police_metadata: Option<PathBuf>,
@@ -132,6 +139,285 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     serde_json::from_str(content.trim_start_matches('\u{feff}'))
         .map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+const LOCALE_FALLBACKS: &[(&str, &[&str])] = &[("zh-hant", &["zh-Hans"]), ("es-419", &["es"])];
+
+pub(crate) fn valid_locale(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&first.len()) || !first.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut extra = 0;
+    for part in parts {
+        if extra >= 3
+            || !(2..=8).contains(&part.len())
+            || !part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            return false;
+        }
+        extra += 1;
+    }
+    true
+}
+
+pub(crate) fn locale_candidates(language: &str) -> Result<Vec<String>> {
+    if !valid_locale(language) {
+        return Err(format!("Invalid GameSub locale: {language:?}").into());
+    }
+    let mut candidates = vec![language.to_string()];
+    if let Some((_, fallbacks)) = LOCALE_FALLBACKS
+        .iter()
+        .find(|(locale, _)| *locale == language.to_lowercase())
+    {
+        candidates.extend(fallbacks.iter().map(|fallback| (*fallback).to_string()));
+    }
+    Ok(candidates)
+}
+
+fn is_chinese_locale(language: &str) -> bool {
+    valid_locale(language)
+        && language
+            .split('-')
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case("zh"))
+}
+
+/// Upstream `resources._source_only`: only the original text should be shown
+/// when there is no subtitle database, or the installed one is another locale.
+fn source_only(db: &Db, language: &str) -> bool {
+    let installed = metadata(db, "language").ok().flatten();
+    match installed {
+        Some(tag) if !tag.is_empty() => {
+            let tag = tag.to_lowercase();
+            let candidates = locale_candidates(language).unwrap_or_default();
+            !candidates
+                .iter()
+                .any(|candidate| candidate.to_lowercase() == tag)
+        }
+        _ => !is_chinese_locale(language),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubtitleKind {
+    DropIn,
+    Locale,
+    Default,
+}
+
+struct SubtitleOption {
+    path: PathBuf,
+    kind: SubtitleKind,
+    locale: String,
+    root: Option<PathBuf>,
+    relative: Option<PathBuf>,
+}
+
+impl SubtitleOption {
+    fn open(&self, database: &Db, rid: &str) -> Result<Db> {
+        if matches!(self.kind, SubtitleKind::DropIn) {
+            if let (Some(root), Some(relative)) = (&self.root, &self.relative) {
+                let canonical_root = fs::canonicalize(root)?;
+                let canonical_path = fs::canonicalize(&self.path)?;
+                if canonical_path != canonical_root.join(relative) {
+                    return Err(format!(
+                        "{}: subtitle pack must not redirect through a link",
+                        self.path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        let db = Db::open(&self.path)?;
+        let expected = metadata(database, "resource_id")?;
+        if expected.as_deref().is_none_or(|value| value.is_empty())
+            || metadata(&db, "resource_id")?.as_deref() != expected.as_deref()
+            || (matches!(self.kind, SubtitleKind::DropIn) && expected.as_deref() != Some(rid))
+        {
+            return Err(format!("{}: subtitle resource differs", self.path.display()).into());
+        }
+        let generation = metadata(database, "audio_revision")?;
+        if generation.as_deref().is_none_or(|value| value.is_empty())
+            || metadata(&db, "audio_revision")?.as_deref() != generation.as_deref()
+        {
+            return Err(format!("{}: subtitle audio revision differs", self.path.display()).into());
+        }
+        let locale = metadata(&db, "language")?;
+        if matches!(self.kind, SubtitleKind::DropIn)
+            && locale.as_deref().is_none_or(|value| !valid_locale(value))
+        {
+            return Err(format!(
+                "{}: subtitle language missing or invalid",
+                self.path.display()
+            )
+            .into());
+        }
+        if !self.locale.is_empty() {
+            if let Some(locale) = locale.as_deref() {
+                if !locale.is_empty() && locale.to_lowercase() != self.locale.to_lowercase() {
+                    return Err(format!(
+                        "{}: subtitle language differs from its installation directory or manifest",
+                        self.path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        let schema = metadata(&db, "schema_version")?;
+        let db_format = metadata(&db, "subtitle_db_format")?;
+        if !matches!(schema.as_deref(), None | Some("1"))
+            || !matches!(db_format.as_deref(), None | Some("1"))
+        {
+            return Err(format!(
+                "{}: unsupported subtitle database format",
+                self.path.display()
+            )
+            .into());
+        }
+        if db_format.as_deref() == Some("1") {
+            db.prepare("SELECT cue_id,source_rev FROM subtitle_cue LIMIT 0")?;
+        }
+        if matches!(self.kind, SubtitleKind::DropIn) && !db.table_exists("subtitle_cue")? {
+            return Err(format!("{}: subtitle_cue table missing", self.path.display()).into());
+        }
+        db.prepare("SELECT audio_id,a,b,src,zh,speaker FROM subtitle_cue LIMIT 0")?;
+        if rid == "police_unified" && db.table_exists("subtitle_sources")? {
+            db.prepare("SELECT canonical_source_id,source_asset_id FROM subtitle_sources LIMIT 0")?;
+        }
+        Ok(db)
+    }
+}
+
+/// Upstream `resources._subtitle_options`: locale-matched drop-ins under
+/// `languages/<locale>/<rid>.sqlite` first, then manifest locale entries, then
+/// the manifest default.
+fn subtitle_options(
+    root: &Path,
+    rid: &str,
+    language: &str,
+    configured: Option<&SubtitlePaths>,
+) -> Result<Vec<SubtitleOption>> {
+    let candidates = locale_candidates(language)?;
+    let mut directories: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let languages = root.join("languages");
+    let usable = fs::symlink_metadata(&languages)
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        .unwrap_or(false);
+    if usable {
+        if let Ok(entries) = fs::read_dir(&languages) {
+            let mut dirs: Vec<(String, PathBuf)> = entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    if !valid_locale(&name) {
+                        return None;
+                    }
+                    let file_type = entry.file_type().ok()?;
+                    if file_type.is_symlink() || !file_type.is_dir() {
+                        return None;
+                    }
+                    Some((name, entry.path()))
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, path) in dirs {
+                directories
+                    .entry(name.to_lowercase())
+                    .or_default()
+                    .push(path);
+            }
+        }
+    }
+    let mut configured_map: Vec<(String, PathBuf)> = Vec::new();
+    let mut fallback: Option<PathBuf> = None;
+    match configured {
+        None => {}
+        Some(SubtitlePaths::Single(path)) => {
+            if !path.as_os_str().is_empty() {
+                fallback = Some(path.clone());
+            }
+        }
+        Some(SubtitlePaths::Languages(map)) => {
+            for (key, path) in map {
+                configured_map.push((key.clone(), path.clone()));
+                if key == "default" {
+                    fallback = Some(path.clone());
+                }
+            }
+        }
+    }
+    let mut by_locale: HashMap<String, PathBuf> = HashMap::new();
+    for (key, path) in &configured_map {
+        if valid_locale(key) {
+            by_locale.insert(key.to_lowercase(), path.clone());
+        }
+    }
+    let safe_id = !rid.is_empty()
+        && rid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    let mut options = Vec::new();
+    for candidate in &candidates {
+        let key = candidate.to_lowercase();
+        if safe_id {
+            if let Some(group) = directories.get(&key) {
+                let mut sorted = group.clone();
+                sorted.sort_by_key(|dir| {
+                    dir.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_none_or(|name| name != candidate)
+                });
+                for directory in sorted {
+                    let pack = directory.join(format!("{rid}.sqlite"));
+                    let present = fs::symlink_metadata(&pack)
+                        .map(|meta| meta.is_file() || meta.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if present {
+                        let relative = pack.strip_prefix(root).ok().map(Path::to_path_buf);
+                        options.push(SubtitleOption {
+                            path: pack,
+                            kind: SubtitleKind::DropIn,
+                            locale: candidate.clone(),
+                            root: Some(root.to_path_buf()),
+                            relative,
+                        });
+                    }
+                }
+            }
+        }
+        let selected = configured_map
+            .iter()
+            .find(|(name, _)| name == candidate)
+            .map(|(_, path)| path)
+            .or_else(|| by_locale.get(&key));
+        if let Some(path) = selected {
+            if !path.as_os_str().is_empty() {
+                options.push(SubtitleOption {
+                    path: root.join(path),
+                    kind: SubtitleKind::Locale,
+                    locale: candidate.clone(),
+                    root: None,
+                    relative: None,
+                });
+            }
+        }
+    }
+    if let Some(path) = fallback {
+        if !path.as_os_str().is_empty() {
+            options.push(SubtitleOption {
+                path: root.join(path),
+                kind: SubtitleKind::Default,
+                locale: String::new(),
+                root: None,
+                relative: None,
+            });
+        }
+    }
+    Ok(options)
 }
 
 fn resource_root(root: &Path, channel: Channel) -> Result<PathBuf> {
@@ -216,7 +502,9 @@ impl Library {
         let mut track_index_path = None;
         let mut track_postings_paths: Option<(PathBuf, PathBuf, PathBuf)> = None;
         let manifest_path = root.join("resources.json");
-        let (database_path, subtitles_path, index, config) = if manifest_path.try_exists()? {
+        let (database_path, subtitle_options, index, config, mission_lyrics_path) = if manifest_path
+            .try_exists()?
+        {
             let manifest: Manifest = read_json(&manifest_path)?;
             if manifest.version != 1 {
                 return Err("Expected GameSub resource manifest version 1".into());
@@ -269,24 +557,34 @@ impl Library {
                 }
                 _ => return Err(format!("Unsupported {id} backend {}", entry.backend).into()),
             };
-            let subtitles = match entry.subtitles {
-                None => None,
-                Some(SubtitlePaths::Single(path)) => Some(root.join(path)),
-                Some(SubtitlePaths::Languages(paths)) => Some(
-                    root.join(
-                        paths
-                            .get(language)
-                            .or_else(|| paths.get("default"))
-                            .ok_or("Subtitle language missing")?,
-                    ),
-                ),
+            let subtitle_options = subtitle_options(&root, id, language, entry.subtitles.as_ref())?;
+            let mission_lyrics_path = if channel == Channel::Music {
+                match &entry.mission_lyrics {
+                    Some(path) if !path.as_os_str().is_empty() => Some(root.join(path)),
+                    Some(_) => None,
+                    None => [
+                        "recognition/music/mission-lyrics.json",
+                        "music/mission-lyrics.json",
+                    ]
+                    .iter()
+                    .map(|name| root.join(name))
+                    .find(|path| path.is_file()),
+                }
+            } else {
+                None
             };
             let config = match entry.config {
                 Some(ConfigSource::Path(path)) => read_json(&root.join(path))?,
                 Some(ConfigSource::Inline(config)) => config,
                 None => EngineConfig::default(),
             };
-            (root.join(entry.database), subtitles, index, config)
+            (
+                root.join(entry.database),
+                subtitle_options,
+                index,
+                config,
+                mission_lyrics_path,
+            )
         } else if channel == Channel::Radio {
             let names = if language == "zh-Hant" {
                 [
@@ -318,9 +616,10 @@ impl Library {
             (
                 database
                     .ok_or_else(|| format!("No GameSub radio database in {}", root.display()))?,
-                None,
+                Vec::new(),
                 None,
                 config,
+                None,
             )
         } else {
             return Err(format!("No {id} resource in {}", root.display()).into());
@@ -363,25 +662,21 @@ impl Library {
             warm_file(&database_path, 256 << 20);
             Postings::Sqlite
         };
-        let subtitles = if let Some(path) = subtitles_path {
-            let subtitles = Db::open(&path)?;
-            for key in ["resource_id", "audio_revision"] {
-                let expected = metadata(&database, key)?;
-                if expected.is_none() || expected != metadata(&subtitles, key)? {
-                    return Err(format!(
-                        "{} differs from the {id} database ({key})",
-                        path.display()
-                    )
-                    .into());
-                }
+        let mut selected_subtitle = None;
+        for option in &subtitle_options {
+            if let Ok(db) = option.open(&database, id) {
+                let only =
+                    matches!(option.kind, SubtitleKind::Default) && source_only(&db, language);
+                selected_subtitle = Some((db, only));
+                break;
             }
-            subtitles.prepare(
-                "SELECT a,b,src,zh,speaker FROM subtitle_cue WHERE audio_id=?1 ORDER BY a",
-            )?;
-            Some(subtitles)
+        }
+        let (subtitles, subtitle_source_only) = if let Some((db, only)) = selected_subtitle {
+            db.prepare("SELECT a,b,src,zh,speaker FROM subtitle_cue WHERE audio_id=?1 ORDER BY a")?;
+            (Some(db), only)
         } else {
             database.prepare("SELECT a,b,src,zh,speaker FROM cue WHERE n=?1 ORDER BY a")?;
-            None
+            (None, source_only(&database, language))
         };
 
         let mut tracks = HashMap::new();
@@ -573,6 +868,7 @@ impl Library {
             police_metadata_path,
             spectral_path,
             police_reset_path,
+            mission_lyrics_path,
             references,
             reference_notice,
             npc_notice,
@@ -582,10 +878,24 @@ impl Library {
             stream_stamp,
             police_aliases,
             preferred_subtitle,
+            subtitle_source_only,
             variant_representative,
             variant_groups,
             reference_identities,
         })
+    }
+
+    pub fn mission_lyrics_path(&self) -> Option<&Path> {
+        self.mission_lyrics_path.as_deref()
+    }
+
+    fn localized_cues(&self, mut cues: Vec<Cue>) -> Vec<Cue> {
+        if self.subtitle_source_only {
+            for cue in &mut cues {
+                cue.translation.clear();
+            }
+        }
+        cues
     }
 
     /// 会话层的参考索引；没有就退回整窗重算（线上老包没有这一份）。
@@ -830,14 +1140,14 @@ impl Library {
                 .database
                 .prepare("SELECT a,b,src,zh,speaker FROM cue WHERE n=?1 ORDER BY a")?;
             rows.integer_arg(1, track)?;
-            return read_cues(rows);
+            return Ok(self.localized_cues(read_cues(rows)?));
         };
         let read = |audio_id: &str| {
             let mut rows = subtitles.prepare(
                 "SELECT a,b,src,zh,speaker FROM subtitle_cue WHERE audio_id=?1 ORDER BY a",
             )?;
             rows.text_arg(1, audio_id)?;
-            read_cues(rows)
+            Ok(self.localized_cues(read_cues(rows)?))
         };
         let audio_id = &self.tracks[&track].id;
         if self.preferred_subtitle {
@@ -867,6 +1177,83 @@ impl Library {
             }
         }
         Ok(selected)
+    }
+
+    pub(crate) fn subtitle_db_present(&self) -> bool {
+        self.subtitles.is_some()
+    }
+
+    /// Raw subtitle rows by audio id, for mission song cue lookup. Unlike
+    /// [`Self::cues`] this does not drop malformed rows; the mission bank
+    /// validates them itself.
+    pub(crate) fn cues_by_id(&self, audio_id: &str) -> Result<Vec<Cue>> {
+        let Some(subtitles) = &self.subtitles else {
+            return Ok(Vec::new());
+        };
+        let mut rows = subtitles
+            .prepare("SELECT a,b,src,zh,speaker FROM subtitle_cue WHERE audio_id=?1 ORDER BY a")?;
+        rows.text_arg(1, audio_id)?;
+        let mut cues = Vec::new();
+        while rows.step()? {
+            cues.push(Cue {
+                start: rows.real(0),
+                end: rows.real(1),
+                source: rows.text(2),
+                translation: rows.text(3),
+                speaker: rows.text(4),
+            });
+        }
+        Ok(self.localized_cues(cues))
+    }
+
+    /// Music metadata by public track id, matching upstream `music.song_metadata`.
+    pub(crate) fn song_metadata_by_id(
+        &self,
+        audio_id: &str,
+    ) -> Result<Option<(String, String, f64)>> {
+        let Some((track, duration)) = self
+            .tracks
+            .iter()
+            .find(|(_, track)| track.id == audio_id)
+            .map(|(&track, value)| (track, value.duration))
+        else {
+            return Ok(None);
+        };
+        let mut row = self
+            .database
+            .prepare("SELECT info FROM tracks WHERE n=?1")?;
+        row.integer_arg(1, track)?;
+        if !row.step()? {
+            return Ok(None);
+        }
+        let Ok(info) = serde_json::from_str::<serde_json::Value>(&row.text(0)) else {
+            return Ok(None);
+        };
+        let Some(categories) = info.get("categories").and_then(serde_json::Value::as_array) else {
+            return Ok(None);
+        };
+        if !categories
+            .iter()
+            .any(|category| category.as_str() == Some("music"))
+        {
+            return Ok(None);
+        }
+        let Some(title) = info.get("title").and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
+        if title.trim().is_empty() {
+            return Ok(None);
+        }
+        let artist = match info.get("artist") {
+            None => "",
+            Some(serde_json::Value::String(artist)) => artist.as_str(),
+            _ => return Ok(None),
+        };
+        Ok(Some((
+            title.trim().to_string(),
+            artist.trim().to_string(),
+            duration,
+        )))
     }
 
     pub fn track_title(&self, track: i64) -> Result<(String, String)> {
