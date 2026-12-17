@@ -934,6 +934,18 @@ impl Sequence {
             .find(|h| h.rid == row.rid && h.view == row.view && h.aligned == Some(row.origin))
     }
 
+    /// 上游 `_process`：同一时刻最多两路真实声源（含仍在续跟的 follower）。
+    /// 起新的联合确认对之前，已有 follower 必须都属于这一对；否则这一对跳过，
+    /// 免得前一段的第三路声音叠在活动列表里继续累积证据。
+    fn followers_allow_pair(&self, left: &Row, right: &Row) -> bool {
+        self.followers.iter().all(|h| {
+            h.aligned.is_some_and(|aligned| {
+                (h.public == left.public && (aligned - left.origin).abs() < 0.16)
+                    || (h.public == right.public && (aligned - right.origin).abs() < 0.16)
+            })
+        })
+    }
+
     /// 上游 `_surrounds_last`：短促的插话可能先锁定。晚到的长句要重新拿到
     /// 显示，必须在插话开始之前就已经拟合、在上一句停止之后又有一个不相交的
     /// 正块——共享前缀不算，只有插话区间里的声音也不算。
@@ -1166,6 +1178,9 @@ impl Sequence {
                 }
                 let left = &distinct[i];
                 let right = &distinct[j];
+                if !self.followers_allow_pair(left, right) {
+                    continue;
+                }
                 let (Some(ref_l), Some(ref_r)) =
                     (source.reference(left.rid), source.reference(right.rid))
                 else {
@@ -1920,5 +1935,52 @@ mod tests {
                 "共享前缀不能作为独立声音联合确认"
             );
         }
+    }
+
+    fn pair_row(public: &str, origin: f64) -> Row {
+        Row {
+            ok: true,
+            score: 1.0,
+            public: public.to_string(),
+            variant: public.to_string(),
+            rid: 1,
+            origin,
+            aligned: origin,
+            view: 0,
+            blocks: 2,
+            contrary: 0,
+            hashes: 6,
+            recall: 0.0,
+            spectrum: 0,
+            age: 0.0,
+            independent_ok: true,
+            competitive_contradictions: 0,
+            joint: false,
+            fit: (0.0, 0.0),
+            block_map: HashMap::new(),
+        }
+    }
+
+    /// 上游「最多两路同时声源（含 follower）」：已有 follower 不属于这一对时，
+    /// 不能再起新的联合确认对；覆盖活动 follower 的对不受影响。
+    #[test]
+    fn an_unrelated_follower_blocks_a_new_joint_pair() {
+        let mut sequence = Sequence::new(RUN_RATE, 2);
+        let mut follower = Hyp::new(9, "OLD".to_string(), "OLD".to_string(), 0, 0.0, 0.0);
+        follower.aligned = Some(0.0);
+        sequence.followers.push(follower);
+        let a = pair_row("A", 1.0);
+        let b = pair_row("B", 1.0);
+        assert!(
+            !sequence.followers_allow_pair(&a, &b),
+            "活动 follower 之外的第三路不能起新的联合确认对"
+        );
+        let old = pair_row("OLD", 0.0);
+        assert!(
+            sequence.followers_allow_pair(&old, &a),
+            "覆盖活动 follower 的对仍然允许"
+        );
+        sequence.followers.clear();
+        assert!(sequence.followers_allow_pair(&a, &b));
     }
 }

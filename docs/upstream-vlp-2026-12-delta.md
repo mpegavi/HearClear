@@ -86,8 +86,9 @@ v2.36.6 已逐条移植：
 | `_process()` 拆出 `_evaluate()` 重试 | 早期种子对齐差几个采样时，换一个对齐（只用还没试过的块）再验一次；独立验证成功、位置动了超过 1 个采样、且原来没确认或新分数高 0.10 以上才替换 | 已：`evaluate()` + `process()` 包装；沿用原 `Hyp` 对象原地更新 |
 | `retrieval_lag` 宽限 | 晚到的救援结果按实测检索延迟给宽限：`0.35 + retrieval_lag`，上限 0.75 秒；提名时声音已经放完的窗口不给 | 已：`Hyp.retrieval_lag = end - arrival.stamp`；此前我们统一的 1.20 秒放行窗口被这条替换 |
 | 发布后从活动假设移除 | 已发布的那条假设从 `states` 拿走（留在 followers 续跟），否则它的旧结论留在 rows 里当「势均力敌的对手」 | 已：`self.states.retain(...)`；上游用例 `a_longer_voice_confirmed_after_a_short_interruption` 正是由此暴露我们此前缺这一步 |
-| `recover_short_candidates(early=True)` | 短候选回收放到 6 秒以内、跨度门 0.16 秒（上游统一序列路径默认开启） | 已部分：`radio.rs::supplement_short()` 的种子上限放到 6 秒、抬票跨度门降到 0.16 秒；但 `probe_pass` 的准入跨度门 `POLICE_MINIMUM_SUPPORT = 0.5` 保持不变——我们只有一条探针路径，候选门与流门共用，一起降到 0.16 会把大量噪声候选放进波形复核 |
-| `police_residual._subtract()` | 残差提名里按 90 ms 块估局部增益（向全局收缩、限幅 0.25–2×、相对全局变化不到 25% 仍走全局）再线性插值相减 | 已：`radio.rs::subtract_present()`，替换原先的单一全局增益相减 |
+| 联合确认的 followers 上限守卫 | 同一时刻最多两路真实声源（含 follower）：已有 follower 不属于拟选的这一对时，不再起新的联合确认对 | 已（v2.36.7）：`police_sequence.rs::followers_allow_pair()` |
+| `recover_short_candidates(early=True)` / `_candidates(early=True)` | 短候选回收放到 6 秒以内、候选准入跨度门 0.16 秒；流式资格门仍是 0.5 秒 | 已（v2.36.7）：`radio.rs::supplement_short()` 的种子上限 6 秒、抬票跨度 0.16 秒；`probe_pass` 的候选准入改用 `POLICE_CANDIDATE_MINIMUM_SPAN = 0.16`，流式资格门单独保留 `POLICE_STREAM_MINIMUM_SUPPORT = 0.5` |
+| `police_residual._subtract()` + early 残差提名 | 残差提名里按 90 ms 块估局部增益再相减；early 模式残差候选也走 `_candidates(early=True, short_rescue=True)`：种子 4 票（短录音靠轨道索引补回常见哈希），最终要 6 个不同哈希、最近窗口 2 个以上帧尾、跨度 ≥ 0.16 秒、位置合法 | 已（v2.36.6/v2.36.7）：`radio.rs::subtract_present()` 逐块变增益；`police_residual_nominate` 按 early 口径重建候选证据（`residual_hits`/`residual_evidence`），用逐轨参考行补回被封顶倒排挡掉的常见哈希 |
 | `spreadpeaksinvector()` | 高斯峰扩散改成一次 NumPy 运算 | 不适用：等价实现已在我们 `fingerprint.rs` 里（Rust 侧没有 Python 循环开销） |
 
 ### 保留的既有差异（不是漏移植）
@@ -116,5 +117,7 @@ v2.36.6 已逐条移植：
 - 卡面语义这一轮补齐了三处与上游的差距：字段级交集不再整条作废、地点凭标准化标识合并、
   英文原名只当显示数据（v2.36.5）。
 - 识别侧七项改动在 v2.36.6 逐条移植（交替说话联合确认、弱声保留、插话不先锁定、重拟合重试、
-  检索延迟宽限、发布后移出活动假设、残差逐块变增益），短候选回收只取 early 窗口、准入跨度门
-  维持我们的 0.5；`spreadpeaksinvector` 不适用。
+  检索延迟宽限、发布后移出活动假设、残差逐块变增益）。
+- v2.36.7 再补三项：联合确认的 followers 上限守卫、候选准入跨度 0.16 与流式资格门 0.5 拆开、
+  残差提名走 early `_candidates(early=True, short_rescue=True)`（4 票种子、轨道索引补常见哈希、
+  6 哈希/2 帧尾/0.16 秒跨度/位置门）；`spreadpeaksinvector` 不适用。

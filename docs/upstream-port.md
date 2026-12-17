@@ -23,7 +23,7 @@
 | `unified_catalog.py` | 151 | library.rs | 等价 | 我们用 SQLite catalog；统一变体按 canonical_source_id 并到最小代表行（`canonical_track`/`unified_variants`），投票/输出/复核池统一按代表行与全部变体展开 |
 | `npc_native.py` | 218 | library.rs | 等价 | 路人的整库查询在 Rust 里 |
 | `priority_verify.py` | 266 | radio.rs::nomination_votes / police_pass | 已 | 候选上限 3、票数门、fresh、position 门 |
-| `police_sequence.py` | 584 | police_sequence.rs | 已 | 因果假设、续跟、优先确认已对齐 2026-07 快照；2026-12 新版的交替说话联合确认（`alternating_joint`）、弱声保留（`has_distinct_audio`）、插话不先锁定（`surrounds_last`）、重拟合重试（`evaluate`/`process`）、`retrieval_lag` 宽限、发布后移出活动假设已在 v2.36.6 落地；保留我们既有门限差异（strong 0.50、nh≥4、尾块 1.20、修剪 1.5、续跟 0.60），见 `docs/upstream-vlp-2026-12-delta.md` |
+| `police_sequence.py` | 584 | police_sequence.rs | 已 | 因果假设、续跟、优先确认已对齐 2026-07 快照；2026-12 新版的交替说话联合确认（`alternating_joint`）、弱声保留（`has_distinct_audio`）、插话不先锁定（`surrounds_last`）、重拟合重试（`evaluate`/`process`）、`retrieval_lag` 宽限、发布后移出活动假设已在 v2.36.6 落地，联合确认的 followers 上限守卫（`followers_allow_pair`）在 v2.36.7 补齐；保留我们既有门限差异（strong 0.50、nh≥4、尾块 1.20、修剪 1.5、续跟 0.60），见 `docs/upstream-vlp-2026-12-delta.md` |
 | `police_semantics.py` | 363 | `police_status/metadata.rs` | 已 | 句式作用域修正 + LP 的 `normalize_player_effects`/`sanitize_player_effects` 逐条移植 |
 | `police_metadata.py` | 673 | `police_status/metadata.rs` | 已 | 载具/移动/重要度投影；`project()` 各阶段逐条对齐；2026-12 新版的 10 个原生地点槽位、`unit_identity` 单位归并均已对齐，`*En` 英文原名为显示数据，我们的卡面只出中文故不产出 |
 | `police_ui_metadata.py` | 1028 | `police_status/metadata.rs` + `police_status.rs` | 已 | `materialize_effects`/`common_effects` 逐条移植；`apply_reviewed_effects` 的 HUD 侧由我们的 `Status` 承担；2026-12 新版的 `original_slot` 宽松绑定、英文标签只当显示数据（`report_fields`/`shared_labels` 语义）、地点按 `placeKey` 配对已在 `merge_common_fact`/`semantic_values` 落地（v2.36.5） |
@@ -31,8 +31,8 @@
 | `police_clothing.py` | 80 | police_status.rs | 等价 | 衣着部位局部更新；2026-12 新版补的 `typeEn` 英文原名不产出（卡面只出中文），稳定键 `typeKey` 已有 |
 | `police_support.py` | 119 | police_status.rs | 已 | 支援阶段词；2026-12 新版的 `unit_identity`（稳定单位 ID）与我们的 `UNIT_ALIASES` 等价 |
 | `police_discovery_process.py` | 299 | radio.rs 发现线程 | 等价 | 我们用线程而不是子进程 |
-| `police_candidates.py` | 50 | radio.rs::recover_short | 部分 | 短候选回收已对齐 2026-07 快照；`early=True` 的回收窗口（6 秒录音、0.16 秒跨度）已在 `supplement_short` 落地（v2.36.6），但 `probe_pass` 准入跨度门维持 `POLICE_MINIMUM_SUPPORT = 0.5`（上游 early 流门 0.16），我们不抄 |
-| `police_residual.py` | 75 | radio.rs::police_residual_nominate | 已 | 抑制后残差提名已对齐 2026-07 快照；`_subtract` 的逐块变增益相减（90 ms 块、向全局收缩、0.25–2× 限幅、<25% 变化走全局）已在 `subtract_present` 落地（v2.36.6） |
+| `police_candidates.py` | 50 | radio.rs::recover_short | 已 | 短候选回收已对齐 2026-07 快照；`early=True` 的回收窗口（6 秒录音、0.16 秒跨度）在 `supplement_short` 落地（v2.36.6），`probe_pass` 候选准入跨度门 0.16 与流式资格门 0.5 已在 v2.36.7 拆开 |
+| `police_residual.py` | 75 | radio.rs::police_residual_nominate | 已 | 抑制后残差提名已对齐 2026-07 快照；`_subtract` 的逐块变增益相减在 `subtract_present` 落地（v2.36.6）；early 模式的 `_candidates(early=True, short_rescue=True)`（4 票种子、轨道索引补常见哈希、6 哈希/2 帧尾/0.16 秒跨度/位置门）在 v2.36.7 落地 |
 | `police_reset_audio.py` | 117 | police_reset.rs | 已 | 追捕结束音匹配滤波 |
 | `spectral_templates.py` | 245 | spectral.rs | 已 | 短提示频谱模板 |
 | `waveform_templates.py` | 155 | police_waveform.rs | 已 | DCT 波形模板 |

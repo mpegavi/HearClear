@@ -6719,8 +6719,12 @@ struct NpcQuality {
 /// 整句被拒，表现为「有声但不出字幕」。
 const NPC_MIN_VOTES: usize = 4;
 
-/// 警频候选的支持跨度下限，与上游流式准入一致（`stream_provider.py:145`）。
-const POLICE_MINIMUM_SUPPORT: f64 = 0.5;
+/// 警频候选准入的支持跨度下限（上游 `_candidates(early=True)` 的 0.16 s）。
+/// 候选过了这一关交给序列/波形复核确认；它与流式资格门的 0.5 s 分开，
+/// 否则 early 回收窗口抬上来的短候选会在 `probe_pass` 被自己的准入挡掉。
+const POLICE_CANDIDATE_MINIMUM_SPAN: f64 = 0.16;
+/// 警频流式准入的支持跨度下限（上游 `stream_provider.py:145`）。
+const POLICE_STREAM_MINIMUM_SUPPORT: f64 = 0.5;
 /// 警频**准入**票数。和 `POLICE_CANDIDATE_VOTES = 6` 不是一回事：
 /// 6 票是「这一窗的证据够格做波形确认」，只有拿得到波形库的线程才用得上；
 /// 警频的地标搜索跑在发现线程里（`Radio::open_searcher`，没有 `police` 资源），
@@ -7153,6 +7157,70 @@ fn subtract_present(present: &[f32], reference: &[f32], gain: f64, sr: f64) -> V
         out.push(p - (smooth * f64::from(*r)) as f32);
     }
     out
+}
+
+/// 残差候选的命中证据：把一条录音的参考行和残差查询哈希按 ±1 帧位移对齐。
+///
+/// 与上游 `_candidates` 为选定候选重建 `hits_by_center` 的语义一致；用逐轨
+/// 参考行而不是倒排表，常见哈希被 `max_postings` 挡在倒排之外时也能补回来。
+fn residual_hits(
+    query: &BTreeMap<u32, BTreeSet<i32>>,
+    rows: &[(i32, u32)],
+    shift: i64,
+) -> Vec<(u32, i32)> {
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    for &(reference, hash) in rows {
+        let Some(times) = query.get(&hash) else {
+            continue;
+        };
+        for &offset in times {
+            if (i64::from(reference) - i64::from(offset) - shift).abs() <= 1
+                && seen.insert((hash, offset))
+            {
+                hits.push((hash, offset));
+            }
+        }
+    }
+    hits
+}
+
+struct ResidualEvidence {
+    unique: usize,
+    ends: usize,
+    span: f64,
+}
+
+/// 上游 `_candidates` 的候选项证据口径：不同哈希数、最近 `fresh` 窗口里的不同
+/// 帧尾数、以及命中查询帧的跨度。
+fn residual_evidence(
+    hits: &[(u32, i32)],
+    frame: f64,
+    duration: f64,
+    fresh: f64,
+) -> ResidualEvidence {
+    let mut unique = HashSet::new();
+    let mut ends = HashSet::new();
+    let mut low = i32::MAX;
+    let mut high = i32::MIN;
+    for &(hash, offset) in hits {
+        unique.insert(hash);
+        low = low.min(offset);
+        high = high.max(offset);
+        let endpoint = offset + (hash & 63) as i32;
+        if f64::from(endpoint) * frame >= duration - fresh {
+            ends.insert(endpoint);
+        }
+    }
+    ResidualEvidence {
+        unique: unique.len(),
+        ends: ends.len(),
+        span: if low <= high {
+            f64::from(high - low) * frame
+        } else {
+            0.0
+        },
+    }
 }
 
 impl Radio {
@@ -8530,7 +8598,7 @@ impl Radio {
         };
         // 上游的 125 ms 是**采集窗**，配的是参考峰扫描（`npc_startup.py`：拿库里
         // 那条录音的峰在这一小段上对齐），不是地标投票。我们的投票要在同一窗里
-        // 凑够 `POLICE_MINIMUM_SUPPORT`（0.5 s）的支撑和 4 票，0.6 s 的尾窗永远
+        // 凑够 0.22 s 的支撑和 4 票，0.6 s 的尾窗永远
         // 凑不出来——v2.2.6 把路人搬上发现线程时顺手把提交窗也切成了 0.6 s，
         // 于是每窗都是 `no_candidate`、一句都上不了屏。节奏留在 125 ms，窗口
         // 交整个缓冲（识别的证据在缓冲里，不在最后 0.6 s）。
@@ -10270,10 +10338,14 @@ impl Radio {
         if hashes.is_empty() {
             return None;
         }
+        let mut residual_query: BTreeMap<u32, BTreeSet<i32>> = BTreeMap::new();
+        for &(offset, hash) in &hashes {
+            residual_query.entry(hash).or_default().insert(offset);
+        }
         let main_id = self.library.tracks.get(&main.track)?.id.clone();
         let mut tally: VoteMap = VoteMap::default();
         let mut postings = Vec::new();
-        for (index, (frame, hash)) in hashes.into_iter().enumerate() {
+        for (index, &(frame_offset, hash)) in hashes.iter().enumerate() {
             if index % 64 == 0 && self.budget_exceeded() {
                 self.budget_limited = true;
                 return None;
@@ -10286,7 +10358,9 @@ impl Radio {
                 if track == main.track {
                     continue;
                 }
-                *tally.entry((track, offset - i64::from(frame))).or_insert(0) += 1;
+                *tally
+                    .entry((track, offset - i64::from(frame_offset)))
+                    .or_insert(0) += 1;
             }
         }
         // 每条录音只取它最好的那个偏移，避免同一录音多个偏移叠加成假票数。
@@ -10297,31 +10371,80 @@ impl Radio {
                 *entry = (votes, shift);
             }
         }
+        // 上游 `police_residual.proposals` 在 early 模式下走
+        // `_candidates(hashes, duration, early=True, short_rescue=True)`：
+        // 种子门槛 4 票（短录音可以靠轨道索引补回常见哈希），候选最终仍要
+        // 6 个不同哈希、最近窗口里至少 2 个帧尾、跨度 ≥ 0.16 秒，且位置落在
+        // 录音范围内。此前这里只看 6 票，既没有帧尾/跨度口径，也补不回
+        // 被封顶倒排挡在外面的常见哈希。
+        const RESIDUAL_SEED_VOTES: usize = 4;
         const RESIDUAL_VOTES: usize = 6;
+        const RESIDUAL_EARLY_MINIMUM_SPAN: f64 = 0.16;
+        const RESIDUAL_SEEDS: usize = 16;
         let frame_seconds = HOP as f64 / rate;
+        let fresh = self.library.config.fresh;
+        let frames = (query_duration / frame_seconds).ceil() as i64;
         // 上游 police_residual 按 canonical_source 排除：同一段声音的其它变体
         // 不是「第二个人」。不减掉同源变体的话，锁定位置稍有偏差时残差里会留下
         // 同一句的平移副本，被当成第二个警员报出来（幻影第二路）。
         let main_variant = variant_of(&self.library, main.track);
-        let mut best: Option<(i64, usize, i64)> = None;
-        for (track, (votes, shift)) in per_track {
-            if votes < RESIDUAL_VOTES {
-                continue;
-            }
-            if variant_of(&self.library, track) == main_variant {
-                continue;
-            }
+        let mut seeds: Vec<(i64, usize, i64)> = per_track
+            .into_iter()
+            .filter(|&(track, (votes, _))| {
+                votes >= RESIDUAL_SEED_VOTES && variant_of(&self.library, track) != main_variant
+            })
+            .map(|(track, (votes, shift))| (track, votes, shift))
+            .collect();
+        seeds.sort_unstable_by(|left, right| {
+            right
+                .1
+                .cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        let mut best: Option<(usize, usize, i64, i64)> = None;
+        for (track, votes, shift) in seeds.into_iter().take(RESIDUAL_SEEDS) {
             let Some(info) = self.library.tracks.get(&track) else {
                 continue;
             };
             if info.id == main_id {
                 continue;
             }
-            if best.map_or(true, |(_, top, _)| votes > top) {
-                best = Some((track, votes, shift));
+            let position = shift as f64 * frame_seconds + query_duration;
+            if !(0.0..=info.duration + 0.12).contains(&position) {
+                continue;
+            }
+            let (unique, accepted) =
+                match self
+                    .library
+                    .reference_rows(track, shift - 1, shift + frames + 1)
+                {
+                    Ok(Some(rows)) => {
+                        let hits = residual_hits(&residual_query, &rows, shift);
+                        let evidence =
+                            residual_evidence(&hits, frame_seconds, query_duration, fresh);
+                        (
+                            evidence.unique,
+                            evidence.unique >= RESIDUAL_VOTES
+                                && evidence.ends >= 2
+                                && evidence.span >= RESIDUAL_EARLY_MINIMUM_SPAN,
+                        )
+                    }
+                    // 没有逐轨参考行时退回旧口径：只看倒排票数。
+                    Ok(None) => (votes, votes >= RESIDUAL_VOTES),
+                    Err(_) => continue,
+                };
+            if !accepted {
+                continue;
+            }
+            let better = best.is_none_or(|(top_unique, top_votes, _, _)| {
+                unique > top_unique || (unique == top_unique && votes > top_votes)
+            });
+            if better {
+                best = Some((unique, votes, track, shift));
             }
         }
-        let (track, _, shift) = best?;
+        let (_, _, track, shift) = best?;
         Some(Match {
             track,
             position: (shift as f64 * frame_seconds + query_duration).max(0.0),
@@ -10349,7 +10472,7 @@ impl Radio {
         // 上游 2026-12 版的 early 窗口（统一序列路径默认开启）：短候选的上限
         // 从 SHORT_SECONDS（2 秒）放到 6 秒，跨度门从 0.5 秒降到 0.16 秒——
         // 2～6 秒的警频同样会被常见哈希的封顶挡在回收之外。抬票之后仍要过
-        // probe_pass 的准入（span ≥ POLICE_MINIMUM_SUPPORT 与波形复核）。
+        // probe_pass 的候选准入（span ≥ POLICE_CANDIDATE_MINIMUM_SPAN）与波形复核。
         const SHORT_CANDIDATE_VOTES: usize = 6;
         const EARLY_MAX_SECONDS: f64 = 6.0;
         const EARLY_MINIMUM_SPAN: f64 = 0.16;
@@ -11161,14 +11284,12 @@ impl Radio {
                     }
                 }
             }
-            // Upstream's streaming gate keeps a candidate only when at least
-            // two hashes land in the freshly captured tail and the support
-            // spans half a second (`stream_provider.py:145`). A police line is
-            // short, so the shorter span would let a two-hash coincidence in
-            // 0.2 s go to the expensive DCT check, which then has to say no.
+            // 上游 2026-12 的 early 候选门（`_candidates(early=True)`）只要
+            // 0.16 s 跨度：短促警频靠序列的跨窗确认与波形复核兜底；流式资格门
+            // （`police_stream_eligible_grouped`）另有 0.5 s，两者口径分开。
             let span = f64::from(last - first) * frame;
             let minimum_span = if self.channel == Channel::Police {
-                POLICE_MINIMUM_SUPPORT
+                POLICE_CANDIDATE_MINIMUM_SPAN
             } else {
                 0.22
             };
@@ -14343,7 +14464,7 @@ fn police_stream_eligible_grouped(
             hit.position >= 0.0
                 && hit.age <= fresh
                 && hit.fresh_ends >= 2
-                && hit.support_span >= 0.5
+                && hit.support_span >= POLICE_STREAM_MINIMUM_SUPPORT
         })
         .collect();
     // K02: 领先门按声道独立判定。某一声道上领头候选不够 margin 倍，只放弃
@@ -21767,5 +21888,53 @@ mod r_fix_tests {
             worst < 1e-6,
             "constant gain must use the global path: {worst}"
         );
+    }
+
+    /// 残差候选的命中证据：参考行与残差查询按 ±1 帧位移对齐，常见哈希/多帧
+    /// 命中不会重复计数；帧尾必须落在最近 fresh 窗口里，跨度按命中查询帧算。
+    #[test]
+    fn residual_evidence_counts_unique_hashes_fresh_ends_and_span() {
+        let frame = HOP as f64 / 11025.0;
+        let duration = 1.0;
+        let fresh = 0.6;
+        let mut query: BTreeMap<u32, BTreeSet<i32>> = BTreeMap::new();
+        // 三个参考事件：两个落在最近 fresh 窗口里（帧尾不同），一个很早。
+        let hashes = [101u32, 102, 103, 104];
+        for (hash, frame_offset) in [(101u32, 60i32), (102, 62), (103, 10), (104, 61)] {
+            query.entry(hash).or_default().insert(frame_offset);
+        }
+        let rows: Vec<(i32, u32)> = vec![
+            (60, 101), // 对应 query 60（位移 0）
+            (63, 102), // |63 - 62| = 1 → 命中
+            (11, 103),
+            (61, 104),
+            (200, 999), // 查询里没有这个哈希
+        ];
+        let hits = residual_hits(&query, &rows, 0);
+        assert_eq!(hits.len(), 4, "四命中：{hits:?}");
+        // 第二个相同 (hash, offset) 不重复计数。
+        let mut doubled = rows.clone();
+        doubled.push((60, 101));
+        assert_eq!(residual_hits(&query, &doubled, 0).len(), 4);
+        let evidence = residual_evidence(&hits, frame, duration, fresh);
+        assert_eq!(evidence.unique, 4);
+        // 帧尾 = offset + (hash & 63)，是否落在最近 fresh 窗口里按帧尾时刻算。
+        let expected_ends = hashes
+            .iter()
+            .zip([60i32, 62, 10, 61])
+            .filter(|(hash, offset)| {
+                f64::from(offset + (**hash & 63) as i32) * frame >= duration - fresh
+            })
+            .count();
+        assert_eq!(evidence.ends, expected_ends);
+        let span = f64::from(62 - 10) * frame;
+        assert!((evidence.span - span).abs() < 1e-9, "{:?}", evidence.span);
+        // 位移 1：参考行 60..63 都相对查询帧 59..62 差 1 → 仍命中同批事件。
+        let shifted = residual_hits(&query, &rows, 1);
+        assert_eq!(shifted.len(), 4);
+        // 只有 1 个哈希时不够 RESIDUAL_VOTES。
+        let sparse = residual_hits(&query, &rows[..1], 0);
+        let empty = residual_evidence(&sparse, frame, duration, fresh);
+        assert_eq!(empty.unique, 1);
     }
 }
