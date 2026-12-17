@@ -2951,6 +2951,50 @@ impl Intelligence {
         );
     }
 
+    /// 这次播报算不算「新的一轮警情」。
+    ///
+    /// 可靠的新事件（追捕/警戒阶段、警方当场目视、有现场角色的报案）才开启
+    /// 新一轮。但警情播报会被游戏反复重播：同一句「区域警戒」几分钟后又播
+    /// 一次，内容和卡片上已有的完全一样——那是重播，不是新事件。重播不该把
+    /// 整张卡清空（新事件才清），所以这里比一次内容：状态/等级（或地点）与
+    /// 已有事实不同才算新事件。
+    fn starts_new_incident(&self, fact: &Fact) -> bool {
+        if !fact_starts_incident(fact) {
+            return false;
+        }
+        let Some(mut key) = fact.key() else {
+            return true;
+        };
+        self.bind_subject(&mut key);
+        let stored = match fact.target.as_str() {
+            // 目视事实的键里带来源与观察者后缀，同一个人可能有多条；比最近的一条。
+            "visual" => self
+                .fields
+                .iter()
+                .filter(|(field, _)| field.target == "visual" && field.subject == key.subject)
+                .max_by(|(_, left), (_, right)| {
+                    left.observed_at
+                        .partial_cmp(&right.observed_at)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(_, stored)| stored),
+            _ => self.fields.get(&key),
+        };
+        let Some(stored) = stored else {
+            return true;
+        };
+        // 只比内容本身：播报的来源限定词（转述/警员/时间范围）每次可能不同，
+        // 那不是新事件。
+        let compared: &[&str] = match fact.target.as_str() {
+            "wantedPhase" => &["state", "level"],
+            "visual" => &["state", "subjectScope"],
+            _ => &["place", "placeKey"],
+        };
+        compared
+            .iter()
+            .any(|name| stored.value(name) != fact.value(name))
+    }
+
     fn apply(&mut self, report: &Report, onset: f64) {
         let terminal = report.terminal.or_else(|| {
             report
@@ -2986,14 +3030,21 @@ impl Intelligence {
         // 目视或有现场角色的新报案）才开启新一轮；普通的外貌补充、支援、
         // 追踪器或疑似通报留在结束摘要之外，不复活旧事实，也不继承旧轮。
         if self.incident == Incident::Ended {
-            if !report.facts.iter().any(fact_starts_incident) {
+            if !report
+                .facts
+                .iter()
+                .any(|fact| self.starts_new_incident(fact))
+            {
                 self.trace_incident("ignored_after_end", onset, &report.asset_id, 0);
                 return;
             }
             self.reset_incident(onset);
             self.trace_incident("open", onset, &report.asset_id, 0);
         } else if self.incident == Incident::Active
-            && report.facts.iter().any(fact_starts_incident)
+            && report
+                .facts
+                .iter()
+                .any(|fact| self.starts_new_incident(fact))
             && self
                 .updated
                 .is_some_and(|updated| onset - updated >= FACT_HISTORY)
@@ -11784,6 +11835,36 @@ mod tests {
         let text = display_card_text(&status.display_card(201.0).unwrap());
         assert!(text.contains("新风貌"), "{text}");
         assert!(!text.contains("旧风貌"), "{text}");
+    }
+
+    #[test]
+    fn a_repeated_phase_does_not_wipe_the_card() {
+        // 现场回放（2.36.0，19630 秒）：同一句「区域警戒」（heat level 1）在
+        // 上一轮最后更新 90 秒之后又被播了一次，内容和卡片上已有的一致。
+        // 重播不是新事件，之前它被当成新一轮：整张卡被清空，只剩标题
+        // 「区域警戒 · 目标特征未知」，直到 56 秒后才有新的播报。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat","level":"1"}},
+                {"target":"location","values":{"role":"incident_site","place":"典当城"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat","level":"1"}}
+            ])),
+            300.0,
+            300.0,
+        );
+        assert_eq!(
+            status.facts.round_id, 1,
+            "the same phase again is not a new round"
+        );
+        let text = display_card_text(&status.display_card(301.0).unwrap());
+        assert!(text.contains("事发地：典当城"), "{text}");
     }
 
     fn display_card_text(card: &display_model::DisplayCard) -> String {
