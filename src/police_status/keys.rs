@@ -53,7 +53,7 @@ pub(super) fn semantic_values(values: &BTreeMap<String, String>) -> BTreeMap<Str
 /// |---|---|
 /// | `incident` | 案发地点（一次性的、不会被新地点覆盖） |
 /// | `known` | 当前有效地点（目视、报案、附近） |
-/// | `historical` | 最后目击 / 最后已知位置（独立槽，不覆盖当前地点） |
+/// | `historical` | 最后目击位置（独立槽，不覆盖当前地点；与已知地点老化后的「最后已知位置」区分） |
 /// | `possible` | 疑似地点（独立槽，不覆盖确定地点） |
 /// | `travel_direction` | 通报方向（与地点无关，独立过期） |
 /// | `travel_route` | 行驶路线 / 车道（≠ 方向） |

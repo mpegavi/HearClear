@@ -1532,6 +1532,32 @@ struct SearchHeading<'a> {
     included: [Option<&'a FieldKey>; 3],
 }
 
+/// 一条只报载具类别的「特殊载具」通报是不是在说另一辆车。
+///
+/// 「嫌犯开着一辆拖拉机」在元数据里是 `mode: vehicle` + 具体类别；如果卡片
+/// 上还记着之前报的型号（或另一个类别），按换车处理，旧型号不再保留。
+/// 只写了 `mode: vehicle` 而没有类别（「嫌犯在车里」）不算换车——那种笼统
+/// 说法仍保留已知车型；同时点名型号的通报是补充说明，也不算。
+fn names_another_vehicle(fact: &Fact, old: &KnownField) -> bool {
+    if fact.value("mode") != "vehicle"
+        || !fact.value("model").is_empty()
+        || !fact.value("modelKey").is_empty()
+    {
+        return false;
+    }
+    let class = [fact.value("vehicleClassKey"), fact.value("vehicleClass")]
+        .into_iter()
+        .find(|value| !value.is_empty());
+    let Some(class) = class else {
+        return false;
+    };
+    let old_model = !old.value("model").is_empty() || !old.value("modelKey").is_empty();
+    let old_class = [old.value("vehicleClassKey"), old.value("vehicleClass")]
+        .into_iter()
+        .find(|value| !value.is_empty());
+    old_model || old_class.is_some_and(|old_class| old_class != class)
+}
+
 /// 播音没直接说「看见」，但事实本身是警员当场看到嫌犯
 /// （`police_semantics.py:218-253`）：这类情报上游补一条目视。
 /// 只有经过审阅的「新事件」才开启新一轮警情。外貌补充、一般支援、追踪器、
@@ -3412,10 +3438,19 @@ impl Intelligence {
             return false;
         }
 
+        // 「嫌犯开着一辆拖拉机」这类通报只点名了载具类别，而且用的是笼统的
+        // vehicle 移动方式：它说的是另一辆车，不是给旧车补一条说明。上游
+        // （Veyra 2.2.5 `police_metadata.py::_mobility`）在移动方式从具体类型
+        // 变成 vehicle 时整条替换，旧型号随之作废；这里按同一口径换车，卡片
+        // 只显示新报的类别，而不是让旧型号把类别藏起来。
+        let replaced_vehicle = key.target == "mobility"
+            && previous
+                .is_some_and(|old| old.observed_at < onset && names_another_vehicle(fact, old));
         let changed_vehicle = key.target == "mobility"
             && (fact.operation == "replace"
                 || fact.value("newVehicle") == "true"
                 || matches!(fact.value("mode"), "foot" | "on_foot")
+                || replaced_vehicle
                 || previous.is_some_and(|old| {
                     old.observed_at < onset && {
                         [
@@ -3497,6 +3532,7 @@ impl Intelligence {
         // kind unless the report explicitly replaces the vehicle.
         if key.target == "mobility"
             && fact.operation != "replace"
+            && !replaced_vehicle
             && fact.value("mode") == "vehicle"
         {
             if let Some(mode) = previous
@@ -4574,13 +4610,17 @@ fn field_text(key: &FieldKey, values: &BTreeMap<String, String>) -> Option<Strin
                 ("deployment", false) => "警力部署点",
                 ("incident", true) => "疑似事发地",
                 ("incident", false) => "事发地",
+                // 历史槽位与「已知地点」老化后的「最后已知位置」分开写：
+                // 一条旧的目击记录不能和卡片上仍有效的地点同名。疑似的一律
+                // 走下面的「疑似地点」，不另造说法。
+                ("historical", false) => "最后目击位置",
                 (_, true) => "疑似地点",
                 _ if matches!(
                     reported_role,
                     "last_seen" | "last_sighting" | "last_seen_generic_site"
                 ) =>
                 {
-                    "最后已知位置"
+                    "最后目击位置"
                 }
                 // 方案 V4 §7.2：监控发现的行必须写清是「监控曾发现」，
                 // 不能只留一个光秃秃的地名——那会被当成「你现在的位置」。
@@ -5974,7 +6014,7 @@ mod tests {
         // 方案 V2 §6.4 / D09：看见目标不等于「警察掌握的地点作废」——地点按角色保留。
         assert!(text
             .iter()
-            .any(|line| line.contains("最后已知位置：旧码头")));
+            .any(|line| line.contains("最后目击位置：旧码头")));
         assert!(text.iter().all(|line| !line.contains("请求支援")));
     }
 
@@ -6502,6 +6542,87 @@ mod tests {
     }
 
     #[test]
+    fn a_named_special_vehicle_class_replaces_the_stored_model() {
+        // 现场回放（2.36.0，audio_eafb8000_0491c51b）：先报了型号「绝品APOC」，
+        // 随后一句「嫌犯开着一辆拖拉机」（元数据：mode=vehicle、载具类别=拖拉机）
+        // ——卡片一直只显示绝品APOC，类别被旧型号挡住。上游 2.2.5 在移动方式
+        // 变成笼统的 vehicle 时整条替换；这里按换车处理，卡片只显示拖拉机。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{
+                    "actionPhase":"reported","source":"unknown","evidenceSource":"unknown",
+                    "mode":"car","model":"绝品APOC","modelKey":"ubermacht apoc","era":"2000年代"
+                }}
+            ])),
+            10.0,
+            10.0,
+        );
+        let first = status
+            .card(11.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .expect("the vehicle row");
+        assert!(first.value.contains("绝品APOC"), "{}", first.value);
+
+        status.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{
+                    "actionPhase":"reported","source":"unknown","evidenceSource":"unknown",
+                    "mode":"vehicle","vehicleClass":"拖拉机","vehicleClassKey":"tractor"
+                }}
+            ])),
+            20.0,
+            20.0,
+        );
+        let row = status
+            .card(21.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .expect("the vehicle row");
+        assert_eq!(row.value, "拖拉机");
+        let text = display_card_text(&status.display_card(21.0).unwrap());
+        assert!(text.contains("通报载具：拖拉机"), "{text}");
+        assert!(!text.contains("APOC"), "{text}");
+        assert!(!text.contains("2000年代"), "{text}");
+
+        // 只说「在车里」而没有类别时仍保留已知车型，不算换车。
+        let mut vague = Status::default();
+        vague.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{
+                    "actionPhase":"reported","source":"unknown","evidenceSource":"unknown",
+                    "mode":"car","model":"绝品APOC","modelKey":"ubermacht apoc"
+                }}
+            ])),
+            10.0,
+            10.0,
+        );
+        vague.apply(
+            reviewed(json!([
+                {"target":"mobility","values":{
+                    "actionPhase":"reported","source":"unknown","evidenceSource":"unknown",
+                    "mode":"vehicle"
+                }}
+            ])),
+            20.0,
+            20.0,
+        );
+        let row = vague
+            .card(21.0)
+            .unwrap()
+            .fields
+            .into_iter()
+            .find(|field| field.kind == CardFieldKind::Mobility)
+            .expect("the vehicle row");
+        assert!(row.value.contains("绝品APOC"), "{}", row.value);
+    }
+
+    #[test]
     fn a_possible_garment_does_not_replace_a_confirmed_one() {
         // Upstream drops a "possible" clothing part when the same part is
         // already asserted: the card would otherwise trade a confirmed jacket
@@ -6708,7 +6829,7 @@ mod tests {
             .into_iter()
             .find(|field| field.kind == CardFieldKind::Location)
             .expect("the place row");
-        assert_eq!(row.value, "最后已知位置：西风群岛");
+        assert_eq!(row.value, "最后目击位置：西风群岛");
 
         // A real direction is still printed after the place.
         let mut north = Status::default();
@@ -6726,7 +6847,7 @@ mod tests {
             .into_iter()
             .find(|field| field.kind == CardFieldKind::Location)
             .expect("the place row");
-        assert_eq!(row.value, "最后已知位置：西风群岛 · 向北");
+        assert_eq!(row.value, "最后目击位置：西风群岛 · 向北");
     }
 
     #[test]
@@ -6785,7 +6906,7 @@ mod tests {
                 .find(|field| field.kind == CardFieldKind::Location)
                 .expect("the place row");
             assert!(row.value.contains(wanted), "{written} -> {}", row.value);
-            assert_eq!(row.value, format!("最后已知位置：{wanted}"), "{written}");
+            assert_eq!(row.value, format!("最后目击位置：{wanted}"), "{written}");
         }
     }
 
@@ -9750,8 +9871,37 @@ mod tests {
             105.0,
         );
         let text = snapshot(&card);
-        assert!(text.contains("最后已知位置：北桥"), "{text}");
+        assert!(text.contains("最后目击位置：北桥"), "{text}");
         assert!(!text.contains("嫌犯 A："), "{text}");
+    }
+
+    #[test]
+    fn an_old_sighting_and_a_last_known_place_do_not_share_a_label() {
+        // 现场回放（2.36.0）：卡片上同时出现「最后已知位置：埃内斯托典当行」
+        // （已知地点老化）和「最后已知位置：汉森航空公司」（历史槽位，
+        // role=last_seen），两行同名。历史槽位改叫「最后目击位置」。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"location","values":{"role":"last_seen","place":"汉森航空公司"}},
+                {"target":"location","values":{"role":"observed","place":"埃内斯托典当行"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let fresh = display_card_text(&status.display_card(12.0).unwrap());
+        assert!(fresh.contains("最后目击位置：汉森航空公司"), "{fresh}");
+        assert!(fresh.contains("埃内斯托典当行"), "{fresh}");
+
+        // 已知地点老化后写「最后已知位置」，历史目击仍是「最后目击位置」。
+        let aged = display_card_text(&status.display_card(50.0).unwrap());
+        assert!(aged.contains("最后已知位置：埃内斯托典当行"), "{aged}");
+        assert!(aged.contains("最后目击位置：汉森航空公司"), "{aged}");
+        assert_eq!(
+            aged.matches("最后已知位置").count(),
+            1,
+            "no two rows with the same label: {aged}"
+        );
     }
 
     /// §07.3 / E05：人数摘要排在人物信息之前，且用「嫌犯」口径。
@@ -11303,7 +11453,7 @@ mod tests {
         );
         let text = display_card_text(&status.display_card(11.0).unwrap());
         assert!(
-            text.contains("最后已知位置：汤普森大街上的蟹蟹妈妈（监控）"),
+            text.contains("最后目击位置：汤普森大街上的蟹蟹妈妈（监控）"),
             "{text}"
         );
         assert!(!text.contains("！"), "{text}");
