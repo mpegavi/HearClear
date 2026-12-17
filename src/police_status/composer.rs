@@ -1029,6 +1029,10 @@ fn scene_lines_fact(views: &[&FactView], now: f64) -> Vec<DisplayLine> {
         }
         let candidate = ordered.iter().find(|other| {
             !consumed.iter().any(|used| std::ptr::eq(*used, **other))
+                // 只有嫌犯的行驶方向（travel_direction 槽位）能并进载具行。
+                // 案发地、警方部署点等地点自带 direction 时，那是地点自身的
+                // 方位；整行被吃掉就等于把「事发地」从卡面删掉。
+                && other.slot == "travel_direction"
                 && direction_of(other).is_some()
                 && same_report(vehicle, other)
                 && !dimmed(other)

@@ -10089,6 +10089,23 @@ mod tests {
     }
 
     #[test]
+    fn a_direction_on_the_incident_site_stays_on_the_incident_line() {
+        // role=incident 的地点带方向时 split_location 刻意不拆（那是案发地的方位，
+        // 不是嫌犯动态）。方向配对只收 travel_direction：否则「事发地：典当城」
+        // 会被整行并进载具行尾，只在载具后面剩一个方向。
+        let text = display_of(
+            json!([
+                {"target":"mobility","values":{"mode":"car","model":"红色经典跑车","subjectId":"first"}},
+                {"target":"location","values":{"role":"incident_site","place":"典当城","direction":"向北","subjectId":"first"}}
+            ]),
+            105.0,
+        );
+        assert!(text.contains("事发地：典当城"), "{text}");
+        assert!(text.contains("驾驶红色经典跑车"), "{text}");
+        assert!(!text.contains("· 向北行驶"), "{text}");
+    }
+
+    #[test]
     fn a_confirmed_threat_without_a_police_source_is_reported_not_confirmed() {
         let card = card_of(
             json!([{"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}}]),
