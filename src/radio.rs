@@ -905,6 +905,8 @@ fn speech_coast(coast: f64, interval: f64) -> f64 {
 const SLEW_GAIN: f64 = 0.45;
 /// 警频一条还没锁定的候选，只在这么长的新音频里接受波形复核。
 const POLICE_PENDING_SECONDS: f64 = 0.75;
+/// Extra mission scan cadence between ordinary music windows.
+const MISSION_FOCUS_INTERVAL: f64 = 0.125;
 /// 路人还没锁定时，正常查询之间插入探测的间隔。
 const NPC_STARTUP_SECONDS: f64 = 0.125;
 /// 路人锁定期间，续跟一直成功时也让整库看一眼有没有新说话人的间隔。
@@ -3343,6 +3345,8 @@ impl Radio {
             last_end: 0.0,
             last_normal_end: None,
             last_focus_end: None,
+            focus_buffer: Vec::new(),
+            query_buffers: Vec::new(),
         };
         stream.apply_rate(rate);
         Ok(stream)
@@ -12303,11 +12307,11 @@ impl Radio {
         } else {
             samples
         };
-        let marks = if audio.iter().any(|&value| value != 0.0) {
-            shared_hashes(audio, self.library.config.density).to_vec()
-        } else {
-            Vec::new()
-        };
+        // Keep the shared Arc instead of copying every hash on each tick.
+        let marks = audio
+            .iter()
+            .any(|&value| value != 0.0)
+            .then(|| shared_hashes(audio, self.library.config.density));
         let base = time - audio.len() as f64 / f64::from(rate);
         let radio = self.mission_radio_line(time);
         let duration = self
@@ -12316,7 +12320,15 @@ impl Radio {
             .map(|track| track.duration)
             .unwrap_or(0.0);
         if let Some(mission) = &mut self.mission {
-            mission.step(&marks, base, time, &radio, duration, Some(audio), focused);
+            mission.step(
+                marks.as_deref().unwrap_or(&[]),
+                base,
+                time,
+                &radio,
+                duration,
+                Some(audio),
+                focused,
+            );
             mission.persist();
         }
     }
@@ -14771,6 +14783,20 @@ pub struct Stream {
     /// Audio time of the last mission-focused tick. Focused ticks live between
     /// ordinary windows and never move the ordinary query cursor.
     last_focus_end: Option<f64>,
+    /// Reused copy of the rolling mid view for focused ticks.
+    focus_buffer: Vec<f32>,
+    /// Reused per-view buffers for ordinary analysis windows.
+    query_buffers: Vec<Vec<f32>>,
+}
+
+/// A focused mission tick may follow the last ordinary window and previous
+/// focused tick by at most the upstream 125 ms cadence.
+fn mission_focus_due(last_normal_end: Option<f64>, last_focus_end: Option<f64>, end: f64) -> bool {
+    let Some(last_normal) = last_normal_end else {
+        return false;
+    };
+    end - last_normal >= MISSION_FOCUS_INTERVAL - 1e-4
+        && last_focus_end.is_none_or(|last| end - last >= MISSION_FOCUS_INTERVAL - 1e-4)
 }
 
 impl Stream {
@@ -14845,6 +14871,10 @@ impl Stream {
         self.regular_queries = 0;
         self.last_normal_end = None;
         self.last_focus_end = None;
+        self.focus_buffer.clear();
+        for buffer in &mut self.query_buffers {
+            buffer.clear();
+        }
         self.streams.clear();
         self.session_hits.clear();
         self.push_started = None;
@@ -15147,14 +15177,16 @@ impl Stream {
                 self.radio.probe_skips = 0;
                 let time = chunk_end;
                 self.last_normal_end = Some(time);
-                let windows: Vec<Vec<f32>> = self
-                    .views
-                    .iter()
-                    .map(|deque| deque.iter().copied().collect())
-                    .collect();
-                let refs: Vec<&[f32]> = windows.iter().map(Vec::as_slice).collect();
                 // 先记下这一拍是不是额外探测，分析完立刻清掉，避免失败路径把标志留住。
                 self.radio.startup_probe = self.note_startup_tick();
+                if self.query_buffers.len() != self.views.len() {
+                    self.query_buffers.resize_with(self.views.len(), Vec::new);
+                }
+                for (buffer, deque) in self.query_buffers.iter_mut().zip(&self.views) {
+                    buffer.clear();
+                    buffer.extend(deque.iter().copied());
+                }
+                let refs: Vec<&[f32]> = self.query_buffers.iter().map(Vec::as_slice).collect();
                 self.radio.session_hits = std::mem::take(&mut self.session_hits);
                 let started = std::time::Instant::now();
                 let analyzed = self.radio.analyze(&refs, self.rate, time);
@@ -15189,19 +15221,8 @@ impl Stream {
     /// music channel has an armed mission waiting. It shares the rolling view
     /// but does not alter `until_query`, ordinary timing, or lock state.
     fn mission_focus_tick(&mut self, end: f64) {
-        const FOCUS_INTERVAL: f64 = 0.125;
-        if self.radio.channel != Channel::Music {
-            return;
-        }
-        let Some(last_normal) = self.last_normal_end else {
-            return;
-        };
-        if end - last_normal < FOCUS_INTERVAL - 1e-4 {
-            return;
-        }
-        if self
-            .last_focus_end
-            .is_some_and(|last| end - last < FOCUS_INTERVAL - 1e-4)
+        if self.radio.channel != Channel::Music
+            || !mission_focus_due(self.last_normal_end, self.last_focus_end, end)
         {
             return;
         }
@@ -15219,9 +15240,11 @@ impl Stream {
         if view.len() < self.warmup {
             return;
         }
-        let samples: Vec<f32> = view.iter().copied().collect();
+        self.focus_buffer.clear();
+        self.focus_buffer.extend(view.iter().copied());
         self.last_focus_end = Some(end);
-        self.radio.mission_focus(&samples, self.rate, end);
+        let rate = self.rate;
+        self.radio.mission_focus(&self.focus_buffer, rate, end);
     }
 
     pub fn caption(&mut self, now: f64) -> Option<Caption> {
@@ -22204,5 +22227,23 @@ mod r_fix_tests {
         let sparse = residual_hits(&query, &rows[..1], 0);
         let empty = residual_evidence(&sparse, frame, duration, fresh);
         assert_eq!(empty.unique, 1);
+    }
+}
+
+#[cfg(test)]
+mod mission_focus_schedule {
+    use super::mission_focus_due;
+
+    #[test]
+    fn focused_ticks_follow_normal_windows_at_125ms_without_drilling_past_cadence() {
+        assert!(!mission_focus_due(None, None, 2.0));
+        assert!(!mission_focus_due(Some(2.0), None, 2.1248));
+        assert!(mission_focus_due(Some(2.0), None, 2.125));
+        assert!(!mission_focus_due(Some(2.0), Some(2.125), 2.2498));
+        assert!(mission_focus_due(Some(2.0), Some(2.125), 2.25));
+        // A new ordinary window resets the 125 ms wait even when the previous
+        // focused tick was long enough ago.
+        assert!(!mission_focus_due(Some(3.0), Some(2.125), 3.124));
+        assert!(mission_focus_due(Some(3.0), Some(2.125), 3.125));
     }
 }
