@@ -72,6 +72,7 @@
 | L09 | `lane.state` | Normal | `radio.rs` | `channel`、`lane`、`action`（`confirmed`/`end`）、`reason`（`commit`/`cleared`/`duration`）、`audio_id`、`track_id`、`onset`、`observed_at`、`waveform`、`view`（确认时）；`end` 时带 `audio_time` |
 | L11 | `police.report` | Normal | `police_status.rs` | `channel`、`report_id`、`occurrence_id`、`audio_id`、`onset`、`confirmed_at`、`lookup`（`too_old`/`duplicate`/`read_error`/`empty`/`found`/`not_found`/`no_catalog`）、`alias_count`、`fact_count`、`accepted`、`terminal`、`audio_time`；应用阶段拒绝时带 `outcome`（`no_effect`/`before_boundary`/`before_checkpoint`） |
 | L12 | `police.fact_delta` | Normal/Debug | `police_status.rs` | `report_id`、`fact_id`、`op`（`ADD`/`UPDATE`/`RECONFIRM`/`CLEAR`）、`before`/`after`、`observed_at`、`last_reported_at`、`last_changed_at`、`audio_time`（`RECONFIRM` 与 `CLEAR` 为 Debug） |
+| L13 | `police.lifecycle` | Normal | `police_status.rs` | `fact_id`、`component_id`（事实级为 null）、`rule_id`（生效规则的档位+阈值，如 `aged(fresh=30,stale=60)`）、`reference_at`（规则时钟：事实级是观察时刻，组件级是该组件自己的时钟）、`fresh_until`/`stale_at`/`historical_at`/`hide_at`（无期限为 null）、`from`/`to`（档位名）、`observed_at`、`changed_at`、`reason`（`added`/`removed`/`fresh_expired`/`stale_expired`/`historical_expired`/`hide_expired`/`restored`/`clock_reset`）、`audio_time`；只在档位真的变了时写一行 |
 | L14 | `police.heading` | Normal（去重） | `police_status.rs` | `incident_id`、`display_epoch`、`title`、`tone`、`headline_at`、`last_effective_report_at`、`heading_time`、`heading_reference_at`、`audio_time` |
 | L15 | `police.incident` | Normal（去重） | `police_status.rs` | `action`（`open`/`end`/`reset`/`ignored_after_end`）、`reason`、`incident_id`、`display_epoch`、`onset`、`trigger_report_id`、`facts_cleared`、`retained_terminal`、`audio_time` |
 | L16 | `card.model` | Normal（去重） | `police_status.rs` | `incident_id`、`display_epoch`、`built_at`、`heading`、`heading_time`、`line_ids`、`lines`、`semantic_signature`、`visible_signature`、`temporal_signature`、`layout_signature`、`next_change_at`、`audio_time` |
@@ -89,7 +90,6 @@
 - L04 `search.task`、L05 `search.candidate`、L06 `sequence.hypothesis`、L07 `verify.result`
   （搜索/序列/验证内部尚无埋点）。
 - L10 `caption.present`（字幕呈现事件）。
-- L13 `police.lifecycle`（事实/组件生命周期状态边沿）。
 - L17 `card.projection`（事实到投影行的逐项过滤/原因）。
 - L20 `card.animation`（动画/幽灵行细节）。
 

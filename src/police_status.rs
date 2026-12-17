@@ -1322,6 +1322,124 @@ fn clean(value: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// 一次警频观察的解析结果。调用方据此决定是否缓存同一发生实例：只有
+/// 成功或语义上确定的结果才永久（按去重窗口）结案；数据库读取错误等
+/// 暂态失败保持可重试（C02）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObserveOutcome {
+    /// 解析出至少一条事实或结束摘要并交给状态机。
+    Accepted,
+    /// Metadata 存在但 report 是合法的空报告（`no_effect`）。
+    Empty,
+    /// 同一发生实例已在成功去重窗口内。
+    Duplicate,
+    /// 超过 90 秒历史窗口的迟到报告。
+    TooOld,
+    /// Metadata 中查不到该资产（按当前 catalog 版本负缓存）。
+    NotFound,
+    /// 没有可用的 Metadata catalog（频道重启/资源更新后重新尝试）。
+    NoCatalog,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone)]
+struct CachedDisplay {
+    generation: u64,
+    built_at: f64,
+    next_change_at: Option<f64>,
+    trace_enabled: bool,
+    card: Option<display_model::DisplayCard>,
+}
+
+/// L13：一条事实或一个组件在某一时刻的生命周期状态。
+///
+/// 记的是「现在按哪条规则、哪个时钟、处在哪一档」，不是卡面上显示的文字：
+/// 事实被老化、组件被收起时，这里能说出它是被哪条规则收走的。
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq)]
+struct LifecycleState {
+    freshness: lifecycle::Freshness,
+    /// 生效规则的标识（档位 + 阈值）。
+    rule_id: String,
+    /// 这条规则的参考时刻（事实级是观察时刻，组件级是该组件的时钟）。
+    reference_at: f64,
+    fresh_until: f64,
+    stale_at: Option<f64>,
+    historical_at: Option<f64>,
+    hide_at: Option<f64>,
+    /// 事实被观察到 / 最后一次被确认的时刻。
+    observed_at: f64,
+    /// 组件名（事实级为 None）。
+    component: Option<String>,
+}
+
+/// L13：状态变化的一条边沿（从哪一档到哪一档，为什么）。
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq)]
+struct LifecycleEdge {
+    key: String,
+    from: Option<lifecycle::Freshness>,
+    to: Option<lifecycle::Freshness>,
+    reason: &'static str,
+    state: Option<LifecycleState>,
+}
+
+/// 状态变化的边沿：新增、状态改变、消失。
+///
+/// 纯函数，不碰全局状态——追踪写入是它的一个调用方，测试直接比对这个列表。
+#[cfg(any(windows, test))]
+fn lifecycle_edges(
+    previous: &BTreeMap<String, LifecycleState>,
+    current: &BTreeMap<String, LifecycleState>,
+) -> Vec<LifecycleEdge> {
+    let mut edges = Vec::new();
+    for (key, state) in current {
+        match previous.get(key) {
+            None => edges.push(LifecycleEdge {
+                key: key.clone(),
+                from: None,
+                to: Some(state.freshness),
+                reason: "added",
+                state: Some(state.clone()),
+            }),
+            Some(old) if old.freshness != state.freshness => edges.push(LifecycleEdge {
+                key: key.clone(),
+                from: Some(old.freshness),
+                to: Some(state.freshness),
+                reason: lifecycle_reason(old.freshness, state.freshness),
+                state: Some(state.clone()),
+            }),
+            Some(_) => {}
+        }
+    }
+    for (key, old) in previous {
+        if !current.contains_key(key) {
+            edges.push(LifecycleEdge {
+                key: key.clone(),
+                from: Some(old.freshness),
+                to: None,
+                reason: "removed",
+                state: Some(old.clone()),
+            });
+        }
+    }
+    edges
+}
+
+/// 状态变化的原因（哪条阈值被跨过）。
+#[cfg(any(windows, test))]
+fn lifecycle_reason(from: lifecycle::Freshness, to: lifecycle::Freshness) -> &'static str {
+    use lifecycle::Freshness;
+    match to {
+        Freshness::Known if from == Freshness::Fresh => "fresh_expired",
+        Freshness::Stale => "stale_expired",
+        Freshness::Historical => "historical_expired",
+        Freshness::Hidden => "hide_expired",
+        Freshness::Fresh => "clock_reset",
+        Freshness::Known => "restored",
+    }
+}
+
 #[derive(Default)]
 pub struct Status {
     recent: VecDeque<(String, f64)>,
@@ -1335,6 +1453,16 @@ pub struct Status {
     wanted_stars: Option<u8>,
     /// Audio time of a wasted or busted stinger. Reports that started at or before it stay out.
     pursuit_boundary: Option<f64>,
+    /// 事实状态每次发生变化就递增；卡面缓存只在状态没变且还没到下一次
+    /// 时间变化时复用（每 100ms 重建整张卡是热路径上最大的重复工作）。
+    #[cfg(any(windows, test))]
+    display_generation: u64,
+    #[cfg(any(windows, test))]
+    display_cache: std::sync::Mutex<Option<CachedDisplay>>,
+    /// L13：上一次采样时每条事实/组件所处的生命周期档位。用来只记录
+    /// 「真的变了」的边沿，而不是每 100ms 重复一次。
+    #[cfg(any(windows, test))]
+    lifecycle_states: std::sync::Mutex<BTreeMap<String, LifecycleState>>,
 }
 
 /// 一次警情的生命周期。
@@ -2178,6 +2306,7 @@ impl Status {
     /// **`idle_seconds` 故意不清**：那是用户设置（警情卡翻页时长），不是情报。
     /// 清掉会悄悄把翻页节奏重置回默认值。
     pub fn forget(&mut self) {
+        self.invalidate_display();
         let cleared = self.facts.fields.len();
         let round = self.facts.logical_round_id();
         self.recent.clear();
@@ -2216,6 +2345,7 @@ impl Status {
         if !stamp.is_finite() || self.pursuit_boundary.is_some_and(|bound| stamp <= bound) {
             return false;
         }
+        self.invalidate_display();
         let cleared = self.facts.fields.len();
         let round_id = self.facts.round_id;
         self.pursuit_boundary = Some(stamp);
@@ -2238,6 +2368,13 @@ impl Status {
             self.facts.apply(report, *time);
         }
         true
+    }
+
+    fn invalidate_display(&mut self) {
+        #[cfg(any(windows, test))]
+        {
+            self.display_generation = self.display_generation.wrapping_add(1);
+        }
     }
 
     #[cfg_attr(not(windows), allow(dead_code))] // 只有 Windows 运行时（`plugin`）调用
@@ -2311,9 +2448,26 @@ impl Status {
         now: f64,
         aliases: impl FnOnce() -> Result<Vec<String>>,
     ) -> Result<()> {
+        self.observe_outcome(catalog, id, onset, now, aliases)
+            .map(|_| ())
+    }
+
+    /// 与 `observe` 相同，但把解析结果告诉调用方（见 `ObserveOutcome`）。
+    pub fn observe_outcome(
+        &mut self,
+        catalog: Option<&Catalog>,
+        id: &str,
+        onset: f64,
+        now: f64,
+        aliases: impl FnOnce() -> Result<Vec<String>>,
+    ) -> Result<ObserveOutcome> {
         if let Some(reason) = self.observe_rejection(id, onset, now) {
             self.trace_report(id, onset, now, reason, 0, 0, false, false);
-            return Ok(());
+            return Ok(if reason == "duplicate" {
+                ObserveOutcome::Duplicate
+            } else {
+                ObserveOutcome::TooOld
+            });
         }
         let (report, alias_count, outcome) = match catalog {
             Some(catalog) => {
@@ -2351,6 +2505,7 @@ impl Status {
         };
         match report {
             Some(mut report) => {
+                let empty = report.facts.is_empty() && report.terminal.is_none();
                 let facts = report.facts.len();
                 let terminal = report.terminal.is_some();
                 report.asset_id = id.to_string();
@@ -2358,10 +2513,21 @@ impl Status {
                 self.remember_report(id, onset);
                 self.trace_report(id, onset, now, outcome, alias_count, facts, true, terminal);
                 self.apply(report, onset, now);
+                Ok(if empty {
+                    ObserveOutcome::Empty
+                } else {
+                    ObserveOutcome::Accepted
+                })
             }
-            None => self.trace_report(id, onset, now, outcome, alias_count, 0, false, false),
+            None => {
+                self.trace_report(id, onset, now, outcome, alias_count, 0, false, false);
+                Ok(if outcome == "no_catalog" {
+                    ObserveOutcome::NoCatalog
+                } else {
+                    ObserveOutcome::NotFound
+                })
+            }
         }
-        Ok(())
     }
 
     fn fact_key_id(key: &FieldKey) -> String {
@@ -2453,6 +2619,7 @@ impl Status {
     }
 
     fn apply(&mut self, report: Report, onset: f64, now: f64) {
+        self.invalidate_display();
         let report_id = format!("rep-{}@{:.3}", report.asset_id, onset);
         if report.facts.is_empty() && report.terminal.is_none() {
             if crate::trace::is_enabled() {
@@ -2552,7 +2719,143 @@ impl Status {
     #[cfg(any(windows, test))]
     #[allow(dead_code)]
     pub fn display_card(&self, now: f64) -> Option<display_model::DisplayCard> {
-        self.facts.display_card(now)
+        // L13：生命周期边沿每拍都要看，所以放在缓存判断之前——缓存命中也要
+        // 知道有没有事实/组件在这 100ms 里过期了。
+        self.trace_lifecycle_edges(now);
+        let trace_enabled = crate::trace::is_enabled();
+        if now.is_finite() {
+            let cached = self
+                .display_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(cached) = cached.as_ref() {
+                if cached.generation == self.display_generation
+                    && cached.trace_enabled == trace_enabled
+                    && now >= cached.built_at
+                    && cached.next_change_at.is_none_or(|at| at > now)
+                {
+                    return cached.card.clone();
+                }
+            }
+        }
+        let card = self.facts.display_card(now);
+        let next_change_at = card.as_ref().and_then(|card| card.next_temporal_change_at);
+        if now.is_finite() {
+            let mut cached = self
+                .display_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *cached = Some(CachedDisplay {
+                generation: self.display_generation,
+                built_at: now,
+                next_change_at,
+                trace_enabled,
+                card: card.clone(),
+            });
+        }
+        card
+    }
+
+    /// L13：采样每条事实与每个组件此刻所处的生命周期档位。
+    ///
+    /// 事实级用整条规则的档位（组件齐全的事实按裁剪后的值算，组件全过期时
+    /// 视为收起）；组件级用各自的规则与各自的时钟——「正沿街逃逸」20 秒
+    /// 过期并不代表「黑色轿跑车」也过期。
+    #[cfg(any(windows, test))]
+    fn lifecycle_snapshot(&self, now: f64) -> BTreeMap<String, LifecycleState> {
+        let mut states = BTreeMap::new();
+        for (key, field) in &self.facts.fields {
+            let fact_id = Self::fact_key_id(key);
+            let rule = lifecycle::rule(&key.target, &key.detail, &field.values);
+            let slice = component_slice(key, &field.values, field.observed_at, now);
+            let freshness = match &slice {
+                Some(slice) => {
+                    lifecycle::view(&key.target, &key.detail, slice, field.observed_at, now).state
+                }
+                None => lifecycle::Freshness::Hidden,
+            };
+            states.insert(
+                fact_id.clone(),
+                LifecycleState {
+                    freshness,
+                    rule_id: rule.id(),
+                    reference_at: field.observed_at,
+                    fresh_until: field.observed_at + rule.fresh,
+                    stale_at: rule.stale.map(|stale| field.observed_at + stale),
+                    historical_at: rule.historical.map(|value| field.observed_at + value),
+                    hide_at: rule.hide.map(|hide| field.observed_at + hide),
+                    observed_at: field.observed_at,
+                    component: None,
+                },
+            );
+            for (component, state) in component_states(key, &field.values, field.observed_at, now) {
+                let clock = keys::component_clock(
+                    &key.target,
+                    &field.values,
+                    &component,
+                    field.observed_at,
+                );
+                let rule =
+                    lifecycle::component_rule(&key.target, &component, &key.detail, &field.values);
+                states.insert(
+                    format!("{fact_id}#{component}"),
+                    LifecycleState {
+                        freshness: state,
+                        rule_id: rule.id(),
+                        reference_at: clock,
+                        fresh_until: clock + rule.fresh,
+                        stale_at: rule.stale.map(|stale| clock + stale),
+                        historical_at: rule.historical.map(|value| clock + value),
+                        hide_at: rule.hide.map(|hide| clock + hide),
+                        observed_at: field.observed_at,
+                        component: Some(component),
+                    },
+                );
+            }
+        }
+        states
+    }
+
+    /// L13：输出生命周期状态变化的边沿（只在真的变了的时候写一行）。
+    #[cfg(any(windows, test))]
+    fn trace_lifecycle_edges(&self, now: f64) {
+        if !crate::trace::is_enabled() {
+            return;
+        }
+        let current = self.lifecycle_snapshot(now);
+        let edges = {
+            let mut previous = self
+                .lifecycle_states
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let edges = lifecycle_edges(&previous, &current);
+            *previous = current;
+            edges
+        };
+        for edge in edges {
+            let Some(state) = edge.state else { continue };
+            let fact_id = edge.key.split('#').next().unwrap_or_default();
+            crate::trace::emit(
+                "police.lifecycle",
+                serde_json::json!({
+                    "channel": "police",
+                    "fact_id": fact_id,
+                    "component_id": state.component,
+                    "rule_id": state.rule_id,
+                    "reference_at": state.reference_at,
+                    "fresh_until": state.fresh_until,
+                    "stale_at": state.stale_at,
+                    "historical_at": state.historical_at,
+                    "hide_at": state.hide_at,
+                    "from": edge.from.map(|freshness| freshness.name()),
+                    "to": edge.to.map(|freshness| freshness.name()),
+                    "observed_at": state.observed_at,
+                    "changed_at": now,
+                    "reason": edge.reason,
+                    "audio_time": now,
+                }),
+            );
+        }
     }
 
     #[cfg(test)]
@@ -13479,5 +13782,294 @@ mod tests {
         assert!(rendered.contains("夹克"), "{rendered}");
         assert!(rendered.contains("长裤"), "{rendered}");
         assert!(!rendered.contains("mystery"), "{rendered}");
+    }
+
+    #[test]
+    fn observe_outcome_distinguishes_no_catalog_duplicate_and_too_old() -> Result<()> {
+        let mut status = Status::default();
+        assert_eq!(
+            status.observe_outcome(None, "seg-1", 10.0, 10.5, || unreachable!())?,
+            ObserveOutcome::NoCatalog
+        );
+        assert_eq!(status.recent.len(), 0, "missing catalog is not remembered");
+        status.remember_report("seg-1", 10.0);
+        assert_eq!(
+            status.observe_outcome(None, "seg-1", 10.3, 10.6, || unreachable!())?,
+            ObserveOutcome::Duplicate
+        );
+        assert_eq!(
+            status.observe_outcome(None, "seg-1", 10.0, 130.0, || unreachable!())?,
+            ObserveOutcome::TooOld
+        );
+        assert_eq!(status.recent.len(), 0, "stale entries are pruned");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_card_queries_reuse_the_model_until_a_change_is_due() {
+        let report = || {
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":3}},
+                {"target":"location","values":{"role":"incident_site","place":"北桥"}}
+            ]))
+        };
+        let mut status = Status::default();
+        status.apply(report(), 100.0, 100.0);
+        let first = status.display_card(101.0).expect("card");
+        assert!(
+            first.next_temporal_change_at.is_some_and(|at| at > 101.0),
+            "the card knows when it next needs a rebuild: {:?}",
+            first.next_temporal_change_at
+        );
+        let again = status.display_card(101.05).expect("card");
+        assert_eq!(
+            again.built_at, first.built_at,
+            "an unchanged model must not be rebuilt every 100ms"
+        );
+        assert_eq!(again.line_texts(), first.line_texts());
+        let changed = status
+            .display_card(105.0)
+            .expect("card at the next time bucket");
+        assert!(
+            changed.built_at > first.built_at,
+            "a due time bucket change rebuilds the card"
+        );
+        status.apply(report(), 110.0, 110.0);
+        let renewed = status.display_card(110.1).expect("card after reconfirm");
+        assert!(
+            renewed.built_at >= 110.0,
+            "a reconfirmed report moves the report clock and rebuilds the model"
+        );
+        assert!(status.end_pursuit(111.0));
+        let ended = status.display_card(111.1).expect("ended card");
+        assert!(ended.built_at >= 111.0);
+        assert_eq!(display_card_heading(&ended), "追捕已结束");
+        status.forget();
+        assert!(status.display_card(111.2).is_none());
+    }
+
+    /// 缓存的卡必须自己知道什么时候该改口：载具事实老化到 Stale 时要把
+    /// 「驾驶」改成「最后已知载具」，这个改写发生在观察后的 60 秒。
+    #[test]
+    fn a_cached_card_rewrites_itself_when_a_fact_goes_stale() {
+        let mut status = Status::default();
+        let mut report = reviewed(json!([{
+            "target":"mobility",
+            "values":{"model":"经典跑车","colorLabel":"红色","mode":"car"}
+        }]));
+        report.asset_id = "stale_vehicle_cache".to_owned();
+        status.apply(report, 100.0, 100.0);
+
+        let fresh = status.display_card(100.0).expect("card");
+        assert!(
+            all_spans(&fresh)
+                .iter()
+                .any(|span| span.text.contains("经典跑车")),
+            "{:?}",
+            all_spans(&fresh)
+        );
+        assert!(
+            !all_spans(&fresh)
+                .iter()
+                .any(|span| span.text.contains("最后已知载具")),
+            "a fresh vehicle does not talk in the past"
+        );
+
+        let before = status.display_card(159.0).expect("card");
+        let same = status.display_card(159.5).expect("card");
+        assert_eq!(
+            same.built_at, before.built_at,
+            "nothing is due before the fact goes stale"
+        );
+        assert!(
+            !all_spans(&same)
+                .iter()
+                .any(|span| span.text.contains("最后已知载具")),
+            "the cached card must not age on its own"
+        );
+
+        let stale = status.display_card(161.0).expect("card");
+        assert!(
+            stale.built_at > before.built_at,
+            "the due staleness rebuilds the card"
+        );
+        assert!(
+            all_spans(&stale)
+                .iter()
+                .any(|span| span.text.contains("最后已知载具")),
+            "the rebuilt card speaks in the past: {:?}",
+            all_spans(&stale)
+        );
+    }
+
+    /// 组件也会自己过期：「正沿街逃逸」这种瞬时动作 20 秒后就不该再挂在
+    /// 卡上，缓存必须在这一刻把它摘掉。
+    #[test]
+    fn a_cached_card_drops_an_expired_component() {
+        let mut status = Status::default();
+        let mut report = reviewed(json!([{
+            "target":"mobility",
+            "values":{
+                "model":"经典跑车",
+                "mode":"car",
+                "movementDetail":"正沿街逃逸"
+            }
+        }]));
+        report.asset_id = "expired_action_cache".to_owned();
+        status.apply(report, 100.0, 100.0);
+
+        let has_action = |card: &display_model::DisplayCard| {
+            all_spans(card)
+                .iter()
+                .any(|span| span.component == "action")
+        };
+
+        let fresh = status.display_card(100.0).expect("card");
+        assert!(has_action(&fresh), "{:?}", all_spans(&fresh));
+
+        let before = status.display_card(119.0).expect("card");
+        let same = status.display_card(119.5).expect("card");
+        assert_eq!(
+            same.built_at, before.built_at,
+            "nothing is due before the action expires"
+        );
+        assert!(
+            has_action(&same),
+            "the cached card keeps the action until it expires"
+        );
+
+        let expired = status.display_card(121.0).expect("card");
+        assert!(
+            expired.built_at > before.built_at,
+            "the due component expiry rebuilds the card"
+        );
+        assert!(
+            !has_action(&expired),
+            "the expired action is gone: {:?}",
+            all_spans(&expired)
+        );
+    }
+
+    /// L13 用的状态样本。
+    fn lifecycle_state(freshness: lifecycle::Freshness) -> LifecycleState {
+        LifecycleState {
+            freshness,
+            rule_id: "aged(fresh=30,stale=60)".to_owned(),
+            reference_at: 100.0,
+            fresh_until: 130.0,
+            stale_at: Some(160.0),
+            historical_at: None,
+            hide_at: None,
+            observed_at: 100.0,
+            component: None,
+        }
+    }
+
+    /// L13：只在真的变了的时候产生边沿——没变就不写，消失也要写。
+    #[test]
+    fn lifecycle_edges_report_only_real_changes() {
+        let mut previous = BTreeMap::new();
+        previous.insert(
+            "mobility/".to_owned(),
+            lifecycle_state(lifecycle::Freshness::Fresh),
+        );
+        previous.insert(
+            "mobility/#action".to_owned(),
+            lifecycle_state(lifecycle::Freshness::Fresh),
+        );
+
+        let mut current = previous.clone();
+        assert!(
+            lifecycle_edges(&previous, &current).is_empty(),
+            "an unchanged snapshot produces no edges"
+        );
+
+        current.insert(
+            "mobility/#action".to_owned(),
+            lifecycle_state(lifecycle::Freshness::Hidden),
+        );
+        current.insert(
+            "location/known".to_owned(),
+            lifecycle_state(lifecycle::Freshness::Fresh),
+        );
+        let edges = lifecycle_edges(&previous, &current);
+        assert_eq!(edges.len(), 2, "{edges:?}");
+        let hidden = edges
+            .iter()
+            .find(|edge| edge.key == "mobility/#action")
+            .expect("the expired component");
+        assert_eq!(hidden.from, Some(lifecycle::Freshness::Fresh));
+        assert_eq!(hidden.to, Some(lifecycle::Freshness::Hidden));
+        assert_eq!(hidden.reason, "hide_expired");
+        let added = edges
+            .iter()
+            .find(|edge| edge.key == "location/known")
+            .expect("the new fact");
+        assert_eq!(added.from, None);
+        assert_eq!(added.reason, "added");
+
+        let edges = lifecycle_edges(&current, &previous);
+        assert_eq!(edges.len(), 2, "{edges:?}");
+        assert!(edges.iter().any(|edge| edge.reason == "removed"));
+    }
+
+    /// L13：采样出来的档位必须跟规则表一致——瞬时动作先过期，车型还活着。
+    #[test]
+    fn the_lifecycle_snapshot_follows_the_rule_table() {
+        let mut status = Status::default();
+        let mut report = reviewed(json!([{
+            "target":"mobility",
+            "values":{
+                "model":"经典跑车",
+                "mode":"car",
+                "movementDetail":"正沿街逃逸"
+            }
+        }]));
+        report.asset_id = "lifecycle_snapshot".to_owned();
+        status.apply(report, 100.0, 100.0);
+
+        let fresh = status.lifecycle_snapshot(100.0);
+        assert_eq!(
+            fresh.get("mobility/").map(|state| state.freshness),
+            Some(lifecycle::Freshness::Fresh)
+        );
+        assert_eq!(
+            fresh.get("mobility/#action").map(|state| state.freshness),
+            Some(lifecycle::Freshness::Fresh)
+        );
+        assert_eq!(
+            fresh
+                .get("mobility/#action")
+                .map(|state| state.reference_at),
+            Some(100.0)
+        );
+        assert_eq!(
+            fresh
+                .get("mobility/#action")
+                .and_then(|state| state.hide_at),
+            Some(120.0),
+            "the action hides 20 seconds after it was observed"
+        );
+
+        let aged = status.lifecycle_snapshot(121.0);
+        assert_eq!(
+            aged.get("mobility/#action").map(|state| state.freshness),
+            Some(lifecycle::Freshness::Hidden)
+        );
+        assert_eq!(
+            aged.get("mobility/#model").map(|state| state.freshness),
+            Some(lifecycle::Freshness::Fresh),
+            "the vehicle itself is still fresh"
+        );
+
+        let stale = status.lifecycle_snapshot(161.0);
+        assert_eq!(
+            stale.get("mobility/#model").map(|state| state.freshness),
+            Some(lifecycle::Freshness::Stale)
+        );
+        assert_eq!(
+            stale.get("mobility/").map(|state| state.freshness),
+            Some(lifecycle::Freshness::Stale)
+        );
     }
 }

@@ -42,6 +42,17 @@ impl Freshness {
     pub fn dimmed(self) -> bool {
         matches!(self, Freshness::Stale | Freshness::Historical)
     }
+
+    /// 稳定的状态名（追踪与诊断用）：同一档在日志里始终是同一个词。
+    pub fn name(self) -> &'static str {
+        match self {
+            Freshness::Fresh => "fresh",
+            Freshness::Known => "known",
+            Freshness::Stale => "stale",
+            Freshness::Historical => "historical",
+            Freshness::Hidden => "hidden",
+        }
+    }
 }
 
 /// 一个字段的寿命分界点，全部是「自 `observed_at` 起经过的秒数」。
@@ -121,6 +132,31 @@ impl Rule {
             return Freshness::Known;
         }
         Freshness::Fresh
+    }
+
+    /// 规则的可读标识（追踪用，L13）。
+    ///
+    /// 标识 = 档位 + 生效阈值：内置表里的同名档位和 `police_lifecycle.json`
+    /// 覆盖出来的同档位，只要阈值一样就是同一条规则。配合事实 id（target /
+    /// detail / subject）就足以在日志里定位「这条事实按哪条规则老化」。
+    pub fn id(&self) -> String {
+        let mut parts = vec![format!("fresh={}", self.fresh)];
+        if let Some(stale) = self.stale {
+            parts.push(format!("stale={stale}"));
+        }
+        if let Some(historical) = self.historical {
+            parts.push(format!("historical={historical}"));
+        }
+        if let Some(hide) = self.hide {
+            parts.push(format!("hide={hide}"));
+        }
+        let kind = match (self.stale, self.historical, self.hide) {
+            (None, None, None) => "known_after",
+            (Some(_), None, None) => "aged",
+            (_, None, Some(_)) => "fading",
+            (_, Some(_), _) => "aged",
+        };
+        format!("{kind}({})", parts.join(","))
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
     library::Library,
     mission_lyrics::{MissionLyrics, MissionPresentation, OrdinaryMusic, RadioLine},
     police_sequence::{Arrival, Proposal, Source},
-    police_status::{Catalog, Status},
+    police_status::{Catalog, ObserveOutcome, Status},
     police_waveform::{self, Bank, Standard as PoliceStandard},
     settings::NpcMode,
     Result,
@@ -2502,8 +2502,69 @@ struct Police {
     /// 已提示过「没有任何复核源」。降级本身要可见，但只提示一次。
     degraded_notice: bool,
     /// 最近交给警情状态机的发生实例。同一句在后续探测窗里被反复续验时
-    /// 不再重放识别事件与报告查询。
-    recent_observations: Vec<(String, f64)>,
+    /// 不再重放识别事件与报告查询；只有确定结果才结案，数据库读取错误
+    /// 等暂态失败保留重试机会（C02）。
+    observations: ObservationLog,
+}
+
+/// 同一发生实例的一次观察缓存状态。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ObservationState {
+    /// 已有确定结果（成功、空报告、查无此资产、太旧、重复），不再重试。
+    Settled,
+    /// 暂态失败；到这个音频时刻之后再重试，不重复发识别事件。
+    RetryAfter(f64),
+}
+
+#[derive(Clone, Debug)]
+struct Observation {
+    audio_id: String,
+    onset: f64,
+    state: ObservationState,
+}
+
+#[derive(Default)]
+struct ObservationLog {
+    entries: Vec<Observation>,
+}
+
+impl ObservationLog {
+    const CAPACITY: usize = 16;
+    const RETRY_SECONDS: f64 = 1.0;
+
+    /// 返回 `(条目下标, 是否首次受理)`；`None` 表示这次观察应直接忽略。
+    fn begin(&mut self, audio_id: &str, onset: f64, now: f64) -> Option<(usize, bool)> {
+        if let Some(index) = self.entries.iter().position(|entry| {
+            entry.audio_id.as_str() == audio_id && (onset - entry.onset).abs() < 0.65
+        }) {
+            return match self.entries[index].state {
+                ObservationState::Settled => None,
+                ObservationState::RetryAfter(at) if now < at => None,
+                ObservationState::RetryAfter(_) => Some((index, false)),
+            };
+        }
+        self.entries.push(Observation {
+            audio_id: audio_id.to_owned(),
+            onset,
+            state: ObservationState::RetryAfter(f64::INFINITY),
+        });
+        if self.entries.len() > Self::CAPACITY {
+            self.entries.remove(0);
+        }
+        Some((self.entries.len() - 1, true))
+    }
+
+    fn settle(&mut self, index: usize) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.state = ObservationState::Settled;
+        }
+    }
+
+    fn retry_after(&mut self, index: usize, at: f64) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.state = ObservationState::RetryAfter(at);
+        }
+    }
 }
 
 impl Police {
@@ -2625,33 +2686,20 @@ impl Police {
             spectral_error_reported: false,
             catalog_error_reported: false,
             degraded_notice: false,
-            recent_observations: Vec::new(),
+            observations: ObservationLog::default(),
         }
-    }
-
-    /// 同一录音实例（同一 audio_id，onset 在去重容差内）只受理一次。
-    fn begin_observation(&mut self, audio_id: &str, onset: f64) -> bool {
-        let seen = self
-            .recent_observations
-            .iter()
-            .any(|(id, time)| id == audio_id && (onset - time).abs() < 0.65);
-        if seen {
-            return false;
-        }
-        self.recent_observations.push((audio_id.to_string(), onset));
-        if self.recent_observations.len() > 16 {
-            self.recent_observations.remove(0);
-        }
-        true
     }
 
     fn observe(&mut self, library: &Library, matched: Match) {
         let audio_id = &library.tracks[&matched.track].id;
         let onset = matched.observed_at - matched.position;
-        if !self.begin_observation(audio_id, onset) {
+        let Some((index, announce)) = self
+            .observations
+            .begin(audio_id, onset, matched.observed_at)
+        else {
             return;
-        }
-        if crate::trace::is_enabled() {
+        };
+        if announce && crate::trace::is_enabled() {
             let lane = if matched.continuation {
                 "continuation"
             } else if matched.alternate {
@@ -2674,20 +2722,52 @@ impl Police {
                 }),
             );
         }
-        let result = self.status.observe(
+        let result = self.status.observe_outcome(
             self.catalog.as_ref(),
             audio_id,
             onset,
             matched.observed_at,
             || library.aliases(audio_id),
         );
-        if let Err(error) = result {
-            if !self.catalog_error_reported {
-                self.notices
-                    .push(format!("Police status lookup failed: {error}"));
-                self.catalog_error_reported = true;
-            }
+        // 暂态失败（读取错误、没有可用的元数据目录）不能登记成「已见过」：
+        // 节流一秒后再试，既不会每拍砸数据库，也不会把这一句永久判死。
+        if outcome_is_retryable(&result) {
+            self.observations
+                .retry_after(index, matched.observed_at + ObservationLog::RETRY_SECONDS);
+        } else {
+            self.observations.settle(index);
         }
+        match &result {
+            Err(error) => {
+                if !self.catalog_error_reported {
+                    self.notices
+                        .push(format!("Police status lookup failed: {error}"));
+                    self.catalog_error_reported = true;
+                }
+            }
+            Ok(ObserveOutcome::NoCatalog) => {
+                if !self.catalog_error_reported {
+                    self.notices
+                        .push("Police status catalog unavailable".to_owned());
+                    self.catalog_error_reported = true;
+                }
+            }
+            // 成功、空报告、重复、太旧、查无此资产：语义上已确定，结案。
+            Ok(_) => {}
+        }
+    }
+}
+
+/// 一次观察的结果是不是「还能再试」（方案 C02）。
+///
+/// 读取错误与「没有可用的元数据目录」都是暂态失败：这一句警频不能判死，
+/// 等资源更新或频道重启之后要能补报。其余结果（成功、空报告、重复、太旧、
+/// 查无此资产）语义上已经确定，结案不再重试。
+fn outcome_is_retryable(outcome: &Result<ObserveOutcome>) -> bool {
+    match outcome {
+        Ok(ObserveOutcome::NoCatalog) => true,
+        Ok(_) => false,
+        Err(_) => true,
     }
 }
 
@@ -22062,23 +22142,30 @@ mod r_fix_tests {
     fn repeated_continuation_windows_do_not_reobserve_the_same_occurrence() {
         let (dir, mut radio) = seeded("observe-dedupe", Channel::Police);
         let police = radio.police.as_mut().expect("police");
-        assert!(police.begin_observation("audio_a", 10.0));
+        let (first, announce) = police
+            .observations
+            .begin("audio_a", 10.0, 10.0)
+            .expect("first occurrence");
+        assert!(announce);
+        police.observations.settle(first);
         assert!(
-            !police.begin_observation("audio_a", 10.2),
+            police.observations.begin("audio_a", 10.2, 10.3).is_none(),
             "same audio within the 0.65s tolerance is the same occurrence"
         );
         assert!(
-            !police.begin_observation("audio_a", 10.0),
+            police.observations.begin("audio_a", 10.0, 10.4).is_none(),
             "replaying the same onset stays deduped"
         );
-        assert!(
-            police.begin_observation("audio_a", 11.0),
-            "a later repeat is new"
-        );
-        assert!(
-            police.begin_observation("audio_b", 10.2),
-            "a different audio is new"
-        );
+        let (_, announce) = police
+            .observations
+            .begin("audio_a", 11.0, 11.0)
+            .expect("later repeat");
+        assert!(announce, "a later repeat is new");
+        let (_, announce) = police
+            .observations
+            .begin("audio_b", 10.2, 11.2)
+            .expect("different audio");
+        assert!(announce, "a different audio is new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -22245,5 +22332,61 @@ mod mission_focus_schedule {
         // focused tick was long enough ago.
         assert!(!mission_focus_due(Some(3.0), Some(2.125), 3.124));
         assert!(mission_focus_due(Some(3.0), Some(2.125), 3.125));
+    }
+}
+
+#[cfg(test)]
+mod observation_log {
+    use super::{outcome_is_retryable, ObservationLog, ObservationState};
+    use crate::police_status::ObserveOutcome;
+
+    /// C02：暂态失败不能登记成「已见过」——读取错误与「没有可用的元数据目录」
+    /// 都要留重试机会，其余结果才结案。
+    #[test]
+    fn only_transient_outcomes_stay_retryable() {
+        assert!(outcome_is_retryable(&Err("database is locked"
+            .to_owned()
+            .into())));
+        assert!(outcome_is_retryable(&Ok(ObserveOutcome::NoCatalog)));
+        assert!(!outcome_is_retryable(&Ok(ObserveOutcome::Accepted)));
+        assert!(!outcome_is_retryable(&Ok(ObserveOutcome::Empty)));
+        assert!(!outcome_is_retryable(&Ok(ObserveOutcome::Duplicate)));
+        assert!(!outcome_is_retryable(&Ok(ObserveOutcome::TooOld)));
+        assert!(!outcome_is_retryable(&Ok(ObserveOutcome::NotFound)));
+    }
+
+    #[test]
+    fn only_settled_observations_are_suppressed_and_failures_retry() {
+        let mut log = ObservationLog::default();
+        let (index, announce) = log.begin("audio-1", 10.0, 10.2).expect("first");
+        assert!(announce, "a new occurrence is announced once");
+        assert!(
+            log.begin("audio-1", 10.3, 10.4).is_none(),
+            "the occurrence is not observed twice while its first lookup is in flight"
+        );
+        log.retry_after(index, 11.0);
+        assert!(log.begin("audio-1", 10.5, 10.6).is_none());
+        let (retry_index, announce) = log.begin("audio-1", 10.4, 11.0).expect("retryable");
+        assert_eq!(retry_index, index);
+        assert!(
+            !announce,
+            "retrying the same occurrence does not re-announce"
+        );
+        log.settle(index);
+        assert!(log.begin("audio-1", 10.5, 12.0).is_none());
+        assert!(matches!(
+            log.entries[index].state,
+            ObservationState::Settled
+        ));
+        // A real re-broadcast of the same recording at a new onset is a new occurrence.
+        let (next, announce) = log.begin("audio-1", 11.0, 11.1).expect("re-broadcast");
+        assert_ne!(next, index);
+        assert!(announce);
+        // A transient failure stays retryable after the throttle window.
+        log.retry_after(next, 12.0);
+        assert!(log.begin("audio-1", 11.0, 11.5).is_none());
+        let (again, announce) = log.begin("audio-1", 11.0, 12.0).expect("retry");
+        assert_eq!(again, next);
+        assert!(!announce);
     }
 }
