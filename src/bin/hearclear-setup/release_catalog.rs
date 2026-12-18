@@ -55,7 +55,16 @@ pub fn subtitle_index() -> std::result::Result<SubtitleIndex, String> {
     let text = fetcher
         .get(hearclear::subtitle_updates::DEFAULT_INDEX)
         .map_err(|error| error.to_string())?;
-    SubtitleIndex::parse(&text).map_err(|error| error.to_string())
+    let mut index = SubtitleIndex::parse(&text).map_err(|error| error.to_string())?;
+    // `index.json` 本身不带日期；翻译仓库的 release feed 最新一条就是本次上传时间。
+    // 拿不到发布时间不影响语言包本身可用，只是不显示日期。
+    if let Ok(feed) = fetcher.get(hearclear::subtitle_updates::TRANSLATION_FEED) {
+        index.published = hearclear::release_feed::parse_feed(&feed)
+            .into_iter()
+            .next()
+            .and_then(|release| release.published);
+    }
+    Ok(index)
 }
 
 /// 把 curl 的报错翻译成人能看懂的话。

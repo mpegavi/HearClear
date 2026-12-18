@@ -31,6 +31,10 @@ use std::{
 
 pub const DEFAULT_INDEX: &str =
     "https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/latest/download/index.json";
+/// The translation repository's public release feed; its latest entry gives
+/// the upload date shown next to the subtitle language pack.
+pub const TRANSLATION_FEED: &str =
+    "https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases.atom";
 
 const API: u64 = 1;
 const MAX_INDEX: usize = 8 * 1024 * 1024;
@@ -68,6 +72,8 @@ pub struct Pack {
 pub struct Index {
     pub locales: BTreeMap<String, String>,
     pub packs: Vec<Pack>,
+    /// `YYYY-MM-DD` from the translation repository release feed, when known.
+    pub published: Option<String>,
 }
 
 impl Index {
@@ -107,7 +113,11 @@ impl Index {
             .filter(|(locale, label)| valid_locale(locale) && !label.trim().is_empty())
             .map(|(locale, label)| (locale, label.trim().chars().take(100).collect()))
             .collect();
-        Ok(Self { locales, packs })
+        Ok(Self {
+            locales,
+            packs,
+            published: None,
+        })
     }
 
     /// Rows for one locale's default (`approved`) tier.
@@ -1317,6 +1327,7 @@ mod tests {
         Index {
             locales: BTreeMap::from([("zh-Hans".to_string(), "简体中文".to_string())]),
             packs: vec![row.clone()],
+            published: None,
         }
     }
 

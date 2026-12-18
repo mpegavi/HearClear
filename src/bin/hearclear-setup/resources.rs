@@ -280,6 +280,58 @@ pub fn subtitle_resource_label(resource_id: &str) -> &'static str {
     pack.label()
 }
 
+/// 按识别库逐频道列出字幕语言包状态，紧跟汇总行，回答「到底哪个频道的字幕
+/// 能更新、哪个没适配」。分组顺序固定：可更新 → 需先更新库 → 未适配 →
+/// 未安装 → 已是最新 → 其他；空组省略。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn subtitle_channel_text(
+    plan: &[hearclear::subtitle_updates::Survey],
+    outdated: &[&str],
+) -> String {
+    use hearclear::subtitle_updates::Status;
+    let mut groups: [Vec<&'static str>; 6] = Default::default();
+    for pack in Pack::ALL {
+        let label = pack.label();
+        let (id, desired) = match pack {
+            Pack::Radio => ("radio", Channel::Radio),
+            Pack::Music => ("music", Channel::Music),
+            Pack::Npc => ("npc", Channel::Npc),
+            Pack::Police => ("police_unified", Channel::Police),
+        };
+        let Some(row) = plan.iter().find(|row| row.resource_id == id).or_else(|| {
+            plan.iter().find(|row| {
+                hearclear::subtitle_updates::channel_for_resource(&row.resource_id) == Some(desired)
+            })
+        }) else {
+            continue;
+        };
+        let index = match row.status {
+            Status::Available { .. } => 0,
+            Status::IncompatibleAudio { .. } if outdated.contains(&label) => 1,
+            Status::IncompatibleAudio { .. } => 2,
+            Status::MissingAudio => 3,
+            Status::Current { .. } => 4,
+            Status::DifferentTier { .. } | Status::UnsupportedResource => 5,
+        };
+        groups[index].push(label);
+    }
+    const NAMES: [&str; 6] = [
+        "可更新",
+        "需先更新库",
+        "未适配",
+        "未安装",
+        "已是最新",
+        "其他",
+    ];
+    groups
+        .iter()
+        .zip(NAMES)
+        .filter(|(labels, _)| !labels.is_empty())
+        .map(|(labels, name)| format!("{name}：{}", labels.join("、")))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// 字幕语言包状态文字。`outdated` 的库还有新版识别库可装，`mismatched`
 /// 的库已经是最新、只是上游翻译索引绑定的音频修订和它不一致。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -740,25 +792,25 @@ pub fn apply_upgrade(
     let root = hearclear::configured_resource_directory(directory)?;
     let channel = Channel::Police;
     let installed = installed_version(&root, channel)?
-        .ok_or("还没有安装警频库，请先装完整包，再用增量更新。")?;
+        .ok_or("还没有安装警频播报识别库，请先安装完整库，再用警频播报增量补丁。")?;
     let work = if package.is_dir() {
         package.to_path_buf()
     } else {
         let target = directory.join("HearClear-downloads").join("upgrade");
         let _ = fs::remove_dir_all(&target);
         fs::create_dir_all(&target)?;
-        status("正在解包增量更新…".into());
+        status("正在解包警频播报增量补丁…".into());
         unpack_upgrade(package, &target, cancel)?;
         target
     };
     let package_dir = hearclear::upgrade::package_root(&work);
     let delta = hearclear::upgrade::read_package(&package_dir)?;
-    // 增量包只对某个底库成立。先核这一条，否则装错顺序只会止步于逐文件
-    // SHA 不符，报错完全看不出「该先装整包」。
+    // 增量补丁只对某个底库成立。先核这一条，否则装错顺序只会止步于逐文件
+    // SHA 不符，报错完全看不出「该先装完整库」。
     if let Ok(baseline) = delta.baseline.parse::<DatabaseVersion>() {
         if baseline != installed {
             return Err(format!(
-                "这个增量包是给 {baseline} 准备的，当前装的是 {installed}。\n请先在「资源下载」里装 {baseline} 完整库，再装增量包。"
+                "这个警频播报增量补丁是给 {baseline} 准备的，当前装的是 {installed}。\n请先在「资源下载」里装 {baseline} 完整的「警频播报」识别库，再装增量补丁。"
             )
             .into());
         }
@@ -802,7 +854,9 @@ pub fn apply_upgrade(
     let _ = fs::remove_dir_all(&building);
     let dest = building.join("police");
     fs::create_dir_all(&dest)?;
-    status(format!("正在把 {installed} 增量更新到 {next}…"));
+    status(format!(
+        "正在把警频播报识别库从 {installed} 增量更新到 {next}…"
+    ));
     hearclear::upgrade::apply(&delta, &package_dir, &source, &dest, cancel, &|step| {
         status(step)
     })
@@ -836,11 +890,11 @@ pub fn apply_upgrade(
     status("正在校验增量更新后的资料库…".into());
     if let Err(error) = Radio::validate_installed(&building, "zh-Hans", channel) {
         let _ = fs::remove_dir_all(&building);
-        return Err(format!("增量更新校验没通过，原库保留。\n{error}").into());
+        return Err(format!("警频播报增量补丁校验没通过，原库保留。\n{error}").into());
     }
     fs::rename(&building, parent.join(next.to_string()))?;
     Ok(format!(
-        "警频库已从 {installed} 增量更新到 {next}，旧目录保留。"
+        "警频播报识别库已从 {installed} 增量更新到 {next}，旧目录保留。"
     ))
 }
 
@@ -863,7 +917,9 @@ pub fn fetch_upgrade(
                 .parse::<DatabaseVersion>()
                 .is_ok_and(|applied| installed >= applied)
             {
-                return Ok(format!("警频库已装有 {installed}，这个增量包不用再装。"));
+                return Ok(format!(
+                    "警频播报识别库已装有 {installed}，这个警频播报增量补丁不用再装。"
+                ));
             }
         }
     }
@@ -876,7 +932,7 @@ pub fn fetch_upgrade(
         url: upgrade.url.clone(),
         published: upgrade.published.clone(),
     };
-    let package = cache_archive(&item, cache, cancel, "增量更新包", status, progress)?;
+    let package = cache_archive(&item, cache, cancel, "警频播报增量补丁", status, progress)?;
     // 解包阶段没有字节数可报，进度条走「总量未知」的那条动画。
     progress(0, 0);
     let summary = apply_upgrade(&package, directory, None, cancel, status)?;
@@ -1669,6 +1725,45 @@ mod tests {
         assert_eq!(date_of("2026-12-7T00:00:00Z"), None);
         assert_eq!(date_of("07.12.2026"), None);
         assert_eq!(date_of(""), None);
+    }
+
+    #[test]
+    fn subtitle_channel_groups_follow_resource_state() {
+        use super::subtitle_channel_text;
+        use hearclear::subtitle_updates::{Status, Survey};
+        fn row(resource_id: &str, status: Status) -> Survey {
+            Survey {
+                locale: "zh-Hans".into(),
+                resource_id: resource_id.into(),
+                status,
+            }
+        }
+        let plan = vec![
+            row("radio", Status::Available { bytes: 1 }),
+            row("music", Status::Current { revision: 7 }),
+            row(
+                "npc",
+                Status::IncompatibleAudio {
+                    installed: "a".into(),
+                    expected: "b".into(),
+                },
+            ),
+            row("police_unified", Status::MissingAudio),
+        ];
+        assert_eq!(
+            subtitle_channel_text(&plan, &["NPC 对白"]),
+            "可更新：电台与播客 · 需先更新库：NPC 对白 · 未安装：警频播报 · 已是最新：音乐歌词"
+        );
+        // 识别库已是最新、翻译包还没适配时归入「未适配」，不再叫用户更新识别库。
+        assert_eq!(
+            subtitle_channel_text(&plan, &[]),
+            "可更新：电台与播客 · 未适配：NPC 对白 · 未安装：警频播报 · 已是最新：音乐歌词"
+        );
+        assert_eq!(
+            subtitle_channel_text(&[row("police_legacy", Status::Available { bytes: 1 })], &[]),
+            "可更新：警频播报"
+        );
+        assert_eq!(subtitle_channel_text(&[], &[]), "");
     }
 
     #[test]
