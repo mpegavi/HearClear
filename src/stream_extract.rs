@@ -21,9 +21,11 @@ use std::f64::consts::PI;
 pub const RATE: u32 = 11025;
 pub const FFT: usize = 512;
 pub const HOP: usize = 256;
-const PEAK_COUNT: usize = 2;
-const MIN_PAIR: usize = 2;
-const MAX_PAIR: usize = 6;
+pub(crate) const PEAK_COUNT: usize = 2;
+pub(crate) const MIN_PAIR: usize = 2;
+pub(crate) const MAX_PAIR: usize = 6;
+/// 上游 `stream.cpp` 的 `fanout`：每帧对最多向两条频带各发一个键。
+pub(crate) const FANOUT: usize = 2;
 
 /// 一条已定稿的指纹。`anchor` 与 `end` 都是**帧号**（`anchor * HOP` 是样本位置）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

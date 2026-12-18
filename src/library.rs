@@ -44,7 +44,6 @@ pub struct Library {
     /// 512/256 分帧，所以只能按这份索引投票，不能拿 `fp` 表的窗口指纹凑。
     stream: Option<crate::stream_index::References>,
     /// The stamp `stream-index.bin` must match: the pack database's size/mtime.
-    stream_stamp: Option<crate::stream_index::Stamp>,
     police_aliases: bool,
     preferred_subtitle: bool,
     /// True when the selected subtitle database is for another locale, or
@@ -60,6 +59,9 @@ pub struct Library {
     /// Internal reference identity (`source_asset_id`) per track row, for
     /// unified packs whose public `tracks.id` is the shared canonical source.
     reference_identities: HashMap<i64, String>,
+    /// Raw `tracks.id` per row; for unified packs this is `variant:source`,
+    /// the string upstream's stream index catalog stores.
+    stream_identities: HashMap<i64, String>,
 }
 
 enum References {
@@ -684,10 +686,11 @@ impl Library {
             && metadata(&database, "reference_identity")?.as_deref()
                 == Some("police-unified-source-variants-v1");
         let track_query = if police_aliases {
-            "SELECT t.n,r.canonical_source_id,t.duration FROM tracks t JOIN reference_sources r ON t.n=r.n"
+            "SELECT t.n,r.canonical_source_id,t.duration,t.id FROM tracks t JOIN reference_sources r ON t.n=r.n"
         } else {
-            "SELECT n,id,duration FROM tracks"
+            "SELECT n,id,duration,id FROM tracks"
         };
+        let mut stream_identities = HashMap::new();
         {
             let mut rows = database.prepare(track_query)?;
             while rows.step()? {
@@ -699,8 +702,13 @@ impl Library {
                     }
                     continue;
                 }
+                let track_row = rows.integer(0);
+                let raw_id = rows.text(3);
+                if !raw_id.is_empty() {
+                    stream_identities.insert(track_row, raw_id);
+                }
                 tracks.insert(
-                    rows.integer(0),
+                    track_row,
                     Track {
                         id: audio_id,
                         duration,
@@ -849,15 +857,48 @@ impl Library {
                 }
             },
         };
-        // 会话索引由打包阶段用真 PCM 建好（`builder::build_resource`），键在
-        // library.sqlite 的戳上：换包即失效，不会拿旧坐标投票。
-        // 打包阶段写好的两份索引都认：小包用内存表（HCSIDX02），真实包用
-        // 打包产物（HCSIDX03，mmap，5.75 亿行也不进内存）。戳挂在
-        // library.sqlite 上，换包即失效。
+        // 会话索引：优先读上游 `GSSTRM03`（`build_stream_police.py` 预生成
+        // 的索引，轨道 ID 通过字符串映射回本库行号，`.bindings.json` 校验
+        // resource_id/audio_revision）；也兼容本地旧格式（HCSIDX03/02，戳
+        // 挂在 library.sqlite 上）。换包即失效，不会拿旧坐标投票。
         let stream_stamp = crate::stream_index::Stamp::of(&database_path);
-        let stream = stream_stamp.and_then(|stamp| {
-            crate::stream_index::References::open(&root.join("stream-index.bin"), stamp)
-        });
+        let stream_path = root.join("stream-index.bin");
+        let stream = if crate::stream_index::is_upstream(&stream_path) {
+            let stream_resource = metadata(&database, "resource_id")?;
+            let stream_revision = metadata(&database, "audio_revision")?;
+            let mut stream_aliases: HashMap<&str, i64> =
+                HashMap::with_capacity(tracks.len().saturating_mul(2));
+            for (track_row, raw) in &stream_identities {
+                if !raw.is_empty() {
+                    stream_aliases.entry(raw.as_str()).or_insert(*track_row);
+                }
+            }
+            for (track_row, source) in &reference_identities {
+                if !source.is_empty() {
+                    stream_aliases.entry(source.as_str()).or_insert(*track_row);
+                }
+            }
+            for (track_row, track) in &tracks {
+                if !track.id.is_empty() {
+                    stream_aliases
+                        .entry(track.id.as_str())
+                        .or_insert(*track_row);
+                }
+            }
+            let stream_context = crate::stream_index::UpstreamContext {
+                resource_id: stream_resource.as_deref(),
+                audio_revision: stream_revision.as_deref(),
+                aliases: &stream_aliases,
+                expected_tracks: tracks.len(),
+            };
+            crate::stream_index::References::open_any(
+                &stream_path,
+                stream_stamp,
+                Some(&stream_context),
+            )
+        } else {
+            crate::stream_index::References::open_any(&stream_path, stream_stamp, None)
+        };
         Ok(Self {
             database,
             subtitles,
@@ -873,9 +914,9 @@ impl Library {
             reference_notice,
             npc_notice,
             npc_scope,
+            stream_identities,
             conversation,
             stream,
-            stream_stamp,
             police_aliases,
             preferred_subtitle,
             subtitle_source_only,
@@ -896,12 +937,6 @@ impl Library {
             }
         }
         cues
-    }
-
-    /// 会话层的参考索引；没有就退回整窗重算（线上老包没有这一份）。
-    /// The stamp a pack-time index has to be keyed on.
-    pub fn stream_stamp(&self) -> Option<crate::stream_index::Stamp> {
-        self.stream_stamp
     }
 
     pub fn stream_index(&self) -> Option<&crate::stream_index::References> {
@@ -1318,6 +1353,16 @@ impl Library {
         self.reference_identities
             .get(&track)
             .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Catalog id used for a track in the upstream stream index (`tracks.id`
+    /// in the database, e.g. `variant:source` for unified packs).
+    pub fn stream_identity(&self, track: i64) -> String {
+        self.stream_identities
+            .get(&track)
+            .cloned()
+            .or_else(|| self.tracks.get(&track).map(|info| info.id.clone()))
             .unwrap_or_default()
     }
 

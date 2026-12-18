@@ -61,10 +61,18 @@ pub fn build_pack_stream_index_with(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<StreamIndexSummary> {
     let buckets = root.join("stream-index.buckets");
+    let index_path = root.join("stream-index.bin");
     let temporary = root.join("stream-index.bin.tmp");
+    let bindings_path = crate::stream_index::bindings_path(&index_path);
+    let bindings_temporary = {
+        let mut name = bindings_path.as_os_str().to_os_string();
+        name.push(".tmp");
+        PathBuf::from(name)
+    };
     let cleanup = || {
         let _ = fs::remove_dir_all(&buckets);
         let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(&bindings_temporary);
     };
     if cancelled() {
         return Err("stream index build cancelled".into());
@@ -78,13 +86,16 @@ pub fn build_pack_stream_index_with(
         let (resource, revision, fingerprint) = library.waveform_binding()?;
         let mut bank =
             crate::police_waveform::Bank::open(&path, &resource, &revision, &fingerprint)?;
-        // The stamp has to be the one `Library::open` will check, or the pack
-        // builds an index the runtime refuses to read.
-        let stamp = library
-            .stream_stamp()
-            .ok_or("cannot stat the pack database")?;
+        let mut binding = serde_json::Map::new();
+        binding.insert(
+            resource.clone(),
+            serde_json::Value::String(revision.clone()),
+        );
+        let mut bindings_bytes = serde_json::to_vec(&serde_json::Value::Object(binding))?;
+        bindings_bytes.push(b'\n');
+        fs::write(&bindings_temporary, bindings_bytes)?;
         let _ = fs::remove_dir_all(&buckets);
-        let mut writer = crate::stream_index::PackedWriter::new(&buckets)?;
+        let mut writer = crate::stream_index::UpstreamWriter::new(&buckets, &resource)?;
         let mut tracks: Vec<(i64, f64)> = library
             .tracks
             .iter()
@@ -97,7 +108,8 @@ pub fn build_pack_stream_index_with(
                 return Err("stream index build cancelled".into());
             }
             if let Ok(Some(pcm)) = bank.reference(track, duration) {
-                writer.add(track, &pcm);
+                let id = library.stream_identity(track);
+                writer.add(&id, &pcm);
             }
             if done % 5_000 == 0 {
                 progress(done, total);
@@ -107,7 +119,11 @@ pub fn build_pack_stream_index_with(
             return Err("stream index build cancelled".into());
         }
         progress(total, total);
-        let stats = writer.finish(&root.join("stream-index.bin"), stamp)?;
+        let stats = writer.finish(&index_path)?;
+        if let Err(error) = fs::rename(&bindings_temporary, &bindings_path) {
+            let _ = fs::remove_file(&index_path);
+            return Err(error.into());
+        }
         Ok(StreamIndexSummary {
             tracks: stats.tracks,
             rows: stats.rows,
