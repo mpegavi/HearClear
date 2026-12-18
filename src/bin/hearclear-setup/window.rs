@@ -331,14 +331,14 @@ impl SetupWindow {
             [20, 122, 521, 210],
             "它把游戏里的对白、歌词与电台、NPC 语音、警频播报实时识别成字幕显示在屏幕上；\
 警频还可以附一张警情卡（追捕 / 区域警戒 / 目标特征 / 载具），并同时上屏两条。\r\n\r\n\
-语音指纹库来自 Veyra-LocalizationPlus，在「资源下载」页安装与更新；\
+字幕库在「资源下载」页安装与更新；\
 程序本身有新版本时，点下面的「检查新版本」即可下载并自动替换。",
         )?;
         let about_links = text(
             [20, 344, 521, 88],
             "仓库：github.com/mpegavi/HearClear\r\n\
 许可：见随附 LICENSE、THIRD_PARTY.md 与 licenses/ 目录。\r\n\
-警频数据：© Veyra-LocalizationPlus 各贡献者。",
+字幕数据：© Veyra-LocalizationPlus 各贡献者。",
         )?;
         let about_check = button([20, 440, 140, 28], ABOUT_CHECK, "检查新版本")?;
         let about_status = text([170, 434, 351, 40], "")?;
@@ -444,7 +444,8 @@ impl SetupWindow {
 
         let download_hint = text(
             [20, 62, 521, 42],
-            "下载后自动安装：完整库按上到下的顺序装，增量更新包与字幕语言包最后装。游戏已打开时，关掉再打开该频道即可。警频解包需要时间，建议预留 12 GB 空间。",
+            "完整库按上到下安装；增量包跟着警频库装；语言包只换字幕文字，最后装。\r\n\
+装完在游戏里关掉再打开该频道。警频解包建议预留 12 GB 空间。",
         )?;
         ui::mark_dim(download_hint);
         let mut packs = [0; 4];
@@ -898,7 +899,7 @@ impl SetupWindow {
             }) {
             Ok(_) => {
                 self.catalog_lookup = Some(receiver);
-                set_text(self.download_hint, "正在检查 LocalizationPlus 数据库更新…");
+                set_text(self.download_hint, "正在检查字幕库更新…");
                 set_text(self.status, "");
                 self.refresh_download_options();
             }
@@ -923,11 +924,11 @@ impl SetupWindow {
         match result {
             Some((catalog, subtitles)) => {
                 let label = if catalog.offline {
-                    "备用下载版本"
+                    "离线备用版本"
                 } else if catalog.cached {
                     "上次查到的版本"
                 } else {
-                    "上游数据库最新版本"
+                    "字幕库最新版本"
                 };
                 let music_missing_mission = installed_version(&self.resource_dir, Channel::Music)
                     .ok()
@@ -939,7 +940,7 @@ impl SetupWindow {
                     )
                     .mission_lyrics;
                 let note = if music_missing_mission {
-                    "当前音乐库不含剧情音乐（需上游完整资源包）；字幕可用下方语言包单独更新。"
+                    "当前音乐库不含剧情歌曲；字幕文字可用下方「字幕语言包」单独更新。"
                 } else {
                     "安装后，游戏里关掉再打开该频道即可。警频解包建议预留 12 GB。"
                 };
@@ -1006,7 +1007,7 @@ impl SetupWindow {
                 (Some(current), None) => label.push_str(&format!(" · 已安装 {current}")),
                 (None, None) => {
                     if self.catalog.is_some() {
-                        label.push_str(" · 暂无可校验的下载");
+                        label.push_str(" · 暂无可下载的版本");
                     }
                 }
             }
@@ -1193,7 +1194,7 @@ impl SetupWindow {
         } else if self.catalog.is_none() {
             "请先检查更新，可提前勾选资源。".into()
         } else if selected == 0 {
-            "勾选要下载的完整库、字幕语言包；增量更新包需要先有警频库。".into()
+            "勾选要下载的包；增量包需要先有警频库。".into()
         } else if unavailable != 0 {
             format!("已选 {selected} 项，其中 {unavailable} 项暂不可下载。请取消该项或重新检查。")
         } else {
@@ -1569,6 +1570,9 @@ impl SetupWindow {
                 }
                 Ok(Update::Installed(pack)) => {
                     preferences::set_checked(self.packs[pack as usize], false);
+                    // 装完就把这一行改成「已安装」，否则界面还停在「可安装」，
+                    // 看着像没装成功，用户多半会再点一次下载。
+                    self.refresh_download_options();
                     continue;
                 }
                 Ok(Update::Upgraded) => {

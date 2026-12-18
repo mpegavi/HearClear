@@ -5,12 +5,13 @@ use super::{
 use hearclear::{
     hotkey::{Hotkey, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
+    lifecycle_override_name_ok,
     radio::Channel,
     settings_layout, BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceDisplay,
     PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
-    DEFAULT_POLICE_IDLE_SECONDS, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
+    DEFAULT_POLICE_CARD_WIDTH, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
     MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_RENDERED_FONT_SIZE,
-    POLICE_IDLE_SECONDS_RANGE, RECOMMENDED_FONT_FAMILY, RECOMMENDED_LATIN_FONT_FAMILY,
+    POLICE_CARD_WIDTH_RANGE, RECOMMENDED_FONT_FAMILY, RECOMMENDED_LATIN_FONT_FAMILY,
 };
 use std::{
     cell::Cell,
@@ -850,7 +851,8 @@ pub(super) struct PolicePage {
     display: HWND,
     feed: HWND,
     recent_lines: HWND,
-    idle_seconds: HWND,
+    card_width: HWND,
+    lifecycle: HWND,
 }
 
 impl PolicePage {
@@ -905,27 +907,33 @@ impl PolicePage {
         form.group([20, 300, 521, 126], "警情卡")?;
         form.label(
             [34, settings_layout::field_label_y(332), 122, 22],
-            "兼容保留",
+            "卡片宽度",
         )?;
-        let idle_seconds = form.edit(
-            [163, 332, 66, 24],
-            &styles.police_idle_seconds().to_string(),
-        )?;
+        let card_width = form.edit([163, 332, 66, 24], &styles.police_card_width().to_string())?;
         form.label(
             [244, settings_layout::field_label_y(332), 250, 22],
-            "秒（10–90，不再生效）",
+            "像素（260–420）",
+        )?;
+        form.label(
+            [34, settings_layout::field_label_y(368), 122, 22],
+            "寿命覆盖",
+        )?;
+        let lifecycle = form.edit(
+            [163, 368, 240, 24],
+            styles.police_lifecycle().unwrap_or_default(),
         )?;
         form.hint(
-            [34, 368, 493, 44],
-            "警情卡当前不分页，此值仅作为旧配置兼容保留，不再影响显示。\r\n\
-字号和颜色在「配色与字号」页统一设置。",
+            [34, 394, 493, 32],
+            "卡片宽度按 1080p 设计基准，越宽能写的越多。\r\n\
+寿命覆盖可留空：填 .json 文件名，和 hearclear.json 放同一目录。",
         )?;
         Ok(Self {
             controls: form.controls,
             display,
             feed,
             recent_lines,
-            idle_seconds,
+            card_width,
+            lifecycle,
         })
     }
 
@@ -956,14 +964,37 @@ impl PolicePage {
             DEFAULT_POLICE_RECENT_LINES,
             "警频多条模式请输入 2 到 12 条。",
         )?;
-        let idle_seconds = number(
-            self.idle_seconds,
-            POLICE_IDLE_SECONDS_RANGE,
-            DEFAULT_POLICE_IDLE_SECONDS,
-            "警情卡兼容保留值（旧翻页时长）请输入 10 到 90 秒。",
-        )?;
+        // 旧配置的「翻页时长」已经不再影响显示，这里原样保留，不覆盖也不展示。
+        let card_width = {
+            let text = entered(self.card_width);
+            if text.trim().is_empty() {
+                DEFAULT_POLICE_CARD_WIDTH
+            } else {
+                text.trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|value| POLICE_CARD_WIDTH_RANGE.contains(value))
+                    .ok_or("警情卡宽度请输入 260 到 420 之间的像素数。")?
+            }
+        };
+        let lifecycle = {
+            let text = entered(self.lifecycle);
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                if !lifecycle_override_name_ok(text) {
+                    return Err(
+                        "寿命覆盖文件请填写同目录下的 .json 文件名（例如 police_lifecycle.json）。"
+                            .into(),
+                    );
+                }
+                Some(text.to_owned())
+            }
+        };
         styles.police_recent_lines = recent_lines;
-        styles.police_idle_seconds = idle_seconds;
+        styles.police_card_width = (card_width != DEFAULT_POLICE_CARD_WIDTH).then_some(card_width);
+        styles.police_lifecycle = lifecycle;
         styles.police_feed = if current(self.feed) == 1 {
             PoliceFeedMode::Recent
         } else {
@@ -979,7 +1010,11 @@ impl PolicePage {
 
     pub fn fill_defaults(&self, styles: &SubtitleStyles) {
         set_text(self.recent_lines, &styles.recent_police_lines().to_string());
-        set_text(self.idle_seconds, &styles.police_idle_seconds().to_string());
+        set_text(self.card_width, &styles.police_card_width().to_string());
+        set_text(
+            self.lifecycle,
+            styles.police_lifecycle().unwrap_or_default(),
+        );
     }
 }
 

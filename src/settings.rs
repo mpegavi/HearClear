@@ -180,6 +180,25 @@ pub const POLICE_CARD_SCALE_RANGE: std::ops::RangeInclusive<u8> = 30..=250;
 /// 同一设置下固定；一旦用户在布局里固定了模块尺寸，以用户固定值为准。
 pub const DEFAULT_POLICE_CARD_WIDTH: u16 = 320;
 pub const POLICE_CARD_WIDTH_RANGE: std::ops::RangeInclusive<u16> = 260..=420;
+
+/// 警情寿命覆盖文件只能是配置目录里的一个普通 `.json` 文件名：不能带路径、
+/// 不能是隐藏文件、也不能指向配置目录之外，免得插件去读别处的文件。
+pub fn lifecycle_override_name_ok(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return true;
+    }
+    if name.len() > 64 {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    if name.starts_with('.') {
+        return false;
+    }
+    name.ends_with(".json")
+}
 /// 警频字幕默认前移（毫秒）。识别有半拍延迟，前移锚点把它抵消。
 pub const DEFAULT_POLICE_OFFSET_MS: i32 = 1200;
 
@@ -462,11 +481,12 @@ impl SubtitleStyles {
         self.police_card_width.unwrap_or(DEFAULT_POLICE_CARD_WIDTH)
     }
 
-    /// 可选的寿命覆盖文件名（相对配置目录），没配就是 `None`。
+    /// 可选的寿命覆盖文件名（相对配置目录），没配或者写得不安全就是 `None`。
     pub fn police_lifecycle(&self) -> Option<&str> {
         self.police_lifecycle
             .as_deref()
-            .filter(|name| !name.is_empty())
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && lifecycle_override_name_ok(name))
     }
 
     pub fn channel(&self, channel: Channel) -> ChannelStyle {
@@ -756,6 +776,20 @@ impl Settings {
             )
             .into());
         }
+        if let Some(name) = self
+            .subtitle_styles
+            .police_lifecycle
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            if !lifecycle_override_name_ok(name) {
+                return Err(
+                    "警情寿命覆盖文件请填写配置目录下的 .json 文件名（例如 police_lifecycle.json）。"
+                        .into(),
+                );
+            }
+        }
         if !POLICE_CARD_SCALE_RANGE.contains(&self.subtitle_styles.police_card_scale()) {
             return Err(format!(
                 "配置文件里的 police_card_scale（警情卡整卡百分比，旧字段）\
@@ -877,6 +911,46 @@ mod tests {
             Settings::read(&file).is_err(),
             "out-of-range scale must be rejected"
         );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn the_lifecycle_override_only_accepts_a_plain_json_file_name() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("gamesub-lifecycle-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, "{}")?;
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.police_lifecycle(),
+            None
+        );
+        fs::write(
+            &file,
+            r#"{"subtitle_styles":{"police_lifecycle":"police_lifecycle.json"}}"#,
+        )?;
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.police_lifecycle(),
+            Some("police_lifecycle.json")
+        );
+        // 越界的路径必须被拒绝，而不是悄悄去读配置目录之外的文件。
+        for bad in [
+            "../secrets.json",
+            "sub/dir.json",
+            "sub\\dir.json",
+            "C:\\Windows\\win.json",
+            ".hidden.json",
+            "notes.txt",
+        ] {
+            fs::write(
+                &file,
+                format!(r#"{{"subtitle_styles":{{"police_lifecycle":"{bad}"}}}}"#),
+            )?;
+            assert!(
+                Settings::read(&file).is_err(),
+                "寿命覆盖文件名 {bad} 必须被拒绝"
+            );
+        }
         let _ = fs::remove_dir_all(root);
         Ok(())
     }
