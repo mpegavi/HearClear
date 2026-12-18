@@ -1,8 +1,8 @@
 //! 上游 QML 里的派生属性与纯函数，按 `PoliceChannelOverlay.qml` 逐条移植。
 
 use super::model::{
-    is_visible_support_unit, location_is_deployment, location_is_known, ClothingPerson, Deployment,
-    Location, Mobility, Person, UpstreamStatus, WantedStyle,
+    location_is_deployment, location_is_known, ClothingPerson, Deployment, Location, Mobility,
+    Person, Suspects, UpstreamStatus, WantedStyle,
 };
 use super::scene::Color;
 
@@ -163,8 +163,6 @@ pub(crate) fn mobility_text(fact: &Mobility) -> String {
         fact.model.clone()
     } else if !fact.vehicle_class.is_empty() {
         fact.vehicle_class.clone()
-    } else if is_airborne(fact) {
-        "空中移动".to_owned()
     } else if fact.mode == "foot" {
         "徒步".to_owned()
     } else {
@@ -174,21 +172,6 @@ pub(crate) fn mobility_text(fact: &Mobility) -> String {
 
 pub(crate) fn is_airborne(fact: &Mobility) -> bool {
     fact.mode == "airborne" || fact.reported_mode == "airborne"
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DerivedState {
-    pub visual_ok: bool,
-    pub visual_state: &'static str,
-    pub search_ok: bool,
-    pub search_state: &'static str,
-    pub wanted_style_ok: bool,
-    pub wanted_display_state: &'static str,
-    pub action_state: &'static str,
-    pub stand_down: bool,
-    pub wanted_heat: bool,
-    pub wanted_outline: bool,
-    pub visual_confirmed: bool,
 }
 
 pub(crate) fn visual_state(status: &UpstreamStatus, time: f64) -> Option<&str> {
@@ -215,18 +198,6 @@ pub(crate) fn wanted_style_obj(status: &UpstreamStatus, time: f64) -> Option<&Wa
 }
 
 pub(crate) fn wanted_display_state(status: &UpstreamStatus, time: f64) -> &'static str {
-    if let Some(action) = &status.action {
-        return match action.state.as_str() {
-            "inactive" => "inactive",
-            "heat_known" => "heat_known",
-            "heat_unknown" => "heat_unknown",
-            "pursuit" => "pursuit",
-            "reported" => "reported",
-            "responding" => "responding",
-            "visual_lost" => "visual_lost",
-            _ => "responding",
-        };
-    }
     if let Some(style) = wanted_style_obj(status, time) {
         return match style.state.as_str() {
             "inactive" => "inactive",
@@ -303,8 +274,8 @@ pub(crate) fn visual_icon_state(status: &UpstreamStatus, time: f64) -> &'static 
 
 pub(crate) fn visual_state_label(status: &UpstreamStatus, time: f64) -> String {
     match visual_state(status, time) {
-        Some("visual") => "目视追捕".to_owned(),
-        Some("regained") => "重新目视".to_owned(),
+        Some("visual") => "报告目视".to_owned(),
+        Some("regained") => "恢复目视".to_owned(),
         Some("lost") => "失去目视".to_owned(),
         Some("reported") => "接到报案".to_owned(),
         Some("suspected") => "疑似发现".to_owned(),
@@ -331,14 +302,30 @@ pub(crate) fn visual_state_label(status: &UpstreamStatus, time: f64) -> String {
     }
 }
 
+/// 上游 `visualStale`：目视事实超过保鲜期后，标题前加「末次：」。
+pub(crate) fn visual_stale(status: &UpstreamStatus, time: f64) -> bool {
+    status.visual.as_ref().is_some_and(|visual| {
+        !visual.state.is_empty()
+            && reported_at(visual.updated_at, time)
+            && !is_fresh_enough(visual.updated_at, time, FACT_EXPIRE)
+    })
+}
+
+/// 上游 `visualHeadline`。
+pub(crate) fn visual_headline(status: &UpstreamStatus, time: f64) -> String {
+    let label = visual_state_label(status, time);
+    if visual_stale(status, time) {
+        format!("末次：{label}")
+    } else {
+        label
+    }
+}
+
 fn updated_at_of(updated_at: f64) -> f64 {
     updated_at
 }
 
 pub(crate) fn is_stand_down(status: &UpstreamStatus, time: f64) -> bool {
-    if let Some(action) = &status.action {
-        return action.state == "inactive";
-    }
     search_state(status, time) == Some("standdown")
 }
 
@@ -370,17 +357,15 @@ pub(crate) fn search_label(status: &UpstreamStatus, time: f64) -> String {
         return String::new();
     };
     match search.state.as_str() {
-        "active" => "搜寻中".to_owned(),
+        "active" => "继续搜索".to_owned(),
         "ordered" => "已下达搜索指令".to_owned(),
         "standdown" => "已下达撤回指令".to_owned(),
         _ => search.label.clone(),
     }
 }
 
+/// 上游 `primaryStatusUpdatedAt`：通缉样式优先，其余用目视时间。
 pub(crate) fn primary_status_updated_at(status: &UpstreamStatus, time: f64) -> f64 {
-    if let Some(action) = &status.action {
-        return action.updated_at;
-    }
     let wanted = wanted_display_state(status, time);
     let visual_ok = visual_state(status, time).is_some();
     if let Some(style) = wanted_style_obj(status, time) {
@@ -388,17 +373,19 @@ pub(crate) fn primary_status_updated_at(status: &UpstreamStatus, time: f64) -> f
             return style.updated_at;
         }
     }
-    status
-        .visual
-        .as_ref()
-        .map(|visual| visual.updated_at)
-        .unwrap_or(-1.0)
+    if visual_ok {
+        status
+            .visual
+            .as_ref()
+            .map(|visual| visual.updated_at)
+            .unwrap_or(-1.0)
+    } else {
+        -1.0
+    }
 }
 
+/// 上游 `headerLabel`。
 pub(crate) fn header_label(status: &UpstreamStatus, time: f64) -> String {
-    if let Some(action) = &status.action {
-        return action.label.clone();
-    }
     let wanted = wanted_display_state(status, time);
     if wanted_heat(wanted) {
         return if wanted == "heat_known" {
@@ -407,8 +394,8 @@ pub(crate) fn header_label(status: &UpstreamStatus, time: f64) -> String {
             "区域警戒 · 特征未知".to_owned()
         };
     }
-    let mut label = visual_state_label(status, time);
-    if merge_search(status, time) && visual_state(status, time).is_some() {
+    let mut label = visual_headline(status, time);
+    if merge_search(status, time) {
         label.push_str(" · ");
         label.push_str(&search_label(status, time));
     }
@@ -547,31 +534,26 @@ pub(crate) fn location_kind(location: Option<&Location>, visual_lost: bool) -> &
     }
 }
 
+/// 上游 `appearanceText`：描述与标记以「 · 」连接，完全相同的项只留一个。
 pub(crate) fn appearance_text(item: &Person) -> String {
     let mut parts: Vec<&str> = Vec::new();
-    let primary = if !item.description.is_empty() {
-        item.description.as_str()
-    } else {
-        item.marking.as_str()
-    };
-    if !primary.is_empty() {
-        parts.push(primary);
+    for text in [item.description.as_str(), item.marking.as_str()] {
+        if !text.is_empty() && !parts.iter().any(|part| *part == text) {
+            parts.push(text);
+        }
     }
     let joined = parts.join(" · ");
-    if joined.trim().is_empty() && (item.known || item.identity_confirmed) {
+    if joined.trim().is_empty() && item.known {
         "已知外貌".to_owned()
     } else {
         joined.trim().to_owned()
     }
 }
 
+/// 上游 `appearanceSubjectLabel`：确认身份后显示完整姓名。
 pub(crate) fn appearance_subject_label(item: &Person) -> String {
     if item.identity_confirmed && !item.name.trim().is_empty() {
-        return match item.name.as_str() {
-            "杰森·杜瓦尔" => "杰森".to_owned(),
-            "露西娅·卡米诺斯" => "露西娅".to_owned(),
-            other => other.to_owned(),
-        };
+        return item.name.trim().to_owned();
     }
     match item.subject_id.as_str() {
         "suspect_a" => "嫌犯 A".to_owned(),
@@ -795,8 +777,9 @@ pub(crate) fn clothing_row_count(columns: &[AppearanceColumn]) -> usize {
         .min(3)
 }
 
+/// 上游 `supportPhase`。
 pub(crate) fn support_phase(stage: &str, unit: &str, direction: &str) -> &'static str {
-    if direction == "outbound" && !matches!(stage, "withdrawn" | "unavailable") {
+    if direction == "outbound" && matches!(stage, "requested" | "ordered" | "authorized") {
         return "outbound_order";
     }
     if unit == "路障" && matches!(stage, "deploying" | "on_scene") {
@@ -820,43 +803,41 @@ pub(crate) fn support_phase(stage: &str, unit: &str, direction: &str) -> &'stati
         "en_route" | "arriving" => "incoming",
         "withdrawing" | "returning" => "leaving",
         "refueling" | "unavailable" => "unavailable",
-        "outbound_order" => "outbound_order",
+        "pending" => "pending",
+        "incoming" => "incoming",
+        "on_scene" => "on_scene",
+        "leaving" => "leaving",
         "withdrawn" => "withdrawn",
+        "reported" => "reported",
         other => match other {
-            "pending" => "pending",
-            "incoming" => "incoming",
-            "on_scene" => "on_scene",
-            "leaving" => "leaving",
-            "unavailable" => "unavailable",
-            "deploying" => "deploying",
-            "reported" => "reported",
+            "outbound_order" => "outbound_order",
             _ => "other",
         },
     }
 }
 
+/// 上游 `stageGlyph`。
 pub(crate) fn stage_glyph(item: &Deployment) -> &'static str {
     match support_phase(&item.stage, &item.unit, &item.direction) {
         "pending" => "◷",
         "incoming" => "→",
         "on_scene" => "▲",
-        "leaving" | "outbound_order" => "↶",
-        "withdrawn" | "unavailable" => "⊘",
+        "leaving" | "withdrawn" | "outbound_order" => "↶",
+        "unavailable" => "⊘",
         "deploying" => "»",
         _ => "·",
     }
 }
 
+/// 上游 `stageLabel`。
 pub(crate) fn stage_label(item: &Deployment) -> String {
     let unit = if item.unit.is_empty() {
         "支援"
     } else {
         &item.unit
     };
-    if item.additional && item.notice_only {
-        return format!("请求追加{unit}");
-    }
     let phase = support_phase(&item.stage, unit, &item.direction);
+    // 路障是「已设置」，不是正在赶到的支援单位。
     if unit == "路障" {
         if phase == "pending" {
             return "路障待部署".to_owned();
@@ -867,24 +848,24 @@ pub(crate) fn stage_label(item: &Deployment) -> String {
     }
     match phase {
         "outbound_order" => format!(
-            "{unit}{}",
-            if unit == "空中单位" {
-                "返航中"
+            "{unit}{}{}",
+            if item.stage == "authorized" {
+                "获准"
+            } else if item.stage == "requested" {
+                "申请"
             } else {
-                "撤离中"
+                "奉命"
+            },
+            if item.action == "stand_down" {
+                "撤回"
+            } else {
+                "返航"
             }
         ),
         "pending" => format!("等待{unit}"),
         "incoming" => format!("{unit}在途"),
         "on_scene" => format!("{unit}已到场"),
-        "leaving" => format!(
-            "{unit}{}",
-            if unit == "空中单位" {
-                "返航中"
-            } else {
-                "撤离中"
-            }
-        ),
+        "leaving" => format!("{unit}撤离中"),
         "withdrawn" => format!("{unit}已撤离"),
         "unavailable" => format!("{unit}不可用"),
         "deploying" => format!("{unit}部署中"),
@@ -915,6 +896,8 @@ pub(crate) fn support_signature(item: &Deployment) -> String {
     )
 }
 
+/// 上游 `latestStatusUpdate`：只统计会显示在状态卡上的事实。
+/// `tracker` 与 `action` 不在其中，通缉样式与嫌犯状态才参与静息计时。
 pub(crate) fn latest_status_update(status: &UpstreamStatus, time: f64) -> f64 {
     let mut latest = -1.0_f64;
     let mut include = |stamp: f64| {
@@ -931,14 +914,8 @@ pub(crate) fn latest_status_update(status: &UpstreamStatus, time: f64) -> f64 {
     if let Some(style) = &status.wanted_style {
         include(style.updated_at);
     }
-    if let Some(action) = &status.action {
-        include(action.updated_at);
-    }
     if let Some(threat) = &status.threat {
         include(threat.updated_at);
-    }
-    if let Some(tracker) = &status.tracker {
-        include(tracker.updated_at);
     }
     if let Some(mobility) = &status.mobility {
         include(mobility.updated_at);
@@ -954,8 +931,11 @@ pub(crate) fn latest_status_update(status: &UpstreamStatus, time: f64) -> f64 {
     {
         include(location.updated_at);
     }
-    if let Some(updated) = status.intelligence_update {
-        include(updated);
+    if let Some(suspects) = &status.suspects {
+        include(suspects.updated_at);
+    }
+    if let Some(at) = status.intelligence_update {
+        include(at);
     }
     for person in &status.people {
         if person.subject_id != "suspect_c" {
@@ -986,7 +966,7 @@ pub(crate) fn latest_status_update(status: &UpstreamStatus, time: f64) -> f64 {
         .iter()
         .chain(status.deployment_plans.iter())
     {
-        if is_visible_support_unit(&item.unit) && item.stage != "reported" {
+        if item.stage != "reported" {
             include(item.updated_at);
         }
     }
@@ -1037,6 +1017,13 @@ pub(crate) fn input_status_visible(
     if location_for_display(status, time).is_some() {
         return true;
     }
+    if let Some(suspects) = &status.suspects {
+        if input_fact(suspects.updated_at, time)
+            && matches!(suspects.state.as_str(), "identified" | "multiple" | "split")
+        {
+            return true;
+        }
+    }
     if appearance_items(status, time).iter().any(|person| {
         input_fact(person.updated_at, time)
             && (!person.description.is_empty()
@@ -1063,14 +1050,44 @@ pub(crate) fn input_status_visible(
     })
 }
 
+/// 上游 `identityInAppearanceHeader`：外貌栏里已有确认身份时，身份徽章不再重复。
 pub(crate) fn identity_in_header(status: &UpstreamStatus, time: f64) -> bool {
-    appearance_items(status, time)
-        .iter()
-        .any(|person| person.identity_confirmed && person.name.trim().is_empty())
+    let items = appearance_items(status, time);
+    if items.is_empty() {
+        return false;
+    }
+    status.suspects.as_ref().is_some_and(|suspects| {
+        suspects.state == "identified" && reported_at(suspects.updated_at, time)
+    }) || items.iter().any(|person| person.identity_confirmed)
 }
 
-pub(crate) fn wanted_rail_tone(state: &str, pulse: f32, pulse_active: bool) -> Color {
-    if state == "visual_lost" && pulse_active {
+/// 上游 `showSuspectsChip`。
+pub(crate) fn show_suspects_chip(status: &UpstreamStatus, time: f64) -> bool {
+    status.suspects.as_ref().is_some_and(|suspects| {
+        matches!(suspects.state.as_str(), "identified" | "multiple" | "split")
+            && reported_at(suspects.updated_at, time)
+    }) && !identity_in_header(status, time)
+}
+
+/// 上游 `policeSuspectsChip` 的文案：有 label 用 label，否则用 ⑂/◈ 兜底。
+pub(crate) fn suspects_chip_text(suspects: Option<&Suspects>) -> String {
+    let Some(suspects) = suspects else {
+        return String::new();
+    };
+    if !suspects.label.is_empty() {
+        return suspects.label.clone();
+    }
+    match suspects.state.as_str() {
+        "split" => "⑂ 嫌犯分头行动".to_owned(),
+        "multiple" => "◈ 多名嫌犯".to_owned(),
+        "identified" => "◈ 身份已确认".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// 上游 `wantedRailTone`：失去目视时按脉冲值取灰阶，停止脉冲后回到白色。
+pub(crate) fn wanted_rail_tone(state: &str, pulse: f32) -> Color {
+    if state == "visual_lost" {
         let level = (153.0 + 102.0 * pulse) / 255.0;
         Color::rgba(level, level, level, 1.0)
     } else {
@@ -1122,18 +1139,18 @@ pub(crate) fn transition_color(
             from
         }
         None => {
-            // 上游 ToneTransition 初值为 transparent，组件创建后从透明过渡到目标色。
-            let from = Color::rgba(0.0, 0.0, 0.0, 0.0);
+            // 上游 ToneTransition 创建后立刻把 value 设为 targetColor，
+            // 只有之后的换色才有颜色过渡。
             table.insert(
                 key.to_owned(),
                 ColorFade {
-                    from,
+                    from: target,
                     to: target,
                     start: now,
                     duration: duration_ms / 1000.0,
                 },
             );
-            from
+            target
         }
     }
 }
@@ -1203,6 +1220,7 @@ mod tests {
             stage: stage.to_owned(),
             label: String::new(),
             direction: direction.to_owned(),
+            action: String::new(),
             additional: false,
             notice_only: false,
             asset_id: String::new(),
@@ -1240,13 +1258,36 @@ mod tests {
         assert_eq!(stage_glyph(&pending), "◷");
         assert_eq!(stage_label(&pending), "路障待部署");
 
+        // 上游：只有 requested/ordered/authorized 才算 outbound_order。
+        let mut ordered = deployment("空中单位", "ordered", "outbound", 10.0);
+        ordered.action = "stand_down".to_owned();
+        assert_eq!(
+            support_phase(&ordered.stage, &ordered.unit, &ordered.direction),
+            "outbound_order"
+        );
+        assert_eq!(stage_glyph(&ordered), "↶");
+        assert_eq!(stage_label(&ordered), "空中单位奉命撤回");
+
+        let mut authorized = deployment("空中单位", "authorized", "outbound", 10.0);
+        authorized.action = "return_to_base".to_owned();
+        assert_eq!(stage_label(&authorized), "空中单位获准返航");
+
+        let mut requested = deployment("空中单位", "requested", "outbound", 10.0);
+        requested.action = "return_to_base".to_owned();
+        assert_eq!(stage_label(&requested), "空中单位申请返航");
+
+        // returning 不是 outbound_order：上游归为 leaving「撤离中」。
         let air = deployment("空中单位", "returning", "outbound", 10.0);
         assert_eq!(
             support_phase(&air.stage, &air.unit, &air.direction),
-            "outbound_order"
+            "leaving"
         );
         assert_eq!(stage_glyph(&air), "↶");
-        assert_eq!(stage_label(&air), "空中单位返航中");
+        assert_eq!(stage_label(&air), "空中单位撤离中");
+
+        let withdrawn = deployment("特警", "withdrawn", "", 10.0);
+        assert_eq!(stage_glyph(&withdrawn), "↶");
+        assert_eq!(stage_label(&withdrawn), "特警已撤离");
 
         let unavailable = deployment("空中单位", "unavailable", "", 10.0);
         assert_eq!(stage_glyph(&unavailable), "⊘");
@@ -1255,7 +1296,7 @@ mod tests {
         let mut additional = deployment("特警", "requested", "", 10.0);
         additional.additional = true;
         additional.notice_only = true;
-        assert_eq!(stage_label(&additional), "请求追加特警");
+        assert_eq!(stage_label(&additional), "特警在途");
     }
 
     #[test]
@@ -1332,19 +1373,26 @@ mod tests {
     }
 
     #[test]
-    fn transition_color_starts_transparent_and_mixes_towards_target() {
+    fn transition_color_starts_at_target_and_mixes_towards_next_target() {
         let mut table = BTreeMap::new();
         let target = Color::rgb(255, 255, 255);
+        // 上游 ToneTransition 创建后直接是目标色，没有从透明淡入。
         let first = transition_color(&mut table, "key", target, 100.0, false, 250.0);
-        assert_eq!(first.a, 0.0);
-        let mid = transition_color(&mut table, "key", target, 100.125, false, 250.0);
-        assert!((mid.a - 0.5).abs() < 0.01, "{mid:?}");
-        let done = transition_color(&mut table, "key", target, 101.0, false, 250.0);
-        assert_eq!(done, target);
-        let changed = transition_color(&mut table, "key", C_WANTED_RED, 102.0, false, 250.0);
+        assert_eq!(first, target);
+        let same = transition_color(&mut table, "key", target, 100.125, false, 250.0);
+        assert_eq!(same, target);
+        let changed = transition_color(&mut table, "key", C_WANTED_RED, 101.0, false, 250.0);
         assert_eq!(changed, target);
-        let reduced = transition_color(&mut table, "key", C_WANTED_RED, 102.1, true, 250.0);
-        assert_eq!(reduced, C_WANTED_RED);
+        let mid = transition_color(&mut table, "key", C_WANTED_RED, 101.125, false, 250.0);
+        assert!(
+            (mid.g - target.mix(C_WANTED_RED, 0.5).g).abs() < 0.01,
+            "{mid:?}"
+        );
+        let done = transition_color(&mut table, "key", C_WANTED_RED, 102.0, false, 250.0);
+        assert!((done.g - C_WANTED_RED.g).abs() < 0.001, "{done:?}");
+        assert!((done.r - C_WANTED_RED.r).abs() < 0.001, "{done:?}");
+        let reduced = transition_color(&mut table, "key", C_WANTED_WHITE, 102.1, true, 250.0);
+        assert_eq!(reduced, C_WANTED_WHITE);
         assert!(table.is_empty());
     }
 
@@ -1397,5 +1445,22 @@ mod tests {
         assert!(input_status_visible(&status, 54.9, &[], &[]));
         assert!(!input_status_visible(&status, 55.0, &[], &[]));
         assert!(!input_status_visible(&status, 9.0, &[], &[]));
+
+        // 上游 intelligenceUpdate 也参与最近更新时间：有效清除会延长卡片寿命。
+        let mut cleared = status.clone();
+        cleared.intelligence_update = Some(40.0);
+        assert_eq!(latest_status_update(&cleared, 45.0), 40.0);
+
+        // 没有可显示的目视事实（未来时间戳）时，主状态时间退回 -1。
+        let future_visual = UpstreamStatus {
+            visual: Some(Vision {
+                state: "visual".to_owned(),
+                detail: String::new(),
+                updated_at: 60.0,
+                time_scope: "current".to_owned(),
+            }),
+            ..UpstreamStatus::default()
+        };
+        assert_eq!(primary_status_updated_at(&future_visual, 30.0), -1.0);
     }
 }

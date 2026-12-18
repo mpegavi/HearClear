@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::derived::*;
 use super::model::{
-    is_visible_support_unit, Action, Deployment, Location, Mobility, Person, UpstreamStatus,
+    is_visible_support_unit, Deployment, Location, Mobility, Person, UpstreamStatus,
 };
 use super::scene::{Align, Color, Element, Metrics, Rect, Stroke, TextRun, VAlign, Weight};
 
@@ -228,8 +228,9 @@ impl FactPresence {
             }
         } else if let Some(start) = self.exit_start {
             let t = ((now - start) / (FACT_EXIT_MS / 1000.0)).clamp(0.0, 1.0) as f32;
+            // 上游：level -> 0（OutQuad，90ms），lift -> -2（OutCubic，90ms）。
             let fade = 1.0 - out_quad(t);
-            let shift = 1.0 - out_cubic(t);
+            let shift = out_cubic(t);
             self.level = self.exit_from_level * fade;
             self.lift = self.exit_from_lift + (-2.0 - self.exit_from_lift) * shift;
             if t >= 1.0 {
@@ -542,92 +543,69 @@ impl Engine {
         self.last_wall = Some(now);
         self.reduced_motion = reduced;
 
-        // 空快照：立即收起（上游 refreshStatusPresentation 的显式重置）。
+        // 空快照：与上游一致，卡片按 sideExitMs 淡出并保留最后内容，退场完成才清空。
         let empty = snapshot.is_none_or(UpstreamStatus::is_empty);
-        if empty {
-            self.status.active = false;
-            self.major.active = false;
-            if self.status.shown {
-                self.status.dismiss();
-            }
-            if self.major.shown {
-                self.major.dismiss();
-            }
-            self.major_content = None;
-            self.reset_presentation();
-            self.settled.clear();
-            self.retained_deployments.clear();
-            self.queue.clear();
-            self.notice = None;
-            self.seen.clear();
-            self.hold_until.clear();
-            self.transition = None;
-            self.notice_hold_end = None;
-            self.ticker_layout_ready = false;
-            self.chips.clear();
-            self.people.clear();
-            self.garment_y.clear();
-            self.motions.clear();
-            self.presences.clear();
-            self.text_colors.clear();
-            self.status_frames(now, reduced);
-            return self.empty_frame();
-        }
-        let snapshot = snapshot.expect("checked non-empty");
+        let mut visible = false;
+        if !empty {
+            let snapshot = snapshot.expect("checked non-empty");
 
-        // 支援单位的显示寿命（最短 20 秒；字幕播放时可延长）。
-        self.update_holds(snapshot, input.audio_now, caption_audio_ids);
+            // 支援单位的显示寿命（最短 20 秒；字幕播放时可延长）。
+            self.update_holds(snapshot, input.audio_now, caption_audio_ids);
 
-        // 计时器：通知停留 2 秒后转入芯片，过渡 300ms 后收尾。
-        self.tick_support_timers(now, reduced);
+            // 计时器：通知停留 2 秒后转入芯片，过渡 300ms 后收尾。
+            self.tick_support_timers(now, reduced);
 
-        // 计算支持项与队列状态。
-        self.synchronize_support(snapshot, input, now, reduced);
+            // 计算支持项与队列状态。
+            self.synchronize_support(snapshot, input, now, reduced);
 
-        // 状态卡可见性（上游 inputStatusVisible）。
-        let available_units: Vec<String> = self
-            .available_deployments
-            .iter()
-            .map(|item| item.unit.clone())
-            .collect();
-        let visible = input.has_video_area
-            && input_status_visible(snapshot, input.audio_now, &available_units, &self.settled);
-        self.input_visible = visible;
-
-        // refreshStatusPresentation
-        let event = self.notice.clone();
-        if visible {
-            self.retained_status_time = input.audio_now;
-            let next_retained: Vec<Deployment> = self
-                .settled
+            // 状态卡可见性（上游 inputStatusVisible）。
+            let available_units: Vec<String> = self
+                .available_deployments
                 .iter()
-                .filter(|item| {
-                    self.available_deployments
-                        .iter()
-                        .any(|current| current.unit == item.unit)
-                })
-                .cloned()
+                .map(|item| item.unit.clone())
                 .collect();
-            if next_retained != self.retained_deployments {
-                self.retained_deployments = next_retained;
+            visible = input.has_video_area
+                && input_status_visible(snapshot, input.audio_now, &available_units, &self.settled);
+            self.input_visible = visible;
+
+            // refreshStatusPresentation
+            let event = self.notice.clone();
+            if visible {
+                self.retained_status_time = input.audio_now;
+                let next_retained: Vec<Deployment> = self
+                    .settled
+                    .iter()
+                    .filter(|item| {
+                        self.available_deployments
+                            .iter()
+                            .any(|current| current.unit == item.unit)
+                    })
+                    .cloned()
+                    .collect();
+                if next_retained != self.retained_deployments {
+                    self.retained_deployments = next_retained;
+                }
+                let signature = format!("{snapshot:?}");
+                if self.displayed.is_none() || signature != self.displayed_signature {
+                    self.displayed_signature = signature;
+                    self.prepare_geometry(snapshot, now, reduced);
+                    self.displayed = Some(snapshot.clone());
+                }
+            } else if self.displayed.is_some() && !self.status.shown {
+                self.displayed_signature.clear();
+                self.displayed = None;
+                self.fact_revisions.clear();
+                self.text_colors.clear();
             }
-            let signature = format!("{snapshot:?}");
-            if self.displayed.is_none() || signature != self.displayed_signature {
-                self.displayed_signature = signature;
-                self.prepare_geometry(snapshot, now, reduced);
-                self.displayed = Some(snapshot.clone());
+            if event.is_some() {
+                self.major_content = event;
             }
-        } else if self.displayed.is_some() && !self.status.shown {
-            self.displayed_signature.clear();
-            self.displayed = None;
-            self.fact_revisions.clear();
-            self.text_colors.clear();
-        }
-        if event.is_some() {
-            self.major_content = event;
+        } else {
+            self.input_visible = false;
+            self.notice = None;
         }
         self.status.active = visible;
-        self.major.active = self.notice.is_some();
+        self.major.active = !empty && self.notice.is_some();
 
         // 侧栏/横幅入场、退场。
         self.status
@@ -640,7 +618,20 @@ impl Engine {
             self.major_content = None;
         }
         if self.status.retired {
-            if snapshot.is_empty() || !self.input_visible {
+            if empty {
+                self.reset_presentation();
+                self.settled.clear();
+                self.retained_deployments.clear();
+                self.queue.clear();
+                self.seen.clear();
+                self.hold_until.clear();
+                self.transition = None;
+                self.notice_hold_end = None;
+                self.ticker_layout_ready = false;
+                self.chips.clear();
+                self.people.clear();
+                self.garment_y.clear();
+            } else if !self.input_visible {
                 self.displayed_signature.clear();
                 self.displayed = None;
                 self.fact_revisions.clear();
@@ -691,30 +682,6 @@ impl Engine {
 
         self.first_frame = false;
         self.build_frame(input, display_time, display_status, metrics, dt)
-    }
-
-    fn empty_frame(&mut self) -> Frame {
-        self.last_bounds = None;
-        // 空快照仍然走几何阻尼让窗口按上一帧高度收完。
-        Frame {
-            visible: false,
-            elements: Vec::new(),
-            bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
-            card: None,
-            banner: None,
-        }
-    }
-
-    fn status_frames(&mut self, now: f64, reduced: bool) {
-        self.status.step(now);
-        self.major.step(now);
-        if self.major.retired {
-            self.major_content = None;
-        }
-        self.card_w.step(0.0, 1.0 / 60.0, reduced, false, true);
-        self.card_h.step(0.0, 1.0 / 60.0, reduced, false, true);
-        self.slot_h.step(0.0, 1.0 / 60.0, reduced, false, true);
-        self.major_h.step(0.0, 1.0 / 60.0, reduced, false, true);
     }
 
     fn update_holds(&mut self, snapshot: &UpstreamStatus, audio_now: f64, audio_ids: &[String]) {
@@ -1243,12 +1210,19 @@ impl Engine {
             !search.state.is_empty() && reported_at(search.updated_at, display_time)
         });
         let wanted_style_obj = wanted_style_obj(status, display_time);
-        let action: Option<&Action> = status.action.as_ref();
         let wanted_state = wanted_display_state(status, display_time);
         let stand_down = is_stand_down(status, display_time);
         let header = header_label(status, display_time);
         let primary_at = primary_status_updated_at(status, display_time);
         let merge = merge_search(status, display_time) && visual_obj.is_some();
+        let search_detail_visible = search_obj.is_some() && visual_obj.is_some() && !merge;
+        let search_detail = if search_detail_visible {
+            search_label(status, display_time)
+        } else {
+            String::new()
+        };
+        let suspects_chip = show_suspects_chip(status, display_time);
+        let suspects_chip_text = suspects_chip_text(suspects);
         let transition_progress = self.transition.map(|tween| tween.at(now)).unwrap_or(0.0);
         let transition_active = self.transition_active();
         let banner_content = self.major_content.clone();
@@ -1283,7 +1257,7 @@ impl Engine {
             max_label.ceil() + 33.0
         };
         let identity_header = identity_in_header(status, display_time);
-        let show_support = !deployment_items.is_empty();
+        let show_support = !deployment_items.is_empty() || suspects_chip;
 
         // desiredStatusWidth
         let fact_columns = LABEL_COLUMN_WIDTH + GLYPH_COLUMN_WIDTH + 3.0 * FACT_GAP;
@@ -1381,7 +1355,8 @@ impl Engine {
                 || location.is_some()
                 || !columns.is_empty()
                 || threat.is_some()
-                || show_support);
+                || suspects_chip
+                || !deployment_items.is_empty());
         let appearance_block_active = !columns.is_empty() || threat.is_some();
         let mobility_block_active = mobility.is_some() && !stand_down;
         let location_block_active = location.is_some() && !stand_down;
@@ -1417,7 +1392,6 @@ impl Engine {
             visual_obj,
             search_obj,
             wanted_style_obj,
-            action,
             wanted_state,
             stand_down,
             header: &header,
@@ -1425,11 +1399,15 @@ impl Engine {
             merge,
             header_edge,
             header_visible,
+            search_detail_visible,
+            search_detail: &search_detail,
             divider_visible,
             mobility_block_active,
             location_block_active,
             appearance_block_active,
             show_support,
+            suspects_chip,
+            suspects_chip_text: &suspects_chip_text,
             deployment_items: &deployment_items,
             identity_header,
             desired_width,
@@ -1518,7 +1496,7 @@ impl Engine {
             let card = Rect::new(card_x, card_y, card_w, card_h);
             card_rect = Some(card);
             let frame_stroke = {
-                let rail = wanted_rail_tone(wanted_state, pulse, self.pulse_active);
+                let rail = wanted_rail_tone(wanted_state, pulse);
                 tint_alpha(rail, 0.62)
             };
             if card_w <= 2.1 && card_h <= 2.1 {
@@ -1558,15 +1536,11 @@ impl Engine {
                     &card_data,
                 );
                 elements.push(Element::PopClip);
-                // 描边（通缉虚线与通缉色）。
+                // 描边（通缉虚线与通缉色）。上游 HudCanvas 覆盖整张卡，
+                // 在画布内部按 strokeWidth/2 内缩，由绘制层统一处理描边内缩。
                 elements.push(Element::RoundRect {
-                    rect: Rect::new(
-                        card.x + 1.0,
-                        card.y + 1.0,
-                        (card_w - 2.0).max(0.0),
-                        (card_h - 2.0).max(0.0),
-                    ),
-                    radius: 15.0,
+                    rect: Rect::new(card.x, card.y, card_w, card_h),
+                    radius: 16.0,
                     fill: None,
                     stroke: Some(Stroke {
                         color: frame_stroke,
@@ -1598,7 +1572,7 @@ impl Engine {
                 let banner = Rect::new(0.0, y, width, height);
                 banner_rect = Some(Rect::new(0.0, y_base, wrapper_w, wrapper_h));
                 let frame_stroke = {
-                    let rail = wanted_rail_tone(wanted_state, pulse, self.pulse_active);
+                    let rail = wanted_rail_tone(wanted_state, pulse);
                     tint_alpha(rail, 0.62)
                 };
                 elements.push(Element::RoundRect {
@@ -1767,7 +1741,6 @@ struct CardData<'a> {
     visual_obj: Option<&'a super::model::Vision>,
     search_obj: Option<&'a super::model::Search>,
     wanted_style_obj: Option<&'a super::model::WantedStyle>,
-    action: Option<&'a Action>,
     wanted_state: &'a str,
     stand_down: bool,
     header: &'a str,
@@ -1775,11 +1748,15 @@ struct CardData<'a> {
     merge: bool,
     header_edge: f32,
     header_visible: bool,
+    search_detail_visible: bool,
+    search_detail: &'a str,
     divider_visible: bool,
     mobility_block_active: bool,
     location_block_active: bool,
     appearance_block_active: bool,
     show_support: bool,
+    suspects_chip: bool,
+    suspects_chip_text: &'a str,
     deployment_items: &'a [Deployment],
     identity_header: bool,
     desired_width: f32,
@@ -1881,13 +1858,39 @@ mod tests {
             )
         });
         assert!(plate, "revealed card must draw its plate");
-        assert!(texts(&shown).iter().any(|text| *text == "目视追捕"));
+        assert!(
+            texts(&shown).iter().any(|text| *text == "报告目视"),
+            "上游标题用词：报告目视"
+        );
 
         let exiting = engine.update(input(0.6, 35.0, false), Some(&status), &[], &FakeMetrics);
         assert!(exiting.visible, "exit animation keeps the last frame");
         let gone = engine.update(input(1.0, 35.0, false), Some(&status), &[], &FakeMetrics);
         assert!(!gone.visible);
         assert!(gone.elements.is_empty());
+    }
+
+    #[test]
+    fn empty_snapshot_exits_with_last_content_instead_of_vanishing() {
+        let mut engine = Engine::default();
+        let status = visual_status("visual", 5.0);
+        engine.update(input(0.0, 5.0, false), Some(&status), &[], &FakeMetrics);
+        let shown = engine.update(input(0.5, 5.0, false), Some(&status), &[], &FakeMetrics);
+        assert!(shown.visible);
+        assert!(texts(&shown).iter().any(|text| *text == "报告目视"));
+
+        // 上游：状态变为空后仍按 sideExitMs 淡出，内容保留到退场结束。
+        let exiting = engine.update(input(0.6, 5.0, false), None, &[], &FakeMetrics);
+        assert!(
+            exiting.visible,
+            "exit keeps the last content instead of vanishing"
+        );
+        assert!(texts(&exiting).iter().any(|text| *text == "报告目视"));
+
+        let gone = engine.update(input(1.0, 5.0, false), None, &[], &FakeMetrics);
+        assert!(!gone.visible);
+        assert!(gone.elements.is_empty());
+        assert!(engine.displayed.is_none());
     }
 
     #[test]
@@ -2030,6 +2033,7 @@ mod tests {
             stage: "en_route".to_owned(),
             label: String::new(),
             direction: String::new(),
+            action: String::new(),
             additional: false,
             notice_only: false,
             asset_id: String::new(),

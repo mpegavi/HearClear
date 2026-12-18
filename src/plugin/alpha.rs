@@ -117,6 +117,8 @@ pub struct Surface {
     fonts: HashMap<(i32, bool, bool, String), HFONT>,
     font_family: String,
     letter_spacing: i32,
+    /// 上游状态卡用单一字体（思源黑体），不把拉丁字符换成 Roboto Condensed。
+    latin_split: bool,
     italic: bool,
     text_engine: Option<Rc<font_render::Engine>>,
     text_clip: Option<[i32; 2]>,
@@ -139,6 +141,7 @@ impl Surface {
             fonts: HashMap::new(),
             font_family: AUTO_FONT_FAMILY.into(),
             letter_spacing: 0,
+            latin_split: true,
             italic: false,
             text_engine: font_render::engine(),
             text_clip: None,
@@ -259,6 +262,11 @@ impl Surface {
         }
     }
 
+    /// 上游状态卡的字体：所有文字统一用中文字体，仅对普通 HUD 文案做中英分排。
+    pub fn set_latin_split(&mut self, enabled: bool) {
+        self.latin_split = enabled;
+    }
+
     pub fn set_letter_spacing(&mut self, spacing: i32) {
         self.letter_spacing = spacing;
         unsafe { SetTextCharacterExtra(self.mask.dc, spacing) };
@@ -292,6 +300,7 @@ impl Surface {
             family,
             size,
             bold,
+            latin_split: self.latin_split,
             italic: self.italic && face == FontFace::Subtitle,
             spacing: if face == FontFace::Subtitle {
                 self.letter_spacing
@@ -306,7 +315,7 @@ impl Surface {
         let east_asian = font_render::has_east_asian_text(text);
         // 与 DirectWrite 那条路一致：自动或随包字体都按中英文分开取。
         let family = if font_render::bundled_pair(style.family) {
-            if east_asian {
+            if east_asian || !style.latin_split {
                 DEFAULT_FONT_FAMILY
             } else {
                 "Segoe UI"

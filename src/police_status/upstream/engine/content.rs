@@ -13,6 +13,9 @@ pub(super) fn content_height(data: &CardData, metrics: &dyn Metrics) -> f32 {
         };
         blocks.push(line_h.ceil().max(18.0));
     }
+    if data.search_detail_visible {
+        blocks.push(data.meta_h.ceil().max(14.0));
+    }
     if data.divider_visible {
         blocks.push(1.0);
     }
@@ -32,12 +35,6 @@ pub(super) fn content_height(data: &CardData, metrics: &dyn Metrics) -> f32 {
     if data.appearance_block_active {
         blocks.push(appearance_block_height(data));
     }
-    if data.show_support {
-        let grid = ((data.deployment_items.len() as f32) / data.support_chip_columns).ceil()
-            * (data.chip_height + 6.0)
-            - 6.0;
-        blocks.push(7.0 + grid + 3.0);
-    }
     let mut total = 0.0_f32;
     for (index, height) in blocks.iter().enumerate() {
         if index > 0 {
@@ -45,7 +42,24 @@ pub(super) fn content_height(data: &CardData, metrics: &dyn Metrics) -> f32 {
         }
         total += height;
     }
+    // 上游 chipsSection 与 statusBody 同级（statusContent spacing 为 0），
+    // 支撑区的 7px 间距在 supportList 内部，不再另加块间距。
+    if data.show_support {
+        total += 7.0 + support_list_height(data) + 3.0;
+    }
     total
+}
+
+fn support_list_height(data: &CardData) -> f32 {
+    let mut height = 0.0_f32;
+    if data.suspects_chip {
+        height += data.chip_height + 6.0;
+    }
+    if !data.deployment_items.is_empty() {
+        let rows = (data.deployment_items.len() as f32 / data.support_chip_columns).ceil();
+        height += rows * (data.chip_height + 6.0) - 6.0;
+    }
+    height
 }
 
 pub(super) fn appearance_block_height(data: &CardData) -> f32 {
@@ -146,7 +160,8 @@ impl Engine {
         reduced: bool,
         data: &CardData,
     ) {
-        let opacity = if reduced { 1.0 } else { self.resting_opacity };
+        // 上游 `statusRestingOpacity` 不因减少动态效果而改变。
+        let opacity = self.resting_opacity;
         let fade = |color: Color| color;
         let metrics = data.motion_metrics;
         let motion_deferred = now < self.geometry_hold_until;
@@ -187,7 +202,7 @@ impl Engine {
         } else {
             1.0
         };
-        let rail = wanted_rail_tone(data.wanted_state, pulse, self.pulse_active);
+        let rail = wanted_rail_tone(data.wanted_state, pulse);
         let plate_stroke = tint_alpha(rail, 0.62);
 
         // ---------- Header ----------
@@ -270,6 +285,47 @@ impl Engine {
                     clip: None,
                 }));
             }
+            cursor += row_h;
+            placed = true;
+        }
+
+        // ---------- Search detail（上游 policeSearchDetail） ----------
+        if data.search_detail_visible {
+            if placed {
+                cursor += 7.0;
+            }
+            let row_h = data.meta_h.ceil().max(14.0);
+            let revision = format!(
+                "[{}|{}]",
+                data.search_detail,
+                data.search_obj
+                    .map(|search| search.updated_at)
+                    .unwrap_or(-1.0)
+            );
+            let (motion_level, motion_lift, _highlight) =
+                self.fact_motion("search", true, &revision, now, reduced);
+            let alpha = motion_level * opacity;
+            let ink = data
+                .search_obj
+                .map(|search| fact_value_ink(search.updated_at, display_time))
+                .unwrap_or(C_INK_SECONDARY);
+            elements.push(Element::Text(TextRun {
+                rect: Rect::new(content.x, cursor + motion_lift, content.w, row_h),
+                text: elide(
+                    data.search_detail,
+                    content.w,
+                    metrics,
+                    PX_META,
+                    Weight::Medium,
+                ),
+                size: PX_META,
+                weight: Weight::Medium,
+                color: fade(ink).with_alpha(alpha),
+                align: Align::Center,
+                valign: VAlign::Middle,
+                offset_x: 0.0,
+                clip: None,
+            }));
             cursor += row_h;
             placed = true;
         }
@@ -973,15 +1029,64 @@ impl Engine {
 
         // ---------- Support chips ----------
         if data.show_support {
-            if placed {
-                cursor += 7.0;
-            }
+            // 上游 chipsSection 与 statusBody 同级：块间距为 0，7px 来自 supportList 的 y。
             let block_shown = support_shown;
             let block_level = support_level;
             let block_lift = support_lift;
             let cols = data.support_chip_columns.max(1.0) as usize;
             let unit_w = (content.w - 6.0 * (cols as f32 - 1.0)) / cols as f32;
-            let grid_y = cursor + 7.0 + block_lift;
+            let list_y = cursor + 7.0 + block_lift;
+            let suspects_h = if data.suspects_chip {
+                data.chip_height + 6.0
+            } else {
+                0.0
+            };
+            let grid_y = list_y + suspects_h;
+            if block_shown && data.suspects_chip {
+                // 通用嫌犯芯片（上游 policeSuspectsChip）：居中、无图标列。
+                let text = data.suspects_chip_text;
+                let revision = data
+                    .suspects
+                    .map(|suspects| {
+                        format!(
+                            "[{}|{}|{}]",
+                            suspects.state, suspects.label, suspects.updated_at
+                        )
+                    })
+                    .unwrap_or_default();
+                let (m_level, m_lift, _highlight) =
+                    self.fact_motion("suspects", data.suspects.is_some(), &revision, now, reduced);
+                let width = metrics.advance(text, PX_META, Weight::Medium).ceil() + 14.0;
+                let chip_x = content.x + (content.w - width) * 0.5;
+                let chip_rect = Rect::new(chip_x, list_y + m_lift, width, data.chip_height);
+                let alpha = m_level * block_level * opacity;
+                elements.push(Element::RoundRect {
+                    rect: chip_rect,
+                    radius: 1.0,
+                    fill: Some(Color::rgba(1.0, 1.0, 1.0, 0.06).with_alpha(alpha)),
+                    stroke: Some(Stroke {
+                        color: Color::rgba(1.0, 1.0, 1.0, 0.24).with_alpha(alpha),
+                        width: 1.0,
+                    }),
+                    dash: None,
+                });
+                elements.push(Element::Text(TextRun {
+                    rect: Rect::new(
+                        chip_rect.x + 7.0,
+                        chip_rect.y,
+                        (width - 14.0).max(0.0),
+                        data.chip_height,
+                    ),
+                    text: (*text).to_owned(),
+                    size: PX_META,
+                    weight: Weight::Medium,
+                    color: fade(C_INK_SECONDARY).with_alpha(alpha),
+                    align: Align::Center,
+                    valign: VAlign::Middle,
+                    offset_x: 0.0,
+                    clip: None,
+                }));
+            }
             let notice_phase = self.transition.map(|tween| tween.at(now)).unwrap_or(0.0);
             let mut chips: Vec<ChipModel> = self.chips.clone();
             for chip in &mut chips {
@@ -1159,7 +1264,7 @@ impl Engine {
             }
             self.chips = chips;
         }
-        let _ = cursor;
+        let _ = (cursor, placed);
         self.layout_settled = !self.layout_animating();
     }
 }

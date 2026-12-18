@@ -379,6 +379,7 @@ impl CaptionWindow {
             return RenderOutcome::Failed;
         };
         surface.set_font_family(font_family);
+        surface.set_latin_split(true);
         surface.set_letter_spacing(panel.letter_spacing);
         let mut fitted = panel;
         fitted.fit_content(measure(surface, panel));
@@ -395,6 +396,7 @@ impl CaptionWindow {
         }
         if let Some(surface) = &mut self.surface {
             surface.set_font_family(font_family);
+            surface.set_latin_split(true);
             surface.set_letter_spacing(fitted.letter_spacing);
             surface.clear();
             draw(surface, fitted);
@@ -900,6 +902,8 @@ impl CaptionWindow {
             return;
         };
         surface.set_font_family(font_family);
+        // 上游状态卡整张卡统一用思源黑体（uiFont），拉丁字符也不换 Roboto Condensed。
+        surface.set_latin_split(false);
         surface.set_letter_spacing(0);
         let metrics = SurfaceMetrics {
             surface: std::cell::RefCell::new(surface),
@@ -943,6 +947,7 @@ impl CaptionWindow {
             return;
         };
         surface.set_font_family(font_family);
+        surface.set_latin_split(false);
         surface.set_letter_spacing(0);
         surface.clear();
         {
@@ -2885,7 +2890,9 @@ impl Metrics for SurfaceMetrics<'_> {
     }
 
     fn line_height(&self, size: f32, _weight: Weight) -> f32 {
-        (size * 1.32).round().max(1.0)
+        // 思源黑体 hhea/win 行高 = 1.16em + 0.288em = 1.448em，对应上游 Qt FontMetrics；
+        // 上游用 Math.ceil(metrics.height) 取整，这里返回未取整值，由调用方 ceil。
+        (size * 1.448).max(1.0)
     }
 }
 
@@ -2967,23 +2974,25 @@ fn point_in_polygon(x: f32, y: f32, points: &[(f32, f32)]) -> bool {
     inside
 }
 
+/// 圆角矩形轮廓点：上游状态卡虚线从左上角起笔，顺时针绕一圈。
 fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
     let r = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
     let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let steps = 8;
+    let mut points = vec![(x0 + r, y0), (x1 - r, y0)];
     let corners = [
         (x1 - r, y0 + r, -std::f32::consts::FRAC_PI_2),
         (x1 - r, y1 - r, 0.0),
         (x0 + r, y1 - r, std::f32::consts::FRAC_PI_2),
         (x0 + r, y0 + r, std::f32::consts::PI),
     ];
-    let steps = 8;
-    let mut points = Vec::new();
     for &(cx, cy, start) in &corners {
-        for step in 0..=steps {
+        for step in 1..=steps {
             let angle = start + std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
             points.push((cx + r * angle.cos(), cy + r * angle.sin()));
         }
     }
+    // 末点回到左上角切点（closePath），虚线相位由此对齐上游。
     points
 }
 
@@ -3075,6 +3084,71 @@ impl SurfacePainter<'_> {
         });
     }
 
+    /// 虚线段：上游 canvas 用 `lineCap = "butt"`，所以按矩形（平头）而不是圆头描。
+    fn paint_dash(&mut self, points: &[(f32, f32)], color: Color, width: f32) {
+        let alpha = color.a;
+        if alpha <= 0.0 || points.len() < 2 {
+            return;
+        }
+        let scale = self.scale;
+        let pts: Vec<(f32, f32)> = points
+            .iter()
+            .map(|&(x, y)| (x * scale, y * scale))
+            .collect();
+        let half = (width * scale * 0.5).max(0.25);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for &(x, y) in &pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let pad = half + 1.0;
+        let bounds = [
+            (min_x - pad).floor() as i32,
+            (min_y - pad).floor() as i32,
+            (max_x + pad).ceil() as i32,
+            (max_y + pad).ceil() as i32,
+        ];
+        let brush = bgr(color);
+        let segments: Vec<((f32, f32), (f32, f32), (f32, f32), f32)> = pts
+            .windows(2)
+            .filter_map(|pair| {
+                let (ax, ay) = pair[0];
+                let (bx, by) = pair[1];
+                let len = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+                (len > 0.001).then_some((
+                    (ax, ay),
+                    (bx, by),
+                    ((bx - ax) / len, (by - ay) / len),
+                    len,
+                ))
+            })
+            .collect();
+        self.surface.for_each_pixel(bounds, |x, y| {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let mut nearest = f32::INFINITY;
+            for &((ax, ay), _, (ux, uy), len) in &segments {
+                let dx = px - ax;
+                let dy = py - ay;
+                let along = dx * ux + dy * uy;
+                let perp = dx * -uy + dy * ux;
+                let qx = (along - len * 0.5).abs() - len * 0.5;
+                let qy = perp.abs() - half;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                nearest = nearest.min(outside + qx.max(qy).min(0.0));
+            }
+            let cover = (0.5 - nearest).clamp(0.0, 1.0);
+            (cover > 0.0).then_some((brush, alpha_byte(alpha * cover)))
+        });
+    }
+
     fn draw(&mut self, elements: &[Element]) {
         for element in elements {
             match element {
@@ -3146,8 +3220,17 @@ impl Painter for SurfacePainter<'_> {
         }
         if let Some(stroke) = stroke {
             let half = (stroke.width * self.scale * 0.5).max(0.5);
+            // Qt 的边框画在矩形内侧：把描边中线内缩半个线宽。
+            let inset = stroke.width * 0.5;
+            let stroke_rect = Rect::new(
+                rect.x + inset,
+                rect.y + inset,
+                (rect.w - stroke.width).max(0.0),
+                (rect.h - stroke.width).max(0.0),
+            );
+            let stroke_radius = (radius - inset).max(0.0);
             if let Some((dash, gap)) = dash {
-                let points = rounded_rect_outline(rect, radius);
+                let points = rounded_rect_outline(stroke_rect, stroke_radius);
                 let mut segment: Vec<(f32, f32)> = Vec::new();
                 let mut cursor = 0.0_f32;
                 let period = (dash + gap).max(0.001);
@@ -3183,23 +3266,13 @@ impl Painter for SurfacePainter<'_> {
                                         || period_pos + take >= dash - 0.0001
                                     {
                                         if segment.len() >= 2 {
-                                            self.paint_polyline(
-                                                &segment,
-                                                stroke.color,
-                                                stroke.width,
-                                                1.0,
-                                            );
+                                            self.paint_dash(&segment, stroke.color, stroke.width);
                                         }
                                         segment.clear();
                                     }
                                 } else {
                                     if segment.len() >= 2 {
-                                        self.paint_polyline(
-                                            &segment,
-                                            stroke.color,
-                                            stroke.width,
-                                            1.0,
-                                        );
+                                        self.paint_dash(&segment, stroke.color, stroke.width);
                                     }
                                     segment.clear();
                                     cursor_t += period - period_pos;
@@ -3212,13 +3285,13 @@ impl Painter for SurfacePainter<'_> {
                     cursor = walked;
                 }
                 if segment.len() >= 2 {
-                    self.paint_polyline(&segment, stroke.color, stroke.width, 1.0);
+                    self.paint_dash(&segment, stroke.color, stroke.width);
                 }
                 let _ = half;
             } else {
                 self.paint_round_rect(
-                    rect,
-                    radius,
+                    stroke_rect,
+                    stroke_radius,
                     stroke.color,
                     move |sd| (half + 0.5 - sd.abs()).clamp(0.0, 1.0),
                     1.0,

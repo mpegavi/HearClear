@@ -84,6 +84,8 @@ pub(super) struct Style<'a> {
     pub bold: bool,
     pub italic: bool,
     pub spacing: i32,
+    /// 上游状态卡：整张卡用同一种字体，拉丁字符不换成 Roboto Condensed。
+    pub latin_split: bool,
 }
 
 struct Layout {
@@ -93,6 +95,7 @@ struct Layout {
     bold: bool,
     italic: bool,
     spacing: i32,
+    latin_split: bool,
     bounds: [i32; 2],
     flags: u32,
     trim: bool,
@@ -114,6 +117,7 @@ impl Layout {
             && self.bold == style.bold
             && self.italic == style.italic
             && self.spacing == style.spacing
+            && self.latin_split == style.latin_split
             && self.bounds == bounds
             && self.flags == flags
             && self.trim == trim
@@ -170,7 +174,7 @@ impl Engine {
         if !bundled_pair(style.family) {
             return (style.family, None);
         }
-        if east_asian {
+        if east_asian || !style.latin_split {
             if self.bundled_cjk {
                 (CJK, self.fonts.as_ref())
             } else {
@@ -270,7 +274,7 @@ impl Engine {
                     bounds[1].max(1) as f32,
                 )
                 .ok()?;
-            if bundled_pair(style.family) && east_asian {
+            if bundled_pair(style.family) && east_asian && style.latin_split {
                 let (english, collection) = self.family(style, false);
                 let english = wide(english);
                 for range in latin_runs(text) {
@@ -311,6 +315,7 @@ impl Engine {
             bold: style.bold,
             italic: style.italic,
             spacing: style.spacing,
+            latin_split: style.latin_split,
             bounds,
             flags,
             trim,

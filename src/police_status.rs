@@ -1558,6 +1558,12 @@ struct Intelligence {
     /// 稳定的逻辑轮次 ID：只有新一轮开始（Idle/Ended → Active）才递增，
     /// 结束摘要和 `incident_start` 的时间格式化都不改写它（C03）。
     round_id: u64,
+    /// 上游 `status['intelligenceUpdate']`：最近一次有效清除（clear）的时刻。
+    #[cfg(any(windows, test))]
+    intelligence_update: Option<f64>,
+    /// 上游 `status['wantedStyle']`：上一次刷新得到的通缉样式（状态不变时沿用其时间）。
+    #[cfg(any(windows, test))]
+    wanted_style: Option<upstream::WantedStyle>,
 }
 
 /// 证据来源的分类（方案 V4 §05.1 / §06）。
@@ -2774,7 +2780,11 @@ impl Status {
     #[cfg(any(windows, test))]
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn upstream_status(&self, _now: f64) -> Option<upstream::UpstreamStatus> {
-        let status = upstream::build(&self.facts.fields);
+        let status = upstream::build_with(
+            &self.facts.fields,
+            self.facts.intelligence_update,
+            self.facts.wanted_style.as_ref(),
+        );
         (!status.is_empty()).then_some(status)
     }
 
@@ -3485,6 +3495,10 @@ impl Intelligence {
         self.incident = Incident::Active;
         self.incident_start = Some(onset);
         self.round_id = self.round_id.wrapping_add(1);
+        #[cfg(any(windows, test))]
+        {
+            self.wanted_style = None;
+        }
     }
 
     fn logical_round_id(&self) -> String {
@@ -3586,6 +3600,12 @@ impl Intelligence {
             self.several_people = false;
             self.described_many = false;
             self.sole_person = None;
+            // 上游全体清除会清空 status 并记下 intelligenceUpdate 时刻。
+            #[cfg(any(windows, test))]
+            {
+                self.intelligence_update = Some(onset);
+                self.wanted_style = None;
+            }
             self.trace_incident("end", onset, &report.asset_id, cleared);
             return;
         }
@@ -3672,6 +3692,11 @@ impl Intelligence {
         // "known appearance" badge. Without this the `known` branch never fires.
         if let Some(subjects) = observed_person_subjects(report) {
             self.mark_appearance_known(&subjects, onset);
+        }
+        #[cfg(any(windows, test))]
+        {
+            self.wanted_style =
+                upstream::next_wanted_style(&self.fields, self.wanted_style.as_ref(), onset);
         }
     }
 
@@ -3854,7 +3879,12 @@ impl Intelligence {
 
     fn apply_fact(&mut self, fact: &Fact, onset: f64, asset: &str) -> bool {
         if fact.target == "clear" || fact.operation == "clear" {
-            return self.clear_fact(fact);
+            let applied = self.clear_fact(fact);
+            #[cfg(any(windows, test))]
+            if applied {
+                self.intelligence_update = Some(onset);
+            }
+            return applied;
         }
         // 方案 V2 §3.3：地点与方向拆成两条投影，各自进各自的槽位。
         if fact.target == "location" {
@@ -7492,6 +7522,109 @@ mod tests {
         assert!(!kinds.contains(&CardFieldKind::Clothing), "{kinds:?}");
         assert!(kinds.contains(&CardFieldKind::Location), "{kinds:?}");
         assert!(kinds.contains(&CardFieldKind::Mobility), "{kinds:?}");
+    }
+
+    #[test]
+    fn upstream_clear_stamps_intelligence_update_and_keeps_wanted_style_time() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual"}},
+                {"target":"appearance","values":{"subjectId":"jason_duval","name":"杰森","identityConfirmed":"true"}},
+                {"target":"threat","values":{"label":"武装嫌犯","certainty":"confirmed"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        let snapshot = status.upstream_status(11.0).expect("snapshot");
+        assert_eq!(snapshot.intelligence_update, None);
+        assert_eq!(
+            snapshot.wanted_style.as_ref().map(|style| style.updated_at),
+            Some(10.0)
+        );
+
+        // 同一状态的重复目视通报不改写通缉样式的更新时间（上游沿用上一次时间）。
+        status.apply(
+            reviewed(json!([{"target":"visual","values":{"state":"visual"}}])),
+            20.0,
+            20.0,
+        );
+        let snapshot = status.upstream_status(21.0).expect("snapshot");
+        assert_eq!(
+            snapshot.wanted_style.as_ref().map(|style| style.updated_at),
+            Some(10.0)
+        );
+
+        // 没有清除到任何事实的 clear 不刷新 intelligenceUpdate。
+        status.apply(
+            reviewed(json!([{"target":"clear","operation":"clear","values":{"scope":["search"]}}])),
+            22.0,
+            22.0,
+        );
+        assert_eq!(
+            status
+                .upstream_status(23.0)
+                .expect("snapshot")
+                .intelligence_update,
+            None
+        );
+
+        // 有效清除记录清除时刻，供上游 latestStatusUpdate 延长卡片寿命。
+        status.apply(
+            reviewed(json!([{"target":"clear","operation":"clear","values":{"scope":["threat"]}}])),
+            25.0,
+            25.0,
+        );
+        let snapshot = status.upstream_status(26.0).expect("snapshot");
+        assert_eq!(snapshot.intelligence_update, Some(25.0));
+    }
+
+    #[test]
+    fn partial_clear_keeps_upstream_wanted_style_until_whole_clear() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{"target":"visual","values":{"state":"lost"}}])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([{
+                "target":"appearance",
+                "values":{"subjectId":"jason_duval","name":"杰森","identityConfirmed":"true"}
+            }])),
+            12.0,
+            12.0,
+        );
+        let snapshot = status.upstream_status(13.0).expect("snapshot");
+        let style = snapshot.wanted_style.expect("style");
+        assert_eq!(
+            (style.state.as_str(), style.updated_at),
+            ("visual_lost", 10.0)
+        );
+
+        // 部分清除只去掉 visual；上游不清 wantedStyle，仍沿用原样式与时间。
+        status.apply(
+            reviewed(json!([{"target":"clear","operation":"clear","values":{"scope":["visual"]}}])),
+            20.0,
+            20.0,
+        );
+        let snapshot = status.upstream_status(21.0).expect("snapshot");
+        let style = snapshot.wanted_style.expect("retained style");
+        assert_eq!(
+            (style.state.as_str(), style.updated_at),
+            ("visual_lost", 10.0)
+        );
+        assert_eq!(snapshot.intelligence_update, Some(20.0));
+
+        // 全体清除会把 wantedStyle 一起清掉（上游 status.clear()）。
+        status.apply(
+            reviewed(json!([{"target":"clear","operation":"clear","values":{"scope":["all"]}}])),
+            30.0,
+            30.0,
+        );
+        let snapshot = status.upstream_status(31.0).expect("clear stamp");
+        assert!(snapshot.wanted_style.is_none());
+        assert_eq!(snapshot.intelligence_update, Some(30.0));
     }
 
     #[test]

@@ -9,16 +9,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::composer;
 use super::{FieldKey, KnownField};
 
-/// 上游支持单位名；HearClear 的规范名与上游略有差异，进快照前统一。
+/// 上游支持单位名；HearClear 的规范名与上游略有差异，进快照前统一成上游词表。
 pub(crate) fn upstream_unit(unit: &str) -> &str {
     match unit {
         "战术小队" => "战术单位",
         "水警" => "水上单位",
-        "军方支援" => "军方",
+        "军方支援" | "军方" => "军方增援",
+        "坦克" | "坦克支援" => "坦克支援",
+        "警犬" | "警犬单位" => "警犬单位",
         other => other,
     }
 }
 
+/// 上游 QML 不按单位名过滤支持项，只丢掉 `reported` 阶段与已过期的条目；
+/// 这里保留一层兜底过滤，词表与上游 `police_support.DISPATCH_UNITS` 一致。
 pub(crate) fn is_visible_support_unit(unit: &str) -> bool {
     matches!(
         unit,
@@ -26,12 +30,13 @@ pub(crate) fn is_visible_support_unit(unit: &str) -> bool {
             | "特警"
             | "战术单位"
             | "国安局"
-            | "军方"
-            | "坦克"
+            | "军方增援"
+            | "坦克支援"
             | "路障"
-            | "警犬"
+            | "警犬单位"
             | "水上单位"
             | "海岸警卫队"
+            | "绳降单位"
     )
 }
 
@@ -129,13 +134,6 @@ pub(crate) struct WantedStyle {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Action {
-    pub state: String,
-    pub label: String,
-    pub updated_at: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Threat {
     pub label: String,
     pub certainty: String,
@@ -214,6 +212,7 @@ pub(crate) struct Deployment {
     pub stage: String,
     pub label: String,
     pub direction: String,
+    pub action: String,
     pub additional: bool,
     pub notice_only: bool,
     pub asset_id: String,
@@ -233,7 +232,6 @@ pub(crate) struct UpstreamStatus {
     pub visual: Option<Vision>,
     pub search: Option<Search>,
     pub wanted_style: Option<WantedStyle>,
-    pub action: Option<Action>,
     pub threat: Option<Threat>,
     pub tracker: Option<Tracker>,
     pub mobility: Option<Mobility>,
@@ -256,7 +254,6 @@ impl UpstreamStatus {
         self.visual.is_none()
             && self.search.is_none()
             && self.wanted_style.is_none()
-            && self.action.is_none()
             && self.threat.is_none()
             && self.tracker.is_none()
             && self.mobility.is_none()
@@ -277,6 +274,17 @@ impl UpstreamStatus {
 
 fn get<'a>(field: &'a KnownField, key: &str) -> &'a str {
     field.value(key)
+}
+
+/// 上游显示的是角色全名（「杰森·杜瓦尔」）；HearClear 的元数据层存的是简称。
+pub(crate) fn upstream_full_name(name: &str) -> String {
+    match name.trim().to_lowercase().as_str() {
+        "杰森" | "杰森·杜瓦尔" | "jason" | "jason duval" => "杰森·杜瓦尔".to_owned(),
+        "露西娅" | "露西娅·卡米诺斯" | "lucia" | "lucia caminos" => {
+            "露西娅·卡米诺斯".to_owned()
+        }
+        _ => name.trim().to_owned(),
+    }
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -387,12 +395,13 @@ fn threat_label(field: &KnownField) -> Option<String> {
     let heavy = ["重武", "RPG", "榴弹", "爆炸", "手雷", "燃烧瓶"]
         .iter()
         .any(|word| raw.contains(word) || get(field, "certainty").contains(word));
+    // 上游用词：可能携带武器 / 武装嫌犯 / 重武装嫌犯。
     Some(if heavy {
-        "重武器".to_owned()
+        "重武装嫌犯".to_owned()
     } else if confirmed {
-        "确认持械".to_owned()
+        "武装嫌犯".to_owned()
     } else {
-        "疑似持械".to_owned()
+        "可能携带武器".to_owned()
     })
 }
 
@@ -483,7 +492,7 @@ fn build_mobility(fields: &BTreeMap<FieldKey, KnownField>) -> Option<Mobility> {
 
     let name = nonempty(&model)
         .or_else(|| nonempty(&vehicle_class))
-        .or_else(|| mode_label(&mode).map(str::to_owned))
+        .or_else(|| mode_label(raw_mode).map(str::to_owned))
         .or_else(|| nonempty(&movement_detail))
         .or_else(|| nonempty(&explicit_description))
         .unwrap_or_else(|| "未知车辆".to_owned());
@@ -664,24 +673,23 @@ fn build_people(fields: &BTreeMap<FieldKey, KnownField>) -> Vec<Person> {
             .filter(|(index, _)| !dropped[*index])
             .map(|(_, item)| item)
             .collect();
-        // 上游 `_appearance_description` 用「 · 」连接；子串/矛盾项已在上面清理。
-        let combined = kept
-            .iter()
-            .map(|(_, _, text, _)| text.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let description = if !combined.is_empty() {
-            if !base_description.is_empty()
-                && !composer::appearance_description_covered(&base_description, &combined)
-            {
-                format!("{base_description} · {combined}")
-            } else {
-                combined
+        // 上游 `_appearance_description`：基础描述在前，属性描述按序追加；
+        // 完全相同的字符串只留一个，基础描述本身不省略。
+        let mut description_parts: Vec<&str> = Vec::new();
+        for text in std::iter::once(base_description.as_str())
+            .chain(kept.iter().map(|(_, _, text, _)| text.as_str()))
+        {
+            if !text.is_empty() && !description_parts.contains(&text) {
+                description_parts.push(text);
             }
-        } else {
-            base_description
-        };
+        }
+        let description = description_parts.join(" · ");
         let updated_at = updated_at.unwrap_or(0.0);
+        let name = if identity_confirmed {
+            upstream_full_name(&name)
+        } else {
+            name
+        };
         if description.is_empty() && marking.is_empty() && !known && !identity_confirmed {
             continue;
         }
@@ -873,6 +881,10 @@ fn build_support(
         if stage == "out_of_fuel" {
             stage = "unavailable".to_owned();
         }
+        if stage == "refueling_outbound" {
+            // 上游 police_support.py 把「前往加油」和「正在加油」都记作 refueling（→ 不可用）。
+            stage = "refueling".to_owned();
+        }
         if stage == "arrived" || stage == "deployed" || stage == "assigned" {
             stage = "on_scene".to_owned();
         }
@@ -882,6 +894,7 @@ fn build_support(
             stage,
             label,
             direction,
+            action: get(field, "action").trim().to_owned(),
             additional: parse_bool(get(field, "additional")),
             notice_only: false,
             asset_id: field.source.clone(),
@@ -911,6 +924,9 @@ fn build_support(
             if stage == "out_of_fuel" {
                 stage = "unavailable".to_owned();
             }
+            if stage == "refueling_outbound" {
+                stage = "refueling".to_owned();
+            }
             if unit == "路障" && stage == "set" {
                 stage = "on_scene".to_owned();
             }
@@ -918,7 +934,8 @@ fn build_support(
                 unit,
                 stage,
                 label: get(field, "label").to_owned(),
-                direction: get(field, "direction").to_owned(),
+                direction: get(field, "direction").trim().to_owned(),
+                action: get(field, "action").trim().to_owned(),
                 additional: parse_bool(get(field, "additional")),
                 notice_only: true,
                 asset_id: field.source.clone(),
@@ -941,12 +958,23 @@ fn build_suspects(fields: &BTreeMap<FieldKey, KnownField>) -> Option<Suspects> {
     })
     .map(|(_, field)| {
         let state = get(field, "state").to_owned();
-        let label = nonempty(get(field, "label")).unwrap_or_else(|| match state.as_str() {
-            "identified" => "身份已确认".to_owned(),
-            "split" => "嫌犯分头行动".to_owned(),
-            "multiple" => "多名嫌犯".to_owned(),
-            _ => String::new(),
-        });
+        // 上游：身份确认的 label 是角色全名；分头行动是「多名嫌犯已分开」，
+        // 多名嫌犯是「多名嫌犯」（police_metadata.py / police_scope_recipes.py）。
+        // 缺 label 时按状态补上，QML 的 ⑂/◈ 兜底文案只留作最后防线。
+        let label = nonempty(get(field, "label"))
+            .or_else(|| nonempty(get(field, "name")))
+            .map(|label| {
+                if state == "identified" {
+                    upstream_full_name(&label)
+                } else {
+                    label
+                }
+            })
+            .unwrap_or_else(|| match state.as_str() {
+                "split" => "多名嫌犯已分开".to_owned(),
+                "multiple" => "多名嫌犯".to_owned(),
+                _ => String::new(),
+            });
         Suspects {
             identified: state == "identified",
             state,
@@ -954,6 +982,19 @@ fn build_suspects(fields: &BTreeMap<FieldKey, KnownField>) -> Option<Suspects> {
             updated_at: field.observed_at,
         }
     })
+}
+
+/// 身份确认但 facts 没带名字时，用外貌里已确认的人名。
+fn fill_suspects_label(suspects: &mut Suspects, people: &[Person]) {
+    if suspects.state == "identified" && suspects.label.is_empty() {
+        if let Some(name) = people
+            .iter()
+            .find(|person| person.identity_confirmed && !person.name.trim().is_empty())
+            .map(|person| person.name.clone())
+        {
+            suspects.label = name;
+        }
+    }
 }
 
 fn wanted_phase(fields: &BTreeMap<FieldKey, KnownField>) -> Option<(String, f64)> {
@@ -1019,9 +1060,16 @@ fn style_known(
     false
 }
 
-fn refresh_wanted_and_action(
+/// 上游 `_refresh_wanted_style`：由通缉阶段与目视状态推出状态卡的通缉样式。
+///
+/// `previous` 是上一次刷新后的样式；状态不变时沿用其 `updated_at`，状态变化时
+/// 用本次通报的 `stamp`（上游 `updatedAt=stamp if previous.state != style`）。
+/// 直接由事实表冷启动（没有上一次状态）时，退回「当前状态开始生效的时刻」。
+fn refresh_wanted_style<'a>(
     mut status: UpstreamStatus,
     fields: &BTreeMap<FieldKey, KnownField>,
+    previous: Option<&'a WantedStyle>,
+    stamp: Option<f64>,
 ) -> UpstreamStatus {
     let phase = wanted_phase(fields);
     let visual_state = status
@@ -1047,6 +1095,12 @@ fn refresh_wanted_and_action(
             style_phase = Some("visual_lost");
         }
     }
+    let Some(phase) = style_phase else {
+        // 上游 `if phase:` 才写 wantedStyle：没有阶段也没有目视时保留上一次的
+        // 样式（部分清除不清 wantedStyle；只有全体清除会连状态一起清掉）。
+        status.wanted_style = previous.cloned();
+        return status;
+    };
     let known = style_known(
         &status.people,
         &status.clothing,
@@ -1054,147 +1108,117 @@ fn refresh_wanted_and_action(
         status.suspects.as_ref(),
         fields,
     );
-    let latest_trait = status
-        .people
-        .iter()
-        .map(|person| person.updated_at)
-        .chain(
-            status
-                .clothing
-                .iter()
-                .flat_map(|person| person.parts.values().map(|part| part.updated_at)),
-        )
-        .chain(status.mobility.iter().map(|mobility| mobility.updated_at))
-        .chain(status.suspects.iter().map(|suspects| suspects.updated_at))
-        .fold(-1.0_f64, f64::max);
-    let mut style: Option<WantedStyle> = None;
-    if let Some(phase) = style_phase {
-        let style_state = match phase {
-            "heat" => {
-                if known {
-                    "heat_known"
-                } else {
-                    "heat_unknown"
-                }
-            }
-            "pursuit" if !matches!(visual_state, "visual" | "regained") => "responding",
-            other => other,
-        };
-        let style_at = if matches!(style_state, "heat_known" | "heat_unknown") {
-            phase_at.max(if known { latest_trait } else { -1.0 })
-        } else {
-            phase_at.max(visual_at)
-        };
-        style = Some(WantedStyle {
-            state: style_state.to_owned(),
-            updated_at: style_at,
-        });
-    }
-
-    let search_state = status
-        .search
+    // 只统计满足 style_known 同一资格条件的特征时间（排除 possible / 不适用作用域 / suspect_c）。
+    let mut earliest: Option<f64> = None;
+    let mut note = |at: f64| {
+        earliest = Some(earliest.map_or(at, |old: f64| old.min(at)));
+    };
+    if status
+        .suspects
         .as_ref()
-        .map(|search| search.state.clone())
-        .unwrap_or_default();
-    let search_at = status
-        .search
-        .as_ref()
-        .map(|search| search.updated_at)
-        .unwrap_or(-1.0);
-    let style_at = style.as_ref().map(|style| style.updated_at).unwrap_or(-1.0);
-    let mut state = style
-        .as_ref()
-        .map(|style| style.state.clone())
-        .unwrap_or_else(|| "responding".to_owned());
-    if style.is_none() && matches!(visual_state, "reported" | "suspected") {
-        state = "reported".to_owned();
-    }
-    if search_state == "standdown" && search_at >= visual_at.max(style_at) {
-        state = "inactive".to_owned();
-    }
-    // 上游在 inactive 时清掉空情报；保留目视/搜索与动作本身。
-    if state == "inactive" {
-        status.mobility = None;
-        status.display_location = None;
-        status.location = None;
-        status.known_location = None;
-        status.deployment_location = None;
-        status.people.clear();
-        status.appearance = None;
-        status.clothing.clear();
-        status.deployments.clear();
-        status.deployment_plans.clear();
-        status.deployment_notice = None;
-        status.threat = None;
-        status.tracker = None;
-    }
-    if state == "pursuit" || (state != "inactive" && search_state == "standdown") {
-        status.search = None;
-    }
-    let visual_was_regained = visual_state == "regained"
-        && fields.iter().any(|(key, field)| {
-            key.target == "visual"
-                && get(field, "state") == "regained"
-                && eligible_scope(field)
-                && get(field, "evidenceCertainty") != "possible"
-                && status.visual.as_ref().is_some_and(|visual| {
-                    (field.observed_at - visual.updated_at).abs() < f64::EPSILON
-                })
-        });
-    let label = match state.as_str() {
-        "heat_known" => "区域警戒 · 特征已知",
-        "heat_unknown" => "区域警戒 · 特征未知",
-        "inactive" => "各单位撤回",
-        "responding" => "正在响应",
-        "reported" => "接到报案",
-        "visual_lost" if matches!(search_state.as_str(), "active" | "ordered") => {
-            "失去目视 · 搜寻中"
+        .is_some_and(|value| value.identified || value.state == "identified")
+    {
+        if let Some(suspects) = &status.suspects {
+            note(suspects.updated_at);
         }
-        "visual_lost" => "失去目视",
-        "pursuit" => {
-            if visual_was_regained {
-                "重新目视"
+    }
+    for (key, field) in fields {
+        let eligible_certainty = eligible_scope(field)
+            && get(field, "evidenceCertainty") != "possible"
+            && key.subject != "suspect_c";
+        if !eligible_certainty {
+            continue;
+        }
+        if key.target == "appearance"
+            && (parse_bool(get(field, "identityConfirmed"))
+                || parse_bool(get(field, "known"))
+                || !get(field, "description").trim().is_empty()
+                || !get(field, "marking").trim().is_empty())
+        {
+            note(field.observed_at);
+        } else if key.target == "clothing"
+            && (!get(field, "description").trim().is_empty()
+                || !get(field, "type").trim().is_empty()
+                || !get(field, "typeKey").trim().is_empty())
+        {
+            note(field.observed_at);
+        }
+    }
+    if let Some(mobility) = status.mobility.as_ref() {
+        if !mobility.possible
+            && mobility.mode != "foot"
+            && (!mobility.model.is_empty()
+                || !mobility.vehicle_class.is_empty()
+                || !mobility.color_key.is_empty())
+        {
+            note(mobility.updated_at);
+        }
+    }
+    let earliest_trait = earliest.unwrap_or(phase_at);
+    let style_state = match phase {
+        "heat" => {
+            if known {
+                "heat_known"
             } else {
-                "目视追捕"
+                "heat_unknown"
             }
         }
-        _ => "",
+        "reported" if known => "responding",
+        other => other,
     };
-    let label = if state == "reported" && visual_state == "suspected" {
-        "疑似发现"
-    } else {
-        label
-    };
-    let has_visual = status.visual.is_some();
-    let has_search = status.search.is_some();
-    let clock = if state == "inactive" || state == "visual_lost" {
-        style_at.max(visual_at).max(search_at)
-    } else {
-        style_at.max(visual_at)
-    };
-    if !has_visual && !has_search && style_at < 0.0 {
-        return status_with_style(status, None);
-    }
-    let action = Action {
-        state: state.clone(),
-        label: label.to_owned(),
-        updated_at: clock,
+    let updated_at = match previous {
+        Some(previous) if previous.state == style_state => previous.updated_at,
+        Some(_) => stamp.unwrap_or(style_began_at(
+            style_state,
+            phase_at,
+            visual_at,
+            earliest_trait,
+        )),
+        None => style_began_at(style_state, phase_at, visual_at, earliest_trait),
     };
     status.wanted_style = Some(WantedStyle {
-        state: state.clone(),
-        updated_at: clock,
+        state: style_state.to_owned(),
+        updated_at,
     });
-    status.action = Some(action);
     status
 }
 
-fn status_with_style(mut status: UpstreamStatus, style: Option<WantedStyle>) -> UpstreamStatus {
-    status.wanted_style = style;
-    status.action = None;
-    status
+/// 没有上一次样式可对比时，当前样式状态最早开始生效的时刻。
+fn style_began_at(style: &str, phase_at: f64, visual_at: f64, earliest_trait: f64) -> f64 {
+    match style {
+        "heat_known" | "responding" => phase_at.max(earliest_trait),
+        "heat_unknown" => phase_at,
+        "pursuit" | "visual_lost" => phase_at.max(visual_at),
+        _ => phase_at.max(visual_at),
+    }
+}
+
+/// 上游 `_refresh_wanted_style(stamp)`：根据事实表与上一次样式刷新当前样式。
+pub(crate) fn next_wanted_style(
+    fields: &BTreeMap<FieldKey, KnownField>,
+    previous: Option<&WantedStyle>,
+    stamp: f64,
+) -> Option<WantedStyle> {
+    let status = UpstreamStatus {
+        visual: build_visual(fields),
+        mobility: build_mobility(fields),
+        people: build_people(fields),
+        clothing: build_clothing(fields),
+        suspects: build_suspects(fields),
+        ..UpstreamStatus::default()
+    };
+    refresh_wanted_style(status, fields, previous, Some(stamp)).wanted_style
 }
 
 pub(crate) fn build(fields: &BTreeMap<FieldKey, KnownField>) -> UpstreamStatus {
+    build_with(fields, None, None)
+}
+
+pub(crate) fn build_with(
+    fields: &BTreeMap<FieldKey, KnownField>,
+    intelligence_update: Option<f64>,
+    previous_wanted_style: Option<&WantedStyle>,
+) -> UpstreamStatus {
     let visual = build_visual(fields);
     let search = build_search(fields);
     let threat = build_threat(fields);
@@ -1204,13 +1228,10 @@ pub(crate) fn build(fields: &BTreeMap<FieldKey, KnownField>) -> UpstreamStatus {
     let people = build_people(fields);
     let clothing = build_clothing(fields);
     let (deployments, deployment_plans, deployment_notice) = build_support(fields);
-    let suspects = build_suspects(fields);
-    let intelligence_update = fields
-        .values()
-        .map(|field| field.observed_at)
-        .fold(None, |acc: Option<f64>, at| {
-            Some(acc.map_or(at, |old| old.max(at)))
-        });
+    let mut suspects = build_suspects(fields);
+    if let Some(suspects) = suspects.as_mut() {
+        fill_suspects_label(suspects, &people);
+    }
     let appearance = people.first().cloned();
     let status = UpstreamStatus {
         visual,
@@ -1231,9 +1252,8 @@ pub(crate) fn build(fields: &BTreeMap<FieldKey, KnownField>) -> UpstreamStatus {
         suspects,
         intelligence_update,
         wanted_style: None,
-        action: None,
     };
-    refresh_wanted_and_action(status, fields)
+    refresh_wanted_style(status, fields, previous_wanted_style, None)
 }
 
 /// 上游 `visual` 之外，只有这些事实会出现在支持/位置栏；保留以便测试。
@@ -1284,7 +1304,7 @@ mod tests {
             10.0,
         )]);
         let threat = build_threat(&fields).expect("threat");
-        assert_eq!(threat.label, "确认持械");
+        assert_eq!(threat.label, "武装嫌犯");
         assert_eq!(threat.certainty, "confirmed");
         assert_eq!(threat.updated_at, 10.0);
 
@@ -1300,7 +1320,7 @@ mod tests {
             11.0,
         )]);
         let threat = build_threat(&possible).expect("possible threat");
-        assert_eq!(threat.label, "重武器");
+        assert_eq!(threat.label, "重武装嫌犯");
         assert_eq!(threat.certainty, "suspected");
 
         let suspected = collect(vec![field(
@@ -1312,7 +1332,7 @@ mod tests {
         )]);
         assert_eq!(
             build_threat(&suspected).expect("suspected").label,
-            "疑似持械"
+            "可能携带武器"
         );
     }
 
@@ -1344,7 +1364,7 @@ mod tests {
         let threat = build_threat(&fields).expect("threat");
         assert_eq!(threat.certainty, "confirmed");
         assert_eq!(threat.updated_at, 10.0);
-        assert_eq!(threat.label, "确认持械");
+        assert_eq!(threat.label, "武装嫌犯");
     }
 
     #[test]
@@ -1455,7 +1475,11 @@ mod tests {
             ),
         ]);
         let status = build(&covered);
-        assert_eq!(status.people[0].description, "健壮 · 白人男性");
+        // 上游基础描述不省略，只去重完全相同的项。
+        assert_eq!(
+            status.people[0].description,
+            "一名体型健壮的白人男性 · 健壮 · 白人男性"
+        );
     }
 
     #[test]
@@ -1546,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn wanted_and_action_follow_visual_search_and_heat() {
+    fn wanted_style_follows_visual_search_and_heat() {
         let pursuit = build(&collect(vec![field(
             "visual",
             "",
@@ -1554,10 +1578,9 @@ mod tests {
             &[("state", "visual"), ("timeScope", "current")],
             10.0,
         )]));
-        let action = pursuit.action.expect("action");
-        assert_eq!(action.state, "pursuit");
-        assert_eq!(action.label, "目视追捕");
-        assert_eq!(action.updated_at, 10.0);
+        let style = pursuit.wanted_style.clone().expect("style");
+        assert_eq!(style.state, "pursuit");
+        assert_eq!(style.updated_at, 10.0);
 
         let lost_searching = build(&collect(vec![
             field(
@@ -1575,10 +1598,18 @@ mod tests {
                 12.0,
             ),
         ]));
-        let action = lost_searching.action.expect("action");
-        assert_eq!(action.state, "visual_lost");
-        assert_eq!(action.label, "失去目视 · 搜寻中");
-        assert_eq!(action.updated_at, 12.0);
+        let style = lost_searching.wanted_style.clone().expect("style");
+        assert_eq!(style.state, "visual_lost");
+        // 上游：样式状态不变时 updatedAt 保持不变（搜索通报不改写它）。
+        assert_eq!(style.updated_at, 10.0);
+        assert_eq!(
+            lost_searching
+                .search
+                .as_ref()
+                .map(|search| search.state.as_str()),
+            Some("active"),
+            "pursuit/lost 不再丢弃搜索事实，交给搜索详情行显示"
+        );
 
         let heat_known = build(&collect(vec![
             field(
@@ -1600,10 +1631,9 @@ mod tests {
                 11.0,
             ),
         ]));
-        let action = heat_known.action.expect("action");
-        assert_eq!(action.state, "heat_known");
-        assert_eq!(action.label, "区域警戒 · 特征已知");
-        assert_eq!(action.updated_at, 11.0);
+        let style = heat_known.wanted_style.clone().expect("style");
+        assert_eq!(style.state, "heat_known");
+        assert_eq!(style.updated_at, 11.0);
 
         let heat_unknown = build(&collect(vec![field(
             "wantedPhase",
@@ -1612,11 +1642,39 @@ mod tests {
             &[("state", "heat"), ("timeScope", "current")],
             10.0,
         )]));
-        assert_eq!(heat_unknown.action.expect("action").state, "heat_unknown");
+        assert_eq!(
+            heat_unknown.wanted_style.clone().expect("style").state,
+            "heat_unknown"
+        );
+
+        let reported_known = build(&collect(vec![
+            field(
+                "wantedPhase",
+                "",
+                "",
+                &[("state", "reported"), ("timeScope", "current")],
+                10.0,
+            ),
+            field(
+                "appearance",
+                "first",
+                "hair",
+                &[
+                    ("attribute", "hair"),
+                    ("description", "短发"),
+                    ("timeScope", "current"),
+                ],
+                11.0,
+            ),
+        ]));
+        assert_eq!(
+            reported_known.wanted_style.clone().expect("style").state,
+            "responding"
+        );
     }
 
     #[test]
-    fn standdown_clears_intel_and_marks_inactive() {
+    fn standdown_keeps_intel_and_marks_search() {
         let fields = collect(vec![
             field(
                 "visual",
@@ -1656,17 +1714,137 @@ mod tests {
             ),
         ]);
         let status = build(&fields);
-        let action = status.action.expect("action");
-        assert_eq!(action.state, "inactive");
-        assert_eq!(action.label, "各单位撤回");
-        assert_eq!(action.updated_at, 20.0);
-        assert!(status.mobility.is_none());
-        assert!(status.people.is_empty());
+        // 上游 isStandDown 只由搜索状态决定；情报不被清空，只隐藏事实列。
         assert_eq!(
             status.search.as_ref().map(|search| search.state.as_str()),
-            Some("standdown"),
-            "inactive keeps the standdown search fact"
+            Some("standdown")
         );
+        assert_eq!(
+            status
+                .wanted_style
+                .as_ref()
+                .map(|style| style.state.as_str()),
+            Some("visual_lost")
+        );
+        assert!(status.mobility.is_some());
+        assert_eq!(status.people.len(), 1);
+    }
+
+    #[test]
+    fn suspects_labels_follow_upstream_vocabulary() {
+        let split = build(&collect(vec![field(
+            "suspects",
+            "",
+            "",
+            &[("state", "split"), ("timeScope", "current")],
+            10.0,
+        )]));
+        assert_eq!(split.suspects.expect("split").label, "多名嫌犯已分开");
+        let multiple = build(&collect(vec![field(
+            "suspects",
+            "",
+            "",
+            &[("state", "multiple"), ("timeScope", "current")],
+            11.0,
+        )]));
+        assert_eq!(multiple.suspects.expect("multiple").label, "多名嫌犯");
+    }
+
+    #[test]
+    fn wanted_style_keeps_updated_at_until_the_state_changes() {
+        let phase = field(
+            "wantedPhase",
+            "",
+            "",
+            &[("state", "heat"), ("timeScope", "current")],
+            10.0,
+        );
+        let hair = field(
+            "appearance",
+            "first",
+            "hair",
+            &[
+                ("attribute", "hair"),
+                ("description", "短发"),
+                ("timeScope", "current"),
+            ],
+            15.0,
+        );
+        let build_attr = field(
+            "appearance",
+            "first",
+            "build",
+            &[
+                ("attribute", "build"),
+                ("description", "健壮"),
+                ("timeScope", "current"),
+            ],
+            20.0,
+        );
+        let first = collect(vec![phase.clone()]);
+        let style = next_wanted_style(&first, None, 10.0).expect("style");
+        assert_eq!(
+            (style.state.as_str(), style.updated_at),
+            ("heat_unknown", 10.0)
+        );
+
+        let known = collect(vec![phase.clone(), hair.clone()]);
+        let style = next_wanted_style(&known, Some(&style), 15.0).expect("style");
+        assert_eq!(
+            (style.state.as_str(), style.updated_at),
+            ("heat_known", 15.0)
+        );
+
+        // 再次补充特征，样式状态仍是 heat_known：沿用第一次变成 heat_known 的时间。
+        let still = collect(vec![phase.clone(), hair.clone(), build_attr.clone()]);
+        let style = next_wanted_style(&still, Some(&style), 20.0).expect("style");
+        assert_eq!(
+            (style.state.as_str(), style.updated_at),
+            ("heat_known", 15.0)
+        );
+
+        // 重复同一状态的目视通报也不改写 pursuit 的更新时间。
+        let visual_at = |at| {
+            field(
+                "visual",
+                "",
+                "",
+                &[("state", "visual"), ("timeScope", "current")],
+                at,
+            )
+        };
+        let pursuit = next_wanted_style(&collect(vec![visual_at(10.0)]), None, 10.0).expect("p");
+        assert_eq!(pursuit.updated_at, 10.0);
+        let pursuit_again = next_wanted_style(
+            &collect(vec![visual_at(10.0), visual_at(20.0)]),
+            Some(&pursuit),
+            20.0,
+        )
+        .expect("p");
+        assert_eq!(
+            (pursuit_again.state.as_str(), pursuit_again.updated_at),
+            ("pursuit", 10.0)
+        );
+    }
+
+    #[test]
+    fn refueling_outbound_is_unavailable_like_upstream() {
+        let fields = collect(vec![field(
+            "deployment",
+            "空中单位",
+            "",
+            &[
+                ("unit", "空中单位"),
+                ("stage", "refueling_outbound"),
+                ("timeScope", "current"),
+            ],
+            10.0,
+        )]);
+        let status = build(&fields);
+        let item = &status.deployments[0];
+        assert_eq!(item.stage, "refueling");
+        assert_eq!(super::super::derived::stage_glyph(item), "⊘");
+        assert_eq!(super::super::derived::stage_label(item), "空中单位不可用");
     }
 
     #[test]
