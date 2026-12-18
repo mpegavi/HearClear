@@ -813,11 +813,21 @@ impl CaptionWindow {
         panel: Option<HudPanel>,
         viewport: Option<[i32; 4]>,
         font_family: &str,
+        look: &upstream::UpstreamLook,
+        letter_spacing: i32,
         reduced_motion: bool,
         anchor_right: bool,
         stack: Option<(f32, bool)>,
         now: Instant,
     ) {
+        if look.hidden() {
+            if self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.visible = false;
+            }
+            self.upstream_stack = None;
+            return;
+        }
         if !self.upstream_caption_mode {
             self.abandon_classic_caption();
             self.upstream_caption_mode = true;
@@ -858,11 +868,14 @@ impl CaptionWindow {
         surface.set_font_family(font_family);
         // 上游警频按 captionFont 规则：中文用正文字体，纯西文换 Roboto Condensed。
         surface.set_latin_split(true);
-        surface.set_letter_spacing(0);
+        let physical_spacing = (letter_spacing as f32 * scale).round() as i32;
+        surface.set_letter_spacing(physical_spacing);
         let frame = {
             let metrics = SurfaceMetrics {
                 surface: std::cell::RefCell::new(surface),
                 caption_fonts: true,
+                look: look.clone(),
+                letter_spacing,
             };
             self.upstream_captions.update(
                 wall,
@@ -900,7 +913,7 @@ impl CaptionWindow {
         };
         surface.set_font_family(font_family);
         surface.set_latin_split(true);
-        surface.set_letter_spacing(0);
+        surface.set_letter_spacing(physical_spacing);
         surface.clear();
         {
             let mut painter = SurfacePainter {
@@ -975,6 +988,8 @@ impl CaptionWindow {
         &mut self,
         snapshot: Option<&upstream::UpstreamStatus>,
         font_family: &str,
+        look: &upstream::UpstreamLook,
+        letter_spacing: i32,
         audio_now: f64,
         reduced_motion: bool,
         caption_visible: bool,
@@ -983,6 +998,9 @@ impl CaptionWindow {
         now: Instant,
     ) -> Option<Frame> {
         self.upstream_mode = true;
+        if look.hidden() {
+            return None;
+        }
         let wall = match self.upstream_epoch {
             Some(epoch) => now.saturating_duration_since(epoch).as_secs_f64(),
             None => {
@@ -1000,7 +1018,6 @@ impl CaptionWindow {
         surface.set_font_family(font_family);
         // 上游状态卡整张卡统一用思源黑体（uiFont），拉丁字符也不换 Roboto Condensed。
         surface.set_latin_split(false);
-        surface.set_letter_spacing(0);
         let input = Input {
             wall,
             audio_now,
@@ -1013,6 +1030,8 @@ impl CaptionWindow {
             let metrics = SurfaceMetrics {
                 surface: std::cell::RefCell::new(surface),
                 caption_fonts: false,
+                look: look.clone(),
+                letter_spacing,
             };
             self.upstream.update(input, snapshot, audio_ids, &metrics)
         };
@@ -1031,6 +1050,7 @@ impl CaptionWindow {
         panel: Option<HudPanel>,
         viewport: Option<[i32; 4]>,
         font_family: &str,
+        letter_spacing: i32,
     ) {
         self.upstream_mode = true;
         if let Some(panel) = panel {
@@ -1084,7 +1104,7 @@ impl CaptionWindow {
         };
         surface.set_font_family(font_family);
         surface.set_latin_split(false);
-        surface.set_letter_spacing(0);
+        surface.set_letter_spacing((letter_spacing as f32 * scale).round() as i32);
         surface.clear();
         {
             let mut painter = SurfacePainter {
@@ -1680,9 +1700,15 @@ impl Window {
             let card_style = settings.subtitle_styles.police_card_style;
             let displays = Channel::ALL.map(|channel| settings.channel_display(channel));
             let police_font = settings.subtitle_styles.blocks.police_status.font_family();
+            let radio_font = settings.subtitle_styles.blocks.police_radio.font_family();
+            let status_look = upstream_status_look(&settings);
+            let radio_look = upstream_radio_look(&settings);
+            // 上游引擎按 1080p 设计坐标排版；字间距传设置原值（设计像素），
+            // 由状态卡/字幕条按各自视口缩放换算成物理像素。
+            let status_spacing = settings.subtitle_styles.blocks.police_status.letter_spacing;
+            let radio_spacing = settings.subtitle_styles.blocks.police_radio.letter_spacing;
             let radio_on = visible_channels.police && police_mode.shows_radio();
             let card_enabled = visible_channels.police && police_mode.shows_card();
-            let upstream_status_shown = card_enabled && hud.police_upstream.is_some();
             // 上游 `visibleCaptionInputs`：当前在屏的警频句子都交给状态卡，
             // 让部署/增援提示按字幕停留时间延长（QML updateDeploymentHolds）。
             let mut police_audio_ids: Vec<String> = Vec::new();
@@ -1723,6 +1749,8 @@ impl Window {
                     self.police_card.upstream_update(
                         hud.police_upstream.as_ref(),
                         police_font,
+                        &status_look,
+                        status_spacing,
                         hud.audio_clock,
                         !allow_motion,
                         self.police_card.upstream_caption_hint,
@@ -1733,6 +1761,10 @@ impl Window {
                 } else {
                     None
                 };
+            // 以本帧真正推进出来的状态卡帧为准：卡被隐藏（透明度为 0、
+            // 无内容或尚无活动面板）时，不能再让字幕条以为卡挡在下面。
+            let upstream_status_shown =
+                card_enabled && upstream_frame.as_ref().is_some_and(|frame| frame.visible);
             let upstream_board_asset_ids: Vec<String> = if upstream_status_shown {
                 self.police_card.upstream_board_asset_ids()
             } else {
@@ -1811,6 +1843,7 @@ impl Window {
                     card_panel,
                     active_bounds,
                     police_font,
+                    status_spacing,
                 );
             }
             // 状态卡/通报仍在校验退场时，旧面板位置由 CardWindow 保留；
@@ -1847,7 +1880,9 @@ impl Window {
                         &upstream_items,
                         panel,
                         active_bounds,
-                        police_font,
+                        radio_font,
+                        &radio_look,
+                        radio_spacing,
                         !allow_motion,
                         anchor_right,
                         stacked_card,
@@ -3111,9 +3146,17 @@ struct SurfaceMetrics<'a> {
     /// 上游警频：每段文字按 `captionFont` 规则整段选字体，不把混排里的
     /// 拉丁片段单独切到 Roboto Condensed。状态卡整张卡统一用 uiFont。
     caption_fonts: bool,
+    /// 设置页的外观覆盖（字号、颜色、不透明度）。默认值即上游原始外观。
+    look: upstream::UpstreamLook,
+    /// 布局测量用的设计像素字间距（上游引擎在设计坐标系里排版）。
+    letter_spacing: i32,
 }
 
 impl Metrics for SurfaceMetrics<'_> {
+    fn look(&self) -> Option<&upstream::UpstreamLook> {
+        Some(&self.look)
+    }
+
     fn advance(&self, text: &str, size: f32, weight: Weight) -> f32 {
         let units: Vec<u16> = text.encode_utf16().collect();
         let size = size.round().max(1.0) as i32;
@@ -3122,7 +3165,13 @@ impl Metrics for SurfaceMetrics<'_> {
         if self.caption_fonts {
             surface.set_latin_split(!upstream::has_cjk(text));
         }
-        surface.text_width(&units, size, bold) as f32
+        // 上游引擎按 1080p 设计坐标排版，字间距也必须按设计像素量宽；
+        // 画到 Surface 时再换成视口缩放后的物理像素。
+        let physical = surface.letter_spacing();
+        surface.set_letter_spacing(self.letter_spacing);
+        let width = surface.text_width(&units, size, bold) as f32;
+        surface.set_letter_spacing(physical);
+        width
     }
 
     fn line_height(&self, size: f32, _weight: Weight) -> f32 {
@@ -5533,7 +5582,7 @@ struct PreviewFrame {
     key: PreviewKey,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 struct PreviewKey {
     size: [i32; 2],
     card_style: PoliceCardStyle,
@@ -5541,6 +5590,8 @@ struct PreviewKey {
     recent_lines: u8,
     display: Display,
     police_display: crate::PoliceDisplay,
+    /// 字体、字号、颜色、不透明度或字间距变了，预览也必须重画。
+    styles: crate::SubtitleStyles,
 }
 
 impl PreviewPainter {
@@ -5572,6 +5623,7 @@ impl PreviewPainter {
             recent_lines: settings.subtitle_styles.recent_police_lines(),
             display: settings.channel_display(Channel::Police),
             police_display: settings.subtitle_styles.police_display,
+            styles: settings.subtitle_styles.clone(),
         };
         let cache = &mut self.panels[index];
         if cache.as_ref().is_none_or(|frame| frame.key != key) {
@@ -5598,6 +5650,56 @@ impl PreviewPainter {
     }
 }
 
+fn upstream_status_look(settings: &Settings) -> upstream::UpstreamLook {
+    let block = &settings.subtitle_styles.blocks.police_status;
+    let body = block.text_size.map_or(18.0, |size| size.max(1) as f32);
+    let heading = block
+        .heading_text_size
+        .map_or((body * 20.0 / 18.0).round(), |size| size.max(1) as f32);
+    let prefix = block
+        .paint
+        .prefix_size
+        .map_or((body * 17.0 / 18.0).round(), |size| size.max(1) as f32);
+    let secondary = block
+        .secondary_text_size
+        .map_or((body * 15.0 / 18.0).round(), |size| size.max(1) as f32);
+    upstream::UpstreamLook {
+        headline: heading,
+        heading: prefix,
+        body,
+        support: secondary,
+        meta: secondary,
+        age: secondary,
+        prefix_color: block.paint.prefix.color,
+        prefix_opacity: f32::from(block.paint.prefix.opacity) / 100.0,
+        body_color: block.paint.body.color,
+        body_opacity: f32::from(block.paint.body.opacity) / 100.0,
+        ..upstream::UpstreamLook::default()
+    }
+}
+
+fn upstream_radio_look(settings: &Settings) -> upstream::UpstreamLook {
+    let block = &settings.subtitle_styles.blocks.police_radio;
+    let body = block.text_size.map_or(24.0, |size| size.max(1) as f32);
+    let label = block
+        .paint
+        .prefix_size
+        .map_or(body, |size| size.max(1) as f32);
+    let source = block
+        .secondary_text_size
+        .map_or((body * 19.0 / 24.0).round(), |size| size.max(1) as f32);
+    upstream::UpstreamLook {
+        caption: body,
+        label,
+        source,
+        prefix_color: block.paint.prefix.color,
+        prefix_opacity: f32::from(block.paint.prefix.opacity) / 100.0,
+        body_color: block.paint.body.color,
+        body_opacity: f32::from(block.paint.body.opacity) / 100.0,
+        ..upstream::UpstreamLook::default()
+    }
+}
+
 fn sample_caption(text: &str, original: &str, speaker: &str) -> Caption {
     Caption {
         audio_id: String::new(),
@@ -5619,6 +5721,7 @@ fn paint_upstream_preview(
     bounds: Rect,
     preview_scale: f32,
     caption_fonts: bool,
+    letter_spacing: i32,
 ) {
     let [width, height] = surface.size();
     if bounds.w <= 0.0 || bounds.h <= 0.0 || width < 1 || height < 1 {
@@ -5628,6 +5731,7 @@ fn paint_upstream_preview(
         .min(width as f32 / bounds.w)
         .min(height as f32 / bounds.h)
         .max(0.05);
+    surface.set_letter_spacing((letter_spacing as f32 * scale).round() as i32);
     let mut painter = SurfacePainter {
         surface,
         scale,
@@ -5695,19 +5799,32 @@ fn draw_sample(
                         items.push(item);
                     }
                 }
-                surface
-                    .set_font_family(settings.subtitle_styles.blocks.police_status.font_family());
+                let look = upstream_radio_look(settings);
+                if look.hidden() {
+                    return;
+                }
+                let spacing = settings.subtitle_styles.blocks.police_radio.letter_spacing;
+                surface.set_font_family(settings.subtitle_styles.blocks.police_radio.font_family());
                 surface.set_latin_split(true);
-                surface.set_letter_spacing(0);
+                surface.set_letter_spacing(spacing);
                 let frame = {
                     let metrics = SurfaceMetrics {
                         surface: std::cell::RefCell::new(surface),
                         caption_fonts: true,
+                        look,
+                        letter_spacing: spacing,
                     };
                     let mut engine = upstream::CaptionEngine::default();
                     engine.update(1.0, &items, true, 1920.0, false, &metrics)
                 };
-                paint_upstream_preview(surface, &frame.elements, frame.bounds, preview_scale, true);
+                paint_upstream_preview(
+                    surface,
+                    &frame.elements,
+                    frame.bounds,
+                    preview_scale,
+                    true,
+                    spacing,
+                );
                 return;
             }
             if settings.subtitle_styles.police_feed == PoliceFeedMode::Recent {
@@ -5733,15 +5850,22 @@ fn draw_sample(
         }
         Module::PoliceStatus => {
             if upstream_style {
+                let look = upstream_status_look(settings);
+                if look.hidden() {
+                    return;
+                }
+                let spacing = settings.subtitle_styles.blocks.police_status.letter_spacing;
                 surface
                     .set_font_family(settings.subtitle_styles.blocks.police_status.font_family());
                 surface.set_latin_split(false);
-                surface.set_letter_spacing(0);
+                surface.set_letter_spacing(spacing);
                 let status = upstream::preview_status();
                 let frame = {
                     let metrics = SurfaceMetrics {
                         surface: std::cell::RefCell::new(surface),
                         caption_fonts: false,
+                        look,
+                        letter_spacing: spacing,
                     };
                     let mut engine = upstream::Engine::default();
                     engine.update(
@@ -5763,6 +5887,7 @@ fn draw_sample(
                     frame.bounds,
                     preview_scale,
                     false,
+                    spacing,
                 );
                 return;
             }

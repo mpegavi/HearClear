@@ -2,6 +2,7 @@
 //! `PoliceChannelOverlay.qml` 的 CardText / CardTicker / ClueIcon 几何实现。
 
 use super::*;
+use crate::police_status::upstream::scene::{InkKind, Px};
 
 /// 卡片文字的上游 `cardTextScale` 有效字号：文字整体按比例微缩，但布局测量
 /// 仍以 QML 的 `FontMetrics.advanceWidth`（原始像素字号）为准。
@@ -20,13 +21,13 @@ pub(super) fn raw_line_height(metrics: &dyn Metrics, px: f32, weight: Weight) ->
 }
 
 pub(super) fn clothing_band_height(metrics: &dyn Metrics) -> f32 {
-    (metrics.line_height(PX_BODY, Weight::Medium) + 2.0)
+    (metrics.line_height(metrics.px(Px::Body), Weight::Medium) + 2.0)
         .ceil()
         .max(1.0)
 }
 
 pub(super) fn person_line_height(metrics: &dyn Metrics) -> f32 {
-    CLUE_ICON_SIZE.max(ticker_height(metrics, PX_BODY, Weight::Medium))
+    CLUE_ICON_SIZE.max(ticker_height(metrics, metrics.px(Px::Body), Weight::Medium))
 }
 
 fn person_title_visible(
@@ -44,7 +45,7 @@ pub(super) fn person_block_height(
     metrics: &dyn Metrics,
 ) -> f32 {
     let title_h = if person_title_visible(column, slot, columns) {
-        raw_line_height(metrics, PX_HEADING, Weight::DemiBold)
+        raw_line_height(metrics, metrics.px(Px::Heading), Weight::DemiBold)
     } else {
         0.0
     };
@@ -107,7 +108,11 @@ pub(super) fn people_grid_height(
 }
 
 fn appearance_header_height(data: &CardData<'_>, metrics: &dyn Metrics) -> f32 {
-    let mut height = CLUE_ICON_SIZE.max(raw_line_height(metrics, PX_HEADING, Weight::DemiBold));
+    let mut height = CLUE_ICON_SIZE.max(raw_line_height(
+        metrics,
+        metrics.px(Px::Heading),
+        Weight::DemiBold,
+    ));
     if data.threat.is_some() || data.identity_header {
         height = height.max(18.0);
     }
@@ -128,7 +133,7 @@ pub(super) struct SupportSlot {
 
 pub(super) fn support_chip_width(item: &Deployment, metrics: &dyn Metrics) -> f32 {
     metrics
-        .advance(&stage_label(item), PX_SUPPORT, Weight::Medium)
+        .advance(&stage_label(item), metrics.px(Px::Support), Weight::Medium)
         .ceil()
         + 31.0
 }
@@ -175,9 +180,9 @@ fn support_section_height(data: &CardData<'_>) -> f32 {
 }
 
 pub(super) fn content_height(data: &CardData<'_>, metrics: &dyn Metrics) -> f32 {
-    let meta_h = raw_line_height(metrics, PX_META, Weight::Medium);
-    let body_h = ticker_height(metrics, PX_BODY, Weight::Medium);
-    let headline_h = ticker_height(metrics, PX_HEADLINE, Weight::DemiBold);
+    let meta_h = raw_line_height(metrics, metrics.px(Px::Meta), Weight::Medium);
+    let body_h = ticker_height(metrics, metrics.px(Px::Body), Weight::Medium);
+    let headline_h = ticker_height(metrics, metrics.px(Px::Headline), Weight::DemiBold);
     let header_h = 20.0_f32.max(headline_h).max(meta_h);
     let fact_row_h = CLUE_ICON_SIZE.max(meta_h).max(body_h);
 
@@ -473,10 +478,10 @@ impl Engine {
         let opacity = self.resting_opacity;
         let metrics = data.motion_metrics;
         let motion_deferred = now < self.geometry_hold_until;
-        let meta_h = raw_line_height(metrics, PX_META, Weight::Medium);
-        let body_h = ticker_height(metrics, PX_BODY, Weight::Medium);
-        let headline_h = ticker_height(metrics, PX_HEADLINE, Weight::DemiBold);
-        let heading_h = raw_line_height(metrics, PX_HEADING, Weight::DemiBold);
+        let meta_h = raw_line_height(metrics, metrics.px(Px::Meta), Weight::Medium);
+        let body_h = ticker_height(metrics, metrics.px(Px::Body), Weight::Medium);
+        let headline_h = ticker_height(metrics, metrics.px(Px::Headline), Weight::DemiBold);
+        let heading_h = raw_line_height(metrics, metrics.px(Px::Heading), Weight::DemiBold);
         let header_h = 20.0_f32.max(headline_h).max(meta_h);
         let fact_row_h = CLUE_ICON_SIZE.max(meta_h).max(body_h);
         let band_h = clothing_band_height(metrics);
@@ -543,12 +548,13 @@ impl Engine {
                 String::new()
             };
             let age_width = if data.primary_at >= 0.0 {
-                metrics.advance(&age_text, PX_AGE, Weight::Medium)
+                metrics.advance(&age_text, metrics.px(Px::Age), Weight::Medium)
             } else {
                 0.0
             };
             let badge_text = data.badge_text;
-            let badge_w = (metrics.advance(badge_text, PX_AGE, Weight::DemiBold) + 12.0).ceil();
+            let badge_w =
+                (metrics.advance(badge_text, metrics.px(Px::Age), Weight::DemiBold) + 12.0).ceil();
             let edge_width = badge_w.max(age_width);
             let badge_h = 20.0_f32;
             let badge_rect = Rect::new(
@@ -588,9 +594,9 @@ impl Engine {
             elements.push(Element::Text(TextRun {
                 rect: badge_rect,
                 text: badge_text.to_owned(),
-                size: card_font_size(PX_AGE),
+                size: card_font_size(metrics.px(Px::Age)),
                 weight: Weight::DemiBold,
-                color: badge_ink.with_alpha(alpha),
+                color: metrics.ink(InkKind::Prefix, badge_ink.with_alpha(alpha)),
                 align: Align::Center,
                 valign: VAlign::Middle,
                 offset_x: 0.0,
@@ -616,9 +622,9 @@ impl Engine {
                 "header",
                 data.header_title,
                 ticker_rect,
-                PX_HEADLINE,
+                metrics.px(Px::Headline),
                 Weight::DemiBold,
-                title_color.with_alpha(alpha),
+                metrics.ink(InkKind::Prefix, title_color.with_alpha(alpha)),
                 true,
                 28.0,
                 metrics,
@@ -636,9 +642,12 @@ impl Engine {
                         meta_h,
                     ),
                     text: age_text,
-                    size: card_font_size(PX_AGE),
+                    size: card_font_size(metrics.px(Px::Age)),
                     weight: Weight::Medium,
-                    color: age_ink(data.primary_at, display_time).with_alpha(alpha),
+                    color: metrics.ink(
+                        InkKind::Prefix,
+                        age_ink(data.primary_at, display_time).with_alpha(alpha),
+                    ),
                     align: Align::Right,
                     valign: VAlign::Middle,
                     offset_x: 0.0,
@@ -684,14 +693,14 @@ impl Engine {
                     elements.push(Element::Image {
                         rect: icon_rect,
                         name: mobility_icon_name(mobility),
-                        alpha,
+                        alpha: alpha * metrics.ink_alpha(InkKind::Prefix),
                     });
                     let label = if mobility_is_movement(mobility) {
                         "移动"
                     } else {
                         "载具"
                     };
-                    let label_w = metrics.advance(label, PX_META, Weight::Medium);
+                    let label_w = metrics.advance(label, metrics.px(Px::Meta), Weight::Medium);
                     elements.push(Element::Text(TextRun {
                         rect: Rect::new(
                             row.x + CLUE_ICON_SIZE + CLUE_GAP,
@@ -700,9 +709,9 @@ impl Engine {
                             meta_h,
                         ),
                         text: label.to_owned(),
-                        size: card_font_size(PX_META),
+                        size: card_font_size(metrics.px(Px::Meta)),
                         weight: Weight::Medium,
-                        color: C_TEXT2.with_alpha(alpha),
+                        color: metrics.ink(InkKind::Prefix, C_TEXT2.with_alpha(alpha)),
                         align: Align::Left,
                         valign: VAlign::Middle,
                         offset_x: 0.0,
@@ -726,9 +735,9 @@ impl Engine {
                         "mobility",
                         &mobility_text(mobility),
                         value_rect,
-                        PX_BODY,
+                        metrics.px(Px::Body),
                         Weight::Medium,
-                        ink.with_alpha(alpha),
+                        metrics.ink(InkKind::Body, ink.with_alpha(alpha)),
                         false,
                         28.0,
                         metrics,
@@ -762,14 +771,14 @@ impl Engine {
                             CLUE_ICON_SIZE,
                         ),
                         name: location_icon_name(location),
-                        alpha,
+                        alpha: alpha * metrics.ink_alpha(InkKind::Prefix),
                     });
                     let label = if location.kind == "deployment" {
                         "警力部署点"
                     } else {
                         "已知位置"
                     };
-                    let label_w = metrics.advance(label, PX_META, Weight::Medium);
+                    let label_w = metrics.advance(label, metrics.px(Px::Meta), Weight::Medium);
                     elements.push(Element::Text(TextRun {
                         rect: Rect::new(
                             row.x + CLUE_ICON_SIZE + CLUE_GAP,
@@ -778,9 +787,9 @@ impl Engine {
                             meta_h,
                         ),
                         text: label.to_owned(),
-                        size: card_font_size(PX_META),
+                        size: card_font_size(metrics.px(Px::Meta)),
                         weight: Weight::Medium,
-                        color: C_TEXT2.with_alpha(alpha),
+                        color: metrics.ink(InkKind::Prefix, C_TEXT2.with_alpha(alpha)),
                         align: Align::Left,
                         valign: VAlign::Middle,
                         offset_x: 0.0,
@@ -804,9 +813,9 @@ impl Engine {
                         "location",
                         &location.place,
                         value_rect,
-                        PX_BODY,
+                        metrics.px(Px::Body),
                         Weight::Medium,
-                        ink.with_alpha(alpha),
+                        metrics.ink(InkKind::Body, ink.with_alpha(alpha)),
                         false,
                         28.0,
                         metrics,
@@ -866,7 +875,8 @@ impl Engine {
                 );
                 let threat_text = data.threat.map(threat_label).unwrap_or_default();
                 let threat_w = if data.threat.is_some() {
-                    (metrics.advance(&threat_text, PX_AGE, Weight::DemiBold) + 8.0).ceil()
+                    (metrics.advance(&threat_text, metrics.px(Px::Age), Weight::DemiBold) + 8.0)
+                        .ceil()
                 } else {
                     0.0
                 };
@@ -877,7 +887,8 @@ impl Engine {
                     identity_text
                 };
                 let identity_w = if data.identity_header {
-                    (metrics.advance(&identity_text, PX_AGE, Weight::Medium) + 8.0).ceil()
+                    (metrics.advance(&identity_text, metrics.px(Px::Age), Weight::Medium) + 8.0)
+                        .ceil()
                 } else {
                     0.0
                 };
@@ -913,7 +924,7 @@ impl Engine {
                             CLUE_ICON_SIZE,
                         ),
                         name: "clue-pair",
-                        alpha: block_opacity,
+                        alpha: block_opacity * metrics.ink_alpha(InkKind::Prefix),
                     });
                 }
                 let heading_w = (content.right()
@@ -931,12 +942,12 @@ impl Engine {
                         data.appearance_heading,
                         heading_w,
                         metrics,
-                        PX_HEADING,
+                        metrics.px(Px::Heading),
                         Weight::DemiBold,
                     ),
-                    size: card_font_size(PX_HEADING),
+                    size: card_font_size(metrics.px(Px::Heading)),
                     weight: Weight::DemiBold,
-                    color: C_INK_PRIMARY.with_alpha(block_opacity),
+                    color: metrics.ink(InkKind::Prefix, C_INK_PRIMARY.with_alpha(block_opacity)),
                     align: Align::Left,
                     valign: VAlign::Middle,
                     offset_x: 0.0,
@@ -945,7 +956,9 @@ impl Engine {
 
                 // Badges row: right aligned, Chinese baseline lowered by 1px.
                 let badge_h = 18.0_f32;
-                let badge_center_y = block_y + header_h * 0.5 + (PX_HEADING - PX_AGE) * 0.5;
+                let badge_center_y = block_y
+                    + header_h * 0.5
+                    + (metrics.px(Px::Heading) - metrics.px(Px::Age)) * 0.5;
                 let badges_x = content.right() - badges_w;
                 if threat_shown && data.threat.is_some() {
                     let alpha = threat_level * threat_motion * block_opacity;
@@ -961,9 +974,9 @@ impl Engine {
                     elements.push(Element::Text(TextRun {
                         rect,
                         text: threat_text.clone(),
-                        size: card_font_size(PX_AGE),
+                        size: card_font_size(metrics.px(Px::Age)),
                         weight: Weight::DemiBold,
-                        color: C_WANTED_WHITE.with_alpha(alpha),
+                        color: metrics.ink(InkKind::Prefix, C_WANTED_WHITE.with_alpha(alpha)),
                         align: Align::Center,
                         valign: VAlign::Middle,
                         offset_x: 0.0,
@@ -991,9 +1004,9 @@ impl Engine {
                     elements.push(Element::Text(TextRun {
                         rect,
                         text: identity_text.clone(),
-                        size: card_font_size(PX_AGE),
+                        size: card_font_size(metrics.px(Px::Age)),
                         weight: Weight::Medium,
-                        color: C_TEXT2.with_alpha(block_opacity),
+                        color: metrics.ink(InkKind::Prefix, C_TEXT2.with_alpha(block_opacity)),
                         align: Align::Center,
                         valign: VAlign::Middle,
                         offset_x: 0.0,
@@ -1093,12 +1106,12 @@ impl Engine {
                                     &subject,
                                     content_w,
                                     metrics,
-                                    PX_HEADING,
+                                    metrics.px(Px::Heading),
                                     Weight::DemiBold,
                                 ),
-                                size: card_font_size(PX_HEADING),
+                                size: card_font_size(metrics.px(Px::Heading)),
                                 weight: Weight::DemiBold,
-                                color: color.with_alpha(alpha),
+                                color: metrics.ink(InkKind::Prefix, color.with_alpha(alpha)),
                                 align: Align::Left,
                                 valign: VAlign::Middle,
                                 offset_x: 0.0,
@@ -1123,7 +1136,7 @@ impl Engine {
                             elements.push(Element::Image {
                                 rect: icon_rect,
                                 name: "clue-identity",
-                                alpha,
+                                alpha: alpha * metrics.ink_alpha(InkKind::Prefix),
                             });
                             let tx = panel_x + CLUE_ICON_SIZE + CLUE_GAP;
                             let tw = (content_w - CLUE_ICON_SIZE - CLUE_GAP).max(0.0);
@@ -1147,9 +1160,9 @@ impl Engine {
                                 &format!("person-line:{}", person.column_key),
                                 &desc,
                                 rect,
-                                PX_BODY,
+                                metrics.px(Px::Body),
                                 Weight::Medium,
-                                ink.with_alpha(alpha),
+                                metrics.ink(InkKind::Body, ink.with_alpha(alpha)),
                                 false,
                                 28.0,
                                 metrics,
@@ -1228,12 +1241,13 @@ impl Engine {
                                         &row.description,
                                         tw,
                                         metrics,
-                                        PX_BODY,
+                                        metrics.px(Px::Body),
                                         Weight::Medium,
                                     ),
-                                    size: card_font_size(PX_BODY),
+                                    size: card_font_size(metrics.px(Px::Body)),
                                     weight: Weight::Medium,
-                                    color: ink.with_alpha(garment_alpha),
+                                    color: metrics
+                                        .ink(InkKind::Body, ink.with_alpha(garment_alpha)),
                                     align: Align::Left,
                                     valign: VAlign::Middle,
                                     offset_x: 0.0,
@@ -1352,7 +1366,7 @@ impl Engine {
                         }),
                         dash: None,
                     });
-                    let label_w = metrics.advance(&label, PX_SUPPORT, Weight::Medium);
+                    let label_w = metrics.advance(&label, metrics.px(Px::Support), Weight::Medium);
                     let row_w = (chip_rect.w - 10.0)
                         .max(0.0)
                         .min((label_w.ceil() + 21.0).max(0.0));
@@ -1366,7 +1380,7 @@ impl Engine {
                             CLUE_ICON_SIZE,
                         ),
                         name: stage_glyph_icon(&chip.fact),
-                        alpha: content_alpha,
+                        alpha: content_alpha * metrics.ink_alpha(InkKind::Prefix),
                     });
                     let label_rect = Rect::new(
                         start_x + CLUE_ICON_SIZE + 4.0,
@@ -1377,10 +1391,16 @@ impl Engine {
                     let ink = fact_value_ink(chip.fact.updated_at, display_time);
                     elements.push(Element::Text(TextRun {
                         rect: label_rect,
-                        text: elide_card(&label, label_rect.w, metrics, PX_SUPPORT, Weight::Medium),
-                        size: card_font_size(PX_SUPPORT),
+                        text: elide_card(
+                            &label,
+                            label_rect.w,
+                            metrics,
+                            metrics.px(Px::Support),
+                            Weight::Medium,
+                        ),
+                        size: card_font_size(metrics.px(Px::Support)),
                         weight: Weight::Medium,
-                        color: ink.with_alpha(content_alpha),
+                        color: metrics.ink(InkKind::Prefix, ink.with_alpha(content_alpha)),
                         align: Align::Left,
                         valign: VAlign::Middle,
                         offset_x: 0.0,

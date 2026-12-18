@@ -272,6 +272,10 @@ impl Surface {
         unsafe { SetTextCharacterExtra(self.mask.dc, spacing) };
     }
 
+    pub fn letter_spacing(&self) -> i32 {
+        self.letter_spacing
+    }
+
     pub fn with_original<T>(&mut self, render: impl FnOnce(&mut Self) -> T) -> T {
         let previous = std::mem::replace(&mut self.italic, true);
         let result = render(self);

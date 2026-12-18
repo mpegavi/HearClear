@@ -174,10 +174,155 @@ pub(crate) enum Element {
     PopClip,
 }
 
+/// 上游样式里各类文字的基准字号类别。默认值就是上游 2.2.5.9 的像素字号；
+/// 设置界面里填了字号时由 `UpstreamLook` 覆盖，布局与绘制都从 `Metrics::px`
+/// 取同一个数，避免「字变大了、卡片格子没变」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Px {
+    Headline,
+    Heading,
+    Body,
+    Support,
+    Meta,
+    Age,
+    Caption,
+    Label,
+    Source,
+}
+
+impl Px {
+    pub(crate) const fn default_size(self) -> f32 {
+        match self {
+            Self::Headline => 20.0,
+            Self::Heading => 17.0,
+            Self::Body => 18.0,
+            Self::Support => 15.0,
+            Self::Meta => 15.0,
+            Self::Age => 15.0,
+            Self::Caption => 24.0,
+            Self::Label => 24.0,
+            Self::Source => 19.0,
+        }
+    }
+}
+
+/// 文字在设置页里属于哪一组：前缀（段名／分组标题／标签）或正文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InkKind {
+    Prefix,
+    Body,
+}
+
+/// 上游动态状态卡与上游警频卡共用的外观覆盖。全部字段按 1080p 设计像素
+/// 表达；未设置时保持上游原始外观（字号 20/17/18/15、24/19，颜色与透明度
+/// 也保持上游语义色）。设置页里的自定义颜色、不透明度、字号和字间距通过
+/// 它在不改变上游排版逻辑的前提下生效。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UpstreamLook {
+    pub headline: f32,
+    pub heading: f32,
+    pub body: f32,
+    pub support: f32,
+    pub meta: f32,
+    pub age: f32,
+    pub caption: f32,
+    pub label: f32,
+    pub source: f32,
+    pub prefix_color: Option<[u8; 3]>,
+    pub prefix_opacity: f32,
+    pub body_color: Option<[u8; 3]>,
+    pub body_opacity: f32,
+}
+
+impl Default for UpstreamLook {
+    fn default() -> Self {
+        Self {
+            headline: Px::Headline.default_size(),
+            heading: Px::Heading.default_size(),
+            body: Px::Body.default_size(),
+            support: Px::Support.default_size(),
+            meta: Px::Meta.default_size(),
+            age: Px::Age.default_size(),
+            caption: Px::Caption.default_size(),
+            label: Px::Label.default_size(),
+            source: Px::Source.default_size(),
+            prefix_color: None,
+            prefix_opacity: 1.0,
+            body_color: None,
+            body_opacity: 1.0,
+        }
+    }
+}
+
+impl UpstreamLook {
+    pub(crate) fn px(&self, kind: Px) -> f32 {
+        match kind {
+            Px::Headline => self.headline,
+            Px::Heading => self.heading,
+            Px::Body => self.body,
+            Px::Support => self.support,
+            Px::Meta => self.meta,
+            Px::Age => self.age,
+            Px::Caption => self.caption,
+            Px::Label => self.label,
+            Px::Source => self.source,
+        }
+    }
+
+    pub(crate) fn opacity(&self, kind: InkKind) -> f32 {
+        match kind {
+            InkKind::Prefix => self.prefix_opacity,
+            InkKind::Body => self.body_opacity,
+        }
+    }
+
+    pub(crate) fn hidden(&self) -> bool {
+        self.prefix_opacity <= 0.0 && self.body_opacity <= 0.0
+    }
+
+    /// 把设置页的覆盖应用到上游原本的语义色上：自定义颜色只替换 RGB，
+    /// 不透明度按组相乘；没自定义颜色时保留上游语义色（角色色、威胁红等）。
+    pub(crate) fn ink(&self, kind: InkKind, color: Color) -> Color {
+        let (rgb, opacity) = match kind {
+            InkKind::Prefix => (self.prefix_color, self.prefix_opacity),
+            InkKind::Body => (self.body_color, self.body_opacity),
+        };
+        let mut out = color;
+        if let Some([r, g, b]) = rgb {
+            out.r = f32::from(r) / 255.0;
+            out.g = f32::from(g) / 255.0;
+            out.b = f32::from(b) / 255.0;
+        }
+        out.a = (out.a * opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        out
+    }
+}
+
 /// 文本测量接口。Windows 实现包一层 `Surface::measure`。
 pub(crate) trait Metrics {
     fn advance(&self, text: &str, size: f32, weight: Weight) -> f32;
     fn line_height(&self, size: f32, weight: Weight) -> f32;
+
+    /// 当前外观覆盖。测试与默认调用返回 `None`，保持上游原始字号与颜色。
+    fn look(&self) -> Option<&UpstreamLook> {
+        None
+    }
+
+    /// 某类文字在本次渲染里用的设计像素字号。
+    fn px(&self, kind: Px) -> f32 {
+        self.look()
+            .map_or_else(|| kind.default_size(), |look| look.px(kind))
+    }
+
+    /// 某组文字当前的透明度系数（0–1）。
+    fn ink_alpha(&self, kind: InkKind) -> f32 {
+        self.look().map_or(1.0, |look| look.opacity(kind))
+    }
+
+    /// 应用设置页的颜色与不透明度覆盖。
+    fn ink(&self, kind: InkKind, color: Color) -> Color {
+        self.look().map_or(color, |look| look.ink(kind, color))
+    }
 
     /// 上游 `captionFont` 的字体回退：含中文用状态卡字体行高，
     /// 纯西文用 Roboto Condensed 行高。

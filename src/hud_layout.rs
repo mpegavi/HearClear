@@ -47,6 +47,21 @@ impl Module {
         };
         [prefix, body]
     }
+
+    /// 默认色随「警情与警频外观」区分：上游 Veyra 外观下保持上游的语义色
+    /// （警频角色标签默认近似警官蓝，正文近白；状态卡分组标题为灰白、正文白），
+    /// 不再套用原版的蓝前缀。设置页的色块、灰字提示和渲染端使用同一份默认。
+    pub const fn default_inks_for(self, upstream: bool) -> [[u8; 3]; 2] {
+        if upstream {
+            match self {
+                Self::PoliceRadio => [[145, 182, 223], [250, 250, 250]],
+                Self::PoliceStatus => [[196, 196, 196], [255, 255, 255]],
+                _ => self.default_inks(),
+            }
+        } else {
+            self.default_inks()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,6 +157,8 @@ impl HudPanel {
             (Some(size), _) => f64::from(size) * viewport_scale,
             (None, Some(target)) => {
                 let size = match module {
+                    Module::PoliceStatus if upstream_police => 18,
+                    Module::PoliceRadio if upstream_police => 24,
                     Module::PoliceStatus => 22,
                     Module::Lyrics => styles.lyrics_size.unwrap_or(27),
                     _ => 27,
@@ -150,6 +167,8 @@ impl HudPanel {
             }
             (None, None) => {
                 let size = match module {
+                    Module::PoliceStatus if upstream_police => 18,
+                    Module::PoliceRadio if upstream_police => 24,
                     Module::Lyrics => styles.lyrics_size.unwrap_or(settings.text_size),
                     Module::PoliceStatus => settings.text_size * 4 / 5,
                     _ => settings.text_size,
@@ -167,18 +186,23 @@ impl HudPanel {
         // 字号只有一个入口：外观页里给警情卡填的正文字号。`police_card_scale`
         // 只是旧配置的兼容手段——卡片没单独设过字号时，才用它缩放继承来的
         // 字号；一旦设过绝对字号，百分比就不再叠加，免得两处互相打架。
-        let font_size = if module == Module::PoliceStatus && block.text_size.is_none() {
-            (font_size * i32::from(styles.police_card_scale()) / 100)
-                .clamp(min_font, crate::settings::MAX_FONT_SIZE)
-        } else {
-            font_size
-        };
+        let font_size =
+            if module == Module::PoliceStatus && block.text_size.is_none() && !upstream_police {
+                (font_size * i32::from(styles.police_card_scale()) / 100)
+                    .clamp(min_font, crate::settings::MAX_FONT_SIZE)
+            } else {
+                font_size
+            };
         let prefix_size = block
             .paint
             .prefix_size
             .map_or_else(
                 || match module {
                     Module::Lyrics => font_size * 5 / 3,
+                    Module::PoliceStatus if upstream_police => {
+                        (f64::from(font_size) * 17.0 / 18.0).round() as i32
+                    }
+                    Module::PoliceRadio if upstream_police => font_size,
                     Module::PoliceStatus => font_size * 3 / 4,
                     _ => font_size * 4 / 5,
                 },
@@ -192,6 +216,12 @@ impl HudPanel {
             .secondary_text_size
             .map(|size| (f64::from(size) * viewport_scale).round() as i32)
             .unwrap_or_else(|| match module {
+                Module::PoliceStatus if upstream_police => {
+                    (f64::from(font_size) * 15.0 / 18.0).round() as i32
+                }
+                Module::PoliceRadio if upstream_police => {
+                    (f64::from(font_size) * 19.0 / 24.0).round() as i32
+                }
                 Module::PoliceStatus => font_size * 2 / 3,
                 Module::PoliceRadio => font_size * 3 / 4,
                 _ => font_size * 4 / 5,
@@ -204,7 +234,13 @@ impl HudPanel {
             block
                 .heading_text_size
                 .map(|size| (f64::from(size) * viewport_scale).round() as i32)
-                .unwrap_or(font_size + font_size / 7)
+                .unwrap_or_else(|| {
+                    if upstream_police {
+                        (f64::from(font_size) * 20.0 / 18.0).round() as i32
+                    } else {
+                        font_size + font_size / 7
+                    }
+                })
         } else {
             font_size
         }
@@ -890,6 +926,48 @@ mod tests {
         assert!((wrap - 0.55).abs() < 1e-9, "{wrap}");
         // 歌词和警频没有换行宽度，拖右边不改这个数。
         assert!((wrap_after_drag(Module::Lyrics, 396.0, 1.0, 1.0, -100.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn upstream_appearance_defaults_follow_upstream_pixel_sizes_and_inks() {
+        let mut settings = Settings::default();
+        settings.subtitle_styles.police_card_style = crate::settings::PoliceCardStyle::Upstream;
+        let status = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
+        assert_eq!(status.font_size, 18);
+        assert_eq!(status.prefix_size, 17);
+        assert_eq!(status.secondary_size, 15);
+        assert_eq!(status.heading_size, 20);
+        let radio = HudPanel::place(Module::PoliceRadio, [1920, 1080], &settings, None);
+        assert_eq!(radio.font_size, 24);
+        assert_eq!(radio.prefix_size, 24);
+        assert_eq!(radio.secondary_size, 19);
+        assert_eq!(
+            Module::PoliceStatus.default_inks_for(true),
+            [[196, 196, 196], [255, 255, 255]]
+        );
+        assert_eq!(
+            Module::PoliceRadio.default_inks_for(true),
+            [[145, 182, 223], [250, 250, 250]]
+        );
+        // 原版默认不与上游混淆。
+        assert_eq!(
+            Module::PoliceStatus.default_inks_for(false),
+            Module::PoliceStatus.default_inks()
+        );
+        // 显式字号照常覆盖，未填的小字按同一正文比例推导。
+        settings.subtitle_styles.blocks.police_status.text_size = Some(36);
+        let scaled = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
+        assert_eq!(scaled.font_size, 36);
+        assert_eq!(scaled.prefix_size, 34);
+        assert_eq!(scaled.secondary_size, 30);
+        assert_eq!(scaled.heading_size, 40);
+        // 上游警频的原文行按正文 × 19/24 四舍五入，与渲染端 UpstreamLook
+        // 算出来的字号完全一致（30 × 19/24 = 23.75 → 24）。
+        settings.subtitle_styles.blocks.police_radio.text_size = Some(30);
+        let radio_scaled = HudPanel::place(Module::PoliceRadio, [1920, 1080], &settings, None);
+        assert_eq!(radio_scaled.font_size, 30);
+        assert_eq!(radio_scaled.prefix_size, 30);
+        assert_eq!(radio_scaled.secondary_size, 24);
     }
 }
 

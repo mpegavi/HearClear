@@ -6,13 +6,6 @@ use super::model::{
 };
 use super::scene::Color;
 
-pub(crate) const PX_HEADLINE: f32 = 20.0;
-pub(crate) const PX_HEADING: f32 = 17.0;
-pub(crate) const PX_BODY: f32 = 18.0;
-pub(crate) const PX_SUPPORT: f32 = 15.0;
-pub(crate) const PX_META: f32 = 15.0;
-pub(crate) const PX_AGE: f32 = 15.0;
-pub(crate) const SMALL_META: f32 = 15.0;
 pub(crate) const STATUS_HORIZONTAL_PADDING: f32 = 14.0;
 pub(crate) const STATUS_MIN_WIDTH: f32 = 260.0;
 pub(crate) const NATIVE_MINIMAP_WIDTH: f32 = 300.0;

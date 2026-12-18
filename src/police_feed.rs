@@ -466,6 +466,68 @@ mod tests {
     }
 
     #[test]
+    fn two_concurrent_lanes_stay_distinct_across_interleaved_refreshes_and_promotion() {
+        // 主路与副路同时被报上来，之后每一窗只刷新各自那一句；两条都必须
+        // 留在屏幕上、保持音频顺序，且刷新不能延长停留期限或复制出新卡。
+        let mut feed = Feed::default();
+        let start = Instant::now();
+        let main = broadcast("main", 10.0);
+        let partner = broadcast("partner", 9.5);
+        observe(&mut feed, Some(partner.clone()), start);
+        observe(&mut feed, Some(main.clone()), start);
+        let deadlines: Vec<_> = feed.iter().map(|entry| entry.show_until).collect();
+        assert_eq!(
+            feed.iter()
+                .map(|entry| entry.broadcast.caption.audio_id.as_str())
+                .collect::<Vec<_>>(),
+            ["main", "partner"]
+        );
+
+        // 交错刷新主/副两路，顺序与期限都不变。
+        observe(
+            &mut feed,
+            Some(main.clone()),
+            start + Duration::from_millis(400),
+        );
+        observe(
+            &mut feed,
+            Some(partner.clone()),
+            start + Duration::from_millis(750),
+        );
+        observe(
+            &mut feed,
+            Some(main.clone()),
+            start + Duration::from_millis(1_100),
+        );
+        assert_eq!(
+            feed.iter()
+                .map(|entry| entry.broadcast.caption.audio_id.as_str())
+                .collect::<Vec<_>>(),
+            ["main", "partner"]
+        );
+        assert_eq!(
+            feed.iter()
+                .map(|entry| entry.show_until)
+                .collect::<Vec<_>>(),
+            deadlines
+        );
+
+        // 副路晋升为主路时会用同一 audio_id 再报一次：仍只保留一行。
+        observe(
+            &mut feed,
+            Some(partner),
+            start + Duration::from_millis(1_500),
+        );
+        assert_eq!(feed.len(), 2);
+        assert_eq!(
+            feed.iter()
+                .map(|entry| entry.broadcast.caption.audio_id.as_str())
+                .collect::<Vec<_>>(),
+            ["main", "partner"]
+        );
+    }
+
+    #[test]
     fn a_split_message_gives_each_page_an_equal_share() {
         // Ten seconds of reading split over four pages is 2.5 s each, not a
         // fixed interval that would rush the later pages.

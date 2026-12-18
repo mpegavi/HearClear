@@ -4,12 +4,12 @@
 
 use super::engine::{reveal_height, reveal_width};
 use super::model::UpstreamStatus;
-use super::scene::{Align, Color, Element, Metrics, Rect, Stroke, TextRun, VAlign, Weight};
+use super::scene::{
+    Align, Color, Element, InkKind, Metrics, Px, Rect, Stroke, TextRun, VAlign, Weight,
+};
 
 /// 上游 `PoliceCaptionStack` 的物理行数上限（`visibleCaptionInputs.slice(0, 3)`）。
 pub(crate) const MAX_PLATES: usize = crate::settings::MAX_UPSTREAM_CAPTION_LINES;
-const PX_CAPTION: f32 = 24.0;
-const PX_SOURCE: f32 = 19.0;
 const SIDE_ENTER_MS: f64 = 360.0;
 const SIDE_EXIT_MS: f64 = 300.0;
 const BODY_OUT_MS: f64 = 60.0;
@@ -562,9 +562,9 @@ fn speaker_width(label: &str, metrics: &dyn Metrics) -> f32 {
     if label.is_empty() {
         0.0
     } else {
-        (metrics.advance(&format!("{label}:"), PX_CAPTION, Weight::Medium)
-            * radio_text_scale(PX_CAPTION))
-        .ceil()
+        let size = metrics.px(Px::Label);
+        (metrics.advance(&format!("{label}:"), size, Weight::Medium) * radio_text_scale(size))
+            .ceil()
             + RADIO_ICON_SIZE
             + SPEAKER_GAP
     }
@@ -688,15 +688,19 @@ impl Plate {
 
     fn body_height(&self, metrics: &dyn Metrics) -> f32 {
         let primary_text = single_line(&self.presented.text);
-        let mut height = (metrics.line_height_for(&primary_text, PX_CAPTION, Weight::Medium)
-            * radio_text_scale(PX_CAPTION))
+        let primary_size = metrics.px(Px::Caption);
+        let mut height = (metrics.line_height_for(&primary_text, primary_size, Weight::Medium)
+            * radio_text_scale(primary_size))
         .ceil();
         if self.source_visible() {
             let source_text = single_line(&self.presented.source_text);
-            let source =
-                (metrics.source_line_height(&source_text, PX_SOURCE, source_weight(&source_text))
-                    * radio_text_scale(PX_SOURCE))
-                .ceil();
+            let source_size = metrics.px(Px::Source);
+            let source = (metrics.source_line_height(
+                &source_text,
+                source_size,
+                source_weight(&source_text),
+            ) * radio_text_scale(source_size))
+            .ceil();
             height += SOURCE_GAP + source;
         }
         height
@@ -712,12 +716,14 @@ impl Plate {
         } else {
             speaker_width(value.label, metrics)
         };
-        let primary = metrics.advance(&single_line(&value.text), PX_CAPTION, Weight::Medium)
-            * radio_text_scale(PX_CAPTION);
+        let primary_size = metrics.px(Px::Caption);
+        let primary = metrics.advance(&single_line(&value.text), primary_size, Weight::Medium)
+            * radio_text_scale(primary_size);
         let source = if value.show_english && !value.source_text.is_empty() {
             let source_text = single_line(&value.source_text);
-            metrics.advance(&source_text, PX_SOURCE, source_weight(&source_text))
-                * radio_text_scale(PX_SOURCE)
+            let source_size = metrics.px(Px::Source);
+            metrics.advance(&source_text, source_size, source_weight(&source_text))
+                * radio_text_scale(source_size)
         } else {
             0.0
         };
@@ -1305,18 +1311,20 @@ impl CaptionEngine {
                 let row_x = plate_x + HORIZONTAL_PADDING;
                 let row_width = (layout_width - 2.0 * HORIZONTAL_PADDING).max(0.0);
                 let primary_text = single_line(&presented.text);
-                let primary_scale = radio_text_scale(PX_CAPTION);
+                let primary_size = metrics.px(Px::Caption);
+                let primary_scale = radio_text_scale(primary_size);
                 let primary_line_h =
-                    (metrics.line_height_for(&primary_text, PX_CAPTION, Weight::Medium)
+                    (metrics.line_height_for(&primary_text, primary_size, Weight::Medium)
                         * primary_scale)
                         .ceil()
                         .max(1.0);
                 let source_visible = presented.show_english && !presented.source_text.is_empty();
                 let source_text = single_line(&presented.source_text);
-                let source_scale = radio_text_scale(PX_SOURCE);
+                let source_size = metrics.px(Px::Source);
+                let source_scale = radio_text_scale(source_size);
                 let source_weight = source_weight(&source_text);
                 let source_line_h = if source_visible {
-                    (metrics.source_line_height(&source_text, PX_SOURCE, source_weight)
+                    (metrics.source_line_height(&source_text, source_size, source_weight)
                         * source_scale)
                         .ceil()
                         .max(1.0)
@@ -1354,15 +1362,16 @@ impl CaptionEngine {
                             RADIO_ICON_SIZE,
                         ),
                         name: speaker_icon(presented.role),
-                        alpha: icon_alpha,
+                        alpha: icon_alpha * metrics.ink_alpha(InkKind::Prefix),
                     });
                     let label_text = format!("{}:", presented.label);
-                    let label_scale = radio_text_scale(PX_CAPTION);
-                    let label_w = (metrics.advance(&label_text, PX_CAPTION, Weight::Medium)
+                    let label_size = metrics.px(Px::Label);
+                    let label_scale = radio_text_scale(label_size);
+                    let label_w = (metrics.advance(&label_text, label_size, Weight::Medium)
                         * label_scale)
                         .ceil();
                     let label_h =
-                        (metrics.line_height_for(&label_text, PX_CAPTION, Weight::Medium)
+                        (metrics.line_height_for(&label_text, label_size, Weight::Medium)
                             * label_scale)
                             .ceil()
                             .max(1.0);
@@ -1377,13 +1386,14 @@ impl CaptionEngine {
                         label_w.max(1.0),
                         label_h,
                     );
-                    let tone = slot.tone.value.with_alpha(badge_level);
+                    let tone =
+                        metrics.ink(InkKind::Prefix, slot.tone.value.with_alpha(badge_level));
                     shadowed_text(
                         &mut elements,
                         TextRun {
                             rect: label_rect,
                             text: label_text,
-                            size: PX_CAPTION * label_scale,
+                            size: label_size * label_scale,
                             weight: Weight::Medium,
                             color: tone,
                             align: Align::Left,
@@ -1408,7 +1418,7 @@ impl CaptionEngine {
                         TickerInput {
                             text: &presented.text,
                             width: body_width,
-                            size: PX_CAPTION,
+                            size: primary_size,
                             weight: Weight::Medium,
                             visible: true,
                             running: active && slot.switch_phase != Phase::Out,
@@ -1426,9 +1436,12 @@ impl CaptionEngine {
                         TextRun {
                             rect,
                             text: draw.text,
-                            size: PX_CAPTION * primary_scale,
+                            size: primary_size * primary_scale,
                             weight: Weight::Medium,
-                            color: primary_ink(&presented.text).with_alpha(body_alpha),
+                            color: metrics.ink(
+                                InkKind::Body,
+                                primary_ink(&presented.text).with_alpha(body_alpha),
+                            ),
                             align: Align::Left,
                             valign: VAlign::Middle,
                             offset_x: draw.x_offset,
@@ -1443,7 +1456,7 @@ impl CaptionEngine {
                         TickerInput {
                             text: &presented.source_text,
                             width: body_width,
-                            size: PX_SOURCE,
+                            size: source_size,
                             weight: source_weight,
                             visible: true,
                             running: active && slot.switch_phase != Phase::Out,
@@ -1461,9 +1474,12 @@ impl CaptionEngine {
                         TextRun {
                             rect,
                             text: draw.text,
-                            size: PX_SOURCE * source_scale,
+                            size: source_size * source_scale,
                             weight: source_weight,
-                            color: source_ink(&source_text).with_alpha(body_alpha),
+                            color: metrics.ink(
+                                InkKind::Body,
+                                source_ink(&source_text).with_alpha(body_alpha),
+                            ),
                             align: Align::Left,
                             valign: VAlign::Middle,
                             offset_x: draw.x_offset,
@@ -2766,5 +2782,78 @@ mod tests {
         // 上游 `captionFont` 的正则只含 Hangul + Han，假名不算 CJK 行高。
         assert!(!has_cjk("カタカナ"));
         assert!(!is_chinese_caption("カタカナ"));
+    }
+    use crate::police_status::upstream::UpstreamLook;
+
+    struct LookMetrics(UpstreamLook);
+
+    impl Metrics for LookMetrics {
+        fn advance(&self, text: &str, size: f32, weight: Weight) -> f32 {
+            FakeMetrics.advance(text, size, weight)
+        }
+
+        fn line_height(&self, size: f32, weight: Weight) -> f32 {
+            FakeMetrics.line_height(size, weight)
+        }
+
+        fn look(&self) -> Option<&UpstreamLook> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn appearance_settings_override_caption_sizes_and_inks() {
+        let mut engine = CaptionEngine::default();
+        let mut entry = item("a", "各单位注意，最后位置在旧码头。", "officer");
+        entry.source_text = "All units, last seen at the old pier.".to_owned();
+        entry.show_english = true;
+        let look = UpstreamLook {
+            caption: 30.0,
+            label: 16.0,
+            source: 12.0,
+            prefix_color: Some([255, 0, 0]),
+            prefix_opacity: 0.5,
+            body_color: Some([0, 255, 0]),
+            body_opacity: 0.25,
+            ..UpstreamLook::default()
+        };
+        let metrics = LookMetrics(look);
+        let frame = engine.update(0.0, &[entry], true, 1920.0, false, &metrics);
+        let label = main_run(&frame, "警员:");
+        assert!(
+            (label.size - 16.0 * (1.0 - 1.5 / 16.0)).abs() < 0.01,
+            "{}",
+            label.size
+        );
+        assert_eq!(
+            [label.color.r, label.color.g, label.color.b],
+            [1.0, 0.0, 0.0]
+        );
+        assert!((label.color.a - 0.5).abs() < 1e-3, "{}", label.color.a);
+
+        let body = main_run(&frame, "各单位注意，最后位置在旧码头。");
+        assert!(
+            (body.size - 30.0 * (1.0 - 1.5 / 30.0)).abs() < 0.01,
+            "{}",
+            body.size
+        );
+        assert_eq!([body.color.r, body.color.g, body.color.b], [0.0, 1.0, 0.0]);
+        assert!((body.color.a - 0.25).abs() < 1e-3, "{}", body.color.a);
+
+        let source = main_run(&frame, "All units, last seen at the old pier.");
+        assert!(
+            (source.size - 12.0 * (1.0 - 1.5 / 12.0)).abs() < 0.01,
+            "{}",
+            source.size
+        );
+        assert_eq!(
+            [source.color.r, source.color.g, source.color.b],
+            [0.0, 1.0, 0.0]
+        );
+        assert!(
+            source.color.a <= 0.25 + 1e-3 && source.color.a > 0.0,
+            "{}",
+            source.color.a
+        );
     }
 }

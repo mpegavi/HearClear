@@ -329,8 +329,8 @@ pub struct BlockStyle {
     pub text_size: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary_text_size: Option<i32>,
-    /// 警情卡标题的字号。留空时标题按正文字号自动排版（正文 × 8/7），
-    /// 填了就以填的为准，卡片上每一处文字于是都各有各的入口。
+    /// 警情卡标题的字号。留空时标题按正文字号自动排版（原版外观正文 × 8/7，
+    /// 上游外观正文 × 20/18），填了就以填的为准，卡片上每一处文字于是都各有各的入口。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading_text_size: Option<i32>,
     #[serde(skip_serializing_if = "is_zero")]

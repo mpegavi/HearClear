@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::derived::*;
 use super::model::{is_visible_support_unit, Deployment, Location, Mobility, UpstreamStatus};
-use super::scene::{Align, Color, Element, Metrics, Rect, Stroke, TextRun, VAlign, Weight};
+use super::scene::{
+    Align, Color, Element, InkKind, Metrics, Px, Rect, Stroke, TextRun, VAlign, Weight,
+};
 
 const SIDE_ENTER_MS: f64 = 360.0;
 const SIDE_EXIT_MS: f64 = 300.0;
@@ -1269,7 +1271,7 @@ impl Engine {
         let banner_content = self.major_content.clone();
 
         // ---------- 计测 ----------
-        let meta_h = content::raw_line_height(metrics, PX_META, Weight::Medium);
+        let meta_h = content::raw_line_height(metrics, metrics.px(Px::Meta), Weight::Medium);
 
         let deployment_items = self.deployment_items(Some(status), display_time);
         let identity_header = identity_in_header(status, display_time);
@@ -1305,16 +1307,17 @@ impl Engine {
             let age_width = if primary_at >= 0.0 {
                 metrics.advance(
                     &format_age(primary_at, display_time),
-                    PX_AGE,
+                    metrics.px(Px::Age),
                     Weight::Medium,
                 )
             } else {
                 0.0
             };
-            let badge_width = metrics.advance(badge_text, PX_AGE, Weight::DemiBold) + 12.0;
+            let badge_width =
+                metrics.advance(badge_text, metrics.px(Px::Age), Weight::DemiBold) + 12.0;
             values.push(
-                metrics.advance(&header_title, PX_HEADLINE, Weight::DemiBold)
-                    * card_text_scale(PX_HEADLINE)
+                metrics.advance(&header_title, metrics.px(Px::Headline), Weight::DemiBold)
+                    * card_text_scale(metrics.px(Px::Headline))
                     + 16.0
                     + 2.0 * badge_width.max(age_width),
             );
@@ -1323,31 +1326,42 @@ impl Engine {
             values.push(
                 CLUE_ICON_SIZE
                     + CLUE_GAP
-                    + metrics.advance("载具", PX_META, Weight::Medium)
+                    + metrics.advance("载具", metrics.px(Px::Meta), Weight::Medium)
                     + CLUE_GAP
-                    + metrics.advance(&mobility_text(mobility), PX_BODY, Weight::Medium)
-                        * card_text_scale(PX_BODY),
+                    + metrics.advance(
+                        &mobility_text(mobility),
+                        metrics.px(Px::Body),
+                        Weight::Medium,
+                    ) * card_text_scale(metrics.px(Px::Body)),
             );
         }
         if let Some(location) = &location {
             values.push(
                 CLUE_ICON_SIZE
                     + CLUE_GAP
-                    + metrics.advance("已知位置", PX_META, Weight::Medium)
+                    + metrics.advance("已知位置", metrics.px(Px::Meta), Weight::Medium)
                     + CLUE_GAP
-                    + metrics.advance(&location.place, PX_BODY, Weight::Medium)
-                        * card_text_scale(PX_BODY),
+                    + metrics.advance(&location.place, metrics.px(Px::Body), Weight::Medium)
+                        * card_text_scale(metrics.px(Px::Body)),
             );
         }
         if !columns.is_empty() || threat.is_some() {
             values.push(
                 CLUE_ICON_SIZE
                     + CLUE_GAP
-                    + metrics.advance(&appearance_heading, PX_HEADING, Weight::DemiBold)
+                    + metrics.advance(
+                        &appearance_heading,
+                        metrics.px(Px::Heading),
+                        Weight::DemiBold,
+                    )
                     + 8.0
                     + threat
                         .map(|threat| {
-                            metrics.advance(&threat_label(threat), PX_META, Weight::Medium) + 8.0
+                            metrics.advance(
+                                &threat_label(threat),
+                                metrics.px(Px::Meta),
+                                Weight::Medium,
+                            ) + 8.0
                         })
                         .unwrap_or(0.0),
             );
@@ -1357,23 +1371,27 @@ impl Engine {
                     .map(|column| {
                         let title = metrics.advance(
                             &appearance_subject_label(&column.person),
-                            PX_HEADING,
+                            metrics.px(Px::Heading),
                             Weight::DemiBold,
                         );
                         let text = CLUE_ICON_SIZE
                             + CLUE_GAP
                             + metrics.advance(
                                 &appearance_text(&column.person),
-                                PX_BODY,
+                                metrics.px(Px::Body),
                                 Weight::Medium,
-                            ) * card_text_scale(PX_BODY);
+                            ) * card_text_scale(metrics.px(Px::Body));
                         let rows = column
                             .rows
                             .iter()
                             .map(|row| {
                                 CLUE_ICON_SIZE
                                     + CLUE_GAP
-                                    + metrics.advance(&row.description, PX_BODY, Weight::Medium)
+                                    + metrics.advance(
+                                        &row.description,
+                                        metrics.px(Px::Body),
+                                        Weight::Medium,
+                                    )
                             })
                             .fold(0.0, f32::max);
                         title.max(text).max(rows)
@@ -1559,7 +1577,8 @@ impl Engine {
                     let row_y = banner.y + (banner.h - row_h) * 0.5;
                     let tone = stage_tone(content);
                     let label = stage_label(content);
-                    let label_adv = metrics.advance(&label, PX_SUPPORT, Weight::Medium);
+                    let label_adv =
+                        metrics.advance(&label, metrics.px(Px::Support), Weight::Medium);
                     let chip_w = (label_adv.ceil() + 31.0).min(row_w);
                     let chip_rect = Rect::new(
                         row_x,
@@ -1586,7 +1605,7 @@ impl Engine {
                             CLUE_ICON_SIZE,
                         ),
                         name: notice_glyph_name(content),
-                        alpha: 1.0,
+                        alpha: metrics.ink_alpha(InkKind::Prefix),
                     });
                     let label_rect = Rect::new(
                         inner_x + CLUE_ICON_SIZE + 4.0,
@@ -1596,10 +1615,16 @@ impl Engine {
                     );
                     elements.push(Element::Text(TextRun {
                         rect: label_rect,
-                        text: elide(&label, label_rect.w, metrics, PX_SUPPORT, Weight::Medium),
-                        size: content::card_font_size(PX_SUPPORT),
+                        text: elide(
+                            &label,
+                            label_rect.w,
+                            metrics,
+                            metrics.px(Px::Support),
+                            Weight::Medium,
+                        ),
+                        size: content::card_font_size(metrics.px(Px::Support)),
                         weight: Weight::Medium,
-                        color: C_WANTED_WHITE,
+                        color: metrics.ink(InkKind::Prefix, C_WANTED_WHITE),
                         align: Align::Left,
                         valign: VAlign::Middle,
                         offset_x: 0.0,
@@ -1610,7 +1635,7 @@ impl Engine {
                     } else {
                         "支援"
                     };
-                    let tag_w = metrics.advance(tag, PX_META, Weight::Medium);
+                    let tag_w = metrics.advance(tag, metrics.px(Px::Meta), Weight::Medium);
                     elements.push(Element::Text(TextRun {
                         rect: Rect::new(
                             row_x + row_w - tag_w,
@@ -1619,9 +1644,9 @@ impl Engine {
                             meta_h,
                         ),
                         text: tag.to_owned(),
-                        size: content::card_font_size(PX_META),
+                        size: content::card_font_size(metrics.px(Px::Meta)),
                         weight: Weight::Medium,
-                        color: C_INK_SECONDARY,
+                        color: metrics.ink(InkKind::Prefix, C_INK_SECONDARY),
                         align: Align::Right,
                         valign: VAlign::Middle,
                         offset_x: 0.0,
@@ -1985,7 +2010,8 @@ mod tests {
             kind: "deployment".to_owned(),
         });
         let first = engine.update(input(0.0, 5.0, true), Some(&status), &[], &FakeMetrics);
-        let body_size = PX_BODY * (1.0 - 0.75 / PX_BODY);
+        let body_base = Px::Body.default_size();
+        let body_size = body_base * (1.0 - 0.75 / body_base);
         let page_text = |frame: &Frame| -> Option<String> {
             frame.elements.iter().find_map(|element| match element {
                 Element::Text(run) if (run.size - body_size).abs() < 0.01 && run.clip.is_some() => {
@@ -2128,5 +2154,89 @@ mod tests {
         let _ = engine.update(input(0.5, 5.0, true), None, &[], &FakeMetrics);
         assert!(engine.hold_until.is_empty());
         assert_eq!(engine.geometry_hold_until, 0.0);
+    }
+    use crate::police_status::upstream::{preview_status, UpstreamLook};
+
+    struct LookMetrics(UpstreamLook);
+
+    impl Metrics for LookMetrics {
+        fn advance(&self, text: &str, size: f32, weight: Weight) -> f32 {
+            FakeMetrics.advance(text, size, weight)
+        }
+
+        fn line_height(&self, size: f32, weight: Weight) -> f32 {
+            FakeMetrics.line_height(size, weight)
+        }
+
+        fn look(&self) -> Option<&UpstreamLook> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn appearance_settings_override_upstream_status_sizes_and_inks() {
+        let mut engine = Engine::default();
+        let status = preview_status();
+        let look = UpstreamLook {
+            headline: 40.0,
+            heading: 24.0,
+            body: 30.0,
+            support: 20.0,
+            meta: 20.0,
+            age: 20.0,
+            prefix_color: Some([255, 0, 0]),
+            prefix_opacity: 0.5,
+            body_color: Some([0, 255, 0]),
+            body_opacity: 0.25,
+            ..UpstreamLook::default()
+        };
+        let metrics = LookMetrics(look);
+        let frame = engine.update(input(1.0, 5.0, true), Some(&status), &[], &metrics);
+        let runs: Vec<&TextRun> = frame
+            .elements
+            .iter()
+            .filter_map(|element| match element {
+                Element::Text(run) => Some(run),
+                _ => None,
+            })
+            .collect();
+        let title = runs
+            .iter()
+            .find(|run| run.size > 30.0 && run.text.contains("追"))
+            .expect("header title");
+        // PX_HEADLINE=20 的 card_text_scale 是 1-0.75/20；换成 40 后由 40 派生。
+        assert!((title.size - (40.0 - 0.75)).abs() < 0.01, "{}", title.size);
+        assert_eq!(
+            [title.color.r, title.color.g, title.color.b],
+            [1.0, 0.0, 0.0]
+        );
+        // 入场/静息透明度之外再乘前缀 50%。
+        assert!(
+            title.color.a <= 0.5 + 1e-3 && title.color.a >= 0.4,
+            "{}",
+            title.color.a
+        );
+
+        let body = runs
+            .iter()
+            .find(|run| run.size > 25.0 && run.size < 30.0)
+            .expect("body run sized from text_size");
+        assert!((body.size - (30.0 - 0.75)).abs() < 0.01, "{}", body.size);
+        assert_eq!([body.color.r, body.color.g, body.color.b], [0.0, 1.0, 0.0]);
+        assert!(
+            body.color.a <= 0.25 + 1e-3 && body.color.a >= 0.2,
+            "{}",
+            body.color.a
+        );
+
+        let label = runs
+            .iter()
+            .find(|run| run.text.contains("载具") || run.text.contains("已知位置"))
+            .expect("meta label");
+        assert!((label.size - (20.0 - 0.75)).abs() < 0.01, "{}", label.size);
+        assert_eq!(
+            [label.color.r, label.color.g, label.color.b],
+            [1.0, 0.0, 0.0]
+        );
     }
 }

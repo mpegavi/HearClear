@@ -1137,6 +1137,8 @@ pub(super) struct AppearancePage {
     heading: HWND,
     /// 「放不下时自动缩字」——作用于全部五个区域。
     fit: HWND,
+    /// 当前是否上游 Veyra 外观；上游外观的默认色与默认字号按上游取值。
+    upstream: Cell<bool>,
 }
 
 impl AppearancePage {
@@ -1165,7 +1167,7 @@ impl AppearancePage {
         const SWATCH: [i32; 2] = [24, 24];
         // 表头只在页顶出现一次，两节共用：省掉重复两遍的「颜色 / 不透明度 / 字号」。
         form.label([34, 54, 68, 20], "区域")?;
-        form.label([106, 54, 192, 20], "段名／分组标题")?;
+        form.label([106, 54, 192, 20], "段名／标题／标签")?;
         form.label([298, 54, 184, 20], "正文")?;
         for (x, title) in [
             (126, "颜色"),
@@ -1205,7 +1207,7 @@ impl AppearancePage {
             hint_appearance_row(row);
         }
         form.group([20, 208, 521, 18], "警频与警情卡")?;
-        // 警频播报：段名/正文六格 + 时间列小字一号。
+        // 警频播报：段名/正文六格 + 小字字号一号。
         let mut secondary = [0; 2];
         for (offset, area) in [3usize, 4].into_iter().enumerate() {
             let y = 228 + offset as i32 * 54;
@@ -1239,7 +1241,7 @@ impl AppearancePage {
                     130,
                     settings_layout::LABEL_HEIGHT,
                 ],
-                ["时间列小字字号", "计时小字字号"][offset],
+                ["警频小字字号", "警情小字字号"][offset],
             )?;
             secondary[offset] = form.edit([246, under, 44, 24], "")?;
             set_cue(secondary[offset], "px");
@@ -1266,9 +1268,9 @@ impl AppearancePage {
         // 说明放在最下面，三行，整行宽；比底部状态行高 12 px。
         form.hint(
             [34, 392, 493, 52],
-            "「段名」＝说话人／标题；「正文」＝滚动字幕主体；「小字」＝时间列、年龄、标签与页码。\r\n\
-「标题」只给警情卡顶部，留空＝正文 × 8/7。点色块或输入 #RRGGBB；字号按 1080p 像素。\r\n\
-灰字＝不填时的默认值；清空＝跟默认走，未填的数字不会写成固定值。",
+            "「段名」＝标题／标签与图标；「正文」＝字幕／数值／描述。点色块或输入 #RRGGBB；字号 1080p。\r\n\
+上游默认：警情卡 标题20 段名17 正文18 小字15；警频 24/24/19。标题空＝正文×20/18（原版×8/7）。\r\n\
+小字在警情管标签与徽标、警频管原文行；灰字＝默认值，清空＝跟默认走。",
         )?;
 
         let mut page = Self {
@@ -1278,6 +1280,7 @@ impl AppearancePage {
             secondary,
             heading,
             fit,
+            upstream: Cell::new(false),
         };
         let layout = settings
             .use_custom_layout
@@ -1291,10 +1294,12 @@ impl AppearancePage {
     /// 灰字提示。留空才代表「跟默认走」，所以改过别的区域再切回这一页，用户
     /// 敲进去的数字不会被派生值改写。
     pub fn fill(&mut self, settings: &Settings, layout: Option<&HudLayout>) {
+        let upstream = settings.subtitle_styles.police_card_style == PoliceCardStyle::Upstream;
+        self.upstream.set(upstream);
         for (i, area) in Module::ALL.into_iter().enumerate() {
             let block = settings.subtitle_styles.blocks.get(area);
             let panel = HudPanel::place(area, [1920, 1080], settings, layout);
-            let [[pr, pg, pb], [br, bg, bb]] = area.default_inks();
+            let [[pr, pg, pb], [br, bg, bb]] = area.default_inks_for(upstream);
             let values = [
                 block.paint.prefix.color.map(format_color),
                 Some(block.paint.prefix.opacity.to_string()),
@@ -1433,7 +1438,7 @@ impl AppearancePage {
         let area = index / 2;
         let side = index % 2;
         let row = &self.rows[area];
-        let [prefix, body] = Module::ALL[area].default_inks();
+        let [prefix, body] = Module::ALL[area].default_inks_for(self.upstream.get());
         let default = if side == 0 { prefix } else { body };
         let (base, valid) = match parse_color(&entered(row[side * 3])) {
             Ok(Some(color)) => (color, true),
@@ -1452,7 +1457,7 @@ impl AppearancePage {
     pub fn choose_color(&self, owner: HWND, id: usize) {
         let index = id - FIRST_COLOR_PICKER;
         let control = self.rows[index / 2][(index % 2) * 3];
-        let [prefix, body] = Module::ALL[index / 2].default_inks();
+        let [prefix, body] = Module::ALL[index / 2].default_inks_for(self.upstream.get());
         let default: [u8; 3] = if index % 2 == 0 { prefix } else { body };
         let [r, g, b] = parse_color(&entered(control))
             .ok()
