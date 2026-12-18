@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::Seek;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::UNIX_EPOCH;
 
 use crate::stream_extract::{
@@ -37,6 +38,7 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    #[cfg(test)]
     pub fn of(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
         let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
@@ -55,6 +57,7 @@ pub struct StreamIndex {
 }
 
 impl StreamIndex {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -63,6 +66,7 @@ impl StreamIndex {
     ///
     /// Each line gets a fresh `Extractor`: the frame clock starts at zero for
     /// every reference, which is exactly what the votes compare against.
+    #[cfg(test)]
     pub fn add(&mut self, track: i64, samples: &[f32]) {
         let mut extractor = Extractor::new();
         let mut prints: Vec<Fingerprint> = Vec::new();
@@ -96,6 +100,7 @@ impl StreamIndex {
         self.rows.len()
     }
 
+    #[cfg(test)]
     pub fn save(&self, path: &Path, stamp: Stamp) -> std::io::Result<()> {
         let temporary = path.with_extension("bin.tmp");
         {
@@ -894,6 +899,7 @@ pub struct UpstreamWriter {
     tracks: Vec<(String, u64)>,
     ids: HashSet<String>,
     frames: u32,
+    records: u64,
     failure: Option<String>,
 }
 
@@ -916,8 +922,13 @@ impl UpstreamWriter {
             tracks: Vec::new(),
             ids: HashSet::new(),
             frames: 0,
+            records: 0,
             failure: None,
         })
+    }
+
+    pub fn has_records(&self) -> bool {
+        self.records > 0
     }
 
     pub fn add(&mut self, id: &str, samples: &[f32]) {
@@ -960,6 +971,7 @@ impl UpstreamWriter {
                 self.failure = Some(error.to_string());
                 return;
             }
+            self.records += 1;
         }
     }
 

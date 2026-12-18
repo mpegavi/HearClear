@@ -857,11 +857,10 @@ impl Library {
                 }
             },
         };
-        // 会话索引：优先读上游 `GSSTRM03`（`build_stream_police.py` 预生成
-        // 的索引，轨道 ID 通过字符串映射回本库行号，`.bindings.json` 校验
-        // resource_id/audio_revision）；也兼容本地旧格式（HCSIDX03/02，戳
-        // 挂在 library.sqlite 上）。换包即失效，不会拿旧坐标投票。
-        let stream_stamp = crate::stream_index::Stamp::of(&database_path);
+        // 会话索引：只读上游 `GSSTRM03`/`GSSTRM02`（`build_stream_police.py`
+        // 预生成的索引，轨道 ID 通过字符串映射回本库行号，`.bindings.json`
+        // 校验 resource_id/audio_revision）。上游资源包没带索引或索引不是
+        // 上游格式/绑定不匹配时，这条加速通道保持关闭；本地旧格式不加载。
         let stream_path = root.join("stream-index.bin");
         let stream = if crate::stream_index::is_upstream(&stream_path) {
             let stream_resource = metadata(&database, "resource_id")?;
@@ -891,13 +890,9 @@ impl Library {
                 aliases: &stream_aliases,
                 expected_tracks: tracks.len(),
             };
-            crate::stream_index::References::open_any(
-                &stream_path,
-                stream_stamp,
-                Some(&stream_context),
-            )
+            crate::stream_index::References::open_any(&stream_path, None, Some(&stream_context))
         } else {
-            crate::stream_index::References::open_any(&stream_path, stream_stamp, None)
+            None
         };
         Ok(Self {
             database,
