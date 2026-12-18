@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 license = "GPL-3.0-only"
 description = "Windows subtitle HUD for GTA VI through DelusionFix / LARP"
-repository = "https://github.com/mpegavi/HearClear-Mod"
+repository = "https://github.com/mpegavi/HearClear"
 
 [lib]
 name = "hearclear"

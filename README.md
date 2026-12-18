@@ -1,6 +1,8 @@
 # HearClear
 
-HearClear 是面向 **GTA VI**（DelusionFix／LARP）的 Windows 实时字幕 Mod。它在游戏运行时监听本机音频，把正在播放的电台、歌词、NPC 对白和警用频道通话识别成字幕，直接叠加在游戏画面上；警用频道还会同时整理出一张实时更新的警情卡。
+HearClear 是面向 **GTA VI** 的 Windows 实时字幕 Mod。它会随游戏一起启动，监听本机音频，把正在播放的电台、歌词、NPC 对白和警用频道通话识别成字幕，直接叠加在游戏画面上；警用频道还会同时整理出一张实时更新的警情卡。
+
+它不绑定某一个启动器：只要你的 GTA VI 环境里有一个会加载 `mods` 文件夹的 Mod 加载器（例如 DelusionFix／LARP 自带的 `mods` 加载器，或其他兼容的加载器）就能使用。
 
 所有识别都在本机完成，音频不会上传。字幕库装好以后，断网也能正常使用。
 
@@ -66,16 +68,21 @@ HearClear 是面向 **GTA VI**（DelusionFix／LARP）的 Windows 实时字幕 M
 
 ## 安装要点
 
-1. 确认系统是 64 位 Windows 11（内部版本 20348 或更高），游戏已经装好 DelusionFix／LARP，并且用**窗口化**或**无边框窗口**模式运行。
+1. 确认系统是 64 位 Windows 11（内部版本 20348 或更高），游戏通过一个支持 `mods` 文件夹的加载器启动（DelusionFix／LARP 或其他兼容加载器），并且用**窗口化**或**无边框窗口**模式运行。
 2. 打开 [Releases](https://github.com/mpegavi/hearclear-updates/releases/latest)，下载最新的 `HearClear-vX.Y.Z-windows-x64.zip` 并解压。
-3. **先退出游戏**，把解压出来的 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 文件夹一起放进 DelusionFix 的 `DF\mods` 目录。
+3. **先退出游戏**，把解压出来的 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 文件夹一起放进加载器会读取的 `mods` 目录。常见位置：
+   - DelusionFix／LARP：`Larp\mods\` 或 `Larp\bin\mods\`（也可以放到 `%LOCALAPPDATA%\larp\mods\`）
+   - 使用 `DF\mods\` 结构的 DelusionFix 整合包：对应的 `DF\mods\`
+   - 其他 Mod 加载器：它自己的 `mods` 文件夹
+
+   三个项目必须放在同一个目录里。HearClear 会以自己所在的目录作为根目录保存设置、日志和字幕库，所以设置程序也要和 `HearClear.dll` 放在一起。
 4. 双击 `HearClear-Setup.exe`，切到 **「资源下载」** 页，点 **「检查更新」** 查看可安装的库，勾选需要的字幕库，再点 **「下载／更新所选」**。
 5. 等下载、校验和安装完成（警频库解包和建索引会比较久，建议预留 12 GB 空间）。装完后启动游戏，进入车辆并打开电台，有对白或歌词时字幕就会出现在画面上。
 
-首次运行后，`DF\mods` 目录大致如下：
+首次运行后，Mod 目录（例如 `Larp\mods`）大致如下：
 
 ```text
-DF\mods\
+Larp\mods\
 ├─ HearClear.dll              插件本体
 ├─ HearClear-Setup.exe        设置与资源安装程序
 ├─ HearClear-fonts\           随包提供的字幕字体
@@ -118,6 +125,13 @@ DF\mods\
 
 完整设置项与 JSON 键对照见 [docs/settings.md](docs/settings.md)。
 
+### Mod 是怎么加载的
+
+- HearClear 是一个普通的 Windows x64 DLL Mod。加载器启动游戏时会扫描 `mods` 目录，把里面的 `.dll`／`.asi` 依次加载；HearClear 被加载后会在后台启动自己的线程，开始采集音频、绘制字幕并响应快捷键。
+- 不需要安装额外的运行库、脚本钩子或代理 DLL，也不需要修改游戏文件；不加载这个 `mods` 目录的话，Mod 不会被启动，快捷键也不会有反应。
+- 支持多个 `mods` 目录的加载器（例如 LARP 会同时查看 `Larp\mods\`、`Larp\bin\mods\` 和 `%LOCALAPPDATA%\larp\mods\`）都可以用，只要把文件放进其中一个能被读到的目录，并保持 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 在一起。
+- 不确定加载器看哪个目录时，启动一次游戏，看目录里有没有出现 `hearclear.log`：出现了就说明 Mod 已经被加载。
+
 ### 使用小贴士
 
 - 只有字幕库里收录过的声音才会出字幕；没收录的音频不会显示，也不会自动补全。
@@ -130,7 +144,7 @@ DF\mods\
 ### 更新程序本身
 
 - **自动更新**：打开设置程序，在 **「关于」** 页点 **「检查新版本」**。发现有新版本后会从公开更新源下载安装包，校验大小和摘要后自动替换。
-- **手动更新**：退出游戏，从 [Releases](https://github.com/mpegavi/hearclear-updates/releases/latest) 下载新版 `HearClear-vX.Y.Z-windows-x64.zip` 并解压，用新的 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 覆盖 `DF\mods` 里的同名项目，再启动游戏。
+- **手动更新**：退出游戏，从 [Releases](https://github.com/mpegavi/hearclear-updates/releases/latest) 下载新版 `HearClear-vX.Y.Z-windows-x64.zip` 并解压，用新的 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 覆盖 Mod 目录里的同名项目，再启动游戏。
 - 更新程序不会动已经安装的字幕库，`hearclear.json` 设置和 `hud-layout.json` 布局也会保留。
 
 ### 更新字幕库
@@ -147,23 +161,23 @@ DF\mods\
 
 | 现象 | 处理 |
 | --- | --- |
-| 按快捷键没有反应 | 确认 `HearClear.dll` 在游戏实际使用的 `DF\mods` 目录里；切回游戏窗口后再按一次；仍无效时在设置里换个快捷键。 |
+| 按快捷键没有反应 | 先看 Mod 目录里有没有 `hearclear.log`：没有的话说明加载器没有读取这个目录，把三个文件移到加载器实际读取的 `mods` 目录；有日志的话切回游戏窗口再按一次，仍无效时在设置里换个快捷键。 |
 | 频道显示「已安装 · 待加载」 | 在游戏里关掉该频道再重新打开；刚换过资源目录或数据库语言的话需要重启游戏。 |
 | 频道显示「已加载」但没有字幕 | 检查频道开关和「默认显示字幕」；确认游戏处于窗口化或无边框窗口模式；先用有人说话的电台测试。没收录的声音不会出字幕。 |
 | 有电台对白但没有歌词 | 电台和歌词是两个独立的库，在「频道状态」分别看一下是否已加载；只有收录的歌曲才会显示歌词。 |
 | 资源下载失败 | 重新勾选同一个包继续下载，已校验过的部分会复用；同时检查磁盘剩余空间，警频包需要额外解压空间。 |
 | 「检查新版本」失败 | 确认网络能访问公开更新源（`raw.githubusercontent.com` 或其镜像）；稍后重试，或按上面「手动更新」下载替换。 |
-| 加载失败或行为异常 | 用记事本打开 `DF\mods\hearclear.log`。看到 `WASAPI process loopback ready` 表示音频采集已启动，看到 `resource ready` 表示字幕库已打开。反馈问题时请附上日志最后约 20 行，并说明涉及的频道。 |
+| 加载失败或行为异常 | 用记事本打开 Mod 目录里的 `hearclear.log`。看到 `WASAPI process loopback ready` 表示音频采集已启动，看到 `resource ready` 表示字幕库已打开。反馈问题时请附上日志最后约 20 行，并说明涉及的频道。 |
 
 ## 卸载
 
 1. 退出游戏。
-2. 把 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 移出 `DF\mods`。
+2. 把 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 移出 Mod 目录。
 3. 需要释放空间时，可以删除 `GameSub`（字幕库与索引）和 `HearClear-downloads`（下载缓存）。删除前确认这些文件夹没有被其他工具共用。
 
 ## 从旧版（gamesub.dll）迁移
 
-1. 退出游戏，把旧的 `gamesub.dll` 移出 `DF\mods`，避免两套字幕同时加载。
+1. 退出游戏，把旧的 `gamesub.dll` 移出 Mod 目录，避免两套字幕同时加载。
 2. 放入 HearClear 的 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts`。
 3. 已经装好的 `GameSub` 文件夹可以继续用；想沿用旧设置的话，把 `gamesub.json` 复制一份改名为 `hearclear.json`。
 
@@ -186,4 +200,4 @@ cargo test --locked
 
 ## 问题反馈
 
-请通过 [GitHub Issues](https://github.com/mpegavi/HearClear-Mod/issues) 反馈问题，并附上：HearClear 版本（设置「关于」页）、Windows 版本、涉及的频道，以及 `hearclear.log` 最后约 20 行。
+请在 [项目页面](https://github.com/mpegavi/hearclear-updates) 反馈问题，并附上：HearClear 版本（设置「关于」页）、Windows 版本、涉及的频道，以及 `hearclear.log` 最后约 20 行。

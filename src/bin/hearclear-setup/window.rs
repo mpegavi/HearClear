@@ -336,7 +336,7 @@ impl SetupWindow {
         )?;
         let about_links = text(
             [20, 344, 521, 88],
-            "仓库：github.com/mpegavi/HearClear-Mod\r\n\
+            "下载与更新：github.com/mpegavi/hearclear-updates\r\n\
 许可：见随附 LICENSE、THIRD_PARTY.md 与 licenses/ 目录。\r\n\
 字幕数据：© Veyra-LocalizationPlus 各贡献者。",
         )?;

@@ -101,7 +101,7 @@ def main() -> int:
     manifest = {
         "version": version,
         "published": (release.get("published_at") or "")[:10],
-        "notes": args.notes_url or f"https://github.com/mpegavi/HearClear-Mod/releases/tag/{args.tag}",
+        "notes": args.notes_url or f"https://github.com/mpegavi/hearclear-updates/releases/tag/{args.tag}",
         "zip": f"https://github.com/{args.repo}/releases/download/{args.tag}/{name}",
         "size": len(data),
         "sha256": digest,
