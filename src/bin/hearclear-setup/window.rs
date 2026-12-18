@@ -656,6 +656,7 @@ impl SetupWindow {
             self.appearance.repaint();
         }
         preferences::set_checked(self.police_tab, page == Page::Police);
+        self.police.sync_style();
         self.police.show(page == Page::Police);
         preferences::set_checked(self.position_tab, page == Page::Position);
         let show =
@@ -1037,6 +1038,15 @@ impl SetupWindow {
             .any(|item| item.status.available_bytes().is_some())
     }
 
+    /// 这个识别库当前有没有比已装版本更新的整库可下载。
+    fn pack_update_available(&self, pack: Pack) -> bool {
+        let current = installed_version(&self.resource_dir, pack.channel())
+            .ok()
+            .flatten();
+        let download = self.catalog.as_ref().and_then(|catalog| catalog.get(pack));
+        download.is_some_and(|asset| current.is_none_or(|current| current < asset.version))
+    }
+
     fn refresh_download_options(&self) {
         let music_features =
             hearclear::subtitle_updates::music_features(&self.resource_dir, &self.language);
@@ -1083,7 +1093,7 @@ impl SetupWindow {
             (Some(_), Some(upgrade)) => {
                 let mut parts = Vec::new();
                 if let Some(size) = upgrade.size {
-                    parts.push(size_text(size));
+                    parts.push(resources::size_text(size));
                 }
                 parts.push(match self.upgrade_state() {
                     resources::UpgradeState::Applied(version) => {
@@ -1103,17 +1113,28 @@ impl SetupWindow {
             .iter()
             .filter_map(|item| item.status.available_bytes())
             .collect::<Vec<_>>();
-        // 哪些库的识别库版本太旧，导致它们的字幕语言包装不上：把库名写出来，
-        // 只报个数用户不知道该先更新哪一个。
-        let incompatible = plan
-            .iter()
-            .filter_map(|item| match &item.status {
-                hearclear::subtitle_updates::Status::IncompatibleAudio { .. } => {
-                    Some(resources::subtitle_resource_label(&item.resource_id))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        // 音频修订不匹配有两种原因：识别库本身太旧（还有新版整库可装），
+        // 或识别库已经是最新、只是上游翻译包还绑在别的音频修订上。分开说，
+        // 免得用户明明装好了最新整库，还被告知「需先更新识别库」。
+        let mut outdated = Vec::new();
+        let mut mismatched = Vec::new();
+        for item in &plan {
+            if !matches!(
+                item.status,
+                hearclear::subtitle_updates::Status::IncompatibleAudio { .. }
+            ) {
+                continue;
+            }
+            let label = resources::subtitle_resource_label(&item.resource_id);
+            let newer_pack = hearclear::subtitle_updates::channel_for_resource(&item.resource_id)
+                .and_then(|channel| Pack::ALL.into_iter().find(|pack| pack.channel() == channel))
+                .is_some_and(|pack| self.pack_update_available(pack));
+            if newer_pack {
+                outdated.push(label);
+            } else {
+                mismatched.push(label);
+            }
+        }
         let current = plan
             .iter()
             .filter(|item| {
@@ -1138,28 +1159,13 @@ impl SetupWindow {
         } else if self.subtitle_error.is_some() {
             subtitle_detail.push_str("暂时查不到更新");
         } else if self.subtitle_catalog.is_some() {
-            use std::fmt::Write;
-            if !available.is_empty() {
-                let bytes: u64 = available.iter().sum();
-                let _ = write!(
-                    subtitle_detail,
-                    "{} 项可更新 · {}",
-                    available.len(),
-                    size_text(bytes)
-                );
-            } else if !incompatible.is_empty() {
-                let _ = write!(
-                    subtitle_detail,
-                    "需先更新识别库：{}",
-                    incompatible.join("、")
-                );
-            } else if current > 0 {
-                let _ = write!(subtitle_detail, "已是最新（{current} 项）");
-            } else if missing > 0 {
-                subtitle_detail.push_str("安装识别库后可用");
-            } else {
-                subtitle_detail.push_str("暂无可更新的内容");
-            }
+            subtitle_detail = resources::subtitle_status_text(
+                &available,
+                &outdated,
+                &mismatched,
+                current,
+                missing,
+            );
         }
         set_text(
             self.subtitles_update,
@@ -1282,7 +1288,7 @@ impl SetupWindow {
                 "已选 {selected} 项，其中 {unavailable} 项暂不可下载，请取消该项或重新检查更新。"
             )
         } else if known_size && bytes > 0 {
-            format!("已选 {selected} 项 · 约 {}", size_text(bytes))
+            format!("已选 {selected} 项 · 约 {}", resources::size_text(bytes))
         } else {
             format!("已选 {selected} 项")
         };
@@ -1539,11 +1545,30 @@ impl SetupWindow {
             plan.push(format!("{}. 增量更新包", plan.len() + 1));
         }
         if wants_subtitles {
-            plan.push(format!(
-                "{}. 字幕语言包（{}）",
+            let surveys = self.subtitle_plan();
+            let count = surveys
+                .iter()
+                .filter(|item| item.status.available_bytes().is_some())
+                .count();
+            let skipped = surveys
+                .iter()
+                .filter_map(|item| match &item.status {
+                    hearclear::subtitle_updates::Status::IncompatibleAudio { .. } => {
+                        Some(resources::subtitle_resource_label(&item.resource_id))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let mut line = format!(
+                "{}. 字幕语言包（{}，{count} 项",
                 plan.len() + 1,
                 language_label(&self.language)
-            ));
+            );
+            if !skipped.is_empty() {
+                line.push_str(&format!("；{}字幕未适配，跳过", skipped.join("、")));
+            }
+            line.push('）');
+            plan.push(line);
         }
         let plan = plan.join("\n");
         if !confirm(
@@ -1914,6 +1939,9 @@ unsafe extern "system" fn window_proc(
                         }
                         (CLOSE, BN_CLICKED) => state.close(hwnd),
                         (NPC_MODE_COMBO, CBN_SELCHANGE) => state.sync_npc_completion_startup(),
+                        (preferences::POLICE_CARD_STYLE_COMBO, CBN_SELCHANGE) => {
+                            state.police.sync_style();
+                        }
                         (
                             id @ preferences::FIRST_FONT_COMBO..=preferences::LAST_FONT_COMBO,
                             CBN_SELCHANGE,
@@ -1983,22 +2011,11 @@ fn checked(hwnd: HWND) -> bool {
     unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == CHECKED as isize }
 }
 
-/// 体积写法：整库是 GB 级，字幕语言包是 MB/KB 级，统一走这一个函数。
-fn size_text(bytes: u64) -> String {
-    if bytes >= 1 << 30 {
-        format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
-    } else if bytes >= 1 << 20 {
-        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
-    } else {
-        format!("{} KB", bytes.div_ceil(1024))
-    }
-}
-
-/// 把「 · 1.24 GB」接到已有说明后面；上游没给体积时什么都不加。
+/// 体积写法：整库是 GB 级，字幕语言包是 MB/KB 级，统一走 resources::size_text。
 fn append_size(label: &mut String, size: Option<u64>) {
     if let Some(size) = size {
         label.push_str(" · ");
-        label.push_str(&size_text(size));
+        label.push_str(&resources::size_text(size));
     }
 }
 

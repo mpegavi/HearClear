@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     hotkey::{KeyPress, Modifiers},
-    hud_layout::{HudLayout, HudPanel, Module},
+    hud_layout::{compose_panels, HudLayout, HudPanel, Module},
     hud_motion::{self, Reveal},
     police_feed::{complete_rows, FeedEntry},
     police_status::upstream::{
@@ -63,77 +63,6 @@ const RADIO_BODY_SLIDE_CROSS: i32 = 6;
 /// 同身份进入：标签留在原地，只有正文从左侧 4px 滑入。
 const RADIO_BODY_SLIDE_SAME: i32 = 4;
 
-fn place(
-    module: Module,
-    [x, y, width, height]: [i32; 4],
-    settings: &Settings,
-    layout: Option<&HudLayout>,
-) -> HudPanel {
-    let mut panel = HudPanel::place(module, [width, height], settings, layout);
-    panel.bounds[0] += x;
-    panel.bounds[1] += y;
-    panel
-}
-
-fn compose_panels(
-    bounds: [i32; 4],
-    settings: &Settings,
-    layout: Option<&HudLayout>,
-    active: [bool; Module::ALL.len()],
-) -> [Option<HudPanel>; Module::ALL.len()] {
-    let [x, y, width, height] = bounds;
-    let mut obstacles = Vec::with_capacity(7);
-    // Reserve the game's usual subtitle band. HearClear has no live geometry for it.
-    obstacles.push([
-        x + width / 10,
-        y + height * 76 / 100,
-        width * 8 / 10,
-        height * 10 / 100,
-    ]);
-    let mut result = Module::ALL.map(|module| {
-        let block = settings.subtitle_styles.blocks.get(module);
-        let imported = layout.is_some()
-            && (module != Module::Lyrics
-                || settings.subtitle_styles.lyrics_position == crate::LyricsPosition::FollowLayout);
-        (imported || block.position.is_some()).then(|| place(module, bounds, settings, layout))
-    });
-    let mut pinned = [false; Module::ALL.len()];
-    for (i, panel) in result.iter_mut().enumerate() {
-        if active[i] {
-            if let Some(panel) = panel {
-                pinned[i] = true;
-                obstacles.push(panel.bounds);
-            }
-        } else {
-            *panel = None;
-        }
-    }
-    // Preserve the broadcast anchor, then place the detail card and dialogue.
-    // Lyrics yield to readable speech if the same portion of the screen is needed.
-    for index in [3, 4, 0, 2, 1] {
-        if !active[index] || pinned[index] {
-            continue;
-        }
-        let module = Module::ALL[index];
-        let base = place(module, bounds, settings, layout);
-        let available = base.avoid_vertical(bounds, &obstacles).or_else(|| {
-            let minimum = if module == Module::PoliceStatus { 6 } else { 3 };
-            let [_, _, _, height] = base.bounds;
-            let mut compact = base;
-            compact.bounds[3] = (base.font_size * minimum).min(height);
-            if base.top_inset.is_none() {
-                compact.bounds[1] += height - compact.bounds[3];
-            }
-            compact.avoid_vertical(bounds, &obstacles)
-        });
-        result[index] = available.or_else(|| (module != Module::Lyrics).then_some(base));
-        if let Some(panel) = result[index] {
-            obstacles.push(panel.bounds);
-        }
-    }
-    result
-}
-
 struct CaptionWindow {
     hwnd: HWND,
     surface: Option<Surface>,
@@ -190,6 +119,17 @@ struct CaptionWindow {
     upstream: upstream::Engine,
     upstream_mode: bool,
     upstream_epoch: Option<Instant>,
+    /// 上游 Veyra 警频字幕条状态机（整套上游外观时与动态状态卡一起启用）。
+    upstream_captions: upstream::CaptionEngine,
+    upstream_caption_mode: bool,
+    upstream_caption_epoch: Option<Instant>,
+    /// 警频字幕条是否贴面板右边缘展开；退场期间沿用上一帧方向。
+    upstream_caption_right: bool,
+    /// 上游状态卡最近一帧的排版结果（设计像素高度 + 是否有卡/通报在屏），
+    /// 字幕条据此叠在整叠内容下方并留 8px 间隔。
+    upstream_stack: Option<(f32, bool, [i32; 2])>,
+    /// 上一帧是否有上游警频字幕输入（只影响状态卡静息透明度，提前一帧传入）。
+    upstream_caption_hint: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +256,12 @@ impl CaptionWindow {
             upstream: upstream::Engine::default(),
             upstream_mode: false,
             upstream_epoch: None,
+            upstream_captions: upstream::CaptionEngine::default(),
+            upstream_caption_mode: false,
+            upstream_caption_epoch: None,
+            upstream_caption_right: false,
+            upstream_stack: None,
+            upstream_caption_hint: false,
         })
     }
 
@@ -426,9 +372,14 @@ impl CaptionWindow {
         modified: bool,
         kind: Module,
     ) {
+        let was_upstream = self.upstream_caption_mode;
+        if was_upstream {
+            self.leave_upstream_captions();
+        }
         let changed = self.caption != caption
             || self.companion != companion
-            || !self.police_broadcasts.is_empty();
+            || !self.police_broadcasts.is_empty()
+            || was_upstream;
         self.police_broadcasts.clear();
         self.broadcast_slide = None;
         self.radio_switch = None;
@@ -491,7 +442,12 @@ impl CaptionWindow {
         anchor_right: bool,
         now: Instant,
     ) {
-        let changed = self.caption.take().is_some() || self.police_broadcasts != broadcasts;
+        let was_upstream = self.upstream_caption_mode;
+        if was_upstream {
+            self.leave_upstream_captions();
+        }
+        let changed =
+            self.caption.take().is_some() || self.police_broadcasts != broadcasts || was_upstream;
         let was_animating = self.broadcast_slide.is_some()
             || self.radio_switch.is_some()
             || self.panel_motion.is_some();
@@ -822,6 +778,159 @@ impl CaptionWindow {
             .collect()
     }
 
+    /// 切回 HearClear 原版警频前清掉上游字幕条状态；下一次经典渲染会按需重画。
+    fn leave_upstream_captions(&mut self) {
+        self.upstream_captions.reset();
+        self.upstream_caption_mode = false;
+        self.upstream_caption_epoch = None;
+        self.upstream_caption_right = false;
+        self.panel = None;
+    }
+
+    /// 切到整套上游外观时，把经典警频窗口留下的排版/切句状态一次清干净。
+    fn abandon_classic_caption(&mut self) {
+        self.caption = None;
+        self.companion = None;
+        self.police_broadcasts.clear();
+        self.broadcast_slide = None;
+        self.radio_switch = None;
+        self.panel_motion = None;
+        self.panel_collapse = None;
+        self.reveal = None;
+        self.last_shown.clear();
+        self.broadcast_heights.clear();
+        self.broadcast_parts.clear();
+        self.broadcast_pages.clear();
+        self.broadcast_paginated = false;
+        self.panel = None;
+    }
+
+    /// 上游 Veyra 警频字幕条一帧：更新多行栈状态机并画到独立尺寸的 Surface。
+    #[allow(clippy::too_many_arguments)]
+    fn upstream_captions(
+        &mut self,
+        items: &[upstream::CaptionItem],
+        panel: Option<HudPanel>,
+        viewport: Option<[i32; 4]>,
+        font_family: &str,
+        reduced_motion: bool,
+        anchor_right: bool,
+        stack: Option<(f32, bool)>,
+        now: Instant,
+    ) {
+        if !self.upstream_caption_mode {
+            self.abandon_classic_caption();
+            self.upstream_caption_mode = true;
+            self.upstream_caption_epoch = None;
+        }
+        if let Some(panel) = panel {
+            self.panel = Some(panel);
+            self.upstream_caption_right = anchor_right;
+        }
+        let (Some(viewport), Some(placement)) = (viewport, panel.or(self.panel)) else {
+            self.upstream_stack = None;
+            if self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.visible = false;
+            }
+            return;
+        };
+        let wall = match self.upstream_caption_epoch {
+            Some(epoch) => now.saturating_duration_since(epoch).as_secs_f64(),
+            None => {
+                self.upstream_caption_epoch = Some(now);
+                0.0
+            }
+        };
+        if self.surface.is_none() {
+            let Ok(surface) = Surface::new(512, 512) else {
+                return;
+            };
+            self.surface = Some(surface);
+        }
+        let scale = (viewport[2] as f32 / 1920.0)
+            .min(viewport[3] as f32 / 1080.0)
+            .max(0.2);
+        let design_width = viewport[2] as f32 / scale;
+        let Some(surface) = &mut self.surface else {
+            return;
+        };
+        surface.set_font_family(font_family);
+        // 上游警频按 captionFont 规则：中文用正文字体，纯西文换 Roboto Condensed。
+        surface.set_latin_split(true);
+        surface.set_letter_spacing(0);
+        let frame = {
+            let metrics = SurfaceMetrics {
+                surface: std::cell::RefCell::new(surface),
+                caption_fonts: true,
+            };
+            self.upstream_captions.update(
+                wall,
+                items,
+                reduced_motion,
+                design_width,
+                self.upstream_caption_right,
+                &metrics,
+            )
+        };
+        if !frame.visible || frame.bounds.w <= 0.0 || frame.bounds.h <= 0.0 {
+            if self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.visible = false;
+            }
+            return;
+        }
+        let width = (frame.bounds.w * scale).ceil() as i32;
+        let height = (frame.bounds.h * scale).ceil() as i32;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if self
+            .surface
+            .as_ref()
+            .is_none_or(|surface| surface.size() != [width, height])
+        {
+            let Ok(surface) = Surface::new(width, height) else {
+                return;
+            };
+            self.surface = Some(surface);
+        }
+        let Some(surface) = &mut self.surface else {
+            return;
+        };
+        surface.set_font_family(font_family);
+        surface.set_latin_split(true);
+        surface.set_letter_spacing(0);
+        surface.clear();
+        {
+            let mut painter = SurfacePainter {
+                surface,
+                scale,
+                clip_stack: vec![[0, 0, width, height]],
+                caption_fonts: true,
+            };
+            painter.draw(&frame.elements);
+        }
+        let screen_x = if self.upstream_caption_right {
+            placement.bounds[0] + placement.bounds[2] - width
+        } else {
+            placement.bounds[0]
+        };
+        // 上游 policeStack：警情卡在上、通报横幅紧随其后，警频字幕条叠在
+        // 整叠内容下方；有卡或通报在屏时留 8 设计像素间隔，否则从同一
+        // 左上角起（marker 与卡同锚点时）。
+        let screen_y = placement.bounds[1]
+            + stack.map_or(0, |(height, shown)| {
+                ((height + if shown { 8.0 } else { 0.0 }) * scale).round() as i32
+            });
+        if surface.present(self.hwnd, screen_x, screen_y) {
+            if !self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                self.visible = true;
+            }
+        }
+    }
+
     /// 切换到上游外观前清掉常驻卡的显示状态（不播放退出动画）。
     fn abandon_card(&mut self) {
         self.card = None;
@@ -851,6 +960,8 @@ impl CaptionWindow {
         self.upstream.reset();
         self.upstream_mode = false;
         self.upstream_epoch = None;
+        self.upstream_stack = None;
+        self.upstream_caption_hint = false;
         if self.visible {
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             self.visible = false;
@@ -858,33 +969,20 @@ impl CaptionWindow {
         self.panel = None;
     }
 
-    /// 上游 Veyra 状态卡一帧：更新状态机并用 Surface 画布绘制。
+    /// 上游状态卡先推进状态机（字幕条需要本帧的 `boardAssetIds`），再按布局面板绘制。
     #[allow(clippy::too_many_arguments)]
-    fn upstream_card(
+    fn upstream_update(
         &mut self,
         snapshot: Option<&upstream::UpstreamStatus>,
-        panel: Option<HudPanel>,
-        viewport: Option<[i32; 4]>,
         font_family: &str,
         audio_now: f64,
         reduced_motion: bool,
         caption_visible: bool,
+        status_enabled: bool,
         audio_ids: &[String],
         now: Instant,
-    ) {
+    ) -> Option<Frame> {
         self.upstream_mode = true;
-        if let Some(panel) = panel {
-            self.panel = Some(panel);
-        }
-        // 位置与常驻卡共用布局面板（位置预览拖出来的 blocks.police_status.position
-        // 或 HUD 布局文件）；卡内容消失后仍沿用上一帧位置播完退场。
-        let (Some(viewport), Some(placement)) = (viewport, panel.or(self.panel)) else {
-            if self.visible {
-                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-                self.visible = false;
-            }
-            return;
-        };
         let wall = match self.upstream_epoch {
             Some(epoch) => now.saturating_duration_since(epoch).as_secs_f64(),
             None => {
@@ -894,35 +992,73 @@ impl CaptionWindow {
         };
         if self.surface.is_none() {
             let Ok(surface) = Surface::new(512, 512) else {
-                return;
+                return None;
             };
             self.surface = Some(surface);
         }
-        let Some(surface) = &mut self.surface else {
-            return;
-        };
+        let surface = self.surface.as_mut()?;
         surface.set_font_family(font_family);
         // 上游状态卡整张卡统一用思源黑体（uiFont），拉丁字符也不换 Roboto Condensed。
         surface.set_latin_split(false);
         surface.set_letter_spacing(0);
-        let metrics = SurfaceMetrics {
-            surface: std::cell::RefCell::new(surface),
-        };
         let input = Input {
             wall,
             audio_now,
             reduced_motion,
             caption_visible,
-            has_video_area: true,
+            // 上游 inputStatusVisible：showStatus（警情卡显示开关）与频道可见性任一关闭都不显示。
+            has_video_area: status_enabled,
         };
-        let frame: Frame = self.upstream.update(input, snapshot, audio_ids, &metrics);
-        if !frame.visible || frame.bounds.w <= 0.0 || frame.bounds.h <= 0.0 {
+        let frame = {
+            let metrics = SurfaceMetrics {
+                surface: std::cell::RefCell::new(surface),
+                caption_fonts: false,
+            };
+            self.upstream.update(input, snapshot, audio_ids, &metrics)
+        };
+        (frame.visible && frame.bounds.w > 0.0 && frame.bounds.h > 0.0).then_some(frame)
+    }
+
+    /// 上游 `boardAssetIds`：目前确切显示在状态卡/通报上的确认音频 id。
+    fn upstream_board_asset_ids(&self) -> Vec<String> {
+        self.upstream.board_asset_ids()
+    }
+
+    /// 把已推进的状态卡帧放到布局面板位置并提交 Surface。
+    fn upstream_present(
+        &mut self,
+        frame: Option<Frame>,
+        panel: Option<HudPanel>,
+        viewport: Option<[i32; 4]>,
+        font_family: &str,
+    ) {
+        self.upstream_mode = true;
+        if let Some(panel) = panel {
+            self.panel = Some(panel);
+        }
+        let Some(frame) = frame else {
+            self.upstream_stack = None;
             if self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.visible = false;
             }
             return;
-        }
+        };
+        // 位置与常驻卡共用布局面板（位置预览拖出来的 blocks.police_status.position
+        // 或 HUD 布局文件）；卡内容消失后仍沿用上一帧位置播完退场。
+        let (Some(viewport), Some(placement)) = (viewport, panel.or(self.panel)) else {
+            self.upstream_stack = None;
+            if self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.visible = false;
+            }
+            return;
+        };
+        self.upstream_stack = Some((
+            frame.bounds.h,
+            frame.card.is_some() || frame.banner.is_some(),
+            [placement.bounds[0], placement.bounds[1]],
+        ));
         let scale = (viewport[2] as f32 / 1920.0)
             .min(viewport[3] as f32 / 1080.0)
             .max(0.2);
@@ -955,6 +1091,7 @@ impl CaptionWindow {
                 surface,
                 scale,
                 clip_stack: vec![[0, 0, width, height]],
+                caption_fonts: false,
             };
             painter.draw(&frame.elements);
         }
@@ -1541,30 +1678,106 @@ impl Window {
                     || hud.companions[channel as usize].is_some()
             };
             let card_style = settings.subtitle_styles.police_card_style;
-            let police_caption_visible = visible_channels.police
-                && police_mode.shows_radio()
-                && has_caption(Channel::Police);
-            let police_audio_ids: Vec<String> = [
+            let displays = Channel::ALL.map(|channel| settings.channel_display(channel));
+            let police_font = settings.subtitle_styles.blocks.police_status.font_family();
+            let radio_on = visible_channels.police && police_mode.shows_radio();
+            let card_enabled = visible_channels.police && police_mode.shows_card();
+            let upstream_status_shown = card_enabled && hud.police_upstream.is_some();
+            // 上游 `visibleCaptionInputs`：当前在屏的警频句子都交给状态卡，
+            // 让部署/增援提示按字幕停留时间延长（QML updateDeploymentHolds）。
+            let mut police_audio_ids: Vec<String> = Vec::new();
+            for entry in hud.police_broadcasts.iter() {
+                if now >= entry.show_until {
+                    continue;
+                }
+                let age = now
+                    .saturating_duration_since(entry.arrived_at)
+                    .as_secs_f64();
+                let reading = crate::police_feed::reading_seconds(&entry.broadcast.caption);
+                if age >= reading + 0.45 {
+                    continue;
+                }
+                let id = entry.broadcast.caption.audio_id.trim();
+                if !id.is_empty() && !police_audio_ids.iter().any(|known| known == id) {
+                    police_audio_ids.push(id.to_owned());
+                }
+            }
+            for line in [
                 &hud.captions[Channel::Police as usize],
                 &hud.companions[Channel::Police as usize],
             ]
             .into_iter()
             .filter_map(|line| line.as_ref())
-            .map(|line| line.audio_id.clone())
-            .filter(|id| !id.is_empty())
-            .collect();
+            {
+                let id = line.audio_id.trim();
+                if !id.is_empty() && !police_audio_ids.iter().any(|known| known == id) {
+                    police_audio_ids.push(id.to_owned());
+                }
+            }
+            if card_style == PoliceCardStyle::Upstream && !self.police_card.upstream_mode {
+                self.police_card.abandon_card();
+            }
+            // 状态卡先推进：字幕条过滤 `boardAssetIds` 需要本帧确切在屏的芯片/通报。
+            let upstream_frame =
+                if card_style == PoliceCardStyle::Upstream && active_bounds.is_some() {
+                    self.police_card.upstream_update(
+                        hud.police_upstream.as_ref(),
+                        police_font,
+                        hud.audio_clock,
+                        !allow_motion,
+                        self.police_card.upstream_caption_hint,
+                        card_enabled,
+                        &police_audio_ids,
+                        now,
+                    )
+                } else {
+                    None
+                };
+            let upstream_board_asset_ids: Vec<String> = if upstream_status_shown {
+                self.police_card.upstream_board_asset_ids()
+            } else {
+                Vec::new()
+            };
+            // 上游 Veyra 警频不按 HearClear 的「显示条数」截断：上游算法本身会同时
+            // 产出主/副两条并发警频（police_sequence step_many 的 joint 匹配），
+            // 字幕栈按上游规则最多保留三条物理行，这里只传栈容量。
+            let upstream_items = if card_style == PoliceCardStyle::Upstream && radio_on {
+                upstream::items_from_feed_with(
+                    hud.police_broadcasts.iter(),
+                    now,
+                    displays[Channel::Police as usize],
+                    settings.subtitle_styles.upstream_feed_limit(),
+                    hud.police_upstream.as_ref(),
+                    &upstream_board_asset_ids,
+                    upstream_status_shown,
+                    hud.audio_clock,
+                )
+            } else {
+                Vec::new()
+            };
+            let police_caption_visible = match card_style {
+                PoliceCardStyle::Upstream => radio_on && !upstream_items.is_empty(),
+                PoliceCardStyle::Persistent => radio_on && has_caption(Channel::Police),
+            };
+            if card_style == PoliceCardStyle::Upstream {
+                self.police_card.upstream_caption_hint = police_caption_visible;
+            }
             let active = [
                 visible_channels.radio && has_caption(Channel::Radio),
                 visible_channels.music && self.lyrics.visible(lyrics_mode),
                 visible_channels.npc && has_caption(Channel::Npc),
-                visible_channels.police
-                    && police_mode.shows_radio()
-                    && if recent {
-                        hud.police_broadcasts
-                            .iter()
-                            .any(|entry| now < entry.show_until)
-                    } else {
-                        has_caption(Channel::Police)
+                radio_on
+                    && match card_style {
+                        PoliceCardStyle::Upstream => !upstream_items.is_empty(),
+                        PoliceCardStyle::Persistent => {
+                            if recent {
+                                hud.police_broadcasts
+                                    .iter()
+                                    .any(|entry| now < entry.show_until)
+                            } else {
+                                has_caption(Channel::Police)
+                            }
+                        }
                     },
                 visible_channels.police
                     && police_mode.shows_card()
@@ -1591,7 +1804,26 @@ impl Window {
                         .map_or_else(PanelLayout::default, |(_, panels)| *panels)
                 })
                 .unwrap_or_default();
-            let displays = Channel::ALL.map(|channel| settings.channel_display(channel));
+            // 上游外观先画状态卡：字幕条要按这一帧的卡片/通报高度叠在下方。
+            if card_style == PoliceCardStyle::Upstream {
+                self.police_card.upstream_present(
+                    upstream_frame,
+                    card_panel,
+                    active_bounds,
+                    police_font,
+                );
+            }
+            // 状态卡/通报仍在校验退场时，旧面板位置由 CardWindow 保留；
+            // 只要警频与它同锚点，字幕条就继续跟随退场中的高度与 8px 间隔。
+            let stacked_card =
+                broadcast_panel
+                    .or_else(|| self.windows[2].panel)
+                    .and_then(|radio| {
+                        self.police_card
+                            .upstream_stack
+                            .filter(|(_, _, origin)| *origin == [radio.bounds[0], radio.bounds[1]])
+                            .map(|(height, shown, _)| (height, shown))
+                    });
             for ((channel, module, panel), window) in [
                 (Channel::Radio, Module::Dialogue, radio_panel),
                 (Channel::Npc, Module::Npc, npc_panel),
@@ -1603,7 +1835,25 @@ impl Window {
                 let index = channel as usize;
                 let family = settings.subtitle_styles.blocks.get(module).font_family();
                 let modified = last_displays[index] != displays[index];
-                if channel == Channel::Police && recent {
+                if channel == Channel::Police && card_style == PoliceCardStyle::Upstream {
+                    // 面板贴屏幕哪一边：在视口右半边就贴右边缘向左展开。
+                    let anchor_right = match (panel, active_bounds) {
+                        (Some(panel), Some([x, _, width, _])) => {
+                            panel.bounds[0] + panel.bounds[2] / 2 >= x + width / 2
+                        }
+                        _ => false,
+                    };
+                    window.upstream_captions(
+                        &upstream_items,
+                        panel,
+                        active_bounds,
+                        police_font,
+                        !allow_motion,
+                        anchor_right,
+                        stacked_card,
+                        now,
+                    );
+                } else if channel == Channel::Police && recent {
                     let broadcasts = hud
                         .police_broadcasts
                         .iter()
@@ -1640,38 +1890,18 @@ impl Window {
                     );
                 }
             }
-            let police_font = settings.subtitle_styles.blocks.police_status.font_family();
             let review_window = card_review_window(settings.subtitle_styles.police_idle_seconds());
             // 重大事件只有一个提醒来源：卡内标题下的 Event 行（需求 §9、V3 §401）。
             // 以前这里还有一个 `police_alert` 独立窗口，把同一行当卡头标题再画一次；
             // 它的横幅正好压在卡标题行上（banner y=154..242 对卡标题行 y=152..182），
             // 于是屏幕上同时出现两个标题。现在不再画第二个视图：事件行留在卡里，
             // 按 6.5 秒满亮 → 淡出 → 30 秒隐藏走完生命周期，卡只由 `Stream::reset` 清掉。
-            match card_style {
-                PoliceCardStyle::Upstream => {
-                    // 只在从常驻卡切换过来时清掉旧卡一次；不要每帧先隐藏再显示。
-                    if !self.police_card.upstream_mode {
-                        self.police_card.abandon_card();
-                    }
-                    self.police_card.upstream_card(
-                        hud.police_upstream.as_ref(),
-                        card_panel,
-                        active_bounds,
-                        police_font,
-                        hud.audio_clock,
-                        !allow_motion,
-                        police_caption_visible,
-                        &police_audio_ids,
-                        now,
-                    );
+            if card_style == PoliceCardStyle::Persistent {
+                if self.police_card.upstream_mode {
+                    self.police_card.abandon_upstream();
                 }
-                PoliceCardStyle::Persistent => {
-                    if self.police_card.upstream_mode {
-                        self.police_card.abandon_upstream();
-                    }
-                    self.police_card
-                        .card(hud.police, card_panel, police_font, now, review_window);
-                }
+                self.police_card
+                    .card(hud.police, card_panel, police_font, now, review_window);
             }
             let view = &mut self.lyrics;
             let index = Channel::Music as usize;
@@ -2878,14 +3108,20 @@ impl CardText {
 
 struct SurfaceMetrics<'a> {
     surface: std::cell::RefCell<&'a mut Surface>,
+    /// 上游警频：每段文字按 `captionFont` 规则整段选字体，不把混排里的
+    /// 拉丁片段单独切到 Roboto Condensed。状态卡整张卡统一用 uiFont。
+    caption_fonts: bool,
 }
 
 impl Metrics for SurfaceMetrics<'_> {
     fn advance(&self, text: &str, size: f32, weight: Weight) -> f32 {
         let units: Vec<u16> = text.encode_utf16().collect();
         let size = size.round().max(1.0) as i32;
-        let bold = matches!(weight, Weight::Medium);
+        let bold = matches!(weight, Weight::Medium | Weight::DemiBold);
         let mut surface = self.surface.borrow_mut();
+        if self.caption_fonts {
+            surface.set_latin_split(!upstream::has_cjk(text));
+        }
         surface.text_width(&units, size, bold) as f32
     }
 
@@ -2894,6 +3130,21 @@ impl Metrics for SurfaceMetrics<'_> {
         // 上游用 Math.ceil(metrics.height) 取整，这里返回未取整值，由调用方 ceil。
         (size * 1.448).max(1.0)
     }
+
+    fn line_height_for(&self, text: &str, size: f32, weight: Weight) -> f32 {
+        // 上游警频 captionFont：中文用思源黑体，纯西文用 Roboto Condensed
+        //（hhea 1900/-500，upm 2048 → 1.171875em）。
+        if upstream::has_cjk(text) {
+            self.line_height(size, weight)
+        } else {
+            (size * 1.171875).max(1.0)
+        }
+    }
+
+    fn source_line_height(&self, text: &str, size: f32, weight: Weight) -> f32 {
+        // 上游 sourceTicker 与正文共用 captionFont(text) 与对应 TextMetrics 行高。
+        self.line_height_for(text, size, weight)
+    }
 }
 
 /// 把上游状态卡的平台无关绘制指令画到 `Surface` 上（设计坐标 → 设备像素）。
@@ -2901,6 +3152,8 @@ struct SurfacePainter<'a> {
     surface: &'a mut Surface,
     scale: f32,
     clip_stack: Vec<[i32; 4]>,
+    /// 上游警频：按段内是否含中文整段选字体（对齐 `captionFont`）。
+    caption_fonts: bool,
 }
 
 const TAU: f32 = std::f32::consts::TAU;
@@ -2987,13 +3240,94 @@ fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
         (x0 + r, y0 + r, std::f32::consts::PI),
     ];
     for &(cx, cy, start) in &corners {
-        for step in 1..=steps {
+        for step in 0..=steps {
             let angle = start + std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
             points.push((cx + r * angle.cos(), cy + r * angle.sin()));
         }
     }
     // 末点回到左上角切点（closePath），虚线相位由此对齐上游。
     points
+}
+
+/// 把闭合折线按 `[dash, gap]` 切成若干段连续子路径。
+/// 子路径会跨过圆角顶点保持连续，由 `paint_dash` 画圆角连接；
+/// 首尾在闭合点相接的 dash 会合并，避免 closePath 处出现平头接缝。
+fn dash_subpaths(points: &[(f32, f32)], dash: f32, gap: f32, closed: bool) -> Vec<Vec<(f32, f32)>> {
+    let dist = |a: (f32, f32), b: (f32, f32)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    for &p in points {
+        if pts.last().map_or(true, |&q| dist(p, q) > 1e-5) {
+            pts.push(p);
+        }
+    }
+    if closed {
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            if dist(first, last) > 1e-5 {
+                pts.push(first);
+            }
+        }
+    }
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0_f32);
+    for pair in pts.windows(2) {
+        let next = cum[cum.len() - 1] + dist(pair[0], pair[1]);
+        cum.push(next);
+    }
+    let total = *cum.last().unwrap();
+    if total <= 1e-4 {
+        return Vec::new();
+    }
+    let dash = dash.max(0.001);
+    let period = (dash + gap.max(0.0)).max(0.001);
+    let point_at = |s: f32| -> (f32, f32) {
+        if s <= 0.0 {
+            return pts[0];
+        }
+        if s >= total {
+            return pts[pts.len() - 1];
+        }
+        let mut i = 0;
+        while i + 1 < cum.len() - 1 && cum[i + 1] < s {
+            i += 1;
+        }
+        let len = (cum[i + 1] - cum[i]).max(1e-6);
+        let t = ((s - cum[i]) / len).clamp(0.0, 1.0);
+        (
+            pts[i].0 + (pts[i + 1].0 - pts[i].0) * t,
+            pts[i].1 + (pts[i + 1].1 - pts[i].1) * t,
+        )
+    };
+    let mut paths: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut cursor = 0.0_f32;
+    while cursor < total - 1e-4 {
+        let start = cursor;
+        let end = (cursor + dash).min(total);
+        let mut path = Vec::new();
+        path.push(point_at(start));
+        for i in 1..pts.len() - 1 {
+            if cum[i] > start + 1e-4 && cum[i] < end - 1e-4 {
+                path.push(pts[i]);
+            }
+        }
+        path.push(point_at(end));
+        paths.push(path);
+        cursor += period;
+    }
+    if closed && paths.len() >= 2 {
+        let seam = pts[0];
+        let first_start = paths[0][0];
+        let last_end = *paths.last().unwrap().last().unwrap();
+        if dist(first_start, seam) < 1e-3 && dist(last_end, seam) < 1e-3 {
+            let first = paths.remove(0);
+            let mut last = paths.pop().unwrap();
+            last.extend_from_slice(&first[1..]);
+            paths.push(last);
+        }
+    }
+    paths
 }
 
 impl SurfacePainter<'_> {
@@ -3130,6 +3464,8 @@ impl SurfacePainter<'_> {
                 ))
             })
             .collect();
+        // lineCap=butt 只在整段 dash 的两端；折线内部的顶点按 lineJoin=round 补圆。
+        let joins: Vec<(f32, f32)> = pts[1..pts.len().saturating_sub(1)].to_vec();
         self.surface.for_each_pixel(bounds, |x, y| {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
@@ -3143,6 +3479,10 @@ impl SurfacePainter<'_> {
                 let qy = perp.abs() - half;
                 let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
                 nearest = nearest.min(outside + qx.max(qy).min(0.0));
+            }
+            for &(vx, vy) in &joins {
+                let dist = ((px - vx).powi(2) + (py - vy).powi(2)).sqrt();
+                nearest = nearest.min(dist - half);
             }
             let cover = (0.5 - nearest).clamp(0.0, 1.0);
             (cover > 0.0).then_some((brush, alpha_byte(alpha * cover)))
@@ -3199,6 +3539,7 @@ impl SurfacePainter<'_> {
                     *end_angle,
                 ),
                 Element::Text(run) => self.text(run),
+                Element::Image { rect, name, alpha } => self.image(*rect, name, *alpha),
                 Element::PushClip(rect) => self.push_clip(*rect),
                 Element::PopClip => self.pop_clip(),
             }
@@ -3219,7 +3560,6 @@ impl Painter for SurfacePainter<'_> {
             self.paint_round_rect(rect, radius, fill, |sd| (0.5 - sd).clamp(0.0, 1.0), 1.0);
         }
         if let Some(stroke) = stroke {
-            let half = (stroke.width * self.scale * 0.5).max(0.5);
             // Qt 的边框画在矩形内侧：把描边中线内缩半个线宽。
             let inset = stroke.width * 0.5;
             let stroke_rect = Rect::new(
@@ -3231,64 +3571,13 @@ impl Painter for SurfacePainter<'_> {
             let stroke_radius = (radius - inset).max(0.0);
             if let Some((dash, gap)) = dash {
                 let points = rounded_rect_outline(stroke_rect, stroke_radius);
-                let mut segment: Vec<(f32, f32)> = Vec::new();
-                let mut cursor = 0.0_f32;
-                let period = (dash + gap).max(0.001);
-                let mut walked = 0.0_f32;
-                let n = points.len();
-                for index in 0..=n {
-                    let (x, y) = points[index % n];
-                    if index > 0 {
-                        let (px, py) = points[index - 1];
-                        let len = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
-                        if len > 0.0 {
-                            let start_len = walked;
-                            let end_len = walked + len;
-                            // 把本段拆到各个 dash 区间。
-                            let mut cursor_t = start_len;
-                            while cursor_t < end_len - 0.0001 {
-                                let period_pos = cursor_t % period;
-                                if period_pos < dash {
-                                    let take = (dash - period_pos).min(end_len - cursor_t);
-                                    let t0 = (cursor_t - start_len) / len;
-                                    let t1 = (cursor_t + take - start_len) / len;
-                                    let ax = px + (x - px) * t0;
-                                    let ay = py + (y - py) * t0;
-                                    let bx = px + (x - px) * t1;
-                                    let by = py + (y - py) * t1;
-                                    if segment.is_empty() {
-                                        segment.push((ax, ay));
-                                    }
-                                    segment.push((bx, by));
-                                    cursor_t += take;
-                                    if (cursor_t - start_len) / len >= 0.9999
-                                        || (cursor_t % period).abs() < 0.0001
-                                        || period_pos + take >= dash - 0.0001
-                                    {
-                                        if segment.len() >= 2 {
-                                            self.paint_dash(&segment, stroke.color, stroke.width);
-                                        }
-                                        segment.clear();
-                                    }
-                                } else {
-                                    if segment.len() >= 2 {
-                                        self.paint_dash(&segment, stroke.color, stroke.width);
-                                    }
-                                    segment.clear();
-                                    cursor_t += period - period_pos;
-                                }
-                            }
-                            walked = end_len;
-                        }
+                for path in dash_subpaths(&points, dash, gap, true) {
+                    if path.len() >= 2 {
+                        self.paint_dash(&path, stroke.color, stroke.width);
                     }
-                    let _ = cursor;
-                    cursor = walked;
                 }
-                if segment.len() >= 2 {
-                    self.paint_dash(&segment, stroke.color, stroke.width);
-                }
-                let _ = half;
             } else {
+                let half = (stroke.width * self.scale * 0.5).max(0.5);
                 self.paint_round_rect(
                     stroke_rect,
                     stroke_radius,
@@ -3445,9 +3734,12 @@ impl Painter for SurfacePainter<'_> {
             return;
         }
         let units: Vec<u16> = run.text.encode_utf16().collect();
+        if self.caption_fonts {
+            self.surface.set_latin_split(!upstream::has_cjk(&run.text));
+        }
         let scale = self.scale;
         let size = (run.size * scale).round().max(1.0) as i32;
-        let bold = matches!(run.weight, Weight::Medium);
+        let bold = matches!(run.weight, Weight::Medium | Weight::DemiBold);
         let width_px = self.surface.text_width(&units, size, bold);
         if width_px <= 0 {
             return;
@@ -3479,6 +3771,64 @@ impl Painter for SurfacePainter<'_> {
         self.surface
             .plain_text(&units, bounds, size, bold, flags, color);
         self.surface.set_clip_rect(Some(previous));
+    }
+
+    fn image(&mut self, rect: Rect, name: &str, alpha: f32) {
+        use upstream::icon_rgba;
+        if alpha <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let Some(data) = icon_rgba(name) else {
+            return;
+        };
+        let scale = self.scale;
+        let left = rect.x * scale;
+        let top = rect.y * scale;
+        let width = rect.w * scale;
+        let height = rect.h * scale;
+        let bounds = [
+            left.floor() as i32,
+            top.floor() as i32,
+            (left + width).ceil() as i32,
+            (top + height).ceil() as i32,
+        ];
+        let size = 40.0_f32;
+        let sample = |x: i32, y: i32| -> [f32; 4] {
+            let u = (x as f32 + 0.5 - left) / width * size - 0.5;
+            let v = (y as f32 + 0.5 - top) / height * size - 0.5;
+            let x0 = u.floor() as i32;
+            let y0 = v.floor() as i32;
+            let fx = u - x0 as f32;
+            let fy = v - y0 as f32;
+            let mut out = [0.0_f32; 4];
+            for (dy, wy) in [(0, 1.0 - fy), (1, fy)] {
+                for (dx, wx) in [(0, 1.0 - fx), (1, fx)] {
+                    let sx = (x0 + dx).clamp(0, size as i32 - 1) as usize;
+                    let sy = (y0 + dy).clamp(0, size as i32 - 1) as usize;
+                    let index = (sy * size as usize + sx) * 4;
+                    let weight = wx * wy;
+                    for channel in 0..4 {
+                        out[channel] += f32::from(data[index + channel]) * weight;
+                    }
+                }
+            }
+            out
+        };
+        self.surface.for_each_pixel(bounds, |x, y| {
+            let pixel = sample(x, y);
+            let a = (pixel[3] / 255.0) * alpha;
+            if a <= 0.002 {
+                return None;
+            }
+            Some((
+                [
+                    pixel[2].clamp(0.0, 255.0) as u8,
+                    pixel[1].clamp(0.0, 255.0) as u8,
+                    pixel[0].clamp(0.0, 255.0) as u8,
+                ],
+                alpha_byte(a),
+            ))
+        });
     }
 
     fn push_clip(&mut self, rect: Rect) {
@@ -5180,6 +5530,17 @@ pub struct PreviewPainter {
 
 struct PreviewFrame {
     surface: Surface,
+    key: PreviewKey,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewKey {
+    size: [i32; 2],
+    card_style: PoliceCardStyle,
+    feed: PoliceFeedMode,
+    recent_lines: u8,
+    display: Display,
+    police_display: crate::PoliceDisplay,
 }
 
 impl PreviewPainter {
@@ -5187,6 +5548,7 @@ impl PreviewPainter {
         self.panels = Default::default();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         target: HDC,
@@ -5195,6 +5557,7 @@ impl PreviewPainter {
         mut panel: HudPanel,
         settings: &Settings,
         layout: Option<&HudLayout>,
+        preview_scale: f32,
     ) {
         if width < 1 || height < 1 {
             return;
@@ -5202,11 +5565,16 @@ impl PreviewPainter {
         let Some(index) = Module::ALL.iter().position(|&current| current == module) else {
             return;
         };
+        let key = PreviewKey {
+            size: [width, height],
+            card_style: settings.subtitle_styles.police_card_style,
+            feed: settings.subtitle_styles.police_feed,
+            recent_lines: settings.subtitle_styles.recent_police_lines(),
+            display: settings.channel_display(Channel::Police),
+            police_display: settings.subtitle_styles.police_display,
+        };
         let cache = &mut self.panels[index];
-        if cache
-            .as_ref()
-            .is_none_or(|frame| frame.surface.size() != [width, height])
-        {
+        if cache.as_ref().is_none_or(|frame| frame.key != key) {
             let Ok(mut surface) = Surface::new(width, height) else {
                 return;
             };
@@ -5221,8 +5589,8 @@ impl PreviewPainter {
             panel.set_preview_height(height);
             surface.set_font_family(settings.subtitle_styles.blocks.get(module).font_family());
             surface.set_letter_spacing(panel.letter_spacing);
-            draw_sample(&mut surface, panel, module, settings, layout);
-            *cache = Some(PreviewFrame { surface });
+            draw_sample(&mut surface, panel, module, settings, layout, preview_scale);
+            *cache = Some(PreviewFrame { surface, key });
         }
         if let Some(frame) = cache {
             frame.surface.blit(target, x, y);
@@ -5245,13 +5613,39 @@ fn sample_caption(text: &str, original: &str, speaker: &str) -> Caption {
     }
 }
 
+fn paint_upstream_preview(
+    surface: &mut Surface,
+    elements: &[Element],
+    bounds: Rect,
+    preview_scale: f32,
+    caption_fonts: bool,
+) {
+    let [width, height] = surface.size();
+    if bounds.w <= 0.0 || bounds.h <= 0.0 || width < 1 || height < 1 {
+        return;
+    }
+    let scale = preview_scale
+        .min(width as f32 / bounds.w)
+        .min(height as f32 / bounds.h)
+        .max(0.05);
+    let mut painter = SurfacePainter {
+        surface,
+        scale,
+        clip_stack: vec![[0, 0, width, height]],
+        caption_fonts,
+    };
+    painter.draw(elements);
+}
+
 fn draw_sample(
     surface: &mut Surface,
     panel: HudPanel,
     module: Module,
     settings: &Settings,
     layout: Option<&HudLayout>,
+    preview_scale: f32,
 ) {
+    let upstream_style = settings.subtitle_styles.police_card_style == PoliceCardStyle::Upstream;
     match module {
         Module::Dialogue => draw_caption(
             surface,
@@ -5282,6 +5676,40 @@ fn draw_sample(
                 "dispatch",
             );
             let display = settings.channel_display(Channel::Police);
+            if upstream_style {
+                // 上游样式固定展示上游栈的并发效果（最多三行），不受
+                // 「单条 / 多条最多保留」这两个原版设置影响。
+                let mut items: Vec<upstream::CaptionItem> = Vec::new();
+                let second =
+                    sample_caption("地面单位正在接近。", "Ground unit approaching.", "officer");
+                let third = sample_caption(
+                    "空中单位已抵达搜索区。",
+                    "Air unit over the search area.",
+                    "heli",
+                );
+                for caption in [&third, &second, &first]
+                    .into_iter()
+                    .take(settings.subtitle_styles.upstream_feed_limit())
+                {
+                    if let Some(item) = upstream::item_from_caption(caption, display, 0.0) {
+                        items.push(item);
+                    }
+                }
+                surface
+                    .set_font_family(settings.subtitle_styles.blocks.police_status.font_family());
+                surface.set_latin_split(true);
+                surface.set_letter_spacing(0);
+                let frame = {
+                    let metrics = SurfaceMetrics {
+                        surface: std::cell::RefCell::new(surface),
+                        caption_fonts: true,
+                    };
+                    let mut engine = upstream::CaptionEngine::default();
+                    engine.update(1.0, &items, true, 1920.0, false, &metrics)
+                };
+                paint_upstream_preview(surface, &frame.elements, frame.bounds, preview_scale, true);
+                return;
+            }
             if settings.subtitle_styles.police_feed == PoliceFeedMode::Recent {
                 let second =
                     sample_caption("地面单位正在接近。", "Ground unit approaching.", "officer");
@@ -5304,6 +5732,40 @@ fn draw_sample(
             }
         }
         Module::PoliceStatus => {
+            if upstream_style {
+                surface
+                    .set_font_family(settings.subtitle_styles.blocks.police_status.font_family());
+                surface.set_latin_split(false);
+                surface.set_letter_spacing(0);
+                let status = upstream::preview_status();
+                let frame = {
+                    let metrics = SurfaceMetrics {
+                        surface: std::cell::RefCell::new(surface),
+                        caption_fonts: false,
+                    };
+                    let mut engine = upstream::Engine::default();
+                    engine.update(
+                        Input {
+                            wall: 1.0,
+                            audio_now: 1.0,
+                            reduced_motion: true,
+                            caption_visible: false,
+                            has_video_area: true,
+                        },
+                        Some(&status),
+                        &[],
+                        &metrics,
+                    )
+                };
+                paint_upstream_preview(
+                    surface,
+                    &frame.elements,
+                    frame.bounds,
+                    preview_scale,
+                    false,
+                );
+                return;
+            }
             draw_card(
                 surface,
                 panel,

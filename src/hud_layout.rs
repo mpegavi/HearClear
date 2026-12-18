@@ -120,12 +120,23 @@ impl HudPanel {
         let block = styles.blocks.get(module);
         let is_lyrics = module == Module::Lyrics;
         let recent_police = styles.police_feed == PoliceFeedMode::Recent;
+        let upstream_police =
+            styles.police_card_style == crate::settings::PoliceCardStyle::Upstream;
+        let height_scale = f64::from(height) / DESIGN_HEIGHT;
+        let viewport_scale = height_scale.min(f64::from(width) / DESIGN_WIDTH);
+        // 上游 2.2.5.9 画布按 1920x1080 设计像素缩放：警情卡贴在左上角
+        // (32,140)，名义尺寸 300x568；警频字幕默认同样从 (32,140) 起，拖放
+        // 占用范围 620x324，实际窗宽高由字幕栈内容动态量体。
+        let margin_x = (32.0 * viewport_scale).round() as i32;
+        let margin_y = (140.0 * viewport_scale).round() as i32;
+        let upstream_status_w = (300.0 * viewport_scale).round() as i32;
+        let upstream_status_h = (568.0 * viewport_scale).round() as i32;
+        let upstream_radio_w = (620.0 * viewport_scale).round() as i32;
+        let upstream_radio_h = (324.0 * viewport_scale).round() as i32;
         let lyrics_mode = styles.lyrics_mode(layout);
         let imported = layout
             .filter(|_| !is_lyrics || styles.lyrics_position == LyricsPosition::FollowLayout)
             .map(|layout| layout.place_adjusted(module, width as u32, height as u32, block));
-        let height_scale = f64::from(height) / DESIGN_HEIGHT;
-        let viewport_scale = height_scale.min(f64::from(width) / DESIGN_WIDTH);
 
         let font_size = match (block.text_size, imported) {
             (Some(size), _) => f64::from(size) * viewport_scale,
@@ -219,7 +230,26 @@ impl HudPanel {
                     caption_width,
                     caption_height,
                 ],
-                Module::PoliceRadio => [width * 3 / 100, height / 8, width / 3, caption_height],
+                Module::PoliceRadio => {
+                    if upstream_police {
+                        // 上游警频字幕条默认在左上角 policeStack 内，位于警情卡
+                        // 下方；名义拖放范围 620x324。
+                        [
+                            margin_x,
+                            margin_y,
+                            upstream_radio_w.max(1),
+                            upstream_radio_h.max(1),
+                        ]
+                    } else {
+                        [width * 3 / 100, height / 8, width / 3, caption_height]
+                    }
+                }
+                Module::PoliceStatus if upstream_police => [
+                    margin_x,
+                    margin_y,
+                    upstream_status_w.max(1),
+                    upstream_status_h.max(1),
+                ],
                 Module::PoliceStatus => {
                     let [radio_x, radio_y, radio_width, radio_rows] =
                         Self::place(Module::PoliceRadio, [width, height], settings, layout).bounds;
@@ -236,7 +266,7 @@ impl HudPanel {
                     // 卡片压在列表下面时，列表长到 6 条就会被盖住两行（现场表现
                     // 就是「设置 6 条只看到 4 条」）。所以列表与卡片改成并排：
                     // 列表在左、卡片在右，两者各自吃满整列高度，互不遮挡。
-                    if stacked && room >= font_size * 8 {
+                    if stacked && !upstream_police && room >= font_size * 8 {
                         [
                             radio_x + radio_width + gap,
                             radio_y,
@@ -306,13 +336,22 @@ impl HudPanel {
                     panel_height = (font_size * 2).max(prefix_size * 6 / 5);
                 }
             }
-        } else if module == Module::PoliceRadio && recent_police {
+        } else if module == Module::PoliceRadio && recent_police && !upstream_police {
             panel_width = panel_width.max(font_size * 12);
-            let rows = i32::from(styles.recent_police_lines()).max(2);
+            let rows = i32::from(styles.recent_police_lines()).max(1);
             // 每行实际占 `4/3 font_size`，再加上下留白；上限给到 52% 屏幕，
             // 否则「设置 6 条」会被屏幕高度提前截断（窗口自己也会按内容量体）。
             panel_height =
                 panel_height.max((font_size * (3 * rows / 2 + 2)).min(height * 52 / 100));
+        } else if module == Module::PoliceRadio && upstream_police {
+            // 上游外观的窗宽高由字幕栈按内容量体；布局框只保留拖放范围。
+            panel_width = panel_width.max(upstream_radio_w);
+            panel_height = panel_height.max(upstream_radio_h);
+        } else if module == Module::PoliceStatus && upstream_police {
+            // 上游警情卡名义范围固定 300x568（1080p 基准）；实际卡宽高由
+            // 动态状态卡按内容在 260..300 / 上限 520 内量体。
+            panel_width = panel_width.max(upstream_status_w);
+            panel_height = panel_height.max(upstream_status_h);
         } else if module == Module::PoliceStatus {
             // 方案 §06.2：卡宽默认 320（1080p 基准），可配 260–420，按当前窗口高度
             // 等比缩放；用户在布局里固定过模块尺寸时（下面的 `block.size`）仍以用户为准。
@@ -401,6 +440,99 @@ impl HudPanel {
         self.bounds[3] = height;
         self.max_height = height;
     }
+}
+
+/// 把模块面板放到视口里的最终位置（视口原点 + 设计坐标）。
+#[cfg(any(windows, test))]
+pub(crate) fn place(
+    module: Module,
+    [x, y, width, height]: [i32; 4],
+    settings: &Settings,
+    layout: Option<&HudLayout>,
+) -> HudPanel {
+    let mut panel = HudPanel::place(module, [width, height], settings, layout);
+    panel.bounds[0] += x;
+    panel.bounds[1] += y;
+    panel
+}
+
+/// 上游 2.2.5.9：警情卡与警频字幕条默认共享左上角 policeStack 锚点。
+/// 两者名义框重叠是设计，不是碰撞，不能被通用避让规则推走。
+#[cfg(any(windows, test))]
+pub(crate) fn upstream_police_shares_anchor(
+    module: Module,
+    style: crate::settings::PoliceCardStyle,
+) -> bool {
+    style == crate::settings::PoliceCardStyle::Upstream
+        && matches!(module, Module::PoliceRadio | Module::PoliceStatus)
+}
+
+/// 按视口与可见模块算出一组面板位置。
+#[cfg(any(windows, test))]
+pub(crate) fn compose_panels(
+    bounds: [i32; 4],
+    settings: &Settings,
+    layout: Option<&HudLayout>,
+    active: [bool; Module::ALL.len()],
+) -> [Option<HudPanel>; Module::ALL.len()] {
+    let [x, y, width, height] = bounds;
+    let mut obstacles = Vec::with_capacity(7);
+    // Reserve the game's usual subtitle band. HearClear has no live geometry for it.
+    obstacles.push([
+        x + width / 10,
+        y + height * 76 / 100,
+        width * 8 / 10,
+        height * 10 / 100,
+    ]);
+    let mut result = Module::ALL.map(|module| {
+        let block = settings.subtitle_styles.blocks.get(module);
+        let imported = layout.is_some()
+            && (module != Module::Lyrics
+                || settings.subtitle_styles.lyrics_position == crate::LyricsPosition::FollowLayout);
+        (imported || block.position.is_some()).then(|| place(module, bounds, settings, layout))
+    });
+    let mut pinned = [false; Module::ALL.len()];
+    for (i, panel) in result.iter_mut().enumerate() {
+        if active[i] {
+            if let Some(panel) = panel {
+                pinned[i] = true;
+                obstacles.push(panel.bounds);
+            }
+        } else {
+            *panel = None;
+        }
+    }
+    // Preserve the broadcast anchor, then place the detail card and dialogue.
+    // Lyrics yield to readable speech if the same portion of the screen is needed.
+    let card_style = settings.subtitle_styles.police_card_style;
+    for index in [3, 4, 0, 2, 1] {
+        if !active[index] || pinned[index] {
+            continue;
+        }
+        let module = Module::ALL[index];
+        let base = place(module, bounds, settings, layout);
+        // 上游 2.2.5.9 的警情卡与警频默认共享左上角 policeStack 锚点：
+        // 警情卡与警频名义框重叠是设计，不是碰撞，不能被通用避让推走。
+        let available = if upstream_police_shares_anchor(module, card_style) {
+            Some(base)
+        } else {
+            base.avoid_vertical(bounds, &obstacles).or_else(|| {
+                let minimum = if module == Module::PoliceStatus { 6 } else { 3 };
+                let [_, _, _, height] = base.bounds;
+                let mut compact = base;
+                compact.bounds[3] = (base.font_size * minimum).min(height);
+                if base.top_inset.is_none() {
+                    compact.bounds[1] += height - compact.bounds[3];
+                }
+                compact.avoid_vertical(bounds, &obstacles)
+            })
+        };
+        result[index] = available.or_else(|| (module != Module::Lyrics).then_some(base));
+        if let Some(panel) = result[index] {
+            obstacles.push(panel.bounds);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -535,6 +667,80 @@ mod tests {
         let feed = HudPanel::place(Module::PoliceRadio, [width, height], &settings, None);
         let card = HudPanel::place(Module::PoliceStatus, [width, height], &settings, None);
         assert!(card.bounds[1] > feed.bounds[1]);
+    }
+
+    #[test]
+    fn upstream_police_panels_share_the_2259_top_left_anchor_and_footprints() {
+        // 上游 2.2.5.9：警情卡与警频字幕条默认同属左上角 policeStack，
+        // 边距 32,140；警情名义 300x568，警频拖放范围 620x324。字幕条实际
+        // 位置由渲染端按卡片/通报高度动态叠在下方，不再靠静态布局留高度。
+        let mut settings = Settings::default();
+        settings.subtitle_styles.police_card_style = crate::settings::PoliceCardStyle::Upstream;
+        let [width, height] = [1920, 1080];
+        let radio = HudPanel::place(Module::PoliceRadio, [width, height], &settings, None);
+        let card = HudPanel::place(Module::PoliceStatus, [width, height], &settings, None);
+        assert_eq!(radio.bounds, [32, 140, 620, 324]);
+        assert_eq!(card.bounds, [32, 140, 300, 568]);
+        assert_eq!(footprint(Module::PoliceStatus, 0.02, 0.13), (300.0, 568.0));
+        assert_eq!(footprint(Module::PoliceRadio, 0.02, 0.13), (620.0, 324.0));
+
+        // 双语 Recent 多行只改变动态字幕窗的内容高度，名义拖放框不变。
+        settings.subtitle_styles.police_feed = PoliceFeedMode::Recent;
+        settings.subtitle_styles.police_recent_lines = Some(3);
+        settings.display = crate::settings::Display::Bilingual;
+        let bilingual = HudPanel::place(Module::PoliceRadio, [width, height], &settings, None);
+        assert_eq!(bilingual.bounds, [32, 140, 620, 324]);
+
+        // 2K 按 1920x1080 比例缩放同一锚点与尺寸。
+        let radio = HudPanel::place(Module::PoliceRadio, [2560, 1440], &settings, None);
+        let card = HudPanel::place(Module::PoliceStatus, [2560, 1440], &settings, None);
+        assert_eq!(radio.bounds, [43, 187, 827, 432]);
+        assert_eq!(card.bounds, [43, 187, 400, 757]);
+
+        // 玩家单独拖过警频位置时保留该位置（此时不再与状态卡同锚点，
+        // 字幕条按自己的位置显示，不做卡片下方偏移）。
+        settings.subtitle_styles.blocks.police_radio.position =
+            Some(crate::settings::HudPosition { x: 0.5, y: 0.5 });
+        let moved = HudPanel::place(Module::PoliceRadio, [width, height], &settings, None);
+        assert_eq!(moved.bounds[0], 960);
+        assert_eq!(moved.bounds[1], 540);
+    }
+
+    #[test]
+    fn composed_upstream_panels_keep_the_shared_police_anchor() {
+        // 上游 2.2.5.9：警情卡与警频字幕条落在同一个左上角锚点，
+        // 名义框重叠是设计，通用避让不能把它们推开（否则字幕会跳位置）。
+        let mut settings = Settings::default();
+        settings.subtitle_styles.police_card_style = crate::settings::PoliceCardStyle::Upstream;
+        let active = [false, false, false, true, true];
+        let panels = compose_panels([0, 0, 1920, 1080], &settings, None, active);
+        let index_of = |module: Module| {
+            Module::ALL
+                .iter()
+                .position(|candidate| *candidate == module)
+                .expect("module slot")
+        };
+        let radio = panels[index_of(Module::PoliceRadio)].expect("radio panel");
+        let card = panels[index_of(Module::PoliceStatus)].expect("status panel");
+        assert_eq!(radio.bounds, [32, 140, 620, 324]);
+        assert_eq!(card.bounds, [32, 140, 300, 568]);
+        assert_eq!(radio.bounds[0], card.bounds[0]);
+        assert_eq!(radio.bounds[1], card.bounds[1]);
+
+        // 常驻卡仍然按通用避让排布，不会因为上游模式被固定住。
+        settings.subtitle_styles.police_card_style = crate::settings::PoliceCardStyle::Persistent;
+        assert!(!upstream_police_shares_anchor(
+            Module::PoliceRadio,
+            settings.subtitle_styles.police_card_style
+        ));
+        let panels = compose_panels([0, 0, 1920, 1080], &settings, None, active);
+        let radio = panels[index_of(Module::PoliceRadio)].expect("radio panel");
+        let card = panels[index_of(Module::PoliceStatus)].expect("status panel");
+        assert_ne!(
+            (radio.bounds[0], radio.bounds[1]),
+            (card.bounds[0], card.bounds[1]),
+            "persistent card keeps the regular collision avoidance"
+        );
     }
 
     #[test]
@@ -820,7 +1026,7 @@ pub fn footprint(module: Module, x: f64, y: f64) -> (f64, f64) {
         Module::Lyrics if y >= 0.60 && (0.10..=0.65).contains(&x) => (840.0, 96.0),
         Module::Lyrics => (396.0, 420.0),
         Module::PoliceStatus => (300.0, 568.0),
-        Module::PoliceRadio => (500.0, 324.0),
+        Module::PoliceRadio => (620.0, 324.0),
     }
 }
 

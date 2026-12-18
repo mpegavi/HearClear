@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn a_displaced_long_line_cannot_return_before_its_deadline() {
-        // 长播报被 12 条短播报挤下屏幕，但它的停留期限还远没有到。
+        // 长播报被 10 条短播报挤下屏幕，但它的停留期限还远没有到。
         // 短播报过期后队列空了，这时长播报又被同一段音频报上来——
         // 不能重新出现，否则已经退场的话会回来，还多拿一整段停留时间。
         let long = Broadcast::new(

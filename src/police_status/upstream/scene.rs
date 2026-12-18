@@ -92,6 +92,7 @@ impl Rect {
 pub(crate) enum Weight {
     Regular,
     Medium,
+    DemiBold,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +164,12 @@ pub(crate) enum Element {
         end_angle: f32,
     },
     Text(TextRun),
+    /// 预栅格化上游图标（`icons.rs`），`rect` 为设计坐标下的正方形区域。
+    Image {
+        rect: Rect,
+        name: &'static str,
+        alpha: f32,
+    },
     PushClip(Rect),
     PopClip,
 }
@@ -171,6 +178,17 @@ pub(crate) enum Element {
 pub(crate) trait Metrics {
     fn advance(&self, text: &str, size: f32, weight: Weight) -> f32;
     fn line_height(&self, size: f32, weight: Weight) -> f32;
+
+    /// 上游 `captionFont` 的字体回退：含中文用状态卡字体行高，
+    /// 纯西文用 Roboto Condensed 行高。
+    fn line_height_for(&self, _text: &str, size: f32, weight: Weight) -> f32 {
+        self.line_height(size, weight)
+    }
+
+    /// 上游原文行与正文一样按 `captionFont(text)` 选字体，因此行高也随文本语言变化。
+    fn source_line_height(&self, text: &str, size: f32, weight: Weight) -> f32 {
+        self.line_height_for(text, size, weight)
+    }
 }
 
 /// 绘制适配器接口，坐标均为设计坐标（1080p 基准）。
@@ -205,6 +223,7 @@ pub(crate) trait Painter {
         end_angle: f32,
     );
     fn text(&mut self, run: &TextRun);
+    fn image(&mut self, rect: Rect, name: &str, alpha: f32);
     fn push_clip(&mut self, rect: Rect);
     fn pop_clip(&mut self);
 }

@@ -134,6 +134,13 @@ pub(crate) struct WantedStyle {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Action {
+    pub state: String,
+    pub label: String,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Threat {
     pub label: String,
     pub certainty: String,
@@ -232,6 +239,7 @@ pub(crate) struct UpstreamStatus {
     pub visual: Option<Vision>,
     pub search: Option<Search>,
     pub wanted_style: Option<WantedStyle>,
+    pub action: Option<Action>,
     pub threat: Option<Threat>,
     pub tracker: Option<Tracker>,
     pub mobility: Option<Mobility>,
@@ -254,6 +262,7 @@ impl UpstreamStatus {
         self.visual.is_none()
             && self.search.is_none()
             && self.wanted_style.is_none()
+            && self.action.is_none()
             && self.threat.is_none()
             && self.tracker.is_none()
             && self.mobility.is_none()
@@ -1099,6 +1108,7 @@ fn refresh_wanted_style<'a>(
         // 上游 `if phase:` 才写 wantedStyle：没有阶段也没有目视时保留上一次的
         // 样式（部分清除不清 wantedStyle；只有全体清除会连状态一起清掉）。
         status.wanted_style = previous.cloned();
+        refresh_action(&mut status);
         return status;
     };
     let known = style_known(
@@ -1180,7 +1190,125 @@ fn refresh_wanted_style<'a>(
         state: style_state.to_owned(),
         updated_at,
     });
+    refresh_action(&mut status);
     status
+}
+
+/// 上游 `_refresh_action`：把通缉样式、目视、搜索合成状态卡标题徽标用的 action。
+fn refresh_action(status: &mut UpstreamStatus) {
+    let visual_state = status
+        .visual
+        .as_ref()
+        .map(|visual| visual.state.as_str())
+        .unwrap_or("");
+    let visual_at = status
+        .visual
+        .as_ref()
+        .map(|visual| visual.updated_at)
+        .unwrap_or(-1.0);
+    let search_state = status
+        .search
+        .as_ref()
+        .map(|search| search.state.as_str())
+        .unwrap_or("");
+    let search_at = status
+        .search
+        .as_ref()
+        .map(|search| search.updated_at)
+        .unwrap_or(-1.0);
+    let has_search = status.search.is_some();
+    let style_state = status
+        .wanted_style
+        .as_ref()
+        .map(|style| style.state.clone());
+    let style_at = status
+        .wanted_style
+        .as_ref()
+        .map(|style| style.updated_at)
+        .unwrap_or(-1.0);
+    let has_style = style_state.is_some();
+    let has_visual = status.visual.is_some();
+    let mut state = style_state
+        .clone()
+        .unwrap_or_else(|| "responding".to_owned());
+    if !has_style && matches!(visual_state, "reported" | "suspected") {
+        state = "reported".to_owned();
+    }
+    if search_state == "standdown" && search_at >= visual_at.max(style_at) {
+        state = "inactive".to_owned();
+    }
+    if !has_style && !has_visual && !has_search {
+        return;
+    }
+    let mut label = match state.as_str() {
+        "heat_known" => "区域警戒 · 特征已知",
+        "heat_unknown" => "区域警戒 · 特征未知",
+        "inactive" => "各单位撤回",
+        "responding" => "正在响应",
+        "reported" => {
+            if visual_state == "suspected" {
+                "疑似发现"
+            } else {
+                "接到报案"
+            }
+        }
+        "pursuit" => {
+            if visual_state == "regained" {
+                "重新目视"
+            } else {
+                "目视追捕"
+            }
+        }
+        "visual_lost" => {
+            if matches!(search_state, "active" | "ordered") {
+                "失去目视 · 搜寻中"
+            } else {
+                "失去目视"
+            }
+        }
+        _ => "正在响应",
+    }
+    .to_owned();
+    if state == "reported" && visual_state == "suspected" {
+        label = "疑似发现".to_owned();
+    }
+    let search_standdown = search_state == "standdown";
+    let clock =
+        style_at
+            .max(visual_at)
+            .max(if matches!(state.as_str(), "inactive" | "visual_lost") {
+                search_at
+            } else {
+                -1.0
+            });
+    if state == "inactive" {
+        status.mobility = None;
+        status.display_location = None;
+        status.location = None;
+        status.known_location = None;
+        status.deployment_location = None;
+        status.appearance = None;
+        status.people.clear();
+        status.clothing.clear();
+        status.deployments.clear();
+        status.deployment_plans.clear();
+        status.deployment_notice = None;
+        status.threat = None;
+        status.tracker = None;
+    } else if state == "pursuit" || search_standdown {
+        // 上游 `_refresh_action`：追捕阶段或已撤回的搜索事实不再保留。
+        status.search = None;
+    }
+    status.action = Some(Action {
+        state: state.clone(),
+        label,
+        updated_at: clock,
+    });
+    // 上游 `_refresh_action` 同时把 wantedStyle 同步为 action 状态。
+    status.wanted_style = Some(WantedStyle {
+        state,
+        updated_at: clock,
+    });
 }
 
 /// 没有上一次样式可对比时，当前样式状态最早开始生效的时刻。
@@ -1252,6 +1380,7 @@ pub(crate) fn build_with(
         suspects,
         intelligence_update,
         wanted_style: None,
+        action: None,
     };
     refresh_wanted_style(status, fields, previous_wanted_style, None)
 }
@@ -1600,15 +1729,23 @@ mod tests {
         ]));
         let style = lost_searching.wanted_style.clone().expect("style");
         assert_eq!(style.state, "visual_lost");
-        // 上游：样式状态不变时 updatedAt 保持不变（搜索通报不改写它）。
-        assert_eq!(style.updated_at, 10.0);
+        // 2.2.5.9 `_refresh_action`：visual_lost 的时钟取样式、目视与搜索时间最大值，
+        // 并同步回 wantedStyle。
+        assert_eq!(style.updated_at, 12.0);
+        assert_eq!(
+            lost_searching
+                .action
+                .as_ref()
+                .map(|action| (action.state.as_str(), action.updated_at)),
+            Some(("visual_lost", 12.0))
+        );
         assert_eq!(
             lost_searching
                 .search
                 .as_ref()
                 .map(|search| search.state.as_str()),
             Some("active"),
-            "pursuit/lost 不再丢弃搜索事实，交给搜索详情行显示"
+            "搜索中仍保留搜索事实，标题显示「失去目视 · 搜寻中」"
         );
 
         let heat_known = build(&collect(vec![
@@ -1674,7 +1811,7 @@ mod tests {
     }
 
     #[test]
-    fn standdown_keeps_intel_and_marks_search() {
+    fn standdown_marks_action_inactive_and_clears_board_facts() {
         let fields = collect(vec![
             field(
                 "visual",
@@ -1714,20 +1851,29 @@ mod tests {
             ),
         ]);
         let status = build(&fields);
-        // 上游 isStandDown 只由搜索状态决定；情报不被清空，只隐藏事实列。
+        // 2.2.5.9 `_refresh_action`：较新的 standdown 搜索把 action 置为 inactive，
+        // 清掉看板/事故事实；搜索事实保留，标题显示「各单位撤回」。
         assert_eq!(
             status.search.as_ref().map(|search| search.state.as_str()),
             Some("standdown")
         );
         assert_eq!(
+            status.action.as_ref().map(|action| (
+                action.state.as_str(),
+                action.label.as_str(),
+                action.updated_at
+            )),
+            Some(("inactive", "各单位撤回", 20.0))
+        );
+        assert_eq!(
             status
                 .wanted_style
                 .as_ref()
-                .map(|style| style.state.as_str()),
-            Some("visual_lost")
+                .map(|style| (style.state.as_str(), style.updated_at)),
+            Some(("inactive", 20.0))
         );
-        assert!(status.mobility.is_some());
-        assert_eq!(status.people.len(), 1);
+        assert!(status.mobility.is_none());
+        assert!(status.people.is_empty());
     }
 
     #[test]
@@ -1821,9 +1967,10 @@ mod tests {
             20.0,
         )
         .expect("p");
+        // 2.2.5.9 action 时钟取 wantedStyle 与 visual 的最大值并同步回样式。
         assert_eq!(
             (pursuit_again.state.as_str(), pursuit_again.updated_at),
-            ("pursuit", 10.0)
+            ("pursuit", 20.0)
         );
     }
 

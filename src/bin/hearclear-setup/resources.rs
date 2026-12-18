@@ -130,6 +130,15 @@ pub fn install_subtitle_updates(
 ) -> Result<Vec<String>> {
     check_cancel(cancel)?;
     let surveys = hearclear::subtitle_updates::survey(resource_root, locale, index);
+    let mut skipped = Vec::new();
+    for survey in &surveys {
+        if matches!(
+            survey.status,
+            hearclear::subtitle_updates::Status::IncompatibleAudio { .. }
+        ) {
+            skipped.push(subtitle_resource_label(&survey.resource_id));
+        }
+    }
     let mut installed = Vec::new();
     let mut failures = Vec::new();
     for survey in surveys {
@@ -244,6 +253,12 @@ pub fn install_subtitle_updates(
             }),
         }
     }
+    if !skipped.is_empty() {
+        installed.push(format!(
+            "{}字幕包与当前识别库音频修订不一致，本次已跳过；请先更新对应识别库，或等待上游字幕包适配当前识别库后再试。",
+            skipped.join("、")
+        ));
+    }
     if !failures.is_empty() {
         installed.extend(failures);
         return Err(installed.join("\n").into());
@@ -253,7 +268,7 @@ pub fn install_subtitle_updates(
 
 /// 字幕语言包条目对应的识别库名称：与「资源下载」页复选框上的包名
 ///（`Pack::label()`）完全一致，提示「需先更新识别库：…」时才对得上那一行。
-#[cfg(windows)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn subtitle_resource_label(resource_id: &str) -> &'static str {
     let pack = match resource_id {
         "radio" => Pack::Radio,
@@ -263,6 +278,64 @@ pub fn subtitle_resource_label(resource_id: &str) -> &'static str {
         _ => return "识别库",
     };
     pack.label()
+}
+
+/// 字幕语言包状态文字。`outdated` 的库还有新版识别库可装，`mismatched`
+/// 的库已经是最新、只是上游翻译索引绑定的音频修订和它不一致。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn subtitle_status_text(
+    available: &[u64],
+    outdated: &[&str],
+    mismatched: &[&str],
+    current: usize,
+    missing: usize,
+) -> String {
+    use std::fmt::Write;
+    let mut detail = String::new();
+    if !available.is_empty() {
+        let bytes: u64 = available.iter().sum();
+        let _ = write!(
+            detail,
+            "{} 项可更新 · {}",
+            available.len(),
+            size_text(bytes)
+        );
+        let mut notes = Vec::new();
+        if !outdated.is_empty() {
+            notes.push(format!("{}需先更新识别库", outdated.join("、")));
+        }
+        if !mismatched.is_empty() {
+            notes.push(format!("{}字幕未适配", mismatched.join("、")));
+        }
+        if !notes.is_empty() {
+            let _ = write!(detail, "（{}）", notes.join("，"));
+        }
+    } else if !outdated.is_empty() {
+        let _ = write!(detail, "需先更新识别库：{}", outdated.join("、"));
+        if !mismatched.is_empty() {
+            let _ = write!(detail, "；{}字幕未适配当前识别库", mismatched.join("、"));
+        }
+    } else if !mismatched.is_empty() {
+        let _ = write!(detail, "{}字幕未适配当前识别库", mismatched.join("、"));
+    } else if current > 0 {
+        let _ = write!(detail, "已是最新（{current} 项）");
+    } else if missing > 0 {
+        detail.push_str("安装识别库后可用");
+    } else {
+        detail.push_str("暂无可更新的内容");
+    }
+    detail
+}
+
+/// 体积写法：整库是 GB 级，字幕语言包是 MB/KB 级，统一走这一个函数。
+pub fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
 }
 
 /// Download `item` into the cache (or reuse a verified copy) and hand back the path.
@@ -1596,5 +1669,51 @@ mod tests {
         assert_eq!(date_of("2026-12-7T00:00:00Z"), None);
         assert_eq!(date_of("07.12.2026"), None);
         assert_eq!(date_of(""), None);
+    }
+
+    #[test]
+    fn subtitle_status_names_incompatible_libraries() {
+        use super::{subtitle_resource_label, subtitle_status_text};
+        assert_eq!(subtitle_resource_label("radio"), "电台与播客");
+        assert_eq!(subtitle_resource_label("music"), "音乐歌词");
+        assert_eq!(subtitle_resource_label("npc"), "NPC 对白");
+        assert_eq!(subtitle_resource_label("police_unified"), "警频播报");
+        assert_eq!(subtitle_resource_label("other"), "识别库");
+
+        // 还有可更新项时，也要把被跳过的库写出来，不能装作全部都会更新。
+        assert_eq!(
+            subtitle_status_text(&[1_000_000, 2_000_000], &[], &["警频播报"], 0, 0),
+            "2 项可更新 · 2.9 MB（警频播报字幕未适配）"
+        );
+        assert_eq!(
+            subtitle_status_text(&[1_048_576], &["电台与播客"], &[], 0, 0),
+            "1 项可更新 · 1.0 MB（电台与播客需先更新识别库）"
+        );
+        // 识别库还有新版时提示先更新识别库。
+        assert_eq!(
+            subtitle_status_text(&[], &["警频播报"], &[], 0, 0),
+            "需先更新识别库：警频播报"
+        );
+        // 识别库已是最新、只是上游翻译包的音频修订对不上时，不再叫用户去更新识别库。
+        assert_eq!(
+            subtitle_status_text(&[], &[], &["警频播报"], 0, 0),
+            "警频播报字幕未适配当前识别库"
+        );
+        assert_eq!(
+            subtitle_status_text(&[], &["电台与播客"], &["警频播报"], 0, 0),
+            "需先更新识别库：电台与播客；警频播报字幕未适配当前识别库"
+        );
+        assert_eq!(
+            subtitle_status_text(&[], &[], &[], 3, 0),
+            "已是最新（3 项）"
+        );
+        assert_eq!(
+            subtitle_status_text(&[], &[], &[], 0, 2),
+            "安装识别库后可用"
+        );
+        assert_eq!(
+            subtitle_status_text(&[], &[], &[], 0, 0),
+            "暂无可更新的内容"
+        );
     }
 }

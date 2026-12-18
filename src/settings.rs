@@ -142,13 +142,22 @@ pub enum PoliceDisplay {
     CardOnly,
 }
 
-/// 警情卡外观：默认的 HearClear 常驻文字卡，或上游 Veyra 状态卡。
+/// 警情与警频整套外观：默认的 HearClear 原版（常驻文字卡＋原版警频），
+/// 或上游 Veyra（动态状态卡＋上游警频字幕条）。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PoliceCardStyle {
     #[default]
     Persistent,
     Upstream,
+}
+
+impl PoliceCardStyle {
+    /// 原版的「显示条数」「多条最多保留」只控制原版警频；上游 Veyra 警频按
+    /// 上游算法的并发结果直接进字幕栈（最多三行），不读取这两个设置。
+    pub fn uses_feed_line_settings(self) -> bool {
+        self == Self::Persistent
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -178,8 +187,13 @@ pub const MIN_FONT_SIZE: i32 = 8;
 pub const MIN_RENDERED_FONT_SIZE: i32 = MIN_FONT_SIZE;
 pub const MAX_FONT_SIZE: i32 = 80;
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<i32> = MIN_FONT_SIZE..=MAX_FONT_SIZE;
+/// 上游 Veyra 警频字幕栈的物理行数上限（`visibleCaptionInputs.slice(0, 3)`）。
+/// 这是显示栈容量，不是「显示条数」设置：上游算法同时产出主/副两条并发警频时
+/// 两条都要能各自成行。
+pub const MAX_UPSTREAM_CAPTION_LINES: usize = 3;
+pub const MIN_POLICE_RECENT_LINES: u8 = 1;
 pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
-pub const MAX_POLICE_RECENT_LINES: u8 = 12;
+pub const MAX_POLICE_RECENT_LINES: u8 = 10;
 pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 45;
 pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
 /// 警情卡正文字号的百分比。卡片的所有尺寸都从字号派生，所以一个比例就够。
@@ -421,7 +435,7 @@ pub struct SubtitleStyles {
     pub lyrics_mode: Option<LyricsMode>,
     pub blocks: BlockStyles,
     pub police_display: PoliceDisplay,
-    /// 警情卡外观，默认保留常驻文字卡。
+    /// 警情与警频外观，默认保留 HearClear 原版（常驻文字卡与警频）。
     pub police_card_style: PoliceCardStyle,
     pub police_feed: PoliceFeedMode,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -477,6 +491,12 @@ impl SubtitleStyles {
     pub fn recent_police_lines(&self) -> u8 {
         self.police_recent_lines
             .unwrap_or(DEFAULT_POLICE_RECENT_LINES)
+    }
+
+    /// 上游 Veyra 警频送入字幕栈的条数上限：固定为上游字幕栈容量（三行），
+    /// 与「显示条数」「多条最多保留」无关。
+    pub fn upstream_feed_limit(&self) -> usize {
+        MAX_UPSTREAM_CAPTION_LINES
     }
 
     pub fn police_idle_seconds(&self) -> u8 {
@@ -614,6 +634,9 @@ impl Settings {
                 *POLICE_CARD_SCALE_RANGE.start(),
                 *POLICE_CARD_SCALE_RANGE.end(),
             );
+        }
+        if let Some(lines) = self.subtitle_styles.police_recent_lines.as_mut() {
+            *lines = (*lines).clamp(MIN_POLICE_RECENT_LINES, MAX_POLICE_RECENT_LINES);
         }
         if self.bottom_margin.is_finite() {
             self.bottom_margin = self
@@ -801,8 +824,13 @@ impl Settings {
                 return Err("字幕区域宽高超出预览画面。".into());
             }
         }
-        if !(2..=MAX_POLICE_RECENT_LINES).contains(&self.subtitle_styles.recent_police_lines()) {
-            return Err("警频多条模式请输入 2 到 12 条。".into());
+        if !(MIN_POLICE_RECENT_LINES..=MAX_POLICE_RECENT_LINES)
+            .contains(&self.subtitle_styles.recent_police_lines())
+        {
+            return Err(format!(
+                "警频多条模式请输入 {MIN_POLICE_RECENT_LINES} 到 {MAX_POLICE_RECENT_LINES} 条。"
+            )
+            .into());
         }
         if !POLICE_IDLE_SECONDS_RANGE.contains(&self.subtitle_styles.police_idle_seconds()) {
             return Err("警情卡兼容保留值（旧翻页时长）请输入 10 到 90 秒。".into());
@@ -899,6 +927,23 @@ mod tests {
             serde_json::json!({"police_card_style": "other"})
         )
         .is_err());
+    }
+
+    /// 上游 Veyra 警频的并发条数由上游字幕栈决定（主/副两条同时出现也不被
+    /// 「单条」「多条最多保留」截断）；原版才读取这两个设置。
+    #[test]
+    fn upstream_feed_limit_ignores_original_feed_line_settings() {
+        assert!(PoliceCardStyle::Persistent.uses_feed_line_settings());
+        assert!(!PoliceCardStyle::Upstream.uses_feed_line_settings());
+        let mut styles = SubtitleStyles::default();
+        assert_eq!(styles.upstream_feed_limit(), 3);
+        styles.police_feed = PoliceFeedMode::Latest;
+        assert_eq!(styles.upstream_feed_limit(), 3);
+        styles.police_feed = PoliceFeedMode::Recent;
+        styles.police_recent_lines = Some(1);
+        assert_eq!(styles.upstream_feed_limit(), 3);
+        styles.police_recent_lines = Some(10);
+        assert_eq!(styles.upstream_feed_limit(), 3);
     }
 
     /// 方案 V2 §8.3 的验收字节：调色板给的是 sRGB，画到 GDI 上必须是 BGRA。
@@ -1003,6 +1048,13 @@ mod tests {
         let low = Settings::read(&file)?;
         assert_eq!(low.subtitle_styles.police_idle_seconds(), 10);
         assert_eq!(low.bottom_margin, 0.02);
+        // 旧配置里「多条最多保留」允许到 12，现在上限 10：读取时夹回，不挡启动。
+        fs::write(&file, r#"{"subtitle_styles":{"police_recent_lines":12}}"#)?;
+        let clamped = Settings::read(&file)?;
+        assert_eq!(clamped.subtitle_styles.recent_police_lines(), 10);
+        fs::write(&file, r#"{"subtitle_styles":{"police_recent_lines":0}}"#)?;
+        let clamped_low = Settings::read(&file)?;
+        assert_eq!(clamped_low.subtitle_styles.recent_police_lines(), 1);
 
         let mut invalid_idle = Settings::default();
         invalid_idle.subtitle_styles.police_idle_seconds = Some(200);
@@ -1010,6 +1062,9 @@ mod tests {
         let mut invalid_margin = Settings::default();
         invalid_margin.bottom_margin = 2.0;
         assert!(invalid_margin.save(&file).is_err());
+        let mut invalid_lines = Settings::default();
+        invalid_lines.subtitle_styles.police_recent_lines = Some(11);
+        assert!(invalid_lines.save(&file).is_err());
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

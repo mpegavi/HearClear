@@ -11,11 +11,11 @@ use hearclear::{
     PoliceDisplay, PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY,
     DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_WIDTH, DEFAULT_POLICE_RECENT_LINES,
     LETTER_SPACING_RANGE, MAX_FONT_SIZE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
-    MIN_RENDERED_FONT_SIZE, POLICE_CARD_WIDTH_RANGE, RECOMMENDED_FONT_FAMILY,
-    RECOMMENDED_LATIN_FONT_FAMILY,
+    MAX_UPSTREAM_CAPTION_LINES, MIN_POLICE_RECENT_LINES, MIN_RENDERED_FONT_SIZE,
+    POLICE_CARD_WIDTH_RANGE, RECOMMENDED_FONT_FAMILY, RECOMMENDED_LATIN_FONT_FAMILY,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     ffi::{c_void, OsString},
     mem::{size_of, zeroed},
@@ -48,14 +48,18 @@ use windows_sys::{
                 ODT_STATIC,
             },
             Input::KeyboardAndMouse::{
-                GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU,
-                VK_RWIN, VK_SHIFT, VK_TAB,
+                EnableWindow, GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE,
+                VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB,
             },
             Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS},
             WindowsAndMessaging::*,
         },
     },
 };
+
+/// 「警情与警频外观」下拉框的控件号：切换外观时要通知窗口，
+/// 让只属于原版常驻卡/原版警频的「显示条数」「多条最多保留」跟着启用或停用。
+pub(super) const POLICE_CARD_STYLE_COMBO: usize = 115;
 
 /// 分组标题占一行。控件坐标是按"原来画框时"的留白排的（标题在最上面那 18 px），
 /// 所以换成纯文字标题后每个控件的位置都不用动。
@@ -861,6 +865,12 @@ pub(super) struct PolicePage {
     recent_lines: HWND,
     card_width: HWND,
     lifecycle: HWND,
+    /// 切到上游外观前，原版「显示条数」下拉框的选择。
+    feed_backup: Cell<usize>,
+    /// 切到上游外观前，原版「多条最多保留」输入框的内容。
+    lines_backup: RefCell<String>,
+    /// 当前是否正在显示上游固定三行的只读视图。
+    upstream_view: Cell<bool>,
 }
 
 impl PolicePage {
@@ -886,12 +896,16 @@ impl PolicePage {
         )?;
         form.label(
             [34, settings_layout::combo_label_y(124), 122, 22],
-            "警情卡外观",
+            "警情与警频外观",
         )?;
-        let card_style = form.combo(
+        let card_style = form.combo_with_id(
             [163, 124, 362, 100],
-            &["常驻文字卡（HearClear）", "动态状态卡"],
+            &[
+                "HearClear 原版（常驻卡＋原版警频）",
+                "上游 Veyra（动态状态卡＋上游警频）",
+            ],
             usize::from(styles.police_card_style == PoliceCardStyle::Upstream),
+            POLICE_CARD_STYLE_COMBO,
         )?;
 
         form.group([20, 186, 521, 136], "警频对话")?;
@@ -914,11 +928,11 @@ impl PolicePage {
         )?;
         form.label(
             [244, settings_layout::field_label_y(256), 250, 22],
-            "条（2–12）",
+            "条（1–10）",
         )?;
         form.hint(
             [34, 289, 493, 22],
-            "画面上实际显示的条数也取决于预览区域的高度。",
+            "原版支持下 1–10 条；上游 Veyra 固定 3 行（默认 3 条），不可修改。",
         )?;
 
         form.group([20, 337, 521, 126], "警情卡")?;
@@ -941,10 +955,10 @@ impl PolicePage {
         )?;
         form.hint(
             [34, 431, 493, 32],
-            "两种外观共用「位置预览」里的警情卡位置；卡片宽度与寿命覆盖只作用于常驻文字卡。\r\n\
-寿命覆盖可留空：填 .json 文件名，和 hearclear.json 放同一目录。",
+            "整套切换：动态状态卡同时启用上游警情卡与上游警频（固定三行）。\r\n\
+卡片宽度与寿命覆盖只作用于常驻文字卡；寿命覆盖填同目录 .json 文件名。",
         )?;
-        Ok(Self {
+        let page = Self {
             controls: form.controls,
             display,
             card_style,
@@ -952,7 +966,44 @@ impl PolicePage {
             recent_lines,
             card_width,
             lifecycle,
-        })
+            feed_backup: Cell::new(usize::from(styles.police_feed == PoliceFeedMode::Recent)),
+            lines_backup: RefCell::new(styles.recent_police_lines().to_string()),
+            upstream_view: Cell::new(false),
+        };
+        page.sync_style();
+        Ok(page)
+    }
+
+    /// 上游 Veyra 外观的警频固定三行、不可修改；「显示条数」「多条最多保留」
+    /// 只作用于原版警频。切到上游时灰显控件并显示固定值 3，切回原版恢复原值。
+    pub fn sync_style(&self) {
+        let style = if current(self.card_style) == 1 {
+            PoliceCardStyle::Upstream
+        } else {
+            PoliceCardStyle::Persistent
+        };
+        let enabled = style.uses_feed_line_settings();
+        if enabled {
+            if self.upstream_view.replace(false) {
+                unsafe {
+                    SendMessageW(self.feed, CB_SETCURSEL, self.feed_backup.get(), 0);
+                }
+                set_text(self.recent_lines, &self.lines_backup.borrow());
+            }
+        } else {
+            if !self.upstream_view.replace(true) {
+                self.feed_backup.set(current(self.feed).max(0) as usize);
+                *self.lines_backup.borrow_mut() = entered(self.recent_lines);
+            }
+            // 上游多句同屏由算法驱动，固定最多三行；显示成不能改的 3。
+            unsafe {
+                SendMessageW(self.feed, CB_SETCURSEL, 1, 0);
+            }
+            set_text(self.recent_lines, &MAX_UPSTREAM_CAPTION_LINES.to_string());
+        }
+        for control in [self.feed, self.recent_lines] {
+            unsafe { EnableWindow(control, i32::from(enabled)) };
+        }
     }
 
     pub fn show(&self, visible: bool) {
@@ -976,12 +1027,19 @@ impl PolicePage {
                     .ok_or(error)?;
                 Ok::<_, &str>((value != default).then_some(value))
             };
-        let recent_lines = number(
-            self.recent_lines,
-            2..=MAX_POLICE_RECENT_LINES,
-            DEFAULT_POLICE_RECENT_LINES,
-            "警频多条模式请输入 2 到 12 条。",
-        )?;
+        let upstream = current(self.card_style) == 1;
+        // 上游 Veyra 外观不使用原版「多条最多保留」：控件已停用，保存时
+        // 原样保留旧值，也不因停用控件里的残留文本挡住保存。
+        let recent_lines = if upstream {
+            styles.police_recent_lines
+        } else {
+            number(
+                self.recent_lines,
+                MIN_POLICE_RECENT_LINES..=MAX_POLICE_RECENT_LINES,
+                DEFAULT_POLICE_RECENT_LINES,
+                "警频多条模式请输入 1 到 10 条。",
+            )?
+        };
         // 旧配置的「翻页时长」已经不再影响显示，这里原样保留，不覆盖也不展示。
         let card_width = {
             let text = entered(self.card_width);
@@ -1013,17 +1071,20 @@ impl PolicePage {
         styles.police_recent_lines = recent_lines;
         styles.police_card_width = (card_width != DEFAULT_POLICE_CARD_WIDTH).then_some(card_width);
         styles.police_lifecycle = lifecycle;
-        styles.police_feed = if current(self.feed) == 1 {
-            PoliceFeedMode::Recent
-        } else {
-            PoliceFeedMode::Latest
-        };
+        // 上游视图里下拉框显示的是固定值，不代表用户选择，保存时保留原值。
+        if !upstream {
+            styles.police_feed = if current(self.feed) == 1 {
+                PoliceFeedMode::Recent
+            } else {
+                PoliceFeedMode::Latest
+            };
+        }
         styles.police_display = match current(self.display) {
             0 => PoliceDisplay::RadioOnly,
             2 => PoliceDisplay::CardOnly,
             _ => PoliceDisplay::RadioAndCard,
         };
-        styles.police_card_style = if current(self.card_style) == 1 {
+        styles.police_card_style = if upstream {
             PoliceCardStyle::Upstream
         } else {
             PoliceCardStyle::Persistent
@@ -1032,20 +1093,26 @@ impl PolicePage {
     }
 
     pub fn fill_defaults(&self, styles: &SubtitleStyles) {
+        self.upstream_view.set(false);
+        self.feed_backup
+            .set(usize::from(styles.police_feed == PoliceFeedMode::Recent));
+        *self.lines_backup.borrow_mut() = styles.recent_police_lines().to_string();
         unsafe {
             SendMessageW(
                 self.card_style,
                 CB_SETCURSEL,
                 usize::from(styles.police_card_style == PoliceCardStyle::Upstream),
                 0,
-            )
-        };
+            );
+            SendMessageW(self.feed, CB_SETCURSEL, self.feed_backup.get(), 0);
+        }
         set_text(self.recent_lines, &styles.recent_police_lines().to_string());
         set_text(self.card_width, &styles.police_card_width().to_string());
         set_text(
             self.lifecycle,
             styles.police_lifecycle().unwrap_or_default(),
         );
+        self.sync_style();
     }
 }
 
@@ -1669,6 +1736,24 @@ impl Form {
         Ok(control)
     }
 
+    fn combo_with_id(
+        &mut self,
+        bounds: [i32; 4],
+        options: &[&str],
+        selected: usize,
+        id: usize,
+    ) -> Result<HWND> {
+        let control = self.add(
+            w!("COMBOBOX"),
+            WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+            bounds,
+            id,
+            "",
+        )?;
+        Self::populate_combo(control, options, selected)?;
+        Ok(control)
+    }
+
     fn populate_combo(control: HWND, options: &[&str], selected: usize) -> Result<()> {
         for option in options {
             let text: Vec<_> = option.encode_utf16().chain(Some(0)).collect();
@@ -1981,6 +2066,34 @@ mod tests {
                 Some("police_lifecycle.json")
             );
             assert_eq!(police_styles.police_idle_seconds(), 35);
+            // 原版警频支持 1–10 条；11 及以上仍要报错。
+            set_text(police.recent_lines, "1");
+            police.apply(&mut police_styles)?;
+            assert_eq!(police_styles.recent_police_lines(), 1);
+            set_text(police.recent_lines, "10");
+            police.apply(&mut police_styles)?;
+            assert_eq!(police_styles.recent_police_lines(), 10);
+            set_text(police.recent_lines, "11");
+            assert!(police.apply(&mut police_styles).is_err());
+            set_text(police.recent_lines, "9");
+            police.apply(&mut police_styles)?;
+            // 切到上游外观：显示固定的 3 条并灰掉控件，保存不覆盖原版设置；
+            // 切回原版恢复原来的选择。
+            let mut upstream_styles = police_styles.clone();
+            upstream_styles.police_feed = PoliceFeedMode::Latest;
+            upstream_styles.police_recent_lines = Some(9);
+            unsafe { SendMessageW(police.card_style, CB_SETCURSEL, 1, 0) };
+            police.sync_style();
+            assert_eq!(entered(police.recent_lines), "3");
+            assert_eq!(unsafe { IsWindowEnabled(police.feed) }, 0);
+            police.apply(&mut upstream_styles)?;
+            assert_eq!(upstream_styles.police_card_style, PoliceCardStyle::Upstream);
+            assert_eq!(upstream_styles.police_feed, PoliceFeedMode::Latest);
+            assert_eq!(upstream_styles.recent_police_lines(), 9);
+            unsafe { SendMessageW(police.card_style, CB_SETCURSEL, 0, 0) };
+            police.sync_style();
+            assert_eq!(entered(police.recent_lines), "9");
+            assert_eq!(unsafe { IsWindowEnabled(police.feed) }, 1);
             set_text(police.recent_lines, "13");
             assert!(police.apply(&mut police_styles).is_err());
             set_text(police.recent_lines, "6");

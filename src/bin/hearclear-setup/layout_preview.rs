@@ -432,6 +432,8 @@ impl State {
             let game = rect([x, y, x + w, y + h]);
             FillRect(dc, &game, panel);
             FrameRect(dc, &game, border);
+            let [_, _, _, frame_height] = self.frame();
+            let preview_scale = f64::from(frame_height) / 1080.0;
             for module in self.order() {
                 let [x, y, right, bottom] = self.bounds(module);
                 let panel = self.panel(module);
@@ -442,6 +444,7 @@ impl State {
                     panel,
                     &self.settings,
                     self.layout.as_ref(),
+                    preview_scale as f32,
                 );
             }
             SetBkMode(dc, TRANSPARENT as i32);

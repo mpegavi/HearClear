@@ -7543,7 +7543,8 @@ mod tests {
             Some(10.0)
         );
 
-        // 同一状态的重复目视通报不改写通缉样式的更新时间（上游沿用上一次时间）。
+        // 2.2.5.9 `_refresh_action`：同一状态的目视通报不改状态，但 action 时钟
+        // 取 wantedStyle 与 visual 更新时间的最大值并同步回 wantedStyle。
         status.apply(
             reviewed(json!([{"target":"visual","values":{"state":"visual"}}])),
             20.0,
@@ -7552,7 +7553,14 @@ mod tests {
         let snapshot = status.upstream_status(21.0).expect("snapshot");
         assert_eq!(
             snapshot.wanted_style.as_ref().map(|style| style.updated_at),
-            Some(10.0)
+            Some(20.0)
+        );
+        assert_eq!(
+            snapshot
+                .action
+                .as_ref()
+                .map(|action| (action.state.as_str(), action.updated_at)),
+            Some(("pursuit", 20.0))
         );
 
         // 没有清除到任何事实的 clear 不刷新 intelligenceUpdate。

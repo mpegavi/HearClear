@@ -6,9 +6,7 @@ mod content;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::derived::*;
-use super::model::{
-    is_visible_support_unit, Deployment, Location, Mobility, Person, UpstreamStatus,
-};
+use super::model::{is_visible_support_unit, Deployment, Location, Mobility, UpstreamStatus};
 use super::scene::{Align, Color, Element, Metrics, Rect, Stroke, TextRun, VAlign, Weight};
 
 const SIDE_ENTER_MS: f64 = 360.0;
@@ -106,15 +104,13 @@ impl Side {
                     duration: (enter_ms * f64::from(1.0 - self.progress)) / 1000.0,
                 });
             }
-        } else if self.shown {
-            if self.motion.is_none_or(|motion| motion.to != 0.0) {
-                self.motion = Some(Tween {
-                    start: now,
-                    from: self.progress,
-                    to: 0.0,
-                    duration: (exit_ms * f64::from(self.progress)) / 1000.0,
-                });
-            }
+        } else if self.shown && self.motion.is_none_or(|motion| motion.to != 0.0) {
+            self.motion = Some(Tween {
+                start: now,
+                from: self.progress,
+                to: 0.0,
+                duration: (exit_ms * f64::from(self.progress)) / 1000.0,
+            });
         }
     }
 
@@ -396,6 +392,9 @@ struct Ticker {
     overflow: f32,
     started: f64,
     reduced: bool,
+    ready: bool,
+    page_index: usize,
+    page_since: f64,
 }
 
 pub(crate) struct Engine {
@@ -426,9 +425,8 @@ pub(crate) struct Engine {
     chips: Vec<ChipModel>,
     people: Vec<PersonModel>,
     garment_y: BTreeMap<String, Damped>,
-    ticker: Ticker,
+    tickers: BTreeMap<String, Ticker>,
     layout_settled: bool,
-    ticker_layout_ready: bool,
     wanted_pulse_start: Option<f64>,
     pulse_active: bool,
     resting_opacity: f32,
@@ -472,9 +470,8 @@ impl Default for Engine {
             chips: Vec::new(),
             people: Vec::new(),
             garment_y: BTreeMap::new(),
-            ticker: Ticker::default(),
+            tickers: BTreeMap::new(),
             layout_settled: true,
-            ticker_layout_ready: false,
             wanted_pulse_start: None,
             pulse_active: false,
             resting_opacity: 0.88,
@@ -497,6 +494,23 @@ impl Engine {
 
     pub(crate) fn is_visible(&self) -> bool {
         self.status.shown || self.major.shown || self.transition.is_some()
+    }
+
+    /// 上游 `boardAssetIds`：当前看板芯片（settled/retained）和正在显示的
+    /// 支援通报持有的确认音频 id。字幕条据此隐藏同一音频的确认字幕。
+    pub(crate) fn board_asset_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for item in self.deployment_items(self.displayed.as_ref(), 0.0) {
+            if !item.asset_id.is_empty() && !ids.contains(&item.asset_id) {
+                ids.push(item.asset_id);
+            }
+        }
+        if let Some(notice) = &self.notice {
+            if !notice.asset_id.is_empty() && !ids.contains(&notice.asset_id) {
+                ids.push(notice.asset_id.clone());
+            }
+        }
+        ids
     }
 
     fn layout_animating(&self) -> bool {
@@ -543,26 +557,76 @@ impl Engine {
         self.last_wall = Some(now);
         self.reduced_motion = reduced;
 
-        // 空快照：与上游一致，卡片按 sideExitMs 淡出并保留最后内容，退场完成才清空。
+        // 空快照（上游 2.2.5.9）：显式清空立即收起状态卡/横幅并清掉呈现状态；
+        // 非空快照只是事实过期或空闲时仍按 sideExitMs 正常退场并保留最后内容。
         let empty = snapshot.is_none_or(UpstreamStatus::is_empty);
         let mut visible = false;
-        if !empty {
+        if empty {
+            let active = self.displayed.is_some()
+                || self.status.active
+                || self.status.shown
+                || self.major.active
+                || self.major.shown
+                || self.transition.is_some()
+                || self.notice.is_some()
+                || !self.settled.is_empty()
+                || !self.queue.is_empty()
+                || !self.hold_until.is_empty()
+                || self.geometry_hold_until > 0.0
+                || !self.tickers.is_empty()
+                || !self.chips.is_empty()
+                || !self.people.is_empty()
+                || !self.garment_y.is_empty();
+            if active {
+                self.status.dismiss();
+                self.major.dismiss();
+                self.major_content = None;
+                self.input_visible = false;
+                self.notice = None;
+                self.reset_presentation();
+                self.settled.clear();
+                self.queue.clear();
+                self.seen.clear();
+                self.hold_until.clear();
+                self.geometry_hold_until = 0.0;
+                self.transition = None;
+                self.notice_hold_end = None;
+                self.tickers.clear();
+                self.chips.clear();
+                self.people.clear();
+                self.garment_y.clear();
+            }
+        } else {
             let snapshot = snapshot.expect("checked non-empty");
 
             // 支援单位的显示寿命（最短 20 秒；字幕播放时可延长）。
+            // 上游 updateDeploymentHolds 与 showStatus 无关，即使卡片关闭也照算。
             self.update_holds(snapshot, input.audio_now, caption_audio_ids);
 
-            // 计时器：通知停留 2 秒后转入芯片，过渡 300ms 后收尾。
-            self.tick_support_timers(now, reduced);
+            if input.has_video_area {
+                // 计时器：通知停留 2 秒后转入芯片，过渡 300ms 后收尾。
+                self.tick_support_timers(now, reduced);
 
-            // 计算支持项与队列状态。
-            self.synchronize_support(snapshot, input, now, reduced);
+                // 计算支持项与队列状态。
+                self.synchronize_support(snapshot, input, now, reduced);
+            } else {
+                // 上游 showStatus=false：synchronizeSupport 直接清空支援队列/通报，
+                // supportHold/supportTransition 停止；状态卡按正常退场收起。
+                self.notice = None;
+                self.major_content = None;
+                self.queue.clear();
+                self.seen.clear();
+                self.settled.clear();
+                self.transition = None;
+                self.notice_hold_end = None;
+                self.tickers.clear();
+            }
 
             // 状态卡可见性（上游 inputStatusVisible）。
             let available_units: Vec<String> = self
                 .available_deployments
                 .iter()
-                .map(|item| item.unit.clone())
+                .map(|item| unit_key(&item.unit).to_owned())
                 .collect();
             visible = input.has_video_area
                 && input_status_visible(snapshot, input.audio_now, &available_units, &self.settled);
@@ -578,7 +642,7 @@ impl Engine {
                     .filter(|item| {
                         self.available_deployments
                             .iter()
-                            .any(|current| current.unit == item.unit)
+                            .any(|current| unit_key(&current.unit) == unit_key(&item.unit))
                     })
                     .cloned()
                     .collect();
@@ -600,38 +664,22 @@ impl Engine {
             if event.is_some() {
                 self.major_content = event;
             }
-        } else {
-            self.input_visible = false;
-            self.notice = None;
         }
-        self.status.active = visible;
-        self.major.active = !empty && self.notice.is_some();
+        if !empty {
+            self.status.active = visible;
+            self.major.active = self.notice.is_some();
 
-        // 侧栏/横幅入场、退场。
-        self.status
-            .refresh(visible, now, reduced, SIDE_ENTER_MS, SIDE_EXIT_MS);
-        self.status.step(now);
-        self.major
-            .refresh(self.major.active, now, reduced, SIDE_ENTER_MS, SIDE_EXIT_MS);
-        self.major.step(now);
-        if self.major.retired {
-            self.major_content = None;
-        }
-        if self.status.retired {
-            if empty {
-                self.reset_presentation();
-                self.settled.clear();
-                self.retained_deployments.clear();
-                self.queue.clear();
-                self.seen.clear();
-                self.hold_until.clear();
-                self.transition = None;
-                self.notice_hold_end = None;
-                self.ticker_layout_ready = false;
-                self.chips.clear();
-                self.people.clear();
-                self.garment_y.clear();
-            } else if !self.input_visible {
+            // 侧栏/横幅入场、退场。
+            self.status
+                .refresh(visible, now, reduced, SIDE_ENTER_MS, SIDE_EXIT_MS);
+            self.status.step(now);
+            self.major
+                .refresh(self.major.active, now, reduced, SIDE_ENTER_MS, SIDE_EXIT_MS);
+            self.major.step(now);
+            if self.major.retired {
+                self.major_content = None;
+            }
+            if self.status.retired && !self.input_visible {
                 self.displayed_signature.clear();
                 self.displayed = None;
                 self.fact_revisions.clear();
@@ -690,7 +738,7 @@ impl Engine {
             if !item.updated_at.is_finite() {
                 continue;
             }
-            let key = format!("{}:{}", item.unit, item.updated_at);
+            let key = format!("{}:{}", unit_key(&item.unit), item.updated_at);
             let mut until = (item.updated_at + DEPLOYMENT_DURATION)
                 .max(self.hold_until.get(&key).copied().unwrap_or(0.0));
             if !item.asset_id.is_empty() && audio_ids.iter().any(|id| id == &item.asset_id) {
@@ -708,10 +756,8 @@ impl Engine {
             if reduced || tween.done(now) {
                 self.finish_support_transfer();
             }
-        } else if self.notice.is_some() {
-            if self.notice_hold_end.is_some_and(|end| now >= end) {
-                self.transfer_support(now, reduced);
-            }
+        } else if self.notice.is_some() && self.notice_hold_end.is_some_and(|end| now >= end) {
+            self.transfer_support(now, reduced);
         }
     }
 
@@ -758,12 +804,13 @@ impl Engine {
         if let Some(old) = self
             .settled
             .iter()
-            .find(|old| old.unit == item.unit && *old == item)
+            .find(|old| unit_key(&old.unit) == unit_key(&item.unit) && *old == item)
         {
             let _ = old;
             return;
         }
-        self.settled.retain(|old| old.unit != item.unit);
+        self.settled
+            .retain(|old| unit_key(&old.unit) != unit_key(&item.unit));
         self.settled.push(item.clone());
     }
 
@@ -790,7 +837,7 @@ impl Engine {
                 {
                     return false;
                 }
-                let key = format!("{}:{}", item.unit, item.updated_at);
+                let key = format!("{}:{}", unit_key(&item.unit), item.updated_at);
                 let until = (item.updated_at + DEPLOYMENT_DURATION)
                     .max(self.hold_until.get(&key).copied().unwrap_or(0.0));
                 input.audio_now <= until
@@ -839,7 +886,7 @@ impl Engine {
         self.settled.retain(|old| {
             self.available_deployments
                 .iter()
-                .any(|item| item.unit == old.unit)
+                .any(|item| unit_key(&item.unit) == unit_key(&old.unit))
         });
         self.queue.retain(|old| {
             support
@@ -1028,7 +1075,10 @@ impl Engine {
         reduced: bool,
     ) {
         let items = self.deployment_items(status, display_time);
-        let wanted: Vec<String> = items.iter().map(|item| item.unit.clone()).collect();
+        let wanted: Vec<String> = items
+            .iter()
+            .map(|item| unit_key(&item.unit).to_owned())
+            .collect();
         let mut newly_retiring = false;
         for chip in &mut self.chips {
             if !wanted.contains(&chip.unit) {
@@ -1059,8 +1109,9 @@ impl Engine {
             self.text_colors.remove(&format!("chip-border:{unit}"));
         }
         for (position, item) in items.iter().enumerate() {
+            let key = unit_key(&item.unit).to_owned();
             let phase = support_phase(&item.stage, &item.unit, &item.direction).to_owned();
-            if let Some(chip) = self.chips.iter_mut().find(|chip| chip.unit == item.unit) {
+            if let Some(chip) = self.chips.iter_mut().find(|chip| chip.unit == key) {
                 if chip.prev_phase != "on_scene"
                     && phase == "on_scene"
                     && !chip.retiring
@@ -1080,7 +1131,7 @@ impl Engine {
                     None
                 };
                 self.chips.push(ChipModel {
-                    unit: item.unit.clone(),
+                    unit: key,
                     fact: item.clone(),
                     retiring: false,
                     retire_at: None,
@@ -1111,16 +1162,16 @@ impl Engine {
                 .filter(|item| {
                     self.available_deployments
                         .iter()
-                        .any(|current| current.unit == item.unit)
+                        .any(|current| unit_key(&current.unit) == unit_key(&item.unit))
                 })
                 .cloned()
                 .collect()
         };
         let mut items = source;
-        let order = |unit: &str| match unit {
-            "空中单位" => 0,
-            "战术单位" | "特警" | "国安局" => 1,
-            "路障" => 3,
+        let order = |unit: &str| match unit_key(unit) {
+            "air_unit" => 0,
+            "tactical" | "swat" | "noose" => 1,
+            "roadblock" => 3,
             _ => 2,
         };
         items.sort_by_key(|item| order(&item.unit));
@@ -1188,9 +1239,6 @@ impl Engine {
         let empty_status = UpstreamStatus::default();
         let status = displayed.as_ref().unwrap_or(&empty_status);
         let columns = appearance_columns(status, display_time);
-        let clothing_rows = clothing_rows(status, display_time);
-        let clothing_count = clothing_row_count(&columns);
-        let appearance = appearance_items(status, display_time);
         let location = location_for_display(status, display_time);
         let mobility = status.mobility.as_ref().filter(|mobility| {
             reported_at(mobility.updated_at, display_time)
@@ -1212,141 +1260,24 @@ impl Engine {
         let wanted_style_obj = wanted_style_obj(status, display_time);
         let wanted_state = wanted_display_state(status, display_time);
         let stand_down = is_stand_down(status, display_time);
-        let header = header_label(status, display_time);
+        let header_title = header_title(status, display_time);
+        let badge_text = status_badge_text(status, display_time);
         let primary_at = primary_status_updated_at(status, display_time);
-        let merge = merge_search(status, display_time) && visual_obj.is_some();
-        let search_detail_visible = search_obj.is_some() && visual_obj.is_some() && !merge;
-        let search_detail = if search_detail_visible {
-            search_label(status, display_time)
-        } else {
-            String::new()
-        };
         let suspects_chip = show_suspects_chip(status, display_time);
-        let suspects_chip_text = suspects_chip_text(suspects);
         let transition_progress = self.transition.map(|tween| tween.at(now)).unwrap_or(0.0);
         let transition_active = self.transition_active();
         let banner_content = self.major_content.clone();
 
         // ---------- 计测 ----------
-        let meta_h = metrics.line_height(PX_META, Weight::Medium);
-        let body_h = metrics.line_height(PX_BODY, Weight::Medium);
-        let small_meta_h = metrics.line_height(SMALL_META, Weight::Medium);
-        let headline_h = metrics.line_height(PX_HEADLINE, Weight::Medium);
-        let fabric_band_height = (body_h + 2.0).ceil();
-        let chip_height = (meta_h + 6.0).ceil();
-        let small_badge_height = (small_meta_h + 4.0).ceil();
-        let header_edge = if primary_at >= 0.0 {
-            metrics
-                .advance(
-                    &format_age(primary_at, display_time),
-                    PX_META,
-                    Weight::Medium,
-                )
-                .ceil()
-                .max(18.0)
-        } else {
-            18.0
-        };
+        let meta_h = content::raw_line_height(metrics, PX_META, Weight::Medium);
 
         let deployment_items = self.deployment_items(Some(status), display_time);
-        let deployment_chip_natural_width = {
-            let max_label = deployment_items
-                .iter()
-                .map(|item| metrics.advance(&stage_label(item), PX_META, Weight::Medium))
-                .fold(0.0_f32, f32::max);
-            max_label.ceil() + 33.0
-        };
         let identity_header = identity_in_header(status, display_time);
         let show_support = !deployment_items.is_empty() || suspects_chip;
-
-        // desiredStatusWidth
-        let fact_columns = LABEL_COLUMN_WIDTH + GLYPH_COLUMN_WIDTH + 3.0 * FACT_GAP;
-        let width_limit = NATIVE_MINIMAP_WIDTH;
-        let mut values = vec![0.0_f32];
-        if visual_obj.is_some() || search_obj.is_some() || wanted_style_obj.is_some() {
-            let age_width = if primary_at >= 0.0 {
-                metrics.advance(
-                    &format_age(primary_at, display_time),
-                    PX_META,
-                    Weight::Medium,
-                )
-            } else {
-                0.0
-            };
-            values.push(
-                metrics.advance(&header, PX_HEADLINE, Weight::Medium)
-                    + 14.0
-                    + 2.0 * age_width.max(18.0),
-            );
-        }
-        if let Some(mobility) = mobility {
-            values.push(
-                fact_columns + metrics.advance(&mobility_text(mobility), PX_BODY, Weight::Medium),
-            );
-        }
-        if let Some(location) = &location {
-            values.push(fact_columns + metrics.advance(&location.place, PX_BODY, Weight::Medium));
-        }
-        if !columns.is_empty() || threat.is_some() {
-            let threat_width = threat
-                .map(|threat| metrics.advance(&threat.label, PX_META, Weight::Medium) + 12.0)
-                .unwrap_or(0.0);
-            let identity_width = if identity_header {
-                metrics.advance("身份已确认", SMALL_META, Weight::Medium) + 17.0
-            } else {
-                0.0
-            };
-            values.push(
-                metrics.advance("警方掌握的外观", PX_META, Weight::Medium)
-                    + 14.0
-                    + 2.0 * (threat_width + identity_width).max(18.0),
-            );
-            if !columns.is_empty() {
-                let widths: Vec<f32> = columns
-                    .iter()
-                    .map(|column| {
-                        let subject = metrics.advance(
-                            &appearance_subject_label(&column.person),
-                            PX_META,
-                            Weight::Medium,
-                        );
-                        let content = if column.rows.is_empty() {
-                            metrics.advance(
-                                &appearance_text(&column.person),
-                                PX_BODY,
-                                Weight::Medium,
-                            )
-                        } else {
-                            column
-                                .rows
-                                .iter()
-                                .map(|row| {
-                                    metrics.advance(&row.description, PX_BODY, Weight::Medium)
-                                })
-                                .fold(0.0, f32::max)
-                        };
-                        subject.max(content)
-                    })
-                    .collect();
-                let max_width = widths.iter().copied().fold(0.0, f32::max);
-                values.push(
-                    max_width * (widths.len().min(2) as f32)
-                        + if widths.len() > 1 { 24.0 } else { 0.0 },
-                );
-            }
-        }
-        if !deployment_items.is_empty() {
-            let chip_columns = deployment_items.len().min(2) as f32;
-            values.push(chip_columns * deployment_chip_natural_width + (chip_columns - 1.0) * 6.0);
-        }
-        let desired_width = (width_limit
-            .min((STATUS_MIN_WIDTH.min(width_limit)).max(
-                values.iter().copied().fold(0.0, f32::max) + 2.0 * STATUS_HORIZONTAL_PADDING,
-            )))
-        .ceil();
-        let inner_width = (desired_width - 2.0 * STATUS_HORIZONTAL_PADDING).max(0.0);
-
-        // 内容高度估算（单行块固定高度）。
+        let people_columns = if columns.len() >= 2 { 2 } else { 1 };
+        let people_grid_height = content::people_grid_height(&columns, people_columns, metrics);
+        let appearance_heading = appearance_heading_text(suspects);
+        let heading_count = appearance_heading_count(suspects);
         let header_visible =
             visual_obj.is_some() || search_obj.is_some() || wanted_style_obj.is_some();
         let divider_visible = visual_obj.is_some()
@@ -1360,70 +1291,151 @@ impl Engine {
         let appearance_block_active = !columns.is_empty() || threat.is_some();
         let mobility_block_active = mobility.is_some() && !stand_down;
         let location_block_active = location.is_some() && !stand_down;
-        let people_grid_height = if columns.is_empty() {
-            0.0
-        } else {
-            let grid_columns = columns.len().min(2).max(1) as f32;
-            let any_subject = columns
-                .iter()
-                .any(|column| !appearance_subject_label(&column.person).is_empty());
-            let col_h = if clothing_count > 0 {
-                (clothing_count as f32) * (fabric_band_height + 2.0) - 2.0
-            } else {
-                body_h.ceil()
-            };
-            let row_height = (if any_subject {
-                meta_h.ceil() + 2.0
+        let support_rule_visible = !deployment_items.is_empty()
+            && !stand_down
+            && (mobility_block_active
+                || location_block_active
+                || !columns.is_empty()
+                || threat.is_some());
+
+        // desiredStatusWidth（上游 2.2.5.9）
+        let width_limit = NATIVE_MINIMAP_WIDTH;
+        let mut values = vec![0.0_f32];
+        if header_visible {
+            let age_width = if primary_at >= 0.0 {
+                metrics.advance(
+                    &format_age(primary_at, display_time),
+                    PX_AGE,
+                    Weight::Medium,
+                )
             } else {
                 0.0
-            }) + col_h;
-            (columns.len() as f32 / grid_columns).ceil() * (row_height + 8.0) - 8.0
-        };
-        let support_chip_columns = deployment_items.len().min(2).max(1) as f32;
+            };
+            let badge_width = metrics.advance(badge_text, PX_AGE, Weight::DemiBold) + 12.0;
+            values.push(
+                metrics.advance(&header_title, PX_HEADLINE, Weight::DemiBold)
+                    * card_text_scale(PX_HEADLINE)
+                    + 16.0
+                    + 2.0 * badge_width.max(age_width),
+            );
+        }
+        if let Some(mobility) = mobility {
+            values.push(
+                CLUE_ICON_SIZE
+                    + CLUE_GAP
+                    + metrics.advance("载具", PX_META, Weight::Medium)
+                    + CLUE_GAP
+                    + metrics.advance(&mobility_text(mobility), PX_BODY, Weight::Medium)
+                        * card_text_scale(PX_BODY),
+            );
+        }
+        if let Some(location) = &location {
+            values.push(
+                CLUE_ICON_SIZE
+                    + CLUE_GAP
+                    + metrics.advance("已知位置", PX_META, Weight::Medium)
+                    + CLUE_GAP
+                    + metrics.advance(&location.place, PX_BODY, Weight::Medium)
+                        * card_text_scale(PX_BODY),
+            );
+        }
+        if !columns.is_empty() || threat.is_some() {
+            values.push(
+                CLUE_ICON_SIZE
+                    + CLUE_GAP
+                    + metrics.advance(&appearance_heading, PX_HEADING, Weight::DemiBold)
+                    + 8.0
+                    + threat
+                        .map(|threat| {
+                            metrics.advance(&threat_label(threat), PX_META, Weight::Medium) + 8.0
+                        })
+                        .unwrap_or(0.0),
+            );
+            if !columns.is_empty() {
+                let person_width = columns
+                    .iter()
+                    .map(|column| {
+                        let title = metrics.advance(
+                            &appearance_subject_label(&column.person),
+                            PX_HEADING,
+                            Weight::DemiBold,
+                        );
+                        let text = CLUE_ICON_SIZE
+                            + CLUE_GAP
+                            + metrics.advance(
+                                &appearance_text(&column.person),
+                                PX_BODY,
+                                Weight::Medium,
+                            ) * card_text_scale(PX_BODY);
+                        let rows = column
+                            .rows
+                            .iter()
+                            .map(|row| {
+                                CLUE_ICON_SIZE
+                                    + CLUE_GAP
+                                    + metrics.advance(&row.description, PX_BODY, Weight::Medium)
+                            })
+                            .fold(0.0, f32::max);
+                        title.max(text).max(rows)
+                    })
+                    .fold(0.0, f32::max);
+                values.push(
+                    person_width * people_columns as f32 + (people_columns - 1) as f32 * 24.0,
+                );
+            }
+        }
+        if !deployment_items.is_empty() {
+            let limit_slots = content::support_slots(
+                &deployment_items,
+                width_limit - 2.0 * STATUS_HORIZONTAL_PADDING,
+                metrics,
+            );
+            if let Some(max_x) = limit_slots
+                .iter()
+                .map(|slot| slot.x + slot.w)
+                .reduce(f32::max)
+            {
+                values.push(max_x);
+            }
+        }
+        let desired_width = (width_limit
+            .min((STATUS_MIN_WIDTH.min(width_limit)).max(
+                values.iter().copied().fold(0.0, f32::max) + 2.0 * STATUS_HORIZONTAL_PADDING,
+            )))
+        .ceil();
+        let inner_width = (desired_width - 2.0 * STATUS_HORIZONTAL_PADDING).max(0.0);
+        let support_slots = content::support_slots(&deployment_items, inner_width, metrics);
+
         let card_data = CardData {
             columns: &columns,
-            clothing_rows: &clothing_rows,
-            clothing_count,
-            appearance: &appearance,
             location: location.as_ref(),
             mobility,
             threat,
             suspects,
-            visual_obj,
-            search_obj,
-            wanted_style_obj,
             wanted_state,
             stand_down,
-            header: &header,
+            badge_text,
+            header_title: &header_title,
             primary_at,
-            merge,
-            header_edge,
             header_visible,
-            search_detail_visible,
-            search_detail: &search_detail,
             divider_visible,
             mobility_block_active,
             location_block_active,
             appearance_block_active,
+            support_rule_visible,
             show_support,
-            suspects_chip,
-            suspects_chip_text: &suspects_chip_text,
             deployment_items: &deployment_items,
             identity_header,
+            appearance_heading: &appearance_heading,
+            heading_count,
+            people_columns,
             desired_width,
             inner_width,
-            meta_h,
-            body_h,
-            small_meta_h,
-            headline_h,
-            chip_height,
-            small_badge_height,
-            fabric_band_height,
             people_grid_height,
-            support_chip_columns,
-            motion_metrics: metrics,
+            support_slots,
             transition_active,
             transition_progress,
+            motion_metrics: metrics,
         };
         let content_h = content::content_height(&card_data, metrics);
         let target_card_h = if self.input_visible || self.status.shown {
@@ -1461,7 +1473,8 @@ impl Engine {
             !self.status.shown,
         );
 
-        let major_nominal = (body_h + 12.0).ceil();
+        let major_row_h = SUPPORT_CHIP_HEIGHT.max(meta_h);
+        let major_nominal = (major_row_h + 12.0).ceil();
         let major_target = if self.major.shown || transition_active {
             major_nominal + 8.0
         } else {
@@ -1479,13 +1492,6 @@ impl Engine {
         let mut elements = Vec::new();
         let mut card_rect = None;
         let mut banner_rect = None;
-        let pulse = if self.pulse_active && !reduced {
-            let elapsed = now - self.wanted_pulse_start.unwrap_or(now);
-            let step = ((elapsed / 0.25).floor() as usize) % 4;
-            [1.0_f32, 0.5, 0.0, 0.5][step]
-        } else {
-            1.0
-        };
 
         if self.status.shown && !empty {
             let progress = self.status.progress;
@@ -1495,64 +1501,31 @@ impl Engine {
             let card_y = (wrapper_height - card_h) * 0.5;
             let card = Rect::new(card_x, card_y, card_w, card_h);
             card_rect = Some(card);
-            let frame_stroke = {
-                let rail = wanted_rail_tone(wanted_state, pulse);
-                tint_alpha(rail, 0.62)
-            };
-            if card_w <= 2.1 && card_h <= 2.1 {
-                elements.push(Element::Circle {
-                    cx: card.x + card_w / 2.0,
-                    cy: card.y + card_h / 2.0,
-                    radius: card_w.min(card_h) / 2.0,
-                    fill: Some(frame_stroke),
-                    stroke: None,
-                    alpha: 1.0,
-                    start_angle: 0.0,
-                    end_angle: std::f32::consts::TAU,
-                });
-            } else {
-                elements.push(Element::RoundRect {
-                    rect: card,
-                    radius: 16.0,
-                    fill: Some(C_PLATE_BG),
-                    stroke: None,
-                    dash: None,
-                });
-                elements.push(Element::PushClip(card));
-                let content_rect = Rect::new(
-                    card.x + STATUS_HORIZONTAL_PADDING,
-                    card.y + 9.0,
-                    inner_width,
-                    (wrapper_height - 18.0).max(0.0),
-                );
-                self.build_status_content(
-                    &mut elements,
-                    content_rect,
-                    status,
-                    display_time,
-                    now,
-                    dt,
-                    reduced,
-                    &card_data,
-                );
-                elements.push(Element::PopClip);
-                // 描边（通缉虚线与通缉色）。上游 HudCanvas 覆盖整张卡，
-                // 在画布内部按 strokeWidth/2 内缩，由绘制层统一处理描边内缩。
-                elements.push(Element::RoundRect {
-                    rect: Rect::new(card.x, card.y, card_w, card_h),
-                    radius: 16.0,
-                    fill: None,
-                    stroke: Some(Stroke {
-                        color: frame_stroke,
-                        width: 2.0,
-                    }),
-                    dash: if wanted_outline(wanted_state) {
-                        Some((6.0, 4.0))
-                    } else {
-                        None
-                    },
-                });
-            }
+            elements.push(Element::RoundRect {
+                rect: card,
+                radius: 0.0,
+                fill: Some(C_PLATE_BG),
+                stroke: None,
+                dash: None,
+            });
+            elements.push(Element::PushClip(card));
+            let content_rect = Rect::new(
+                card.x + STATUS_HORIZONTAL_PADDING,
+                card.y + 9.0,
+                inner_width,
+                (wrapper_height - 18.0).max(0.0),
+            );
+            self.build_status_content(
+                &mut elements,
+                content_rect,
+                status,
+                display_time,
+                now,
+                dt,
+                reduced,
+                &card_data,
+            );
+            elements.push(Element::PopClip);
         }
 
         if self.major.shown {
@@ -1571,75 +1544,82 @@ impl Engine {
                 let y = y_base + 8.0 + (nominal - height) * 0.5;
                 let banner = Rect::new(0.0, y, width, height);
                 banner_rect = Some(Rect::new(0.0, y_base, wrapper_w, wrapper_h));
-                let frame_stroke = {
-                    let rail = wanted_rail_tone(wanted_state, pulse);
-                    tint_alpha(rail, 0.62)
-                };
                 elements.push(Element::RoundRect {
                     rect: banner,
-                    radius: 2.0,
+                    radius: 0.0,
                     fill: Some(C_PLATE_BG),
-                    stroke: Some(Stroke {
-                        color: frame_stroke,
-                        width: 1.0,
-                    }),
+                    stroke: None,
                     dash: None,
                 });
                 if width > 4.0 && height > 4.0 {
                     elements.push(Element::PushClip(banner));
-                    let row_rect = Rect::new(10.0, y, (wrapper_w - 20.0).max(0.0), nominal);
-                    let glyph = stage_glyph(content);
-                    let glyph_w = metrics.advance(glyph, PX_BODY, Weight::Medium);
-                    let tag = if content.unit == "路障" {
+                    let row_x = banner.x + STATUS_HORIZONTAL_PADDING;
+                    let row_w = (wrapper_w - 2.0 * STATUS_HORIZONTAL_PADDING).max(0.0);
+                    let row_h = major_row_h;
+                    let row_y = banner.y + (banner.h - row_h) * 0.5;
+                    let tone = stage_tone(content);
+                    let label = stage_label(content);
+                    let label_adv = metrics.advance(&label, PX_SUPPORT, Weight::Medium);
+                    let chip_w = (label_adv.ceil() + 31.0).min(row_w);
+                    let chip_rect = Rect::new(
+                        row_x,
+                        row_y + (row_h - SUPPORT_CHIP_HEIGHT) * 0.5,
+                        chip_w,
+                        SUPPORT_CHIP_HEIGHT,
+                    );
+                    elements.push(Element::RoundRect {
+                        rect: chip_rect,
+                        radius: 3.0,
+                        fill: Some(tone),
+                        stroke: None,
+                        dash: None,
+                    });
+                    let inner_w = (chip_rect.w - 10.0)
+                        .max(0.0)
+                        .min((label_adv.ceil() + 21.0).max(0.0));
+                    let inner_x = chip_rect.x + (chip_rect.w - inner_w) * 0.5;
+                    elements.push(Element::Image {
+                        rect: Rect::new(
+                            inner_x,
+                            chip_rect.y + (SUPPORT_CHIP_HEIGHT - CLUE_ICON_SIZE) * 0.5,
+                            CLUE_ICON_SIZE,
+                            CLUE_ICON_SIZE,
+                        ),
+                        name: notice_glyph_name(content),
+                        alpha: 1.0,
+                    });
+                    let label_rect = Rect::new(
+                        inner_x + CLUE_ICON_SIZE + 4.0,
+                        chip_rect.y,
+                        (inner_w - CLUE_ICON_SIZE - 4.0).max(0.0),
+                        SUPPORT_CHIP_HEIGHT,
+                    );
+                    elements.push(Element::Text(TextRun {
+                        rect: label_rect,
+                        text: elide(&label, label_rect.w, metrics, PX_SUPPORT, Weight::Medium),
+                        size: content::card_font_size(PX_SUPPORT),
+                        weight: Weight::Medium,
+                        color: C_WANTED_WHITE,
+                        align: Align::Left,
+                        valign: VAlign::Middle,
+                        offset_x: 0.0,
+                        clip: Some(chip_rect),
+                    }));
+                    let tag = if unit_key(&content.unit) == "roadblock" {
                         "路障"
                     } else {
                         "支援"
                     };
-                    let tag_w = metrics.advance(tag, SMALL_META, Weight::Medium);
-                    let label = stage_label(content);
-                    let label_rect = Rect::new(
-                        10.0 + glyph_w + 7.0,
-                        y + (nominal - body_h) * 0.5,
-                        (row_rect.w - glyph_w - tag_w - 14.0).max(0.0),
-                        body_h,
-                    );
+                    let tag_w = metrics.advance(tag, PX_META, Weight::Medium);
                     elements.push(Element::Text(TextRun {
                         rect: Rect::new(
-                            10.0,
-                            y + (nominal - body_h) * 0.5,
-                            glyph_w.max(1.0),
-                            body_h,
-                        ),
-                        text: glyph.to_owned(),
-                        size: PX_BODY,
-                        weight: Weight::Medium,
-                        color: C_INK_SECONDARY,
-                        align: Align::Left,
-                        valign: VAlign::Middle,
-                        offset_x: 0.0,
-                        clip: Some(banner),
-                    }));
-                    elements.push(Element::Text(TextRun {
-                        rect: label_rect,
-                        text: elide(&label, label_rect.w, metrics, PX_BODY, Weight::Medium),
-                        size: PX_BODY,
-                        weight: Weight::Medium,
-                        color: C_INK_PRIMARY,
-                        align: Align::Center,
-                        valign: VAlign::Middle,
-                        offset_x: 0.0,
-                        clip: Some(banner),
-                    }));
-                    let tag_x = 10.0 + row_rect.w - tag_w;
-                    elements.push(Element::Text(TextRun {
-                        rect: Rect::new(
-                            tag_x,
-                            y + (nominal - small_meta_h) * 0.5,
+                            row_x + row_w - tag_w,
+                            row_y + (row_h - meta_h) * 0.5,
                             tag_w.max(1.0),
-                            small_meta_h,
+                            meta_h,
                         ),
                         text: tag.to_owned(),
-                        size: SMALL_META,
+                        size: content::card_font_size(PX_META),
                         weight: Weight::Medium,
                         color: C_INK_SECONDARY,
                         align: Align::Right,
@@ -1653,7 +1633,7 @@ impl Engine {
                     if bar_w > 0.0 {
                         elements.push(Element::Rect {
                             rect: Rect::new(banner.x, banner.bottom() - 2.0, bar_w, 2.0),
-                            color: C_INK_SECONDARY.with_alpha(0.85),
+                            color: tone.with_alpha(0.85),
                         });
                     }
                     elements.push(Element::PopClip);
@@ -1672,6 +1652,17 @@ impl Engine {
             card: card_rect,
             banner: banner_rect,
         }
+    }
+}
+
+fn notice_glyph_name(item: &Deployment) -> &'static str {
+    match support_phase(&item.stage, &item.unit, &item.direction) {
+        "incoming" => "stage-incoming-glyph",
+        "on_scene" => "stage-on-scene-glyph",
+        "leaving" | "withdrawn" | "outbound_order" => "stage-leaving-glyph",
+        "unavailable" => "stage-unavailable-glyph",
+        "deploying" => "stage-deploying-glyph",
+        _ => "stage-pending-glyph",
     }
 }
 
@@ -1731,45 +1722,31 @@ pub(crate) fn elide(
 
 struct CardData<'a> {
     columns: &'a [AppearanceColumn],
-    clothing_rows: &'a [ClothingRow],
-    clothing_count: usize,
-    appearance: &'a [Person],
     location: Option<&'a Location>,
     mobility: Option<&'a Mobility>,
     threat: Option<&'a super::model::Threat>,
     suspects: Option<&'a super::model::Suspects>,
-    visual_obj: Option<&'a super::model::Vision>,
-    search_obj: Option<&'a super::model::Search>,
-    wanted_style_obj: Option<&'a super::model::WantedStyle>,
     wanted_state: &'a str,
     stand_down: bool,
-    header: &'a str,
+    badge_text: &'a str,
+    header_title: &'a str,
     primary_at: f64,
-    merge: bool,
-    header_edge: f32,
     header_visible: bool,
-    search_detail_visible: bool,
-    search_detail: &'a str,
     divider_visible: bool,
     mobility_block_active: bool,
     location_block_active: bool,
     appearance_block_active: bool,
+    support_rule_visible: bool,
     show_support: bool,
-    suspects_chip: bool,
-    suspects_chip_text: &'a str,
     deployment_items: &'a [Deployment],
     identity_header: bool,
+    appearance_heading: &'a str,
+    heading_count: bool,
+    people_columns: usize,
     desired_width: f32,
     inner_width: f32,
-    meta_h: f32,
-    body_h: f32,
-    small_meta_h: f32,
-    headline_h: f32,
-    chip_height: f32,
-    small_badge_height: f32,
-    fabric_band_height: f32,
     people_grid_height: f32,
-    support_chip_columns: f32,
+    support_slots: Vec<content::SupportSlot>,
     motion_metrics: &'a dyn Metrics,
     transition_active: bool,
     transition_progress: f32,
@@ -1859,8 +1836,8 @@ mod tests {
         });
         assert!(plate, "revealed card must draw its plate");
         assert!(
-            texts(&shown).iter().any(|text| *text == "报告目视"),
-            "上游标题用词：报告目视"
+            texts(&shown).contains(&"目视追捕"),
+            "上游标题用词：目视追捕"
         );
 
         let exiting = engine.update(input(0.6, 35.0, false), Some(&status), &[], &FakeMetrics);
@@ -1871,26 +1848,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_snapshot_exits_with_last_content_instead_of_vanishing() {
+    fn empty_snapshot_retires_the_panel_immediately() {
         let mut engine = Engine::default();
         let status = visual_status("visual", 5.0);
         engine.update(input(0.0, 5.0, false), Some(&status), &[], &FakeMetrics);
         let shown = engine.update(input(0.5, 5.0, false), Some(&status), &[], &FakeMetrics);
         assert!(shown.visible);
-        assert!(texts(&shown).iter().any(|text| *text == "报告目视"));
+        assert!(texts(&shown).contains(&"目视追捕"));
 
-        // 上游：状态变为空后仍按 sideExitMs 淡出，内容保留到退场结束。
-        let exiting = engine.update(input(0.6, 5.0, false), None, &[], &FakeMetrics);
-        assert!(
-            exiting.visible,
-            "exit keeps the last content instead of vanishing"
-        );
-        assert!(texts(&exiting).iter().any(|text| *text == "报告目视"));
-
-        let gone = engine.update(input(1.0, 5.0, false), None, &[], &FakeMetrics);
+        // 上游 2.2.5.9：显式空快照立即 dismiss，不再保留最后内容淡出。
+        let gone = engine.update(input(0.6, 5.0, false), None, &[], &FakeMetrics);
         assert!(!gone.visible);
         assert!(gone.elements.is_empty());
         assert!(engine.displayed.is_none());
+        assert!(!engine.status.shown && !engine.status.active);
+        assert!(!engine.major.shown && !engine.major.active);
+        assert!(engine.major_content.is_none());
+        assert!(engine.retained_deployments.is_empty());
+        assert!(engine.tickers.is_empty() && engine.chips.is_empty());
+        assert!(engine.people.is_empty());
     }
 
     #[test]
@@ -2009,9 +1985,10 @@ mod tests {
             kind: "deployment".to_owned(),
         });
         let first = engine.update(input(0.0, 5.0, true), Some(&status), &[], &FakeMetrics);
+        let body_size = PX_BODY * (1.0 - 0.75 / PX_BODY);
         let page_text = |frame: &Frame| -> Option<String> {
             frame.elements.iter().find_map(|element| match element {
-                Element::Text(run) if run.size == PX_BODY && run.clip.is_some() => {
+                Element::Text(run) if (run.size - body_size).abs() < 0.01 && run.clip.is_some() => {
                     Some(run.text.clone())
                 }
                 _ => None,
@@ -2042,7 +2019,7 @@ mod tests {
         let opening = engine.update(input(0.0, 5.0, true), Some(&status), &[], &FakeMetrics);
         assert!(opening.visible);
         assert!(opening.banner.is_some(), "fresh unit notice shows banner");
-        assert!(texts(&opening).iter().any(|text| *text == "空中单位在途"));
+        assert!(texts(&opening).contains(&"空中单位在途"));
         assert!(engine.notice.is_some());
 
         let settled = engine.update(input(2.1, 5.0, true), Some(&status), &[], &FakeMetrics);
@@ -2051,5 +2028,105 @@ mod tests {
         assert!(engine.notice.is_none());
         assert_eq!(engine.settled.len(), 1);
         assert!(engine.chips.len() == 1);
+    }
+
+    #[test]
+    fn board_asset_ids_track_displayed_support_and_clear_with_empty_snapshots() {
+        let mut engine = Engine::default();
+        let mut status = visual_status("visual", 5.0);
+        status.deployments.push(Deployment {
+            unit: "空中单位".to_owned(),
+            stage: "en_route".to_owned(),
+            label: String::new(),
+            direction: String::new(),
+            action: String::new(),
+            additional: false,
+            notice_only: false,
+            asset_id: "asset-air".to_owned(),
+            updated_at: 5.0,
+        });
+        // 通报横幅显示中。
+        let _ = engine.update(input(0.0, 5.0, true), Some(&status), &[], &FakeMetrics);
+        assert_eq!(engine.board_asset_ids(), vec!["asset-air".to_owned()]);
+        // 横幅收成芯片后仍在屏。
+        let _ = engine.update(input(2.1, 5.0, true), Some(&status), &[], &FakeMetrics);
+        assert_eq!(engine.board_asset_ids(), vec!["asset-air".to_owned()]);
+        // 没有资产 id 的部署不参与隐藏。
+        status.deployments[0].asset_id.clear();
+        let _ = engine.update(input(2.2, 5.0, true), Some(&status), &[], &FakeMetrics);
+        assert!(engine.board_asset_ids().is_empty());
+        // 空快照立即收起并清掉看板持有项。
+        status.deployments[0].asset_id = "asset-air".to_owned();
+        let _ = engine.update(input(2.3, 5.0, true), Some(&status), &[], &FakeMetrics);
+        assert_eq!(engine.board_asset_ids(), vec!["asset-air".to_owned()]);
+        let _ = engine.update(input(2.4, 5.0, true), None, &[], &FakeMetrics);
+        assert!(engine.board_asset_ids().is_empty());
+    }
+
+    #[test]
+    fn card_disable_flag_hides_status_and_clears_support() {
+        let mut engine = Engine::default();
+        let mut status = visual_status("visual", 5.0);
+        status.deployments.push(Deployment {
+            unit: "空中单位".to_owned(),
+            stage: "en_route".to_owned(),
+            label: String::new(),
+            direction: String::new(),
+            action: String::new(),
+            additional: false,
+            notice_only: false,
+            asset_id: "asset-air".to_owned(),
+            updated_at: 5.0,
+        });
+        let opening = engine.update(input(0.0, 5.0, true), Some(&status), &[], &FakeMetrics);
+        assert!(opening.visible);
+        assert!(engine.notice.is_some());
+        assert_eq!(engine.board_asset_ids(), vec!["asset-air".to_owned()]);
+
+        // 上游 inputStatusVisible 第一关：showStatus / 频道可见性关闭时
+        // 状态卡不显示，synchronizeSupport 清空支援队列与通报。
+        let disabled = Input {
+            has_video_area: false,
+            ..input(1.0, 5.0, true)
+        };
+        let hidden = engine.update(disabled, Some(&status), &[], &FakeMetrics);
+        assert!(!hidden.visible);
+        assert!(engine.notice.is_none());
+        assert!(engine.settled.is_empty());
+        assert!(engine.queue.is_empty());
+        assert!(engine.board_asset_ids().is_empty());
+
+        // 重新打开后同一份快照仍在寿命内，卡片直接回来。
+        let shown = engine.update(input(1.1, 5.0, true), Some(&status), &[], &FakeMetrics);
+        assert!(shown.visible);
+        assert!(engine.notice.is_some());
+    }
+
+    #[test]
+    fn empty_snapshot_clears_hold_table_even_when_nothing_is_visible() {
+        let mut engine = Engine::default();
+        let mut status = UpstreamStatus::default();
+        status.deployments.push(Deployment {
+            unit: "空中单位".to_owned(),
+            stage: "reported".to_owned(),
+            label: String::new(),
+            direction: String::new(),
+            action: String::new(),
+            additional: false,
+            notice_only: false,
+            asset_id: "asset-air".to_owned(),
+            updated_at: 5.0,
+        });
+        let opening = engine.update(input(0.0, 5.0, true), Some(&status), &[], &FakeMetrics);
+        assert!(!opening.visible);
+        assert!(engine.displayed.is_none());
+        assert!(
+            !engine.hold_until.is_empty(),
+            "raw deployment still fills the hold table"
+        );
+
+        let _ = engine.update(input(0.5, 5.0, true), None, &[], &FakeMetrics);
+        assert!(engine.hold_until.is_empty());
+        assert_eq!(engine.geometry_hold_until, 0.0);
     }
 }
