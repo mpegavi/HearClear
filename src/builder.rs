@@ -46,41 +46,79 @@ pub fn build_pack_stream_index(
     limit: Option<usize>,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<StreamIndexSummary> {
-    let library = crate::library::Library::open(root, language, Channel::Police)?;
-    let path = library
-        .waveform_path
-        .clone()
-        .ok_or("this pack has no waveform bank to decode")?;
-    let (resource, revision, fingerprint) = library.waveform_binding()?;
-    let mut bank = crate::police_waveform::Bank::open(&path, &resource, &revision, &fingerprint)?;
-    // The stamp has to be the one `Library::open` will check, or the pack
-    // builds an index the runtime refuses to read.
-    let stamp = library
-        .stream_stamp()
-        .ok_or("cannot stat the pack database")?;
-    let mut writer = crate::stream_index::PackedWriter::new(&root.join("stream-index.buckets"))?;
-    let mut tracks: Vec<(i64, f64)> = library
-        .tracks
-        .iter()
-        .map(|(&track, info)| (track, info.duration))
-        .collect();
-    tracks.sort_unstable_by_key(|&(track, _)| track);
-    let total = limit.map_or(tracks.len(), |limit| limit.min(tracks.len()));
-    for (done, &(track, duration)) in tracks.iter().take(total).enumerate() {
-        if let Ok(Some(pcm)) = bank.reference(track, duration) {
-            writer.add(track, &pcm);
-        }
-        if done % 5_000 == 0 {
-            progress(done, total);
-        }
+    build_pack_stream_index_with(root, language, limit, progress, &|| false)
+}
+
+/// Same as [`build_pack_stream_index`], with a cancellation check between
+/// reference lines. The installer uses this while building the index as part of
+/// a police pack install, so Cancel stops the build and removes its temporary
+/// buckets instead of leaving them in the staging directory.
+pub fn build_pack_stream_index_with(
+    root: &Path,
+    language: &str,
+    limit: Option<usize>,
+    progress: &mut dyn FnMut(usize, usize),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<StreamIndexSummary> {
+    let buckets = root.join("stream-index.buckets");
+    let temporary = root.join("stream-index.bin.tmp");
+    let cleanup = || {
+        let _ = fs::remove_dir_all(&buckets);
+        let _ = fs::remove_file(&temporary);
+    };
+    if cancelled() {
+        return Err("stream index build cancelled".into());
     }
-    let stats = writer.finish(&root.join("stream-index.bin"), stamp)?;
-    Ok(StreamIndexSummary {
-        tracks: stats.tracks,
-        rows: stats.rows,
-        bytes: stats.bytes,
-        anchor_bits: stats.anchor_bits,
-    })
+    let result = (|| {
+        let library = crate::library::Library::open(root, language, Channel::Police)?;
+        let path = library
+            .waveform_path
+            .clone()
+            .ok_or("this pack has no waveform bank to decode")?;
+        let (resource, revision, fingerprint) = library.waveform_binding()?;
+        let mut bank =
+            crate::police_waveform::Bank::open(&path, &resource, &revision, &fingerprint)?;
+        // The stamp has to be the one `Library::open` will check, or the pack
+        // builds an index the runtime refuses to read.
+        let stamp = library
+            .stream_stamp()
+            .ok_or("cannot stat the pack database")?;
+        let _ = fs::remove_dir_all(&buckets);
+        let mut writer = crate::stream_index::PackedWriter::new(&buckets)?;
+        let mut tracks: Vec<(i64, f64)> = library
+            .tracks
+            .iter()
+            .map(|(&track, info)| (track, info.duration))
+            .collect();
+        tracks.sort_unstable_by_key(|&(track, _)| track);
+        let total = limit.map_or(tracks.len(), |limit| limit.min(tracks.len()));
+        for (done, &(track, duration)) in tracks.iter().take(total).enumerate() {
+            if cancelled() {
+                return Err("stream index build cancelled".into());
+            }
+            if let Ok(Some(pcm)) = bank.reference(track, duration) {
+                writer.add(track, &pcm);
+            }
+            if done % 5_000 == 0 {
+                progress(done, total);
+            }
+        }
+        if cancelled() {
+            return Err("stream index build cancelled".into());
+        }
+        progress(total, total);
+        let stats = writer.finish(&root.join("stream-index.bin"), stamp)?;
+        Ok(StreamIndexSummary {
+            tracks: stats.tracks,
+            rows: stats.rows,
+            bytes: stats.bytes,
+            anchor_bits: stats.anchor_bits,
+        })
+    })();
+    if result.is_err() {
+        cleanup();
+    }
+    result
 }
 
 /// One recording to fold into the database. `samples` is mono at `rate`.
@@ -500,5 +538,16 @@ mod tests {
         );
         let _ = fs::remove_dir_all(dir);
         Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_stream_index_build_leaves_no_temporary_buckets() {
+        let dir = scratch("stream-cancel");
+        fs::create_dir_all(&dir).unwrap();
+        let result = build_pack_stream_index_with(&dir, "zh-Hans", None, &mut |_, _| {}, &|| true);
+        assert!(result.is_err());
+        assert!(!dir.join("stream-index.buckets").exists());
+        assert!(!dir.join("stream-index.bin.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

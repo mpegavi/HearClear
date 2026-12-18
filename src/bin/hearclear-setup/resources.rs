@@ -736,7 +736,7 @@ pub fn apply_upgrade(
     })?;
 
     // The rolling index is fingerprinted against the old library.sqlite, so a
-    // copied one would sit there stale. Drop it; `hearclear-index` rebuilds it.
+    // copied one would sit there stale. Drop it; it is rebuilt below.
     let _ = fs::remove_file(dest.join("stream-index.bin"));
 
     // The manifest comes from the installed pack and only its advertised
@@ -760,10 +760,57 @@ pub fn apply_upgrade(
         let _ = fs::remove_dir_all(&building);
         return Err(format!("增量更新校验没通过，原库保留。\n{error}").into());
     }
+    if let Err(error) = build_police_stream_index(&building, cancel, status) {
+        let _ = fs::remove_dir_all(&building);
+        return Err(error);
+    }
     fs::rename(&building, parent.join(next.to_string()))?;
     Ok(format!(
         "警频库已从 {installed} 增量更新到 {next}，旧目录保留。"
     ))
+}
+
+/// Build the police rolling-session index into a staged pack before it is
+/// published. Upstream ships no `stream-index.bin`; without it the runtime
+/// keeps the streaming session lane off. A failed build is not fatal to the
+/// install (the lane is an optional accelerator), but a cancelled build stops
+/// the install.
+fn build_police_stream_index(
+    ready: &Path,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+) -> Result<()> {
+    check_cancel(cancel)?;
+    status("正在生成警频流式索引（首次安装需要几分钟）…".into());
+    let mut last = usize::MAX;
+    let result = hearclear::builder::build_pack_stream_index_with(
+        ready,
+        "zh-Hans",
+        None,
+        &mut |done, total| {
+            if last == usize::MAX || done.saturating_sub(last) >= 25_000 || done >= total {
+                last = done;
+                status(format!("正在生成警频流式索引… {done}/{total}"));
+            }
+        },
+        &|| cancel.load(Ordering::Relaxed),
+    );
+    match result {
+        Ok(stats) => {
+            status(format!(
+                "警频流式索引已生成（{} 条录音，{} 行，{:.2} GB）。",
+                stats.tracks,
+                stats.rows,
+                stats.bytes as f64 / 1e9
+            ));
+            Ok(())
+        }
+        Err(_) if cancel.load(Ordering::Relaxed) => Err("下载已取消。".into()),
+        Err(error) => {
+            status(format!("警频流式索引未生成（不影响使用）：{error}"));
+            Ok(())
+        }
+    }
 }
 
 /// Install an upstream upgrade package found by `release_catalog`.
@@ -1016,6 +1063,9 @@ fn install_database(
     if bilingual {
         check_cancel(cancel)?;
         Radio::validate_installed(&ready, "zh-Hant", channel)?;
+    }
+    if matches!(pack, Pack::Police) {
+        build_police_stream_index(&ready, cancel, status)?;
     }
     check_cancel(cancel)?;
     let installed = parent.join(version.to_string());

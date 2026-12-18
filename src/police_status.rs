@@ -30,8 +30,9 @@ use serde_json::Value;
 #[cfg(any(windows, test))]
 use std::time::Duration;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::Path,
+    sync::{Arc, Mutex},
 };
 
 const CARD_LIFE: f64 = 18.0;
@@ -349,10 +350,24 @@ fn repair_glosses(document: &mut Value, glosses: &Glosses) {
     walk(document, glosses);
 }
 
+/// Parsed metadata documents kept in memory, keyed by asset id. The same
+/// handful of recent recordings is looked up repeatedly while a card is on
+/// screen; caching avoids re-running the SQLite lookup and JSON parse each
+/// time. Bounded FIFO, negative results included so absent ids do not hit the
+/// database again either.
+const DOCUMENT_CACHE: usize = 512;
+
+#[derive(Default)]
+struct Documents {
+    entries: HashMap<String, Option<Arc<Value>>>,
+    order: VecDeque<String>,
+}
+
 pub struct Catalog {
     database: Db,
     reset_table: bool,
     glosses: Glosses,
+    documents: Mutex<Documents>,
 }
 
 impl Catalog {
@@ -365,6 +380,11 @@ impl Catalog {
             }
             database.prepare("SELECT metadata_json FROM audio_metadata WHERE asset_id=?1")?;
         }
+        // The catalog is a 2+ GB read-mostly file: mmap turns each lookup into
+        // a memory read instead of a pread syscall, and a 64 MiB page cache
+        // keeps the hot B-tree pages resident across lookups.
+        database.prepare("PRAGMA cache_size=-65536")?.step()?;
+        database.prepare("PRAGMA mmap_size=1073741824")?.step()?;
         let reset_table = database.table_exists("pursuit_reset_audio")?;
         // Older catalogs have no repair table; they still load unchanged.
         let glosses = if database.table_exists("official_parameter_translations")? {
@@ -376,6 +396,7 @@ impl Catalog {
             database,
             reset_table,
             glosses,
+            documents: Mutex::new(Documents::default()),
         })
     }
 
@@ -391,21 +412,48 @@ impl Catalog {
         }
         Ok(self
             .document(asset_id)?
-            .as_ref()
+            .as_deref()
             .and_then(Report::from_document))
     }
 
-    fn document(&self, asset_id: &str) -> Result<Option<Value>> {
+    fn document(&self, asset_id: &str) -> Result<Option<Arc<Value>>> {
+        {
+            let cache = self
+                .documents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(hit) = cache.entries.get(asset_id) {
+                return Ok(hit.clone());
+            }
+        }
         let mut row = self
             .database
             .prepare("SELECT metadata_json FROM audio_metadata WHERE asset_id=?1")?;
         row.text_arg(1, asset_id)?;
-        if !row.step()? {
-            return Ok(None);
+        let document = if row.step()? {
+            let mut document: Value = serde_json::from_str(&row.text(0))?;
+            repair_glosses(&mut document, &self.glosses);
+            Some(Arc::new(document))
+        } else {
+            None
+        };
+        {
+            let mut cache = self
+                .documents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !cache.entries.contains_key(asset_id) {
+                while cache.entries.len() >= DOCUMENT_CACHE {
+                    let Some(oldest) = cache.order.pop_front() else {
+                        break;
+                    };
+                    cache.entries.remove(&oldest);
+                }
+                cache.entries.insert(asset_id.to_owned(), document.clone());
+                cache.order.push_back(asset_id.to_owned());
+            }
         }
-        let mut document: Value = serde_json::from_str(&row.text(0))?;
-        repair_glosses(&mut document, &self.glosses);
-        Ok(Some(document))
+        Ok(document)
     }
 
     pub fn speaker(&self, aliases: &[String]) -> Result<Option<&'static str>> {
@@ -14376,5 +14424,48 @@ mod projection_tests {
             .map(|span| span.text.as_str())
             .collect();
         assert!(rows.contains("特警"), "{rows}");
+    }
+
+    #[test]
+    fn catalog_caches_parsed_documents_and_bounds_itself() {
+        let path = std::env::temp_dir().join(format!(
+            "hc-catalog-cache-{}-{}.sqlite",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Db::create(&path).unwrap();
+            for sql in [
+                "PRAGMA user_version=3",
+                "CREATE TABLE audio_metadata (asset_id TEXT PRIMARY KEY, metadata_json TEXT NOT NULL)",
+                "INSERT INTO audio_metadata VALUES ('a', '{\"category\":\"police_radio\",\"facts\":[]}')",
+            ] {
+                db.prepare(sql).unwrap().step().unwrap();
+            }
+        }
+        let catalog = Catalog::open(&path).unwrap();
+        let first = catalog.document("a").unwrap().expect("document");
+        let second = catalog.document("a").unwrap().expect("document");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a repeated lookup must reuse the parsed document"
+        );
+        assert!(catalog.document("missing").unwrap().is_none());
+        for index in 0..DOCUMENT_CACHE + 8 {
+            assert!(catalog
+                .document(&format!("missing-{index}"))
+                .unwrap()
+                .is_none());
+        }
+        let cached = catalog
+            .documents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(cached.entries.len() <= DOCUMENT_CACHE);
+        assert_eq!(cached.entries.len(), cached.order.len());
+        drop(cached);
+        drop(catalog);
+        let _ = std::fs::remove_file(&path);
     }
 }
