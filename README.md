@@ -39,7 +39,7 @@ HearClear 是面向 **GTA VI** 的 Windows 实时字幕 Mod。它会随游戏一
 
 ### 程序安装包
 
-`HearClear-vX.Y.Z-windows-x64.zip`（约 32 MB），在 [Releases](https://github.com/mpegavi/hearclear-updates/releases/latest) 下载。里面包含：
+`HearClear-vX.Y.Z-windows-x64.zip`（约 32 MB），在 [Releases](https://github.com/mpegavi/hearclear-mods/releases/latest) 下载。里面包含：
 
 | 文件 | 作用 |
 | --- | --- |
@@ -69,7 +69,7 @@ HearClear 是面向 **GTA VI** 的 Windows 实时字幕 Mod。它会随游戏一
 ## 安装要点
 
 1. 确认系统是 64 位 Windows 11（内部版本 20348 或更高），游戏通过一个支持 `mods` 文件夹的加载器启动（DelusionFix／LARP 或其他兼容加载器），并且用**窗口化**或**无边框窗口**模式运行。
-2. 打开 [Releases](https://github.com/mpegavi/hearclear-updates/releases/latest)，下载最新的 `HearClear-vX.Y.Z-windows-x64.zip` 并解压。
+2. 打开 [Releases](https://github.com/mpegavi/hearclear-mods/releases/latest)，下载最新的 `HearClear-vX.Y.Z-windows-x64.zip` 并解压。
 3. **先退出游戏**，把解压出来的 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 文件夹一起放进加载器会读取的 `mods` 目录。常见位置：
    - DelusionFix／LARP：`Larp\mods\` 或 `Larp\bin\mods\`（也可以放到 `%LOCALAPPDATA%\larp\mods\`）
    - 使用 `DF\mods\` 结构的 DelusionFix 整合包：对应的 `DF\mods\`
@@ -144,7 +144,7 @@ Larp\mods\
 ### 更新程序本身
 
 - **自动更新**：打开设置程序，在 **「关于」** 页点 **「检查新版本」**。发现有新版本后会从公开更新源下载安装包，校验大小和摘要后自动替换。
-- **手动更新**：退出游戏，从 [Releases](https://github.com/mpegavi/hearclear-updates/releases/latest) 下载新版 `HearClear-vX.Y.Z-windows-x64.zip` 并解压，用新的 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 覆盖 Mod 目录里的同名项目，再启动游戏。
+- **手动更新**：退出游戏，从 [Releases](https://github.com/mpegavi/hearclear-mods/releases/latest) 下载新版 `HearClear-vX.Y.Z-windows-x64.zip` 并解压，用新的 `HearClear.dll`、`HearClear-Setup.exe` 和 `HearClear-fonts` 覆盖 Mod 目录里的同名项目，再启动游戏。
 - 更新程序不会动已经安装的字幕库，`hearclear.json` 设置和 `hud-layout.json` 布局也会保留。
 
 ### 更新字幕库
@@ -200,4 +200,4 @@ cargo test --locked
 
 ## 问题反馈
 
-请在 [项目页面](https://github.com/mpegavi/hearclear-updates) 反馈问题，并附上：HearClear 版本（设置「关于」页）、Windows 版本、涉及的频道，以及 `hearclear.log` 最后约 20 行。
+请在 [项目页面](https://github.com/mpegavi/hearclear-mods) 反馈问题，并附上：HearClear 版本（设置「关于」页）、Windows 版本、涉及的频道，以及 `hearclear.log` 最后约 20 行。

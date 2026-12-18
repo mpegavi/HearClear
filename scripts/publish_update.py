@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """把一次 HearClear 发布镜像到公开更新源，并更新其中的 version.json。
 
-公开更新源（mpegavi/hearclear-updates）只有两样东西：
+公开更新源（mpegavi/hearclear-mods）只有两样东西：
   * 每个版本一个 release，里面是 HearClear-vX-windows-x64.zip（匿名可下）
   * main 分支上的 version.json，程序用它判断有没有新版本
 
@@ -49,7 +49,7 @@ def main() -> int:
     parser.add_argument("--zip", required=True)
     parser.add_argument("--notes-url", default=None)
     parser.add_argument("--name", default=None, help="资产名，默认 HearClear-<tag>-windows-x64.zip")
-    parser.add_argument("--repo", default="mpegavi/hearclear-updates")
+    parser.add_argument("--repo", default="mpegavi/hearclear-mods")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -101,7 +101,7 @@ def main() -> int:
     manifest = {
         "version": version,
         "published": (release.get("published_at") or "")[:10],
-        "notes": args.notes_url or f"https://github.com/mpegavi/hearclear-updates/releases/tag/{args.tag}",
+        "notes": args.notes_url or f"https://github.com/mpegavi/hearclear-mods/releases/tag/{args.tag}",
         "zip": f"https://github.com/{args.repo}/releases/download/{args.tag}/{name}",
         "size": len(data),
         "sha256": digest,

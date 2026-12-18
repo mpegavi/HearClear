@@ -18,10 +18,10 @@ use super::resources;
 /// 官方那条走 raw.githubusercontent.com，部分网络连不上，所以后面备了几条镜像，
 /// 按顺序试到能用的为止。
 pub const MANIFESTS: &[&str] = &[
-    "https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json",
-    "https://cdn.jsdelivr.net/gh/mpegavi/hearclear-updates@main/version.json",
-    "https://ghfast.top/https://raw.githubusercontent.com/mpegavi/hearclear-updates/main/version.json",
-    "https://raw.gitmirror.com/mpegavi/hearclear-updates/main/version.json",
+    "https://raw.githubusercontent.com/mpegavi/hearclear-mods/main/version.json",
+    "https://cdn.jsdelivr.net/gh/mpegavi/hearclear-mods@main/version.json",
+    "https://ghfast.top/https://raw.githubusercontent.com/mpegavi/hearclear-mods/main/version.json",
+    "https://raw.gitmirror.com/mpegavi/hearclear-mods/main/version.json",
 ];
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
