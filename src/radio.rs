@@ -9366,7 +9366,9 @@ impl Radio {
             return false;
         }
         let Some(anchor) = &self.conversation.anchor else {
-            return true;
+            // 没有会话目录锚点的普通行仍按「锁定后由本轨续跟」处理，
+            // 否则锁定后会一直停在整库首句扫描而不走续跟。
+            return self.locked.is_none();
         };
         if self
             .bridge
