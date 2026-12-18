@@ -74,6 +74,8 @@ impl View {
             (Some(old), Some(new)) => {
                 old.song.id == new.song.id
                     && old.index == new.index
+                    && old.prev == new.prev
+                    && old.next == new.next
                     && old.active == new.active
                     && old.show_neighbors == new.show_neighbors
             }
@@ -292,15 +294,12 @@ impl Rows {
             })
         };
         let prev = if !compact {
-            current
-                .index
-                .checked_sub(1)
-                .and_then(|i| neighbor(surface, i))
+            current.prev.and_then(|index| neighbor(surface, index))
         } else {
             None
         };
         let next = if !compact {
-            neighbor(surface, current.index + 1)
+            current.next.and_then(|index| neighbor(surface, index))
         } else {
             None
         };

@@ -11,6 +11,7 @@ use crate::{
         shared_extraction, shared_hashes, shared_resample, speech_band, Analyzer, Extraction, HOP,
     },
     library::Library,
+    media_hint::{suppress_media, MediaHint},
     mission_lyrics::{MissionLyrics, MissionPresentation, OrdinaryMusic, RadioLine},
     police_sequence::{Arrival, Proposal, Source},
     police_status::{Catalog, ObserveOutcome, Status},
@@ -263,7 +264,13 @@ pub struct Song {
 #[derive(Clone, Debug)]
 pub struct Lyrics {
     pub song: Arc<Song>,
+    /// The cue centered in the pane. For a gap between verses this is the
+    /// upcoming line (not active); an intro/outro keeps just this one dim row.
     pub index: usize,
+    /// Text-bearing cue before `index`, when the upstream window keeps one.
+    pub prev: Option<usize>,
+    /// Text-bearing cue after `index`, when the upstream window keeps one.
+    pub next: Option<usize>,
     pub active: bool,
     pub show_neighbors: bool,
     pub progress: Option<u8>,
@@ -273,10 +280,23 @@ impl PartialEq for Lyrics {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.song, &other.song)
             && self.index == other.index
+            && self.prev == other.prev
+            && self.next == other.next
             && self.active == other.active
             && self.show_neighbors == other.show_neighbors
             && self.progress == other.progress
     }
+}
+
+/// Upstream `music.py::song_snapshot` lyric window: prev/center/next text
+/// cues around the playhead. `current` is `Some(index)` only while a text cue
+/// is actually sounding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LyricWindow {
+    prev: Option<usize>,
+    center: Option<usize>,
+    next: Option<usize>,
+    current: Option<usize>,
 }
 
 struct Playable {
@@ -554,6 +574,12 @@ pub struct Radio {
     last_votes: usize,
     /// 次优候选（不同录音）的票数，用来判断最佳是否明显领先。
     last_runner_up_votes: usize,
+    /// 最近一遍整库查询里第二名（不筛同源变体）的票数；媒体提前复核的
+    /// `runner_up` 门用它，口径对齐上游 `Match.runner_up`。
+    last_second_votes: usize,
+    /// 最近一遍整库查询里最佳候选的新鲜度：窗口末端到最后一个命中端点。
+    /// 媒体提前复核要求 `evidence_age < elapsed` 时用。
+    last_evidence_age: f64,
     /// 这一窗是插在正常间隔中间的路人探测。弱命中不能改待确认。
     startup_probe: bool,
     /// 最近一次普通拍处理到的采集终点（音频时间，单调递增，跨静音只进不退）。
@@ -625,6 +651,11 @@ pub struct Radio {
     npc_mode: NpcMode,
     /// Completion 模式下是否启用首句额外探测（V5 E06 对照开关，默认关）。
     completion_startup: bool,
+    /// 媒体频道锁定时发布的参考行提示（NPC 搜索线程用它遮掩已知节目）。
+    /// 播放线程的 NPC 从共享槽写入；搜索线程从任务载荷写入。
+    media_hint: Option<MediaHint>,
+    /// 媒体频道按 `(track, capture_timestamp)` 缓存上一次构建的提示。
+    media_hint_cache: Option<(i64, f64, Option<MediaHint>)>,
     /// 发现线程不可用时，同步整库 fallback 的上一次执行时刻（限频用）。
     last_sync_search: Option<f64>,
     /// V5 E10：已经喂进序列的最新一窗 feed 的音频时间。同一逻辑窗口最多
@@ -702,6 +733,16 @@ impl Bridge {
             predicted: true,
         })
     }
+}
+
+/// Temporary confirm_media evidence captured before restoring ordinary state.
+struct MediaConfirmEvidence {
+    matched: Match,
+    matched_hashes: usize,
+    runner_up: usize,
+    age: f64,
+    pairs: Vec<(u32, i32)>,
+    queried: usize,
 }
 
 /// 一个验证结果是否构成主候选的**另一个**解释。
@@ -3339,6 +3380,8 @@ impl Radio {
             lane_joint_fits: 0,
             last_votes: 0,
             last_runner_up_votes: 0,
+            last_second_votes: 0,
+            last_evidence_age: 0.0,
             startup_probe: false,
             last_regular_capture_end: 0.0,
             last_committed_evidence_end: 0.0,
@@ -3368,6 +3411,8 @@ impl Radio {
             media_filter: true,
             npc_mode: NpcMode::default(),
             completion_startup: false,
+            media_hint: None,
+            media_hint_cache: None,
             last_sync_search: None,
             last_sequence_feed: None,
             #[cfg(test)]
@@ -3420,6 +3465,7 @@ impl Radio {
             return Err("Unsupported input sample rate".into());
         }
         let mut stream = Stream {
+            media_due: None,
             warmup: 0,
             interval: 0,
             retry: 0,
@@ -3820,6 +3866,198 @@ impl Radio {
         );
     }
 
+    /// One early media recheck between ordinary scans, ported from upstream
+    /// `live.py::Engine.confirm_media`: re-verify the pending candidate on the
+    /// fresh PCM and commit it early only when every strict condition holds.
+    /// It never creates a new candidate and never updates ordinary window state
+    /// on failure.
+    fn confirm_media(&mut self, views: &[&[f32]], rate: u32, time: f64) -> Result<bool> {
+        if !matches!(self.channel, Channel::Radio | Channel::Music) {
+            return Ok(false);
+        }
+        let Some((previous, _)) = self.pending else {
+            return Ok(false);
+        };
+        let config = self.library.config.clone();
+        if config.interval < 0.5 {
+            return Ok(false);
+        }
+        let elapsed = time - previous.observed_at;
+        if !(0.24..config.interval).contains(&elapsed) {
+            return Ok(false);
+        }
+        let Some(mid) = views.first().copied() else {
+            return Ok(false);
+        };
+        let pcm = shared_resample(mid, rate, config.rate);
+        let rate_f = f64::from(config.rate);
+        let tail_len = ((0.24 * rate_f).round() as usize).max(1);
+        let tail = &pcm[pcm.len().saturating_sub(tail_len)..];
+        if tail.is_empty() {
+            return Ok(false);
+        }
+        let rms = (tail
+            .iter()
+            .map(|&sample| f64::from(sample).powi(2))
+            .sum::<f64>()
+            / tail.len() as f64)
+            .sqrt();
+        let level = 20.0 * rms.max(1e-5).log10();
+        if !level.is_finite() || level < config.silence_db {
+            return Ok(false);
+        }
+        let count = if self.channel == Channel::Music {
+            (1.5 * rate_f).round() as usize
+        } else {
+            pcm.len()
+        };
+        let slice = &pcm[pcm.len().saturating_sub(count)..];
+        if slice.is_empty() {
+            return Ok(false);
+        }
+        let Some(evidence) = self.media_confirm_evidence(slice, time)? else {
+            return Ok(false);
+        };
+        if evidence.matched.continuation || evidence.matched.track != previous.track {
+            return Ok(false);
+        }
+        if evidence.matched_hashes < 12usize.max(evidence.runner_up.saturating_mul(2)) {
+            return Ok(false);
+        }
+        if evidence.age >= elapsed {
+            return Ok(false);
+        }
+        let expected = previous.position_at(time);
+        if (evidence.matched.position - expected).abs() > 0.10 {
+            return Ok(false);
+        }
+        self.commit_media_confirm(
+            evidence.matched,
+            views,
+            rate,
+            time,
+            evidence.pairs,
+            evidence.queried,
+        )?;
+        Ok(true)
+    }
+
+    /// Run one full-library lookup for confirm_media without leaving any
+    /// candidate/alternates/runner-up/diagnostic mutation behind. The only
+    /// evidence fields returned are the temporary pass's own results.
+    fn media_confirm_evidence(
+        &mut self,
+        samples: &[f32],
+        time: f64,
+    ) -> Result<Option<MediaConfirmEvidence>> {
+        let config = self.library.config.clone();
+        let saved_diag = self.diag.clone();
+        let saved_runner_up = self.runner_up;
+        let saved_alternates = std::mem::take(&mut self.alternates);
+        let saved_last_votes = self.last_votes;
+        let saved_last_runner_up = self.last_runner_up_votes;
+        let saved_second = self.last_second_votes;
+        let saved_age = self.last_evidence_age;
+        let saved_pairs = self.media_pairs.clone();
+        let saved_queried = self.media_queried;
+        let saved_exported = self.exported.take();
+        let saved_candidate_votes = self.exported_candidate_votes.clone();
+        let saved_candidate_at = self.exported_candidate_votes_at;
+        let saved_budget_limited = self.budget_limited;
+        let waveform = OnceCell::new();
+        let searched = self.probe_pass(
+            samples,
+            samples,
+            &waveform,
+            time,
+            false,
+            &SPEECH_PHASES,
+            None,
+            config.density,
+            false,
+            ExtractionKind::Raw,
+        );
+        let evidence = match searched {
+            Ok(Some(matched)) => Some(MediaConfirmEvidence {
+                matched,
+                matched_hashes: self.last_votes,
+                runner_up: self.last_second_votes,
+                age: self.last_evidence_age,
+                pairs: self.media_pairs.clone(),
+                queried: self.media_queried,
+            }),
+            _ => None,
+        };
+        self.diag = saved_diag;
+        self.runner_up = saved_runner_up;
+        self.alternates = saved_alternates;
+        self.last_votes = saved_last_votes;
+        self.last_runner_up_votes = saved_last_runner_up;
+        self.last_second_votes = saved_second;
+        self.last_evidence_age = saved_age;
+        self.media_pairs = saved_pairs;
+        self.media_queried = saved_queried;
+        self.exported = saved_exported;
+        self.exported_candidate_votes = saved_candidate_votes;
+        self.exported_candidate_votes_at = saved_candidate_at;
+        self.budget_limited = saved_budget_limited;
+        if let Err(error) = searched {
+            return Err(error);
+        }
+        Ok(evidence)
+    }
+
+    fn commit_media_confirm(
+        &mut self,
+        matched: Match,
+        views: &[&[f32]],
+        rate: u32,
+        time: f64,
+        pairs: Vec<(u32, i32)>,
+        queried: usize,
+    ) -> Result<()> {
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|data| data.track != matched.track)
+        {
+            let cues: Arc<[Cue]> = self.library.cues(matched.track)?.into();
+            let song = if self.channel == Channel::Music {
+                let (title, artist) = self.library.track_title(matched.track).unwrap_or_default();
+                Some(Arc::new(Song {
+                    id: self.library.tracks[&matched.track].id.clone(),
+                    title,
+                    artist,
+                    cues: Arc::clone(&cues),
+                }))
+            } else {
+                None
+            };
+            self.cached = Some(Playable {
+                track: matched.track,
+                cues,
+                song,
+                podcast: self.channel == Channel::Radio
+                    && self.library.is_podcast(matched.track).unwrap_or(false),
+            });
+        }
+        self.locked = Some(matched);
+        self.pending = None;
+        self.last_committed_evidence_end =
+            self.last_committed_evidence_end.max(matched.observed_at);
+        self.last_music_position = None;
+        self.last_caption_position = None;
+        self.shown = None;
+        self.continuing = true;
+        self.bridge = None;
+        self.reconcile_partner_on_main_lock(time, matched);
+        self.commit_lane(time, matched)?;
+        self.media_pairs = pairs;
+        self.media_queried = queried;
+        self.observe_media(time, Some(matched), stereo_views(views), rate);
+        Ok(())
+    }
+
     fn analyze(&mut self, views: &[&[f32]], rate: u32, time: f64) -> Result<()> {
         self.window_id = self.window_id.wrapping_add(1);
         self.audio_time = time;
@@ -4099,7 +4337,7 @@ impl Radio {
                     let warmup_samples = warmup * f64::from(fingerprint_rate);
                     let view = ViewId(seed_view.unwrap_or(self.view_probe) as u16);
                     let key = self.window_key(time, samples.len());
-                    discovery.submit(
+                    discovery.submit_with_hint(
                         self.submit_kind(),
                         view,
                         key,
@@ -4107,6 +4345,7 @@ impl Radio {
                         time,
                         interval,
                         warmup_samples,
+                        self.media_hint.clone(),
                     );
                 }
             }
@@ -4510,6 +4749,33 @@ impl Radio {
         self.media_filter
             && self.media_gate.blocked()
             && matches!(self.channel, Channel::Radio | Channel::Music)
+    }
+
+    /// Publish the reference rows of a freshly locked media line as a hint for
+    /// the NPC startup probe (upstream `multi.py` per-window `media_hint`).
+    /// Only the locked recording observed at the current window end qualifies.
+    fn media_hint_snapshot(&mut self) -> Option<MediaHint> {
+        if !matches!(self.channel, Channel::Radio | Channel::Music) || self.hides_media() {
+            return None;
+        }
+        let locked = self.locked?;
+        if (locked.observed_at - self.audio_time).abs() > 1e-6 {
+            return None;
+        }
+        let key = (locked.track, locked.observed_at);
+        if let Some((track, at, hint)) = &self.media_hint_cache {
+            if *track == key.0 && *at == key.1 {
+                return hint.clone();
+            }
+        }
+        let hint = MediaHint::build(
+            &mut self.library,
+            locked.observed_at,
+            locked.position,
+            locked.track,
+        );
+        self.media_hint_cache = Some((key.0, key.1, hint.clone()));
+        hint
     }
 
     fn police_tail(&self) -> f64 {
@@ -5356,6 +5622,8 @@ struct DiscoveryJob {
     scene: Option<Match>,
     /// `library.npc_scope` 里这条录音的同场候选集。
     scope: Option<Arc<HashSet<i64>>>,
+    /// 媒体频道锁定时给出的参考行提示；NPC 首句探测用它遮掩已知节目。
+    media_hint: Option<MediaHint>,
 }
 
 /// 一次搜索完成后的邮件。除了候选，还带上发现线程自己的计数和搜索耗时：
@@ -5803,6 +6071,32 @@ impl Discovery {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn submit_with_hint(
+        &self,
+        kind: SearchKind,
+        view: ViewId,
+        key: WindowKey,
+        samples: Vec<f32>,
+        time: f64,
+        minimum_interval: f64,
+        minimum_samples: f64,
+        media_hint: Option<MediaHint>,
+    ) -> bool {
+        self.submit_scoped_hint(
+            kind,
+            view,
+            key,
+            samples,
+            time,
+            minimum_interval,
+            minimum_samples,
+            None,
+            None,
+            media_hint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn submit_scoped(
         &self,
         kind: SearchKind,
@@ -5814,6 +6108,34 @@ impl Discovery {
         minimum_samples: f64,
         scene: Option<Match>,
         scope: Option<Arc<HashSet<i64>>>,
+    ) -> bool {
+        self.submit_scoped_hint(
+            kind,
+            view,
+            key,
+            samples,
+            time,
+            minimum_interval,
+            minimum_samples,
+            scene,
+            scope,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_scoped_hint(
+        &self,
+        kind: SearchKind,
+        view: ViewId,
+        key: WindowKey,
+        samples: Vec<f32>,
+        time: f64,
+        minimum_interval: f64,
+        minimum_samples: f64,
+        scene: Option<Match>,
+        scope: Option<Arc<HashSet<i64>>>,
+        media_hint: Option<MediaHint>,
     ) -> bool {
         if self.mailbox.lock().stop || samples.is_empty() {
             return false;
@@ -5845,6 +6167,7 @@ impl Discovery {
                 time,
                 scene,
                 scope,
+                media_hint,
             })),
         };
         // 单一事务：校验/节流/替换/取出通知都在调度器的同一把锁内完成。
@@ -6227,6 +6550,7 @@ fn discovery_loop(
         };
         // 上游 `npc_startup.py:propose` 每个任务先 `engine.reset()`。
         searcher.begin_job(job.scene, job.scope.clone());
+        searcher.media_hint = job.media_hint.clone();
         searcher.search_kind = task.kind;
         searcher.trim = trim;
         if trim {
@@ -7439,6 +7763,7 @@ impl Radio {
         self.locked = None;
         self.pending = None;
         self.cached = None;
+        self.media_hint = None;
         self.shown = None;
         self.continuing = false;
         self.quiet_since = None;
@@ -7627,7 +7952,8 @@ impl Radio {
         // E06：Completion 与 Precision 未锁定时都走 NpcNormal 有界后台；
         // 模式差异保留在准入/补全语义里，不再让 Completion 同步整库阻塞。
         let searching = self.channel == Channel::Police
-            || (self.channel == Channel::Npc && self.locked.is_none());
+            || (self.channel == Channel::Npc
+                && (self.locked.is_none() || self.npc_startup_searching(time)));
         if self.discovery.is_some() && searching {
             return self.probe_with_discovery(samples, time, submit);
         }
@@ -8734,10 +9060,13 @@ impl Radio {
 
     fn hand_off(&mut self, samples: &[f32], time: f64, heard: Heard) -> Result<Heard> {
         let rate = f64::from(self.library.config.rate);
-        // 路人锚定之后停止扫描：上游 `startup_searching()` 在首句落地后为假
-        // （`npc_startup.py:23-35`），续跟改由本线程用参考谱复核。扫描线程只
-        // 服务「还没听见第一句」那一段。
-        if self.channel == Channel::Npc && self.locked.is_some() {
+        // 路人扫描线程按上游 `startup_searching()` 服务：锚点还在播、且没有
+        // 预测桥接时停；首句落地后如果这句已经播完或被打断（静音 suspend），
+        // 仍要能重新整库强探测后面的对白。
+        if self.channel == Channel::Npc
+            && self.locked.is_some()
+            && !self.npc_startup_searching(time)
+        {
             return Ok(heard);
         }
         // V5 E06：Completion 的未锁定普通发现也走 NpcNormal 有界后台；首句
@@ -8769,14 +9098,22 @@ impl Radio {
         // 凑不出来——v2.2.6 把路人搬上发现线程时顺手把提交窗也切成了 0.6 s，
         // 于是每窗都是 `no_candidate`、一句都上不了屏。节奏留在 125 ms，窗口
         // 交整个缓冲（识别的证据在缓冲里，不在最后 0.6 s）。
-        let scene = self.locked;
-        let scope = scene
-            .and_then(|matched| self.library.npc_scope.get(&matched.track).cloned())
-            .map(Arc::new);
+        // Upstream `StartupProvider` queries the whole library; once a finished
+        // or interrupted line re-enables startup search, the old conversation's
+        // scope must not hide the next speaker.
+        let (scene, scope) = if self.channel == Channel::Npc && self.npc_startup_searching(time) {
+            (None, None)
+        } else {
+            let scene = self.locked;
+            let scope = scene
+                .and_then(|matched| self.library.npc_scope.get(&matched.track).cloned())
+                .map(Arc::new);
+            (scene, scope)
+        };
         // 这一窗的身份：跨线程只说清楚「哪一次采集的哪一路 PCM」。
         let key = self.window_key(time, samples.len());
         let view = ViewId(self.view_probe as u16);
-        discovery.submit_scoped(
+        discovery.submit_scoped_hint(
             kind,
             view,
             key,
@@ -8786,6 +9123,7 @@ impl Radio {
             minimum_samples,
             scene,
             scope,
+            self.media_hint.clone(),
         );
         Ok(heard)
     }
@@ -8943,7 +9281,10 @@ impl Radio {
 
     /// 首句探测结果在 owner 侧还能不能用。
     fn startup_result_usable(&self, polled: &Polled, time: f64) -> bool {
-        if self.channel != Channel::Npc || !self.startup_enabled() || self.locked.is_some() {
+        if self.channel != Channel::Npc
+            || !self.startup_enabled()
+            || !self.npc_startup_searching(time)
+        {
             return false;
         }
         let Some(key) = polled.key else {
@@ -9014,6 +9355,27 @@ impl Radio {
     fn startup_enabled(&self) -> bool {
         self.channel == Channel::Npc
             && (self.npc_mode == NpcMode::Precision || self.completion_startup)
+    }
+
+    /// Upstream `conversation.py::startup_searching`: keep the scene and the
+    /// prediction history; an active clip (or an active predicted bridge)
+    /// stops strong startup probes, while a finished or interrupted clip
+    /// re-enables them for later dialogue.
+    fn npc_startup_searching(&self, time: f64) -> bool {
+        if self.channel != Channel::Npc || !self.startup_enabled() {
+            return false;
+        }
+        let Some(anchor) = &self.conversation.anchor else {
+            return true;
+        };
+        if self
+            .bridge
+            .as_ref()
+            .is_some_and(|bridge| time < bridge.started_at + bridge.duration)
+        {
+            return false;
+        }
+        self.conversation.suspended || time >= anchor.origin + anchor.duration
     }
 
     /// V5 E06：Completion 对照用开关。
@@ -9401,7 +9763,7 @@ impl Radio {
     /// 强命中，这样被音乐盖住的首次对白也能在一片参考重叠上立住，而不必等
     /// 混音覆盖率达到普通准入的 10%。首次真实句锚定之后立刻不再走这条路。
     fn npc_confirm(&mut self, seed: Match, samples: &[f32], time: f64) -> Option<Match> {
-        if self.locked.is_some() {
+        if self.locked.is_some() && !self.npc_startup_searching(time) {
             return None;
         }
         self.npc_admit_with_evidence(
@@ -9442,7 +9804,9 @@ impl Radio {
         matched_hashes: usize,
         runner_up: usize,
     ) -> Option<Match> {
-        if self.channel != Channel::Npc || self.locked.is_some() {
+        if self.channel != Channel::Npc
+            || (self.locked.is_some() && !self.npc_startup_searching(time))
+        {
             return None;
         }
         let position = seed.position_at(time);
@@ -9459,13 +9823,13 @@ impl Radio {
         }
         // Precision: scoped support quality (`ScopedMatcher.support`).
         let quality = self.npc_scoped_quality(samples, seed.track, position);
-        let anchored = self.conversation.anchor.is_some();
         let mut strong = quality.strong;
         let mut accepted = quality.accepted;
-        if !quality.strong && !anchored {
+        if !quality.strong && self.npc_startup_searching(time) {
             // `_match_quality` reference fallback: only for the discovery
             // winner, with a 2x lead over the runner-up, current-window
-            // evidence, and before the first anchor.
+            // evidence, and while startup searching is allowed (no anchor, a
+            // finished anchor, or an interrupted/suspended line).
             let fresh_capture =
                 (0.0..=self.library.config.interval * 2.1).contains(&(time - seed.observed_at));
             if fresh_capture && matched_hashes >= 2 * runner_up.max(1) {
@@ -9803,6 +10167,27 @@ impl Radio {
     }
 
     fn discover(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
+        let found = self.discover_samples(samples, time)?;
+        if found.is_some()
+            || self.channel != Channel::Npc
+            || self.search_kind != SearchKind::NpcStartup
+        {
+            return Ok(found);
+        }
+        // Upstream `ConversationEngine.step_probe`: when the raw full-library
+        // evidence finds nothing, a valid media hint attenuates the known
+        // programme's aligned peaks and the lookup is repeated on that reduced
+        // PCM. The owner still accepts only after checking the original PCM.
+        let Some(hint) = self.media_hint.clone() else {
+            return Ok(found);
+        };
+        let Some(reduced) = suppress_media(samples, time, self.library.config.rate, &hint) else {
+            return Ok(found);
+        };
+        self.discover_samples(&reduced, time)
+    }
+
+    fn discover_samples(&mut self, samples: &[f32], time: f64) -> Result<Option<Match>> {
         // 警频的增强补查是一条独立任务：它只跑贵的那几遍，而且只交提名。
         // 快速任务被 250 ms 的预算刹停时，慢路径不该再拖住快路径。
         if self.search_kind == SearchKind::PoliceRescue {
@@ -11719,6 +12104,7 @@ impl Radio {
         // `queries` 数的是「够到准入票数」的窗，不是「够到确认票数」的窗：
         // 没有波形库的频道根本没有确认环节（`verify_votes` 只用来给警频的
         // 精验挑候选），拿它当分母会让别的频道每窗都算「票数不够」。
+        self.last_second_votes = candidates.get(1).map_or(0, |candidate| candidate.0);
         match candidates.first() {
             None => self.diag.no_candidate += 1,
             Some(&(votes, ..)) if votes >= nomination_votes(self.channel, &config) => {
@@ -12142,6 +12528,19 @@ impl Radio {
             }
         }
         self.remember_media_pairs(&hits, track, shift, samples.len());
+        let mut last_endpoint = i32::MIN;
+        for delta in shift - 1..=shift + 1 {
+            if let Some(list) = hits.get(&(track, delta)) {
+                for &(hash, offset) in list {
+                    last_endpoint = last_endpoint.max(offset + (hash & 63) as i32);
+                }
+            }
+        }
+        self.last_evidence_age = if last_endpoint == i32::MIN {
+            duration
+        } else {
+            (duration - f64::from(last_endpoint) * frame).max(0.0)
+        };
         Ok(Some(Match {
             track,
             position: if music {
@@ -12356,26 +12755,64 @@ impl Radio {
     }
 
     fn has_lyric_text(cue: &Cue) -> bool {
-        !cue.source.is_empty() || !cue.translation.is_empty()
+        !cue.source.trim().is_empty() || !cue.translation.trim().is_empty()
     }
 
-    /// Which lyric row is centered, and whether it is actually sounding.
+    /// Which lyric rows surround the playhead.
     ///
-    /// Mirrors upstream `music.py:67-78`: `active` is true only while the playhead
-    /// sits inside a cue that has text; otherwise the *upcoming* line is centered
-    /// (so it is visible) but nothing is highlighted. A finished line is never
-    /// reported as current just because it was the last one.
-    fn lyric_window(cues: &[Cue], position: f64) -> (bool, usize) {
-        let split = cues.partition_point(|cue| cue.start <= position);
-        let previous = cues[..split].iter().rposition(Self::has_lyric_text);
-        let upcoming = (split..cues.len()).find(|&index| Self::has_lyric_text(&cues[index]));
-        let active = previous.is_some_and(|index| position < cues[index].end);
-        let index = if active {
-            previous.unwrap_or(0)
-        } else {
-            upcoming.or(previous).unwrap_or(0)
+    /// Mirrors upstream `music.py::song_snapshot`: skip cues without text;
+    /// `current` is set only while the playhead sits inside a text cue; in a
+    /// gap the upcoming text cue is centered with the previous one before it
+    /// (and the one after it when there is a previous verse). An intro has
+    /// just the first line, an outro just the last finished line, both dim.
+    fn lyric_window(cues: &[Cue], position: f64) -> LyricWindow {
+        let following = cues.partition_point(|cue| cue.start <= position);
+        let has_text = |index: usize| Self::has_lyric_text(&cues[index]);
+        let current = (0..following)
+            .rev()
+            .find(|&index| position < cues[index].end && has_text(index));
+        let center = current.or_else(|| (following..cues.len()).find(|&index| has_text(index)));
+        let stop = center.unwrap_or(following);
+        let prev = (0..stop).rev().find(|&index| has_text(index));
+        let next = match center {
+            Some(center) if current.is_some() || prev.is_some() => {
+                ((center + 1)..cues.len()).find(|&index| has_text(index))
+            }
+            _ => None,
         };
-        (active, index)
+        LyricWindow {
+            prev,
+            center,
+            next,
+            current,
+        }
+    }
+
+    fn lyrics_from_window(song: Arc<Song>, window: LyricWindow, position: f64) -> Lyrics {
+        let (index, prev, next) = match window.center {
+            Some(center) => (center, window.prev, window.next),
+            None => (window.prev.unwrap_or(0), None, None),
+        };
+        let active = window.current == Some(index);
+        let show_neighbors = song.cues.iter().any(Self::has_lyric_text);
+        let progress = active.then(|| {
+            let cue = &song.cues[index];
+            let span = cue.end - cue.start;
+            if span > 0.0 {
+                (((position - cue.start) / span) * 100.0).clamp(0.0, 100.0) as u8
+            } else {
+                100
+            }
+        });
+        Lyrics {
+            song,
+            index,
+            prev,
+            next,
+            active,
+            show_neighbors,
+            progress,
+        }
     }
 
     /// Frozen music line for the mission bank, matching upstream `Display.line`.
@@ -12500,19 +12937,8 @@ impl Radio {
     ) -> Option<Lyrics> {
         let song = self.mission_song(present);
         let position = present.position_at(now) + lead;
-        let (active, index) = Self::lyric_window(&song.cues, position);
-        let show_neighbors = song.cues.iter().any(Self::has_lyric_text);
-        let progress = active.then(|| {
-            let cue = &song.cues[index];
-            (((position - cue.start) / (cue.end - cue.start)) * 100.0).clamp(0.0, 100.0) as u8
-        });
-        (!self.hides_media()).then(|| Lyrics {
-            song,
-            index,
-            active,
-            show_neighbors,
-            progress,
-        })
+        let window = Self::lyric_window(&song.cues, position);
+        (!self.hides_media()).then(|| Self::lyrics_from_window(song, window, position))
     }
 
     fn lyrics(&mut self, now: f64, lead: f64) -> Option<Lyrics> {
@@ -12549,23 +12975,8 @@ impl Radio {
         }
         self.last_music_position = Some(position);
         let position = position + lead;
-        let (active, index) = Self::lyric_window(&song.cues, position);
-        // Upstream (music.py:67-78) never blanks the lyrics pane between lines:
-        // while a line is sounding one neighbour on each side stays visible, and
-        // in an instrumental the two surrounding lines are kept with *neither*
-        // marked current. Only a track with no lyric text at all shows nothing.
-        let show_neighbors = song.cues.iter().any(Self::has_lyric_text);
-        let progress = active.then(|| {
-            let cue = &song.cues[index];
-            (((position - cue.start) / (cue.end - cue.start)) * 100.0).clamp(0.0, 100.0) as u8
-        });
-        (!self.hides_media()).then(|| Lyrics {
-            song: Arc::clone(song),
-            index,
-            active,
-            show_neighbors,
-            progress,
-        })
+        let window = Self::lyric_window(&song.cues, position);
+        (!self.hides_media()).then(|| Self::lyrics_from_window(Arc::clone(song), window, position))
     }
 
     /// How long a speech channel keeps its clock without new evidence.
@@ -12632,6 +13043,7 @@ impl Radio {
             .map(|since| (self.audio_time - since).max(0.0))
             .unwrap_or(0.0);
         self.startup_probe = false;
+        self.media_hint_cache = None;
         self.last_sequence_feed = None;
         self.police_rescue_at = None;
         self.police_rescue_window = None;
@@ -12774,22 +13186,91 @@ mod tests {
 
     #[test]
     fn an_instrumental_centers_the_next_line_without_calling_anything_current() {
-        // Two sung lines with a gap between them. In the gap upstream keeps both
-        // neighbours on screen but marks neither as current, so the just-finished
-        // line never stays highlighted.
-        let cues = [lyric(0.0, 2.0, "first"), lyric(6.0, 8.0, "second")];
-        assert_eq!(Radio::lyric_window(&cues, 1.0), (true, 0));
-        assert_eq!(Radio::lyric_window(&cues, 4.0), (false, 1));
-        assert_eq!(Radio::lyric_window(&cues, 7.0), (true, 1));
-        // After the last line the previous line is centered but not active.
-        assert_eq!(Radio::lyric_window(&cues, 9.0), (false, 1));
-        // Blank cues in the gap are skipped when choosing the neighbour.
+        // Upstream music.py::song_snapshot keeps at most three text rows:
+        // active [prev, current, next], a between-verses gap [prev, upcoming,
+        // next] with no current, an intro with just the first line, and an
+        // outro with just the last finished line.
+        let cues = [
+            lyric(0.0, 2.0, "first"),
+            lyric(6.0, 8.0, "second"),
+            lyric(8.0, 10.0, "third"),
+        ];
+        assert_eq!(
+            Radio::lyric_window(&cues, 1.0),
+            super::LyricWindow {
+                prev: None,
+                center: Some(0),
+                next: Some(1),
+                current: Some(0),
+            }
+        );
+        assert_eq!(
+            Radio::lyric_window(&cues, 4.0),
+            super::LyricWindow {
+                prev: Some(0),
+                center: Some(1),
+                next: Some(2),
+                current: None,
+            }
+        );
+        assert_eq!(
+            Radio::lyric_window(&cues, 7.0),
+            super::LyricWindow {
+                prev: Some(0),
+                center: Some(1),
+                next: Some(2),
+                current: Some(1),
+            }
+        );
+        // Outro: one dim finished line, no centered upcoming verse.
+        assert_eq!(
+            Radio::lyric_window(&cues, 12.0),
+            super::LyricWindow {
+                prev: Some(2),
+                center: None,
+                next: None,
+                current: None,
+            }
+        );
+        // Intro before the first line: only the first text row.
+        let late = [lyric(1.0, 2.0, "only")];
+        assert_eq!(
+            Radio::lyric_window(&late, 0.0),
+            super::LyricWindow {
+                prev: None,
+                center: Some(0),
+                next: None,
+                current: None,
+            }
+        );
+        // Blank cues are skipped in the window, not shown as empty rows.
         let with_gap = [
             lyric(0.0, 2.0, "first"),
-            lyric(2.0, 5.0, ""),
+            lyric(2.0, 5.0, "   "),
             lyric(5.0, 7.0, "second"),
+            lyric(7.0, 9.0, ""),
+            lyric(9.0, 11.0, "third"),
         ];
-        assert_eq!(Radio::lyric_window(&with_gap, 3.0), (false, 2));
+        assert_eq!(
+            Radio::lyric_window(&with_gap, 3.0),
+            super::LyricWindow {
+                prev: Some(0),
+                center: Some(2),
+                next: Some(4),
+                current: None,
+            }
+        );
+        // A track with no lyric text shows nothing.
+        let blank = [lyric(0.0, 2.0, ""), lyric(2.0, 4.0, "  ")];
+        assert_eq!(
+            Radio::lyric_window(&blank, 1.0),
+            super::LyricWindow {
+                prev: None,
+                center: None,
+                next: None,
+                current: None,
+            }
+        );
     }
 
     use super::*;
@@ -14845,6 +15326,10 @@ struct ViewStream {
 pub struct Stream {
     radio: Radio,
     rate: u32,
+    /// Media early-recheck deadline: set to `window.end + 0.25` after an
+    /// ordinary window leaves a pending candidate, consumed by an in-between
+    /// packet without advancing the ordinary query cursor.
+    media_due: Option<f64>,
     /// 采集窗口的各条视图：`[0]` 是下混 mid，其余是原始声道（左/右/环绕…）。
     /// 上游在 protocol 2 下保留原生声道布局，警频/对话逐声道各查一遍；这里用
     /// 同一个环形缓冲存每一路，查询时一起交给 `analyze`。
@@ -14982,6 +15467,7 @@ impl Stream {
         }
         self.until_query = self.warmup;
         self.regular_queries = 0;
+        self.media_due = None;
         self.last_normal_end = None;
         self.last_focus_end = None;
         self.focus_buffer.clear();
@@ -15002,8 +15488,8 @@ impl Stream {
     ///
     /// 还没锁定时，第 0 拍是正常查询，后面每 125 毫秒一拍，直到凑满正常间隔再回到第 0 拍。
     /// 已经锁定，或者根本不是路人频道，就没有额外探测。
-    fn note_startup_tick(&mut self) -> bool {
-        if self.npc_startup == 0 || self.radio.locked.is_some() || !self.radio.startup_enabled() {
+    fn note_startup_tick(&mut self, time: f64) -> bool {
+        if self.npc_startup == 0 || !self.radio.npc_startup_searching(time) {
             self.regular_queries = 0;
             return false;
         }
@@ -15017,12 +15503,13 @@ impl Stream {
         extra
     }
 
-    /// 下一窗等多久。路人没锁定时用 125 毫秒，好让强命中不必干等半秒。
-    fn next_gap(&self) -> usize {
+    /// 下一窗等多久。路人可以首句搜索（未锁定，或已锁定但这一句播完/被打断）
+    /// 时用 125 毫秒，好让强命中不必干等半秒。
+    fn next_gap(&self, time: f64) -> usize {
         next_gap_frames(
             self.npc_startup,
             self.police_retry,
-            self.radio.locked.is_some(),
+            self.radio.locked.is_some() && !self.radio.npc_startup_searching(time),
             self.radio.pending.is_some(),
             self.retry,
             self.interval,
@@ -15261,7 +15748,7 @@ impl Stream {
             offset += take;
             self.until_query -= take;
             if self.until_query == 0 {
-                let gap = self.next_gap();
+                let gap = self.next_gap(chunk_end);
                 // 自适应降频：匹配线程跟不上采集时，宁可少查一拍，也不要把
                 // 采集队列堆满。队列一满，采集端就丢包，而丢掉的正是警频
                 // 那句的中间——于是「认不出」变成「从来没听见」。
@@ -15293,7 +15780,7 @@ impl Stream {
                 let time = chunk_end;
                 self.last_normal_end = Some(time);
                 // 先记下这一拍是不是额外探测，分析完立刻清掉，避免失败路径把标志留住。
-                self.radio.startup_probe = self.note_startup_tick();
+                self.radio.startup_probe = self.note_startup_tick(time);
                 if self.query_buffers.len() != self.views.len() {
                     self.query_buffers.resize_with(self.views.len(), Vec::new);
                 }
@@ -15324,12 +15811,65 @@ impl Stream {
                 }
                 self.radio.startup_probe = false;
                 analyzed?;
-                self.until_query = self.next_gap();
-            } else {
+                self.schedule_media_check(time);
+                self.until_query = self.next_gap(time);
+            } else if !self.media_check_tick(chunk_end)? {
                 self.mission_focus_tick(chunk_end);
             }
         }
         Ok(())
+    }
+
+    /// After an ordinary window, schedule the single early media recheck
+    /// upstream `multi.py` runs at `window.end + .25` while a candidate is
+    /// still pending. Only Radio/Music with the full 0.5 s cadence use it.
+    fn schedule_media_check(&mut self, time: f64) {
+        self.media_due = if matches!(self.radio.channel, Channel::Radio | Channel::Music)
+            && self.radio.pending.is_some()
+            && self.radio.library.config.interval >= 0.5
+        {
+            Some(time + 0.25)
+        } else {
+            None
+        };
+    }
+
+    /// One confirm_media tick between ordinary windows. It shares the rolling
+    /// view buffer but never changes `until_query`, the ordinary clock, or the
+    /// pending candidate unless the strict early confirmation succeeds.
+    fn media_check_tick(&mut self, end: f64) -> Result<bool> {
+        if !matches!(self.radio.channel, Channel::Radio | Channel::Music) {
+            return Ok(false);
+        }
+        let Some(due) = self.media_due else {
+            return Ok(false);
+        };
+        if end < due - 1e-5 {
+            return Ok(false);
+        }
+        if self.radio.pending.is_none() {
+            self.media_due = None;
+            return Ok(false);
+        }
+        if self
+            .radio
+            .mission
+            .as_ref()
+            .is_some_and(|mission| mission.waiting())
+        {
+            return Ok(false);
+        }
+        self.media_due = None;
+        if self.query_buffers.len() != self.views.len() {
+            self.query_buffers.resize_with(self.views.len(), Vec::new);
+        }
+        for (buffer, deque) in self.query_buffers.iter_mut().zip(&self.views) {
+            buffer.clear();
+            buffer.extend(deque.iter().copied());
+        }
+        let refs: Vec<&[f32]> = self.query_buffers.iter().map(Vec::as_slice).collect();
+        self.radio.confirm_media(&refs, self.rate, end)?;
+        Ok(true)
     }
 
     /// Focused mission scan between ordinary windows: every 125 ms when the
@@ -15464,6 +16004,20 @@ impl Stream {
 
     pub fn set_media_stereo_filter(&mut self, enabled: bool) {
         self.radio.media_filter = enabled;
+    }
+
+    /// Hand the latest media-channel hint to an NPC stream. The hint is only
+    /// attached to NPC startup discovery jobs; the worker validates its age and
+    /// sample rate against each window before using it.
+    pub fn set_media_hint(&mut self, hint: Option<MediaHint>) {
+        if self.radio.channel == Channel::Npc {
+            self.radio.media_hint = hint;
+        }
+    }
+
+    /// Latest media hint after the current capture chunk has been processed.
+    pub fn media_hint_snapshot(&mut self) -> Option<MediaHint> {
+        self.radio.media_hint_snapshot()
     }
 
     /// Switch the NPC channel between catalog completion and match-only display.
@@ -15849,6 +16403,7 @@ impl Stream {
 #[cfg(test)]
 mod npc_startup {
     use super::{Channel, Match, Radio};
+    use crate::settings::NpcMode;
 
     fn seeded_radio(tag: &str, channel: Channel) -> Radio {
         let dir = std::env::temp_dir().join(format!("hearclear-{tag}-{}", std::process::id()));
@@ -15937,7 +16492,13 @@ mod npc_startup {
         };
         assert!(radio.npc_confirm(seed, &noise, 1.0).is_none());
         assert_eq!(radio.diag.confirmed, 0);
-        // 锚定之后不再走确认：续跟由 `masked` 负责。
+        // 锚点还在播时不再走确认：续跟由 `masked` 负责。
+        radio.conversation.anchor = Some(crate::conversation_catalog::Anchor {
+            audio_id: "seed".into(),
+            origin: 0.0,
+            observed_at: 1.0,
+            duration: 3.0,
+        });
         radio.locked = Some(seed);
         assert!(radio.npc_confirm(seed, &noise, 1.0).is_none());
     }
@@ -16062,6 +16623,49 @@ mod npc_startup {
     /// 旧窗口仍可当复核种子（`npc_confirm` 用当前 PCM 重新对齐参考峰），
     /// 但错段、错布局、未来窗口必须拒掉。
     #[test]
+    fn startup_search_recovers_after_the_anchor_clip_ends_or_is_suspended() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearclear-npc-startup-search-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Npc, 2, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Npc).expect("opens");
+        radio.npc_mode = NpcMode::Precision;
+        assert!(radio.npc_startup_searching(0.0), "no anchor yet");
+        radio.conversation.anchor = Some(crate::conversation_catalog::Anchor {
+            audio_id: "line".into(),
+            origin: 10.0,
+            observed_at: 11.0,
+            duration: 3.0,
+        });
+        // Active clip: startup searching is off.
+        assert!(!radio.npc_startup_searching(11.5));
+        assert!(!radio.npc_startup_searching(12.99));
+        // Finished clip: strong startup probes are allowed again.
+        assert!(radio.npc_startup_searching(13.0));
+        // Interrupted/suspended mid-clip also recovers.
+        radio.conversation.suspended = true;
+        assert!(radio.npc_startup_searching(11.5));
+        radio.conversation.suspended = false;
+        // An active catalog prediction blocks startup search while it plays.
+        radio.bridge = Some(super::Bridge {
+            audio_id: "reply".into(),
+            cues: Vec::new().into(),
+            started_at: 12.0,
+            duration: 2.0,
+            fresh_at: 12.0,
+        });
+        assert!(!radio.npc_startup_searching(12.5));
+        assert!(radio.npc_startup_searching(14.0));
+        radio.bridge = None;
+        // Completion with the startup switch off keeps its own routing.
+        radio.npc_mode = NpcMode::Completion;
+        assert!(!radio.npc_startup_searching(20.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_startup_result_from_another_segment_is_refused() {
         use super::{
             Channel, Match, NpcMode, Polled, Published, Radio, SearchKind, SearchResult, ViewId,
@@ -16131,7 +16735,7 @@ mod npc_startup {
             );
         }
 
-        // 已锁定：首句探测结果一律不用。
+        // 已锁定且锚点还在播：首句探测结果一律不用。
         let earlier_lock = Match {
             track: 1,
             position: 0.5,
@@ -16140,10 +16744,25 @@ mod npc_startup {
             alternate: false,
             continuation: false,
         };
+        radio.conversation.anchor = Some(crate::conversation_catalog::Anchor {
+            audio_id: "earlier".into(),
+            origin: 0.55,
+            observed_at: 1.05,
+            duration: 3.0,
+        });
         radio.locked = Some(earlier_lock);
         publish(&radio, key(epoch, layout, rate, 1.0));
         assert!(radio.poll_discovery(1.1, 0.75).proposal.is_none());
+        // 但这一句播完之后，首句探测恢复，迟到结果可以再进入确认。
+        radio.conversation.anchor.as_mut().unwrap().duration = 0.5;
+        publish(&radio, key(epoch, layout, rate, 1.0));
+        let recovered = radio.poll_discovery(1.1, 0.75);
+        assert!(
+            recovered.proposal.is_some(),
+            "finished clip re-enables startup"
+        );
         radio.locked = None;
+        radio.conversation.anchor = None;
 
         // 当前段、当前布局、未越过当前时刻的窗口可用。
         publish(&radio, key(epoch, layout, rate, 1.0));
@@ -16556,6 +17175,131 @@ mod audio_segment {
         crate::builder::build_resource(&dir, Channel::Music, &config, &recordings).unwrap();
         let radio = Radio::open_with(&dir, "zh-Hans", Channel::Music, true, None).unwrap();
         (dir, radio)
+    }
+
+    /// `confirm_media` locks a pending candidate early only when the fresh PCM
+    /// still matches the same recording at the predicted position; a wrong
+    /// prediction leaves the pending state untouched and creates no lock.
+    #[test]
+    fn an_early_media_recheck_locks_only_the_predicted_recording() {
+        let dir =
+            std::env::temp_dir().join(format!("hearclear-media-confirm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = super::EngineConfig::default();
+        let (_timeline, recordings, _regions) = crate::builder::synthesize(2, 3.0, 44_100);
+        crate::builder::build_resource(&dir, Channel::Radio, &config, &recordings).unwrap();
+        let mut radio = Radio::open_with(&dir, "zh-Hans", Channel::Radio, false, None).unwrap();
+        let rate = config.rate;
+        let audio = crate::fingerprint::resample(&recordings[0].samples, 44_100, rate);
+        let time = 2.5;
+        let start = ((time - config.window) * f64::from(rate)).round() as usize;
+        let end = (time * f64::from(rate)).round() as usize;
+        let pcm = audio[start..end].to_vec();
+        let previous = Match {
+            track: 0,
+            position: 2.25,
+            observed_at: 2.25,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        radio.pending = Some((previous, 1));
+        assert!(
+            radio
+                .confirm_media(&[&pcm], rate, time)
+                .expect("recheck runs"),
+            "the fresh window matches the predicted recording"
+        );
+        assert_eq!(radio.locked.map(|matched| matched.track), Some(0));
+        assert!(
+            radio.pending.is_none(),
+            "early confirmation consumes pending"
+        );
+
+        // A wrong predicted position must not lock or clear the pending line.
+        let wrong_dir = std::env::temp_dir().join(format!(
+            "hearclear-media-confirm-wrong-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wrong_dir);
+        let mut wrong = radio_for_confirm(&wrong_dir, &recordings, &config);
+        let bad_previous = Match {
+            track: 0,
+            position: 1.5,
+            observed_at: 2.25,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        wrong.pending = Some((bad_previous, 1));
+        assert!(
+            !wrong
+                .confirm_media(&[&pcm], rate, time)
+                .expect("recheck runs"),
+            "a position mismatch is rejected"
+        );
+        assert!(wrong.locked.is_none());
+        assert!(wrong.pending.is_some());
+        let _ = std::fs::remove_dir_all(&wrong_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn radio_for_confirm(
+        dir: &std::path::Path,
+        recordings: &[crate::builder::Recording],
+        config: &super::EngineConfig,
+    ) -> Radio {
+        crate::builder::build_resource(dir, Channel::Radio, config, recordings).unwrap();
+        Radio::open_with(dir, "zh-Hans", Channel::Radio, false, None).unwrap()
+    }
+
+    /// Locked media publishes bounded reference rows for the NPC startup probe,
+    /// and clears them once the lock is no longer from the current window.
+    #[test]
+    fn a_locked_media_window_publishes_a_bounded_hint() {
+        let (dir, radio) = music_radio("media-hint");
+        let rate = radio.library.config.rate;
+        let mut stream = radio.stream(44_100).unwrap();
+        stream.radio.audio_time = 1.0;
+        stream.radio.locked = Some(Match {
+            track: 0,
+            position: 0.5,
+            observed_at: 1.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        });
+        let hint = stream
+            .media_hint_snapshot()
+            .expect("locked media yields a hint");
+        assert!((hint.capture_timestamp - 1.0).abs() < 1e-9);
+        assert!((hint.position - 0.5).abs() < 1e-9);
+        assert_eq!(hint.rate, rate);
+        assert!(!hint.rows.is_empty(), "hint carries reference rows");
+        let pcm = vec![0.05f32; 2048];
+        assert!(
+            crate::media_hint::suppress_media(&pcm, 1.2, rate, &hint).is_some(),
+            "hint applies to a window shortly after the capture"
+        );
+        // The lock is still there but no longer observed at the current window end.
+        stream.radio.audio_time = 1.6;
+        assert!(stream.media_hint_snapshot().is_none());
+        // An NPC stream accepts the shared hint; a media stream ignores it.
+        let npc_dir =
+            std::env::temp_dir().join(format!("hearclear-media-hint-npc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&npc_dir);
+        crate::builder::write_channel_fixture(&npc_dir, Channel::Npc, 1, 2.0).unwrap();
+        let npc = Radio::open_channel(&npc_dir, "zh-Hans", Channel::Npc).unwrap();
+        let mut npc_stream = npc.stream(44_100).unwrap();
+        npc_stream.set_media_hint(Some(hint.clone()));
+        assert!(npc_stream.radio.media_hint.is_some());
+        stream.set_media_hint(Some(hint));
+        assert!(
+            stream.radio.media_hint.is_none(),
+            "only the NPC channel stores the media hint"
+        );
+        let _ = std::fs::remove_dir_all(&npc_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 样本率变化/采集重开＝新的声学段：旧段的会话、重采样相位、提名与
@@ -18327,6 +19071,12 @@ mod v5_radio_tests {
             continuation: false,
         };
         radio.locked = Some(locked);
+        radio.conversation.anchor = Some(crate::conversation_catalog::Anchor {
+            audio_id: "locked".into(),
+            origin: 4.25,
+            observed_at: 5.0,
+            duration: 3.0,
+        });
         let key = radio.window_key(5.0, rate as usize);
         let discovery = radio.discovery.as_ref().unwrap();
         discovery.scheduler.publish_test(SearchResult {

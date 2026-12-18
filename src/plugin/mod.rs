@@ -10,6 +10,7 @@ use crate::{
     broadcast_front::BroadcastFront,
     caption_timing::StableCaption,
     latest_queue::{LatestQueue, Popped, Pushed},
+    media_hint::MediaHint,
     police_feed::{self, Broadcast},
     police_status::display_model::DisplayCard,
     radio::{Caption, Channel, Lyrics, Radio, Stream},
@@ -331,6 +332,11 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     // extractor over the same captured audio), matching upstream
     // `BroadcastFront`; votes stay in each channel's own session/library.
     let broadcast_front = Arc::new(BroadcastFront::new());
+    // Media -> NPC per-window reference hint (upstream `MultiWorker`: each
+    // channel publishes its latest hint and every NPC window reads the one
+    // valid at its end). Opaque immutable rows; only the NPC startup worker
+    // consumes it.
+    let media_hint: Arc<Mutex<Option<MediaHint>>> = Arc::new(Mutex::new(None));
     for channel in Channel::ALL {
         // 队列满了丢**最旧**的一包、留最新的（上游只识别最新的窗：新窗覆盖旧窗，
         // 溢出后重建并标 gap）。原来用 `mpsc::sync_channel(256)` 是反过来的：
@@ -357,6 +363,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         } else {
             None
         };
+        let media_hint = Arc::clone(&media_hint);
         let mission_session = mission_session_path.clone();
         workers.push(
             thread::Builder::new()
@@ -375,6 +382,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
                             log: &log,
                             front,
                             mission_session,
+                            media_hint: &media_hint,
                         };
                         runner.run(worker_queue);
                     }));
@@ -483,6 +491,7 @@ struct ChannelWorker<'a> {
     log: &'a Path,
     front: Option<Arc<BroadcastFront>>,
     mission_session: Option<PathBuf>,
+    media_hint: &'a Mutex<Option<MediaHint>>,
 }
 
 impl ChannelWorker<'_> {
@@ -604,6 +613,7 @@ impl ChannelWorker<'_> {
                         self.state,
                         self.controls,
                         self.log,
+                        self.media_hint,
                     )
                 })() {
                     Ok(true) => continue,
@@ -809,6 +819,7 @@ fn match_audio(
     shared: &Mutex<Hud>,
     controls: &LiveControls,
     log: &Path,
+    media_hint: &Mutex<Option<MediaHint>>,
 ) -> Result<bool> {
     let clock = audio::Clock::new()?;
     let mut previous = None::<(u64, f64)>;
@@ -956,12 +967,22 @@ fn match_audio(
                 stats.packet(mid);
                 crate::runtime_status::note_level(level_db(mid));
                 let view_refs: Vec<&[f32]> = packet.views.iter().map(Arc::as_ref).collect();
+                if channel == Channel::Npc {
+                    let hint = media_hint.lock().ok().and_then(|slot| slot.clone());
+                    stream.set_media_hint(hint);
+                }
                 let match_start = Instant::now();
                 stream.push_views_layout(
                     &view_refs,
                     packet.end,
                     (packet.channel_mask != 0).then_some(packet.channel_mask),
                 )?;
+                if matches!(channel, Channel::Radio | Channel::Music) {
+                    let hint = stream.media_hint_snapshot();
+                    if let Ok(mut slot) = media_hint.lock() {
+                        *slot = hint;
+                    }
+                }
                 crate::runtime_status::note_match(match_start.elapsed());
                 previous = Some((packet.sequence, packet.end));
             }

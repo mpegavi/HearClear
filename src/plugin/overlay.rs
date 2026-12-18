@@ -2078,13 +2078,10 @@ fn lyric_duplicate(lyrics: &crate::radio::Lyrics, caption: &Caption) -> bool {
     if !lyrics.show_neighbors {
         return false;
     }
-    let start = lyrics.index.saturating_sub(1);
-    let variants = lyrics
-        .song
-        .cues
-        .iter()
-        .skip(start)
-        .take(3)
+    let variants = [lyrics.prev, Some(lyrics.index), lyrics.next]
+        .into_iter()
+        .flatten()
+        .filter_map(|index| lyrics.song.cues.get(index))
         .flat_map(|cue| [&cue.source, &cue.translation]);
     let caption = [key(&caption.cue.source), key(&caption.cue.translation)];
     variants
@@ -5925,6 +5922,8 @@ fn draw_sample(
                 Some(crate::radio::Lyrics {
                     song,
                     index: 1,
+                    prev: Some(0),
+                    next: Some(2),
                     active: true,
                     show_neighbors: true,
                     progress: Some(55),

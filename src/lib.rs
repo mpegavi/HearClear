@@ -16,6 +16,7 @@ mod latest_queue;
 mod library;
 pub mod lyric_text;
 mod media_balance;
+mod media_hint;
 mod mission_lyrics;
 mod mission_song_probe;
 mod overlap;
