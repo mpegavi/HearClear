@@ -7,11 +7,12 @@ use hearclear::{
     hud_layout::{HudLayout, HudPanel, Module},
     lifecycle_override_name_ok,
     radio::Channel,
-    settings_layout, BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceDisplay,
-    PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
-    DEFAULT_POLICE_CARD_WIDTH, DEFAULT_POLICE_RECENT_LINES, LETTER_SPACING_RANGE, MAX_FONT_SIZE,
-    MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS, MIN_RENDERED_FONT_SIZE,
-    POLICE_CARD_WIDTH_RANGE, RECOMMENDED_FONT_FAMILY, RECOMMENDED_LATIN_FONT_FAMILY,
+    settings_layout, BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceCardStyle,
+    PoliceDisplay, PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY,
+    DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_WIDTH, DEFAULT_POLICE_RECENT_LINES,
+    LETTER_SPACING_RANGE, MAX_FONT_SIZE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
+    MIN_RENDERED_FONT_SIZE, POLICE_CARD_WIDTH_RANGE, RECOMMENDED_FONT_FAMILY,
+    RECOMMENDED_LATIN_FONT_FAMILY,
 };
 use std::{
     cell::Cell,
@@ -855,6 +856,7 @@ impl StylesPage {
 pub(super) struct PolicePage {
     controls: Vec<HWND>,
     display: HWND,
+    card_style: HWND,
     feed: HWND,
     recent_lines: HWND,
     card_width: HWND,
@@ -868,7 +870,7 @@ impl PolicePage {
             module,
             controls: Vec::new(),
         };
-        form.group([20, 54, 521, 80], "显示内容")?;
+        form.group([20, 54, 521, 118], "显示内容")?;
         form.label(
             [34, settings_layout::combo_label_y(86), 122, 22],
             "警频模式",
@@ -882,60 +884,70 @@ impl PolicePage {
                 PoliceDisplay::CardOnly => 2,
             },
         )?;
-
-        form.group([20, 149, 521, 136], "警频对话")?;
         form.label(
-            [34, settings_layout::combo_label_y(181), 122, 22],
+            [34, settings_layout::combo_label_y(124), 122, 22],
+            "警情卡外观",
+        )?;
+        let card_style = form.combo(
+            [163, 124, 362, 100],
+            &["常驻文字卡（HearClear）", "动态状态卡"],
+            usize::from(styles.police_card_style == PoliceCardStyle::Upstream),
+        )?;
+
+        form.group([20, 186, 521, 136], "警频对话")?;
+        form.label(
+            [34, settings_layout::combo_label_y(218), 122, 22],
             "显示条数",
         )?;
         let feed = form.combo(
-            [163, 181, 362, 100],
+            [163, 218, 362, 100],
             &["单条（最新通报）", "多条（从底部滑入）"],
             usize::from(styles.police_feed == PoliceFeedMode::Recent),
         )?;
         form.label(
-            [34, settings_layout::field_label_y(219), 122, 22],
+            [34, settings_layout::field_label_y(256), 122, 22],
             "多条最多保留",
         )?;
         let recent_lines = form.edit(
-            [163, 219, 66, 24],
+            [163, 256, 66, 24],
             &styles.recent_police_lines().to_string(),
         )?;
         form.label(
-            [244, settings_layout::field_label_y(219), 250, 22],
+            [244, settings_layout::field_label_y(256), 250, 22],
             "条（2–12）",
         )?;
         form.hint(
-            [34, 252, 493, 22],
+            [34, 289, 493, 22],
             "画面上实际显示的条数也取决于预览区域的高度。",
         )?;
 
-        form.group([20, 300, 521, 126], "警情卡")?;
+        form.group([20, 337, 521, 126], "警情卡")?;
         form.label(
-            [34, settings_layout::field_label_y(332), 122, 22],
+            [34, settings_layout::field_label_y(369), 122, 22],
             "卡片宽度",
         )?;
-        let card_width = form.edit([163, 332, 66, 24], &styles.police_card_width().to_string())?;
+        let card_width = form.edit([163, 369, 66, 24], &styles.police_card_width().to_string())?;
         form.label(
-            [244, settings_layout::field_label_y(332), 250, 22],
+            [244, settings_layout::field_label_y(369), 250, 22],
             "像素（260–420）",
         )?;
         form.label(
-            [34, settings_layout::field_label_y(368), 122, 22],
+            [34, settings_layout::field_label_y(405), 122, 22],
             "寿命覆盖",
         )?;
         let lifecycle = form.edit(
-            [163, 368, 240, 24],
+            [163, 405, 240, 24],
             styles.police_lifecycle().unwrap_or_default(),
         )?;
         form.hint(
-            [34, 394, 493, 32],
-            "卡片宽度按 1080p 设计基准，越宽能写的越多。\r\n\
+            [34, 431, 493, 32],
+            "两种外观共用「位置预览」里的警情卡位置；卡片宽度与寿命覆盖只作用于常驻文字卡。\r\n\
 寿命覆盖可留空：填 .json 文件名，和 hearclear.json 放同一目录。",
         )?;
         Ok(Self {
             controls: form.controls,
             display,
+            card_style,
             feed,
             recent_lines,
             card_width,
@@ -1011,10 +1023,23 @@ impl PolicePage {
             2 => PoliceDisplay::CardOnly,
             _ => PoliceDisplay::RadioAndCard,
         };
+        styles.police_card_style = if current(self.card_style) == 1 {
+            PoliceCardStyle::Upstream
+        } else {
+            PoliceCardStyle::Persistent
+        };
         Ok(())
     }
 
     pub fn fill_defaults(&self, styles: &SubtitleStyles) {
+        unsafe {
+            SendMessageW(
+                self.card_style,
+                CB_SETCURSEL,
+                usize::from(styles.police_card_style == PoliceCardStyle::Upstream),
+                0,
+            )
+        };
         set_text(self.recent_lines, &styles.recent_police_lines().to_string());
         set_text(self.card_width, &styles.police_card_width().to_string());
         set_text(

@@ -142,6 +142,15 @@ pub enum PoliceDisplay {
     CardOnly,
 }
 
+/// 警情卡外观：默认的 HearClear 常驻文字卡，或上游 Veyra 状态卡。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PoliceCardStyle {
+    #[default]
+    Persistent,
+    Upstream,
+}
+
 #[cfg(any(windows, test))]
 impl PoliceDisplay {
     pub(crate) fn shows_radio(self) -> bool {
@@ -412,6 +421,8 @@ pub struct SubtitleStyles {
     pub lyrics_mode: Option<LyricsMode>,
     pub blocks: BlockStyles,
     pub police_display: PoliceDisplay,
+    /// 警情卡外观，默认保留常驻文字卡。
+    pub police_card_style: PoliceCardStyle,
     pub police_feed: PoliceFeedMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_recent_lines: Option<u8>,
@@ -451,6 +462,7 @@ impl Default for SubtitleStyles {
             lyrics_mode: None,
             blocks: BlockStyles::default(),
             police_display: PoliceDisplay::default(),
+            police_card_style: PoliceCardStyle::default(),
             police_feed: PoliceFeedMode::default(),
             police_recent_lines: None,
             police_idle_seconds: None,
@@ -869,6 +881,25 @@ pub fn configured_resource_directory(directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn police_card_style_defaults_to_persistent_and_roundtrips_kebab_case() {
+        assert_eq!(
+            SubtitleStyles::default().police_card_style,
+            PoliceCardStyle::Persistent
+        );
+        let json = serde_json::to_value(SubtitleStyles::default()).unwrap();
+        assert_eq!(json["police_card_style"], "persistent");
+        let upstream: SubtitleStyles =
+            serde_json::from_value(serde_json::json!({"police_card_style": "upstream"})).unwrap();
+        assert_eq!(upstream.police_card_style, PoliceCardStyle::Upstream);
+        let legacy: SubtitleStyles = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.police_card_style, PoliceCardStyle::Persistent);
+        assert!(serde_json::from_value::<SubtitleStyles>(
+            serde_json::json!({"police_card_style": "other"})
+        )
+        .is_err());
+    }
 
     /// 方案 V2 §8.3 的验收字节：调色板给的是 sRGB，画到 GDI 上必须是 BGRA。
     #[test]

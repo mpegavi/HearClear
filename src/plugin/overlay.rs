@@ -7,6 +7,9 @@ use crate::{
     hud_layout::{HudLayout, HudPanel, Module},
     hud_motion::{self, Reveal},
     police_feed::{complete_rows, FeedEntry},
+    police_status::upstream::{
+        self, Element, Frame, Input, Metrics, Painter, Rect, TextRun, Weight,
+    },
     police_status::{
         card_review_window,
         display_model::{
@@ -17,7 +20,7 @@ use crate::{
     },
     radio::{Caption, Channel},
     runtime_status::{HudStatus, Report},
-    Channels, LyricsMode, PoliceFeedMode, Result,
+    Channels, LyricsMode, PoliceCardStyle, PoliceFeedMode, Result,
 };
 use std::{
     ffi::c_void,
@@ -182,6 +185,10 @@ struct CaptionWindow {
     animation_settlement: render_policy::AnimationSettlement,
     panel: Option<HudPanel>,
     visible: bool,
+    /// 上游 Veyra 状态卡状态机（与常驻文字卡互斥使用）。
+    upstream: upstream::Engine,
+    upstream_mode: bool,
+    upstream_epoch: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -305,6 +312,9 @@ impl CaptionWindow {
             animation_settlement: render_policy::AnimationSettlement::default(),
             panel: None,
             visible: false,
+            upstream: upstream::Engine::default(),
+            upstream_mode: false,
+            upstream_epoch: None,
         })
     }
 
@@ -807,6 +817,147 @@ impl CaptionWindow {
                 (elapsed / page_ms) as usize
             })
             .collect()
+    }
+
+    /// 切换到上游外观前清掉常驻卡的显示状态（不播放退出动画）。
+    fn abandon_card(&mut self) {
+        self.card = None;
+        self.card_since = None;
+        self.card_first_shown = None;
+        self.card_exit_started = None;
+        self.card_arrived = None;
+        self.card_temporal_fired = None;
+        self.card_height = None;
+        self.card_target = None;
+        self.card_size_from = None;
+        self.card_pages = 1;
+        self.card_page = 0;
+        self.last_rows.clear();
+        self.ghost_rows.clear();
+        self.line_since.clear();
+        self.animation_settlement = render_policy::AnimationSettlement::default();
+        self.panel = None;
+        if self.visible {
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.visible = false;
+        }
+    }
+
+    /// 切回常驻卡前清掉上游状态机与窗口状态。
+    fn abandon_upstream(&mut self) {
+        self.upstream.reset();
+        self.upstream_mode = false;
+        self.upstream_epoch = None;
+        if self.visible {
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.visible = false;
+        }
+        self.panel = None;
+    }
+
+    /// 上游 Veyra 状态卡一帧：更新状态机并用 Surface 画布绘制。
+    #[allow(clippy::too_many_arguments)]
+    fn upstream_card(
+        &mut self,
+        snapshot: Option<&upstream::UpstreamStatus>,
+        panel: Option<HudPanel>,
+        viewport: Option<[i32; 4]>,
+        font_family: &str,
+        audio_now: f64,
+        reduced_motion: bool,
+        caption_visible: bool,
+        audio_ids: &[String],
+        now: Instant,
+    ) {
+        self.upstream_mode = true;
+        if let Some(panel) = panel {
+            self.panel = Some(panel);
+        }
+        // 位置与常驻卡共用布局面板（位置预览拖出来的 blocks.police_status.position
+        // 或 HUD 布局文件）；卡内容消失后仍沿用上一帧位置播完退场。
+        let (Some(viewport), Some(placement)) = (viewport, panel.or(self.panel)) else {
+            if self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.visible = false;
+            }
+            return;
+        };
+        let wall = match self.upstream_epoch {
+            Some(epoch) => now.saturating_duration_since(epoch).as_secs_f64(),
+            None => {
+                self.upstream_epoch = Some(now);
+                0.0
+            }
+        };
+        if self.surface.is_none() {
+            let Ok(surface) = Surface::new(512, 512) else {
+                return;
+            };
+            self.surface = Some(surface);
+        }
+        let Some(surface) = &mut self.surface else {
+            return;
+        };
+        surface.set_font_family(font_family);
+        surface.set_letter_spacing(0);
+        let metrics = SurfaceMetrics {
+            surface: std::cell::RefCell::new(surface),
+        };
+        let input = Input {
+            wall,
+            audio_now,
+            reduced_motion,
+            caption_visible,
+            has_video_area: true,
+        };
+        let frame: Frame = self.upstream.update(input, snapshot, audio_ids, &metrics);
+        if !frame.visible || frame.bounds.w <= 0.0 || frame.bounds.h <= 0.0 {
+            if self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.visible = false;
+            }
+            return;
+        }
+        let scale = (viewport[2] as f32 / 1920.0)
+            .min(viewport[3] as f32 / 1080.0)
+            .max(0.2);
+        let screen_x = placement.bounds[0];
+        let screen_y = placement.bounds[1];
+        let width = (frame.bounds.w * scale).ceil() as i32;
+        let height = (frame.bounds.h * scale).ceil() as i32;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if self
+            .surface
+            .as_ref()
+            .is_none_or(|surface| surface.size() != [width, height])
+        {
+            let Ok(surface) = Surface::new(width, height) else {
+                return;
+            };
+            self.surface = Some(surface);
+        }
+        let Some(surface) = &mut self.surface else {
+            return;
+        };
+        surface.set_font_family(font_family);
+        surface.set_letter_spacing(0);
+        surface.clear();
+        {
+            let mut painter = SurfacePainter {
+                surface,
+                scale,
+                clip_stack: vec![[0, 0, width, height]],
+            };
+            painter.draw(&frame.elements);
+        }
+        if surface.present(self.hwnd, screen_x, screen_y) {
+            if !self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                self.visible = true;
+            }
+        }
     }
 
     fn card(
@@ -1383,6 +1534,19 @@ impl Window {
                 hud.captions[channel as usize].is_some()
                     || hud.companions[channel as usize].is_some()
             };
+            let card_style = settings.subtitle_styles.police_card_style;
+            let police_caption_visible = visible_channels.police
+                && police_mode.shows_radio()
+                && has_caption(Channel::Police);
+            let police_audio_ids: Vec<String> = [
+                &hud.captions[Channel::Police as usize],
+                &hud.companions[Channel::Police as usize],
+            ]
+            .into_iter()
+            .filter_map(|line| line.as_ref())
+            .map(|line| line.audio_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
             let active = [
                 visible_channels.radio && has_caption(Channel::Radio),
                 visible_channels.music && self.lyrics.visible(lyrics_mode),
@@ -1396,7 +1560,12 @@ impl Window {
                     } else {
                         has_caption(Channel::Police)
                     },
-                visible_channels.police && police_mode.shows_card() && hud.police.is_some(),
+                visible_channels.police
+                    && police_mode.shows_card()
+                    && match card_style {
+                        PoliceCardStyle::Persistent => hud.police.is_some(),
+                        PoliceCardStyle::Upstream => hud.police_upstream.is_some(),
+                    },
             ];
             let [radio_panel, lyrics_panel, npc_panel, broadcast_panel, card_panel] = active_bounds
                 .map(|viewport| {
@@ -1472,8 +1641,32 @@ impl Window {
             // 它的横幅正好压在卡标题行上（banner y=154..242 对卡标题行 y=152..182），
             // 于是屏幕上同时出现两个标题。现在不再画第二个视图：事件行留在卡里，
             // 按 6.5 秒满亮 → 淡出 → 30 秒隐藏走完生命周期，卡只由 `Stream::reset` 清掉。
-            self.police_card
-                .card(hud.police, card_panel, police_font, now, review_window);
+            match card_style {
+                PoliceCardStyle::Upstream => {
+                    // 只在从常驻卡切换过来时清掉旧卡一次；不要每帧先隐藏再显示。
+                    if !self.police_card.upstream_mode {
+                        self.police_card.abandon_card();
+                    }
+                    self.police_card.upstream_card(
+                        hud.police_upstream.as_ref(),
+                        card_panel,
+                        active_bounds,
+                        police_font,
+                        hud.audio_clock,
+                        !allow_motion,
+                        police_caption_visible,
+                        &police_audio_ids,
+                        now,
+                    );
+                }
+                PoliceCardStyle::Persistent => {
+                    if self.police_card.upstream_mode {
+                        self.police_card.abandon_upstream();
+                    }
+                    self.police_card
+                        .card(hud.police, card_panel, police_font, now, review_window);
+                }
+            }
             let view = &mut self.lyrics;
             let index = Channel::Music as usize;
             self.lyrics_window.render(
@@ -2674,6 +2867,558 @@ impl CardText {
                 ink(Tone::Time),
             );
         }
+    }
+}
+
+struct SurfaceMetrics<'a> {
+    surface: std::cell::RefCell<&'a mut Surface>,
+}
+
+impl Metrics for SurfaceMetrics<'_> {
+    fn advance(&self, text: &str, size: f32, weight: Weight) -> f32 {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let size = size.round().max(1.0) as i32;
+        let bold = matches!(weight, Weight::Medium);
+        let mut surface = self.surface.borrow_mut();
+        surface.text_width(&units, size, bold) as f32
+    }
+
+    fn line_height(&self, size: f32, _weight: Weight) -> f32 {
+        (size * 1.32).round().max(1.0)
+    }
+}
+
+/// 把上游状态卡的平台无关绘制指令画到 `Surface` 上（设计坐标 → 设备像素）。
+struct SurfacePainter<'a> {
+    surface: &'a mut Surface,
+    scale: f32,
+    clip_stack: Vec<[i32; 4]>,
+}
+
+const TAU: f32 = std::f32::consts::TAU;
+
+fn bgr(color: Color) -> [u8; 3] {
+    [
+        (color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn alpha_byte(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn rect_to_device(rect: Rect, scale: f32) -> [i32; 4] {
+    [
+        (rect.x * scale).floor() as i32,
+        (rect.y * scale).floor() as i32,
+        (rect.right() * scale).ceil() as i32,
+        (rect.bottom() * scale).ceil() as i32,
+    ]
+}
+
+fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
+}
+
+fn sd_round_rect(px: f32, py: f32, rect: Rect, radius: f32, scale: f32) -> f32 {
+    let dx = px + 0.5 - (rect.x + rect.w * 0.5) * scale;
+    let dy = py + 0.5 - (rect.y + rect.h * 0.5) * scale;
+    let hw = (rect.w * scale * 0.5).max(0.0);
+    let hh = (rect.h * scale * 0.5).max(0.0);
+    let r = (radius * scale).clamp(0.0, hw.min(hh));
+    let qx = dx.abs() - (hw - r);
+    let qy = dy.abs() - (hh - r);
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    outside + qx.max(qy).min(0.0) - r
+}
+
+fn segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= f32::EPSILON {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    };
+    let cx = ax + dx * t;
+    let cy = ay + dy * t;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+fn point_in_polygon(x: f32, y: f32, points: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let mut j = points.len().saturating_sub(1);
+    for (i, &(xi, yi)) in points.iter().enumerate() {
+        let (xj, yj) = points[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
+    let r = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let corners = [
+        (x1 - r, y0 + r, -std::f32::consts::FRAC_PI_2),
+        (x1 - r, y1 - r, 0.0),
+        (x0 + r, y1 - r, std::f32::consts::FRAC_PI_2),
+        (x0 + r, y0 + r, std::f32::consts::PI),
+    ];
+    let steps = 8;
+    let mut points = Vec::new();
+    for &(cx, cy, start) in &corners {
+        for step in 0..=steps {
+            let angle = start + std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
+            points.push((cx + r * angle.cos(), cy + r * angle.sin()));
+        }
+    }
+    points
+}
+
+impl SurfacePainter<'_> {
+    fn current_clip(&self) -> [i32; 4] {
+        *self
+            .clip_stack
+            .last()
+            .unwrap_or(&[0, 0, self.surface.size()[0], self.surface.size()[1]])
+    }
+
+    fn apply_clip(&mut self) {
+        self.surface.set_clip_rect(Some(self.current_clip()));
+    }
+
+    fn paint_round_rect(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        color: Color,
+        coverage: impl Fn(f32) -> f32,
+        alpha: f32,
+    ) {
+        let total = color.a * alpha;
+        if total <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let size = self.surface.size();
+        let [l, t, r, b] = rect_to_device(rect, self.scale);
+        let bounds = [l - 1, t - 1, r + 1, b + 1];
+        if bounds[0] >= size[0] || bounds[1] >= size[1] || bounds[2] <= 0 || bounds[3] <= 0 {
+            return;
+        }
+        let scale = self.scale;
+        let brush = bgr(color);
+        self.surface.for_each_pixel(bounds, |x, y| {
+            let sd = sd_round_rect(x as f32, y as f32, rect, radius, scale);
+            let cover = coverage(sd);
+            (cover > 0.0).then_some((brush, alpha_byte(total * cover)))
+        });
+    }
+
+    fn paint_polyline(
+        &mut self,
+        points: &[(f32, f32)],
+        color: Color,
+        width: f32,
+        coverage_scale: f32,
+    ) {
+        let alpha = color.a * coverage_scale;
+        if alpha <= 0.0 || points.len() < 2 {
+            return;
+        }
+        let scale = self.scale;
+        let pts: Vec<(f32, f32)> = points
+            .iter()
+            .map(|&(x, y)| (x * scale, y * scale))
+            .collect();
+        let half = (width * scale * 0.5).max(0.25);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &(x, y) in &pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let pad = half + 1.0;
+        let bounds = [
+            (min_x - pad).floor() as i32,
+            (min_y - pad).floor() as i32,
+            (max_x + pad).ceil() as i32,
+            (max_y + pad).ceil() as i32,
+        ];
+        let brush = bgr(color);
+        let segments: Vec<((f32, f32), (f32, f32))> =
+            pts.windows(2).map(|pair| (pair[0], pair[1])).collect();
+        self.surface.for_each_pixel(bounds, |x, y| {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let mut nearest = f32::INFINITY;
+            for &((ax, ay), (bx, by)) in &segments {
+                nearest = nearest.min(segment_distance(px, py, ax, ay, bx, by));
+            }
+            let cover = (half + 0.5 - nearest).clamp(0.0, 1.0);
+            (cover > 0.0).then_some((brush, alpha_byte(alpha * cover)))
+        });
+    }
+
+    fn draw(&mut self, elements: &[Element]) {
+        for element in elements {
+            match element {
+                Element::RoundRect {
+                    rect,
+                    radius,
+                    fill,
+                    stroke,
+                    dash,
+                } => {
+                    if let Some(fill) = fill {
+                        self.round_rect(*rect, *radius, Some(*fill), None, None);
+                    }
+                    if let Some(stroke) = stroke {
+                        self.round_rect(*rect, *radius, None, Some(*stroke), *dash);
+                    }
+                }
+                Element::Rect { rect, color } => self.rect(*rect, *color),
+                Element::Polyline {
+                    points,
+                    color,
+                    width,
+                    closed,
+                    alpha,
+                } => self.polyline(points, *color, *width, *closed, *alpha),
+                Element::Polygon {
+                    points,
+                    color,
+                    alpha,
+                } => self.polygon(points, *color, *alpha),
+                Element::Circle {
+                    cx,
+                    cy,
+                    radius,
+                    fill,
+                    stroke,
+                    alpha,
+                    start_angle,
+                    end_angle,
+                } => self.circle(
+                    *cx,
+                    *cy,
+                    *radius,
+                    *fill,
+                    *stroke,
+                    *alpha,
+                    *start_angle,
+                    *end_angle,
+                ),
+                Element::Text(run) => self.text(run),
+                Element::PushClip(rect) => self.push_clip(*rect),
+                Element::PopClip => self.pop_clip(),
+            }
+        }
+    }
+}
+
+impl Painter for SurfacePainter<'_> {
+    fn round_rect(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        fill: Option<Color>,
+        stroke: Option<Stroke>,
+        dash: Option<(f32, f32)>,
+    ) {
+        if let Some(fill) = fill {
+            self.paint_round_rect(rect, radius, fill, |sd| (0.5 - sd).clamp(0.0, 1.0), 1.0);
+        }
+        if let Some(stroke) = stroke {
+            let half = (stroke.width * self.scale * 0.5).max(0.5);
+            if let Some((dash, gap)) = dash {
+                let points = rounded_rect_outline(rect, radius);
+                let mut segment: Vec<(f32, f32)> = Vec::new();
+                let mut cursor = 0.0_f32;
+                let period = (dash + gap).max(0.001);
+                let mut walked = 0.0_f32;
+                let n = points.len();
+                for index in 0..=n {
+                    let (x, y) = points[index % n];
+                    if index > 0 {
+                        let (px, py) = points[index - 1];
+                        let len = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
+                        if len > 0.0 {
+                            let start_len = walked;
+                            let end_len = walked + len;
+                            // 把本段拆到各个 dash 区间。
+                            let mut cursor_t = start_len;
+                            while cursor_t < end_len - 0.0001 {
+                                let period_pos = cursor_t % period;
+                                if period_pos < dash {
+                                    let take = (dash - period_pos).min(end_len - cursor_t);
+                                    let t0 = (cursor_t - start_len) / len;
+                                    let t1 = (cursor_t + take - start_len) / len;
+                                    let ax = px + (x - px) * t0;
+                                    let ay = py + (y - py) * t0;
+                                    let bx = px + (x - px) * t1;
+                                    let by = py + (y - py) * t1;
+                                    if segment.is_empty() {
+                                        segment.push((ax, ay));
+                                    }
+                                    segment.push((bx, by));
+                                    cursor_t += take;
+                                    if (cursor_t - start_len) / len >= 0.9999
+                                        || (cursor_t % period).abs() < 0.0001
+                                        || period_pos + take >= dash - 0.0001
+                                    {
+                                        if segment.len() >= 2 {
+                                            self.paint_polyline(
+                                                &segment,
+                                                stroke.color,
+                                                stroke.width,
+                                                1.0,
+                                            );
+                                        }
+                                        segment.clear();
+                                    }
+                                } else {
+                                    if segment.len() >= 2 {
+                                        self.paint_polyline(
+                                            &segment,
+                                            stroke.color,
+                                            stroke.width,
+                                            1.0,
+                                        );
+                                    }
+                                    segment.clear();
+                                    cursor_t += period - period_pos;
+                                }
+                            }
+                            walked = end_len;
+                        }
+                    }
+                    let _ = cursor;
+                    cursor = walked;
+                }
+                if segment.len() >= 2 {
+                    self.paint_polyline(&segment, stroke.color, stroke.width, 1.0);
+                }
+                let _ = half;
+            } else {
+                self.paint_round_rect(
+                    rect,
+                    radius,
+                    stroke.color,
+                    move |sd| (half + 0.5 - sd.abs()).clamp(0.0, 1.0),
+                    1.0,
+                );
+            }
+        }
+    }
+
+    fn rect(&mut self, rect: Rect, color: Color) {
+        self.paint_round_rect(rect, 0.0, color, |sd| (0.5 - sd).clamp(0.0, 1.0), 1.0);
+    }
+
+    fn polyline(
+        &mut self,
+        points: &[(f32, f32)],
+        color: Color,
+        width: f32,
+        closed: bool,
+        alpha: f32,
+    ) {
+        if closed && points.len() > 2 {
+            let mut all = points.to_vec();
+            all.push(points[0]);
+            self.paint_polyline(&all, color, width, alpha);
+        } else {
+            self.paint_polyline(points, color, width, alpha);
+        }
+    }
+
+    fn polygon(&mut self, points: &[(f32, f32)], color: Color, alpha: f32) {
+        let total = color.a * alpha;
+        if total <= 0.0 || points.len() < 3 {
+            return;
+        }
+        let scale = self.scale;
+        let pts: Vec<(f32, f32)> = points
+            .iter()
+            .map(|&(x, y)| (x * scale, y * scale))
+            .collect();
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &(x, y) in &pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let bounds = [
+            (min_x - 1.0).floor() as i32,
+            (min_y - 1.0).floor() as i32,
+            (max_x + 1.0).ceil() as i32,
+            (max_y + 1.0).ceil() as i32,
+        ];
+        let brush = bgr(color);
+        self.surface.for_each_pixel(bounds, |x, y| {
+            let mut hits = 0u8;
+            for oy in 0..2 {
+                for ox in 0..2 {
+                    let sx = x as f32 + 0.25 + 0.5 * ox as f32;
+                    let sy = y as f32 + 0.25 + 0.5 * oy as f32;
+                    if point_in_polygon(sx, sy, &pts) {
+                        hits += 1;
+                    }
+                }
+            }
+            (hits > 0).then_some((brush, alpha_byte(total * f32::from(hits) / 4.0)))
+        });
+    }
+
+    fn circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        fill: Option<Color>,
+        stroke: Option<Stroke>,
+        alpha: f32,
+        start_angle: f32,
+        end_angle: f32,
+    ) {
+        if radius <= 0.0 {
+            return;
+        }
+        let scale = self.scale;
+        let dcx = cx * scale;
+        let dcy = cy * scale;
+        let dr = radius * scale;
+        let full = (end_angle - start_angle).abs() >= TAU - 0.001;
+        let start = start_angle.rem_euclid(TAU);
+        let span = (end_angle - start_angle).rem_euclid(TAU);
+        let in_arc = move |dx: f32, dy: f32| -> bool {
+            if full {
+                return true;
+            }
+            let angle = dy.atan2(dx).rem_euclid(TAU);
+            (angle - start).rem_euclid(TAU) <= span
+        };
+        if let Some(fill) = fill {
+            let total = fill.a * alpha;
+            if total > 0.0 {
+                let brush = bgr(fill);
+                let bounds = [
+                    (dcx - dr - 1.0).floor() as i32,
+                    (dcy - dr - 1.0).floor() as i32,
+                    (dcx + dr + 1.0).ceil() as i32,
+                    (dcy + dr + 1.0).ceil() as i32,
+                ];
+                self.surface.for_each_pixel(bounds, |x, y| {
+                    let dx = x as f32 + 0.5 - dcx;
+                    let dy = y as f32 + 0.5 - dcy;
+                    if !in_arc(dx, dy) {
+                        return None;
+                    }
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let cover = (dr + 0.5 - dist).clamp(0.0, 1.0);
+                    (cover > 0.0).then_some((brush, alpha_byte(total * cover)))
+                });
+            }
+        }
+        if let Some(stroke) = stroke {
+            let total = stroke.color.a * alpha;
+            if total > 0.0 {
+                let half = (stroke.width * scale * 0.5).max(0.5);
+                let brush = bgr(stroke.color);
+                let pad = half + 1.0;
+                let bounds = [
+                    (dcx - dr - pad).floor() as i32,
+                    (dcy - dr - pad).floor() as i32,
+                    (dcx + dr + pad).ceil() as i32,
+                    (dcy + dr + pad).ceil() as i32,
+                ];
+                self.surface.for_each_pixel(bounds, |x, y| {
+                    let dx = x as f32 + 0.5 - dcx;
+                    let dy = y as f32 + 0.5 - dcy;
+                    if !in_arc(dx, dy) {
+                        return None;
+                    }
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let cover = (half + 0.5 - (dist - dr).abs()).clamp(0.0, 1.0);
+                    (cover > 0.0).then_some((brush, alpha_byte(total * cover)))
+                });
+            }
+        }
+    }
+
+    fn text(&mut self, run: &TextRun) {
+        let total = run.color.a;
+        if total <= 0.0 || run.text.is_empty() || run.rect.w <= 0.0 || run.rect.h <= 0.0 {
+            return;
+        }
+        let units: Vec<u16> = run.text.encode_utf16().collect();
+        let scale = self.scale;
+        let size = (run.size * scale).round().max(1.0) as i32;
+        let bold = matches!(run.weight, Weight::Medium);
+        let width_px = self.surface.text_width(&units, size, bold);
+        if width_px <= 0 {
+            return;
+        }
+        let width = width_px as f32 / scale;
+        let base_x = match run.align {
+            Align::Left => run.rect.x,
+            Align::Center => run.rect.x + (run.rect.w - width) * 0.5,
+            Align::Right => run.rect.right() - width,
+        };
+        let x = ((base_x + run.offset_x) * scale).round() as i32;
+        let y = (run.rect.y * scale).round() as i32;
+        let h = (run.rect.h * scale).round().max(size as f32) as i32;
+        let flags = LEFT
+            | SINGLE
+            | if run.valign == VAlign::Middle {
+                MIDDLE
+            } else {
+                0
+            };
+        let brush = bgr(run.color);
+        let color = [brush[0], brush[1], brush[2], alpha_byte(total)];
+        let bounds = [x, y, x + width_px + 2, y + h];
+        let previous = self.current_clip();
+        if let Some(clip) = run.clip {
+            let clip_device = intersect(previous, rect_to_device(clip, scale));
+            self.surface.set_clip_rect(Some(clip_device));
+        }
+        self.surface
+            .plain_text(&units, bounds, size, bold, flags, color);
+        self.surface.set_clip_rect(Some(previous));
+    }
+
+    fn push_clip(&mut self, rect: Rect) {
+        let device = rect_to_device(rect, self.scale);
+        let next = intersect(self.current_clip(), device);
+        self.clip_stack.push(next);
+        self.apply_clip();
+    }
+
+    fn pop_clip(&mut self) {
+        if self.clip_stack.len() > 1 {
+            self.clip_stack.pop();
+        }
+        self.apply_clip();
     }
 }
 

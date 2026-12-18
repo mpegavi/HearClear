@@ -1699,7 +1699,10 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
 
 /// 外貌组合行里相邻两个属性之间的分隔符：发色紧挨发型（「金色短发」），
 /// 其余用逗号。
-fn appearance_separator(attribute: &str, next: Option<&str>) -> &'static str {
+pub(in crate::police_status) fn appearance_separator(
+    attribute: &str,
+    next: Option<&str>,
+) -> &'static str {
     match next {
         None => "",
         Some(next)
@@ -1715,7 +1718,10 @@ fn appearance_separator(attribute: &str, next: Option<&str>) -> &'static str {
 /// 无属性外貌描述是否已被组合行覆盖（例如「一名体型健壮的白人男性」对
 /// 「30多岁，健壮，白人男性，短发」）。去掉口语量词和「的」后，每一段都要
 /// 在组合行里出现；只要多出一段（「戴眼镜」）就保留原文，不吞信息。
-fn appearance_description_covered(description: &str, combined: &str) -> bool {
+pub(in crate::police_status) fn appearance_description_covered(
+    description: &str,
+    combined: &str,
+) -> bool {
     let description = description.trim();
     let combined = combined.trim();
     if description.is_empty() || combined.is_empty() {
@@ -1738,7 +1744,18 @@ fn appearance_description_covered(description: &str, combined: &str) -> bool {
 }
 
 /// 外貌描述属性的中文文本。只读取结构化值，保留原始属性；不把内部 key 当文案。
-fn appearance_attribute_text(view: &FactView, attribute: &str) -> Option<String> {
+pub(in crate::police_status) fn appearance_attribute_text(
+    view: &FactView,
+    attribute: &str,
+) -> Option<String> {
+    appearance_attribute_text_from(attribute, |key| view.value(key).map(str::to_owned))
+}
+
+/// 外貌属性的文本投影，供上游快照构建复用。
+pub(in crate::police_status) fn appearance_attribute_text_from(
+    attribute: &str,
+    value: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     let raw = [
         "description",
         "demographics",
@@ -1755,11 +1772,10 @@ fn appearance_attribute_text(view: &FactView, attribute: &str) -> Option<String>
     ]
     .into_iter()
     .find_map(|key| {
-        view.value(key)
-            .map(str::trim)
+        value(key)
+            .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty())
     })
-    .map(str::to_owned)
     .or_else(|| match attribute {
         "hair_color" | "hairColor" | "color" => Some("发色".to_owned()),
         "hair" | "hairstyle" | "hair_style" => Some("发型".to_owned()),
@@ -1772,10 +1788,11 @@ fn appearance_attribute_text(view: &FactView, attribute: &str) -> Option<String>
         _ => None,
     })?;
     // 去掉口语量词前缀：「一名白人男性」→「白人男性」。
-    let raw = raw
+    let trimmed = raw.trim();
+    let raw = trimmed
         .strip_prefix("一名")
-        .or_else(|| raw.strip_prefix("一个"))
-        .unwrap_or(&raw)
+        .or_else(|| trimmed.strip_prefix("一个"))
+        .unwrap_or(trimmed)
         .trim()
         .to_owned();
     if raw.is_empty() {
@@ -1832,7 +1849,7 @@ fn appearance_attribute_text(view: &FactView, attribute: &str) -> Option<String>
 }
 
 /// 外貌自然组合的排序：年龄 → 体型 → 身高 → 性别 → 族裔 → 发色/发型。
-fn appearance_attribute_rank(attribute: &str) -> u8 {
+pub(in crate::police_status) fn appearance_attribute_rank(attribute: &str) -> u8 {
     match attribute {
         "age" => 10,
         "build" | "body" | "physique" => 20,

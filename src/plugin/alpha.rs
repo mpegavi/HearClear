@@ -120,6 +120,7 @@ pub struct Surface {
     italic: bool,
     text_engine: Option<Rc<font_render::Engine>>,
     text_clip: Option<[i32; 2]>,
+    clip_rect: Option<[i32; 4]>,
 }
 
 impl Surface {
@@ -141,6 +142,7 @@ impl Surface {
             italic: false,
             text_engine: font_render::engine(),
             text_clip: None,
+            clip_rect: None,
         })
     }
 
@@ -150,6 +152,79 @@ impl Surface {
 
     pub fn clear(&mut self) {
         self.canvas.pixels_mut().fill([0; 4]);
+    }
+
+    /// 设置本帧的像素/文字裁剪矩形（上游状态卡的分层裁切用）；`None` 清除。
+    pub fn set_clip_rect(&mut self, clip: Option<[i32; 4]>) {
+        self.clip_rect = clip;
+    }
+
+    /// 直接编辑画布像素（预乘 BGRA），已排除画布外部；裁剪由调用方给出。
+    pub fn with_pixels(&mut self, render: impl FnOnce(&mut [[u8; 4]], usize, usize, [i32; 4])) {
+        let clip = self.clip_rect.unwrap_or([0, 0, self.width, self.height]);
+        let pixels = self.canvas.pixels_mut();
+        render(pixels, self.width as usize, self.height as usize, clip);
+    }
+
+    /// 以直通色 + 覆盖率把单个像素叠加到预乘画布上。
+    pub fn blend_straight(&mut self, x: i32, y: i32, [b, g, r]: [u8; 3], alpha: u8) {
+        let clip = self.clip_rect.unwrap_or([0, 0, self.width, self.height]);
+        if alpha == 0
+            || x < clip[0].max(0)
+            || y < clip[1].max(0)
+            || x >= clip[2].min(self.width)
+            || y >= clip[3].min(self.height)
+        {
+            return;
+        }
+        let width = self.width as usize;
+        let pixels = self.canvas.pixels_mut();
+        let index = y as usize * width + x as usize;
+        blend(
+            &mut pixels[index],
+            [
+                premultiply(b, alpha),
+                premultiply(g, alpha),
+                premultiply(r, alpha),
+                alpha,
+            ],
+        );
+    }
+
+    /// 批量叠加（一次 GdiFlush）：`pixels` 为可编辑画布，`visit` 返回每个要画的像素。
+    pub fn for_each_pixel(
+        &mut self,
+        bounds: [i32; 4],
+        mut visit: impl FnMut(i32, i32) -> Option<([u8; 3], u8)>,
+    ) {
+        let clip = self.clip_rect.unwrap_or([0, 0, self.width, self.height]);
+        let left = bounds[0].max(clip[0]).max(0);
+        let top = bounds[1].max(clip[1]).max(0);
+        let right = bounds[2].min(clip[2]).min(self.width);
+        let bottom = bounds[3].min(clip[3]).min(self.height);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let width = self.width as usize;
+        let pixels = self.canvas.pixels_mut();
+        for y in top..bottom {
+            for x in left..right {
+                if let Some(([b, g, r], alpha)) = visit(x, y) {
+                    if alpha > 0 {
+                        let index = y as usize * width + x as usize;
+                        blend(
+                            &mut pixels[index],
+                            [
+                                premultiply(b, alpha),
+                                premultiply(g, alpha),
+                                premultiply(r, alpha),
+                                alpha,
+                            ],
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// 只保留矩形内的像素，其余清零（面板展开/收起时裁出可见区域）。
@@ -396,6 +471,30 @@ impl Surface {
             flags,
             color,
             None,
+            false,
+        );
+    }
+
+    /// 无描边/阴影的普通文字（上游状态卡用；保留纯色字形）。
+    pub fn plain_text(
+        &mut self,
+        text: &[u16],
+        bounds: [i32; 4],
+        size: i32,
+        bold: bool,
+        flags: u32,
+        color: [u8; 4],
+    ) {
+        self.draw_text(
+            text,
+            bounds,
+            size,
+            bold,
+            FontFace::Subtitle,
+            flags,
+            color,
+            None,
+            true,
         );
     }
 
@@ -418,6 +517,7 @@ impl Surface {
             flags,
             color,
             progress,
+            false,
         );
     }
 
@@ -449,6 +549,7 @@ impl Surface {
             CENTER | SINGLE | DT_VCENTER,
             color,
             None,
+            false,
         );
         self.set_letter_spacing(extra);
     }
@@ -463,17 +564,27 @@ impl Surface {
         flags: u32,
         [b, g, r, opacity]: [u8; 4],
         progress: Option<u8>,
+        plain: bool,
     ) {
         if opacity == 0 || text.is_empty() || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return;
         }
-        let outline = (size as f32 * 0.052).clamp(0.8, 2.6);
+        let outline = if plain {
+            0.0
+        } else {
+            (size as f32 * 0.052).clamp(0.8, 2.6)
+        };
         let radius = outline.ceil() as i32;
         let left = (bounds[0] - radius).max(0);
         let [clip_top, clip_bottom] = self.text_clip.unwrap_or([0, self.height]);
-        let top = (bounds[1] - radius).max(0).max(clip_top);
-        let right = (bounds[2] + radius).min(self.width);
-        let bottom = (bounds[3] + radius).min(self.height).min(clip_bottom);
+        let rect_clip = self.clip_rect.unwrap_or([0, 0, self.width, self.height]);
+        let left = left.max(rect_clip[0]);
+        let top = (bounds[1] - radius).max(0).max(clip_top).max(rect_clip[1]);
+        let right = (bounds[2] + radius).min(self.width).min(rect_clip[2]);
+        let bottom = (bounds[3] + radius)
+            .min(self.height)
+            .min(clip_bottom)
+            .min(rect_clip[3]);
         if left >= right || top >= bottom {
             return;
         }

@@ -15439,6 +15439,16 @@ impl Stream {
         self.radio.police.as_ref()?.status.display_card(now)
     }
 
+    /// 上游 Veyra 状态卡快照（设置选择 `upstream` 外观时由渲染端使用）。
+    #[cfg(any(windows, test))]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn police_upstream(
+        &self,
+        now: f64,
+    ) -> Option<crate::police_status::upstream::UpstreamStatus> {
+        self.radio.police.as_ref()?.status.upstream_status(now)
+    }
+
     #[cfg(windows)]
     pub(crate) fn set_wanted_stars(&mut self, stars: Option<u8>) {
         if let Some(police) = &mut self.radio.police {

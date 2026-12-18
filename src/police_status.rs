@@ -13,6 +13,8 @@ pub(crate) mod display_model;
 pub(crate) mod fact_view;
 #[cfg(any(windows, test))]
 pub(crate) mod render_policy;
+#[cfg(any(windows, test))]
+pub(crate) mod upstream;
 
 mod color;
 mod keys;
@@ -2768,6 +2770,14 @@ impl Status {
     ///
     /// 渲染端最终只消费这个返回值：`FactView` → `DisplayCard`。旧的 `card()`
     /// 保留给还没有迁移的路径，两条链路的语义必须一致（回归测试盯这一点）。
+    /// 上游 Veyra 状态卡快照（外观设置为 `upstream` 时使用）。
+    #[cfg(any(windows, test))]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn upstream_status(&self, _now: f64) -> Option<upstream::UpstreamStatus> {
+        let status = upstream::build(&self.facts.fields);
+        (!status.is_empty()).then_some(status)
+    }
+
     #[cfg(any(windows, test))]
     #[allow(dead_code)]
     pub fn display_card(&self, now: f64) -> Option<display_model::DisplayCard> {
@@ -3913,10 +3923,20 @@ impl Intelligence {
                     };
                     format!("{prefix}{}{}", key.subject, stage_word(fact.value("stage")))
                 });
-                let notice = synthesized(
+                let mut notice = synthesized(
                     "majorEvent",
                     &[("kind", "unit_report"), ("label", label.as_str())],
                 );
+                // 上游状态卡把单位通报还原成支援横幅；保留单位与阶段。
+                notice.values.insert("unit".into(), key.subject.clone());
+                notice
+                    .values
+                    .insert("stage".into(), fact.value("stage").to_owned());
+                if !fact.value("direction").is_empty() {
+                    notice
+                        .values
+                        .insert("direction".into(), fact.value("direction").to_owned());
+                }
                 return self.apply_fact(&notice, onset, asset);
             }
         }

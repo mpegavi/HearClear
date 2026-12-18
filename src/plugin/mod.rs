@@ -142,6 +142,10 @@ struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
     companions: [Option<Caption>; Channel::ALL.len()],
     police: Option<DisplayCard>,
+    #[cfg(any(windows, test))]
+    police_upstream: Option<crate::police_status::upstream::UpstreamStatus>,
+    /// 最近一次识别线程看到的音频时钟，供上游状态卡的年龄/定时使用。
+    audio_clock: f64,
     police_broadcasts: police_feed::Feed,
     lyrics: Option<Lyrics>,
     status: [ChannelStatus; 4],
@@ -493,6 +497,10 @@ impl ChannelWorker<'_> {
                 hud.companions[self.channel as usize] = None;
                 if self.channel == Channel::Police {
                     hud.police = None;
+                    #[cfg(any(windows, test))]
+                    {
+                        hud.police_upstream = None;
+                    }
                     hud.police_broadcasts.reset();
                 }
                 if self.channel == Channel::Music {
@@ -1089,12 +1097,16 @@ fn match_audio(
             }
         }
         let now = Instant::now();
+        let mut upstream = None;
+        let mut upstream_sampled = false;
         let card = if channel == Channel::Police && now >= card_at {
             card_at = now + Duration::from_millis(100);
             Some({
                 stream.set_wanted_stars(crate::wanted::player_stars());
                 // 方案 V2 §5.2 / D17：字幕不再参与事实的寿命推导。警频在屏上多久、
                 // 重播几遍都只影响字幕本身，卡片只跟随事实自己的生命周期。
+                upstream = stream.police_upstream(audio_now);
+                upstream_sampled = true;
                 stream.police_display(audio_now)
             })
         } else {
@@ -1102,6 +1114,7 @@ fn match_audio(
         };
         {
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
+            hud.audio_clock = audio_now;
             if channel == Channel::Police {
                 // A gap invalidates the lines that were up: nothing after it can
                 // confirm them, so their reading deadlines stop counting. The
@@ -1116,6 +1129,10 @@ fn match_audio(
             hud.companions[slot] = stable.companion(clock_now);
             if channel == Channel::Music {
                 hud.lyrics = lyrics;
+            }
+            if channel == Channel::Police && upstream_sampled {
+                // 事实全部过期时快照为 None，必须同步清掉，否则旧状态卡会一直残留。
+                hud.police_upstream = upstream;
             }
             if let Some(card) = card {
                 hud.police = card;

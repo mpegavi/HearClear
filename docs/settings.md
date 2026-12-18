@@ -146,6 +146,7 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 控件 | JSON 键 | 范围 | 作用 |
 |---|---|---|---|
 | 警频模式 | `subtitle_styles.police_display` | `radio-only` / `radio-and-card` / `card-only` | 警频播报与警情卡哪个上屏 |
+| 警情卡外观 | `subtitle_styles.police_card_style` | `persistent` / `upstream`（默认 `persistent`） | `persistent` 为 HearClear 常驻文字卡；`upstream` 为动态状态卡，完整移植 Veyra 原版逻辑（30 秒无更新自动收起、淡入淡出与位置阻尼、向量图标、外观/衣着分栏、支援队列与横幅、通缉描边与脉冲、长文本滚动等）；该模式下卡片宽度与寿命覆盖不生效；两种外观共用「位置预览」里的警情卡位置（`blocks.police_status.position` 或 HUD 布局文件） |
 | 显示条数 | `subtitle_styles.police_feed` | `latest` / `recent` | 单条（最新通报）或多条累积 |
 | 多条最多保留 | `subtitle_styles.police_recent_lines` | 2–12（默认 6） | 多条模式最多留几行；实际行数还受预览区域高度限制 |
 | 卡片宽度 | `subtitle_styles.police_card_width` | 260–420（默认 320，1080p 基准像素） | 主卡固定宽度，按窗口高度等比缩放（1440p 约 427）；字大了多折几行、卡片变高，不把卡撑宽。拖动过卡片的用户以自己的尺寸为准 |
@@ -155,6 +156,8 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 卡片不自动翻页，也不按它淡出。设置界面不再展示这个字段，程序仍然读写旧配置；
 和 `police_card_scale`、`bottom_margin` 一样，读入时越界会夹回合法范围（10–90 秒 / 30–250% / 0.02–0.45），
 保存时仍然严格校验。
+
+> 以下说明适用于默认的 `persistent` 外观；`upstream` 动态状态卡按 Veyra 原版显示逻辑运行（卡片内容来自同一份警情事实）。
 
 卡片右侧会给「位置 / 支援 / 追踪」这类有独立时效意义的行显示时间桶（刚刚 / N秒前 / N分M秒前 / N分钟前 / N小时前，方案 §07.3），人物外貌、衣着、车辆颜色与型号不逐行显示时间；标题右侧固定保留「最后有效通报时间」的宽度，数字变化不会让正文重排。
 
