@@ -608,24 +608,30 @@ fn transform(values: &mut [(f64, f64)]) {
         }
     }
     let mut width = 2;
+    // The rotation of a stage is the same for every group, so build it once
+    // per stage with the very same recurrence the inner loop used. The
+    // products therefore stay bit-identical, while the serial rotation
+    // chain (four multiplies per butterfly) leaves the hot loop.
+    let mut rotations: Vec<(f64, f64)> = Vec::with_capacity(size / 2);
     while width <= size {
         let angle = -2.0 * std::f64::consts::PI / width as f64;
         let (sin, cos) = angle.sin_cos();
+        rotations.clear();
+        let mut rotation = (1.0f64, 0.0f64);
+        for _ in 0..width / 2 {
+            rotations.push(rotation);
+            rotation = (
+                rotation.0 * cos - rotation.1 * sin,
+                rotation.0 * sin + rotation.1 * cos,
+            );
+        }
         let mut base = 0;
         while base < size {
-            let mut rotation = (1.0f64, 0.0f64);
-            for step in 0..width / 2 {
+            for (step, &(rw, ri)) in rotations.iter().enumerate() {
                 let (a, b) = (values[base + step], values[base + step + width / 2]);
-                let product = (
-                    rotation.0 * b.0 - rotation.1 * b.1,
-                    rotation.0 * b.1 + rotation.1 * b.0,
-                );
+                let product = (rw * b.0 - ri * b.1, rw * b.1 + ri * b.0);
                 values[base + step] = (a.0 + product.0, a.1 + product.1);
                 values[base + step + width / 2] = (a.0 - product.0, a.1 - product.1);
-                rotation = (
-                    rotation.0 * cos - rotation.1 * sin,
-                    rotation.0 * sin + rotation.1 * cos,
-                );
             }
             base += width;
         }
@@ -645,25 +651,102 @@ fn inverse(values: &mut [(f64, f64)]) {
     }
 }
 
+/// One cached forward transform of a real slice.
+///
+/// The police check transforms the same two buffers over and over: the query
+/// window is re-checked against every candidate of a window, and a locked
+/// line is re-checked against the same reference in every following window.
+/// Keeping the spectra turns those repeats into a hash plus a comparison.
+struct CachedSpectrum {
+    size: usize,
+    len: usize,
+    hash: u64,
+    /// The exact input, kept so a hash hit is confirmed by content.
+    source: Vec<f64>,
+    values: std::sync::Arc<Vec<(f64, f64)>>,
+}
+
+/// How many spectra the cache keeps. Two of them are the live ones (the query
+/// window and the reference of the line being verified); the rest absorb the
+/// candidate churn of a busy window.
+const SPECTRUM_CACHE_LIMIT: usize = 4;
+
+fn spectrum_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<CachedSpectrum>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<CachedSpectrum>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn spectrum_hash(source: &[f64]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for value in source {
+        hash ^= value.to_bits();
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^ source.len() as u64
+}
+
+/// The forward transform of `source`, zero-padded to `size`.
+fn spectrum_for(source: &[f64], size: usize) -> std::sync::Arc<Vec<(f64, f64)>> {
+    let hash = spectrum_hash(source);
+    {
+        let mut cache = spectrum_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(index) = cache.iter().position(|entry| {
+            entry.size == size
+                && entry.len == source.len()
+                && entry.hash == hash
+                && entry.source.as_slice() == source
+        }) {
+            let entry = cache.remove(index).expect("the index is in the cache");
+            let values = std::sync::Arc::clone(&entry.values);
+            cache.push_front(entry);
+            return values;
+        }
+    }
+    let mut values = vec![(0.0f64, 0.0f64); size];
+    for (slot, value) in values.iter_mut().zip(source) {
+        slot.0 = *value;
+    }
+    transform(&mut values);
+    let values = std::sync::Arc::new(values);
+    let mut cache = spectrum_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    cache.push_front(CachedSpectrum {
+        size,
+        len: source.len(),
+        hash,
+        source: source.to_vec(),
+        values: std::sync::Arc::clone(&values),
+    });
+    while cache.len() > SPECTRUM_CACHE_LIMIT {
+        cache.pop_back();
+    }
+    values
+}
+
 /// `Σ_i test[i + lag] * reference[i]` for every lag that keeps the window inside
 /// `test` — upstream's `signal.correlate(test, ref, mode='valid')`.
 fn correlate(test: &[f64], reference: &[f64]) -> Vec<f64> {
     if reference.is_empty() || test.len() < reference.len() {
         return Vec::new();
     }
-    let size = (test.len() + reference.len() - 1).next_power_of_two();
+    // A circular convolution of size `N >= test.len()` already carries the
+    // exact valid-lag values. The only indices that could alias are the ones
+    // the linear convolution would have placed past `test.len()`, and those
+    // land outside the reference's own range, so they contribute nothing.
+    // The transform can therefore be half the size of the linear one: the
+    // police check runs a 3 FFT correlation per candidate and per window.
+    let size = test.len().next_power_of_two();
+    let test_spectrum = spectrum_for(test, size);
+    let reversed: Vec<f64> = reference.iter().rev().copied().collect();
+    let reference_spectrum = spectrum_for(&reversed, size);
     let mut left = vec![(0.0f64, 0.0f64); size];
-    let mut right = vec![(0.0f64, 0.0f64); size];
-    for (slot, &value) in test.iter().enumerate() {
-        left[slot].0 = value;
-    }
-    for (slot, &value) in reference.iter().rev().enumerate() {
-        right[slot].0 = value;
-    }
-    transform(&mut left);
-    transform(&mut right);
     for index in 0..size {
-        let (a, b) = (left[index], right[index]);
+        let (a, b) = (test_spectrum[index], reference_spectrum[index]);
         left[index] = (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
     }
     inverse(&mut left);
@@ -1187,6 +1270,44 @@ mod tests {
         assert!(pair.held_corr > 0.9, "held {}", pair.held_corr);
         assert!(pair.evidence_age >= 0.0);
         assert!((pair.position - position).abs() < 0.03);
+    }
+
+    use super::correlate;
+
+    /// 波形复核的相关值必须就是逐点乘积和。相关变换用了比线性卷积更小的
+    /// 长度（循环卷积），这条测试把它和直接求和逐个对齐位置比一遍。
+    #[test]
+    fn the_correlation_matches_a_direct_dot_product() {
+        let test = noise(31, 1500);
+        let reference = noise(47, 900);
+        let test: Vec<f64> = test.iter().map(|v| f64::from(*v)).collect();
+        let reference: Vec<f64> = reference.iter().map(|v| f64::from(*v)).collect();
+        let numerators = correlate(&test, &reference);
+        assert_eq!(numerators.len(), test.len() - reference.len() + 1);
+        for (lag, value) in numerators.iter().enumerate() {
+            let direct: f64 = (0..reference.len())
+                .map(|index| test[lag + index] * reference[index])
+                .sum();
+            assert!(
+                (value - direct).abs() <= 1e-9 * direct.abs().max(1.0),
+                "lag {lag}: {value} vs {direct}"
+            );
+        }
+    }
+
+    /// 频谱缓存只按内容取用：同一份输入必须给出同一份结果，换一份就必须换。
+    #[test]
+    fn the_spectrum_cache_never_serves_another_input() {
+        let first = noise(5, 1200);
+        let second = noise(6, 1200);
+        let first: Vec<f64> = first.iter().map(|v| f64::from(*v)).collect();
+        let second: Vec<f64> = second.iter().map(|v| f64::from(*v)).collect();
+        let reference: Vec<f64> = noise(9, 700).iter().map(|v| f64::from(*v)).collect();
+        let once = correlate(&first, &reference);
+        let again = correlate(&first, &reference);
+        let other = correlate(&second, &reference);
+        assert_eq!(once, again, "the cached spectrum changed the answer");
+        assert_ne!(once, other, "two different inputs shared a spectrum");
     }
 
     #[test]

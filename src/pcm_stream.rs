@@ -100,12 +100,27 @@ impl ContinuousPcm {
 
     fn resample(&self, input: &[f32], count: usize) -> Vec<f32> {
         let origin = self.base * self.up as i64 / self.down as i64;
-        (0..count as i64)
-            .map(|local| {
-                let absolute = origin + local;
-                let time = absolute * self.down as i64;
-                let (first, weights) = &self.taps[(time % self.up as i64) as usize];
-                let start = time / self.up as i64 + *first as i64;
+        let up = self.up as i64;
+        let down = self.down as i64;
+        let time = origin * down;
+        let mut position = time / up;
+        let mut phase = time % up;
+        let step_phase = down % up;
+        let step_position = down / up;
+        let input_len = input.len() as i64;
+        let mut output = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (first, weights) = &self.taps[phase as usize];
+            let start = position + *first as i64;
+            let at = start - self.base;
+            let value = if at >= 0 && at + weights.len() as i64 <= input_len {
+                let source = &input[at as usize..at as usize + weights.len()];
+                source
+                    .iter()
+                    .zip(weights.iter())
+                    .map(|(sample, weight)| sample * weight)
+                    .sum()
+            } else {
                 weights
                     .iter()
                     .enumerate()
@@ -119,8 +134,16 @@ impl ContinuousPcm {
                             * weight
                     })
                     .sum()
-            })
-            .collect()
+            };
+            output.push(value);
+            phase += step_phase;
+            position += step_position;
+            if phase >= up {
+                phase -= up;
+                position += 1;
+            }
+        }
+        output
     }
 }
 

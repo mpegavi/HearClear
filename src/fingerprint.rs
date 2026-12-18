@@ -23,16 +23,23 @@ pub fn speech_band(samples: &[f32], rate: u32) -> Vec<f32> {
 }
 
 pub struct Analyzer {
-    window: [f64; FFT],
+    /// `(bit-reversed slot, Hann weight)` for every input offset. The layout
+    /// is fixed for the analyzer's lifetime, so the FFT front end does not
+    /// recompute bit reversals and window coefficients for every frame.
+    layout: [(usize, f64); FFT],
     gaussian: [f64; BINS],
     roots: [(f64, f64); BINS],
 }
 
 impl Analyzer {
     pub fn new() -> Self {
+        let window: [f64; FFT] = std::array::from_fn(|index| {
+            0.5 - 0.5 * (TAU * (index + 1) as f64 / (FFT + 1) as f64).cos()
+        });
         Self {
-            window: std::array::from_fn(|index| {
-                0.5 - 0.5 * (TAU * (index + 1) as f64 / (FFT + 1) as f64).cos()
+            layout: std::array::from_fn(|offset| {
+                let reversed = offset.reverse_bits() >> (usize::BITS - FFT.ilog2());
+                (reversed, window[offset])
             }),
             gaussian: std::array::from_fn(|distance| {
                 (-0.5 * (distance as f64 / 30.0).powi(2)).exp()
@@ -127,17 +134,26 @@ impl Analyzer {
 
     fn spectrum(&self, samples: &[f32], center: usize) -> [f64; BINS + 1] {
         let mut values = [(0.0, 0.0); FFT];
-        for (offset, weight) in self.window.iter().enumerate() {
-            let source = center as isize + offset as isize - HOP as isize;
-            let source = if source < 0 {
-                -source as usize
-            } else if source as usize >= samples.len() {
-                2 * (samples.len() - 1) - source as usize
-            } else {
-                source as usize
-            };
-            let reversed = offset.reverse_bits() >> (usize::BITS - FFT.ilog2());
-            values[reversed].0 = f64::from(samples[source]) * weight;
+        // All but the first / last frame read a contiguous stretch. Keep the
+        // reflected edge path for those two frames without paying its branch
+        // per sample on every ordinary frame.
+        if center >= HOP && center - HOP + FFT <= samples.len() {
+            let base = center - HOP;
+            for (offset, &(slot, weight)) in self.layout.iter().enumerate() {
+                values[slot].0 = f64::from(samples[base + offset]) * weight;
+            }
+        } else {
+            for (offset, &(slot, weight)) in self.layout.iter().enumerate() {
+                let source = center as isize + offset as isize - HOP as isize;
+                let source = if source < 0 {
+                    -source as usize
+                } else if source as usize >= samples.len() {
+                    2 * (samples.len() - 1) - source as usize
+                } else {
+                    source as usize
+                };
+                values[slot].0 = f64::from(samples[source]) * weight;
+            }
         }
         self.transform(&mut values);
         std::array::from_fn(|bin| {
@@ -150,15 +166,21 @@ impl Analyzer {
         for power in 1..=FFT.ilog2() {
             let size = 1 << power;
             let half = size / 2;
-            for group in values.chunks_exact_mut(size) {
-                for index in 0..half {
-                    let (a, b) = group[index];
-                    let (x, y) = group[half + index];
-                    let (u, v) = self.roots[index * FFT / size];
+            let stride = FFT / size;
+            // Hoist the twiddle factor out of the group loop: every butterfly
+            // at this index uses the same rotation, and the groups are
+            // independent, so the arithmetic order (and output bits) is
+            // unchanged.
+            for index in 0..half {
+                let (u, v) = self.roots[index * stride];
+                for group in values.chunks_exact_mut(size) {
+                    let (left, right) = group.split_at_mut(half);
+                    let (a, b) = left[index];
+                    let (x, y) = right[index];
                     let real = x * u - y * v;
                     let imaginary = x * v + y * u;
-                    group[index] = (a + real, b + imaginary);
-                    group[half + index] = (a - real, b - imaginary);
+                    left[index] = (a + real, b + imaginary);
+                    right[index] = (a - real, b - imaginary);
                 }
             }
         }
@@ -171,7 +193,7 @@ impl Analyzer {
         spectrum: &[[f64; BINS + 1]],
         decay: f64,
         band: Range<usize>,
-    ) -> Vec<Vec<usize>> {
+    ) -> Vec<FramePeaks<PRUNE_PEAKS>> {
         let mut first = [f64::NEG_INFINITY; BINS];
         for frame in spectrum.iter().take(10) {
             for bin in band.clone() {
@@ -180,34 +202,49 @@ impl Analyzer {
         }
         let mut threshold = self.envelope(&first, band.clone());
         let mut peaks = Vec::with_capacity(spectrum.len());
+        let mut selected: Vec<usize> = Vec::with_capacity(BINS);
         for frame in spectrum {
-            let mut selected: Vec<_> = local_peaks(frame, band.clone())
-                .filter(|&bin| frame[bin] > threshold[bin])
-                .collect();
+            selected.clear();
+            for bin in local_peaks(frame, band.clone()) {
+                if frame[bin] > threshold[bin] {
+                    selected.push(bin);
+                }
+            }
             selected.sort_unstable_by(|&a, &b| frame[b].total_cmp(&frame[a]).then(b.cmp(&a)));
-            selected.truncate(5);
+            selected.truncate(PRUNE_PEAKS);
+            let mut current = FramePeaks::EMPTY;
             for &bin in &selected {
                 self.spread(&mut threshold, bin, frame[bin], band.clone());
+                current.push(bin);
             }
             for bin in band.clone() {
                 threshold[bin] *= decay;
             }
-            peaks.push(selected);
+            peaks.push(current);
         }
 
         threshold = self.envelope(&spectrum[spectrum.len() - 1], band.clone());
         for time in (0..peaks.len()).rev() {
-            for bin in std::mem::take(&mut peaks[time]) {
+            let original = peaks[time];
+            let mut kept = FramePeaks::EMPTY;
+            for &bin in original.as_slice() {
                 let value = spectrum[time][bin];
                 if value >= threshold[bin] {
-                    peaks[time].push(bin);
+                    kept.push(bin);
                     self.spread(&mut threshold, bin, value, band.clone());
                     if let Some(next) = peaks.get_mut(time + 1) {
-                        next.retain(|&following| following != bin);
+                        let mut filtered = FramePeaks::EMPTY;
+                        for &following in next.as_slice() {
+                            if following != bin {
+                                filtered.push(following);
+                            }
+                        }
+                        *next = filtered;
                     }
                 }
             }
-            peaks[time].sort_unstable();
+            kept.sort();
+            peaks[time] = kept;
             for bin in band.clone() {
                 threshold[bin] *= decay;
             }
@@ -279,14 +316,21 @@ const STRATA: [(f64, f64); 4] = [(250., 750.), (750., 1500.), (1500., 2250.), (2
 /// peaks. `Combined` is the default there, so a query that engine hum or a
 /// lossy codec buried still lands on the same hashes the library holds.
 pub struct TargetExtractor {
-    analyzer: Analyzer,
+    analyzer: &'static Analyzer,
     mode: Extraction,
+}
+
+/// The analyzer tables are read-only and shared by every extractor; building
+/// them once avoids redoing ~1,500 trig calls on every cache miss.
+fn shared_analyzer() -> &'static Analyzer {
+    static ANALYZER: std::sync::OnceLock<Analyzer> = std::sync::OnceLock::new();
+    ANALYZER.get_or_init(Analyzer::new)
 }
 
 impl TargetExtractor {
     pub fn new(mode: Extraction) -> Self {
         Self {
-            analyzer: Analyzer::new(),
+            analyzer: shared_analyzer(),
             mode,
         }
     }
@@ -307,28 +351,28 @@ impl TargetExtractor {
             band_prior(&mut frames);
         }
         let decay = 1.0 - 0.01 * density * (HOP as f64 / 352.8).sqrt() / 35.0;
-        let peaks = if self.mode.stratifies() {
+        if self.mode.stratifies() {
             let mut points = Vec::new();
             for (low, high) in STRATA {
                 let first = (low * FFT as f64 / RATE_HZ).round() as usize;
                 let last = (high * FFT as f64 / RATE_HZ).round() as usize;
                 let band = first.min(BINS - 1)..last.clamp(first + 1, BINS);
                 for (time, bins) in self.analyzer.prune(&frames, decay, band).iter().enumerate() {
-                    for &bin in bins {
+                    for &bin in bins.as_slice() {
                         points.push((time, bin));
                     }
                 }
             }
             points.sort_unstable();
-            let mut peaks = vec![Vec::new(); frames.len()];
+            let mut peaks: Vec<FramePeaks<STRATA_PEAKS>> = vec![FramePeaks::EMPTY; frames.len()];
             for (time, bin) in points {
                 peaks[time].push(bin);
             }
-            peaks
+            pair_hashes(&peaks)
         } else {
-            self.analyzer.prune(&frames, decay, 0..BINS)
-        };
-        pair_hashes(&peaks)
+            let peaks = self.analyzer.prune(&frames, decay, 0..BINS);
+            pair_hashes(&peaks)
+        }
     }
 }
 
@@ -355,28 +399,33 @@ fn temporal_median(frames: &mut [[f64; BINS + 1]], size: usize) {
     if count == 0 {
         return;
     }
-    let source = frames.to_vec();
     // 滑动中值：每个 bin 一条有序数组，值进来二分插入、值出去二分删除。
     // 原实现对每个 (帧, bin) 都重新收集 21 个值再整体排序——一次窗口要排
     // 26,112 次，是救援查询里最大的一笔开销（实测 6.07 ms / 8.5 ms）。
     // 这里维护的是同一个多重集，中值仍是同一个有序数组的同一个下标，
     // 所以结果与原实现**逐位相同**，只是不再反复排序。
+    //
+    // 逐 bin 取一列原值，写回 `frames` 时不会污染后续窗口还要读的原值；
+    // 省掉整张频谱（约 350 KB）的克隆。
+    let mut column: Vec<f64> = Vec::with_capacity(count);
     let mut sorted: Vec<f64> = Vec::with_capacity(size + 1);
     for bin in 0..BINS {
+        column.clear();
+        column.extend(frames.iter().map(|row| row[bin]));
         sorted.clear();
         // t = 0 的窗口是 [0, min(count - 1, half)]。
-        for row in source.iter().take((half + 1).min(count)) {
-            insert_sorted(&mut sorted, row[bin]);
+        for &value in column.iter().take((half + 1).min(count)) {
+            insert_sorted(&mut sorted, value);
         }
         for time in 0..count {
             if time > 0 {
                 // 左边界右移一帧时，最老的那一个值离开窗口。
                 if time > half {
-                    remove_sorted(&mut sorted, source[time - 1 - half][bin]);
+                    remove_sorted(&mut sorted, column[time - 1 - half]);
                 }
                 // 右边界走到末尾之后窗口不再增长。
                 if time + half < count {
-                    insert_sorted(&mut sorted, source[time + half][bin]);
+                    insert_sorted(&mut sorted, column[time + half]);
                 }
             }
             let median = sorted[sorted.len() / 2];
@@ -410,14 +459,24 @@ fn frequency_smooth(frames: &mut [[f64; BINS + 1]], deviation: f64) {
         .map(|offset| (-0.5 * (offset as f64 / deviation).powi(2)).exp())
         .collect();
     let total: f64 = kernel.iter().sum();
-    let source = frames.to_vec();
-    for (frame, original) in frames.iter_mut().zip(&source) {
+    for frame in frames.iter_mut() {
+        // Each output row only reads its own original row, so keep one row on
+        // the stack instead of cloning the whole spectrogram.
+        let original = *frame;
         for bin in 0..BINS {
             let mut sum = 0.0;
-            for (index, weight) in kernel.iter().enumerate() {
-                let at =
-                    (bin as isize + index as isize - radius as isize).clamp(0, BINS as isize - 1);
-                sum += weight * original[at as usize];
+            if bin >= radius && bin + radius < BINS {
+                // Interior bins need no clamp; the summation order matches
+                // the clamped path exactly.
+                for (index, weight) in kernel.iter().enumerate() {
+                    sum += weight * original[bin + index - radius];
+                }
+            } else {
+                for (index, weight) in kernel.iter().enumerate() {
+                    let at = (bin as isize + index as isize - radius as isize)
+                        .clamp(0, BINS as isize - 1);
+                    sum += weight * original[at as usize];
+                }
             }
             frame[bin] -= 0.35 * sum / total;
         }
@@ -425,23 +484,68 @@ fn frequency_smooth(frames: &mut [[f64; BINS + 1]], deviation: f64) {
 }
 
 fn band_prior(frames: &mut [[f64; BINS + 1]]) {
+    static PRIOR: std::sync::OnceLock<[f64; BINS]> = std::sync::OnceLock::new();
+    let prior = PRIOR.get_or_init(|| {
+        std::array::from_fn(|bin| {
+            let hz = bin as f64 * RATE_HZ / FFT as f64;
+            ((hz - 180.) / 220.).min((3800. - hz) / 500.).clamp(0., 1.)
+        })
+    });
     for frame in frames.iter_mut() {
         for bin in 0..BINS {
-            let hz = bin as f64 * RATE_HZ / FFT as f64;
-            let prior = ((hz - 180.) / 220.).min((3800. - hz) / 500.).clamp(0., 1.);
-            frame[bin] += 0.65 * prior;
+            frame[bin] += 0.65 * prior[bin];
         }
     }
 }
 
-fn pair_hashes(peaks: &[Vec<usize>]) -> Vec<(i32, u32)> {
+/// Per-frame peaks for one prune output. Forward pruning keeps at most five
+/// per band, so a fixed array removes a small `Vec` allocation for every frame
+/// of every band (a four-band Combined query used to allocate ~700 of them).
+const PRUNE_PEAKS: usize = 5;
+/// Combined extraction merges four disjoint bands, each with up to five peaks.
+const STRATA_PEAKS: usize = STRATA.len() * PRUNE_PEAKS;
+
+#[derive(Clone, Copy)]
+struct FramePeaks<const N: usize> {
+    bins: [usize; N],
+    len: usize,
+}
+
+impl<const N: usize> FramePeaks<N> {
+    const EMPTY: Self = Self {
+        bins: [0; N],
+        len: 0,
+    };
+
+    fn as_slice(&self) -> &[usize] {
+        &self.bins[..self.len]
+    }
+
+    fn push(&mut self, bin: usize) {
+        debug_assert!(self.len < N, "frame peak capacity exceeded");
+        self.bins[self.len] = bin;
+        self.len += 1;
+    }
+
+    fn sort(&mut self) {
+        self.bins[..self.len].sort_unstable();
+    }
+}
+
+impl<const N: usize> AsRef<[usize]> for FramePeaks<N> {
+    fn as_ref(&self) -> &[usize] {
+        self.as_slice()
+    }
+}
+
+fn pair_hashes<P: AsRef<[usize]>>(peaks: &[P]) -> Vec<(i32, u32)> {
     let mut output = Vec::new();
     for (frame, bins) in peaks.iter().enumerate() {
-        for &first in bins {
+        for &first in bins.as_ref() {
             let mut pairs = 0;
             'targets: for (distance, targets) in peaks[frame..].iter().enumerate().take(63).skip(2)
             {
-                for &second in targets {
+                for &second in targets.as_ref() {
                     if first.abs_diff(second) < 31 {
                         let delta = (second as i32 - first as i32) as u32 & 63;
                         output.push((
@@ -476,11 +580,30 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     }
     let taps = filter(from, to);
     let (up, down) = ratio(from, to);
-    (0..(input.len() as u64 * up).div_ceil(down))
-        .map(|index| {
-            let time = index * down;
-            let (first, weights) = &taps[(time % up) as usize];
-            let start = (time / up) as isize + first;
+    let count = (input.len() as u64 * up).div_ceil(down);
+    let mut output = Vec::with_capacity(count as usize);
+    let input_len = input.len() as isize;
+    // Advance the polyphase position by `down` with adds instead of dividing
+    // `index * down` twice for every output sample.
+    let step_phase = down % up;
+    let step_position = (down / up) as isize;
+    let mut phase = 0u64;
+    let mut position = 0isize;
+    for _ in 0..count {
+        let (first, weights) = &taps[phase as usize];
+        let start = position + first;
+        let end = start + weights.len() as isize;
+        // Almost every output sample sits fully inside the input. Slice it
+        // directly (same left-to-right sum order) and keep the zero-padded
+        // path only for the two edges.
+        let value = if start >= 0 && end <= input_len {
+            let source = &input[start as usize..end as usize];
+            source
+                .iter()
+                .zip(weights.iter())
+                .map(|(sample, weight)| sample * weight)
+                .sum()
+        } else {
             weights
                 .iter()
                 .enumerate()
@@ -489,8 +612,16 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
                     input.get(source as usize).copied().unwrap_or(0.0) * weight
                 })
                 .sum()
-        })
-        .collect()
+        };
+        output.push(value);
+        phase += step_phase;
+        position += step_position;
+        if phase >= up {
+            phase -= up;
+            position += 1;
+        }
+    }
+    output
 }
 
 /// 把 `from` 降到 `to` 的分数比化成互质的上/下采样因子。
@@ -771,7 +902,8 @@ pub fn shared_hashes(samples: &[f32], density: f64) -> std::sync::Arc<[(i32, u32
         density: density.to_bits(),
     };
     match shared_get(key, || {
-        let hashes: std::sync::Arc<[(i32, u32)]> = Analyzer::new().hashes(samples, density).into();
+        let hashes: std::sync::Arc<[(i32, u32)]> =
+            shared_analyzer().hashes(samples, density).into();
         SharedValue::Hashes(hashes)
     }) {
         SharedValue::Hashes(hashes) => hashes,
@@ -805,7 +937,7 @@ pub fn shared_extraction(
     };
     match shared_get(key, || {
         let hashes = if mode == Extraction::Raw {
-            Analyzer::new().hashes(samples, density)
+            shared_analyzer().hashes(samples, density)
         } else {
             TargetExtractor::new(mode).hashes(samples, density)
         };

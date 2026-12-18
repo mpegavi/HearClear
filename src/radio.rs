@@ -1712,6 +1712,12 @@ struct WindowDiagnostics {
     /// 最近一次查询的耗时，以及这一轮里的最大值。
     probe_micros_last: u64,
     probe_micros_max: u64,
+    /// 波形复核（候选与参考对齐）的次数与耗时。警频链里最贵的一步就是它：
+    /// 一窗要复核几个候选，每个候选一次 FFT 相关。这个数直接说明警频是
+    /// 「搜不到」还是「验不完」。
+    waveform_attempts: u64,
+    waveform_micros_last: u64,
+    waveform_micros_max: u64,
     /// 这一轮里因为上一次查询比窗口还长、只跑了便宜那几条道的窗数。
     trimmed: u64,
     /// 播放线程用 `Standard::Candidate` 复核提案、被拒的次数。上游对提案用
@@ -1901,7 +1907,7 @@ impl WindowDiagnostics {
         );
         if channel == Channel::Police {
             let police = format!(
-                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} props {} confirmed {} continued {} used {} hits {} residual req {} nom {} ver {} rej {} pub {} att {} sup {} thr {} que {} exp {} ref_ms last {} max {}",
+                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} props {} confirmed {} continued {} used {} hits {} residual req {} nom {} ver {} rej {} pub {} att {} sup {} thr {} que {} exp {} ref_ms last {} max {} wave_ms last {} max {} wave {}",
                 self.below_verify,
                 self.verify_failed,
                 self.spectral_failed,
@@ -1924,7 +1930,10 @@ impl WindowDiagnostics {
                 self.residual_queued,
                 self.residual_expired,
                 self.residual_ref_micros_last / 1000,
-                self.residual_ref_micros_max / 1000
+                self.residual_ref_micros_max / 1000,
+                self.waveform_micros_last / 1000,
+                self.waveform_micros_max / 1000,
+                self.waveform_attempts
             );
             let police = format!(
                 "{police} cands fast {} rescue {} residual {} stream {} dup {} view {} exp {} budget {} ver {} vfail {} main {} second {} second_rej {} facts {} cont {} cfail {} cmiss {} cend {}",
@@ -2143,6 +2152,9 @@ impl WindowDiagnostics {
             sample: self.sample.clone(),
             probe_micros_last: self.probe_micros_last,
             probe_micros_max: self.probe_micros_max,
+            waveform_attempts: delta(self.waveform_attempts, previous.waveform_attempts),
+            waveform_micros_last: self.waveform_micros_last,
+            waveform_micros_max: self.waveform_micros_max,
             npc_nominated: delta(self.npc_nominated, previous.npc_nominated),
             npc_reject_fresh: delta(self.npc_reject_fresh, previous.npc_reject_fresh),
             npc_reject_span: delta(self.npc_reject_span, previous.npc_reject_span),
@@ -2344,6 +2356,13 @@ impl WindowDiagnostics {
         }
         if other.probe_micros_last > 0 {
             self.probe_micros_last = other.probe_micros_last;
+        }
+        self.waveform_attempts += other.waveform_attempts;
+        if other.waveform_micros_max > self.waveform_micros_max {
+            self.waveform_micros_max = other.waveform_micros_max;
+        }
+        if other.waveform_micros_last > 0 {
+            self.waveform_micros_last = other.waveform_micros_last;
         }
         if other.sample.is_some() {
             self.sample = other.sample.clone();
@@ -9210,7 +9229,13 @@ impl Radio {
                     // 上游对提案用更硬的一套数（`candidate_verifier`）复核；
                     // 拒掉的那一次要留数字，否则「字少了」看起来跟「没搜到」
                     // 一模一样。
-                    match police_waveform::attempt(&query, &reference, position, standard) {
+                    let started = std::time::Instant::now();
+                    let attempt = police_waveform::attempt(&query, &reference, position, standard);
+                    let micros = started.elapsed().as_micros() as u64;
+                    self.diag.waveform_attempts += 1;
+                    self.diag.waveform_micros_last = micros;
+                    self.diag.waveform_micros_max = self.diag.waveform_micros_max.max(micros);
+                    match attempt {
                         Some(tried) if tried.accepted && tried.can_confirm => {
                             return Ok(DirectedVerdict::Matched(confirmed(
                                 seed.track,
@@ -11829,12 +11854,17 @@ impl Radio {
                 let info = &self.library.tracks[&candidate];
                 match bank.reference(candidate, info.duration) {
                     Ok(Some(reference)) => {
+                        let started = std::time::Instant::now();
                         let outcome = police_waveform::attempt(
                             query,
                             &reference,
                             position,
                             PoliceStandard::Base,
                         );
+                        let micros = started.elapsed().as_micros() as u64;
+                        self.diag.waveform_attempts += 1;
+                        self.diag.waveform_micros_last = micros;
+                        self.diag.waveform_micros_max = self.diag.waveform_micros_max.max(micros);
                         // 只留票数最高的那条：它才是这一窗真正的解释对象。
                         if sample.is_none() {
                             if let Some(tried) = &outcome {
@@ -15737,6 +15767,8 @@ impl Stream {
         }
         self.radio.diag.probe_micros_max = 0;
         self.radio.diag.probe_micros_last = 0;
+        self.radio.diag.waveform_micros_max = 0;
+        self.radio.diag.waveform_micros_last = 0;
         self.radio.diag.sample = None;
         // `top` 数的是「这十二秒里最好的一条」，所以要清零；`best` 是过门之后
         // 的结论，留着当历史最好成绩。
@@ -15744,6 +15776,8 @@ impl Stream {
         if let Some(police) = self.radio.police.as_mut() {
             police.diagnostics.probe_micros_max = 0;
             police.diagnostics.probe_micros_last = 0;
+            police.diagnostics.waveform_micros_max = 0;
+            police.diagnostics.waveform_micros_last = 0;
             police.diagnostics.sample = None;
         }
         text
