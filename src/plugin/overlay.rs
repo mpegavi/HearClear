@@ -8,7 +8,8 @@ use crate::{
     hud_motion::{self, Reveal},
     police_feed::{complete_rows, FeedEntry},
     police_status::upstream::{
-        self, Element, Frame, Input, Metrics, Painter, Rect, TextRun, Weight,
+        self, Align, Color, Element, Frame, Input, Metrics, Painter, Rect, Stroke, TextRun, VAlign,
+        Weight,
     },
     police_status::{
         card_review_window,
