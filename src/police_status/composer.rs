@@ -1566,9 +1566,15 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
         }
         let mut dropped_iter = dropped.into_iter();
         appearance_attributes.retain(|_| !dropped_iter.next().unwrap_or(false));
-        let combined_appearance_texts: Vec<&str> = appearance_attributes
+        let combined_appearance_line: String = appearance_attributes
             .iter()
-            .map(|(_, _, t)| t.as_str())
+            .enumerate()
+            .map(|(index, (_, attribute, text))| {
+                let next = appearance_attributes
+                    .get(index + 1)
+                    .map(|(_, attribute, _)| attribute.as_str());
+                format!("{text}{}", appearance_separator(attribute, next))
+            })
             .collect();
         for view in facts {
             if clothing_stale && view.kind == CardFieldKind::Clothing {
@@ -1580,8 +1586,9 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
             {
                 continue;
             }
-            // 无属性兜底事实若只是某个属性的逐字重复（例如合成的「金色」），
-            // 不另起一行重复显示；身份/名字字段仍然保留。
+            // 无属性兜底事实若已被组合行覆盖（例如合成的「金色」，或历史描述
+            // 「一名体型健壮的白人男性」对「30多岁，健壮，白人男性」），不另起
+            // 一行重复显示；身份/名字字段仍然保留。
             if view.kind == CardFieldKind::Appearance
                 && view.value("attribute").unwrap_or("").trim().is_empty()
                 && view.value("name").is_none()
@@ -1590,10 +1597,7 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
                 && view.value("known") != Some("true")
             {
                 let text = person_text(view);
-                if combined_appearance_texts
-                    .iter()
-                    .any(|existing| existing.trim() == text.trim())
-                {
+                if appearance_description_covered(&text, &combined_appearance_line) {
                     continue;
                 }
             }
@@ -1613,22 +1617,11 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
         }
         if !appearance_attributes.is_empty() {
             let mut spans = Vec::new();
-            let count = appearance_attributes.len();
             for (index, (view, attribute, text)) in appearance_attributes.iter().enumerate() {
-                let separator = if index + 1 == count {
-                    ""
-                } else {
-                    let next = appearance_attributes[index + 1].1.as_str();
-                    if *attribute == "hair_color" || *attribute == "hairColor" {
-                        if next == "hair" || next == "hairstyle" || next == "hair_style" {
-                            ""
-                        } else {
-                            "，"
-                        }
-                    } else {
-                        "，"
-                    }
-                };
+                let next = appearance_attributes
+                    .get(index + 1)
+                    .map(|(_, attribute, _)| attribute.as_str());
+                let separator = appearance_separator(attribute, next);
                 let span_text = format!("{text}{separator}");
                 let tone = if dimmed(view) {
                     Tone::Historical
@@ -1702,6 +1695,46 @@ fn people_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
         lines,
         people,
     })
+}
+
+/// 外貌组合行里相邻两个属性之间的分隔符：发色紧挨发型（「金色短发」），
+/// 其余用逗号。
+fn appearance_separator(attribute: &str, next: Option<&str>) -> &'static str {
+    match next {
+        None => "",
+        Some(next)
+            if matches!(attribute, "hair_color" | "hairColor")
+                && matches!(next, "hair" | "hairstyle" | "hair_style") =>
+        {
+            ""
+        }
+        Some(_) => "，",
+    }
+}
+
+/// 无属性外貌描述是否已被组合行覆盖（例如「一名体型健壮的白人男性」对
+/// 「30多岁，健壮，白人男性，短发」）。去掉口语量词和「的」后，每一段都要
+/// 在组合行里出现；只要多出一段（「戴眼镜」）就保留原文，不吞信息。
+fn appearance_description_covered(description: &str, combined: &str) -> bool {
+    let description = description.trim();
+    let combined = combined.trim();
+    if description.is_empty() || combined.is_empty() {
+        return false;
+    }
+    if description == combined {
+        return true;
+    }
+    let mut rest = description.to_owned();
+    for filler in [
+        "一名", "一个", "体型", "的", "，", ",", "、", "。", "；", ";",
+    ] {
+        rest = rest.replace(filler, " ");
+    }
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| token.chars().count() >= 2 && combined.contains(token))
 }
 
 /// 外貌描述属性的中文文本。只读取结构化值，保留原始属性；不把内部 key 当文案。

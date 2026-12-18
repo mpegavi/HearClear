@@ -1240,12 +1240,28 @@ pub(super) fn repair_place_label(place: &str, english: Option<&str>) -> String {
         && place
             .chars()
             .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-    if matches!(
-        key.as_str(),
-        "vc international airport" | "vice city international airport"
-    ) && mixed
-    {
+    if !mixed {
+        return place.to_string();
+    }
+    const AIRPORT: [&str; 2] = [
+        "vc international airport",
+        "vice city international airport",
+    ];
+    if AIRPORT.contains(&key.as_str()) {
         return "罪恶城国际机场".to_string();
+    }
+    // 复合地名（如「70号路上的罪恶城International机场」，英文 key 带 " on 70"
+    // 后缀）：保留中文方位前缀，只替换混进来的机场名。
+    let compound = AIRPORT.iter().any(|name| {
+        key.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(' '))
+    });
+    if compound {
+        for wrong in ["罪恶城International机场", "罪恶城 International 机场"] {
+            if place.contains(wrong) {
+                return place.replace(wrong, "罪恶城国际机场");
+            }
+        }
     }
     place.to_string()
 }

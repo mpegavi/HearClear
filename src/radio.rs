@@ -15771,8 +15771,10 @@ impl Stream {
         self.radio.diag.waveform_micros_last = 0;
         self.radio.diag.sample = None;
         // `top` 数的是「这十二秒里最好的一条」，所以要清零；`best` 是过门之后
-        // 的结论，留着当历史最好成绩。
+        // 的结论，留着当历史最好成绩。票数清零时赛道号一起清，否则日志会打出
+        // 「top 0 votes (track 18227)」这种上一次区间的残留赛道号。
         self.radio.diag.top_votes = 0;
+        self.radio.diag.top_track = 0;
         if let Some(police) = self.radio.police.as_mut() {
             police.diagnostics.probe_micros_max = 0;
             police.diagnostics.probe_micros_last = 0;

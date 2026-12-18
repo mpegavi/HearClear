@@ -1547,6 +1547,10 @@ struct Intelligence {
     pursuit_active: bool,
     /// Once two people, or a split, have been reported, later anonymous facts stay anonymous.
     several_people: bool,
+    /// 真的描述了两个人以上，或通报过嫌犯已分散。上游把复数 "suspects" 的调度
+    /// 用语也落成 `suspects: multiple`（「多名嫌犯」），那是泛指，现场可能只描述了
+    /// 一个人，所以只有这里为真时才放弃「唯一的人」绑定。
+    described_many: bool,
     /// The one named person anonymous appearance and clothing attach to.
     sole_person: Option<String>,
     /// 稳定的逻辑轮次 ID：只有新一轮开始（Idle/Ended → Active）才递增，
@@ -3466,6 +3470,7 @@ impl Intelligence {
         self.last_sighting = None;
         self.pursuit_active = false;
         self.several_people = false;
+        self.described_many = false;
         self.sole_person = None;
         self.incident = Incident::Active;
         self.incident_start = Some(onset);
@@ -3569,6 +3574,7 @@ impl Intelligence {
             self.last_sighting = None;
             self.pursuit_active = false;
             self.several_people = false;
+            self.described_many = false;
             self.sole_person = None;
             self.trace_incident("end", onset, &report.asset_id, cleared);
             return;
@@ -3725,9 +3731,13 @@ impl Intelligence {
     }
 
     fn note_people(&mut self, report: &Report) {
-        if report.facts.iter().any(|fact| {
-            fact.target == "suspects" && matches!(fact.value("state"), "multiple" | "split")
-        }) {
+        let state = |wanted: &str| {
+            report
+                .facts
+                .iter()
+                .any(|fact| fact.target == "suspects" && fact.value("state") == wanted)
+        };
+        if state("multiple") || state("split") {
             self.several_people = true;
         }
         let mut named = BTreeSet::new();
@@ -3747,9 +3757,16 @@ impl Intelligence {
         }
         if named.len() > 1 {
             self.several_people = true;
+            self.described_many = true;
+        }
+        // 上游把复数 "suspects" 的调度用语（「多名嫌犯」）也落成 suspects: multiple，
+        // 那只是泛指，不等于已经描述了第二个人；只有嫌犯已分散、或真的描述了两个
+        // 以上主体时，后来的未归属外貌/衣着才不再归到唯一的人身上。
+        if state("split") {
+            self.described_many = true;
         }
         self.sole_person =
-            (!self.several_people && named.len() == 1).then(|| named.into_iter().next().unwrap());
+            (!self.described_many && named.len() == 1).then(|| named.into_iter().next().unwrap());
     }
 
     /// Anonymous appearance, clothing, and threat follow the only named person. Each stored fact keeps its own time.
@@ -8484,6 +8501,26 @@ mod tests {
                 .map(String::as_str),
             Some("罪恶城国际机场")
         );
+        // 复合地名：英文 key 带 " on 70" 后缀，方位前缀是中文，只有机场名混了
+        // 英文（实机卡面「事发地：70号路上的罪恶城International机场」）。
+        let compound = reviewed(json!([{
+            "target": "location",
+            "values": {
+                "place": "70号路上的罪恶城International机场",
+                "placeKey": "vice city international airport on 70",
+                "placeLabelEn": "Vice City International Airport on 70",
+                "role": "incident_site"
+            }
+        }]));
+        assert_eq!(
+            compound
+                .facts
+                .iter()
+                .find(|fact| fact.target == "location")
+                .and_then(|fact| fact.values.get("place"))
+                .map(String::as_str),
+            Some("70号路上的罪恶城国际机场")
+        );
     }
 
     #[test]
@@ -8961,6 +8998,107 @@ mod tests {
             .lines
             .iter()
             .all(|line| !line.text.contains("夹克")));
+    }
+
+    #[test]
+    fn a_generic_multiple_report_keeps_the_only_described_person() {
+        // 上游把复数 "suspects" 的调度用语落成 suspects: multiple；现场只描述了
+        // suspect_single 一个人时，这句泛指不能让后来的未归属头发落到「未归属特征」。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"age","description":"30多岁"}},
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"build","description":"健壮"}},
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"demographics","description":"白人男性"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"suspects","values":{"state":"multiple","label":"多名嫌犯"}}
+            ])),
+            12.0,
+            12.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"unattributed","attribute":"hair","description":"短发"}}
+            ])),
+            14.0,
+            14.0,
+        );
+        let card = status.display_card(15.0).expect("display card");
+        let text = display_card_text(&card);
+        assert!(text.contains("30多岁，健壮，白人男性，短发"), "{text}");
+        assert!(text.contains("多名嫌犯"), "{text}");
+        assert!(
+            card.blocks
+                .iter()
+                .all(|block| block.kind != display_model::BlockKind::Unassigned),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_historical_description_covered_by_attributes_is_not_repeated() {
+        // 实机卡面同时出现「上次通报：一名体型健壮的白人男性」与
+        // 「30多岁，健壮，白人男性」：这段历史描述的内容已被组合行完整覆盖。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"age","description":"30多岁"}},
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"build","description":"健壮"}},
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"demographics","description":"白人男性"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {
+                    "target": "appearance",
+                    "values": {"subjectId": "unattributed", "description": "一名体型健壮的白人男性"},
+                    "qualifiers": {"time_scope": "historical"}
+                }
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.display_card(15.0).expect("display card");
+        let text = display_card_text(&card);
+        assert!(text.contains("30多岁，健壮，白人男性"), "{text}");
+        assert!(!text.contains("一名体型健壮的白人男性"), "{text}");
+        assert_eq!(text.matches("健壮").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_description_with_extra_detail_is_kept_beside_combined_attributes() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"age","description":"30多岁"}},
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"build","description":"健壮"}},
+                {"target":"appearance","values":{"subjectId":"suspect_single","attribute":"demographics","description":"白人男性"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {
+                    "target": "appearance",
+                    "values": {"subjectId": "unattributed", "description": "戴眼镜的健壮白人男性"},
+                    "qualifiers": {"time_scope": "historical"}
+                }
+            ])),
+            12.0,
+            12.0,
+        );
+        let card = status.display_card(15.0).expect("display card");
+        let text = display_card_text(&card);
+        assert!(text.contains("30多岁，健壮，白人男性"), "{text}");
+        assert!(text.contains("戴眼镜的健壮白人男性"), "{text}");
     }
 
     #[test]

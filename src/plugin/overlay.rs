@@ -1091,6 +1091,18 @@ impl CaptionWindow {
                     .collect();
                 self.card_present_seq = self.card_present_seq.wrapping_add(1);
                 let built_at = card.as_ref().map(|card| card.built_at);
+                // 去重签名忽略 present_seq/built_at：只换文字、行身份与高度都不变的
+                // 重绘（例如「通报载具」→「最后已知载具」）必须靠文字/时间/布局
+                // 指纹才能记下来，否则真实提交的 Presented 会被 emit_once 吞掉。
+                let visible_signature = card
+                    .as_ref()
+                    .map(|card| card.visible_signature().to_string());
+                let temporal_signature = card
+                    .as_ref()
+                    .map(|card| card.temporal_signature().to_string());
+                let layout_signature = card
+                    .as_ref()
+                    .map(|card| card.layout_signature().to_string());
                 crate::trace::emit_once(
                     "card.render",
                     "card.render",
@@ -1103,6 +1115,9 @@ impl CaptionWindow {
                         "presented_height": presented_height,
                         "target_height": target_height,
                         "folded_pages": pages,
+                        "visible_signature": visible_signature,
+                        "temporal_signature": temporal_signature,
+                        "layout_signature": layout_signature,
                     }),
                 );
                 let mut ghosts = ghosts;
@@ -1128,7 +1143,10 @@ impl CaptionWindow {
                 self.card_page = 0;
             }
             render_policy::SnapshotAction::Reset => {
-                crate::trace::emit(
+                // 面板不在前台时每帧都会走到这里；按签名去重，只记一次
+                // 「已隐藏」，与 Presented 共用 card.render 键，再次显示时签名变化。
+                crate::trace::emit_once(
+                    "card.render",
                     "card.render",
                     serde_json::json!({
                         "channel": "police",
