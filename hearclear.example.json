@@ -18,8 +18,7 @@
     "lyrics_position": "follow-layout",
     "police_display": "radio-and-card",
     "police_feed": "recent",
-    "police_recent_lines": 6,
-    "police_idle_seconds": 25
+    "police_recent_lines": 6
   },
   "settings_hotkey": "Ctrl+Shift+U",
   "toggle_hotkey": "Ctrl+Shift+Y",

@@ -74,7 +74,7 @@ pub(super) const LAST_FONT_COMBO: usize = FIRST_FONT_COMBO + Module::ALL.len() -
 /// 字体预览示例行。
 const FONT_PREVIEW: usize = LAST_FONT_COMBO + 1;
 const MODULE_NAMES: [&str; Module::ALL.len()] =
-    ["电台与播客", "音乐歌词", "路人对白", "警频播报", "警情卡"];
+    ["电台与播客", "音乐歌词", "NPC 对白", "警频播报", "警情卡"];
 /// 已用 AddFontResourceExW 临时注册的随包字体家族。
 static BUNDLED_FONTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -181,7 +181,7 @@ impl Preferences {
         let toggle_hotkey = form.hotkey([400, 388, 126, 24], settings.toggle_hotkey)?;
         form.hint(
             [34, 420, 490, 22],
-            "点击输入框后按组合键。退格或 Delete 清空。",
+            "点击输入框后按组合键。退格、Delete 或 Esc 清空。",
         )?;
 
         let page = Self {
@@ -345,7 +345,7 @@ impl Preferences {
     }
 }
 
-const CHANNEL_NAMES: [&str; 4] = ["电台与播客", "音乐歌词", "路人对白", "警频播报"];
+const CHANNEL_NAMES: [&str; 4] = ["电台与播客", "音乐歌词", "NPC 对白", "警频播报"];
 const PREFERRED_FONTS: &[&str] = &[
     "Microsoft YaHei",
     "Microsoft JhengHei UI",
@@ -547,10 +547,10 @@ impl StylesPage {
         form.group([20, 54, 521, 266], "分频道字体与语言")?;
         form.group([20, 358, 521, 82], "歌词")?;
         form.label([34, 78, 86, 22], "区域")?;
-        form.label([126, 78, 140, 22], "字体")?;
-        form.label([272, 78, 56, 22], "字间距")?;
-        form.label([336, 78, 100, 22], "显示语言")?;
-        form.label([442, 78, 84, 22], "同步（ms）")?;
+        form.label([126, 78, 136, 22], "字体")?;
+        form.label([268, 78, 52, 22], "字间距")?;
+        form.label([326, 78, 110, 22], "显示语言")?;
+        form.label([448, 78, 78, 22], "同步（ms）")?;
 
         let mut fonts = [0; Module::ALL.len()];
         let mut spacing = [0; Module::ALL.len()];
@@ -572,16 +572,16 @@ impl StylesPage {
                 MODULE_NAMES[i],
             )?;
             fonts[i] = form.font_combo(
-                [126, y, 140, 235],
+                [126, y, 136, 235],
                 style.font_family.as_deref(),
                 &font_names,
                 FIRST_FONT_COMBO + i,
             )?;
-            spacing[i] = form.edit([272, y, 56, 24], &style.letter_spacing.to_string())?;
+            spacing[i] = form.edit([268, y, 52, 24], &style.letter_spacing.to_string())?;
             if let Some(&channel) = Channel::ALL.get(i) {
                 let style = styles.channel(channel);
                 displays[i] = form.combo(
-                    [336, y, 100, 130],
+                    [326, y, 116, 130],
                     &[
                         global_display_label(settings.display),
                         "中文优先",
@@ -590,7 +590,7 @@ impl StylesPage {
                     ],
                     style.display.map_or(0, |v| display_index(v) + 1),
                 )?;
-                offsets[i] = form.edit([442, y, 84, 24], &style.offset_ms.to_string())?;
+                offsets[i] = form.edit([448, y, 78, 24], &style.offset_ms.to_string())?;
             }
         }
         form.hint(
@@ -599,7 +599,7 @@ impl StylesPage {
         )?;
         form.hint(
             [34, 296, 493, 20],
-            "字幕同步范围 −5000 至 5000 毫秒。正数提前，负数延后。",
+            "字幕同步范围 −5000 至 5000 毫秒（留空为 0）。正数提前，负数延后。",
         )?;
         let preview_label = form.owner_static([34, 320, 493, 24])?;
 
@@ -802,19 +802,25 @@ impl StylesPage {
                 3 => Some(Display::Bilingual),
                 _ => None,
             };
-            style.offset_ms = entered(self.offsets[i])
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .filter(|offset| {
-                    (-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(offset)
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "{}的时间微调请输入 -5000 到 5000 之间的整数。",
-                        CHANNEL_NAMES[i]
-                    )
-                })?;
+            let raw_offset = entered(self.offsets[i]);
+            let raw_offset = raw_offset.trim();
+            // 和字间距一样：清空就是 0，不把空格子当成填错。
+            style.offset_ms = if raw_offset.is_empty() {
+                0
+            } else {
+                raw_offset
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|offset| {
+                        (-MAX_SUBTITLE_OFFSET_MS..=MAX_SUBTITLE_OFFSET_MS).contains(offset)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "{}的时间微调请输入 -5000 到 5000 之间的整数。",
+                            CHANNEL_NAMES[i]
+                        )
+                    })?
+            };
         }
         let [radio, music, npc, police] = blocks;
         Ok(SubtitleStyles {
@@ -1091,7 +1097,7 @@ impl AppearancePage {
                     68,
                     settings_layout::LABEL_HEIGHT,
                 ],
-                ["电台", "音乐", "路人对白"][i],
+                ["电台", "音乐", "NPC 对白"][i],
             )?;
             for (field, [x, width]) in row.iter_mut().zip(COLUMNS) {
                 *field = form.edit([x, y, width, 24], "")?;
@@ -1402,6 +1408,7 @@ impl AppearancePage {
                 },
                 prefix_size: parse_size(&prefix_size, MIN_RENDERED_FONT_SIZE, MAX_FONT_SIZE)?,
             };
+            let previous_text_size = style.text_size;
             style.text_size = parse_size(&body_size, MIN_RENDERED_FONT_SIZE, MAX_FONT_SIZE)?;
             if let Some(index) = [Module::PoliceRadio, Module::PoliceStatus]
                 .iter()
@@ -1426,9 +1433,11 @@ impl AppearancePage {
             if style.fit_text() != fit {
                 style.fit_text = Some(fit);
             }
-            // 歌词字号优先取旧的 `lyrics_size`；只要在这一页动过歌词，
-            // 就把旧字段清掉，否则「恢复默认」对它不起作用。
-            if area == Module::Lyrics {
+            // 歌词字号原本优先取旧的 `lyrics_size`。只有这一页真的改了歌词的
+            // 正文字号（填新值或清空回默认）才清掉旧字段，否则「恢复默认」对
+            // 它不起作用；只是切到这一页或保存其它区域的改动时原样保留，
+            // 不会把老配置里正在生效的歌词字号悄悄换掉。
+            if area == Module::Lyrics && style.text_size != previous_text_size {
                 legacy_lyrics = None;
             }
         }
@@ -1658,8 +1667,8 @@ fn display_index(display: Display) -> usize {
 fn global_display_label(display: Display) -> &'static str {
     match display {
         Display::Translation => "全局·中文优先",
-        Display::Source => "全局·原文",
-        Display::Bilingual => "全局·双语",
+        Display::Source => "全局·仅显示原文",
+        Display::Bilingual => "全局·中英双语",
     }
 }
 
@@ -1725,7 +1734,7 @@ fn set_cue(hwnd: HWND, hint: &str) {
 pub(super) fn capture_hotkey(message: &MSG) -> bool {
     let key = message.wParam as u16;
     let down = |key| unsafe { GetKeyState(i32::from(key)) < 0 };
-    if matches!(key, VK_TAB | VK_ESCAPE) || down(VK_LWIN) || down(VK_RWIN) {
+    if key == VK_TAB || down(VK_LWIN) || down(VK_RWIN) {
         return false;
     }
     if message.lParam & (1 << 30) != 0 {
@@ -1737,6 +1746,13 @@ pub(super) fn capture_hotkey(message: &MSG) -> bool {
         shift: down(VK_SHIFT),
         alt: down(VK_MENU),
     };
+    // 正在录快捷键时 Esc 只清空输入框，不交给主循环关窗口（否则未保存的修改会丢）。
+    if key == VK_ESCAPE {
+        if modifiers == Modifiers::default() {
+            set_text(message.hwnd, "");
+        }
+        return true;
+    }
     if matches!(key, VK_BACK | VK_DELETE) && modifiers == Modifiers::default() {
         set_text(message.hwnd, "");
     } else if let Ok(hotkey) = Hotkey::from_virtual_key(key, modifiers) {
@@ -1924,18 +1940,31 @@ mod tests {
             );
             let police = PolicePage::create(parent, module, &initial.subtitle_styles)?;
             let mut police_styles = styles.values()?;
+            // 旧配置里的翻页时长已经不在界面上：保存时原样带回去，不能被清掉。
+            police_styles.police_idle_seconds = Some(35);
             assert_eq!(entered(police.recent_lines), "6");
-            assert_eq!(entered(police.idle_seconds), "45");
+            assert_eq!(entered(police.card_width), "320");
+            assert_eq!(entered(police.lifecycle), "");
             set_text(police.recent_lines, "9");
-            set_text(police.idle_seconds, "35");
+            set_text(police.card_width, "380");
+            set_text(police.lifecycle, "police_lifecycle.json");
             police.apply(&mut police_styles)?;
             assert_eq!(police_styles.recent_police_lines(), 9);
+            assert_eq!(police_styles.police_card_width(), 380);
+            assert_eq!(
+                police_styles.police_lifecycle(),
+                Some("police_lifecycle.json")
+            );
             assert_eq!(police_styles.police_idle_seconds(), 35);
             set_text(police.recent_lines, "13");
             assert!(police.apply(&mut police_styles).is_err());
             set_text(police.recent_lines, "6");
-            set_text(police.idle_seconds, "91");
+            set_text(police.card_width, "500");
             assert!(police.apply(&mut police_styles).is_err());
+            set_text(police.card_width, "320");
+            set_text(police.lifecycle, "../secrets.json");
+            assert!(police.apply(&mut police_styles).is_err());
+            set_text(police.lifecycle, "");
             assert!(styles
                 .spacing
                 .into_iter()
@@ -1947,6 +1976,13 @@ mod tests {
             assert!(styles.values().is_err());
             set_text(styles.spacing[0], "");
             assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 0);
+            // 音频同步和字间距一样：清空按 0 算，越界才报错。
+            set_text(styles.offsets[0], "");
+            assert_eq!(styles.values()?.radio.offset_ms, 0);
+            set_text(styles.offsets[0], "5001");
+            assert!(styles.values().is_err());
+            set_text(styles.offsets[0], "1200");
+            assert_eq!(styles.values()?.radio.offset_ms, 1200);
             let mut appearance = AppearancePage::create(parent, module, &initial, &directory)?;
             // 只有不透明度是显式默认值（100）；颜色与四格字号都留空，
             // 也就是「跟内置默认走」，默认色值只出现在灰字提示里。
@@ -1992,6 +2028,23 @@ mod tests {
             let mut pinned = initial.subtitle_styles.clone();
             appearance.apply(&mut pinned)?;
             assert_eq!(pinned.blocks.dialogue.text_size, Some(40));
+            // 老配置的 lyrics_size 正在生效时，不动歌词就保存不能把它清掉；
+            // 真的改了歌词正文字号才清掉旧字段。
+            let mut legacy = initial.subtitle_styles.clone();
+            legacy.lyrics_size = Some(40);
+            let legacy_settings = Settings {
+                subtitle_styles: legacy.clone(),
+                ..initial.clone()
+            };
+            let legacy_page = AppearancePage::create(parent, module, &legacy_settings, &directory)?;
+            let mut kept = legacy.clone();
+            legacy_page.apply(&mut kept)?;
+            assert_eq!(kept.lyrics_size, Some(40));
+            assert_eq!(kept.blocks.lyrics.text_size, None);
+            set_text(legacy_page.rows[2][5], "32");
+            legacy_page.apply(&mut kept)?;
+            assert_eq!(kept.lyrics_size, None);
+            assert_eq!(kept.blocks.lyrics.text_size, Some(32));
             let changed = Settings {
                 text_size: 36,
                 subtitle_styles: pinned,

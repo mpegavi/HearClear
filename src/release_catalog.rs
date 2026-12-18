@@ -42,10 +42,10 @@ impl Pack {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Radio => "电台 / 播客",
+            Self::Radio => "电台与播客",
             Self::Music => "音乐歌词",
             Self::Npc => "NPC 对白",
-            Self::Police => "警频字幕",
+            Self::Police => "警频播报",
         }
     }
 

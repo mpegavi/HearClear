@@ -180,6 +180,7 @@ pub const POLICE_CARD_SCALE_RANGE: std::ops::RangeInclusive<u8> = 30..=250;
 /// 同一设置下固定；一旦用户在布局里固定了模块尺寸，以用户固定值为准。
 pub const DEFAULT_POLICE_CARD_WIDTH: u16 = 320;
 pub const POLICE_CARD_WIDTH_RANGE: std::ops::RangeInclusive<u16> = 260..=420;
+const BOTTOM_MARGIN_RANGE: std::ops::RangeInclusive<f64> = 0.02..=0.45;
 
 /// 警情寿命覆盖文件只能是配置目录里的一个普通 `.json` 文件名：不能带路径、
 /// 不能是隐藏文件、也不能指向配置目录之外，免得插件去读别处的文件。
@@ -199,7 +200,7 @@ pub fn lifecycle_override_name_ok(name: &str) -> bool {
     }
     name.ends_with(".json")
 }
-/// 警频字幕默认前移（毫秒）。识别有半拍延迟，前移锚点把它抵消。
+/// 警频播报默认前移（毫秒）。识别有半拍延迟，前移锚点把它抵消。
 pub const DEFAULT_POLICE_OFFSET_MS: i32 = 1200;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -581,8 +582,34 @@ impl Settings {
         // 上下限收紧过两次（1000 → 80、13 → 8）。老配置文件里的数值越界时
         // 夹回范围，而不是让整份设置读不出来。
         settings.clamp_font_sizes();
+        settings.clamp_legacy_fields();
         settings.validate()?;
         Ok(settings)
+    }
+
+    /// 把旧配置里越界、设置窗口里又没有入口的字段夹回合法范围（警情卡旧翻页时长、
+    /// 旧整卡百分比、距底部比例）。这些值用户已经改不了，直接报错会让整份设置
+    /// 连同其它页面都打不开；保存仍然严格校验。
+    fn clamp_legacy_fields(&mut self) {
+        if let Some(seconds) = self.subtitle_styles.police_idle_seconds.as_mut() {
+            *seconds = (*seconds).clamp(
+                *POLICE_IDLE_SECONDS_RANGE.start(),
+                *POLICE_IDLE_SECONDS_RANGE.end(),
+            );
+        }
+        if let Some(scale) = self.subtitle_styles.police_card_scale.as_mut() {
+            *scale = (*scale).clamp(
+                *POLICE_CARD_SCALE_RANGE.start(),
+                *POLICE_CARD_SCALE_RANGE.end(),
+            );
+        }
+        if self.bottom_margin.is_finite() {
+            self.bottom_margin = self
+                .bottom_margin
+                .clamp(*BOTTOM_MARGIN_RANGE.start(), *BOTTOM_MARGIN_RANGE.end());
+        } else {
+            self.bottom_margin = Settings::default().bottom_margin;
+        }
     }
 
     /// 把越界的字号夹回 `MIN_FONT_SIZE..=MAX_FONT_SIZE`。只在读取旧配置时用，
@@ -805,7 +832,7 @@ impl Settings {
         }) {
             return Err("字幕时间微调请输入 -5000 到 5000 之间的整数。".into());
         }
-        if !(0.02..=0.45).contains(&self.bottom_margin) {
+        if !BOTTOM_MARGIN_RANGE.contains(&self.bottom_margin) {
             return Err("距画面底部请输入 2 到 45 之间的百分比。".into());
         }
         let hotkeys = [self.settings_hotkey, self.toggle_hotkey]
@@ -906,11 +933,52 @@ mod tests {
             Settings::read(&file)?.subtitle_styles.police_card_scale(),
             140
         );
+        // 旧字段在设置界面里已经改不了：越界时夹回范围，不让整份设置读不出来。
         fs::write(&file, r#"{"subtitle_styles":{"police_card_scale":251}}"#)?;
-        assert!(
-            Settings::read(&file).is_err(),
-            "out-of-range scale must be rejected"
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.police_card_scale(),
+            *POLICE_CARD_SCALE_RANGE.end()
         );
+        fs::write(&file, r#"{"subtitle_styles":{"police_card_scale":29}}"#)?;
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.police_card_scale(),
+            *POLICE_CARD_SCALE_RANGE.start()
+        );
+        // 保存（以及界面写回）仍然严格拒绝越界值。
+        let mut invalid = Settings::default();
+        invalid.subtitle_styles.police_card_scale = Some(251);
+        assert!(invalid.save(&file).is_err());
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_fields_outside_range_are_clamped_on_read_but_strict_on_save() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("gamesub-legacy-clamp-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(
+            &file,
+            r#"{"bottom_margin":2.0,"subtitle_styles":{"police_idle_seconds":200}}"#,
+        )?;
+        let high = Settings::read(&file)?;
+        assert_eq!(high.subtitle_styles.police_idle_seconds(), 90);
+        assert_eq!(high.bottom_margin, 0.45);
+        fs::write(
+            &file,
+            r#"{"bottom_margin":0.0,"subtitle_styles":{"police_idle_seconds":1}}"#,
+        )?;
+        let low = Settings::read(&file)?;
+        assert_eq!(low.subtitle_styles.police_idle_seconds(), 10);
+        assert_eq!(low.bottom_margin, 0.02);
+
+        let mut invalid_idle = Settings::default();
+        invalid_idle.subtitle_styles.police_idle_seconds = Some(200);
+        assert!(invalid_idle.save(&file).is_err());
+        let mut invalid_margin = Settings::default();
+        invalid_margin.bottom_margin = 2.0;
+        assert!(invalid_margin.save(&file).is_err());
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

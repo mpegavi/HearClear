@@ -251,15 +251,18 @@ pub fn install_subtitle_updates(
     Ok(installed)
 }
 
+/// 字幕语言包条目对应的识别库名称：与「资源下载」页复选框上的包名
+///（`Pack::label()`）完全一致，提示「需先更新识别库：…」时才对得上那一行。
 #[cfg(windows)]
-fn subtitle_resource_label(resource_id: &str) -> &'static str {
-    match resource_id {
-        "radio" => "电台与播客",
-        "music" => "音乐歌词",
-        "npc" => "路人对白",
-        "police_unified" => "警频字幕",
-        _ => "识别库",
-    }
+pub fn subtitle_resource_label(resource_id: &str) -> &'static str {
+    let pack = match resource_id {
+        "radio" => Pack::Radio,
+        "music" => Pack::Music,
+        "npc" => Pack::Npc,
+        "police_unified" => Pack::Police,
+        _ => return "识别库",
+    };
+    pack.label()
 }
 
 /// Download `item` into the cache (or reuse a verified copy) and hand back the path.

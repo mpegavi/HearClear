@@ -61,7 +61,7 @@ const POLICE_TAB: usize = 110;
 /// 「关于」页（112、113 是这一组里空着的编号）。
 const ABOUT_TAB: usize = 112;
 const ABOUT_CHECK: usize = 113;
-/// 路人对白模式的下拉框。给它一个真实的控件号，模式一变就能收到通知，
+/// NPC 对白模式的下拉框。给它一个真实的控件号，模式一变就能收到通知，
 /// 把「补全模式的额外首句探测」这个复选框跟着启用或停用。
 const NPC_MODE_COMBO: usize = 114;
 /// 资源库复选框的控件 ID 起点。必须避开 100–119（标签页、关闭、下载等）。
@@ -74,7 +74,7 @@ const CHECKED: usize = 1;
 const COMPACT_WINDOW: [i32; 2] = [580, 580];
 const POSITION_WINDOW: [i32; 2] = [880, 725];
 const CHANNEL_NAMES: [&str; Channel::ALL.len()] =
-    ["电台与播客", "音乐歌词", "路人对白", "警频播报"];
+    ["电台与播客", "音乐歌词", "NPC 对白", "警频播报"];
 const CHANNEL_HINT: &str = "勾选设置默认开关。「游戏内状态」会跟随游戏内的快捷键刷新。";
 
 enum Update {
@@ -152,7 +152,7 @@ struct SetupWindow {
     npc_completion_startup: HWND,
     next_status: Instant,
     language: String,
-    download_controls: [HWND; 14],
+    download_controls: [HWND; 22],
     channel_groups: [HWND; 2],
     download_hint: HWND,
     download_selection: HWND,
@@ -167,8 +167,12 @@ struct SetupWindow {
     resource_dir: PathBuf,
     download_dir: PathBuf,
     packs: [HWND; 4],
+    /// 每个识别库复选框右侧的状态文字（已装 / 可更新 / 体积）。
+    pack_status: [HWND; 4],
     upgrade: HWND,
+    upgrade_status: HWND,
     subtitles_update: HWND,
+    subtitle_status: HWND,
     status: HWND,
     download: HWND,
     close: HWND,
@@ -266,7 +270,7 @@ pub fn open() -> Result<()> {
                 if recording_hotkey && preferences::capture_hotkey(&message) {
                     continue;
                 }
-                // Esc 直接关窗：IsDialogMessage 不会把 Esc 送回父窗口。
+                // Esc 直接关窗：IsDialogMessage 不会把 Esc 送回父窗口；录快捷键时上面已拦截。
                 if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as WPARAM {
                     unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
                     continue;
@@ -329,8 +333,8 @@ impl SetupWindow {
         )?;
         let about_body = text(
             [20, 122, 521, 210],
-            "它把游戏里的对白、歌词与电台、NPC 语音、警频播报实时识别成字幕显示在屏幕上；\
-警频还可以附一张警情卡（追捕 / 区域警戒 / 目标特征 / 载具），并同时上屏两条。\r\n\r\n\
+            "它把游戏里的电台与播客、音乐歌词、NPC 对白和警频播报实时识别成字幕，显示在屏幕上；\
+警频播报可以同时上屏多条，也可以另附一张警情卡（追捕 / 区域警戒 / 目标特征 / 载具）。\r\n\r\n\
 字幕库在「资源下载」页安装与更新；\
 程序本身有新版本时，点下面的「检查新版本」即可下载并自动替换。",
         )?;
@@ -421,7 +425,7 @@ impl SetupWindow {
             "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
-        let npc_mode_hint = text([34, 397, 110, 22], "路人对白模式")?;
+        let npc_mode_hint = text([34, 397, 110, 22], "NPC 对白模式")?;
         let npc_mode = preferences::dropdown(
             hwnd,
             module,
@@ -442,38 +446,48 @@ impl SetupWindow {
             settings.npc_completion_startup,
         )?;
 
-        let download_hint = text(
-            [20, 62, 521, 42],
-            "完整库按上到下安装；增量包跟着警频库装；语言包只换字幕文字，最后装。\r\n\
-装完在游戏里关掉再打开该频道。警频解包建议预留 12 GB 空间。",
-        )?;
+        // 顶部那一行只显示查到的最新版本；说明和结果各有各的位置，
+        // 检查更新完成后不会把操作说明冲掉。
+        let download_hint = text([20, 62, 521, 22], "正在检查更新…")?;
         ui::mark_dim(download_hint);
+        let section_packs = text([20, 86, 521, 20], "识别库 · 完整安装")?;
+        ui::mark_dim(section_packs);
         let mut packs = [0; 4];
+        // 每行左侧是复选框（只写包名），右侧单独一块状态文字：已装版本、可更新版本、
+        // 体积。全塞进复选框里会变成一条读不完的长句，也分不清哪部分是可点的。
+        let mut pack_status = [0; 4];
         for (index, pack) in Pack::ALL.into_iter().enumerate() {
+            let y = 110 + 27 * index as i32;
             packs[index] = control(
                 hwnd,
                 module,
                 w!("BUTTON"),
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                [20, 110 + 27 * index as i32, 521, 26],
+                [20, y, 230, 26],
                 // 从 120 起编号：110 已经是 POLICE_TAB，若资源库复选框也用 110，
                 // 在「资源下载」页点第一个复选框会命中 `(POLICE_TAB, BN_CLICKED)`
                 // 而跳到「警频与警情」页。
                 PACK_BASE + index,
                 pack.label(),
             )?;
+            pack_status[index] = text([254, y + 3, 287, 22], "")?;
+            ui::mark_dim(pack_status[index]);
         }
+        let section_extras = text([20, 220, 521, 20], "附加更新 · 按需勾选")?;
+        ui::mark_dim(section_extras);
         // 增量包单独一行：它挂在警频库上，装完整包才能装，所以永远排在最后。
-        let upgrade_y = 110 + 27 * Pack::ALL.len() as i32;
+        let upgrade_y = 243;
         let upgrade = control(
             hwnd,
             module,
             w!("BUTTON"),
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            [20, upgrade_y, 521, 26],
+            [20, upgrade_y, 230, 26],
             UPGRADE,
             "增量更新包",
         )?;
+        let upgrade_status = text([254, upgrade_y + 3, 287, 22], "")?;
+        ui::mark_dim(upgrade_status);
         // 字幕语言包是独立于识别库的 drop-in 语言库：识别库已经是新版本时，
         // 只补字幕不用重下整库；旧识别库的音频修订不匹配会显示为不可用。
         let subtitles_update = control(
@@ -481,22 +495,24 @@ impl SetupWindow {
             module,
             w!("BUTTON"),
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            [20, upgrade_y + 26, 521, 26],
+            [20, upgrade_y + 27, 230, 26],
             SUBTITLES_UPDATE,
-            "字幕语言包",
+            &format!("字幕语言包（{}）", language_label(&settings.language)),
         )?;
+        let subtitle_status = text([254, upgrade_y + 30, 287, 22], "")?;
+        ui::mark_dim(subtitle_status);
         let resource_dir = settings.resource_root(&directory);
         let resource_label = text(
-            [20, 274, 521, 38],
+            [20, 302, 521, 36],
             &format!("资源安装目录：{}", resource_dir.display()),
         )?;
-        let open_resources = button([20, 310, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
-        let download_selection = text([153, 312, 388, 22], "")?;
-        let status = text([20, 340, 521, 92], "")?;
+        let open_resources = button([20, 342, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
+        let status = text([20, 369, 521, 70], "")?;
         // 整包、增量包与字幕语言包共用这一条进度条：下载时看它一点点长满，装完就清空。
         let download_progress = progress::create(hwnd, module, [20, 442, 521, 10])?;
+        let download_selection = text([20, 460, 521, 24], "")?;
         let apply = button([301, 492, 125, 30], preferences::SAVE, "保存设置")?;
-        let download = button([301, 492, 125, 30], DOWNLOAD, "下载／更新所选")?;
+        let download = button([301, 492, 125, 30], DOWNLOAD, "下载并安装所选")?;
         let refresh_releases = button([20, 492, 125, 30], REFRESH_RELEASES, "检查更新")?;
         let close = button([436, 492, 105, 30], CLOSE, "关闭")?;
         let mut state = Self {
@@ -555,12 +571,20 @@ impl SetupWindow {
             catalog_checked: None,
             download_controls: [
                 download_hint,
+                section_packs,
                 packs[0],
                 packs[1],
                 packs[2],
                 packs[3],
+                pack_status[0],
+                pack_status[1],
+                pack_status[2],
+                pack_status[3],
+                section_extras,
                 upgrade,
+                upgrade_status,
                 subtitles_update,
+                subtitle_status,
                 resource_label,
                 open_resources,
                 download_selection,
@@ -573,8 +597,11 @@ impl SetupWindow {
             resource_dir,
             download_dir: directory.join("HearClear-downloads"),
             packs,
+            pack_status,
             upgrade,
+            upgrade_status,
             subtitles_update,
+            subtitle_status,
             status,
             download,
             close,
@@ -780,7 +807,14 @@ impl SetupWindow {
             set_text(self.about_controls[5], "找不到程序所在目录。");
             return;
         };
-        self.save();
+        // 更新前先存盘；存不下就不替换程序，免得把没保存的设置连同旧程序一起丢掉。
+        if !self.save() {
+            set_text(
+                self.about_controls[5],
+                "设置没有保存成功，已暂停更新。请先到其他页面检查输入再试。",
+            );
+            return;
+        }
         let note = format!("v{version} 已下载完成，正在关闭程序并安装…");
         launch_replace(&exe_dir, self.hwnd, self.about_controls[5], &note);
     }
@@ -899,11 +933,12 @@ impl SetupWindow {
             }) {
             Ok(_) => {
                 self.catalog_lookup = Some(receiver);
-                set_text(self.download_hint, "正在检查字幕库更新…");
+                set_text(self.download_hint, "正在检查更新…");
                 set_text(self.status, "");
                 self.refresh_download_options();
             }
             Err(error) => {
+                set_text(self.download_hint, "暂时无法检查更新");
                 set_text(self.status, &format!("无法检查更新：{error}"));
                 self.refresh_download_options();
             }
@@ -928,7 +963,7 @@ impl SetupWindow {
                 } else if catalog.cached {
                     "上次查到的版本"
                 } else {
-                    "字幕库最新版本"
+                    "识别库最新版本"
                 };
                 let music_missing_mission = installed_version(&self.resource_dir, Channel::Music)
                     .ok()
@@ -944,11 +979,29 @@ impl SetupWindow {
                 } else {
                     "安装后，游戏里关掉再打开该频道即可。警频解包建议预留 12 GB。"
                 };
-                set_text(
-                    self.download_hint,
-                    &format!("{label}  {}\n{note}", catalog.newest),
-                );
-                set_text(self.status, catalog.status.as_deref().unwrap_or(""));
+                // 这一行只讲「查到的目录是哪一份、这一版哪天发的」；操作说明和
+                // 检查结果放在下面的状态区，免得刷新时互相覆盖。
+                let published = catalog
+                    .packages
+                    .iter()
+                    .flatten()
+                    .filter_map(|item| item.published.as_deref())
+                    .max();
+                let mut hint = format!("{label} {}", catalog.newest);
+                if let Some(date) = published {
+                    use std::fmt::Write;
+                    let _ = write!(hint, " · 发布 {date}");
+                }
+                set_text(self.download_hint, &hint);
+                let mut status = String::new();
+                if let Some(explanation) = catalog.status.as_deref() {
+                    if !explanation.is_empty() {
+                        status.push_str(explanation);
+                        status.push('\n');
+                    }
+                }
+                status.push_str(note);
+                set_text(self.status, &status);
                 self.catalog = Some(catalog);
                 match subtitles {
                     Ok(index) => {
@@ -987,98 +1040,80 @@ impl SetupWindow {
     fn refresh_download_options(&self) {
         let music_features =
             hearclear::subtitle_updates::music_features(&self.resource_dir, &self.language);
-        for (pack, button) in Pack::ALL.into_iter().zip(self.packs) {
+        // 复选框本身只写包名，版本与体积放在同一行右侧的状态文字里。
+        for (index, (pack, button)) in Pack::ALL.into_iter().zip(self.packs).enumerate() {
             let current = installed_version(&self.resource_dir, pack.channel())
                 .ok()
                 .flatten();
             let download = self.catalog.as_ref().and_then(|catalog| catalog.get(pack));
-            let mut label = pack.label().to_string();
+            let mut detail = String::new();
             match (current, download) {
                 (Some(current), Some(download)) if current >= download.version => {
-                    label.push_str(&format!(" · 已安装 {current}"))
+                    detail = format!("已安装 {current} · 已是最新");
                 }
-                (Some(current), Some(download)) => label.push_str(&format!(
-                    " · 已安装 {current} · 可更新到 {}",
-                    download.version
-                )),
+                (Some(current), Some(download)) => {
+                    detail = format!("已安装 {current} → {}", download.version);
+                    append_size(&mut detail, download.size);
+                }
                 (None, Some(download)) => {
-                    label.push_str(&format!(" · 可安装 {}", download.version))
+                    detail = format!("未安装 · 可安装 {}", download.version);
+                    append_size(&mut detail, download.size);
                 }
-                (Some(current), None) => label.push_str(&format!(" · 已安装 {current}")),
+                (Some(current), None) => detail = format!("已安装 {current}"),
                 (None, None) => {
                     if self.catalog.is_some() {
-                        label.push_str(" · 暂无可下载的版本");
+                        detail = "上游暂未提供".into();
                     }
-                }
-            }
-            // 版本号本身就是日期，但 `2026.12.7` 和 `2026.12.20` 并排看不出版序，
-            // 所以另外把发布日写出来。
-            if let Some(date) = download.and_then(|asset| asset.published.as_deref()) {
-                use std::fmt::Write;
-                let _ = write!(label, " · 发布 {date}");
-            }
-            if let Some(size) = download
-                .filter(|asset| current.is_none_or(|v| v < asset.version))
-                .and_then(|asset| asset.size)
-            {
-                use std::fmt::Write;
-                if size >= 1 << 30 {
-                    let _ = write!(label, " · {:.2} GB", size as f64 / (1u64 << 30) as f64);
-                } else {
-                    let _ = write!(label, " · {:.1} MB", size as f64 / (1u64 << 20) as f64);
                 }
             }
             if pack == Pack::Music && current.is_some() && !music_features.mission_lyrics {
-                label.push_str(" · 不含剧情音乐");
+                detail.push_str(" · 不含剧情音乐");
             }
-            set_text(button, &label);
+            set_text(button, pack.label());
+            set_text(self.pack_status[index], &detail);
         }
-        let mut label = String::from("增量更新包");
-        match (
-            self.catalog.as_ref(),
-            self.catalog
-                .as_ref()
-                .and_then(|catalog| catalog.upgrade.as_ref()),
-        ) {
+        let upgrade_asset = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.upgrade.as_ref());
+        let mut upgrade_detail = String::new();
+        match (self.catalog.as_ref(), upgrade_asset) {
             (None, _) => {}
-            (Some(_), None) => label.push_str(" · 暂无可用的更新"),
+            (Some(_), None) => upgrade_detail.push_str("暂无可用的更新"),
             (Some(_), Some(upgrade)) => {
-                use std::fmt::Write;
-                if let Some(date) = upgrade.published.as_deref() {
-                    let _ = write!(label, " · 发布 {date}");
-                }
+                let mut parts = Vec::new();
                 if let Some(size) = upgrade.size {
-                    if size >= 1 << 30 {
-                        let _ = write!(label, " · {:.2} GB", size as f64 / (1u64 << 30) as f64);
-                    } else {
-                        let _ = write!(label, " · {:.1} MB", size as f64 / (1u64 << 20) as f64);
-                    }
+                    parts.push(size_text(size));
                 }
-                match self.upgrade_state() {
+                parts.push(match self.upgrade_state() {
                     resources::UpgradeState::Applied(version) => {
-                        let _ = write!(label, " · 已应用（警频库 → {version}）");
+                        format!("已应用 · {} {version}", Pack::Police.label())
                     }
                     resources::UpgradeState::Available => {
-                        label.push_str("（装在警频库上，最后安装）");
+                        format!("装好{}后安装", Pack::Police.label())
                     }
-                }
+                });
+                upgrade_detail = parts.join(" · ");
             }
         }
-        set_text(self.upgrade, &label);
+        set_text(self.upgrade, "增量更新包");
+        set_text(self.upgrade_status, &upgrade_detail);
         let plan = self.subtitle_plan();
         let available = plan
             .iter()
             .filter_map(|item| item.status.available_bytes())
             .collect::<Vec<_>>();
+        // 哪些库的识别库版本太旧，导致它们的字幕语言包装不上：把库名写出来，
+        // 只报个数用户不知道该先更新哪一个。
         let incompatible = plan
             .iter()
-            .filter(|item| {
-                matches!(
-                    item.status,
-                    hearclear::subtitle_updates::Status::IncompatibleAudio { .. }
-                )
+            .filter_map(|item| match &item.status {
+                hearclear::subtitle_updates::Status::IncompatibleAudio { .. } => {
+                    Some(resources::subtitle_resource_label(&item.resource_id))
+                }
+                _ => None,
             })
-            .count();
+            .collect::<Vec<_>>();
         let current = plan
             .iter()
             .filter(|item| {
@@ -1097,36 +1132,40 @@ impl SetupWindow {
                 )
             })
             .count();
-        let mut subtitle_label = String::from("字幕语言包");
+        let mut subtitle_detail = String::new();
         if self.catalog_lookup.is_some() {
-            subtitle_label.push_str(" · 正在检查…");
+            subtitle_detail.push_str("正在检查…");
         } else if self.subtitle_error.is_some() {
-            subtitle_label.push_str(" · 暂时查不到更新");
+            subtitle_detail.push_str("暂时查不到更新");
         } else if self.subtitle_catalog.is_some() {
             use std::fmt::Write;
             if !available.is_empty() {
                 let bytes: u64 = available.iter().sum();
-                let _ = write!(subtitle_label, " · {} 项可更新 · ", available.len());
-                if bytes >= 1 << 20 {
-                    let _ = write!(
-                        subtitle_label,
-                        "{:.1} MB",
-                        bytes as f64 / (1u64 << 20) as f64
-                    );
-                } else {
-                    let _ = write!(subtitle_label, "{} KB", bytes.div_ceil(1024));
-                }
-            } else if incompatible > 0 {
-                let _ = write!(subtitle_label, " · {incompatible} 项需先更新识别库");
+                let _ = write!(
+                    subtitle_detail,
+                    "{} 项可更新 · {}",
+                    available.len(),
+                    size_text(bytes)
+                );
+            } else if !incompatible.is_empty() {
+                let _ = write!(
+                    subtitle_detail,
+                    "需先更新识别库：{}",
+                    incompatible.join("、")
+                );
             } else if current > 0 {
-                let _ = write!(subtitle_label, " · 已是最新（{current} 项）");
+                let _ = write!(subtitle_detail, "已是最新（{current} 项）");
             } else if missing > 0 {
-                subtitle_label.push_str(" · 安装识别库后可用");
+                subtitle_detail.push_str("安装识别库后可用");
             } else {
-                subtitle_label.push_str(" · 暂无可更新项");
+                subtitle_detail.push_str("暂无可更新的内容");
             }
         }
-        set_text(self.subtitles_update, &subtitle_label);
+        set_text(
+            self.subtitles_update,
+            &format!("字幕语言包（{}）", language_label(&self.language)),
+        );
+        set_text(self.subtitle_status, &subtitle_detail);
         if available.is_empty()
             && self.catalog_lookup.is_none()
             && self.job.is_none()
@@ -1154,51 +1193,98 @@ impl SetupWindow {
     fn refresh_download_selection(&self) {
         let checking = self.catalog_lookup.is_some();
         let busy = self.job.is_some();
+        // 「已是最新」的库没有可下载的东西：勾上只会空跑一遍校验，所以直接取消
+        // 勾选并停用。目录还没查到时不动用户的勾选（checking 或 catalog 为空）。
+        let settle = !busy && !checking && self.catalog.is_some();
         let mut selected = 0;
         let mut unavailable = 0;
+        let mut bytes = 0u64;
+        let mut known_size = true;
         for (pack, button) in Pack::ALL.into_iter().zip(self.packs) {
-            let chosen = checked(button);
-            let available = self
-                .catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.get(pack).is_some());
-            selected += usize::from(chosen);
+            let current = installed_version(&self.resource_dir, pack.channel())
+                .ok()
+                .flatten();
+            let download = self.catalog.as_ref().and_then(|catalog| catalog.get(pack));
+            let available =
+                download.is_some_and(|asset| current.is_none_or(|current| current < asset.version));
+            let mut chosen = checked(button);
+            if settle && chosen && !available {
+                preferences::set_checked(button, false);
+                chosen = false;
+            }
+            if chosen {
+                selected += 1;
+                match download.and_then(|asset| asset.size) {
+                    Some(size) => bytes += size,
+                    None => known_size = false,
+                }
+            }
             unavailable += usize::from(chosen && !available);
             // Allow users to clear a selection even if the refreshed catalog omits that pack.
             let selectable = !busy && (checking || self.catalog.is_none() || available || chosen);
             unsafe { EnableWindow(button, i32::from(selectable)) };
         }
-        let chosen_upgrade = checked(self.upgrade);
-        let upgrade_available = self
-            .catalog
-            .as_ref()
-            .is_some_and(|catalog| catalog.upgrade.is_some());
-        selected += usize::from(chosen_upgrade);
-        unavailable += usize::from(chosen_upgrade && !upgrade_available);
-        let chosen_subtitles = checked(self.subtitles_update);
-        let subtitles_available = self.subtitle_available();
-        selected += usize::from(chosen_subtitles);
-        unavailable += usize::from(chosen_subtitles && !subtitles_available);
-        let selectable_subtitles = !busy && (checking || subtitles_available || chosen_subtitles);
-        unsafe { EnableWindow(self.subtitles_update, i32::from(selectable_subtitles)) };
         // 已经应用过的增量包不给再勾（点了也只是白跑一遍下载校验）。
         let upgrade_done = matches!(self.upgrade_state(), resources::UpgradeState::Applied(_));
+        let upgrade_asset = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.upgrade.as_ref());
+        let upgrade_available = upgrade_asset.is_some() && !upgrade_done;
+        let mut chosen_upgrade = checked(self.upgrade);
+        if settle && chosen_upgrade && !upgrade_available {
+            preferences::set_checked(self.upgrade, false);
+            chosen_upgrade = false;
+        }
+        if chosen_upgrade {
+            selected += 1;
+            match upgrade_asset.and_then(|asset| asset.size) {
+                Some(size) => bytes += size,
+                None => known_size = false,
+            }
+        }
+        unavailable += usize::from(chosen_upgrade && !upgrade_available);
         let selectable_upgrade = !upgrade_done
             && !busy
             && (checking || self.catalog.is_none() || upgrade_available || chosen_upgrade);
         unsafe { EnableWindow(self.upgrade, i32::from(selectable_upgrade)) };
+        let plan = self.subtitle_plan();
+        let subtitle_bytes = plan
+            .iter()
+            .filter_map(|item| item.status.available_bytes())
+            .reduce(|total, bytes| total + bytes);
+        let subtitles_available = subtitle_bytes.is_some();
+        let mut chosen_subtitles = checked(self.subtitles_update);
+        if settle && chosen_subtitles && !subtitles_available {
+            preferences::set_checked(self.subtitles_update, false);
+            chosen_subtitles = false;
+        }
+        if chosen_subtitles {
+            selected += 1;
+            match subtitle_bytes {
+                Some(size) => bytes += size,
+                None => known_size = false,
+            }
+        }
+        unavailable += usize::from(chosen_subtitles && !subtitles_available);
+        let selectable_subtitles = !busy && (checking || subtitles_available || chosen_subtitles);
+        unsafe { EnableWindow(self.subtitles_update, i32::from(selectable_subtitles)) };
         let hint = if busy {
-            "正在处理所选资源。".to_owned()
+            "正在处理所选资源，完成后这里会显示结果。".to_owned()
         } else if checking {
-            format!("已选 {selected} 项。可以继续勾选，检查完成后即可下载。")
+            format!("已选 {selected} 项，正在检查更新，检查完成后即可下载。")
         } else if self.catalog.is_none() {
-            "请先检查更新，可提前勾选资源。".into()
+            "还没查到可用版本，请点「检查更新」。".into()
         } else if selected == 0 {
-            "勾选要下载的包；增量包需要先有警频库。".into()
+            "勾选要安装或更新的资源，再点「下载并安装所选」。".into()
         } else if unavailable != 0 {
-            format!("已选 {selected} 项，其中 {unavailable} 项暂不可下载。请取消该项或重新检查。")
+            format!(
+                "已选 {selected} 项，其中 {unavailable} 项暂不可下载，请取消该项或重新检查更新。"
+            )
+        } else if known_size && bytes > 0 {
+            format!("已选 {selected} 项 · 约 {}", size_text(bytes))
         } else {
-            format!("已选 {selected} 项。")
+            format!("已选 {selected} 项")
         };
         set_text(self.download_selection, &hint);
         unsafe {
@@ -1304,7 +1390,8 @@ impl SetupWindow {
         }
     }
 
-    fn save(&mut self) {
+    /// 保存所有页面的设置；失败时把原因显示在状态行并返回 `false`。
+    fn save(&mut self) -> bool {
         let [radio, music, npc, police] = self.channel_checks.map(checked);
         let channels = Channels {
             radio,
@@ -1361,8 +1448,12 @@ impl SetupWindow {
                     self.preferences_status,
                     "已保存。更换目录或数据库语言后重启游戏。",
                 );
+                true
             }
-            Err(error) => set_text(self.preferences_status, &format!("保存失败：{error}")),
+            Err(error) => {
+                set_text(self.preferences_status, &format!("保存失败：{error}"));
+                false
+            }
         }
     }
 
@@ -1384,14 +1475,16 @@ impl SetupWindow {
             self.refresh_download_selection();
             return;
         };
-        let wants_upgrade = checked(self.upgrade);
         // 没勾就不许装：这里要是无条件取 catalogue 的 upgrade，
-        // 每个用户点「下载／更新所选」都会顺带装一遍增量包。
-        let upgrade = if wants_upgrade {
+        // 每个用户点「下载并安装所选」都会顺带装一遍增量包。
+        let upgrade = if checked(self.upgrade) {
             catalog.upgrade.clone()
         } else {
             None
         };
+        // 只有真的拿到增量包才算「要装增量包」：勾着但上游没提供时，
+        // 不该把它写进确认清单，也不该用「先装警频播报」挡住其它选择。
+        let wants_upgrade = upgrade.is_some();
         if wants_upgrade {
             // 增量包只改警频那几个文件，底库必须是它认得的那一版，否则装了也白装。
             let police_installed = installed_version(&self.resource_dir, Channel::Police)
@@ -1400,9 +1493,12 @@ impl SetupWindow {
                 .is_some();
             let police_selected = selected.iter().any(|(pack, _)| *pack == Pack::Police);
             if !police_installed && !police_selected {
+                let police = Pack::Police.label();
                 set_text(
                     self.status,
-                    "增量更新包装在警频库上：请把「警频字幕」完整库一起勾上，再装增量包。",
+                    &format!(
+                        "增量更新包装在{police}上：请把「{police}」完整库一起勾上，再装增量包。"
+                    ),
                 );
                 return;
             }
@@ -1431,20 +1527,29 @@ impl SetupWindow {
             set_text(self.status, "请至少选择一个资源库。");
             return;
         }
-        // 装资源会覆盖同名目录，先问一句，别把正在用的库换掉。
-        let mut names: Vec<&str> = selected.iter().map(|(pack, _)| pack.label()).collect();
+        // 装资源会覆盖同名目录，先问一句，别把正在用的库换掉。把实际的安装顺序
+        // 写成编号清单：整库 → 增量包 → 字幕语言包，和后台线程执行的次序一致。
+        let mut plan: Vec<String> = Vec::new();
+        for (pack, asset) in &selected {
+            let mut line = format!("{}. {} {}", plan.len() + 1, pack.label(), asset.version);
+            append_size(&mut line, asset.size);
+            plan.push(line);
+        }
         if wants_upgrade {
-            names.push("增量更新包");
+            plan.push(format!("{}. 增量更新包", plan.len() + 1));
         }
         if wants_subtitles {
-            names.push("字幕语言包");
+            plan.push(format!(
+                "{}. 字幕语言包（{}）",
+                plan.len() + 1,
+                language_label(&self.language)
+            ));
         }
-        let names = names.join("、");
+        let plan = plan.join("\n");
         if !confirm(
             self.hwnd,
             &format!(
-                "即将把{}安装到：\n{}\n\n这里已存在的同名资源会被覆盖，继续吗？",
-                names,
+                "将按下面的顺序安装到：\n{}\n\n{plan}\n\n这里已存在的同名资源会被覆盖，继续吗？",
                 self.resource_dir.display()
             ),
         ) {
@@ -1604,8 +1709,10 @@ impl SetupWindow {
                 Ok(message) => set_text(self.status, &message),
                 Err(error) if cancelled => set_text(self.status, &error.to_string()),
                 Err(error) => {
-                    set_text(self.status, "下载或安装失败，可重新选择资源后重试。");
-                    message_box(owner, &error.to_string());
+                    let detail = error.to_string();
+                    // 弹窗关掉以后状态区还留着同一份说明，用户回头能看到哪一步失败。
+                    set_text(self.status, &format!("下载或安装失败：\n{detail}"));
+                    message_box(owner, &detail);
                 }
             }
             return;
@@ -1614,6 +1721,7 @@ impl SetupWindow {
 
     fn set_busy(&self, busy: bool) {
         for button in [
+            self.about_tab,
             self.subtitles_tab,
             self.styles_tab,
             self.appearance_tab,
@@ -1769,7 +1877,9 @@ unsafe extern "system" fn window_proc(
                         (DOWNLOADS_TAB, BN_CLICKED) => state.show_page(Page::Downloads),
                         (ABOUT_TAB, BN_CLICKED) => state.show_page(Page::About),
                         (ABOUT_CHECK, BN_CLICKED) => state.check_app_update(),
-                        (preferences::SAVE, BN_CLICKED) => state.save(),
+                        (preferences::SAVE, BN_CLICKED) => {
+                            state.save();
+                        }
                         (preferences::USE_LAYOUT, BN_CLICKED) => {
                             state.preferences.refresh_layout(&state.directory)
                         }
@@ -1871,6 +1981,34 @@ unsafe extern "system" fn window_proc(
 
 fn checked(hwnd: HWND) -> bool {
     unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == CHECKED as isize }
+}
+
+/// 体积写法：整库是 GB 级，字幕语言包是 MB/KB 级，统一走这一个函数。
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+/// 把「 · 1.24 GB」接到已有说明后面；上游没给体积时什么都不加。
+fn append_size(label: &mut String, size: Option<u64>) {
+    if let Some(size) = size {
+        label.push_str(" · ");
+        label.push_str(&size_text(size));
+    }
+}
+
+/// 数据库语言代码在界面上的写法，和「字幕语言包（…）」那一行保持一致。
+fn language_label(locale: &str) -> &'static str {
+    if locale == "zh-Hant" {
+        "繁體中文"
+    } else {
+        "简体中文"
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {

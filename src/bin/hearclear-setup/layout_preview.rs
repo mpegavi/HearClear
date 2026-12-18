@@ -485,7 +485,7 @@ impl State {
                 let label = match module {
                     Module::Dialogue => w!("电台字幕"),
                     Module::Lyrics => w!("音乐歌词"),
-                    Module::Npc => w!("路人对白"),
+                    Module::Npc => w!("NPC 对白"),
                     Module::PoliceRadio => w!("警频播报"),
                     Module::PoliceStatus => w!("警情卡"),
                 };
