@@ -339,6 +339,49 @@ impl Surface {
         }
     }
 
+    /// 纯色填充矩形（预乘混合）。直角背景块、分隔线、遮罩都走这里：
+    /// 整块覆盖时按行直接写入，半透明时按行做一次预乘混合，不再逐像素
+    /// 走圆角距离函数和回调。
+    pub fn fill_rect(&mut self, bounds: [i32; 4], [b, g, r]: [u8; 3], alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        let clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
+        let left = bounds[0].max(clip[0]).max(0);
+        let top = bounds[1].max(clip[1]).max(0);
+        let right = bounds[2].min(clip[2]).min(self.width);
+        let bottom = bounds[3].min(clip[3]).min(self.height);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let width = self.width as usize;
+        let len = (right - left) as usize;
+        let pixels = self.canvas.pixels_mut();
+        let src = [
+            premultiply(b, alpha),
+            premultiply(g, alpha),
+            premultiply(r, alpha),
+            alpha,
+        ];
+        if alpha == 255 {
+            for y in top..bottom {
+                let start = y as usize * width + left as usize;
+                pixels[start..start + len].fill(src);
+            }
+            return;
+        }
+        let inverse = 255 - alpha;
+        for y in top..bottom {
+            let start = y as usize * width + left as usize;
+            for dst in &mut pixels[start..start + len] {
+                dst[0] = src[0].saturating_add(premultiply(dst[0], inverse));
+                dst[1] = src[1].saturating_add(premultiply(dst[1], inverse));
+                dst[2] = src[2].saturating_add(premultiply(dst[2], inverse));
+                dst[3] = src[3].saturating_add(premultiply(dst[3], inverse));
+            }
+        }
+    }
+
     /// 只保留矩形内的像素，其余清零（面板展开/收起时裁出可见区域）。
     ///
     /// 画完之后、`present` 之前调用；像素是预乘 BGRA，清零即全透明。
@@ -1084,6 +1127,24 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_solid_rect_fill_blends_premultiplied_pixels() {
+        let mut surface = Surface::new(8, 4).expect("surface");
+        surface.resize(4, 2).expect("view");
+        surface.fill_rect([0, 0, 4, 2], [10, 20, 30], 255);
+        {
+            let pixels = surface.canvas.pixels();
+            assert_eq!(pixels[0], [10, 20, 30, 255]);
+            assert_eq!(pixels[4], [10, 20, 30, 255]);
+            // 只填 view 区域，容量里超出 view 的像素保持透明。
+            assert_eq!(pixels[5], [0, 0, 0, 0]);
+        }
+        surface.fill_rect([0, 0, 1, 1], [0, 0, 0], 128);
+        let pixel = surface.canvas.pixels()[0];
+        assert_eq!(pixel[3], 255);
+        assert!(pixel[0] < 10 && pixel[1] < 20 && pixel[2] < 30);
+    }
 
     #[test]
     fn a_smaller_resize_keeps_the_bitmap_and_only_shrinks_the_view() {

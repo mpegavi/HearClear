@@ -3631,6 +3631,18 @@ impl SurfacePainter<'_> {
         self.surface.set_clip_rect(Some(self.current_clip()));
     }
 
+    /// 直角实心块（状态卡底板、警频底板、分隔线等）：直接按行填充，
+    /// 不走逐像素的圆角距离函数。
+    fn solid_rect(&mut self, rect: Rect, color: Color) {
+        let total = color.a;
+        if total <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let [l, t, r, b] = rect_to_device(rect, self.scale);
+        self.surface
+            .fill_rect([l, t, r, b], bgr(color), alpha_byte(total));
+    }
+
     fn paint_round_rect(
         &mut self,
         rect: Rect,
@@ -3866,7 +3878,11 @@ impl Painter for SurfacePainter<'_> {
         dash: Option<(f32, f32)>,
     ) {
         if let Some(fill) = fill {
-            self.paint_round_rect(rect, radius, fill, |sd| (0.5 - sd).clamp(0.0, 1.0), 1.0);
+            if radius <= 0.0 {
+                self.solid_rect(rect, fill);
+            } else {
+                self.paint_round_rect(rect, radius, fill, |sd| (0.5 - sd).clamp(0.0, 1.0), 1.0);
+            }
         }
         if let Some(stroke) = stroke {
             // Qt 的边框画在矩形内侧：把描边中线内缩半个线宽。
@@ -3899,7 +3915,7 @@ impl Painter for SurfacePainter<'_> {
     }
 
     fn rect(&mut self, rect: Rect, color: Color) {
-        self.paint_round_rect(rect, 0.0, color, |sd| (0.5 - sd).clamp(0.0, 1.0), 1.0);
+        self.solid_rect(rect, color);
     }
 
     fn polyline(
