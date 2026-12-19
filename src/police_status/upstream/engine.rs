@@ -1466,33 +1466,46 @@ impl Engine {
         };
         let held = now < self.geometry_hold_until;
         let settle_hidden_w = !self.status.shown || self.status.progress == 0.0;
-        self.card_w.step(
-            desired_width,
-            dt,
-            reduced,
-            held && desired_width < self.card_w.value,
-            settle_hidden_w,
-        );
-        self.card_h.step(
-            target_card_h,
-            dt,
-            reduced,
-            held && target_card_h < self.card_h.value,
-            settle_hidden_w,
-        );
+        // 进场阶段的几何尺寸直接取终值：视觉上的展开完全交给
+        // `reveal_width` / `reveal_height` 裁切，窗口尺寸从第一帧起就稳定，
+        // 不再逐帧触发分层窗口 resize 与重绘抖动。
+        let entering_status = self.status.entering;
+        if entering_status {
+            self.card_w.snap(desired_width);
+            self.card_h.snap(target_card_h);
+        } else {
+            self.card_w.step(
+                desired_width,
+                dt,
+                reduced,
+                held && desired_width < self.card_w.value,
+                settle_hidden_w,
+            );
+            self.card_h.step(
+                target_card_h,
+                dt,
+                reduced,
+                held && target_card_h < self.card_h.value,
+                settle_hidden_w,
+            );
+        }
         let wrapper_width = self.card_w.value.min(NATIVE_MINIMAP_WIDTH);
         let wrapper_height = self.card_h.value;
-        self.slot_h.step(
-            if self.status.shown {
-                wrapper_height
-            } else {
-                0.0
-            },
-            dt,
-            reduced,
-            false,
-            !self.status.shown,
-        );
+        if entering_status {
+            self.slot_h.snap(wrapper_height);
+        } else {
+            self.slot_h.step(
+                if self.status.shown {
+                    wrapper_height
+                } else {
+                    0.0
+                },
+                dt,
+                reduced,
+                false,
+                !self.status.shown,
+            );
+        }
 
         let major_row_h = SUPPORT_CHIP_HEIGHT.max(meta_h);
         let major_nominal = (major_row_h + 12.0).ceil();
@@ -1501,7 +1514,7 @@ impl Engine {
         } else {
             0.0
         };
-        let settle_major = !self.status.shown || self.status.entering;
+        let settle_major = !self.status.shown || self.status.entering || self.major.entering;
         self.major_h.step(
             major_target,
             dt,
@@ -1853,6 +1866,9 @@ mod tests {
         let shown = engine.update(input(0.5, 5.0, false), Some(&status), &[], &FakeMetrics);
         assert!(shown.visible);
         assert!(shown.card.is_some());
+        // 进场首帧即按终值定下窗口尺寸，弹出只靠裁切展开，不再逐帧改窗口大小。
+        assert_eq!(opening.bounds.w, shown.bounds.w);
+        assert_eq!(opening.bounds.h, shown.bounds.h);
         let plate = shown.elements.iter().any(|element| {
             matches!(
                 element,

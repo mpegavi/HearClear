@@ -153,6 +153,32 @@ impl Surface {
         [self.width, self.height]
     }
 
+    /// 调整画布尺寸并保留字体缓存与字体设置。
+    ///
+    /// 动画期间窗口尺寸逐帧变化时，重建整块 Surface 会丢掉缓存并重新创建两个
+    /// 设备上下文；这里只换两张位图，失败时旧画布保持原样。
+    pub fn resize(&mut self, width: i32, height: i32) -> Result<()> {
+        if width == self.width && height == self.height {
+            return Ok(());
+        }
+        let canvas = Bitmap::new(width, height)?;
+        let mask = Bitmap::new(width, height)?;
+        unsafe {
+            SetBkMode(mask.dc, TRANSPARENT as i32);
+            SetTextColor(mask.dc, 0x00ffffff);
+            if self.letter_spacing != 0 {
+                SetTextCharacterExtra(mask.dc, self.letter_spacing);
+            }
+        }
+        self.canvas = canvas;
+        self.mask = mask;
+        self.width = width;
+        self.height = height;
+        self.clip_rect = None;
+        self.text_clip = None;
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
         self.canvas.pixels_mut().fill([0; 4]);
     }

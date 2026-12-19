@@ -17,6 +17,7 @@ use windows_sys::{
             BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, RoundRect,
             SelectObject, HDC, PAINTSTRUCT,
         },
+        Media::{timeBeginPeriod, timeEndPeriod},
         System::SystemInformation::GetTickCount64,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, KillTimer,
@@ -51,6 +52,8 @@ struct State {
     shown: f32,
     /// 上一次推进/设值的时刻（毫秒），用来算平滑系数。
     last: u64,
+    /// 是否为本控件抬高过系统计时器精度（销毁时要配对恢复）。
+    high_resolution: bool,
 }
 
 impl State {
@@ -105,12 +108,16 @@ pub fn create(parent: HWND, module: HINSTANCE, bounds: [i32; 4]) -> Result<HWND,
         return Err(std::io::Error::last_os_error());
     }
     unsafe {
+        // 默认 15.6ms 的计时器粒度会把 16ms 的动画计时器抖成 15.6/31.2ms，
+        // 进度条推进看起来一跳一跳的；控件存活期间临时抬高到 1ms。
+        let high_resolution = timeBeginPeriod(1) == 0;
         let state = Box::into_raw(Box::new(State {
             done: 0,
             total: 0,
             busy: false,
             shown: 0.0,
             last: GetTickCount64(),
+            high_resolution,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
         SetTimer(hwnd, TIMER, TICK, None);
@@ -220,7 +227,11 @@ unsafe extern "system" fn progress_proc(
             KillTimer(hwnd, TIMER);
             let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
             if !pointer.is_null() {
-                drop(Box::from_raw(pointer));
+                let state = Box::from_raw(pointer);
+                if state.high_resolution {
+                    timeEndPeriod(1);
+                }
+                drop(state);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             DefWindowProcW(hwnd, message, wparam, lparam)

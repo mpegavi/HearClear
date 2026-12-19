@@ -799,7 +799,7 @@ impl Plate {
         }
         let width = self.measure_width(&self.presented, limits, metrics);
         let height = (self.row_implicit_height(metrics) + 16.0).ceil();
-        if reduced || self.instant_size {
+        if reduced || self.instant_size || self.presence.entering {
             self.width_morph = None;
             self.height_morph = None;
             self.frame_width_target = width;
@@ -1154,6 +1154,17 @@ impl CaptionEngine {
 
     pub(crate) fn is_visible(&self) -> bool {
         self.slots.iter().any(|slot| slot.presence.shown)
+    }
+
+    /// 全部行完全展开后的最大堆叠高度（设计像素）。
+    /// 覆盖层用它固定字幕窗口高度，进场时只做可见区裁切而不逐帧改窗口大小。
+    pub(crate) fn capacity_height(&self) -> f32 {
+        let rows: f32 = self
+            .slots
+            .iter()
+            .map(|slot| slot.frame_height.max(slot.frame_height_target))
+            .sum();
+        rows + ROW_GAP * (MAX_PLATES.saturating_sub(1)) as f32
     }
 
     fn sync(&mut self, items: &[CaptionItem], now: f64, reduced: bool) {
@@ -2046,10 +2057,22 @@ mod tests {
             element,
             Element::RoundRect { fill: Some(fill), .. } if *fill == C_CAPTION_BG
         )));
+        // 覆盖层按满高预留窗口，进场展开只裁切内容，预留高度不应逐帧变化。
+        let opening_capacity = engine.capacity_height();
         let revealed = engine.update(0.36, &items, false, 1920.0, false, &FakeMetrics);
         assert!(revealed.visible);
         assert!(revealed.bounds.w >= 300.0);
         assert!(revealed.bounds.h >= 48.0, "{}", revealed.bounds.h);
+        assert!(
+            opening_capacity >= revealed.bounds.h,
+            "capacity {opening_capacity} must cover full stack height {}",
+            revealed.bounds.h
+        );
+        assert_eq!(
+            engine.capacity_height(),
+            opening_capacity,
+            "reserved height stays stable while the row reveals"
+        );
         let texts = texts(&revealed);
         assert!(texts.contains(&"调度中心:"));
         assert!(texts.contains(&"各单位注意，最后位置在旧码头。"));

@@ -37,8 +37,12 @@ use std::{
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{ClientToScreen, HDC},
+        System::Threading::{
+            CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+        },
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -312,15 +316,22 @@ impl CaptionWindow {
             return RenderOutcome::Skipped;
         }
         let width = panel.bounds[2];
-        if self
-            .surface
-            .as_ref()
-            .is_none_or(|surface| surface.size()[0] != width)
-        {
+        if self.surface.is_none() {
             let Ok(surface) = Surface::new(width, 1) else {
                 return RenderOutcome::Failed;
             };
             self.surface = Some(surface);
+        } else if self
+            .surface
+            .as_ref()
+            .is_some_and(|surface| surface.size()[0] != width)
+        {
+            let Some(surface) = self.surface.as_mut() else {
+                return RenderOutcome::Failed;
+            };
+            if surface.resize(width, 1).is_err() {
+                return RenderOutcome::Failed;
+            }
         }
         let Some(surface) = &mut self.surface else {
             return RenderOutcome::Failed;
@@ -331,15 +342,13 @@ impl CaptionWindow {
         let mut fitted = panel;
         fitted.fit_content(measure(surface, panel));
         let [x, y, width, height] = fitted.bounds;
-        if self
-            .surface
-            .as_ref()
-            .is_none_or(|surface| surface.size() != [width, height])
-        {
-            let Ok(surface) = Surface::new(width, height) else {
-                return RenderOutcome::Failed;
-            };
-            self.surface = Some(surface);
+        let resized = match self.surface.as_mut() {
+            Some(surface) if surface.size() == [width, height] => true,
+            Some(surface) => surface.resize(width, height).is_ok(),
+            None => false,
+        };
+        if !resized {
+            return RenderOutcome::Failed;
         }
         if let Some(surface) = &mut self.surface {
             surface.set_font_family(font_family);
@@ -895,19 +904,28 @@ impl CaptionWindow {
             return;
         }
         let width = (frame.bounds.w * scale).ceil() as i32;
-        let height = (frame.bounds.h * scale).ceil() as i32;
+        // 字幕栈高度按全部行的满高预留，进场逐行展开时只裁切画面，
+        // 窗口尺寸保持稳定，避免每一帧都改分层窗口大小。
+        let full_height = self.upstream_captions.capacity_height().max(frame.bounds.h);
+        let height = (full_height * scale).ceil() as i32;
         if width <= 0 || height <= 0 {
             return;
         }
-        if self
-            .surface
-            .as_ref()
-            .is_none_or(|surface| surface.size() != [width, height])
-        {
+        if self.surface.is_none() {
             let Ok(surface) = Surface::new(width, height) else {
                 return;
             };
             self.surface = Some(surface);
+        } else if self
+            .surface
+            .as_ref()
+            .is_some_and(|surface| surface.size() != [width, height])
+            && self
+                .surface
+                .as_mut()
+                .is_none_or(|surface| surface.resize(width, height).is_err())
+        {
+            return;
         }
         let Some(surface) = &mut self.surface else {
             return;
@@ -1090,15 +1108,21 @@ impl CaptionWindow {
         if width <= 0 || height <= 0 {
             return;
         }
-        if self
-            .surface
-            .as_ref()
-            .is_none_or(|surface| surface.size() != [width, height])
-        {
+        if self.surface.is_none() {
             let Ok(surface) = Surface::new(width, height) else {
                 return;
             };
             self.surface = Some(surface);
+        } else if self
+            .surface
+            .as_ref()
+            .is_some_and(|surface| surface.size() != [width, height])
+            && self
+                .surface
+                .as_mut()
+                .is_none_or(|surface| surface.resize(width, height).is_err())
+        {
+            return;
         }
         let Some(surface) = &mut self.surface else {
             return;
@@ -1505,6 +1529,86 @@ impl Drop for CaptionWindow {
     }
 }
 
+/// 约 60fps 的帧间隔。
+const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+/// 定时器会提前百微秒级唤醒；最后留一小段自旋把提交时刻对到帧点。
+const FRAME_SPIN_MARGIN: Duration = Duration::from_micros(600);
+
+/// 固定节拍的帧调度器：高精度可等待定时器等到帧点前一点，再短暂自旋收尾。
+/// 旧的 `sleep(16ms)` 受 Windows 默认 15.6ms 时钟粒度影响，会随机睡成
+/// 15.6/31.2ms，且帧周期把渲染耗时算进去，导致动画帧间隔忽长忽短。
+struct FramePacer {
+    timer: HANDLE,
+    next: Instant,
+}
+
+impl FramePacer {
+    fn new() -> Self {
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self {
+            timer,
+            next: Instant::now(),
+        }
+    }
+
+    /// 等到本帧的提交时刻。
+    fn wait(&mut self) {
+        let now = Instant::now();
+        if self.next <= now {
+            return;
+        }
+        loop {
+            let now = Instant::now();
+            if now >= self.next {
+                return;
+            }
+            let remaining = self.next - now;
+            if self.timer == 0 {
+                thread::sleep(remaining);
+                return;
+            }
+            if remaining <= FRAME_SPIN_MARGIN {
+                while Instant::now() < self.next {
+                    std::hint::spin_loop();
+                }
+                return;
+            }
+            let wait = remaining - FRAME_SPIN_MARGIN;
+            let due = -((wait.as_nanos() / 100).max(1) as i64);
+            let armed = unsafe { SetWaitableTimer(self.timer, &due, 0, None, null(), 0) };
+            if armed == 0 {
+                thread::sleep(wait);
+                continue;
+            }
+            unsafe { WaitForSingleObject(self.timer, INFINITE) };
+        }
+    }
+
+    /// 把下一次提交时刻推进到未来；掉帧太久时跳到下一个节拍点，避免追帧连闪。
+    fn advance(&mut self) {
+        let now = Instant::now();
+        self.next += FRAME_INTERVAL;
+        while self.next <= now {
+            self.next += FRAME_INTERVAL;
+        }
+    }
+}
+
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        if self.timer != 0 {
+            unsafe { CloseHandle(self.timer) };
+        }
+    }
+}
+
 pub struct Window {
     windows: Vec<CaptionWindow>,
     police_card: CaptionWindow,
@@ -1564,6 +1668,7 @@ impl Window {
         let mut toggle_key = KeyPress::default();
         let mut setup_key = KeyPress::default();
         let mut channel_keys = Channel::ALL.map(|_| KeyPress::default());
+        let mut pacer = FramePacer::new();
         loop {
             let mut message: MSG = unsafe { zeroed() };
             while unsafe { PeekMessageW(&mut message, 0, 0, 0, PM_REMOVE) } != 0 {
@@ -2001,7 +2106,8 @@ impl Window {
             last_displays = displays;
             last_lyrics_mode = Some(lyrics_mode);
             last_lyric_animation = animate;
-            thread::sleep(Duration::from_millis(16));
+            pacer.advance();
+            pacer.wait();
         }
     }
 }
