@@ -332,22 +332,22 @@ impl SetupWindow {
             ),
         )?;
         let about_body = text(
-            [20, 122, 521, 210],
+            [20, 122, 521, 150],
             "它把游戏里的电台与播客、音乐歌词、NPC 对白和警频播报实时识别成字幕，显示在屏幕上；\
 警频播报可以同时上屏多条，也可以另附一张警情卡（追捕 / 区域警戒 / 目标特征 / 载具）。\r\n\r\n\
 字幕库在「资源下载」页安装与更新；\
 程序本身有新版本时，点下面的「检查新版本」即可下载并自动替换。",
         )?;
         let about_links = text(
-            [20, 344, 521, 88],
+            [20, 288, 521, 88],
             "下载与更新：github.com/mpegavi/hearclear-mods\r\n\
 许可：见随附 LICENSE、THIRD_PARTY.md 与 licenses/ 目录。\r\n\
 字幕数据：© Veyra-LocalizationPlus 各贡献者。",
         )?;
-        let about_check = button([20, 440, 140, 28], ABOUT_CHECK, "检查新版本")?;
-        let about_status = text([170, 434, 351, 40], "")?;
+        let about_check = button([20, 406, 140, 28], ABOUT_CHECK, "检查新版本")?;
+        let about_status = text([170, 400, 354, 40], "")?;
         // 更新包下载时，这条进度条显示它有多大、下了多少。
-        let about_progress = progress::create(hwnd, module, [20, 478, 521, 8])?;
+        let about_progress = progress::create(hwnd, module, [20, 452, 521, 8])?;
         let about_controls = [
             about_name,
             about_version,
@@ -380,7 +380,7 @@ impl SetupWindow {
             group([20, 54, 521, 258], "频道")?,
             group([20, 312, 521, 147], "其他显示选项")?,
         ];
-        let channel_hint = text([34, 76, 493, 34], CHANNEL_HINT)?;
+        let channel_hint = text([34, 76, 493, 38], CHANNEL_HINT)?;
         let default_display_heading = text([34, 118, 110, 22], "默认开启")?;
         let channel_hotkey_heading = text([149, 118, 128, 22], "切换快捷键")?;
         let channel_status_heading = text([288, 118, 103, 22], "资源状态")?;
@@ -429,7 +429,7 @@ impl SetupWindow {
         let npc_mode = preferences::dropdown(
             hwnd,
             module,
-            [149, 396, 377, 120],
+            [149, 396, 377, 60],
             &[
                 "补全下一句（听不清时按对白目录补）",
                 "只显示有音频依据的句子（可能漏句）",
@@ -518,7 +518,7 @@ impl SetupWindow {
         let resource_dir = settings.resource_root(&directory);
         let resource_label = text(
             [20, 350, 390, 30],
-            &format!("资源安装目录：{}", resource_dir.display()),
+            &format!("资源目录：{}", resource_dir.display()),
         )?;
         let open_resources = button([416, 353, 125, 24], OPEN_RESOURCES, "打开资源目录")?;
         let status = text([20, 383, 521, 56], "")?;
@@ -1058,6 +1058,34 @@ impl SetupWindow {
             .any(|item| item.status.available_bytes().is_some())
     }
 
+    /// 字幕语言包要跳过的识别库按原因分两组：`outdated` 是识别库本身还有
+    /// 新版整库可装；`mismatched` 是识别库已经是最新、字幕包还没跟上这一版。
+    fn subtitle_outdated_mismatched(
+        &self,
+        plan: &[hearclear::subtitle_updates::Survey],
+    ) -> (Vec<&'static str>, Vec<&'static str>) {
+        let mut outdated = Vec::new();
+        let mut mismatched = Vec::new();
+        for item in plan {
+            if !matches!(
+                item.status,
+                hearclear::subtitle_updates::Status::IncompatibleAudio { .. }
+            ) {
+                continue;
+            }
+            let label = resources::subtitle_resource_label(&item.resource_id);
+            let newer_pack = hearclear::subtitle_updates::channel_for_resource(&item.resource_id)
+                .and_then(|channel| Pack::ALL.into_iter().find(|pack| pack.channel() == channel))
+                .is_some_and(|pack| self.pack_update_available(pack));
+            if newer_pack {
+                outdated.push(label);
+            } else {
+                mismatched.push(label);
+            }
+        }
+        (outdated, mismatched)
+    }
+
     /// 这个识别库当前有没有比已装版本更新的整库可下载。
     fn pack_update_available(&self, pack: Pack) -> bool {
         let current = installed_version(&self.resource_dir, pack.channel())
@@ -1092,7 +1120,7 @@ impl SetupWindow {
                 (Some(current), None) => detail = format!("已安装 {current}"),
                 (None, None) => {
                     if self.catalog.is_some() {
-                        detail = "上游暂未提供".into();
+                        detail = "暂无可下载版本".into();
                     }
                 }
             }
@@ -1144,28 +1172,10 @@ impl SetupWindow {
             .iter()
             .filter_map(|item| item.status.available_bytes())
             .collect::<Vec<_>>();
-        // 音频修订不匹配有两种原因：识别库本身太旧（还有新版整库可装），
-        // 或识别库已经是最新、只是上游翻译包还绑在别的音频修订上。分开说，
+        // 音频修订对不上有两种原因：识别库本身太旧（还有新版整库可装），
+        // 或识别库已经是最新、只是字幕包还绑在别的音频修订上。分开说，
         // 免得用户明明装好了最新整库，还被告知「需先更新识别库」。
-        let mut outdated = Vec::new();
-        let mut mismatched = Vec::new();
-        for item in &plan {
-            if !matches!(
-                item.status,
-                hearclear::subtitle_updates::Status::IncompatibleAudio { .. }
-            ) {
-                continue;
-            }
-            let label = resources::subtitle_resource_label(&item.resource_id);
-            let newer_pack = hearclear::subtitle_updates::channel_for_resource(&item.resource_id)
-                .and_then(|channel| Pack::ALL.into_iter().find(|pack| pack.channel() == channel))
-                .is_some_and(|pack| self.pack_update_available(pack));
-            if newer_pack {
-                outdated.push(label);
-            } else {
-                mismatched.push(label);
-            }
-        }
+        let (outdated, mismatched) = self.subtitle_outdated_mismatched(&plan);
         let current = plan
             .iter()
             .filter(|item| {
@@ -1563,10 +1573,22 @@ impl SetupWindow {
                 return;
             };
             if !self.subtitle_available() {
-                set_text(
-                    self.status,
-                    "当前没有可安装的字幕语言包更新（可能已是最新，或需要先更新对应识别库）。",
-                );
+                let (outdated, mismatched) =
+                    self.subtitle_outdated_mismatched(&self.subtitle_plan());
+                let message = if !outdated.is_empty() {
+                    format!(
+                        "字幕语言包需先更新识别库：{}。请勾选对应识别库一起安装，或更新后再勾选字幕语言包。",
+                        outdated.join("、")
+                    )
+                } else if !mismatched.is_empty() {
+                    format!(
+                        "现在没有可安装的字幕语言包：{}字幕暂未适配当前识别库（字幕包还没跟上这个版本），等字幕包更新后再试。",
+                        mismatched.join("、")
+                    )
+                } else {
+                    "字幕语言包已是最新，没有需要安装的内容。".into()
+                };
+                set_text(self.status, &message);
                 return;
             }
             Some(index)
@@ -1612,7 +1634,7 @@ impl SetupWindow {
                 language_label(&self.language)
             );
             if !skipped.is_empty() {
-                line.push_str(&format!("；{}字幕未适配，跳过", skipped.join("、")));
+                line.push_str(&format!("；{}字幕暂未适配，跳过", skipped.join("、")));
             }
             line.push('）');
             plan.push(line);
@@ -1635,6 +1657,11 @@ impl SetupWindow {
         let root = self.resource_dir.clone();
         let cache = self.download_dir.clone();
         let subtitle_locale = self.language.clone();
+        let subtitle_outdated = if subtitle_index.is_some() {
+            self.subtitle_outdated_mismatched(&self.subtitle_plan()).0
+        } else {
+            Vec::new()
+        };
         // 增量包按 mods 目录定位已装的库，和整包用的是同一个根。
         let mods = self.directory.clone();
         let spawn = thread::Builder::new()
@@ -1699,6 +1726,7 @@ impl SetupWindow {
                             &root,
                             &subtitle_locale,
                             &cache,
+                            &subtitle_outdated,
                             &worker_cancel,
                             &status,
                             &progress,

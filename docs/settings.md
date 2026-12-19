@@ -17,7 +17,7 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 频道状态 | 四个频道的默认开关与快捷键、游戏内状态、**NPC 对白模式**、两个全局行为开关 |
 | 字体与同步 | 每个区域的字体、字间距、显示语言、字幕同步、歌词样式 |
 | 配色与字号 | 每个区域的颜色、不透明度、**字号**（含警频播报/警情卡的小字） |
-| 警频与警情 | 警频模式、警频显示条数、警情卡宽度、寿命覆盖文件名 |
+| 警频与警情 | 警频模式、警情与警频外观（常驻文字卡／动态状态卡）、警频显示条数、警情卡宽度 |
 | 位置预览 | 拖动 / 缩放 / 换行宽度，重置 |
 | 资源下载 | 四个完整库 + 增量更新包 + 独立字幕语言包的下载与安装 |
 | 关于 | 版本号、内置语音库版本、功能说明、仓库与许可；「检查新版本」 |
@@ -29,7 +29,7 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 默认显示字幕 | `show_subtitles` | 开/关 | 启动后默认显示字幕 |
 | 显示方式 | `display` | `translation` / `source` / `bilingual` | 全局默认语言（「字体与同步」可按频道覆盖） |
 | 数据库语言 | `language` | `zh-Hans` / `zh-Hant` | 装哪套字幕库（改动需重启游戏） |
-| GameSub 目录 | `resource_dir` | 路径 | 资源与 `hearclear.json` 所在（改动需重启游戏） |
+| 资源目录 | `resource_dir` | 路径 | 资源与 `hearclear.json` 所在（改动需重启游戏） |
 | 使用导入的 HUD 布局 | `use_custom_layout` | 开/关 | 按 `hud-layout.json` 摆放区域 |
 | 布局文件 | `hud_layout_file` | 路径 | 留空则自动查找 `hud-layout.json` |
 | 打开设置 | `settings_hotkey` | 组合键 | 默认 `Ctrl+Shift+U` |
@@ -167,11 +167,11 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 控件 | JSON 键 | 范围 | 作用 |
 |---|---|---|---|
 | 警频模式 | `subtitle_styles.police_display` | `radio-only` / `radio-and-card` / `card-only` | 警频播报与警情卡哪个上屏 |
-| 警情与警频外观 | `subtitle_styles.police_card_style` | `persistent` / `upstream`（默认 `persistent`） | `persistent` 为 HearClear 原版（常驻文字卡＋原版警频）；`upstream` 为上游 Veyra 一整套（动态状态卡＋上游警频字幕条，完整移植 Veyra 2.2.5.9 原版逻辑）；该模式下卡片宽度与寿命覆盖不生效；两种外观共用「位置预览」里的警情卡位置（`blocks.police_status.position` 或 HUD 布局文件） |
+| 警情与警频外观 | `subtitle_styles.police_card_style` | `persistent` / `upstream`（默认 `persistent`，界面上为「常驻文字卡（原版）」／「动态状态卡（新版）」） | `persistent` 为 HearClear 原版（常驻文字卡＋原版警频）；`upstream` 为动态状态卡一整套（动态状态卡＋新版警频字幕条，完整移植 Veyra 2.2.5.9 原版逻辑）；该模式下卡片宽度与寿命覆盖不生效；两种外观共用「位置预览」里的警情卡位置（`blocks.police_status.position` 或 HUD 布局文件） |
 | 显示条数 | `subtitle_styles.police_feed` | `latest` / `recent` | 原版警频：单条（最新通报）或多条累积；`upstream` 外观下该控件灰显不可改（上游警频按算法并发，字幕栈固定最多 3 行） |
 | 多条最多保留 | `subtitle_styles.police_recent_lines` | 1–10（默认 6） | 原版多条模式最多留几行；实际行数还受预览区域高度限制；`upstream` 外观下固定 3 条、不可修改 |
 | 卡片宽度 | `subtitle_styles.police_card_width` | 260–420（默认 320，1080p 基准像素） | 主卡固定宽度，按窗口高度等比缩放（1440p 约 427）；字大了多折几行、卡片变高，不把卡撑宽。拖动过卡片的用户以自己的尺寸为准 |
-| 寿命覆盖 | `subtitle_styles.police_lifecycle` | 文件名（可选，如 `police_lifecycle.json`） | 相对配置目录的可选覆盖文件，逐字段改「多久变历史 / 多久收起」。只能写同目录下的 `.json` 文件名（不能带路径），读不出来或条目非法时逐条跳过并告警，不影响启动 |
+| 寿命覆盖 | `subtitle_styles.police_lifecycle` | 文件名（可选，如 `police_lifecycle.json`） | 相对配置目录的可选覆盖文件，逐字段改「多久变历史 / 多久收起」。只能写同目录下的 `.json` 文件名（不能带路径），读不出来或条目非法时逐条跳过并告警，不影响启动。设置界面不再展示该项，已有配置值保存时原样保留 |
 
 旧配置里的 `subtitle_styles.police_idle_seconds`（旧「翻页时长／停留时长」）**不再影响显示**：
 卡片不自动翻页，也不按它淡出。设置界面不再展示这个字段，程序仍然读写旧配置；

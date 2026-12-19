@@ -5,7 +5,6 @@ use super::{
 use hearclear::{
     hotkey::{Hotkey, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
-    lifecycle_override_name_ok,
     radio::Channel,
     settings_layout, BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceCardStyle,
     PoliceDisplay, PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY,
@@ -116,8 +115,8 @@ impl Preferences {
             module,
             controls: Vec::new(),
         };
-        form.group([20, 54, 521, 116], "字幕显示")?;
-        form.group([20, 185, 521, 168], "资源与布局")?;
+        form.group([20, 54, 521, 142], "字幕显示与语言")?;
+        form.group([20, 208, 521, 146], "资源与布局")?;
         form.group([20, 368, 521, 82], "全局快捷键")?;
         let show_subtitles = form.checkbox(
             [34, 76, 475, 23],
@@ -135,31 +134,31 @@ impl Preferences {
             &["中文优先", "仅显示原文", "中英双语"],
             display_index(settings.display),
         )?;
+        form.label(
+            [34, settings_layout::combo_label_y(136), 113, 22],
+            "数据库语言",
+        )?;
+        let language = form.combo(
+            [163, 136, 362, 100],
+            &["简体中文", "繁體中文"],
+            usize::from(settings.language == "zh-Hant"),
+        )?;
         form.hint(
-            [34, 138, 490, 22],
+            [34, 170, 490, 22],
             "字号请在「配色与字号」页按区域设置（五个区域可以各不相同）。",
         )?;
 
         form.label(
-            [34, settings_layout::combo_label_y(209), 113, 22],
-            "数据库语言",
-        )?;
-        let language = form.combo(
-            [163, 209, 362, 100],
-            &["简体中文", "繁體中文"],
-            usize::from(settings.language == "zh-Hant"),
-        )?;
-        form.label(
-            [34, settings_layout::field_label_y(241), 113, 22],
-            "GameSub 目录",
+            [34, settings_layout::field_label_y(233), 113, 22],
+            "资源目录",
         )?;
         let resource_dir = form.edit(
-            [163, 241, 271, 24],
+            [163, 233, 271, 24],
             &settings.resource_dir.to_string_lossy(),
         )?;
-        form.button([445, 240, 81, 26], BROWSE_RESOURCES, "浏览…")?;
+        form.button([445, 232, 81, 26], BROWSE_RESOURCES, "浏览…")?;
         let use_layout = form.checkbox(
-            [34, 266, 490, 22],
+            [34, 260, 490, 22],
             USE_LAYOUT,
             "使用导入的 HUD 布局",
             settings.use_custom_layout,
@@ -169,10 +168,10 @@ impl Preferences {
             .as_deref()
             .map(|path| path.to_string_lossy())
             .unwrap_or_default();
-        let layout_file = form.edit([34, 289, 400, 24], &layout_text)?;
+        let layout_file = form.edit([34, 283, 400, 24], &layout_text)?;
         set_cue(layout_file, "自动查找 hud-layout.json");
-        form.button([445, 288, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
-        let layout_hint = form.hint([34, 318, 487, 28], "")?;
+        form.button([445, 282, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
+        let layout_hint = form.hint([34, 312, 487, 28], "")?;
 
         form.label(
             [34, settings_layout::field_label_y(388), 122, 22],
@@ -864,12 +863,11 @@ pub(super) struct PolicePage {
     feed: HWND,
     recent_lines: HWND,
     card_width: HWND,
-    lifecycle: HWND,
-    /// 切到上游外观前，原版「显示条数」下拉框的选择。
+    /// 切到动态状态卡前，原版「显示条数」下拉框的选择。
     feed_backup: Cell<usize>,
-    /// 切到上游外观前，原版「多条最多保留」输入框的内容。
+    /// 切到动态状态卡前，原版「多条最多保留」输入框的内容。
     lines_backup: RefCell<String>,
-    /// 当前是否正在显示上游固定三行的只读视图。
+    /// 当前是否正在显示动态状态卡固定三行的只读视图。
     upstream_view: Cell<bool>,
 }
 
@@ -900,10 +898,7 @@ impl PolicePage {
         )?;
         let card_style = form.combo_with_id(
             [163, 124, 362, 100],
-            &[
-                "HearClear 原版（常驻卡＋原版警频）",
-                "上游 Veyra（动态状态卡＋上游警频）",
-            ],
+            &["常驻文字卡（原版）", "动态状态卡（新版）"],
             usize::from(styles.police_card_style == PoliceCardStyle::Upstream),
             POLICE_CARD_STYLE_COMBO,
         )?;
@@ -932,10 +927,10 @@ impl PolicePage {
         )?;
         form.hint(
             [34, 289, 493, 22],
-            "原版支持下 1–10 条；上游 Veyra 固定 3 行（默认 3 条），不可修改。",
+            "原版警频可选 1–10 条；动态状态卡固定 3 行，不可修改。",
         )?;
 
-        form.group([20, 337, 521, 126], "警情卡")?;
+        form.group([20, 337, 521, 92], "警情卡")?;
         form.label(
             [34, settings_layout::field_label_y(369), 122, 22],
             "卡片宽度",
@@ -945,18 +940,11 @@ impl PolicePage {
             [244, settings_layout::field_label_y(369), 250, 22],
             "像素（260–420）",
         )?;
-        form.label(
-            [34, settings_layout::field_label_y(405), 122, 22],
-            "寿命覆盖",
-        )?;
-        let lifecycle = form.edit(
-            [163, 405, 240, 24],
-            styles.police_lifecycle().unwrap_or_default(),
-        )?;
+        // 说明只占一行，底边 425 留在「警情卡」分组内；底部状态行在 456，
+        // 不再和它重叠。寿命覆盖只保留在配置里，界面不再展示难懂的 .json 文件名输入。
         form.hint(
-            [34, 431, 493, 32],
-            "整套切换：动态状态卡同时启用上游警情卡与上游警频（固定三行）。\r\n\
-卡片宽度与寿命覆盖只作用于常驻文字卡；寿命覆盖填同目录 .json 文件名。",
+            [34, 403, 493, 22],
+            "整套切换：动态状态卡同时启用新版警情卡与警频（固定三行）；卡片宽度只作用于常驻文字卡。",
         )?;
         let page = Self {
             controls: form.controls,
@@ -965,7 +953,6 @@ impl PolicePage {
             feed,
             recent_lines,
             card_width,
-            lifecycle,
             feed_backup: Cell::new(usize::from(styles.police_feed == PoliceFeedMode::Recent)),
             lines_backup: RefCell::new(styles.recent_police_lines().to_string()),
             upstream_view: Cell::new(false),
@@ -974,8 +961,8 @@ impl PolicePage {
         Ok(page)
     }
 
-    /// 上游 Veyra 外观的警频固定三行、不可修改；「显示条数」「多条最多保留」
-    /// 只作用于原版警频。切到上游时灰显控件并显示固定值 3，切回原版恢复原值。
+    /// 动态状态卡外观的警频固定三行、不可修改；「显示条数」「多条最多保留」
+    /// 只作用于常驻文字卡。切到动态状态卡时灰显控件并显示固定值 3，切回恢复原值。
     pub fn sync_style(&self) {
         let style = if current(self.card_style) == 1 {
             PoliceCardStyle::Upstream
@@ -1028,7 +1015,7 @@ impl PolicePage {
                 Ok::<_, &str>((value != default).then_some(value))
             };
         let upstream = current(self.card_style) == 1;
-        // 上游 Veyra 外观不使用原版「多条最多保留」：控件已停用，保存时
+        // 动态状态卡不使用原版「多条最多保留」：控件已停用，保存时
         // 原样保留旧值，也不因停用控件里的残留文本挡住保存。
         let recent_lines = if upstream {
             styles.police_recent_lines
@@ -1053,25 +1040,11 @@ impl PolicePage {
                     .ok_or("警情卡宽度请输入 260 到 420 之间的像素数。")?
             }
         };
-        let lifecycle = {
-            let text = entered(self.lifecycle);
-            let text = text.trim();
-            if text.is_empty() {
-                None
-            } else {
-                if !lifecycle_override_name_ok(text) {
-                    return Err(
-                        "寿命覆盖文件请填写同目录下的 .json 文件名（例如 police_lifecycle.json）。"
-                            .into(),
-                    );
-                }
-                Some(text.to_owned())
-            }
-        };
         styles.police_recent_lines = recent_lines;
         styles.police_card_width = (card_width != DEFAULT_POLICE_CARD_WIDTH).then_some(card_width);
-        styles.police_lifecycle = lifecycle;
-        // 上游视图里下拉框显示的是固定值，不代表用户选择，保存时保留原值。
+        // `police_lifecycle` 只保留在配置里（`police_lifecycle.json` 仍生效），
+        // 界面上不再提供输入框，保存时原样保留旧值。
+        // 动态状态卡视图里下拉框显示的是固定值，不代表用户选择，保存时保留原值。
         if !upstream {
             styles.police_feed = if current(self.feed) == 1 {
                 PoliceFeedMode::Recent
@@ -1108,10 +1081,6 @@ impl PolicePage {
         }
         set_text(self.recent_lines, &styles.recent_police_lines().to_string());
         set_text(self.card_width, &styles.police_card_width().to_string());
-        set_text(
-            self.lifecycle,
-            styles.police_lifecycle().unwrap_or_default(),
-        );
         self.sync_style();
     }
 }
@@ -1137,7 +1106,10 @@ pub(super) struct AppearancePage {
     heading: HWND,
     /// 「放不下时自动缩字」——作用于全部五个区域。
     fit: HWND,
-    /// 当前是否上游 Veyra 外观；上游外观的默认色与默认字号按上游取值。
+    /// 打开页面时复选框的初始状态；保存时只有它真的被改动过才写回全部区域，
+    /// 免得五个区域原本不一致时被一次保存悄悄统一。
+    fit_initial: Cell<bool>,
+    /// 当前是否动态状态卡外观；该外观的默认色与默认字号按新版取值。
     upstream: Cell<bool>,
 }
 
@@ -1167,15 +1139,16 @@ impl AppearancePage {
         const SWATCH: [i32; 2] = [24, 24];
         // 表头只在页顶出现一次，两节共用：省掉重复两遍的「颜色 / 不透明度 / 字号」。
         form.label([34, 54, 68, 20], "区域")?;
-        form.label([106, 54, 192, 20], "段名／标题／标签")?;
+        form.label([106, 54, 184, 20], "段名／标题／标签")?;
         form.label([298, 54, 184, 20], "正文")?;
+        // 每个小表头以它负责的输入框/色块为中心对齐（色块归在「颜色」下面）。
         for (x, title) in [
-            (126, "颜色"),
-            (196, "不透明度"),
-            (252, "字号"),
-            (318, "颜色"),
-            (388, "不透明度"),
-            (444, "字号"),
+            (122, "颜色"),
+            (192, "不透明度"),
+            (240, "字号"),
+            (314, "颜色"),
+            (384, "不透明度"),
+            (432, "字号"),
         ] {
             form.label([x, 72, 56, 18], title)?;
         }
@@ -1268,9 +1241,9 @@ impl AppearancePage {
         // 说明放在最下面，三行，整行宽；比底部状态行高 12 px。
         form.hint(
             [34, 392, 493, 52],
-            "「段名」＝标题／标签与图标；「正文」＝字幕／数值／描述。点色块或输入 #RRGGBB；字号 1080p。\r\n\
-上游默认：警情卡 标题20 段名17 正文18 小字15；警频 24/24/19。标题空＝正文×20/18（原版×8/7）。\r\n\
-小字在警情管标签与徽标、警频管原文行；灰字＝默认值，清空＝跟默认走。",
+            "「段名」＝标题／标签与图标；「正文」＝字幕／数值／描述。点色块或输入 #RRGGBB；字号按 1080p。\r\n\
+默认字号：警情卡 标题 20、段名 17、正文 18、小字 15；警频 24/24/19。标题留空＝按正文自动。\r\n\
+小字用于警情标签与徽标、警频原文行；灰字＝默认值，清空＝跟默认走。",
         )?;
 
         let mut page = Self {
@@ -1280,6 +1253,7 @@ impl AppearancePage {
             secondary,
             heading,
             fit,
+            fit_initial: Cell::new(false),
             upstream: Cell::new(false),
         };
         let layout = settings
@@ -1340,14 +1314,13 @@ impl AppearancePage {
                 set_cue(self.heading, &panel.heading_size.to_string());
             }
         }
-        // 任一区域开着就显示为勾选：五个区域不一致时，显示未勾选会让下一次
-        // 保存把它们全部关掉。
-        set_checked(
-            self.fit,
-            Module::ALL
-                .iter()
-                .any(|area| settings.subtitle_styles.blocks.get(*area).fit_text()),
-        );
+        // 任一区域开着就显示为勾选；记下这个初始状态，保存时没动过它就不写回，
+        // 五个区域原本不一致时不会被一次保存悄悄统一。
+        let fit = Module::ALL
+            .iter()
+            .any(|area| settings.subtitle_styles.blocks.get(*area).fit_text());
+        self.fit_initial.set(fit);
+        set_checked(self.fit, fit);
         self.repaint();
     }
 
@@ -1524,18 +1497,20 @@ impl AppearancePage {
                     MAX_FONT_SIZE,
                 )?;
             }
-            // 五个区域共用这一个开关。只写在界面上真的改过的区域上，免得
-            // 各区域原本不一致时被一次保存统统改成同一个值。
-            let fit = checked(self.fit);
-            if style.fit_text() != fit {
-                style.fit_text = Some(fit);
-            }
             // 歌词字号原本优先取旧的 `lyrics_size`。只有这一页真的改了歌词的
             // 正文字号（填新值或清空回默认）才清掉旧字段，否则「恢复默认」对
             // 它不起作用；只是切到这一页或保存其它区域的改动时原样保留，
             // 不会把老配置里正在生效的歌词字号悄悄换掉。
             if area == Module::Lyrics && style.text_size != previous_text_size {
                 legacy_lyrics = None;
+            }
+        }
+        // 五个区域共用这一个开关。只有复选框相对打开页面时的初始状态真的变了，
+        // 才把新值写到全部区域；没动过就保留每个区域各自原来的值。
+        let fit = checked(self.fit);
+        if fit != self.fit_initial.get() {
+            for area in Module::ALL {
+                blocks.get_mut(area).fit_text = Some(fit);
             }
         }
         styles.blocks = blocks;
@@ -2057,12 +2032,12 @@ mod tests {
             let mut police_styles = styles.values()?;
             // 旧配置里的翻页时长已经不在界面上：保存时原样带回去，不能被清掉。
             police_styles.police_idle_seconds = Some(35);
+            // 寿命覆盖只保留在配置里（没有输入框）：保存时旧值必须原样保留。
+            police_styles.police_lifecycle = Some("police_lifecycle.json".into());
             assert_eq!(entered(police.recent_lines), "6");
             assert_eq!(entered(police.card_width), "320");
-            assert_eq!(entered(police.lifecycle), "");
             set_text(police.recent_lines, "9");
             set_text(police.card_width, "380");
-            set_text(police.lifecycle, "police_lifecycle.json");
             police.apply(&mut police_styles)?;
             assert_eq!(police_styles.recent_police_lines(), 9);
             assert_eq!(police_styles.police_card_width(), 380);
@@ -2105,9 +2080,6 @@ mod tests {
             set_text(police.card_width, "500");
             assert!(police.apply(&mut police_styles).is_err());
             set_text(police.card_width, "320");
-            set_text(police.lifecycle, "../secrets.json");
-            assert!(police.apply(&mut police_styles).is_err());
-            set_text(police.lifecycle, "");
             assert!(styles
                 .spacing
                 .into_iter()
@@ -2198,6 +2170,28 @@ mod tests {
             assert!(entered(appearance.rows[0][2]).is_empty());
             assert!(entered(appearance.rows[1][5]).is_empty());
             assert!(entered(appearance.rows[3][5]).is_empty());
+            // 「放不下时自动缩字」五区域原本不一致时：没动复选框就保存，
+            // 不能把各区域的值悄悄统一；真的切换了复选框才写到全部区域。
+            let mut mixed = initial.clone();
+            mixed.subtitle_styles.blocks.dialogue.fit_text = Some(true);
+            for area in [
+                Module::Lyrics,
+                Module::Npc,
+                Module::PoliceRadio,
+                Module::PoliceStatus,
+            ] {
+                mixed.subtitle_styles.blocks.get_mut(area).fit_text = Some(false);
+            }
+            let mixed_page = AppearancePage::create(parent, module, &mixed, &directory)?;
+            assert!(unsafe { SendMessageW(mixed_page.fit, BM_GETCHECK, 0, 0) } == 1);
+            let mut kept_fit = mixed.subtitle_styles.clone();
+            mixed_page.apply(&mut kept_fit)?;
+            assert_eq!(kept_fit.blocks, mixed.subtitle_styles.blocks);
+            set_checked(mixed_page.fit, false);
+            mixed_page.apply(&mut kept_fit)?;
+            assert!(Module::ALL
+                .iter()
+                .all(|area| !kept_fit.blocks.get(*area).fit_text()));
             set_checked(form.show_subtitles, false);
             set_checked(form.use_layout, false);
             unsafe {
