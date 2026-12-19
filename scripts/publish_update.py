@@ -43,11 +43,29 @@ def call(method, url, token, payload=None, raw=None, content_type="application/j
         return error.code, {"error": error.read().decode(errors="replace")}
 
 
+def render_public_readme(text: str) -> str:
+    """把仓库 README 改成公开镜像版：保留镜像说明，相对链接指向安装包内文件。"""
+    text = text.replace("[docs/settings.md](docs/settings.md)", "`docs/settings.md`")
+    text = text.replace("[THIRD_PARTY.md](THIRD_PARTY.md)", "安装包内附带的 THIRD_PARTY.md")
+    text = text.replace("[GPL-3.0](LICENSE)", "GPL-3.0 许可（全文见安装包内附带的 LICENSE）")
+    banner = (
+        "> 这里是 HearClear 的公开下载与更新页：安装包见 "
+        "[Releases](https://github.com/mpegavi/hearclear-mods/releases/latest)，"
+        "程序内的自动更新也从这里获取新版本。"
+    )
+    parts = text.split("\n\n", 3)
+    if len(parts) == 4 and banner not in text:
+        text = "\n\n".join(parts[:3] + [banner, parts[3]])
+    return text
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tag", required=True, help="例如 v2.2.20")
     parser.add_argument("--zip", required=True)
     parser.add_argument("--notes-url", default=None)
+    parser.add_argument("--notes-file", default=None, help="发布说明 Markdown；写入公开仓库的 release 正文")
+    parser.add_argument("--readme", default=None, help="本地 README.md；同步到公开仓库 README.md")
     parser.add_argument("--name", default=None, help="资产名，默认 HearClear-<tag>-windows-x64.zip")
     parser.add_argument("--repo", default="mpegavi/hearclear-mods")
     parser.add_argument("--dry-run", action="store_true")
@@ -62,9 +80,15 @@ def main() -> int:
     data = open(args.zip, "rb").read()
     digest = hashlib.sha256(data).hexdigest()
     print(f"{args.zip}: {len(data)} 字节 sha256 {digest[:16]}…")
+    notes = open(args.notes_file, encoding="utf-8").read().strip() + "\n" if args.notes_file else None
+    readme = render_public_readme(open(args.readme, encoding="utf-8").read()) if args.readme else None
 
     if args.dry_run:
         print(f"[dry-run] 会发布 {args.repo} {args.tag}，并写 version.json {version}")
+        if notes is not None:
+            print(f"[dry-run] 会写入 release 正文（{len(notes)} 字符）")
+        if readme is not None:
+            print(f"[dry-run] 会同步 README.md（{len(readme)} 字符）")
         return 0
 
     status, release = call("GET", f"{API}/repos/{args.repo}/releases/tags/{args.tag}", token)
@@ -76,13 +100,43 @@ def main() -> int:
             {
                 "tag_name": args.tag,
                 "name": f"HearClear {args.tag} 安装包",
-                "body": f"HearClear {args.tag} 的 Windows x64 安装包（公开镜像，供自动更新使用）。",
+                "body": notes or f"HearClear {args.tag} 的 Windows x64 安装包（公开镜像，供自动更新使用）。",
             },
         )
     if status not in (200, 201):
         print(f"创建 release 失败：{status} {release}")
         return 1
     release_id = release["id"]
+    if notes is not None and release.get("body") != notes:
+        status, updated = call(
+            "PATCH",
+            f"{API}/repos/{args.repo}/releases/{release_id}",
+            token,
+            {"body": notes},
+        )
+        if status != 200:
+            print(f"更新 release 正文失败：{status} {updated}")
+            return 1
+        print(f"release {args.tag} 正文已更新")
+    if readme is not None:
+        message = f"Sync README with {args.tag}"
+        status, current = call("GET", f"{API}/repos/{args.repo}/contents/README.md", token)
+        payload = {
+            "message": message,
+            "content": base64.b64encode(readme.encode()).decode(),
+        }
+        if status == 200:
+            if base64.b64decode(current["content"]).decode() == readme:
+                print("README.md 已是最新")
+                readme = None
+            else:
+                payload["sha"] = current["sha"]
+        if readme is not None:
+            status, result = call("PUT", f"{API}/repos/{args.repo}/contents/README.md", token, payload)
+            if status not in (200, 201):
+                print(f"更新 README.md 失败：{status} {result}")
+                return 1
+            print(f"README.md 已同步到 {args.tag}")
     names = {asset["name"] for asset in release.get("assets", [])}
     name = args.name or f"HearClear-{args.tag}-windows-x64.zip"
     if name not in names:

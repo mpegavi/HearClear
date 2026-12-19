@@ -117,4 +117,6 @@ jobs:
           python3 scripts/publish_update.py \
             --tag "$RELEASE_TAG" \
             --zip "HearClear-$RELEASE_TAG-windows-x64.zip" \
-            --notes-url "https://github.com/mpegavi/hearclear-mods/releases/tag/$RELEASE_TAG"
+            --notes-url "https://github.com/mpegavi/hearclear-mods/releases/tag/$RELEASE_TAG" \
+            --notes-file "docs/releases/$RELEASE_TAG.md" \
+            --readme README.md
