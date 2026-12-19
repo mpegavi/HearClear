@@ -657,6 +657,40 @@ impl Surface {
             }
             source[y as usize * canvas_width + x as usize][0]
         };
+        if plain {
+            // 纯色字形（有底板的状态卡/字幕条）：不需要逐像素采样邻域做描边，
+            // 直接把遮罩覆盖率乘上颜色叠加，省掉每像素十几次采样。
+            for y in top..bottom {
+                let cut = progress.map_or(right, |progress| {
+                    let line = ((y - bounds[1]) / line_height).clamp(0, lines - 1);
+                    let amount = (i32::from(progress) * lines - line * 100).clamp(0, 100);
+                    bounds[0] + (bounds[2] - bounds[0]) * amount / 100
+                });
+                for x in left..right {
+                    let fill = sample(x, y);
+                    if fill == 0 {
+                        continue;
+                    }
+                    let opacity = if x < cut {
+                        opacity
+                    } else {
+                        premultiply(opacity, 174)
+                    };
+                    let alpha = premultiply(fill, opacity);
+                    let off = y as usize * canvas_width + x as usize;
+                    blend(
+                        &mut pixels[off],
+                        [
+                            premultiply(b, alpha),
+                            premultiply(g, alpha),
+                            premultiply(r, alpha),
+                            alpha,
+                        ],
+                    );
+                }
+            }
+            return;
+        }
         for y in top..bottom {
             let cut = progress.map_or(right, |progress| {
                 let line = ((y - bounds[1]) / line_height).clamp(0, lines - 1);

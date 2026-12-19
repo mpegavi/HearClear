@@ -190,11 +190,11 @@ impl Tween {
         ((now - self.start) / self.duration).clamp(0.0, 1.0) as f32
     }
 
-    fn smooth(&self, now: f64) -> f32 {
+    fn linear(&self, now: f64) -> f32 {
         if self.duration <= 0.0 {
             return self.to;
         }
-        self.from + (self.to - self.from) * ui_motion::smoothstep(self.progress(now))
+        self.from + (self.to - self.from) * self.progress(now)
     }
 
     fn out_cubic(&self, now: f64) -> f32 {
@@ -294,7 +294,8 @@ impl Presence {
 
     fn step(&mut self, now: f64) {
         if let Some(motion) = self.motion {
-            self.progress = motion.smooth(now).clamp(0.0, 1.0);
+            // 上游 SidePresence 是 Linear 进度，展开缓动在 reveal_width/height。
+            self.progress = motion.linear(now).clamp(0.0, 1.0);
             if motion.done(now) {
                 self.motion = None;
                 if motion.to >= 1.0 {
@@ -378,7 +379,7 @@ impl ChannelTone {
             return;
         }
         let t = ((now - self.start) / 0.14).clamp(0.0, 1.0) as f32;
-        self.value = self.from.mix(self.to, ui_motion::smoothstep(t));
+        self.value = self.from.mix(self.to, t);
         if t >= 1.0 {
             self.value = self.to;
             self.animating = false;
@@ -512,8 +513,7 @@ impl Ticker {
                     fade = ui_motion::smoothstep((t / 0.25) as f32);
                 }
             } else if t < 1.2 + self.scroll_duration {
-                self.offset = (ui_motion::smoothstep(((t - 1.2) / self.scroll_duration) as f32)
-                    * self.overflow)
+                self.offset = (((t - 1.2) / self.scroll_duration) as f32 * self.overflow)
                     .clamp(0.0, self.overflow);
             } else {
                 self.offset = self.overflow;
@@ -1051,7 +1051,7 @@ impl Plate {
             return;
         }
         if let Some(tween) = self.body_out {
-            self.body_level = tween.smooth(now);
+            self.body_level = tween.linear(now);
             if tween.done(now) {
                 self.body_out = None;
                 self.commit_pending(now, reduced, limits, metrics);
@@ -1070,7 +1070,7 @@ impl Plate {
             }
         }
         if let Some(tween) = self.badge_out {
-            self.badge_level = tween.smooth(now);
+            self.badge_level = tween.linear(now);
             if tween.done(now) {
                 self.badge_out = None;
             }
@@ -1099,14 +1099,14 @@ impl Plate {
             }
         }
         if let Some(tween) = self.width_morph {
-            self.frame_width = tween.smooth(now);
+            self.frame_width = tween.out_cubic(now);
             if tween.done(now) {
                 self.frame_width = tween.to;
                 self.width_morph = None;
             }
         }
         if let Some(tween) = self.height_morph {
-            self.frame_height = tween.smooth(now);
+            self.frame_height = tween.out_cubic(now);
             if tween.done(now) {
                 self.frame_height = tween.to;
                 self.height_morph = None;
@@ -1128,7 +1128,7 @@ impl Plate {
 
     fn row_gap(&self) -> f32 {
         if self.presence.shown {
-            ROW_GAP * ui_motion::smoothstep((self.presence.progress / 0.36).min(1.0))
+            ROW_GAP * (self.presence.progress / 0.36).min(1.0)
         } else {
             0.0
         }
@@ -1300,8 +1300,7 @@ impl CaptionEngine {
                 }
                 if let Some(start) = slot.dim_start {
                     let progress = ((now - start) / 0.16).clamp(0.0, 1.0) as f32;
-                    slot.dim_opacity = slot.dim_from
-                        + (slot.dim_to - slot.dim_from) * ui_motion::smoothstep(progress);
+                    slot.dim_opacity = slot.dim_from + (slot.dim_to - slot.dim_from) * progress;
                     if progress >= 1.0 {
                         slot.dim_opacity = slot.dim_to;
                         slot.dim_start = None;
@@ -1419,7 +1418,7 @@ impl CaptionEngine {
                     );
                     let tone =
                         metrics.ink(InkKind::Prefix, slot.tone.value.with_alpha(badge_level));
-                    shadowed_text(
+                    plain_caption_text(
                         &mut elements,
                         TextRun {
                             rect: label_rect,
@@ -1462,7 +1461,7 @@ impl CaptionEngine {
                         metrics,
                     );
                     let rect = Rect::new(body_x, row_top, body_width, primary_line_h);
-                    shadowed_text(
+                    plain_caption_text(
                         &mut elements,
                         TextRun {
                             rect,
@@ -1500,7 +1499,7 @@ impl CaptionEngine {
                         metrics,
                     );
                     let rect = Rect::new(body_x, source_top, body_width, source_line_h);
-                    shadowed_text(
+                    plain_caption_text(
                         &mut elements,
                         TextRun {
                             rect,
@@ -1612,26 +1611,10 @@ impl CaptionEngine {
     }
 }
 
-fn shadowed_text(elements: &mut Vec<Element>, run: TextRun) {
-    let base_alpha = run.color.a;
-    if base_alpha <= 0.0 {
+/// 字幕条文字直接铺在深色底板上，与上游 `HudText` 一致：不描边、不加阴影。
+fn plain_caption_text(elements: &mut Vec<Element>, run: TextRun) {
+    if run.color.a <= 0.0 {
         return;
-    }
-    const TAPS: usize = 8;
-    for index in 0..TAPS {
-        let angle = index as f32 * std::f32::consts::PI / 4.0;
-        for (radius, angle_offset, tap_alpha) in [
-            (1.5_f32, 0.0_f32, 0.27_f32),
-            (3.0, std::f32::consts::PI / 8.0, 0.08),
-        ] {
-            let angle = angle + angle_offset;
-            let dx = radius * angle.cos();
-            let dy = radius * angle.sin();
-            let mut shadow = run.clone();
-            shadow.rect = Rect::new(run.rect.x + dx, run.rect.y + dy, run.rect.w, run.rect.h);
-            shadow.color = Color::rgba(0.0, 0.0, 0.0, base_alpha * tap_alpha);
-            elements.push(Element::Text(shadow));
-        }
     }
     elements.push(Element::Text(run));
 }
@@ -2005,7 +1988,7 @@ mod tests {
         }
     }
 
-    /// 只取正文/标签文本，跳过 16 个黑色阴影副本。
+    /// 只取正文/标签文本（黑色阴影副本已移除）。
     fn texts(frame: &CaptionFrame) -> Vec<&str> {
         frame
             .elements
@@ -2712,7 +2695,7 @@ mod tests {
     }
 
     #[test]
-    fn caption_text_carries_sixteen_soft_shadow_taps_and_a_capped_plate_width() {
+    fn caption_text_is_plain_on_its_plate_and_capped_at_max_width() {
         let mut engine = CaptionEngine::default();
         let items = [item("a", "各单位注意，最后位置在旧码头。", "dispatcher")];
         engine.update(0.0, &items, false, 1920.0, false, &FakeMetrics);
@@ -2725,8 +2708,8 @@ mod tests {
                 if run.color.r == 0.0 && run.color.g == 0.0 && run.color.b == 0.0)
             })
             .count();
-        // 两段文字（角色标签与正文）各 8 个角度 × 2 个半径 = 16 层阴影。
-        assert_eq!(black, 32);
+        // 上游字幕条文字没有描边/阴影层，角色标签与正文各只画一段。
+        assert_eq!(black, 0);
         assert_eq!(texts(&frame).len(), 2);
 
         let long = "这是一个非常非常长的警频句子，用来测试字幕底板宽度会被上限截断而不是无限延伸直到超出屏幕之外。";

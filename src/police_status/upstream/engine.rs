@@ -52,8 +52,10 @@ impl Tween {
         if self.duration <= 0.0 {
             return self.to;
         }
+        // 上游 SidePresence / supportTransition 都是 Linear 进度，展开的缓动
+        // 由 reveal_width / reveal_height 单独完成；这里不能叠加二次缓动。
         let t = ((now - self.start) / self.duration).clamp(0.0, 1.0) as f32;
-        self.from + (self.to - self.from) * crate::ui_motion::smoothstep(t)
+        self.from + (self.to - self.from) * t
     }
 
     fn done(&self, now: f64) -> bool {

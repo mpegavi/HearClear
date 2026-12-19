@@ -365,9 +365,7 @@ fn draw_ticker(
                         fade = crate::ui_motion::smoothstep((t / 0.25) as f32);
                     }
                 } else if t < 1.2 + scroll_duration {
-                    offset = (crate::ui_motion::smoothstep(((t - 1.2) / scroll_duration) as f32)
-                        * overflow)
-                        .clamp(0.0, overflow);
+                    offset = (((t - 1.2) / scroll_duration) as f32 * overflow).clamp(0.0, overflow);
                 } else {
                     offset = overflow;
                     fade = crate::ui_motion::smoothstep(((total - t) / 0.25) as f32);
