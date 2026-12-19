@@ -119,11 +119,57 @@ struct WidthEntry {
     width: i32,
 }
 
-pub struct Surface {
+/// 上一段画进遮罩位图的文字。警频字幕条每个字带 16 层阴影（8 个角度 × 2 个
+/// 半径），它们只有位置和颜色不同、字形完全一样；记住上一次的字形遮罩后，
+/// 后面 16 次只需要按整数偏移读取覆盖度重新上色，不必重复排字和栅格化。
+struct TextMaskCache {
+    text: Vec<u16>,
+    size: i32,
+    bold: bool,
+    face: FontFace,
+    flags: u32,
     width: i32,
     height: i32,
+    /// 渲染时的原始左上角（含对齐前传入的 bounds 原点）。
+    anchor: [i32; 2],
+    /// 实际画进遮罩且未被裁剪的区域。
+    dirty: [i32; 4],
+}
+
+impl TextMaskCache {
+    fn matches(
+        &self,
+        text: &[u16],
+        bounds: [i32; 4],
+        size: i32,
+        bold: bool,
+        face: FontFace,
+        flags: u32,
+    ) -> bool {
+        self.size == size
+            && self.bold == bold
+            && self.face == face
+            && self.flags == flags
+            && self.width == bounds[2] - bounds[0]
+            && self.height == bounds[3] - bounds[1]
+            && self.text.as_slice() == text
+    }
+}
+
+pub struct Surface {
+    /// 位图的实际容量（只增不减）。
+    width: i32,
+    height: i32,
+    /// 本帧真正使用（并提交给窗口）的区域。
+    ///
+    /// 状态卡的宽度／高度是阻尼动画出来的，每帧差一两个像素。若按帧重建
+    /// 位图，就要每帧新建两个设备上下文并重新分配显存——动画期间这一下足以
+    /// 让整帧超时。改成「位图只增不减、每帧只用左上角一块」之后，尺寸动画
+    /// 只改提交区域，不再碰显存。
+    view: [i32; 2],
     canvas: Bitmap,
     mask: Bitmap,
+    last_mask: Option<TextMaskCache>,
     fonts: HashMap<(i32, bool, bool, String), HFONT>,
     /// 文本宽度记忆化：上游引擎每帧会反复量同一段文字（含逐字符省略），
     /// 避免每次都重新编码 UTF-16 并走 DirectWrite / GDI 测量。
@@ -149,8 +195,10 @@ impl Surface {
         Ok(Self {
             width,
             height,
+            view: [width, height],
             canvas,
             mask,
+            last_mask: None,
             fonts: HashMap::new(),
             widths: HashMap::new(),
             font_family: AUTO_FONT_FAMILY.into(),
@@ -164,37 +212,58 @@ impl Surface {
     }
 
     pub fn size(&self) -> [i32; 2] {
+        self.view
+    }
+
+    /// 位图容量（只增不减的那一块）。
+    pub fn capacity(&self) -> [i32; 2] {
         [self.width, self.height]
     }
 
     /// 调整画布尺寸并保留字体缓存与字体设置。
     ///
     /// 动画期间窗口尺寸逐帧变化时，重建整块 Surface 会丢掉缓存并重新创建两个
-    /// 设备上下文；这里只换两张位图，失败时旧画布保持原样。
+    /// 设备上下文；这里只在需要更大空间时才换位图（容量只增不减），尺寸变小
+    /// 时只改本帧提交的区域，失败时旧画布保持原样。
     pub fn resize(&mut self, width: i32, height: i32) -> Result<()> {
-        if width == self.width && height == self.height {
+        if width <= 0 || height <= 0 {
+            return Err(std::io::Error::other("画布尺寸必须为正").into());
+        }
+        if width == self.view[0] && height == self.view[1] {
             return Ok(());
         }
-        let canvas = Bitmap::new(width, height)?;
-        let mask = Bitmap::new(width, height)?;
-        unsafe {
-            SetBkMode(mask.dc, TRANSPARENT as i32);
-            SetTextColor(mask.dc, 0x00ffffff);
-            if self.letter_spacing != 0 {
-                SetTextCharacterExtra(mask.dc, self.letter_spacing);
+        if width > self.width || height > self.height {
+            let canvas_width = width.max(self.width);
+            let canvas_height = height.max(self.height);
+            let canvas = Bitmap::new(canvas_width, canvas_height)?;
+            let mask = Bitmap::new(canvas_width, canvas_height)?;
+            unsafe {
+                SetBkMode(mask.dc, TRANSPARENT as i32);
+                SetTextColor(mask.dc, 0x00ffffff);
+                if self.letter_spacing != 0 {
+                    SetTextCharacterExtra(mask.dc, self.letter_spacing);
+                }
             }
+            self.canvas = canvas;
+            self.mask = mask;
+            self.last_mask = None;
+            self.width = canvas_width;
+            self.height = canvas_height;
+            self.clip_rect = None;
+            self.text_clip = None;
         }
-        self.canvas = canvas;
-        self.mask = mask;
-        self.width = width;
-        self.height = height;
-        self.clip_rect = None;
-        self.text_clip = None;
+        self.view = [width, height];
         Ok(())
     }
 
     pub fn clear(&mut self) {
-        self.canvas.pixels_mut().fill([0; 4]);
+        let (width, height) = (self.view[0] as usize, self.view[1] as usize);
+        let stride = self.width as usize;
+        let pixels = self.canvas.pixels_mut();
+        for row in 0..height.min(self.height as usize) {
+            let start = row * stride;
+            pixels[start..start + width.min(stride)].fill([0; 4]);
+        }
     }
 
     /// 设置本帧的像素/文字裁剪矩形（上游状态卡的分层裁切用）；`None` 清除。
@@ -204,14 +273,14 @@ impl Surface {
 
     /// 直接编辑画布像素（预乘 BGRA），已排除画布外部；裁剪由调用方给出。
     pub fn with_pixels(&mut self, render: impl FnOnce(&mut [[u8; 4]], usize, usize, [i32; 4])) {
-        let clip = self.clip_rect.unwrap_or([0, 0, self.width, self.height]);
+        let clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
         let pixels = self.canvas.pixels_mut();
         render(pixels, self.width as usize, self.height as usize, clip);
     }
 
     /// 以直通色 + 覆盖率把单个像素叠加到预乘画布上。
     pub fn blend_straight(&mut self, x: i32, y: i32, [b, g, r]: [u8; 3], alpha: u8) {
-        let clip = self.clip_rect.unwrap_or([0, 0, self.width, self.height]);
+        let clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
         if alpha == 0
             || x < clip[0].max(0)
             || y < clip[1].max(0)
@@ -240,7 +309,7 @@ impl Surface {
         bounds: [i32; 4],
         mut visit: impl FnMut(i32, i32) -> Option<([u8; 3], u8)>,
     ) {
-        let clip = self.clip_rect.unwrap_or([0, 0, self.width, self.height]);
+        let clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
         let left = bounds[0].max(clip[0]).max(0);
         let top = bounds[1].max(clip[1]).max(0);
         let right = bounds[2].min(clip[2]).min(self.width);
@@ -299,16 +368,24 @@ impl Surface {
         if self.font_family != family {
             self.clear_fonts();
             self.font_family = family.into();
+            self.last_mask = None;
         }
     }
 
     /// 上游状态卡的字体：所有文字统一用中文字体，仅对普通 HUD 文案做中英分排。
     pub fn set_latin_split(&mut self, enabled: bool) {
-        self.latin_split = enabled;
+        if self.latin_split != enabled {
+            self.latin_split = enabled;
+            // 字形选择变了，上一段文字缓存下来的遮罩不再适用。
+            self.last_mask = None;
+        }
     }
 
     pub fn set_letter_spacing(&mut self, spacing: i32) {
-        self.letter_spacing = spacing;
+        if self.letter_spacing != spacing {
+            self.letter_spacing = spacing;
+            self.last_mask = None;
+        }
         unsafe { SetTextCharacterExtra(self.mask.dc, spacing) };
     }
 
@@ -318,8 +395,10 @@ impl Surface {
 
     pub fn with_original<T>(&mut self, render: impl FnOnce(&mut Self) -> T) -> T {
         let previous = std::mem::replace(&mut self.italic, true);
+        self.last_mask = None;
         let result = render(self);
         self.italic = previous;
+        self.last_mask = None;
         result
     }
 
@@ -716,7 +795,7 @@ impl Surface {
         let radius = outline.ceil() as i32;
         let left = (bounds[0] - radius).max(0);
         let [clip_top, clip_bottom] = self.text_clip.unwrap_or([0, self.height]);
-        let rect_clip = self.clip_rect.unwrap_or([0, 0, self.width, self.height]);
+        let rect_clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
         let left = left.max(rect_clip[0]);
         let top = (bounds[1] - radius).max(0).max(clip_top).max(rect_clip[1]);
         let right = (bounds[2] + radius).min(self.width).min(rect_clip[2]);
@@ -727,22 +806,78 @@ impl Surface {
         if left >= right || top >= bottom {
             return;
         }
-        let dc = self.mask.dc;
-        let dirty = [left, top, right, bottom];
-        let line_height = self
-            .text_engine
-            .as_ref()
-            .and_then(|engine| {
-                engine.mask(dc, dirty, bounds, text, self.style(size, bold, face), flags)
+        let raw_dirty = [left, top, right, bottom];
+        let cacheable = plain && progress.is_none();
+        // 同一条文字（例如 16 层阴影的各个偏移）只有位置不同：字形遮罩可以直接
+        // 复用，按整数偏移读取覆盖度，省掉重复的 DirectWrite 排版与栅格化。
+        let reused = if cacheable {
+            self.last_mask.as_ref().and_then(|cache| {
+                if !cache.matches(text, bounds, size, bold, face, flags) {
+                    return None;
+                }
+                let shift_x = bounds[0] - cache.anchor[0];
+                let shift_y = bounds[1] - cache.anchor[1];
+                if shift_x.abs() > 32 || shift_y.abs() > 32 {
+                    return None;
+                }
+                // 这一块要读取的源区域必须落在上次真正画进遮罩的区域里。
+                let source = [
+                    left - shift_x,
+                    top - shift_y,
+                    right - shift_x,
+                    bottom - shift_y,
+                ];
+                let inside = source[0] >= cache.dirty[0]
+                    && source[1] >= cache.dirty[1]
+                    && source[2] <= cache.dirty[2]
+                    && source[3] <= cache.dirty[3];
+                inside.then_some((cache.dirty, [shift_x, shift_y]))
             })
-            .unwrap_or_else(|| {
-                let font = self.fallback_font(text, size, bold, face);
-                self.gdi_mask(dc, dirty, bounds, text, font, flags)
-            });
-        let line_height = if flags & SINGLE != 0 {
-            bounds[3] - bounds[1]
         } else {
-            line_height
+            None
+        };
+        let mut line_height = bounds[3] - bounds[1];
+        let (sample_rect, shift) = if let Some((sample_rect, shift)) = reused {
+            (sample_rect, shift)
+        } else {
+            let dc = self.mask.dc;
+            let rendered = self
+                .text_engine
+                .as_ref()
+                .and_then(|engine| {
+                    engine.mask(
+                        dc,
+                        raw_dirty,
+                        bounds,
+                        text,
+                        self.style(size, bold, face),
+                        flags,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let font = self.fallback_font(text, size, bold, face);
+                    self.gdi_mask(dc, raw_dirty, bounds, text, font, flags)
+                });
+            if flags & SINGLE == 0 {
+                line_height = rendered;
+            }
+            if cacheable {
+                self.last_mask = Some(TextMaskCache {
+                    text: text.to_vec(),
+                    size,
+                    bold,
+                    face,
+                    flags,
+                    width: bounds[2] - bounds[0],
+                    height: bounds[3] - bounds[1],
+                    anchor: [bounds[0], bounds[1]],
+                    dirty: raw_dirty,
+                });
+            } else {
+                // 带描边或逐字显现的文字也会写遮罩，旧缓存不再可信。
+                self.last_mask = None;
+            }
+            (raw_dirty, [0, 0])
         };
         let lines = ((bounds[3] - bounds[1] + line_height - 1) / line_height).max(1);
         let close = ((outline + 0.5 - 1.414).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -752,10 +887,16 @@ impl Surface {
         let pixels = self.canvas.pixels_mut();
         let canvas_width = self.width as usize;
         let sample = |x: i32, y: i32| -> u8 {
-            if x < left || y < top || x >= right || y >= bottom {
+            let sx = x - shift[0];
+            let sy = y - shift[1];
+            if sx < sample_rect[0]
+                || sy < sample_rect[1]
+                || sx >= sample_rect[2]
+                || sy >= sample_rect[3]
+            {
                 return 0;
             }
-            source[y as usize * canvas_width + x as usize][0]
+            source[sy as usize * canvas_width + sx as usize][0]
         };
         if plain {
             // 纯色字形（有底板的状态卡/字幕条）：不需要逐像素采样邻域做描边，
@@ -912,9 +1053,10 @@ impl Surface {
 
     pub fn present(&self, hwnd: HWND, x: i32, y: i32) -> bool {
         let where_to = POINT { x, y };
+        // 只提交本帧用到的那一块（左上角），位图本身可以比它大。
         let size = SIZE {
-            cx: self.width,
-            cy: self.height,
+            cx: self.view[0],
+            cy: self.view[1],
         };
         let origin = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
@@ -942,6 +1084,18 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_smaller_resize_keeps_the_bitmap_and_only_shrinks_the_view() {
+        let mut surface = Surface::new(200, 120).expect("surface");
+        surface.resize(160, 90).expect("shrink");
+        assert_eq!(surface.size(), [160, 90]);
+        // 位图容量不回收：动画期间尺寸来回变化时不会重建设备上下文。
+        assert_eq!(surface.capacity(), [200, 120]);
+        surface.resize(240, 90).expect("grow");
+        assert_eq!(surface.size(), [240, 90]);
+        assert_eq!(surface.capacity(), [240, 120]);
+    }
 
     #[test]
     fn native_text_produces_a_grayscale_mask_and_respects_character_spacing() -> Result<()> {
