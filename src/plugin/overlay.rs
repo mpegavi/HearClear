@@ -21,7 +21,7 @@ use crate::{
     },
     radio::{Caption, Channel},
     runtime_status::{HudStatus, Report},
-    Channels, LyricsMode, PoliceCardStyle, PoliceFeedMode, Result,
+    ui_motion, Channels, LyricsMode, PoliceCardStyle, PoliceFeedMode, Result,
 };
 use std::{
     ffi::c_void,
@@ -54,14 +54,15 @@ const ORIGINAL: [u8; 3] = [208, 212, 215];
 const AMBER: [u8; 3] = Module::PoliceRadio.default_inks()[0];
 const POLICE_SCROLL_DURATION: Duration = Duration::from_millis(260);
 /// 警频切句：旧句退场，然后新句进入（跨身份 / 同身份两档）。
-const RADIO_EXIT: Duration = Duration::from_millis(60);
-const RADIO_ENTER_CROSS: Duration = Duration::from_millis(140);
-const RADIO_ENTER_SAME: Duration = Duration::from_millis(120);
-/// 跨身份进入：标签从下方 5px 浮上来；正文从左侧 6px 滑入。
-const RADIO_LABEL_RISE: i32 = 5;
-const RADIO_BODY_SLIDE_CROSS: i32 = 6;
-/// 同身份进入：标签留在原地，只有正文从左侧 4px 滑入。
-const RADIO_BODY_SLIDE_SAME: i32 = 4;
+/// 时长略放长并配缓动，避免 60ms 线性淡出看起来像突然闪一下。
+const RADIO_EXIT: Duration = Duration::from_millis(80);
+const RADIO_ENTER_CROSS: Duration = Duration::from_millis(160);
+const RADIO_ENTER_SAME: Duration = Duration::from_millis(140);
+/// 跨身份进入：标签从下方 6px 浮上来；正文从左侧 7px 滑入。
+const RADIO_LABEL_RISE: i32 = 6;
+const RADIO_BODY_SLIDE_CROSS: i32 = 7;
+/// 同身份进入：标签留在原地，只有正文从左侧 5px 滑入。
+const RADIO_BODY_SLIDE_SAME: i32 = 5;
 
 struct CaptionWindow {
     hwnd: HWND,
@@ -628,7 +629,7 @@ impl CaptionWindow {
                 self.broadcast_slide = None;
             } else {
                 let time = elapsed.as_secs_f64() / POLICE_SCROLL_DURATION.as_secs_f64();
-                let settled = 1.0 - (1.0 - time).powi(3);
+                let settled = f64::from(ui_motion::ease_in_out_cubic(time as f32));
                 let exiting = self.radio_switch.as_ref().is_some_and(|switch| {
                     switch.leaving.is_some()
                         && now.saturating_duration_since(switch.started) < RADIO_EXIT
@@ -671,7 +672,7 @@ impl CaptionWindow {
                 if elapsed < exit {
                     if let Some(rows) = &switch.leaving {
                         let fraction = elapsed.as_secs_f64() / exit.as_secs_f64();
-                        let fade = ((1.0 - fraction).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let fade = ui_motion::alpha(ui_motion::fade_out(fraction as f32));
                         frame = RadioFrame {
                             label_opacity: if same { 255 } else { fade },
                             body_opacity: fade,
@@ -686,8 +687,8 @@ impl CaptionWindow {
                 } else {
                     let fraction =
                         ((elapsed - exit).as_secs_f64() / enter.as_secs_f64()).clamp(0.0, 1.0);
-                    let eased = 1.0 - (1.0 - fraction).powi(3);
-                    let opacity = (eased * 255.0).round() as u8;
+                    let eased = f64::from(ui_motion::ease_out_quint(fraction as f32));
+                    let opacity = ui_motion::alpha(eased as f32);
                     frame = if same {
                         RadioFrame {
                             label_opacity: 255,
@@ -1132,8 +1133,8 @@ impl CaptionWindow {
         review_window: Duration,
     ) {
         // 退出动画：卡片输入消失后不立刻藏窗口，先用上一帧快照继续显示，
-        // 整体透明度线性降到 0，再隐藏。上游 PoliceChannelOverlay 的退出也是
-        // 这么走的（保留最后一帧 + 渐隐），这里对齐它的观感。
+        // 整体透明度平滑降到 0，再隐藏。上游 PoliceChannelOverlay 的退出也是
+        // 这么走的（保留最后一帧 + 渐隐），这里用缓动让退出更柔和。
         // 此时调用方已经把 card_panel 置空，所以面板取上一帧记住的 self.panel。
         if card.is_none() {
             if let Some(previous) = self.card.clone() {
@@ -1267,10 +1268,8 @@ impl CaptionWindow {
         }
         let fade_in = match self.card_first_shown {
             Some(since) => {
-                let elapsed = now.saturating_duration_since(since);
-                let span = CARD_FADE_IN.as_millis().max(1) as u32;
-                let done = elapsed.as_millis().min(span as u128) as u32;
-                (255u32 * done / span) as u8
+                let elapsed = now.saturating_duration_since(since).as_secs_f32();
+                ui_motion::alpha(ui_motion::fade_in(elapsed / CARD_FADE_IN.as_secs_f32()))
             }
             None => 255,
         };
@@ -1362,8 +1361,9 @@ impl CaptionWindow {
                         if elapsed >= CARD_GROW {
                             target
                         } else {
-                            let t = elapsed.as_secs_f32() / CARD_GROW.as_secs_f32();
-                            let eased = t * t * (3.0 - 2.0 * t);
+                            let t =
+                                (elapsed.as_secs_f32() / CARD_GROW.as_secs_f32()).clamp(0.0, 1.0);
+                            let eased = ui_motion::ease_in_out_cubic(t);
                             (from as f32 + (target - from) as f32 * eased).round() as i32
                         }
                     }
@@ -4475,16 +4475,15 @@ fn fragment_ink(base: [u8; 4], age: Option<Duration>) -> [u8; 4] {
     let Some(age) = age else {
         return base;
     };
-    let span = CARD_APPEAR.as_millis() as u32;
-    let done = age.as_millis().min(span as u128) as u32;
-    let appear = (255u32 * done / span) as u8;
+    let appear = ui_motion::alpha(ui_motion::fade_in(
+        age.as_secs_f32() / CARD_APPEAR.as_secs_f32(),
+    ));
     let scaled = scale_alpha(base, appear);
     if age >= CARD_HIGHLIGHT {
         return scaled;
     }
-    let span = CARD_HIGHLIGHT.as_millis() as u32;
-    let left = span.saturating_sub(age.as_millis() as u32);
-    let highlight = (60 * left / span) as u8;
+    let highlight = (60.0 * ui_motion::fade_out(age.as_secs_f32() / CARD_HIGHLIGHT.as_secs_f32()))
+        .round() as u8;
     if highlight == 0 {
         scaled
     } else {
@@ -5204,11 +5203,11 @@ const CARD_FADE_IN: Duration = Duration::from_millis(150);
 /// 新增事实的文字淡入时长（需求 §8 表：新增事实 → 对应文字淡入）。
 const CARD_APPEAR: Duration = Duration::from_millis(150);
 
-/// 退出动画的亮度系数：180ms 内从满亮线性降到 0。
+/// 退出动画的亮度系数：180ms 内从满亮平滑降到 0。
 fn exit_dim(elapsed: Duration) -> u8 {
-    let span = CARD_EXIT.as_millis();
-    let left = span.saturating_sub(elapsed.as_millis());
-    (255 * left / span.max(1)) as u8
+    ui_motion::alpha(ui_motion::fade_out(
+        elapsed.as_secs_f32() / CARD_EXIT.as_secs_f32(),
+    ))
 }
 
 fn draw_card(
@@ -5537,12 +5536,12 @@ fn draw_card_dim(
             continue;
         }
         let age = now.saturating_duration_since(*since);
-        let fade = CARD_EXIT_FADE.saturating_sub(age);
-        if fade.is_zero() {
+        if age >= CARD_EXIT_FADE {
             continue;
         }
-        let ratio = fade.as_secs_f32() / CARD_EXIT_FADE.as_secs_f32();
-        let alpha = (255.0 * ratio) as u8;
+        let alpha = ui_motion::alpha(ui_motion::fade_out(
+            age.as_secs_f32() / CARD_EXIT_FADE.as_secs_f32(),
+        ));
         surface.text(
             &encode(text),
             [padding, *y, right, (*y + style.font_size).min(limit)],

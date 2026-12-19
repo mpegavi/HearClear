@@ -5,6 +5,7 @@
 //! 这里只算「此刻该露出面板的多大比例、贴在屏幕哪一侧」，把比例落到像素
 //! 裁切由 `plugin/alpha.rs::Surface::clip_to` 与 `plugin/overlay.rs` 的状态机完成。
 
+use crate::ui_motion;
 use std::time::Duration;
 
 /// 点阶段时长（毫秒）。
@@ -32,8 +33,7 @@ pub(crate) struct Reveal {
 }
 
 fn smooth(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    ui_motion::ease_in_out_cubic(t)
 }
 
 fn millis(elapsed: Duration) -> f32 {

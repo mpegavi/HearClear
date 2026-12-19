@@ -3,11 +3,11 @@ use crate::{
     caption_timing::reading_time,
     hud_layout::{HudPanel, Module},
     radio::{Cue, Lyrics},
-    Display, LyricsMode,
+    ui_motion, Display, LyricsMode,
 };
 use std::time::{Duration, Instant};
 
-const SLIDE: Duration = Duration::from_millis(185);
+const SLIDE: Duration = Duration::from_millis(210);
 const SCROLL_HOLD: Duration = Duration::from_millis(1400);
 const ACTIVE: [u8; 3] = Module::Lyrics.default_inks()[1];
 const DETAIL: [u8; 3] = [216, 222, 218];
@@ -131,7 +131,7 @@ impl View {
         self.slide.map_or(0.0, |(start, from)| {
             let progress =
                 (now.saturating_duration_since(start).as_secs_f64() / SLIDE.as_secs_f64()).min(1.0);
-            from * (1.0 - progress).powi(3)
+            from * f64::from(1.0 - ui_motion::ease_out_quint(progress as f32))
         })
     }
 

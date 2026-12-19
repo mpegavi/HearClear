@@ -27,6 +27,7 @@ use windows_sys::{
 };
 
 use super::{theme, ui};
+use hearclear::ui_motion;
 
 /// 窗口类名。同一个类只注册一次。
 const CLASS: *const u16 = w!("HearClearProgress");
@@ -36,14 +37,46 @@ const WM_SET_PROGRESS: u32 = WM_APP + 21;
 const WM_CLEAR_PROGRESS: u32 = WM_APP + 22;
 /// 动画用的计时器。
 const TIMER: usize = 1;
-/// 动画刷新间隔（毫秒）。
-const TICK: u32 = 60;
+/// 动画刷新间隔（毫秒，约 60fps）。
+const TICK: u32 = 16;
+/// 总量未知时一个来回的时长（毫秒）。
+const GLIDE_PERIOD_MS: u64 = 1600;
 
 struct State {
     done: u64,
     total: u64,
     /// 有任务在跑吗？没任务的时候进度条就是一条空槽，不做动画。
     busy: bool,
+    /// 当前画出来的进度（0..=1），平滑追向 done/total，不跳变。
+    shown: f32,
+    /// 上一次推进/设值的时刻（毫秒），用来算平滑系数。
+    last: u64,
+}
+
+impl State {
+    /// 让 `shown` 追向真实进度；返回是否需要重画。
+    fn advance(&mut self, now: u64) -> bool {
+        let dt = now.saturating_sub(self.last).clamp(1, 100) as f32;
+        self.last = now;
+        if self.total == 0 {
+            return false;
+        }
+        let target = (self.done as f64 / self.total as f64).clamp(0.0, 1.0) as f32;
+        let delta = target - self.shown;
+        if delta.abs() < 0.0005 {
+            if self.shown != target {
+                self.shown = target;
+                return true;
+            }
+            return false;
+        }
+        let factor = 1.0 - (-dt / 110.0).exp();
+        self.shown = (self.shown + delta * factor).clamp(0.0, 1.0);
+        if (target - self.shown).abs() < 0.0005 {
+            self.shown = target;
+        }
+        true
+    }
 }
 
 static REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -76,6 +109,8 @@ pub fn create(parent: HWND, module: HINSTANCE, bounds: [i32; 4]) -> Result<HWND,
             done: 0,
             total: 0,
             busy: false,
+            shown: 0.0,
+            last: GetTickCount64(),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
         SetTimer(hwnd, TIMER, TICK, None);
@@ -136,26 +171,41 @@ unsafe extern "system" fn progress_proc(
 ) -> LRESULT {
     match message {
         WM_SET_PROGRESS => {
+            let now = unsafe { GetTickCount64() };
             if let Some(state) = state_of(hwnd) {
                 state.done = wparam as u64;
                 state.total = lparam as u64;
                 state.busy = true;
+                state.last = now;
             }
             unsafe { InvalidateRect(hwnd, null(), 0) };
             0
         }
         WM_CLEAR_PROGRESS => {
+            let now = unsafe { GetTickCount64() };
             if let Some(state) = state_of(hwnd) {
                 state.done = 0;
                 state.total = 0;
                 state.busy = false;
+                state.shown = 0.0;
+                state.last = now;
             }
             unsafe { InvalidateRect(hwnd, null(), 0) };
             0
         }
         WM_TIMER => {
-            // 只有“总量未知”的那段时间需要动画，别的一直在重画就是白费电。
-            if state_of(hwnd).is_some_and(|state| state.busy && state.total == 0) {
+            // 总量未知时来回滑动；总量已知时平滑追值。到终态就停止重画，省电。
+            let redraw = match state_of(hwnd) {
+                Some(state) if state.busy => {
+                    if state.total == 0 {
+                        true
+                    } else {
+                        state.advance(unsafe { GetTickCount64() })
+                    }
+                }
+                _ => false,
+            };
+            if redraw {
                 unsafe { InvalidateRect(hwnd, null(), 0) };
             }
             0
@@ -201,18 +251,20 @@ unsafe fn paint(hwnd: HWND) {
         return;
     }
     unsafe { fill(dc, 0, 0, width, height, theme::track()) };
-    let (done, total, busy) = unsafe { state_of(hwnd) }
-        .map_or((0, 0, false), |state| (state.done, state.total, state.busy));
+    let (total, busy, shown) = unsafe { state_of(hwnd) }.map_or((0, false, 0.0), |state| {
+        (state.total, state.busy, state.shown)
+    });
     if busy {
         let (left, right) = if total == 0 {
-            // 总量未知：一块来回滑的短条。
-            let block = (width / 3).max(8);
-            let span = width + block;
-            let offset = (GetTickCount64() / 12) as i32 % span;
-            (offset.min(width), (offset + block).min(width))
+            // 总量未知：一块短条在整条槽里柔和往返，到两端自然减速。
+            let block = (width / 3).max(8).min(width);
+            let travel = (width - block).max(0) as f32;
+            let elapsed = unsafe { GetTickCount64() };
+            let phase = (elapsed % GLIDE_PERIOD_MS) as f32 / GLIDE_PERIOD_MS as f32;
+            let left = (ui_motion::ping_pong(phase) * travel).round() as i32;
+            (left, (left + block).min(width))
         } else {
-            let ratio = (done as f64 / total as f64).clamp(0.0, 1.0);
-            (0, (width as f64 * ratio).round() as i32)
+            (0, (width as f32 * shown.clamp(0.0, 1.0)).round() as i32)
         };
         if right > left {
             unsafe { fill(dc, left, 0, right, height, theme::accent()) };

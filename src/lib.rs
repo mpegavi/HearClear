@@ -37,6 +37,7 @@ mod stream_index;
 mod stream_session;
 pub mod trace;
 mod track_postings;
+pub mod ui_motion;
 pub mod upgrade;
 mod wanted;
 

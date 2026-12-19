@@ -1552,7 +1552,7 @@ impl ColorFade {
             return self.to;
         }
         let t = ((now - self.start) / f64::from(self.duration)).clamp(0.0, 1.0) as f32;
-        self.from.mix(self.to, t)
+        self.from.mix(self.to, crate::ui_motion::smoothstep(t))
     }
 }
 

@@ -322,6 +322,7 @@ fn draw_ticker(
     let _ = text_changed;
 
     let mut offset = 0.0_f32;
+    let mut fade = 1.0_f32;
     let mut shown = line.clone();
     if overflow > 0.0 {
         let state = tickers.entry(key.to_owned()).or_default();
@@ -357,13 +358,20 @@ fn draw_ticker(
                 let total = 1.2 + scroll_duration + 1.8;
                 let elapsed = (now - state.started).max(0.0);
                 let t = elapsed % total;
-                offset = if t < 1.2 {
-                    0.0
+                if t < 1.2 {
+                    offset = 0.0;
+                    if elapsed > t + 1e-9 {
+                        // 第二轮循环从起点淡入，第一轮开头直接显示。
+                        fade = crate::ui_motion::smoothstep((t / 0.25) as f32);
+                    }
                 } else if t < 1.2 + scroll_duration {
-                    (((t - 1.2) / scroll_duration) as f32 * overflow).clamp(0.0, overflow)
+                    offset = (crate::ui_motion::smoothstep(((t - 1.2) / scroll_duration) as f32)
+                        * overflow)
+                        .clamp(0.0, overflow);
                 } else {
-                    overflow
-                };
+                    offset = overflow;
+                    fade = crate::ui_motion::smoothstep(((total - t) / 0.25) as f32);
+                }
             }
         }
     }
@@ -380,7 +388,7 @@ fn draw_ticker(
         text: shown,
         size: card_font_size(px),
         weight,
-        color,
+        color: color.with_alpha(fade),
         align: Align::Left,
         valign: VAlign::Middle,
         offset_x: x_offset,
@@ -517,9 +525,10 @@ impl Engine {
         );
 
         let pulse = if self.pulse_active && !reduced {
-            let elapsed = now - self.wanted_pulse_start.unwrap_or(now);
-            let step = ((elapsed / 0.25).floor() as usize) % 4;
-            [1.0_f32, 0.5, 0.0, 0.5][step]
+            // 呼吸式明暗（1.2s 一个来回），代替 4 段硬切换，避免闪烁生硬。
+            let elapsed = (now - self.wanted_pulse_start.unwrap_or(now)).max(0.0);
+            let phase = elapsed * std::f64::consts::TAU / 1.2;
+            0.55 + 0.45 * phase.cos() as f32
         } else {
             1.0
         };

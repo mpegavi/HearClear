@@ -53,7 +53,7 @@ impl Tween {
             return self.to;
         }
         let t = ((now - self.start) / self.duration).clamp(0.0, 1.0) as f32;
-        self.from + (self.to - self.from) * t
+        self.from + (self.to - self.from) * crate::ui_motion::smoothstep(t)
     }
 
     fn done(&self, now: f64) -> bool {
@@ -710,7 +710,7 @@ impl Engine {
         }
         self.pulse_active = pulse_active;
 
-        // 静息透明度（150ms 线性过渡）。
+        // 静息透明度：指数平滑（约 150ms 到位），起停柔和且不受帧率影响。
         let resting_target = if input.caption_visible || self.notice.is_some() {
             1.0
         } else {
@@ -720,9 +720,12 @@ impl Engine {
             if reduced {
                 self.resting_opacity = resting_target;
             } else {
-                let step = (dt / 0.15) as f32;
                 let diff = resting_target - self.resting_opacity;
-                self.resting_opacity += diff.signum() * step.min(diff.abs());
+                let factor = 1.0 - (-dt / 0.07).exp() as f32;
+                self.resting_opacity += diff * factor;
+                if (self.resting_opacity - resting_target).abs() < 0.001 {
+                    self.resting_opacity = resting_target;
+                }
             }
         }
 

@@ -7,6 +7,7 @@ use super::model::UpstreamStatus;
 use super::scene::{
     Align, Color, Element, InkKind, Metrics, Px, Rect, Stroke, TextRun, VAlign, Weight,
 };
+use crate::ui_motion;
 
 /// 上游 `PoliceCaptionStack` 的物理行数上限（`visibleCaptionInputs.slice(0, 3)`）。
 pub(crate) const MAX_PLATES: usize = crate::settings::MAX_UPSTREAM_CAPTION_LINES;
@@ -182,20 +183,25 @@ struct Tween {
 }
 
 impl Tween {
-    fn linear(&self, now: f64) -> f32 {
+    fn progress(&self, now: f64) -> f32 {
+        if self.duration <= 0.0 {
+            return 1.0;
+        }
+        ((now - self.start) / self.duration).clamp(0.0, 1.0) as f32
+    }
+
+    fn smooth(&self, now: f64) -> f32 {
         if self.duration <= 0.0 {
             return self.to;
         }
-        let t = ((now - self.start) / self.duration).clamp(0.0, 1.0) as f32;
-        self.from + (self.to - self.from) * t
+        self.from + (self.to - self.from) * ui_motion::smoothstep(self.progress(now))
     }
 
     fn out_cubic(&self, now: f64) -> f32 {
         if self.duration <= 0.0 {
             return self.to;
         }
-        let t = ((now - self.start) / self.duration).clamp(0.0, 1.0) as f32;
-        self.from + (self.to - self.from) * out_cubic(t)
+        self.from + (self.to - self.from) * out_cubic(self.progress(now))
     }
 
     fn done(&self, now: f64) -> bool {
@@ -204,7 +210,7 @@ impl Tween {
 }
 
 fn out_cubic(t: f32) -> f32 {
-    1.0 - (1.0 - t).clamp(0.0, 1.0).powi(3)
+    ui_motion::ease_out_cubic(t)
 }
 
 fn single_line(text: &str) -> String {
@@ -288,7 +294,7 @@ impl Presence {
 
     fn step(&mut self, now: f64) {
         if let Some(motion) = self.motion {
-            self.progress = motion.linear(now).clamp(0.0, 1.0);
+            self.progress = motion.smooth(now).clamp(0.0, 1.0);
             if motion.done(now) {
                 self.motion = None;
                 if motion.to >= 1.0 {
@@ -372,7 +378,7 @@ impl ChannelTone {
             return;
         }
         let t = ((now - self.start) / 0.14).clamp(0.0, 1.0) as f32;
-        self.value = self.from.mix(self.to, t);
+        self.value = self.from.mix(self.to, ui_motion::smoothstep(t));
         if t >= 1.0 {
             self.value = self.to;
             self.animating = false;
@@ -417,6 +423,8 @@ struct TickerInput<'a> {
 struct TickerDraw {
     text: String,
     x_offset: f32,
+    /// 循环回到开头时用短淡入淡出遮住跳变，避免文字瞬间跳回起点。
+    fade: f32,
 }
 
 impl Ticker {
@@ -492,18 +500,25 @@ impl Ticker {
             }
         }
 
+        let mut fade = 1.0_f32;
         if self.scrolling && !input.reduced {
             let elapsed = (now - self.scroll_start).max(0.0);
             let cycle = 1.2 + self.scroll_duration + 1.8;
             let t = if cycle > 0.0 { elapsed % cycle } else { 0.0 };
-            self.offset = if t < 1.2 {
-                0.0
+            if t < 1.2 {
+                self.offset = 0.0;
+                if elapsed > t + 1e-9 {
+                    // 第二轮循环从起点淡入，第一轮开头直接显示。
+                    fade = ui_motion::smoothstep((t / 0.25) as f32);
+                }
             } else if t < 1.2 + self.scroll_duration {
-                (((t - 1.2) / self.scroll_duration) as f32 * self.overflow)
-                    .clamp(0.0, self.overflow)
+                self.offset = (ui_motion::smoothstep(((t - 1.2) / self.scroll_duration) as f32)
+                    * self.overflow)
+                    .clamp(0.0, self.overflow);
             } else {
-                self.overflow
-            };
+                self.offset = self.overflow;
+                fade = ui_motion::smoothstep(((cycle - t) / 0.25) as f32);
+            }
         }
 
         if input.reduced && input.running && input.visible && self.pages.len() > 1 {
@@ -527,7 +542,11 @@ impl Ticker {
         } else {
             self.single_line.clone()
         };
-        TickerDraw { text, x_offset }
+        TickerDraw {
+            text,
+            x_offset,
+            fade,
+        }
     }
 }
 
@@ -1032,7 +1051,7 @@ impl Plate {
             return;
         }
         if let Some(tween) = self.body_out {
-            self.body_level = tween.linear(now);
+            self.body_level = tween.smooth(now);
             if tween.done(now) {
                 self.body_out = None;
                 self.commit_pending(now, reduced, limits, metrics);
@@ -1051,7 +1070,7 @@ impl Plate {
             }
         }
         if let Some(tween) = self.badge_out {
-            self.badge_level = tween.linear(now);
+            self.badge_level = tween.smooth(now);
             if tween.done(now) {
                 self.badge_out = None;
             }
@@ -1080,14 +1099,14 @@ impl Plate {
             }
         }
         if let Some(tween) = self.width_morph {
-            self.frame_width = tween.out_cubic(now);
+            self.frame_width = tween.smooth(now);
             if tween.done(now) {
                 self.frame_width = tween.to;
                 self.width_morph = None;
             }
         }
         if let Some(tween) = self.height_morph {
-            self.frame_height = tween.out_cubic(now);
+            self.frame_height = tween.smooth(now);
             if tween.done(now) {
                 self.frame_height = tween.to;
                 self.height_morph = None;
@@ -1109,7 +1128,7 @@ impl Plate {
 
     fn row_gap(&self) -> f32 {
         if self.presence.shown {
-            ROW_GAP * (self.presence.progress / 0.36).min(1.0)
+            ROW_GAP * ui_motion::smoothstep((self.presence.progress / 0.36).min(1.0))
         } else {
             0.0
         }
@@ -1270,7 +1289,8 @@ impl CaptionEngine {
                 }
                 if let Some(start) = slot.dim_start {
                     let progress = ((now - start) / 0.16).clamp(0.0, 1.0) as f32;
-                    slot.dim_opacity = slot.dim_from + (slot.dim_to - slot.dim_from) * progress;
+                    slot.dim_opacity = slot.dim_from
+                        + (slot.dim_to - slot.dim_from) * ui_motion::smoothstep(progress);
                     if progress >= 1.0 {
                         slot.dim_opacity = slot.dim_to;
                         slot.dim_start = None;
@@ -1440,7 +1460,7 @@ impl CaptionEngine {
                             weight: Weight::Medium,
                             color: metrics.ink(
                                 InkKind::Body,
-                                primary_ink(&presented.text).with_alpha(body_alpha),
+                                primary_ink(&presented.text).with_alpha(body_alpha * draw.fade),
                             ),
                             align: Align::Left,
                             valign: VAlign::Middle,
@@ -1478,7 +1498,7 @@ impl CaptionEngine {
                             weight: source_weight,
                             color: metrics.ink(
                                 InkKind::Body,
-                                source_ink(&source_text).with_alpha(body_alpha),
+                                source_ink(&source_text).with_alpha(body_alpha * draw.fade),
                             ),
                             align: Align::Left,
                             valign: VAlign::Middle,
@@ -2104,7 +2124,7 @@ mod tests {
     }
 
     #[test]
-    fn older_plate_dim_surrounds_a_160ms_linear_fade() {
+    fn older_plate_dim_surrounds_a_160ms_smooth_fade() {
         let mut engine = CaptionEngine::default();
         let items = [
             item("new", "地面单位正在接近。", "officer"),
