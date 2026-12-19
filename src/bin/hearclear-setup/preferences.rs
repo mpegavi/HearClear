@@ -2172,7 +2172,8 @@ mod tests {
             legacy_page.apply(&mut kept)?;
             assert_eq!(kept.lyrics_size, Some(40));
             assert_eq!(kept.blocks.lyrics.text_size, None);
-            set_text(legacy_page.rows[2][5], "32");
+            // Module::ALL 顺序：0 对白、1 歌词、2 NPC、3 警频、4 警情卡。
+            set_text(legacy_page.rows[1][5], "32");
             legacy_page.apply(&mut kept)?;
             assert_eq!(kept.lyrics_size, None);
             assert_eq!(kept.blocks.lyrics.text_size, Some(32));
