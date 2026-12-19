@@ -42,6 +42,7 @@ pub mod upgrade;
 mod wanted;
 
 pub mod database_version;
+pub mod full_package;
 pub mod hotkey;
 pub mod hud_layout;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]

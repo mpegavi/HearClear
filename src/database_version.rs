@@ -236,6 +236,73 @@ pub fn installed_version(root: &Path, channel: Channel) -> Result<Option<Databas
     Ok(None)
 }
 
+/// 安装时写进 `resources.json` 的来源说明：独立数据库包还是完整版的哪个发行版。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstallSource {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub published: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
+/// 当前生效的那份资源的版本、修订号和来源。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledDetails {
+    pub version: DatabaseVersion,
+    pub revision: Option<String>,
+    pub source: Option<InstallSource>,
+}
+
+/// 读取当前生效资源的清单。旧安装没有来源字段时只返回版本号。
+pub fn installed_details(root: &Path, channel: Channel) -> Result<Option<InstalledDetails>> {
+    let (version, directory) = if let Some(found) = managed_database(root, channel)? {
+        found
+    } else {
+        let Some(directory) = installed_database_root(root, channel)? else {
+            return Ok(None);
+        };
+        (BUNDLED_VERSION, directory)
+    };
+    let manifest = directory.join("resources.json");
+    let Ok(document) = crate::library::read_json::<serde_json::Value>(&manifest) else {
+        return Ok(Some(InstalledDetails {
+            version,
+            revision: None,
+            source: None,
+        }));
+    };
+    let source: Option<InstallSource> = document
+        .get("source")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok());
+    let revision = source
+        .as_ref()
+        .and_then(|source| source.revision.clone())
+        .or_else(|| {
+            document["resources"]
+                .as_array()?
+                .iter()
+                .find(|row| {
+                    row["id"].as_str().is_some_and(|id| {
+                        id == channel.id()
+                            || (channel == Channel::Police && id.starts_with("police"))
+                    })
+                })
+                .and_then(|row| row["revision"].as_str())
+                .filter(|revision| !revision.is_empty())
+                .map(str::to_owned)
+        });
+    Ok(Some(InstalledDetails {
+        version,
+        revision,
+        source,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +350,49 @@ mod tests {
         fs::write(pack.join("prepare-needed.txt"), b"token").unwrap();
         assert_eq!(sealed_pack(&root).unwrap(), Some(pack));
         assert!(sealed_pack(&temp_root("sealed-empty")).unwrap().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn installed_details_reads_the_bundle_source_and_revision() {
+        let root = temp_root("details");
+        let bundle_dir = root.join(".hearclear-libraries/police_unified/2026.12.16");
+        fs::create_dir_all(bundle_dir.join("police")).unwrap();
+        fs::write(
+            bundle_dir.join("resources.json"),
+            r#"{"version":1,"source":{"kind":"bundle","tag":"v2.2.5.9","published":"2026-12-16","revision":"c9c5"},"resources":[{"id":"police_unified","revision":"c9c5","database":"police/unified.tracks.sqlite"}]}"#,
+        )
+        .unwrap();
+        fs::write(bundle_dir.join("police/unified.tracks.sqlite"), b"sqlite").unwrap();
+        let details = installed_details(&root, Channel::Police)
+            .unwrap()
+            .expect("已安装");
+        assert_eq!(details.version.to_string(), "2026.12.16");
+        assert_eq!(details.revision.as_deref(), Some("c9c5"));
+        assert_eq!(
+            details
+                .source
+                .as_ref()
+                .and_then(|source| source.tag.as_deref()),
+            Some("v2.2.5.9")
+        );
+
+        // 没有来源字段的旧安装：只靠清单条目的修订号。
+        let legacy_dir = root.join(".hearclear-libraries/police_unified/2026.12.7");
+        fs::create_dir_all(legacy_dir.join("police")).unwrap();
+        fs::write(
+            legacy_dir.join("resources.json"),
+            r#"{"version":1,"resources":[{"id":"police_unified","revision":"rev-old","database":"police/unified.tracks.sqlite"}]}"#,
+        )
+        .unwrap();
+        fs::write(legacy_dir.join("police/unified.tracks.sqlite"), b"sqlite").unwrap();
+        let _ = fs::remove_dir_all(&bundle_dir);
+        let details = installed_details(&root, Channel::Police)
+            .unwrap()
+            .expect("旧安装");
+        assert_eq!(details.version.to_string(), "2026.12.7");
+        assert_eq!(details.revision.as_deref(), Some("rev-old"));
+        assert!(details.source.is_none());
         let _ = fs::remove_dir_all(root);
     }
 

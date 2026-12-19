@@ -1,5 +1,11 @@
 #[cfg(windows)]
 use super::release_catalog::{self, Download};
+#[cfg(windows)]
+use hearclear::database_version::InstalledDetails;
+#[cfg(windows)]
+use hearclear::full_package::{self, BundlePart, RemoteArchive, ZipEntry};
+#[cfg(windows)]
+use hearclear::release_catalog::{Fetcher, Source};
 use hearclear::{
     database_version::{installed_version, managed_path, DatabaseVersion, BUNDLED_VERSION},
     radio::{Channel, Radio},
@@ -70,8 +76,11 @@ pub fn install_local_archive(archive: &Path, root: &Path) -> Result<RadioInstall
         archive,
         root,
         BUNDLED_VERSION,
+        Some(Pack::Radio.bundled_revision()),
+        None,
         &cancel,
         &|_| {},
+        &|_, _| {},
     )
 }
 
@@ -91,6 +100,67 @@ pub fn fetch(
     {
         return Ok(format!("{}已安装 {}。", pack.label(), version));
     }
+    if let Source::Bundle { tag, parts } = &download.source {
+        status(format!("正在读取完整包 {} 的资源目录…", tag));
+        progress(0, 0);
+        let mut source = BundleSource::new(pack, parts, cache)?;
+        let needed = source.disk_need();
+        let free = free_bytes(root).unwrap_or(u64::MAX);
+        if free < needed {
+            return Err(format!(
+                "磁盘空间不足：从完整包 {} 安装{}需要约 {}，当前可用 {}。请清理后重试。",
+                tag,
+                pack.label(),
+                size_text(needed),
+                size_text(free)
+            )
+            .into());
+        }
+        let origin = serde_json::json!({
+            "kind": "bundle",
+            "tag": tag,
+            "published": download.published,
+            "revision": download.revision,
+        });
+        // 解包阶段没有确定的进度总量时就退回到不确定进度的动画。
+        progress(0, 0);
+        status(format!("正在从完整包 {} 提取并安装{}…", tag, pack.label()));
+        let outcome = install_database_from_source(
+            pack,
+            &mut source,
+            root,
+            download.version,
+            download.revision.as_deref(),
+            Some(&origin),
+            cancel,
+            status,
+            progress,
+        )
+        .map_err(|error| {
+            if cancel.load(Ordering::Relaxed) {
+                error
+            } else {
+                format!(
+                    "完整包 {} 安装{}失败，原有资源保持不变。\n{error}",
+                    tag,
+                    pack.label()
+                )
+                .into()
+            }
+        })?;
+        if matches!(outcome, RadioInstall::Installed) {
+            let _ = prune_older(root, pack.channel(), download.version);
+        }
+        return Ok(match outcome {
+            RadioInstall::Installed => format!(
+                "{}已从完整包 {} 更新到 {}。游戏已打开时，关掉再打开该频道即可。",
+                pack.label(),
+                tag,
+                download.version
+            ),
+            RadioInstall::Existing => format!("{}已有同版或更新版本。", pack.label()),
+        });
+    }
     let destination = cache_archive(download, cache, cancel, pack.label(), status, progress)?;
     // 解包阶段没有字节数可报，进度条走「总量未知」的那条动画。
     progress(0, 0);
@@ -99,8 +169,31 @@ pub fn fetch(
         pack.label(),
         download.version
     ));
-    let outcome = install_database(pack, &destination, root, download.version, cancel, status)
-        .map_err(|error| format!("{} 安装失败，保留原有字幕库。\n{error}", download.version))?;
+    let revision = if download.revision.is_some() {
+        download.revision.clone()
+    } else if download.version == BUNDLED_VERSION {
+        Some(pack.bundled_revision().to_owned())
+    } else {
+        None
+    };
+    let origin = serde_json::json!({
+        "kind": "independent",
+        "version": download.version.to_string(),
+        "published": download.published,
+        "revision": revision,
+    });
+    let outcome = install_database(
+        pack,
+        &destination,
+        root,
+        download.version,
+        revision.as_deref(),
+        Some(&origin),
+        cancel,
+        status,
+        progress,
+    )
+    .map_err(|error| format!("{} 安装失败，保留原有字幕库。\n{error}", download.version))?;
     if matches!(outcome, RadioInstall::Installed) {
         let _ = prune_older(root, pack.channel(), download.version);
     }
@@ -179,6 +272,8 @@ pub fn install_subtitle_updates(
                     size: Some(asset.bytes),
                     url: asset.url.clone(),
                     published: None,
+                    revision: None,
+                    source: Source::Independent,
                 };
                 let patch_label = format!("{label}字幕补丁");
                 match cache_archive(&download, cache, cancel, &patch_label, status, progress) {
@@ -225,6 +320,8 @@ pub fn install_subtitle_updates(
             size: Some(row.baseline.bytes),
             url: row.baseline.url.clone(),
             published: None,
+            revision: None,
+            source: Source::Independent,
         };
         let archive = match cache_archive(&download, cache, cancel, &label, status, progress) {
             Ok(archive) => archive,
@@ -387,6 +484,16 @@ pub fn size_text(bytes: u64) -> String {
     } else {
         format!("{} KB", bytes.div_ceil(1024))
     }
+}
+
+/// 当前装的是否已经就是 `download` 这一份（按版本或资源修订号判断）。
+#[cfg(windows)]
+pub fn install_is_current(download: &Download, installed: Option<&InstalledDetails>) -> bool {
+    hearclear::release_catalog::is_current(
+        download,
+        installed.map(|details| details.version),
+        installed.and_then(|details| details.revision.as_deref()),
+    )
 }
 
 /// Download `item` into the cache (or reuse a verified copy) and hand back the path.
@@ -923,6 +1030,8 @@ pub fn fetch_upgrade(
         size: upgrade.size,
         url: upgrade.url.clone(),
         published: upgrade.published.clone(),
+        revision: None,
+        source: Source::Independent,
     };
     let package = cache_archive(&item, cache, cancel, "警频播报增量补丁", status, progress)?;
     // 解包阶段没有字节数可报，进度条走「总量未知」的那条动画。
@@ -1063,6 +1172,47 @@ fn prune_older(root: &Path, channel: Channel, installed: DatabaseVersion) -> Res
     Ok(())
 }
 
+/// 安装时读取包内文件的来源：本地发行 ZIP，或按需从完整版分卷里提取。
+trait PackageSource {
+    fn prefix(&self, folder: &str) -> String;
+    /// `name` 是相对 `GameSub/` 的路径（如 `police/unified.engine.json`）。
+    fn has(&self, name: &str) -> bool;
+    fn extract(
+        &mut self,
+        name: &str,
+        ready: &Path,
+        cancel: &AtomicBool,
+        status: &dyn Fn(String),
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()>;
+}
+
+struct ZipSource<'a> {
+    zip: &'a mut ZipArchive<File>,
+}
+
+impl PackageSource for ZipSource<'_> {
+    fn prefix(&self, folder: &str) -> String {
+        zip_prefix(self.zip, folder)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        let probe = format!("GameSub/{name}");
+        self.zip.file_names().any(|candidate| candidate == probe)
+    }
+
+    fn extract(
+        &mut self,
+        name: &str,
+        ready: &Path,
+        cancel: &AtomicBool,
+        _status: &dyn Fn(String),
+        _progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
+        extract_zip(self.zip, ready, name, cancel)
+    }
+}
+
 /// 新版扁平包把识别资源放在 `recognition/<folder>/` 下，旧包直接放在
 /// `<folder>/` 下；按 zip 实际内容选择根前缀，两种布局都能安装。
 fn zip_prefix(zip: &ZipArchive<File>, folder: &str) -> String {
@@ -1081,7 +1231,7 @@ fn with_prefix(name: &str, root: &str, old_root: &str) -> String {
         .map_or_else(|| name.to_owned(), |tail| format!("{root}{tail}"))
 }
 
-fn extract(
+fn extract_zip(
     zip: &mut ZipArchive<File>,
     ready: &Path,
     name: &str,
@@ -1113,8 +1263,38 @@ fn install_database(
     archive: &Path,
     root: &Path,
     version: DatabaseVersion,
+    revision: Option<&str>,
+    origin: Option<&serde_json::Value>,
     cancel: &AtomicBool,
     status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
+) -> Result<RadioInstall> {
+    let file = File::open(archive)?;
+    let mut zip = ZipArchive::new(file)?;
+    let mut source = ZipSource { zip: &mut zip };
+    install_database_from_source(
+        pack,
+        &mut source,
+        root,
+        version,
+        revision,
+        origin,
+        cancel,
+        status,
+        progress,
+    )
+}
+
+fn install_database_from_source(
+    pack: Pack,
+    source: &mut impl PackageSource,
+    root: &Path,
+    version: DatabaseVersion,
+    revision: Option<&str>,
+    origin: Option<&serde_json::Value>,
+    cancel: &AtomicBool,
+    status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
 ) -> Result<RadioInstall> {
     check_cancel(cancel)?;
     let channel = pack.channel();
@@ -1127,24 +1307,42 @@ fn install_database(
     let stage = Stage::new(&parent, version)?;
     let ready = stage.ready();
     fs::create_dir_all(&ready)?;
-    let mut zip = ZipArchive::new(File::open(archive)?)?;
 
     let mut entry = match pack {
-        Pack::Radio => install_compact(&mut zip, &ready, "radio", cancel)?,
+        Pack::Radio => install_compact(source, &ready, "radio", cancel, status, progress)?,
         #[cfg(windows)]
-        Pack::Music => install_compact(&mut zip, &ready, "music", cancel)?,
+        Pack::Music => install_compact(source, &ready, "music", cancel, status, progress)?,
         #[cfg(windows)]
-        Pack::Npc => install_npc(&mut zip, &ready, cancel, status)?,
+        Pack::Npc => install_npc(source, &ready, cancel, status, progress)?,
         #[cfg(windows)]
-        Pack::Police => install_police(&mut zip, &ready, cancel, status)?,
+        Pack::Police => install_police(source, &ready, cancel, status, progress)?,
         // The graphical installer only runs on Windows; the command line tool
         // is used on the other platforms to test the radio archive.
         #[cfg(not(windows))]
         _ => return Err("此平台只支持安装电台库。".into()),
     };
-    drop(zip);
+    // 各库的独立语言包（完整版会在 `languages/<locale>/<resource>.sqlite`
+    // 里附带，运行时会优先读它）；没有这些文件的包跳过即可。
+    let resource_id = channel.id();
+    for locale in ["zh-Hans", "zh-Hant"] {
+        for relative in [
+            format!("languages/{locale}/{resource_id}.sqlite"),
+            format!("recognition/languages/{locale}/{resource_id}.sqlite"),
+        ] {
+            if source.has(&relative) {
+                source.extract(&relative, &ready, cancel, status, progress)?;
+                break;
+            }
+        }
+    }
     entry["distribution_version"] = version.to_string().into();
-    let manifest = serde_json::json!({"version": 1, "resources": [entry]});
+    if let Some(revision) = revision {
+        entry["revision"] = revision.into();
+    }
+    let mut manifest = serde_json::json!({"version": 1, "resources": [entry]});
+    if let Some(origin) = origin {
+        manifest["source"] = origin.clone();
+    }
     let mut file = File::create(ready.join("resources.json"))?;
     serde_json::to_writer_pretty(&mut file, &manifest)?;
     writeln!(file)?;
@@ -1189,14 +1387,16 @@ fn install_database(
 }
 
 fn install_compact(
-    zip: &mut ZipArchive<File>,
+    source: &mut impl PackageSource,
     ready: &Path,
     name: &str,
     cancel: &AtomicBool,
+    status: &dyn Fn(String),
+    progress: &dyn Fn(u64, u64),
 ) -> Result<serde_json::Value> {
-    let root = zip_prefix(zip, name);
+    let root = source.prefix(name);
     for file in RADIO_FILES {
-        extract(zip, ready, &format!("{root}{file}"), cancel)?;
+        source.extract(&format!("{root}{file}"), ready, cancel, status, progress)?;
     }
     let mut entry = serde_json::json!({
         "id": name,
@@ -1212,34 +1412,12 @@ fn install_compact(
     });
     if name == "music" {
         // The full GameSub distribution additionally carries the story-song
-        // bank and drop-in language packs. Older database-only archives omit
-        // them, so extract them only when the archive actually has them.
-        let mut optional = Vec::new();
+        // bank. Older database-only archives omit it, so extract it only when
+        // the source actually has it. Language drop-ins are handled for every
+        // pack after the pack-specific files are in place.
         let lyrics = format!("{root}mission-lyrics.json");
-        if zip
-            .file_names()
-            .any(|candidate| candidate == format!("GameSub/{lyrics}"))
-        {
-            optional.push(lyrics.clone());
-        }
-        for locale in ["zh-Hans", "zh-Hant"] {
-            for relative in [
-                format!("languages/{locale}/music.sqlite"),
-                format!("recognition/languages/{locale}/music.sqlite"),
-            ] {
-                if zip
-                    .file_names()
-                    .any(|candidate| candidate == format!("GameSub/{relative}"))
-                {
-                    optional.push(relative);
-                    break;
-                }
-            }
-        }
-        for relative in &optional {
-            extract(zip, ready, relative, cancel)?;
-        }
-        if optional.iter().any(|relative| relative == &lyrics) {
+        if source.has(&lyrics) {
+            source.extract(&lyrics, ready, cancel, status, progress)?;
             entry["mission_lyrics"] = lyrics.into();
         }
     }
@@ -1253,19 +1431,18 @@ fn install_compact(
 /// `npc/track-postings.*` are accepted as-is and the manifest points at them.
 #[cfg(windows)]
 fn install_npc(
-    zip: &mut ZipArchive<File>,
+    source: &mut impl PackageSource,
     ready: &Path,
     cancel: &AtomicBool,
     status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
 ) -> Result<serde_json::Value> {
-    let root = zip_prefix(zip, "npc");
+    let root = source.prefix("npc");
     for name in NPC_FILES {
         let name = with_prefix(name, &root, "npc/");
-        extract(zip, ready, &name, cancel)?;
+        source.extract(&name, ready, cancel, status, progress)?;
     }
-    let packed = zip
-        .file_names()
-        .any(|name| name == "GameSub/prepare-needed.txt");
+    let packed = source.has("prepare-needed.txt");
     if packed {
         for name in NPC_PACKED {
             let name = if name.starts_with(".distribution/") {
@@ -1273,7 +1450,7 @@ fn install_npc(
             } else {
                 (*name).to_owned()
             };
-            extract(zip, ready, &name, cancel)?;
+            source.extract(&name, ready, cancel, status, progress)?;
         }
         resource_prepare::restore_npc(ready, cancel, status)?;
         fs::remove_dir_all(ready.join(".distribution"))?;
@@ -1285,11 +1462,8 @@ fn install_npc(
             "track-postings.packed.npy",
         ] {
             let name = format!("{root}{name}");
-            if zip
-                .file_names()
-                .any(|candidate| candidate == format!("GameSub/{name}"))
-            {
-                extract(zip, ready, &name, cancel)?;
+            if source.has(&name) {
+                source.extract(&name, ready, cancel, status, progress)?;
             }
         }
     }
@@ -1322,17 +1496,16 @@ fn install_npc(
 
 #[cfg(windows)]
 fn install_police(
-    zip: &mut ZipArchive<File>,
+    source: &mut impl PackageSource,
     ready: &Path,
     cancel: &AtomicBool,
     status: &impl Fn(String),
+    progress: &impl Fn(u64, u64),
 ) -> Result<serde_json::Value> {
-    let root = zip_prefix(zip, "police");
-    let stem = police_stem(zip, &root);
+    let root = source.prefix("police");
+    let stem = police_stem(source, &root);
     let path = |template: &str| with_prefix(template, &root, "police/").replace("{stem}", stem);
-    let packed = zip
-        .file_names()
-        .any(|name| name == "GameSub/prepare-needed.txt");
+    let packed = source.has("prepare-needed.txt");
     let listed = if packed {
         &POLICE_PACKED[..]
     } else {
@@ -1353,22 +1526,17 @@ fn install_police(
         })
         .collect();
     for name in &names {
-        let present = zip
-            .file_names()
-            .any(|candidate| candidate == format!("GameSub/{name}"));
+        let present = source.has(name);
         // 新布局的数据库包可能把字幕库单独发布；缺少字幕时跳过，不阻止安装。
         if !present && name.contains(".subtitles.") {
             continue;
         }
-        extract(zip, ready, name, cancel)?;
+        source.extract(name, ready, cancel, status, progress)?;
     }
     for template in POLICE_OPTIONAL {
         let name = path(template);
-        if zip
-            .file_names()
-            .any(|candidate| candidate == format!("GameSub/{name}"))
-        {
-            extract(zip, ready, &name, cancel)?;
+        if source.has(&name) {
+            source.extract(&name, ready, cancel, status, progress)?;
         }
     }
     if packed {
@@ -1414,16 +1582,366 @@ fn install_police(
 
 /// 包里真正的警频前缀。上游四种命名装的是同一份库，先认 `unified`，都没有才退回。
 #[cfg(windows)]
-fn police_stem(zip: &mut ZipArchive<File>, root: &str) -> &'static str {
+fn police_stem(source: &impl PackageSource, root: &str) -> &'static str {
     for stem in POLICE_STEMS {
         for suffix in [".tracks.sqlite", ".tracks.sqlite.zst", ".engine.json"] {
-            let probe = format!("GameSub/{root}{stem}{suffix}");
-            if zip.file_names().any(|name| name == probe) {
+            let probe = format!("{root}{stem}{suffix}");
+            if source.has(&probe) {
                 return stem;
             }
         }
     }
     "unified"
+}
+
+/// 下载完整包里一个条目时的一段分卷区间。
+#[cfg(windows)]
+struct DownloadTask {
+    url: String,
+    first: u64,
+    last: u64,
+    expected: u64,
+    path: PathBuf,
+}
+
+/// 完整版分卷按需提取来源：中央目录和资源清单已读出，具体条目在安装时
+/// 用并行 Range 下载到临时分片，再按顺序解压、校验 CRC。
+#[cfg(windows)]
+struct BundleSource {
+    archive: RemoteArchive,
+    fetcher: release_catalog::Curl,
+    parts: Vec<BundlePart>,
+    pack: Pack,
+    total: u64,
+    done: u64,
+    uncompressed_total: u64,
+    max_compressed: u64,
+    has_npc_track_index: bool,
+    cache: PathBuf,
+}
+
+#[cfg(windows)]
+impl BundleSource {
+    fn new(pack: Pack, parts: &[BundlePart], cache: &Path) -> Result<Self> {
+        let mut fetcher = release_catalog::Curl;
+        for part in parts {
+            let size = fetcher
+                .size(&part.url)?
+                .ok_or_else(|| format!("读不到完整包分卷 {} 的大小。", part.name))?;
+            if size != part.size {
+                return Err(format!(
+                    "完整包分卷 {} 的大小已变化，请点「检查更新」后再试。",
+                    part.name
+                )
+                .into());
+            }
+        }
+        let archive = RemoteArchive::open(&mut fetcher, parts)?;
+        if archive.entry("GameSub/resources.json").is_none() {
+            return Err("完整包里缺少资源清单。".into());
+        }
+        let entries = full_package::pack_entries(archive.entries(), pack);
+        if entries.is_empty() {
+            return Err(format!("完整包里没有{}资源。", pack.label()).into());
+        }
+        let total = entries
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.compressed));
+        let uncompressed_total = entries
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.uncompressed));
+        let max_compressed = entries
+            .iter()
+            .map(|entry| entry.compressed)
+            .max()
+            .unwrap_or(0);
+        let has_npc_track_index = archive
+            .entry("GameSub/npc/track-postings.index.json")
+            .is_some();
+        Ok(Self {
+            archive,
+            fetcher,
+            parts: parts.to_vec(),
+            pack,
+            total,
+            done: 0,
+            uncompressed_total,
+            max_compressed,
+            has_npc_track_index,
+            cache: cache.to_path_buf(),
+        })
+    }
+
+    fn disk_need(&self) -> u64 {
+        let mut need = self
+            .uncompressed_total
+            .saturating_add(self.max_compressed)
+            .saturating_add(512 << 20);
+        if self.pack == Pack::Npc && !self.has_npc_track_index {
+            // 官方展开版 NPC 没有逐轨索引，安装时会现场生成一份。
+            let extra = self
+                .archive
+                .entry("GameSub/npc/npc.postings.packed.npy")
+                .map_or(128 << 20, |entry| entry.uncompressed);
+            need = need.saturating_add(extra).saturating_add(64 << 20);
+        }
+        need
+    }
+
+    fn advance(&mut self, compressed: u64, progress: &dyn Fn(u64, u64)) {
+        self.done = self.done.saturating_add(compressed).min(self.total);
+        progress(self.done, self.total);
+    }
+
+    fn extract_inner(
+        &mut self,
+        entry: &ZipEntry,
+        data_offset: u64,
+        target: &Path,
+        task_dir: &Path,
+        cancel: &AtomicBool,
+        status: &dyn Fn(String),
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
+        if entry.compressed == 0 {
+            return full_package::inflate_files(
+                &[],
+                entry.method,
+                entry.uncompressed,
+                entry.crc32,
+                target,
+                cancel,
+            );
+        }
+        let tasks = build_download_tasks(&self.parts, data_offset, entry.compressed, task_dir)?;
+        let mut children = Vec::new();
+        for (index, task) in tasks.iter().enumerate() {
+            let log = task_dir.join(format!("{index}.log"));
+            let mut command = release_catalog::curl()?;
+            command
+                .args([
+                    "--connect-timeout",
+                    "20",
+                    "--max-time",
+                    "43200",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "30",
+                    "--retry-all-errors",
+                ])
+                .arg("--range")
+                .arg(format!("{}-{}", task.first, task.last))
+                .arg("--output")
+                .arg(&task.path)
+                .arg(&task.url)
+                .stdout(std::process::Stdio::null())
+                .stderr(File::create(&log)?);
+            match command.spawn() {
+                Ok(child) => children.push((child, log)),
+                Err(error) => {
+                    for (child, _) in children.iter_mut() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return Err(format!("无法开始下载完整包资源：{error}").into());
+                }
+            }
+        }
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                for (child, _) in children.iter_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err("下载已取消。".into());
+            }
+            let mut running = false;
+            let mut failed: Option<usize> = None;
+            let mut bytes = 0u64;
+            for (index, (child, _)) in children.iter_mut().enumerate() {
+                bytes = bytes.saturating_add(
+                    fs::metadata(&tasks[index].path)
+                        .map_or(0, |info| info.len())
+                        .min(tasks[index].expected),
+                );
+                match child.try_wait() {
+                    Ok(Some(exit)) if exit.success() => {}
+                    Ok(Some(_)) => {
+                        failed = Some(index);
+                        break;
+                    }
+                    Ok(None) => running = true,
+                    Err(_) => {
+                        failed = Some(index);
+                        break;
+                    }
+                }
+            }
+            let total_done = self.done.saturating_add(bytes.min(entry.compressed));
+            progress(total_done, self.total);
+            status(format!(
+                "正在从完整包下载{}… {} / {}",
+                self.pack.label(),
+                size_text(total_done),
+                size_text(self.total)
+            ));
+            if let Some(index) = failed {
+                for (child, _) in children.iter_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let log = fs::read_to_string(&children[index].1).unwrap_or_default();
+                let detail: String = log.trim().chars().take(200).collect();
+                return Err(format!("完整包资源下载失败（{}）。\n{detail}", entry.name).into());
+            }
+            if !running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let mut paths = Vec::with_capacity(tasks.len());
+        for task in &tasks {
+            let actual = fs::metadata(&task.path).map_or(0, |info| info.len());
+            if actual != task.expected {
+                return Err(format!(
+                    "完整包资源下载不完整（{}，期望 {} 字节，收到 {} 字节）。",
+                    entry.name, task.expected, actual
+                )
+                .into());
+            }
+            paths.push(task.path.clone());
+        }
+        full_package::inflate_files(
+            &paths,
+            entry.method,
+            entry.uncompressed,
+            entry.crc32,
+            target,
+            cancel,
+        )
+        .map_err(|error| format!("完整包条目 {} 解压校验失败：{error}", entry.name).into())
+    }
+}
+
+#[cfg(windows)]
+impl PackageSource for BundleSource {
+    fn prefix(&self, folder: &str) -> String {
+        let probe = format!("GameSub/recognition/{folder}/");
+        if self
+            .archive
+            .entries()
+            .iter()
+            .any(|entry| entry.name.starts_with(&probe))
+        {
+            format!("recognition/{folder}/")
+        } else {
+            format!("{folder}/")
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.archive.entry(&format!("GameSub/{name}")).is_some()
+    }
+
+    fn extract(
+        &mut self,
+        name: &str,
+        ready: &Path,
+        cancel: &AtomicBool,
+        status: &dyn Fn(String),
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
+        check_cancel(cancel)?;
+        let full_name = format!("GameSub/{name}");
+        let entry = self
+            .archive
+            .entry(&full_name)
+            .cloned()
+            .ok_or_else(|| format!("完整包里没有 {name}。"))?;
+        let target = ready.join(name);
+        // 上次取消或中断留下的文件要按长度 + CRC 确认后才跳过。
+        if fs::metadata(&target).is_ok_and(|info| info.len() == entry.uncompressed)
+            && crc32(&target)? == entry.crc32
+        {
+            self.advance(entry.compressed, progress);
+            return Ok(());
+        }
+        check_cancel(cancel)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let data_offset = self.archive.data_offset(&mut self.fetcher, &entry)?;
+        let task_dir = self
+            .cache
+            .join("bundle-parts")
+            .join(component(&entry.name))
+            .join(entry.header_offset.to_string());
+        let _ = fs::remove_dir_all(&task_dir);
+        fs::create_dir_all(&task_dir)?;
+        let result = self.extract_inner(
+            &entry,
+            data_offset,
+            &target,
+            &task_dir,
+            cancel,
+            status,
+            progress,
+        );
+        let _ = fs::remove_dir_all(&task_dir);
+        result?;
+        self.advance(entry.compressed, progress);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn build_download_tasks(
+    parts: &[BundlePart],
+    offset: u64,
+    len: u64,
+    directory: &Path,
+) -> Result<Vec<DownloadTask>> {
+    let segments = if len >= 64 << 20 {
+        SEGMENTS
+    } else if len >= 8 << 20 {
+        2
+    } else {
+        1
+    };
+    let span = len.div_ceil(segments as u64);
+    let mut tasks = Vec::new();
+    let mut position = 0u64;
+    let mut index = 0usize;
+    while position < len {
+        let take = span.min(len - position);
+        for piece in full_package::range_pieces(parts, offset + position, take)? {
+            tasks.push(DownloadTask {
+                url: parts[piece.part].url.clone(),
+                first: piece.start,
+                last: piece.end,
+                expected: piece.len(),
+                path: directory.join(index.to_string()),
+            });
+            index += 1;
+        }
+        position += take;
+    }
+    Ok(tasks)
+}
+
+#[cfg(windows)]
+fn component(name: &str) -> String {
+    name.chars()
+        .take(80)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -1869,5 +2387,105 @@ mod tests {
                 "电台与播客字幕需要先更新识别库，本次已跳过；请更新对应识别库后再勾选字幕语言包。"
             )
         );
+    }
+
+    struct DirSource {
+        root: std::path::PathBuf,
+    }
+
+    impl super::PackageSource for DirSource {
+        fn prefix(&self, folder: &str) -> String {
+            if self
+                .root
+                .join(format!("GameSub/recognition/{folder}"))
+                .is_dir()
+            {
+                format!("recognition/{folder}/")
+            } else {
+                format!("{folder}/")
+            }
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.root.join("GameSub").join(name).is_file()
+        }
+
+        fn extract(
+            &mut self,
+            name: &str,
+            ready: &std::path::Path,
+            cancel: &std::sync::atomic::AtomicBool,
+            _status: &dyn Fn(String),
+            _progress: &dyn Fn(u64, u64),
+        ) -> hearclear::Result<()> {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("下载已取消。".into());
+            }
+            let target = ready.join(name);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(self.root.join("GameSub").join(name), &target)?;
+            Ok(())
+        }
+    }
+
+    /// 用真实 v2.2.5.9 完整包的 GameSub 目录跑一遍新的安装来源记录与语言包提取。
+    #[test]
+    fn a_full_package_directory_installs_with_languages_and_source_record() {
+        let Ok(root) = std::env::var("HEARCLEAR_FULL_GAME_SUB") else {
+            return;
+        };
+        let target = std::env::temp_dir().join(format!("hc-dir-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::create_dir_all(&target).unwrap();
+        let mut source = DirSource {
+            root: std::path::PathBuf::from(root),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let origin = serde_json::json!({
+            "kind": "bundle",
+            "tag": "v2.2.5.9",
+            "published": "2026-12-16",
+            "revision": "rev-test",
+        });
+        let outcome = super::install_database_from_source(
+            super::Pack::Radio,
+            &mut source,
+            &target,
+            "2026.12.16".parse().unwrap(),
+            Some("rev-test"),
+            Some(&origin),
+            &cancel,
+            &|_| {},
+            &|_, _| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, super::RadioInstall::Installed));
+        let installed = target.join(".hearclear-libraries/radio/2026.12.16");
+        assert!(installed.join("languages/zh-Hans/radio.sqlite").is_file());
+        assert!(installed.join("languages/zh-Hant/radio.sqlite").is_file());
+        let manifest = std::fs::read_to_string(installed.join("resources.json")).unwrap();
+        assert!(manifest.contains("\"kind\": \"bundle\""), "{manifest}");
+        assert!(
+            manifest.contains("\"revision\": \"rev-test\""),
+            "{manifest}"
+        );
+        let details = hearclear::database_version::installed_details(
+            &target,
+            hearclear::radio::Channel::Radio,
+        )
+        .unwrap()
+        .expect("已安装");
+        assert_eq!(details.version.to_string(), "2026.12.16");
+        assert_eq!(details.revision.as_deref(), Some("rev-test"));
+        assert_eq!(
+            details
+                .source
+                .as_ref()
+                .and_then(|source| source.tag.as_deref()),
+            Some("v2.2.5.9")
+        );
+        let _ = std::fs::remove_dir_all(&target);
     }
 }

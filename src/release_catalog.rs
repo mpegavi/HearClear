@@ -11,6 +11,7 @@
 
 use crate::{
     database_version::{DatabaseVersion, BUNDLED_VERSION},
+    full_package::{self, BundlePart},
     radio::Channel,
     release_feed::{self, FeedAsset},
     Result,
@@ -76,6 +77,27 @@ impl Pack {
             Self::Police => "9b7c8893a8080e6ed0accdd86ebab10e4b767629dffe839b774e8fa066429721",
         }
     }
+
+    /// 完整包里识别库所在的目录名。
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Radio => "radio",
+            Self::Music => "music",
+            Self::Npc => "npc",
+            Self::Police => "police",
+        }
+    }
+
+    /// 独立数据库发行版 `2026.12.7` 里各库的修订号。完整包里修订号相同的库
+    /// 说明自独立包以后没有变化，不需要再下载几个 GB 的完整包。
+    pub fn bundled_revision(self) -> &'static str {
+        match self {
+            Self::Radio => "2026-12-07-snapmatic-mix-v1",
+            Self::Music => "2026-12-05-csv-polish-v2-zh-Hans-zh-Hant",
+            Self::Npc => "2026-12-05-street-dogwalker-v5-packed-v1",
+            Self::Police => "ee1740748603203501742270f54bf848a3fbe18891996f82ebd0c83d55356d97",
+        }
+    }
 }
 
 /// Only `*-Upgrade.zip` counts: the full packs are called
@@ -101,6 +123,17 @@ pub fn date_of(published_at: &str) -> Option<String> {
     release_feed::date_of(published_at)
 }
 
+/// 一个可安装项来自哪里：独立的数据库 ZIP，还是某个应用完整版里按需提取的资源。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Source {
+    /// 上游单独发布的 `LocalizationPlus-Database-*.zip`。
+    #[default]
+    Independent,
+    /// 应用完整版分卷 ZIP：只按 HTTP Range 取识别资源，不下载程序本体。
+    Bundle { tag: String, parts: Vec<BundlePart> },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Download {
     pub version: DatabaseVersion,
@@ -108,9 +141,30 @@ pub struct Download {
     pub digest: String,
     pub size: Option<u64>,
     pub url: String,
-    /// 发布日（`YYYY-MM-DD`）。上游的版本号本身就是日期，但 `2026.12.7` 和
+    /// 发布日（`YYYY-MM-DD`）。上游的版本号本身就是日期，`2026.12.7` 和
     /// `2026.12.20` 放一起看不出版序，界面上要显式写清是哪天发的。
     pub published: Option<String>,
+    /// 资源清单里的修订号；和已装修订相同时说明内容一致。
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub source: Source,
+}
+
+/// 完整版里某个识别库的修订与压缩体积。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundlePack {
+    pub revision: String,
+    pub size: u64,
+}
+
+/// 最新完整版（分卷 ZIP64）里能按需提取的识别资源。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bundle {
+    pub tag: String,
+    pub published: Option<String>,
+    pub parts: Vec<BundlePart>,
+    pub packs: [Option<BundlePack>; 4],
 }
 
 /// 上游的增量更新包（`*-Upgrade.zip`，解包后是 `subtitle-update/`）。
@@ -129,6 +183,8 @@ pub struct Catalog {
     pub newest: DatabaseVersion,
     pub packages: [Option<Download>; 4],
     pub upgrade: Option<Upgrade>,
+    /// 最新应用完整版里按需提取的识别资源；没有完整版（或读取失败）时为空。
+    pub bundle: Option<Bundle>,
     pub status: Option<String>,
     /// 只有内置兼容版可下载。
     pub offline: bool,
@@ -140,6 +196,24 @@ pub struct Catalog {
 /// tests answer with a page that was recorded earlier.
 pub trait Fetcher {
     fn get(&mut self, url: &str) -> Result<String>;
+
+    /// 询问远端文件的准确字节数（HEAD）。目录探测完整包分卷时需要。
+    fn size(
+        &mut self,
+        _url: &str,
+    ) -> std::result::Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(None)
+    }
+
+    /// 用 HTTP Range 读取闭区间 `[first, last]` 的字节。
+    fn range(
+        &mut self,
+        _url: &str,
+        _first: u64,
+        _last: u64,
+    ) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        Err("这个来源不支持分段读取。".into())
+    }
 }
 
 impl Catalog {
@@ -224,6 +298,9 @@ impl Catalog {
                 size: item.size,
                 url: format!("{DOWNLOADS}/{}/{}", database.tag, item.filename),
                 published: database.published.clone(),
+                revision: (version == BUNDLED_VERSION)
+                    .then(|| Pack::ALL[index].bundled_revision().to_owned()),
+                source: Source::Independent,
             });
         }
         // 增量包挂在应用发行版下（`v2.2.5.2` 这种 tag），和数据库整包不是
@@ -268,6 +345,17 @@ impl Catalog {
         if packages.iter().all(Option::is_none) {
             return Err("发布页里没有带校验值的数据库附件。".into());
         }
+        let bundle = discover_bundle(
+            fetcher,
+            releases
+                .iter()
+                .filter(|release| {
+                    !release.tag.starts_with(TAG_PREFIX) && looks_like_app_tag(&release.tag)
+                })
+                .map(|release| (release.tag.clone(), release.published.clone())),
+        );
+        apply_bundle(&mut packages, bundle.as_ref());
+        drop_superseded_upgrade(&mut upgrade, bundle.as_ref(), &packages);
         let incomplete = packages
             .iter()
             .any(|item| item.as_ref().is_none_or(|item| item.version < version));
@@ -275,6 +363,7 @@ impl Catalog {
             newest: version,
             packages,
             upgrade,
+            bundle,
             status: incomplete.then(|| "部分库暂缺可验证的最新附件，版本以各项标注为准。".into()),
             offline: false,
             cached: false,
@@ -289,6 +378,19 @@ impl Catalog {
         let mut newest = None;
         let text = fetcher.get(&format!("{RELEASES}?per_page=100&page=1"))?;
         let releases: Vec<Release> = serde_json::from_str(&text)?;
+        let candidates: Vec<(String, Option<String>)> = releases
+            .iter()
+            .filter(|release| {
+                !release.draft && !release.prerelease && !release.tag_name.starts_with(TAG_PREFIX)
+            })
+            .map(|release| {
+                (
+                    release.tag_name.clone(),
+                    release.published_at.as_deref().and_then(date_of),
+                )
+            })
+            .filter(|(tag, _)| looks_like_app_tag(tag))
+            .collect();
         for release in releases {
             if release.draft || release.prerelease {
                 continue;
@@ -352,6 +454,9 @@ impl Catalog {
                     size: Some(asset.size),
                     url: format!("{DOWNLOADS}/{}/{}", release.tag_name, filename),
                     published: published.clone(),
+                    revision: (version == BUNDLED_VERSION)
+                        .then(|| pack.bundled_revision().to_owned()),
+                    source: Source::Independent,
                 });
             }
         }
@@ -359,6 +464,9 @@ impl Catalog {
         if packages.iter().all(Option::is_none) {
             return Err("资源附件缺少校验值。".into());
         }
+        let bundle = discover_bundle(fetcher, candidates.into_iter());
+        apply_bundle(&mut packages, bundle.as_ref());
+        drop_superseded_upgrade(&mut upgrade, bundle.as_ref(), &packages);
         let incomplete = packages
             .iter()
             .any(|item| item.as_ref().is_none_or(|item| item.version < newest));
@@ -366,6 +474,7 @@ impl Catalog {
             newest,
             packages,
             upgrade,
+            bundle,
             status: incomplete.then(|| "部分库暂缺可验证的最新附件，版本以各项标注为准。".into()),
             offline: false,
             cached: false,
@@ -388,9 +497,12 @@ impl Catalog {
                         pack.filename("2026.12.7")
                     ),
                     published: None,
+                    revision: Some(pack.bundled_revision().into()),
+                    source: Source::Independent,
                 })
             }),
             upgrade: None,
+            bundle: None,
             status: Some(format!(
                 "暂时查不到可用版本。可下载内置兼容版 {}。\n{error}",
                 BUNDLED_VERSION
@@ -402,6 +514,7 @@ impl Catalog {
         self.packages
             .iter()
             .filter_map(|item| item.as_ref())
+            .filter(|item| matches!(item.source, Source::Independent))
             .filter_map(|item| item.published.as_deref())
             .max()
             .unwrap_or("日期不详")
@@ -416,6 +529,7 @@ impl Catalog {
             newest: catalog.newest.to_string(),
             packages: catalog.packages.clone(),
             upgrade: catalog.upgrade.clone(),
+            bundle: catalog.bundle.clone(),
         };
         if let Ok(text) = serde_json::to_string_pretty(&file) {
             let _ = std::fs::write(dir.join(CACHE_FILE), text);
@@ -431,6 +545,7 @@ impl Catalog {
             newest,
             packages: file.packages,
             upgrade: file.upgrade,
+            bundle: file.bundle,
             status: None,
             offline: false,
             cached: true,
@@ -441,6 +556,253 @@ impl Catalog {
 /// 数据库 tag 里的版本号。
 fn version_of(tag: &str) -> Option<DatabaseVersion> {
     tag.strip_prefix(TAG_PREFIX)?.parse().ok()
+}
+
+/// 应用发行版的 tag（`v2.2.5.9` 这种）；数据库发行版另走一路。
+fn looks_like_app_tag(tag: &str) -> bool {
+    !tag.starts_with(TAG_PREFIX) && matches!(tag.as_bytes().first(), Some(b'v' | b'V'))
+}
+
+/// 把发布日 `YYYY-MM-DD` 变成安装目录用的版本号 `YYYY.M.D`。
+pub fn version_from_date(date: &str) -> Option<DatabaseVersion> {
+    date.replace('-', ".").parse().ok()
+}
+
+/// 已装的资源是否已经和 `download` 是同一份内容。
+///
+/// 版本号更大当然是；或者资源清单里的修订号相同（完整版可能只升了程序版本，
+/// 识别库没变），也不用再把同样的内容装一遍。
+pub fn is_current(
+    download: &Download,
+    installed_version: Option<DatabaseVersion>,
+    installed_revision: Option<&str>,
+) -> bool {
+    let Some(installed_version) = installed_version else {
+        return false;
+    };
+    if installed_version >= download.version {
+        return true;
+    }
+    match (download.revision.as_deref(), installed_revision) {
+        (Some(offered), Some(installed)) if !offered.is_empty() => offered == installed,
+        _ => false,
+    }
+}
+
+/// 从应用完整版的附件里按分卷号分组：只认 `*.zip.001/002/...` 连续编号的
+/// 完整版，按总体积从小到大排（NVIDIA 和 AMD 两个完整版的识别资源相同）。
+fn split_groups(assets: &[FeedAsset]) -> Vec<Vec<FeedAsset>> {
+    let mut groups: std::collections::BTreeMap<String, std::collections::BTreeMap<u32, FeedAsset>> =
+        std::collections::BTreeMap::new();
+    for asset in assets {
+        let Some((prefix, number)) = asset.name.rsplit_once(".zip.") else {
+            continue;
+        };
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(index) = number.parse::<u32>() else {
+            continue;
+        };
+        if index == 0 || !prefix.to_ascii_lowercase().contains("full") {
+            continue;
+        }
+        groups
+            .entry(prefix.to_string())
+            .or_default()
+            .insert(index, asset.clone());
+    }
+    let mut found: Vec<Vec<FeedAsset>> = Vec::new();
+    for (_, parts) in groups {
+        let mut ordered = Vec::new();
+        for index in 1..=parts.len() as u32 {
+            let Some(asset) = parts.get(&index) else {
+                ordered.clear();
+                break;
+            };
+            ordered.push(asset.clone());
+        }
+        if ordered.len() >= 2 {
+            found.push(ordered);
+        }
+    }
+    found.sort_by_key(|parts| {
+        parts.iter().fold(0u64, |sum, asset| {
+            sum.saturating_add(asset.size.unwrap_or(0))
+        })
+    });
+    found
+}
+
+fn pack_for_resource(id: &str) -> Option<Pack> {
+    match id {
+        "radio" => Some(Pack::Radio),
+        "music" => Some(Pack::Music),
+        "npc" => Some(Pack::Npc),
+        id if id == "police_unified" || id.starts_with("police") => Some(Pack::Police),
+        _ => None,
+    }
+}
+
+/// 找最新应用完整版，并用 Range 读中央目录和 `GameSub/resources.json`。
+/// 任何一步读不到都只是没有完整包可用，不影响独立数据库发行版。
+fn discover_bundle(
+    fetcher: &mut impl Fetcher,
+    candidates: impl Iterator<Item = (String, Option<String>)>,
+) -> Option<Bundle> {
+    let mut tried = 0;
+    for (tag, published) in candidates {
+        if tried >= 4 {
+            break;
+        }
+        tried += 1;
+        let Some(published) = published.filter(|date| version_from_date(date).is_some()) else {
+            continue;
+        };
+        let Ok(assets) = assets_of(fetcher, &tag) else {
+            continue;
+        };
+        for group in split_groups(&assets) {
+            if let Ok(bundle) = probe_bundle(fetcher, &tag, &published, &group) {
+                return Some(bundle);
+            }
+        }
+    }
+    None
+}
+
+fn probe_bundle(
+    fetcher: &mut impl Fetcher,
+    tag: &str,
+    published: &str,
+    assets: &[FeedAsset],
+) -> Result<Bundle> {
+    let mut parts = Vec::with_capacity(assets.len());
+    for asset in assets {
+        let url = format!("{DOWNLOADS}/{tag}/{}", asset.name);
+        let size = fetcher
+            .size(&url)?
+            .filter(|size| *size > 0)
+            .ok_or_else(|| format!("读不到分卷 {} 的大小。", asset.name))?;
+        parts.push(BundlePart {
+            name: asset.name.clone(),
+            url,
+            size,
+        });
+    }
+    let archive = full_package::RemoteArchive::open(fetcher, &parts)?;
+    let text = archive.read_entry(fetcher, "GameSub/resources.json")?;
+    let document: serde_json::Value = serde_json::from_slice(&text)?;
+    let mut packs: [Option<BundlePack>; 4] = [None, None, None, None];
+    for row in document["resources"].as_array().into_iter().flatten() {
+        let Some(id) = row["id"].as_str() else {
+            continue;
+        };
+        let Some(revision) = row["revision"].as_str().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let Some(pack) = pack_for_resource(id) else {
+            continue;
+        };
+        let entries = full_package::pack_entries(archive.entries(), pack);
+        if entries.is_empty() {
+            continue;
+        }
+        let size = entries
+            .iter()
+            .fold(0u64, |total, entry| total.saturating_add(entry.compressed));
+        packs[pack as usize] = Some(BundlePack {
+            revision: revision.to_owned(),
+            size,
+        });
+    }
+    if packs.iter().all(Option::is_none) {
+        return Err("完整包里没有可识别的识别资源。".into());
+    }
+    Ok(Bundle {
+        tag: tag.to_owned(),
+        published: Some(published.to_owned()),
+        parts,
+        packs,
+    })
+}
+
+/// 完整包里的某个库修订和当前独立包不同、而且完整版发布得更晚时，用它替换
+/// 该库的下载项。独立数据库新版本出现后仍由独立包优先，不盲目拉完整包。
+fn apply_bundle(packages: &mut [Option<Download>; 4], bundle: Option<&Bundle>) {
+    let Some(bundle) = bundle else {
+        return;
+    };
+    let Some(bundle_version) = bundle.published.as_deref().and_then(version_from_date) else {
+        return;
+    };
+    let Some(first_part) = bundle.parts.first() else {
+        return;
+    };
+    for pack in Pack::ALL {
+        let index = pack as usize;
+        let Some(item) = &bundle.packs[index] else {
+            continue;
+        };
+        let replace = match &packages[index] {
+            None => true,
+            Some(current) if matches!(current.source, Source::Independent) => {
+                let newer_date = match (current.published.as_deref(), bundle.published.as_deref()) {
+                    (Some(old), Some(new)) => new > old,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                current.version == BUNDLED_VERSION
+                    && pack.bundled_revision() != item.revision
+                    && newer_date
+                    && bundle_version > current.version
+            }
+            Some(_) => false,
+        };
+        if replace {
+            packages[index] = Some(Download {
+                version: bundle_version,
+                filename: format!("{}-{}.bundle", bundle.tag, pack.folder()),
+                digest: String::new(),
+                size: Some(item.size),
+                url: format!("{DOWNLOADS}/{}/{}", bundle.tag, first_part.name),
+                published: bundle.published.clone(),
+                revision: Some(item.revision.clone()),
+                source: Source::Bundle {
+                    tag: bundle.tag.clone(),
+                    parts: bundle.parts.clone(),
+                },
+            });
+        }
+    }
+}
+
+/// 完整包已经更新了警频库时，旧的 `*-Upgrade.zip` 增量补丁就被取代了，
+/// 不再在设置页里提示，免得用户重复安装。
+fn drop_superseded_upgrade(
+    upgrade: &mut Option<Upgrade>,
+    bundle: Option<&Bundle>,
+    packages: &[Option<Download>; 4],
+) {
+    let Some(bundle) = bundle else {
+        return;
+    };
+    let offers_police = packages[Pack::Police as usize]
+        .as_ref()
+        .is_some_and(|download| matches!(download.source, Source::Bundle { .. }));
+    if !offers_police {
+        return;
+    }
+    let superseded = upgrade.as_ref().is_some_and(|old| {
+        match (old.published.as_deref(), bundle.published.as_deref()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(old), Some(new)) => old <= new,
+        }
+    });
+    if superseded {
+        *upgrade = None;
+    }
 }
 
 fn assets_of(fetcher: &mut impl Fetcher, tag: &str) -> Result<Vec<FeedAsset>> {
@@ -507,6 +869,8 @@ struct CacheFile {
     newest: String,
     packages: [Option<Download>; 4],
     upgrade: Option<Upgrade>,
+    #[serde(default)]
+    bundle: Option<Bundle>,
 }
 
 #[cfg(test)]
@@ -723,5 +1087,236 @@ mod tests {
             "ee2b6118fca4ab3d1dd165d3032815c1a171045393a9c9f1e708eec464fd9195"
         );
         assert_eq!(upgrade.published.as_deref(), Some("2026-12-10"));
+    }
+
+    use crate::full_package;
+
+    struct BundlePage {
+        pages: HashMap<String, String>,
+        parts: HashMap<String, Vec<u8>>,
+    }
+
+    impl Fetcher for BundlePage {
+        fn get(&mut self, url: &str) -> Result<String> {
+            self.pages
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("no page for {url}").into())
+        }
+        fn size(&mut self, url: &str) -> Result<Option<u64>> {
+            Ok(self.parts.get(url).map(|body| body.len() as u64))
+        }
+        fn range(&mut self, url: &str, first: u64, last: u64) -> Result<Vec<u8>> {
+            let body = self
+                .parts
+                .get(url)
+                .ok_or_else(|| format!("no part {url}"))?;
+            Ok(body
+                .get(first as usize..=last as usize)
+                .ok_or("range out of bounds")?
+                .to_vec())
+        }
+    }
+
+    const BUNDLE_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <updated>2026-12-16T16:20:56Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/owner/repo/releases/tag/v2.2.5.9"/>
+    <content type="html">&lt;p&gt;完整版&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <updated>2026-12-07T11:57:22Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/owner/repo/releases/tag/localizationplus-db-2026.12.7"/>
+    <content type="html">&lt;p&gt;四库&lt;/p&gt;
+&lt;p&gt;752cbc5989043e1823670ee5f25161eb730424a6d623ffcccd90371cb5705186  LocalizationPlus-Database-Radio-2026.12.7.zip&lt;/p&gt;
+&lt;p&gt;b8fa55e98699c6a19a0a9612b8650a69946d120b3231d70df1e56ea6a59be3d8  LocalizationPlus-Database-Music-2026.12.7.zip&lt;/p&gt;
+&lt;p&gt;59e95a3fbc1a602ab12f02780d0c74ffccabf9b3a3e5015f47881e62a3efc991  LocalizationPlus-Database-NPC-2026.12.7.zip&lt;/p&gt;
+&lt;p&gt;9b7c8893a8080e6ed0accdd86ebab10e4b767629dffe839b774e8fa066429721  LocalizationPlus-Database-Police-2026.12.7.zip&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+
+    fn bundle_pages() -> BundlePage {
+        let files: Vec<(&str, &[u8])> = vec![
+            (
+                "GameSub/resources.json",
+                br#"{"version":1,"resources":[
+                    {"id":"radio","revision":"2026-12-07-snapmatic-mix-v1"},
+                    {"id":"music","revision":"2026-12-05-csv-polish-v2-zh-Hans-zh-Hant"},
+                    {"id":"npc","revision":"2026-12-05-street-dogwalker-v5-packed-v1"},
+                    {"id":"police_unified","revision":"c9c53ff4116304484ac0b9423e689e4d6f33e620f801a46ae5db6e66f5bf2d25"}
+                ]}"#,
+            ),
+            ("GameSub/radio/engine.json", b"radio"),
+            ("GameSub/music/engine.json", b"music"),
+            ("GameSub/npc/engine.json", b"npc"),
+            ("GameSub/police/unified.engine.json", b"police"),
+            (
+                "GameSub/languages/zh-Hans/police_unified.sqlite",
+                b"police-language",
+            ),
+        ];
+        let (mut parts, bodies) = full_package::fixture::split_zip(&files, &[96, 192]);
+        let mut part_map = HashMap::new();
+        let mut html = String::new();
+        for (index, (part, body)) in parts.iter_mut().zip(bodies).enumerate() {
+            part.name = format!(
+                "Veyra-LocalizationPlus-2.2.5.9-NVIDIA-Full-Windows-x64.zip.{:03}",
+                index + 1
+            );
+            part.url = format!("{DOWNLOADS}/v2.2.5.9/{}", part.name);
+            part_map.insert(part.url.clone(), body);
+            html.push_str(&format!(
+                "<div><a href=\"/o/r/releases/download/v2.2.5.9/{0}\">{0}</a><span>10.0 MB</span></div>\n",
+                part.name
+            ));
+        }
+        let mut pages = pages().pages;
+        pages.insert(FEED.to_string(), BUNDLE_FEED.to_string());
+        pages.insert(format!("{ASSETS}/v2.2.5.9"), html);
+        BundlePage {
+            pages,
+            parts: part_map,
+        }
+    }
+
+    #[test]
+    fn a_newer_full_package_only_replaces_the_library_whose_revision_changed() {
+        let mut page = bundle_pages();
+        let catalog = Catalog::check(&mut page, None);
+        assert!(!catalog.offline, "status: {:?}", catalog.status);
+        let bundle = catalog.bundle.as_ref().expect("完整包");
+        assert_eq!(bundle.tag, "v2.2.5.9");
+        assert_eq!(bundle.published.as_deref(), Some("2026-12-16"));
+        for pack in [Pack::Radio, Pack::Music, Pack::Npc] {
+            let download = catalog.get(pack).expect("独立包");
+            assert_eq!(download.version.to_string(), "2026.12.7");
+            assert_eq!(download.source, Source::Independent);
+        }
+        let police = catalog.get(Pack::Police).expect("警频包");
+        assert_eq!(police.version.to_string(), "2026.12.16");
+        assert_eq!(
+            police.revision.as_deref(),
+            Some("c9c53ff4116304484ac0b9423e689e4d6f33e620f801a46ae5db6e66f5bf2d25")
+        );
+        match &police.source {
+            Source::Bundle { tag, parts } => {
+                assert_eq!(tag, "v2.2.5.9");
+                assert_eq!(parts.len(), 3);
+            }
+            _ => panic!("警频应从完整包提取"),
+        }
+        assert!(police.size.unwrap() > 0);
+        assert_eq!(police.published.as_deref(), Some("2026-12-16"));
+    }
+
+    #[test]
+    fn the_full_package_source_survives_the_catalog_cache() {
+        let root = std::env::temp_dir().join(format!("hc-bundle-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut page = bundle_pages();
+        let fresh = Catalog::check(&mut page, Some(&root));
+        assert!(fresh.bundle.is_some());
+        struct Dead;
+        impl Fetcher for Dead {
+            fn get(&mut self, _url: &str) -> Result<String> {
+                Err("403".into())
+            }
+        }
+        let mut dead = Dead;
+        let recalled = Catalog::check(&mut dead, Some(&root));
+        assert!(recalled.cached);
+        let bundle = recalled.bundle.as_ref().expect("缓存的完整包");
+        assert_eq!(bundle.tag, "v2.2.5.9");
+        assert!(matches!(
+            recalled.get(Pack::Police).unwrap().source,
+            Source::Bundle { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_newer_full_package_supersedes_the_old_police_upgrade() {
+        let bundle = Bundle {
+            tag: "v2.2.5.9".into(),
+            published: Some("2026-12-16".into()),
+            parts: vec![BundlePart {
+                name: "pkg.zip.001".into(),
+                url: "u".into(),
+                size: 1,
+            }],
+            packs: [
+                None,
+                None,
+                None,
+                Some(BundlePack {
+                    revision: "new".into(),
+                    size: 123,
+                }),
+            ],
+        };
+        let mut packages: [Option<Download>; 4] = [None, None, None, None];
+        packages[Pack::Police as usize] = Some(Download {
+            version: BUNDLED_VERSION,
+            filename: "police.zip".into(),
+            digest: "d".into(),
+            size: None,
+            url: "u".into(),
+            published: Some("2026-12-07".into()),
+            revision: Some(Pack::Police.bundled_revision().into()),
+            source: Source::Independent,
+        });
+        apply_bundle(&mut packages, Some(&bundle));
+        let police = packages[Pack::Police as usize].as_ref().unwrap();
+        assert_eq!(police.version.to_string(), "2026.12.16");
+        assert_eq!(police.revision.as_deref(), Some("new"));
+        let mut upgrade = Some(Upgrade {
+            filename: "old-Upgrade.zip".into(),
+            digest: "d".into(),
+            size: None,
+            url: "u".into(),
+            published: Some("2026-12-10".into()),
+        });
+        drop_superseded_upgrade(&mut upgrade, Some(&bundle), &packages);
+        assert!(upgrade.is_none());
+    }
+
+    #[test]
+    fn a_revision_match_counts_as_current_even_with_different_dates() {
+        let download = Download {
+            version: "2026.12.16".parse().unwrap(),
+            filename: "f".into(),
+            digest: String::new(),
+            size: Some(1),
+            url: "u".into(),
+            published: Some("2026-12-16".into()),
+            revision: Some("rev-c9".into()),
+            source: Source::Bundle {
+                tag: "v2.2.5.9".into(),
+                parts: Vec::new(),
+            },
+        };
+        assert!(!is_current(&download, None, None));
+        assert!(!is_current(
+            &download,
+            Some("2026.12.7".parse().unwrap()),
+            Some("rev-old")
+        ));
+        assert!(is_current(
+            &download,
+            Some("2026.12.16".parse().unwrap()),
+            None
+        ));
+        assert!(is_current(
+            &download,
+            Some("2026.12.7".parse().unwrap()),
+            Some("rev-c9")
+        ));
+        assert_eq!(
+            version_from_date("2026-12-16").unwrap().to_string(),
+            "2026.12.16"
+        );
+        assert!(version_from_date("2026-12").is_none());
     }
 }

@@ -16,7 +16,8 @@ pub use hearclear::release_catalog::{Catalog, Download, Upgrade};
 /// How long the setup window waits before asking GitHub again.
 pub const LIST_FRESHNESS: Duration = Duration::from_secs(180);
 
-struct Curl;
+/// 设置窗口、目录探测和完整包按需提取共用的 curl 客户端。
+pub(crate) struct Curl;
 
 impl Fetcher for Curl {
     fn get(&mut self, url: &str) -> Result<String> {
@@ -36,6 +37,59 @@ impl Fetcher for Curl {
             return Err(curl_error(&response.stderr).into());
         }
         Ok(String::from_utf8_lossy(&response.stdout).into_owned())
+    }
+
+    fn size(&mut self, url: &str) -> Result<Option<u64>> {
+        let response = curl()?
+            .args(["--head", "--max-time", "30", "--connect-timeout", "10"])
+            .arg(url)
+            .stderr(Stdio::piped())
+            .output()?;
+        if !response.status.success() {
+            return Err(curl_error(&response.stderr).into());
+        }
+        Ok(String::from_utf8_lossy(&response.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<u64>().ok())
+                    .flatten()
+            })
+            .last())
+    }
+
+    fn range(&mut self, url: &str, first: u64, last: u64) -> Result<Vec<u8>> {
+        let expected = last
+            .checked_sub(first)
+            .and_then(|span| span.checked_add(1))
+            .ok_or("分段读取范围无效。")?;
+        let response = curl()?
+            .args([
+                "--max-time",
+                "120",
+                "--connect-timeout",
+                "15",
+                "--max-filesize",
+            ])
+            .arg(expected.to_string())
+            .arg("--range")
+            .arg(format!("{first}-{last}"))
+            .arg(url)
+            .stderr(Stdio::piped())
+            .output()?;
+        if !response.status.success() {
+            return Err(curl_error(&response.stderr).into());
+        }
+        if response.stdout.len() as u64 != expected {
+            return Err(format!(
+                "分段读取长度不符（期望 {expected} 字节，收到 {} 字节）。",
+                response.stdout.len()
+            )
+            .into());
+        }
+        Ok(response.stdout)
     }
 }
 

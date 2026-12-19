@@ -8,8 +8,11 @@ use super::{
     theme, ui,
 };
 use hearclear::{
-    database_version::{installed_version, DatabaseVersion, BUNDLED_VERSION},
+    database_version::{
+        installed_details, installed_version, DatabaseVersion, InstalledDetails, BUNDLED_VERSION,
+    },
     radio::Channel,
+    release_catalog::{Download, Source},
     runtime_status::{ChannelStatus, Report},
     Channels, NpcMode, Result, Settings,
 };
@@ -1004,12 +1007,34 @@ impl SetupWindow {
                     .packages
                     .iter()
                     .flatten()
+                    .filter(|item| matches!(item.source, Source::Independent))
                     .filter_map(|item| item.published.as_deref())
                     .max();
                 let mut hint = format!("{label} {}", catalog.newest);
                 if let Some(date) = published {
                     use std::fmt::Write;
                     let _ = write!(hint, " · 上传 {date}");
+                }
+                let bundle_offer =
+                    catalog
+                        .packages
+                        .iter()
+                        .flatten()
+                        .find_map(|item| match &item.source {
+                            Source::Bundle { tag, .. } => {
+                                Some((tag.as_str(), item.published.as_deref()))
+                            }
+                            Source::Independent => None,
+                        });
+                if let (Some((tag, bundle_date)), Some(bundle)) =
+                    (bundle_offer, catalog.bundle.as_ref())
+                {
+                    use std::fmt::Write;
+                    let date = bundle_date.or(bundle.published.as_deref());
+                    let _ = write!(hint, "；完整包 {tag}");
+                    if let Some(date) = date {
+                        let _ = write!(hint, " · 上传 {date}");
+                    }
                 }
                 set_text(self.download_hint, &hint);
                 let mut status = String::new();
@@ -1018,6 +1043,28 @@ impl SetupWindow {
                         status.push_str(explanation);
                         status.push('\n');
                     }
+                }
+                let bundle_parts: Vec<String> = Pack::ALL
+                    .into_iter()
+                    .filter_map(|pack| {
+                        let item = catalog.get(pack)?;
+                        matches!(item.source, Source::Bundle { .. }).then(|| match item.size {
+                            Some(size) => {
+                                format!("{}（约 {}）", pack.label(), resources::size_text(size))
+                            }
+                            None => pack.label().to_owned(),
+                        })
+                    })
+                    .collect();
+                if !bundle_parts.is_empty() {
+                    let tag = catalog
+                        .bundle
+                        .as_ref()
+                        .map_or("完整版", |bundle| bundle.tag.as_str());
+                    status.push_str(&format!(
+                        "完整包 {tag} 提供更新的{}：只按需提取识别资源，不用下载整个程序。\n",
+                        bundle_parts.join("、")
+                    ));
                 }
                 status.push_str(note);
                 set_text(self.status, &status);
@@ -1121,13 +1168,31 @@ impl SetupWindow {
         (outdated, mismatched)
     }
 
-    /// 这个识别库当前有没有比已装版本更新的整库可下载。
+    /// 这个识别库当前有没有比已装内容更新的整库可下载。
     fn pack_update_available(&self, pack: Pack) -> bool {
-        let current = installed_version(&self.resource_dir, pack.channel())
+        let installed = installed_details(&self.resource_dir, pack.channel())
             .ok()
             .flatten();
         let download = self.catalog.as_ref().and_then(|catalog| catalog.get(pack));
-        download.is_some_and(|asset| current.is_none_or(|current| current < asset.version))
+        download.is_some_and(|asset| !resources::install_is_current(asset, installed.as_ref()))
+    }
+
+    /// 已安装资源的简短说法：独立包写版本号，完整包写「完整包 vX」。
+    fn installed_label(&self, details: &InstalledDetails) -> String {
+        match details.source.as_ref() {
+            Some(source) if source.kind == "bundle" => {
+                format!("完整包 {}", source.tag.as_deref().unwrap_or("完整版"))
+            }
+            _ => details.version.to_string(),
+        }
+    }
+
+    /// 下载项的简短说法：来自完整包时写完整包 tag，否则写数据库版本号。
+    fn download_label(&self, download: &Download) -> String {
+        match &download.source {
+            Source::Bundle { tag, .. } => format!("完整包 {tag}"),
+            Source::Independent => download.version.to_string(),
+        }
     }
 
     fn refresh_download_options(&self) {
@@ -1135,31 +1200,39 @@ impl SetupWindow {
             hearclear::subtitle_updates::music_features(&self.resource_dir, &self.language);
         // 复选框本身只写包名，版本与体积放在同一行右侧的状态文字里。
         for (index, (pack, button)) in Pack::ALL.into_iter().zip(self.packs).enumerate() {
-            let current = installed_version(&self.resource_dir, pack.channel())
+            let installed = installed_details(&self.resource_dir, pack.channel())
                 .ok()
                 .flatten();
             let download = self.catalog.as_ref().and_then(|catalog| catalog.get(pack));
             let mut detail = String::new();
-            match (current, download) {
-                (Some(current), Some(download)) if current >= download.version => {
-                    detail = format!("已安装 {current} · 已是最新");
+            match (installed.as_ref(), download) {
+                (Some(installed), Some(download))
+                    if resources::install_is_current(download, Some(installed)) =>
+                {
+                    detail = format!("已安装 {} · 已是最新", self.installed_label(installed));
                 }
-                (Some(current), Some(download)) => {
-                    detail = format!("已安装 {current} · 可更新到 {}", download.version);
+                (Some(installed), Some(download)) => {
+                    detail = format!(
+                        "已安装 {} · 可更新到 {}",
+                        self.installed_label(installed),
+                        self.download_label(download)
+                    );
                     append_size(&mut detail, download.size);
                 }
                 (None, Some(download)) => {
-                    detail = format!("未安装 · 可安装 {}", download.version);
+                    detail = format!("未安装 · 可安装 {}", self.download_label(download));
                     append_size(&mut detail, download.size);
                 }
-                (Some(current), None) => detail = format!("已安装 {current}"),
+                (Some(installed), None) => {
+                    detail = format!("已安装 {}", self.installed_label(installed));
+                }
                 (None, None) => {
                     if self.catalog.is_some() {
                         detail = "暂无可下载版本".into();
                     }
                 }
             }
-            if pack == Pack::Music && current.is_some() && !music_features.mission_lyrics {
+            if pack == Pack::Music && installed.is_some() && !music_features.mission_lyrics {
                 detail.push_str(" · 不含剧情歌曲");
             }
             if let Some(date) = download.and_then(|item| item.published.as_deref()) {
@@ -1300,12 +1373,12 @@ impl SetupWindow {
         let mut bytes = 0u64;
         let mut known_size = true;
         for (pack, button) in Pack::ALL.into_iter().zip(self.packs) {
-            let current = installed_version(&self.resource_dir, pack.channel())
+            let installed = installed_details(&self.resource_dir, pack.channel())
                 .ok()
                 .flatten();
             let download = self.catalog.as_ref().and_then(|catalog| catalog.get(pack));
-            let available =
-                download.is_some_and(|asset| current.is_none_or(|current| current < asset.version));
+            let available = download
+                .is_some_and(|asset| !resources::install_is_current(asset, installed.as_ref()));
             let mut chosen = checked(button);
             if settle && chosen && !available {
                 preferences::set_checked(button, false);
@@ -1644,7 +1717,12 @@ impl SetupWindow {
         // 写成编号清单：整库 → 增量包 → 字幕语言包，和后台线程执行的次序一致。
         let mut plan: Vec<String> = Vec::new();
         for (pack, asset) in &selected {
-            let mut line = format!("{}. {} {}", plan.len() + 1, pack.label(), asset.version);
+            let mut line = format!(
+                "{}. {} {}",
+                plan.len() + 1,
+                pack.label(),
+                self.download_label(asset)
+            );
             append_size(&mut line, asset.size);
             plan.push(line);
         }
@@ -1676,10 +1754,18 @@ impl SetupWindow {
             plan.push(line);
         }
         let plan = plan.join("\n");
+        let bundle_hint = if selected
+            .iter()
+            .any(|(_, asset)| matches!(asset.source, Source::Bundle { .. }))
+        {
+            "完整包只按需提取所选识别库，不下载程序本体。\n\n"
+        } else {
+            ""
+        };
         if !confirm(
             self.hwnd,
             &format!(
-                "将按下面的顺序安装到：\n{}\n\n{plan}\n\n这里已存在的同名资源会被覆盖，继续吗？",
+                "将按下面的顺序安装到：\n{}\n\n{bundle_hint}{plan}\n\n这里已存在的同名资源会被覆盖，继续吗？",
                 self.resource_dir.display()
             ),
         ) {
