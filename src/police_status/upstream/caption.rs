@@ -17,30 +17,42 @@ const BODY_OUT_MS: f64 = 60.0;
 const BODY_IN_ROLE_MS: f64 = 140.0;
 const BODY_IN_SAME_MS: f64 = 120.0;
 const ROW_GAP: f32 = 8.0;
-const HORIZONTAL_PADDING: f32 = 14.0;
-const INLINE_GAP: f32 = 8.0;
-const CAPTION_CORNER_RADIUS: f32 = 0.0;
-const RADIO_ICON_SIZE: f32 = 20.0;
-const SPEAKER_GAP: f32 = 6.0;
+/// 上游 `plate.horizontalPadding` = 12。
+const HORIZONTAL_PADDING: f32 = 12.0;
+/// 上游 `captionRow` 的 spacing = 9（说话人徽标列与正文列之间）。
+const COLUMN_GAP: f32 = 9.0;
+/// 上游 `captionCornerRadius` = 2。
+const CAPTION_CORNER_RADIUS: f32 = 2.0;
+/// 上游说话人徽标里的图标是 12×12。
+const RADIO_ICON_SIZE: f32 = 12.0;
+/// 徽标底板的内边距（上游 `channelBadge.width = speakerContent.width + 8`）。
+const BADGE_PADDING: f32 = 8.0;
+/// 上游 `radiusBadge` = 1。
+const BADGE_RADIUS: f32 = 1.0;
+/// 底板左侧的频道色条宽度。
+const RAIL_WIDTH: f32 = 3.0;
+/// 上游 `captionMinWidth` = min(nativeMinimapWidth, captionWidthLimit)。
+const CAPTION_MIN_WIDTH: f32 = 300.0;
+/// 上游 `captionMaxWidth` = 500。
+const CAPTION_MAX_WIDTH: f32 = 500.0;
 const SOURCE_GAP: f32 = 3.0;
 
-const C_CAPTION_BG: Color = Color::rgba(5.0 / 255.0, 8.0 / 255.0, 10.0 / 255.0, 0.55);
+/// 上游 `cCaptionBg` = rgba(0.055,0.055,0.055,0.60)。
+const C_CAPTION_BG: Color = Color::rgba(0.055, 0.055, 0.055, 0.60);
+/// 上游 `cCaptionStroke` = rgba(1,1,1,0.22)。
+const C_CAPTION_STROKE: Color = Color::rgba(1.0, 1.0, 1.0, 0.22);
 const C_INK_PRIMARY: Color = Color::rgb(255, 255, 255);
-const C_SUBTITLE_TEXT: Color = Color::rgb(245, 245, 245);
-const C_PRIMARY_CHINESE: Color = Color::rgb(250, 250, 250);
 const C_TEXT2: Color = Color::rgba(1.0, 1.0, 1.0, 0.66);
+/// 上游 `cSourceText` = #C4C4C4。
+const C_SOURCE_TEXT: Color = Color::rgb(0xC4, 0xC4, 0xC4);
+/// 上游 `channelInk`：调度中心 #E9E0C6、警员 #91B6DF、空中支援 #7FC7D0、
+/// 军方 #AFC49B、空中单位 #96CEDB、其余 #BEC4CA。
 const C_DISPATCHER: Color = Color::rgb(0xE9, 0xE0, 0xC6);
 const C_OFFICER: Color = Color::rgb(0x91, 0xB6, 0xDF);
-const C_AIR: Color = Color::rgb(0x96, 0xCE, 0xDB);
+const C_AIR_DISPATCH: Color = Color::rgb(0x7F, 0xC7, 0xD0);
+const C_AIR_UNIT: Color = Color::rgb(0x96, 0xCE, 0xDB);
 const C_MILITARY: Color = Color::rgb(0xAF, 0xC4, 0x9B);
-
-fn radio_text_scale(px: f32) -> f32 {
-    if px > 0.0 {
-        1.0 - 1.5 / px
-    } else {
-        1.0
-    }
-}
+const C_RADIO_DEFAULT: Color = Color::rgb(0xBE, 0xC4, 0xCA);
 
 fn has_kana(text: &str) -> bool {
     text.chars()
@@ -82,34 +94,27 @@ fn speaker_icon(role: &str) -> &'static str {
 fn channel_ink(role: &str) -> Color {
     match role {
         "dispatcher" => C_DISPATCHER,
+        "officer" => C_OFFICER,
+        "air_dispatch" => C_AIR_DISPATCH,
+        "air_unit" => C_AIR_UNIT,
         "military" => C_MILITARY,
-        "air_dispatch" | "air_unit" => C_AIR,
-        _ => C_OFFICER,
+        _ => C_RADIO_DEFAULT,
     }
 }
 
-fn primary_ink(text: &str) -> Color {
-    if is_chinese_caption(text) {
-        C_PRIMARY_CHINESE
-    } else {
-        C_SUBTITLE_TEXT
-    }
+/// 上游字幕正文统一用 `cInkPrimary`（#FFFFFF）。
+fn primary_ink(_text: &str) -> Color {
+    C_INK_PRIMARY
 }
 
-fn source_weight(text: &str) -> Weight {
-    if is_chinese_caption(text) {
-        Weight::Medium
-    } else {
-        Weight::Regular
-    }
+fn source_weight(_text: &str) -> Weight {
+    // 上游 sourceTicker 与正文同用 Font.Medium。
+    Weight::Medium
 }
 
-fn source_ink(text: &str) -> Color {
-    if is_chinese_caption(text) {
-        Color::rgb(0xFA, 0xFA, 0xFA)
-    } else {
-        Color::rgba(1.0, 1.0, 1.0, 0.55)
-    }
+/// 上游 `cSourceText` = #C4C4C4（英文原文行）。
+fn source_ink(_text: &str) -> Color {
+    C_SOURCE_TEXT
 }
 
 /// 上游 `captionFont`：含中日韩统一表意文字时用中文字体（1.448em 行高），
@@ -267,6 +272,17 @@ impl Presence {
                     from: 0.0,
                     to: 1.0,
                     duration: SIDE_ENTER_MS / 1000.0,
+                });
+            } else if self.motion.is_some_and(|motion| motion.to < 1.0) {
+                // 退场途中重新激活：停掉退场，从当前进度倒回进入。
+                if let Some(motion) = self.motion {
+                    self.progress = motion.linear(now).clamp(0.0, 1.0);
+                }
+                self.motion = (self.progress < 1.0).then(|| Tween {
+                    start: now,
+                    from: self.progress,
+                    to: 1.0,
+                    duration: (SIDE_ENTER_MS * f64::from(1.0 - self.progress)) / 1000.0,
                 });
             } else if !was_active || (self.motion.is_none() && self.progress < 1.0) {
                 // 上游 refresh 会先停掉当前动画，再按剩余进度重开进入动画。
@@ -577,16 +593,15 @@ fn ticker_pages(
     out
 }
 
-fn speaker_width(label: &str, metrics: &dyn Metrics) -> f32 {
-    if label.is_empty() {
-        0.0
-    } else {
-        let size = metrics.px(Px::Label);
-        (metrics.advance(&format!("{label}:"), size, Weight::Medium) * radio_text_scale(size))
-            .ceil()
-            + RADIO_ICON_SIZE
-            + SPEAKER_GAP
-    }
+/// 上游 `plate.badgeReserve`：按最长的两个说话人标签量宽再加 24，
+/// 换角色时正文列不会左右跳。
+fn badge_reserve(metrics: &dyn Metrics) -> f32 {
+    let size = metrics.px(Px::Label);
+    metrics
+        .advance("调度中心", size, Weight::Medium)
+        .max(metrics.advance("空中支援", size, Weight::Medium))
+        .ceil()
+        + 24.0
 }
 
 struct Plate {
@@ -708,18 +723,15 @@ impl Plate {
     fn body_height(&self, metrics: &dyn Metrics) -> f32 {
         let primary_text = single_line(&self.presented.text);
         let primary_size = metrics.px(Px::Caption);
-        let mut height = (metrics.line_height_for(&primary_text, primary_size, Weight::Medium)
-            * radio_text_scale(primary_size))
-        .ceil();
+        let mut height = metrics
+            .line_height_for(&primary_text, primary_size, Weight::Medium)
+            .ceil();
         if self.source_visible() {
             let source_text = single_line(&self.presented.source_text);
             let source_size = metrics.px(Px::Source);
-            let source = (metrics.source_line_height(
-                &source_text,
-                source_size,
-                source_weight(&source_text),
-            ) * radio_text_scale(source_size))
-            .ceil();
+            let source = metrics
+                .source_line_height(&source_text, source_size, source_weight(&source_text))
+                .ceil();
             height += SOURCE_GAP + source;
         }
         height
@@ -733,22 +745,19 @@ impl Plate {
         let lead = if value.text.is_empty() {
             0.0
         } else {
-            speaker_width(value.label, metrics)
+            badge_reserve(metrics)
         };
         let primary_size = metrics.px(Px::Caption);
-        let primary = metrics.advance(&single_line(&value.text), primary_size, Weight::Medium)
-            * radio_text_scale(primary_size);
+        let primary = metrics.advance(&single_line(&value.text), primary_size, Weight::Medium);
         let source = if value.show_english && !value.source_text.is_empty() {
             let source_text = single_line(&value.source_text);
             let source_size = metrics.px(Px::Source);
             metrics.advance(&source_text, source_size, source_weight(&source_text))
-                * radio_text_scale(source_size)
         } else {
             0.0
         };
-        (primary.max(source)
-            + if lead > 0.0 { lead + INLINE_GAP } else { 0.0 }
-            + 2.0 * HORIZONTAL_PADDING)
+        // 上游 `measureWidth`：文本宽 + 徽标预留 + 34（左右留白与列间距）。
+        (primary.max(source) + if lead > 0.0 { lead + 34.0 } else { 0.0 })
             .max(limits.min_width)
             .min(limits.max_width)
             .ceil()
@@ -1342,20 +1351,17 @@ impl CaptionEngine {
                 let row_width = (layout_width - 2.0 * HORIZONTAL_PADDING).max(0.0);
                 let primary_text = single_line(&presented.text);
                 let primary_size = metrics.px(Px::Caption);
-                let primary_scale = radio_text_scale(primary_size);
-                let primary_line_h =
-                    (metrics.line_height_for(&primary_text, primary_size, Weight::Medium)
-                        * primary_scale)
-                        .ceil()
-                        .max(1.0);
+                let primary_line_h = metrics
+                    .line_height_for(&primary_text, primary_size, Weight::Medium)
+                    .ceil()
+                    .max(1.0);
                 let source_visible = presented.show_english && !presented.source_text.is_empty();
                 let source_text = single_line(&presented.source_text);
                 let source_size = metrics.px(Px::Source);
-                let source_scale = radio_text_scale(source_size);
                 let source_weight = source_weight(&source_text);
                 let source_line_h = if source_visible {
-                    (metrics.source_line_height(&source_text, source_size, source_weight)
-                        * source_scale)
+                    metrics
+                        .source_line_height(&source_text, source_size, source_weight)
                         .ceil()
                         .max(1.0)
                 } else {
@@ -1372,58 +1378,93 @@ impl CaptionEngine {
                 let badge_reserve = if presented.text.is_empty() {
                     0.0
                 } else {
-                    speaker_width(presented.label, metrics)
+                    badge_reserve(metrics)
                 };
                 let active = slot.input.is_some();
                 let layout_settled = slot.layout_settled();
                 let reading_len = presented.text.encode_utf16().count();
                 let body_alpha = slot.body_level * plate_opacity;
 
-                // Speaker column: 20px icon + colored "role:" label (no badge chip).
+                // 频道色条：上游 policeCaptionChannelRail，贴在展开的那一侧。
                 if !presented.text.is_empty() {
-                    let badge_x = row_x;
+                    let rail_x = if align_right {
+                        bg_rect.right() - RAIL_WIDTH
+                    } else {
+                        bg_rect.x
+                    };
+                    elements.push(Element::Rect {
+                        rect: Rect::new(
+                            rail_x,
+                            bg_rect.y + CAPTION_CORNER_RADIUS,
+                            RAIL_WIDTH,
+                            (row_space - 2.0 * CAPTION_CORNER_RADIUS).max(0.0),
+                        ),
+                        color: slot.tone.value.with_alpha(0.72 + 0.28 * slot.channel_pulse),
+                    });
+                }
+
+                // 说话人徽标：上游 channelBadge（圆角 1 的小底板 + 12px 图标 + 11px 标签）。
+                if !presented.text.is_empty() {
                     let badge_level = slot.badge_level * plate_opacity;
-                    let icon_alpha = badge_level * (0.85 + 0.15 * slot.icon_pulse);
+                    let label_text = presented.label.to_owned();
+                    let label_size = metrics.px(Px::Label);
+                    let label_w = metrics
+                        .advance(&label_text, label_size, Weight::Medium)
+                        .ceil();
+                    let label_h = metrics
+                        .line_height_for(&label_text, label_size, Weight::Medium)
+                        .ceil()
+                        .max(12.0);
+                    let content_w = RADIO_ICON_SIZE + 4.0 + label_w;
+                    let chip_w = content_w + BADGE_PADDING;
+                    let chip_h = label_h + BADGE_PADDING;
+                    let chip_x = row_x + (badge_reserve - chip_w) * 0.5;
+                    let chip_y = row_top + (row_h - chip_h) * 0.5;
+                    let tone =
+                        metrics.ink(InkKind::Prefix, slot.tone.value.with_alpha(badge_level));
+                    elements.push(Element::RoundRect {
+                        rect: Rect::new(chip_x, chip_y, chip_w, chip_h),
+                        radius: BADGE_RADIUS,
+                        fill: Some(
+                            slot.tone
+                                .value
+                                .with_alpha(0.07 + 0.10 * slot.channel_pulse)
+                                .with_alpha(badge_level),
+                        ),
+                        stroke: Some(Stroke {
+                            color: slot
+                                .tone
+                                .value
+                                .with_alpha(0.30 + 0.35 * slot.channel_pulse)
+                                .with_alpha(badge_level),
+                            width: 1.0,
+                        }),
+                        dash: None,
+                    });
                     elements.push(Element::Image {
                         rect: Rect::new(
-                            badge_x,
-                            row_top + (row_h - RADIO_ICON_SIZE) * 0.5,
+                            chip_x + BADGE_PADDING * 0.5,
+                            chip_y + (chip_h - RADIO_ICON_SIZE) * 0.5,
                             RADIO_ICON_SIZE,
                             RADIO_ICON_SIZE,
                         ),
                         name: speaker_icon(presented.role),
-                        alpha: icon_alpha * metrics.ink_alpha(InkKind::Prefix),
+                        alpha: badge_level
+                            * (0.78 + 0.22 * slot.icon_pulse)
+                            * metrics.ink_alpha(InkKind::Prefix),
                     });
-                    let label_text = format!("{}:", presented.label);
-                    let label_size = metrics.px(Px::Label);
-                    let label_scale = radio_text_scale(label_size);
-                    let label_w = (metrics.advance(&label_text, label_size, Weight::Medium)
-                        * label_scale)
-                        .ceil();
-                    let label_h =
-                        (metrics.line_height_for(&label_text, label_size, Weight::Medium)
-                            * label_scale)
-                            .ceil()
-                            .max(1.0);
-                    let label_y = if source_visible {
-                        row_top + (row_h - label_h) * 0.5
-                    } else {
-                        row_top + (primary_line_h - label_h) * 0.5
-                    };
                     let label_rect = Rect::new(
-                        badge_x + RADIO_ICON_SIZE + SPEAKER_GAP,
-                        label_y,
+                        chip_x + BADGE_PADDING * 0.5 + RADIO_ICON_SIZE + 4.0,
+                        chip_y + (chip_h - label_h) * 0.5,
                         label_w.max(1.0),
                         label_h,
                     );
-                    let tone =
-                        metrics.ink(InkKind::Prefix, slot.tone.value.with_alpha(badge_level));
                     plain_caption_text(
                         &mut elements,
                         TextRun {
                             rect: label_rect,
                             text: label_text,
-                            size: label_size * label_scale,
+                            size: label_size,
                             weight: Weight::Medium,
                             color: tone,
                             align: Align::Left,
@@ -1436,7 +1477,7 @@ impl CaptionEngine {
 
                 // Caption body column: primary + optional English source.
                 let lead = if badge_reserve > 0.0 {
-                    badge_reserve + INLINE_GAP
+                    badge_reserve + COLUMN_GAP
                 } else {
                     0.0
                 };
@@ -1456,7 +1497,7 @@ impl CaptionEngine {
                             reduced,
                             reset_key: &presented.key,
                             reading_len,
-                            scale: primary_scale,
+                            scale: 1.0,
                         },
                         metrics,
                     );
@@ -1466,7 +1507,7 @@ impl CaptionEngine {
                         TextRun {
                             rect,
                             text: draw.text,
-                            size: primary_size * primary_scale,
+                            size: primary_size,
                             weight: Weight::Medium,
                             color: metrics.ink(
                                 InkKind::Body,
@@ -1494,7 +1535,7 @@ impl CaptionEngine {
                             reduced,
                             reset_key: &presented.key,
                             reading_len,
-                            scale: source_scale,
+                            scale: 1.0,
                         },
                         metrics,
                     );
@@ -1504,7 +1545,7 @@ impl CaptionEngine {
                         TextRun {
                             rect,
                             text: draw.text,
-                            size: source_size * source_scale,
+                            size: source_size,
                             weight: source_weight,
                             color: metrics.ink(
                                 InkKind::Body,
@@ -1519,6 +1560,17 @@ impl CaptionEngine {
                 }
             }
 
+            // 上游 policeCaptionOutline 在最上层：1px 半透明白描边。
+            elements.push(Element::RoundRect {
+                rect: bg_rect,
+                radius: CAPTION_CORNER_RADIUS,
+                fill: None,
+                stroke: Some(Stroke {
+                    color: C_CAPTION_STROKE.with_alpha(plate_opacity),
+                    width: 1.0,
+                }),
+                dash: None,
+            });
             elements.push(Element::PopClip);
         }
 
@@ -1538,9 +1590,11 @@ impl CaptionEngine {
         align_right: bool,
         metrics: &dyn Metrics,
     ) -> CaptionFrame {
-        let limit = (design_width - 64.0).clamp(0.0, 620.0);
+        // 上游 `captionWidthLimit` = min(500, designWidth - 2×边距)，
+        // `captionMinWidth` = min(300, captionWidthLimit)。
+        let limit = (design_width - 64.0).clamp(0.0, CAPTION_MAX_WIDTH);
         let limits = Limits {
-            min_width: 0.0,
+            min_width: CAPTION_MIN_WIDTH.min(limit),
             max_width: limit,
         };
         let limits_changed = self.limits.is_none_or(|old| {
@@ -2045,7 +2099,8 @@ mod tests {
         let revealed = engine.update(0.36, &items, false, 1920.0, false, &FakeMetrics);
         assert!(revealed.visible);
         assert!(revealed.bounds.w >= 300.0);
-        assert!(revealed.bounds.h >= 48.0, "{}", revealed.bounds.h);
+        // 上游 pxCaption=16：行高 24 + 上下留白 16 = 40。
+        assert!(revealed.bounds.h >= 40.0, "{}", revealed.bounds.h);
         assert!(
             opening_capacity >= revealed.bounds.h,
             "capacity {opening_capacity} must cover full stack height {}",
@@ -2057,9 +2112,9 @@ mod tests {
             "reserved height stays stable while the row reveals"
         );
         let texts = texts(&revealed);
-        assert!(texts.contains(&"调度中心:"));
+        assert!(texts.contains(&"调度中心"));
         assert!(texts.contains(&"各单位注意，最后位置在旧码头。"));
-        // 2.2.5.9 字幕条是直角平铺底板，无描边、无徽标框。
+        // 上游字幕条：2px 圆角底板 + 1px 半透明描边。
         let plate = revealed
             .elements
             .iter()
@@ -2074,8 +2129,22 @@ mod tests {
                 _ => None,
             })
             .expect("plate");
-        assert_eq!(*plate.1, 0.0);
+        assert_eq!(*plate.1, 2.0);
         assert!(plate.2.is_none());
+        assert!(
+            revealed.elements.iter().any(|element| matches!(
+                element,
+                Element::RoundRect {
+                    fill: None,
+                    stroke: Some(stroke),
+                    radius,
+                    ..
+                } if (*radius - 2.0).abs() < 1e-6
+                    && (stroke.width - 1.0).abs() < 1e-6
+                    && stroke.color.a > 0.2
+            )),
+            "上游字幕条有 1px 半透明描边"
+        );
         assert!(revealed.elements.iter().any(|element| matches!(
             element,
             Element::Image {
@@ -2235,7 +2304,7 @@ mod tests {
         let entered = engine.update(0.65, &revised, false, 1920.0, false, &FakeMetrics);
         let texts_now = texts(&entered);
         assert!(texts_now.contains(&"各单位注意，最后位置在西风群岛旧码头。"));
-        assert!(texts_now.contains(&"警员:"));
+        assert!(texts_now.contains(&"警员"));
     }
 
     #[test]
@@ -2248,7 +2317,7 @@ mod tests {
         let frame = engine.update(0.40, &second, false, 1920.0, false, &FakeMetrics);
         let texts_now = texts(&frame);
         assert!(texts_now.contains(&"地面单位正在接近。"), "{texts_now:?}");
-        assert!(texts_now.contains(&"警员:"), "{texts_now:?}");
+        assert!(texts_now.contains(&"警员"), "{texts_now:?}");
         assert!(texts_now.contains(&"各单位注意，最后位置在旧码头。"));
         assert!(engine.slots[0].presence.shown && !engine.slots[0].presence.active);
         assert!(engine.slots[1].presence.shown && engine.slots[1].presence.active);
@@ -2276,8 +2345,14 @@ mod tests {
             .expect("primary");
         let source = main_run(&frame, "All units, stand by.");
         assert!(source.rect.y >= primary.rect.bottom() + 3.0);
-        assert!((source.color.a - 0.55).abs() < 1e-3, "{:?}", source.color);
-        assert_eq!(source.weight, Weight::Regular);
+        // 上游 cSourceText = #C4C4C4，不透明。
+        assert!((source.color.a - 1.0).abs() < 1e-3, "{:?}", source.color);
+        assert!(
+            (source.color.r - 196.0 / 255.0).abs() < 1e-3,
+            "{:?}",
+            source.color
+        );
+        assert_eq!(source.weight, Weight::Medium);
         // 中文原文：亮白、Medium 字重。
         let mut chinese = item("b", "各单位注意。", "dispatcher");
         chinese.source_text = "各单位注意，保持警戒。".to_owned();
@@ -2286,7 +2361,7 @@ mod tests {
         let frame = engine.update(0.0, &[chinese], true, 1920.0, false, &FakeMetrics);
         let original = main_run(&frame, "各单位注意，保持警戒。");
         assert_eq!(original.weight, Weight::Medium);
-        assert!((original.color.r - 0xFA as f32 / 255.0).abs() < 1e-3);
+        assert!((original.color.r - 0xC4 as f32 / 255.0).abs() < 1e-3);
         assert!((original.color.a - 1.0).abs() < 1e-3);
     }
 
@@ -2324,17 +2399,12 @@ mod tests {
     #[test]
     fn speaker_role_controls_badge_label_and_channel_ink() {
         let cases = [
-            (
-                "dispatcher",
-                "调度中心:",
-                C_DISPATCHER,
-                "speaker-dispatcher",
-            ),
-            ("officer", "警员:", C_OFFICER, "speaker-officer"),
-            ("air_dispatch", "空中支援:", C_AIR, "speaker-air"),
-            ("air_unit", "空中单位:", C_AIR, "speaker-air-unit"),
-            ("military", "军方:", C_MILITARY, "speaker-military"),
-            ("", "警频:", C_OFFICER, "speaker-radio"),
+            ("dispatcher", "调度中心", C_DISPATCHER, "speaker-dispatcher"),
+            ("officer", "警员", C_OFFICER, "speaker-officer"),
+            ("air_dispatch", "空中支援", C_AIR_DISPATCH, "speaker-air"),
+            ("air_unit", "空中单位", C_AIR_UNIT, "speaker-air-unit"),
+            ("military", "军方", C_MILITARY, "speaker-military"),
+            ("", "警频", C_RADIO_DEFAULT, "speaker-radio"),
         ];
         for (role, label, ink, icon) in cases {
             let mut engine = CaptionEngine::default();
@@ -2716,7 +2786,7 @@ mod tests {
         let mut engine = CaptionEngine::default();
         let items = [item("a", long, "dispatcher")];
         let frame = engine.update(0.0, &items, true, 1920.0, false, &FakeMetrics);
-        assert_eq!(frame.bounds.w, 620.0);
+        assert_eq!(frame.bounds.w, 500.0);
     }
 
     #[test]
@@ -2803,8 +2873,10 @@ mod tests {
     fn hangul_is_cjk_for_font_metrics_but_not_chinese_primary_ink() {
         assert!(has_cjk("안녕하세요"));
         assert!(!is_chinese_caption("안녕하세요"));
-        assert_ne!(primary_ink("안녕하세요"), C_PRIMARY_CHINESE);
-        assert_eq!(primary_ink("警频"), C_PRIMARY_CHINESE);
+        // 上游字幕正文统一用 cInkPrimary，中英文不再分色。
+        assert_eq!(primary_ink("안녕하세요"), C_INK_PRIMARY);
+        assert_eq!(primary_ink("안녕하세요"), primary_ink("hello"));
+        assert_eq!(primary_ink("警频"), C_INK_PRIMARY);
         // 上游 `captionFont` 的正则只含 Hangul + Han，假名不算 CJK 行高。
         assert!(!has_cjk("カタカナ"));
         assert!(!is_chinese_caption("カタカナ"));
@@ -2845,33 +2917,35 @@ mod tests {
         };
         let metrics = LookMetrics(look);
         let frame = engine.update(0.0, &[entry], true, 1920.0, false, &metrics);
-        let label = main_run(&frame, "警员:");
-        assert!(
-            (label.size - 16.0 * (1.0 - 1.5 / 16.0)).abs() < 0.01,
-            "{}",
-            label.size
-        );
+        let label = main_run(&frame, "警员");
+        assert!((label.size - 16.0).abs() < 0.01, "{}", label.size);
         assert_eq!(
             [label.color.r, label.color.g, label.color.b],
             [1.0, 0.0, 0.0]
         );
         assert!((label.color.a - 0.5).abs() < 1e-3, "{}", label.color.a);
 
-        let body = main_run(&frame, "各单位注意，最后位置在旧码头。");
-        assert!(
-            (body.size - 30.0 * (1.0 - 1.5 / 30.0)).abs() < 0.01,
-            "{}",
-            body.size
-        );
+        // 上游底板最小 300px，长句在减弱动效下按页切，正文 run 按字号找。
+        let body = frame
+            .elements
+            .iter()
+            .find_map(|element| match element {
+                Element::Text(run)
+                    if (run.size - 30.0).abs() < 0.01
+                        && run.color.g > 0.0
+                        && run.color.r == 0.0 =>
+                {
+                    Some(run)
+                }
+                _ => None,
+            })
+            .expect("body run");
+        assert!((body.size - 30.0).abs() < 0.01, "{}", body.size);
         assert_eq!([body.color.r, body.color.g, body.color.b], [0.0, 1.0, 0.0]);
         assert!((body.color.a - 0.25).abs() < 1e-3, "{}", body.color.a);
 
         let source = main_run(&frame, "All units, last seen at the old pier.");
-        assert!(
-            (source.size - 12.0 * (1.0 - 1.5 / 12.0)).abs() < 0.01,
-            "{}",
-            source.size
-        );
+        assert!((source.size - 12.0).abs() < 0.01, "{}", source.size);
         assert_eq!(
             [source.color.r, source.color.g, source.color.b],
             [0.0, 1.0, 0.0]

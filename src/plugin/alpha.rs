@@ -109,12 +109,25 @@ enum FontFace {
     Symbol,
 }
 
+struct WidthEntry {
+    text: Vec<u16>,
+    size: i32,
+    bold: bool,
+    spacing: i32,
+    latin_split: bool,
+    italic: bool,
+    width: i32,
+}
+
 pub struct Surface {
     width: i32,
     height: i32,
     canvas: Bitmap,
     mask: Bitmap,
     fonts: HashMap<(i32, bool, bool, String), HFONT>,
+    /// 文本宽度记忆化：上游引擎每帧会反复量同一段文字（含逐字符省略），
+    /// 避免每次都重新编码 UTF-16 并走 DirectWrite / GDI 测量。
+    widths: HashMap<u64, WidthEntry>,
     font_family: String,
     letter_spacing: i32,
     /// 上游状态卡用单一字体（思源黑体），不把拉丁字符换成 Roboto Condensed。
@@ -139,6 +152,7 @@ impl Surface {
             canvas,
             mask,
             fonts: HashMap::new(),
+            widths: HashMap::new(),
             font_family: AUTO_FONT_FAMILY.into(),
             letter_spacing: 0,
             latin_split: true,
@@ -316,6 +330,7 @@ impl Surface {
     }
 
     fn clear_fonts(&mut self) {
+        self.widths.clear();
         for (_, font) in self.fonts.drain().filter(|&(_, font)| font != 0) {
             unsafe { DeleteObject(font) };
         }
@@ -425,7 +440,92 @@ impl Surface {
     }
 
     pub fn text_width(&mut self, text: &[u16], size: i32, bold: bool) -> i32 {
-        self.measure_width(text, size, bold, FontFace::Subtitle)
+        if text.is_empty() {
+            return 0;
+        }
+        let key = width_key(
+            text.iter().copied(),
+            text.len(),
+            size,
+            bold,
+            self.letter_spacing,
+            self.latin_split,
+            self.italic,
+        );
+        if let Some(entry) = self.widths.get(&key) {
+            if entry.size == size
+                && entry.bold == bold
+                && entry.spacing == self.letter_spacing
+                && entry.latin_split == self.latin_split
+                && entry.italic == self.italic
+                && entry.text.as_slice() == text
+            {
+                return entry.width;
+            }
+        }
+        let width = self.measure_width(text, size, bold, FontFace::Subtitle);
+        if self.widths.len() >= 1024 {
+            self.widths.clear();
+        }
+        self.widths.insert(
+            key,
+            WidthEntry {
+                text: text.to_vec(),
+                size,
+                bold,
+                spacing: self.letter_spacing,
+                latin_split: self.latin_split,
+                italic: self.italic,
+                width,
+            },
+        );
+        width
+    }
+
+    /// 与 `text_width` 相同，但直接从 `&str` 计算哈希，命中时无需分配 UTF-16。
+    pub fn text_width_str(&mut self, text: &str, size: i32, bold: bool) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let (spacing, latin_split, italic) = (self.letter_spacing, self.latin_split, self.italic);
+        let key = width_key(
+            text.encode_utf16(),
+            text.encode_utf16().count(),
+            size,
+            bold,
+            spacing,
+            latin_split,
+            italic,
+        );
+        if let Some(entry) = self.widths.get(&key) {
+            if entry.size == size
+                && entry.bold == bold
+                && entry.spacing == spacing
+                && entry.latin_split == latin_split
+                && entry.italic == italic
+                && entry.text.iter().copied().eq(text.encode_utf16())
+            {
+                return entry.width;
+            }
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let width = self.measure_width(&units, size, bold, FontFace::Subtitle);
+        if self.widths.len() >= 1024 {
+            self.widths.clear();
+        }
+        self.widths.insert(
+            key,
+            WidthEntry {
+                text: units,
+                size,
+                bold,
+                spacing,
+                latin_split,
+                italic,
+                width,
+            },
+        );
+        width
     }
 
     fn measure_width(&mut self, text: &[u16], size: i32, bold: bool, face: FontFace) -> i32 {
@@ -994,6 +1094,32 @@ fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
         right,
         bottom,
     }
+}
+
+fn width_key(
+    units: impl Iterator<Item = u16>,
+    len: usize,
+    size: i32,
+    bold: bool,
+    spacing: i32,
+    latin_split: bool,
+    italic: bool,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(len as u64);
+    for unit in units {
+        mix(u64::from(unit));
+    }
+    mix(u64::from(size as u32));
+    mix(u64::from(bold));
+    mix(u64::from(spacing as u32));
+    mix(u64::from(latin_split));
+    mix(u64::from(italic));
+    hash
 }
 
 fn premultiply(value: u8, alpha: u8) -> u8 {

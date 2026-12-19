@@ -100,6 +100,18 @@ impl Side {
                     to: 1.0,
                     duration: enter_ms / 1000.0,
                 });
+            } else if self.motion.is_some_and(|motion| motion.to < 1.0) {
+                // 退场到一半又重新激活：停掉退场，从当前进度倒回进入，
+                // 不再等退场归零后从 0 重新长出来。
+                if let Some(motion) = self.motion {
+                    self.progress = motion.at(now).clamp(0.0, 1.0);
+                }
+                self.motion = (self.progress < 1.0).then(|| Tween {
+                    start: now,
+                    from: self.progress,
+                    to: 1.0,
+                    duration: (enter_ms * f64::from(1.0 - self.progress)) / 1000.0,
+                });
             } else if self.progress < 1.0 && self.motion.is_none() {
                 self.motion = Some(Tween {
                     start: now,
@@ -406,7 +418,6 @@ pub(crate) struct Engine {
     major: Side,
     major_content: Option<Deployment>,
     displayed: Option<UpstreamStatus>,
-    displayed_signature: String,
     retained_status_time: f64,
     fact_revisions: BTreeMap<String, String>,
     motions: BTreeMap<String, Motion>,
@@ -451,7 +462,6 @@ impl Default for Engine {
             major: Side::default(),
             major_content: None,
             displayed: None,
-            displayed_signature: String::new(),
             retained_status_time: 0.0,
             fact_revisions: BTreeMap::new(),
             motions: BTreeMap::new(),
@@ -537,7 +547,6 @@ impl Engine {
 
     fn reset_presentation(&mut self) {
         self.displayed = None;
-        self.displayed_signature.clear();
         self.fact_revisions.clear();
         self.text_colors.clear();
         self.retained_deployments.clear();
@@ -653,14 +662,11 @@ impl Engine {
                 if next_retained != self.retained_deployments {
                     self.retained_deployments = next_retained;
                 }
-                let signature = format!("{snapshot:?}");
-                if self.displayed.is_none() || signature != self.displayed_signature {
-                    self.displayed_signature = signature;
+                if self.displayed.as_ref() != Some(snapshot) {
                     self.prepare_geometry(snapshot, now, reduced);
                     self.displayed = Some(snapshot.clone());
                 }
             } else if self.displayed.is_some() && !self.status.shown {
-                self.displayed_signature.clear();
                 self.displayed = None;
                 self.fact_revisions.clear();
                 self.text_colors.clear();
@@ -684,7 +690,6 @@ impl Engine {
                 self.major_content = None;
             }
             if self.status.retired && !self.input_visible {
-                self.displayed_signature.clear();
                 self.displayed = None;
                 self.fact_revisions.clear();
                 self.text_colors.clear();
@@ -1322,7 +1327,6 @@ impl Engine {
                 metrics.advance(badge_text, metrics.px(Px::Age), Weight::DemiBold) + 12.0;
             values.push(
                 metrics.advance(&header_title, metrics.px(Px::Headline), Weight::DemiBold)
-                    * card_text_scale(metrics.px(Px::Headline))
                     + 16.0
                     + 2.0 * badge_width.max(age_width),
             );
@@ -1337,7 +1341,7 @@ impl Engine {
                         &mobility_text(mobility),
                         metrics.px(Px::Body),
                         Weight::Medium,
-                    ) * card_text_scale(metrics.px(Px::Body)),
+                    ),
             );
         }
         if let Some(location) = &location {
@@ -1346,8 +1350,7 @@ impl Engine {
                     + CLUE_GAP
                     + metrics.advance("已知位置", metrics.px(Px::Meta), Weight::Medium)
                     + CLUE_GAP
-                    + metrics.advance(&location.place, metrics.px(Px::Body), Weight::Medium)
-                        * card_text_scale(metrics.px(Px::Body)),
+                    + metrics.advance(&location.place, metrics.px(Px::Body), Weight::Medium),
             );
         }
         if !columns.is_empty() || threat.is_some() {
@@ -1385,7 +1388,7 @@ impl Engine {
                                 &appearance_text(&column.person),
                                 metrics.px(Px::Body),
                                 Weight::Medium,
-                            ) * card_text_scale(metrics.px(Px::Body));
+                            );
                         let rows = column
                             .rows
                             .iter()
@@ -1525,6 +1528,16 @@ impl Engine {
             settle_major,
         );
 
+        let pulse = if self.pulse_active && !reduced {
+            let elapsed = (now - self.wanted_pulse_start.unwrap_or(now)).max(0.0);
+            let phase = elapsed * std::f64::consts::TAU / 1.2;
+            0.55 + 0.45 * phase.cos() as f32
+        } else {
+            1.0
+        };
+        let frame_stroke = wanted_rail_tone(wanted_state, pulse).with_alpha(0.62);
+        let frame_dash = wanted_outline(wanted_state).then_some((6.0, 4.0));
+
         let mut elements = Vec::new();
         let mut card_rect = None;
         let mut banner_rect = None;
@@ -1539,7 +1552,7 @@ impl Engine {
             card_rect = Some(card);
             elements.push(Element::RoundRect {
                 rect: card,
-                radius: 0.0,
+                radius: 16.0,
                 fill: Some(C_PLATE_BG),
                 stroke: None,
                 dash: None,
@@ -1561,6 +1574,17 @@ impl Engine {
                 reduced,
                 &card_data,
             );
+            // 上游 policeStatusOutline：2px 圆角内描边，reported / heat_unknown 用虚线。
+            elements.push(Element::RoundRect {
+                rect: card,
+                radius: 16.0,
+                fill: None,
+                stroke: Some(Stroke {
+                    color: frame_stroke,
+                    width: 2.0,
+                }),
+                dash: frame_dash,
+            });
             elements.push(Element::PopClip);
         }
 
@@ -1582,9 +1606,12 @@ impl Engine {
                 banner_rect = Some(Rect::new(0.0, y_base, wrapper_w, wrapper_h));
                 elements.push(Element::RoundRect {
                     rect: banner,
-                    radius: 0.0,
+                    radius: 2.0,
                     fill: Some(C_PLATE_BG),
-                    stroke: None,
+                    stroke: Some(Stroke {
+                        color: frame_stroke,
+                        width: 1.0,
+                    }),
                     dash: None,
                 });
                 if width > 4.0 && height > 4.0 {
@@ -1606,7 +1633,7 @@ impl Engine {
                     );
                     elements.push(Element::RoundRect {
                         rect: chip_rect,
-                        radius: 3.0,
+                        radius: 1.0,
                         fill: Some(tone),
                         stroke: None,
                         dash: None,
@@ -2031,8 +2058,7 @@ mod tests {
             kind: "deployment".to_owned(),
         });
         let first = engine.update(input(0.0, 5.0, true), Some(&status), &[], &FakeMetrics);
-        let body_base = Px::Body.default_size();
-        let body_size = body_base * (1.0 - 0.75 / body_base);
+        let body_size = Px::Body.default_size();
         let page_text = |frame: &Frame| -> Option<String> {
             frame.elements.iter().find_map(|element| match element {
                 Element::Text(run) if (run.size - body_size).abs() < 0.01 && run.clip.is_some() => {
@@ -2225,8 +2251,8 @@ mod tests {
             .iter()
             .find(|run| run.size > 30.0 && run.text.contains("追"))
             .expect("header title");
-        // PX_HEADLINE=20 的 card_text_scale 是 1-0.75/20；换成 40 后由 40 派生。
-        assert!((title.size - (40.0 - 0.75)).abs() < 0.01, "{}", title.size);
+        // 上游 2.2.5.9 不再按字号缩字：标题字号就是设定值。
+        assert!((title.size - 40.0).abs() < 0.01, "{}", title.size);
         assert_eq!(
             [title.color.r, title.color.g, title.color.b],
             [1.0, 0.0, 0.0]
@@ -2240,9 +2266,9 @@ mod tests {
 
         let body = runs
             .iter()
-            .find(|run| run.size > 25.0 && run.size < 30.0)
+            .find(|run| run.size >= 29.0 && run.size <= 30.0)
             .expect("body run sized from text_size");
-        assert!((body.size - (30.0 - 0.75)).abs() < 0.01, "{}", body.size);
+        assert!((body.size - 30.0).abs() < 0.01, "{}", body.size);
         assert_eq!([body.color.r, body.color.g, body.color.b], [0.0, 1.0, 0.0]);
         assert!(
             body.color.a <= 0.25 + 1e-3 && body.color.a >= 0.2,
@@ -2254,7 +2280,7 @@ mod tests {
             .iter()
             .find(|run| run.text.contains("载具") || run.text.contains("已知位置"))
             .expect("meta label");
-        assert!((label.size - (20.0 - 0.75)).abs() < 0.01, "{}", label.size);
+        assert!((label.size - 20.0).abs() < 0.01, "{}", label.size);
         assert_eq!(
             [label.color.r, label.color.g, label.color.b],
             [1.0, 0.0, 0.0]

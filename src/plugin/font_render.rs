@@ -305,7 +305,7 @@ impl Engine {
             }
             layout
         };
-        if cache.len() >= 96 {
+        if cache.len() >= 256 {
             cache.pop_front();
         }
         cache.push_back(Layout {

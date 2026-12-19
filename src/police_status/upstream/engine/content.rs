@@ -7,13 +7,11 @@ use crate::police_status::upstream::scene::{InkKind, Px};
 /// 卡片文字的上游 `cardTextScale` 有效字号：文字整体按比例微缩，但布局测量
 /// 仍以 QML 的 `FontMetrics.advanceWidth`（原始像素字号）为准。
 pub(super) fn card_font_size(px: f32) -> f32 {
-    px * card_text_scale(px)
+    px
 }
 
 pub(super) fn ticker_height(metrics: &dyn Metrics, px: f32, weight: Weight) -> f32 {
-    (metrics.line_height(px, weight) * card_text_scale(px))
-        .ceil()
-        .max(1.0)
+    metrics.line_height(px, weight).ceil().max(1.0)
 }
 
 pub(super) fn raw_line_height(metrics: &dyn Metrics, px: f32, weight: Weight) -> f32 {
@@ -258,14 +256,13 @@ fn ticker_pages(
     metrics: &dyn Metrics,
 ) -> Vec<String> {
     let width = width.max(1.0);
-    let scale = card_text_scale(px);
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();
     for ch in text.chars() {
         if !line.is_empty() {
             let mut candidate = line.clone();
             candidate.push(ch);
-            if metrics.advance(&candidate, px, weight) * scale > width {
+            if metrics.advance(&candidate, px, weight) > width {
                 out.push(std::mem::take(&mut line));
             }
         }
@@ -300,8 +297,7 @@ fn draw_ticker(
         return;
     }
     let line = single_line(text);
-    let scale = card_text_scale(px);
-    let advance = metrics.advance(&line, px, weight) * scale;
+    let advance = metrics.advance(&line, px, weight);
     let overflow = (advance.ceil() - rect.w).max(0.0);
     let text_changed = {
         let state = tickers.entry(key.to_owned()).or_default();
@@ -586,7 +582,7 @@ impl Engine {
             };
             elements.push(Element::RoundRect {
                 rect: badge_rect,
-                radius: 0.0,
+                radius: 1.0,
                 fill: badge_fill,
                 stroke: badge_stroke,
                 dash: None,

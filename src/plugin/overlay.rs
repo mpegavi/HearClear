@@ -68,6 +68,67 @@ const RADIO_BODY_SLIDE_CROSS: i32 = 7;
 /// 同身份进入：标签留在原地，只有正文从左侧 5px 滑入。
 const RADIO_BODY_SLIDE_SAME: i32 = 5;
 
+/// 上一次真正提交给分层窗口的上游画面。上游状态机每帧都会重建绘制指令，
+/// 内容完全一致时跳过整块重画与 `UpdateLayeredWindow`，静态挂屏不再 60fps 空转。
+#[derive(PartialEq)]
+struct UpstreamPaintCache {
+    elements: Vec<Element>,
+    bounds: Rect,
+    origin: [i32; 2],
+    size: [i32; 2],
+    scale: f32,
+    font_family: String,
+    latin_split: bool,
+    letter_spacing: i32,
+}
+
+impl UpstreamPaintCache {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        elements: &[Element],
+        bounds: Rect,
+        origin: [i32; 2],
+        size: [i32; 2],
+        scale: f32,
+        font_family: &str,
+        latin_split: bool,
+        letter_spacing: i32,
+    ) -> bool {
+        self.elements.as_slice() == elements
+            && self.bounds == bounds
+            && self.origin == origin
+            && self.size == size
+            && self.scale == scale
+            && self.font_family == font_family
+            && self.latin_split == latin_split
+            && self.letter_spacing == letter_spacing
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        elements: Vec<Element>,
+        bounds: Rect,
+        origin: [i32; 2],
+        size: [i32; 2],
+        scale: f32,
+        font_family: &str,
+        latin_split: bool,
+        letter_spacing: i32,
+    ) -> Self {
+        Self {
+            elements,
+            bounds,
+            origin,
+            size,
+            scale,
+            font_family: font_family.to_owned(),
+            latin_split,
+            letter_spacing,
+        }
+    }
+}
+
 struct CaptionWindow {
     hwnd: HWND,
     surface: Option<Surface>,
@@ -135,6 +196,9 @@ struct CaptionWindow {
     upstream_stack: Option<(f32, bool, [i32; 2])>,
     /// 上一帧是否有上游警频字幕输入（只影响状态卡静息透明度，提前一帧传入）。
     upstream_caption_hint: bool,
+    /// 上游状态卡 / 警频字幕条上次提交的画面缓存。
+    upstream_paint: Option<UpstreamPaintCache>,
+    upstream_caption_paint: Option<UpstreamPaintCache>,
 }
 
 #[derive(Clone, Copy)]
@@ -267,6 +331,8 @@ impl CaptionWindow {
             upstream_caption_right: false,
             upstream_stack: None,
             upstream_caption_hint: false,
+            upstream_paint: None,
+            upstream_caption_paint: None,
         })
     }
 
@@ -794,6 +860,7 @@ impl CaptionWindow {
         self.upstream_caption_mode = false;
         self.upstream_caption_epoch = None;
         self.upstream_caption_right = false;
+        self.upstream_caption_paint = None;
         self.panel = None;
     }
 
@@ -836,6 +903,7 @@ impl CaptionWindow {
                 self.visible = false;
             }
             self.upstream_stack = None;
+            self.upstream_caption_paint = None;
             return;
         }
         if !self.upstream_caption_mode {
@@ -849,6 +917,7 @@ impl CaptionWindow {
         }
         let (Some(viewport), Some(placement)) = (viewport, panel.or(self.panel)) else {
             self.upstream_stack = None;
+            self.upstream_caption_paint = None;
             if self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.visible = false;
@@ -879,7 +948,8 @@ impl CaptionWindow {
         // 上游警频按 captionFont 规则：中文用正文字体，纯西文换 Roboto Condensed。
         surface.set_latin_split(true);
         let physical_spacing = (letter_spacing as f32 * scale).round() as i32;
-        surface.set_letter_spacing(physical_spacing);
+        // 推进/测量期间用设计像素字间距；绘制前再切回物理像素。
+        surface.set_letter_spacing(letter_spacing);
         let frame = {
             let metrics = SurfaceMetrics {
                 surface: std::cell::RefCell::new(surface),
@@ -897,6 +967,7 @@ impl CaptionWindow {
             )
         };
         if !frame.visible || frame.bounds.w <= 0.0 || frame.bounds.h <= 0.0 {
+            self.upstream_caption_paint = None;
             if self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.visible = false;
@@ -927,6 +998,40 @@ impl CaptionWindow {
         {
             return;
         }
+        let screen_x = if self.upstream_caption_right {
+            placement.bounds[0] + placement.bounds[2] - width
+        } else {
+            placement.bounds[0]
+        };
+        // 上游 policeStack：警情卡在上、通报横幅紧随其后，警频字幕条叠在
+        // 整叠内容下方；有卡或通报在屏时留 8 设计像素间隔，否则从同一
+        // 左上角起（marker 与卡同锚点时）。
+        let screen_y = placement.bounds[1]
+            + stack.map_or(0, |(height, shown)| {
+                ((height + if shown { 8.0 } else { 0.0 }) * scale).round() as i32
+            });
+        let size = [width, height];
+        let origin = [screen_x, screen_y];
+        if self.visible
+            && self
+                .surface
+                .as_ref()
+                .is_some_and(|surface| surface.size() == size)
+            && self.upstream_caption_paint.as_ref().is_some_and(|cache| {
+                cache.matches(
+                    &frame.elements,
+                    frame.bounds,
+                    origin,
+                    size,
+                    scale,
+                    font_family,
+                    true,
+                    physical_spacing,
+                )
+            })
+        {
+            return;
+        }
         let Some(surface) = &mut self.surface else {
             return;
         };
@@ -943,23 +1048,21 @@ impl CaptionWindow {
             };
             painter.draw(&frame.elements);
         }
-        let screen_x = if self.upstream_caption_right {
-            placement.bounds[0] + placement.bounds[2] - width
-        } else {
-            placement.bounds[0]
-        };
-        // 上游 policeStack：警情卡在上、通报横幅紧随其后，警频字幕条叠在
-        // 整叠内容下方；有卡或通报在屏时留 8 设计像素间隔，否则从同一
-        // 左上角起（marker 与卡同锚点时）。
-        let screen_y = placement.bounds[1]
-            + stack.map_or(0, |(height, shown)| {
-                ((height + if shown { 8.0 } else { 0.0 }) * scale).round() as i32
-            });
         if surface.present(self.hwnd, screen_x, screen_y) {
             if !self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 self.visible = true;
             }
+            self.upstream_caption_paint = Some(UpstreamPaintCache::new(
+                frame.elements,
+                frame.bounds,
+                origin,
+                size,
+                scale,
+                font_family,
+                true,
+                physical_spacing,
+            ));
         }
     }
 
@@ -994,6 +1097,7 @@ impl CaptionWindow {
         self.upstream_epoch = None;
         self.upstream_stack = None;
         self.upstream_caption_hint = false;
+        self.upstream_paint = None;
         if self.visible {
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             self.visible = false;
@@ -1037,6 +1141,7 @@ impl CaptionWindow {
         surface.set_font_family(font_family);
         // 上游状态卡整张卡统一用思源黑体（uiFont），拉丁字符也不换 Roboto Condensed。
         surface.set_latin_split(false);
+        surface.set_letter_spacing(letter_spacing);
         let input = Input {
             wall,
             audio_now,
@@ -1077,6 +1182,7 @@ impl CaptionWindow {
         }
         let Some(frame) = frame else {
             self.upstream_stack = None;
+            self.upstream_paint = None;
             if self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.visible = false;
@@ -1087,6 +1193,7 @@ impl CaptionWindow {
         // 或 HUD 布局文件）；卡内容消失后仍沿用上一帧位置播完退场。
         let (Some(viewport), Some(placement)) = (viewport, panel.or(self.panel)) else {
             self.upstream_stack = None;
+            self.upstream_paint = None;
             if self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.visible = false;
@@ -1106,6 +1213,30 @@ impl CaptionWindow {
         let width = (frame.bounds.w * scale).ceil() as i32;
         let height = (frame.bounds.h * scale).ceil() as i32;
         if width <= 0 || height <= 0 {
+            self.upstream_paint = None;
+            return;
+        }
+        let size = [width, height];
+        let origin = [screen_x, screen_y];
+        let physical_spacing = (letter_spacing as f32 * scale).round() as i32;
+        if self.visible
+            && self
+                .surface
+                .as_ref()
+                .is_some_and(|surface| surface.size() == size)
+            && self.upstream_paint.as_ref().is_some_and(|cache| {
+                cache.matches(
+                    &frame.elements,
+                    frame.bounds,
+                    origin,
+                    size,
+                    scale,
+                    font_family,
+                    false,
+                    physical_spacing,
+                )
+            })
+        {
             return;
         }
         if self.surface.is_none() {
@@ -1129,7 +1260,7 @@ impl CaptionWindow {
         };
         surface.set_font_family(font_family);
         surface.set_latin_split(false);
-        surface.set_letter_spacing((letter_spacing as f32 * scale).round() as i32);
+        surface.set_letter_spacing(physical_spacing);
         surface.clear();
         {
             let mut painter = SurfacePainter {
@@ -1145,6 +1276,16 @@ impl CaptionWindow {
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 self.visible = true;
             }
+            self.upstream_paint = Some(UpstreamPaintCache::new(
+                frame.elements,
+                frame.bounds,
+                origin,
+                size,
+                scale,
+                font_family,
+                false,
+                physical_spacing,
+            ));
         }
     }
 
@@ -3261,7 +3402,6 @@ impl Metrics for SurfaceMetrics<'_> {
     }
 
     fn advance(&self, text: &str, size: f32, weight: Weight) -> f32 {
-        let units: Vec<u16> = text.encode_utf16().collect();
         let size = size.round().max(1.0) as i32;
         let bold = matches!(weight, Weight::Medium | Weight::DemiBold);
         let mut surface = self.surface.borrow_mut();
@@ -3269,12 +3409,9 @@ impl Metrics for SurfaceMetrics<'_> {
             surface.set_latin_split(!upstream::has_cjk(text));
         }
         // 上游引擎按 1080p 设计坐标排版，字间距也必须按设计像素量宽；
-        // 画到 Surface 时再换成视口缩放后的物理像素。
-        let physical = surface.letter_spacing();
-        surface.set_letter_spacing(self.letter_spacing);
-        let width = surface.text_width(&units, size, bold) as f32;
-        surface.set_letter_spacing(physical);
-        width
+        // 调用方在推进前已把 Surface 字间距设为设计值，画之前再换回物理像素。
+        let _ = self.letter_spacing;
+        surface.text_width_str(text, size, bold) as f32
     }
 
     fn line_height(&self, size: f32, _weight: Weight) -> f32 {
@@ -3514,8 +3651,28 @@ impl SurfacePainter<'_> {
         }
         let scale = self.scale;
         let brush = bgr(color);
+        let center_x = (rect.x + rect.w * 0.5) * scale;
+        let center_y = (rect.y + rect.h * 0.5) * scale;
+        let half_w = (rect.w * scale * 0.5).max(0.0);
+        let half_h = (rect.h * scale * 0.5).max(0.0);
+        let corner = (radius * scale).clamp(0.0, half_w.min(half_h));
+        let inner_w = half_w - corner;
+        let inner_h = half_h - corner;
         self.surface.for_each_pixel(bounds, |x, y| {
-            let sd = sd_round_rect(x as f32, y as f32, rect, radius, scale);
+            let dx = (x as f32 + 0.5 - center_x).abs();
+            let dy = (y as f32 + 0.5 - center_y).abs();
+            let qx = dx - inner_w;
+            let qy = dy - inner_h;
+            // 与 sd_round_rect 等价，但直边和内部免掉 sqrt/powf。
+            let sd = if qx <= 0.0 && qy <= 0.0 {
+                qx.max(qy) - corner
+            } else if qx <= 0.0 {
+                qy - corner
+            } else if qy <= 0.0 {
+                qx - corner
+            } else {
+                (qx * qx + qy * qy).sqrt() - corner
+            };
             let cover = coverage(sd);
             (cover > 0.0).then_some((brush, alpha_byte(total * cover)))
         });
