@@ -294,12 +294,23 @@ pub fn channel_for_resource(resource_id: &str) -> Option<Channel> {
 /// What the installer can do with one row against the installed libraries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
-    Current { revision: u64 },
-    Available { bytes: u64 },
+    Current {
+        revision: u64,
+    },
+    Available {
+        bytes: u64,
+    },
     MissingAudio,
-    IncompatibleAudio { installed: String, expected: String },
-    DifferentTier { tier: String },
+    IncompatibleAudio {
+        installed: String,
+        expected: String,
+    },
+    DifferentTier {
+        tier: String,
+    },
     UnsupportedResource,
+    /// 安装计划生成失败（例如索引声明的补丁资源缺失或不完整），暂时无法更新。
+    Unavailable,
 }
 
 impl Status {
@@ -525,9 +536,9 @@ fn preflight(row: &Pack, root: &Path) -> Result<Resolved> {
     let pack_root = installed_database_root(root, channel)?
         .ok_or("还没有安装对应的识别库，无法安装字幕语言包。")?;
     let installed = installed_audio_revision(&pack_root, &row.resource_id)
-        .ok_or("已安装的识别库缺少 audio_revision，无法安装字幕语言包。")?;
+        .ok_or("已安装的识别库缺少版本信息，无法安装字幕语言包。")?;
     if installed != row.audio_revision {
-        return Err("当前识别库的音频修订与这个字幕语言包不匹配，请先更新识别库。".into());
+        return Err("这个字幕语言包需要更新后的识别库，请先更新对应识别库。".into());
     }
     let target = target_path(&pack_root, row);
     let existing = match fs::symlink_metadata(&target) {
@@ -1029,9 +1040,7 @@ fn status_for(row: &Pack, root: &Path) -> Status {
         Ok(plan) => Status::Available {
             bytes: plan.bytes(),
         },
-        Err(_) => Status::Available {
-            bytes: row.baseline.bytes,
-        },
+        Err(_) => Status::Unavailable,
     }
 }
 
@@ -1120,7 +1129,7 @@ fn verify_baseline(candidate: &Path, row: &Pack, pack_root: &Path) -> Result<()>
         || value("audio_revision") != row.audio_revision
         || value("structure_sha256") != row.structure_sha256
     {
-        return Err("字幕语言包与当前资源版本或语言不匹配。".into());
+        return Err("字幕语言包与当前资源版本或语言不一致。".into());
     }
     if value("resource_revision").parse::<u64>().ok() != Some(row.resource_revision) {
         return Err("字幕语言包修订号与索引不符。".into());
@@ -1137,7 +1146,7 @@ fn verify_baseline(candidate: &Path, row: &Pack, pack_root: &Path) -> Result<()>
     let installed = installed_audio_revision(pack_root, &row.resource_id)
         .ok_or("找不到已安装的识别库，无法确认字幕语言包版本。")?;
     if installed != row.audio_revision {
-        return Err("当前识别库的音频修订与这个字幕语言包不匹配。".into());
+        return Err("这个字幕语言包与当前识别库版本不配套，已保留原有字幕。".into());
     }
     Ok(())
 }
@@ -1151,9 +1160,9 @@ pub fn install_baseline(row: &Pack, root: &Path, archive: &Path) -> Result<PathB
     let pack_root = installed_database_root(root, channel)?
         .ok_or("还没有安装对应的识别库，无法安装字幕语言包。")?;
     let installed = installed_audio_revision(&pack_root, &row.resource_id)
-        .ok_or("已安装的识别库缺少 audio_revision，无法安装字幕语言包。")?;
+        .ok_or("已安装的识别库缺少版本信息，无法安装字幕语言包。")?;
     if installed != row.audio_revision {
-        return Err("当前识别库的音频修订与这个字幕语言包不匹配，请先更新识别库。".into());
+        return Err("这个字幕语言包需要更新后的识别库，请先更新对应识别库。".into());
     }
     let target = target_path(&pack_root, row);
     let existing = fs::symlink_metadata(&target).ok();

@@ -255,16 +255,12 @@ pub fn install_subtitle_updates(
         }
     }
     if !skipped.is_empty() {
-        let mut outdated = Vec::new();
-        let mut mismatched = Vec::new();
-        for label in skipped {
-            if outdated_labels.contains(&label) {
-                outdated.push(label);
-            } else {
-                mismatched.push(label);
-            }
-        }
-        if let Some(note) = subtitle_skipped_text(&outdated, &mismatched) {
+        let outdated: Vec<&str> = skipped
+            .iter()
+            .copied()
+            .filter(|label| outdated_labels.contains(label))
+            .collect();
+        if let Some(note) = subtitle_skipped_text(&outdated) {
             installed.push(note);
         }
     }
@@ -276,55 +272,43 @@ pub fn install_subtitle_updates(
 }
 
 /// 字幕语言包条目对应的识别库名称：与「资源下载」页复选框上的包名
-///（`Pack::label()`）完全一致，提示「需先更新识别库：…」时才对得上那一行。
+///（`Pack::label()`）完全一致，提示「需先安装或更新识别库：…」时才对得上那一行。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn subtitle_resource_label(resource_id: &str) -> &'static str {
-    let pack = match resource_id {
-        "radio" => Pack::Radio,
-        "music" => Pack::Music,
-        "npc" => Pack::Npc,
-        "police_unified" => Pack::Police,
-        _ => return "识别库",
+    let pack = match hearclear::subtitle_updates::channel_for_resource(resource_id) {
+        Some(Channel::Radio) => Pack::Radio,
+        Some(Channel::Music) => Pack::Music,
+        Some(Channel::Npc) => Pack::Npc,
+        Some(Channel::Police) => Pack::Police,
+        None => return "识别库",
     };
     pack.label()
 }
 
-/// 本次安装字幕语言包时被跳过的识别库说明，按原因分开写：
-/// `outdated` 的识别库还有新版整库可装（装完就能用字幕）；
-/// `mismatched` 的识别库已经是最新，是字幕包本身还没跟上这一版。
-/// 两者都不存在返回 `None`。
+/// 本次安装字幕语言包时被跳过的识别库说明（只有「识别库还没更新」这种情况
+/// 才需要告诉用户；识别库已是最新、字幕包暂时没有对应版本时静默跳过）。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub fn subtitle_skipped_text(outdated: &[&str], mismatched: &[&str]) -> Option<String> {
-    let mut lines = Vec::new();
-    if !outdated.is_empty() {
-        lines.push(format!(
-            "{}字幕需先更新识别库：本次已跳过，请更新识别库后再勾选字幕语言包。",
-            outdated.join("、")
-        ));
-    }
-    if !mismatched.is_empty() {
-        lines.push(format!(
-            "{}字幕暂未适配当前识别库（字幕包还没跟上这个识别库版本），本次已跳过；等字幕包更新后再试即可。",
-            mismatched.join("、")
-        ));
-    }
-    if lines.is_empty() {
+pub fn subtitle_skipped_text(outdated: &[&str]) -> Option<String> {
+    if outdated.is_empty() {
         None
     } else {
-        Some(lines.join("\n"))
+        Some(format!(
+            "{}字幕需要先更新识别库，本次已跳过；请更新对应识别库后再勾选字幕语言包。",
+            outdated.join("、")
+        ))
     }
 }
 
-/// 按识别库逐频道列出字幕语言包状态，紧跟汇总行，回答「到底哪个频道的字幕
-/// 能更新、哪个没适配」。分组顺序固定：可更新 → 需先更新库 → 暂未适配 →
-/// 未安装 → 已是最新 → 其他；空组省略。
+/// 按识别库逐频道列出字幕语言包状态，紧跟汇总行。分组顺序固定：
+/// 可更新 → 需先更新库 → 未安装 → 已是最新 → 其他；空组省略。
+/// 识别库已是最新、字幕包暂时没有对应版本的行不展示，不让用户面对这类细节。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn subtitle_channel_text(
     plan: &[hearclear::subtitle_updates::Survey],
     outdated: &[&str],
 ) -> String {
     use hearclear::subtitle_updates::Status;
-    let mut groups: [Vec<&'static str>; 6] = Default::default();
+    let mut groups: [Vec<&'static str>; 5] = Default::default();
     for pack in Pack::ALL {
         let label = pack.label();
         let (id, desired) = match pack {
@@ -343,21 +327,14 @@ pub fn subtitle_channel_text(
         let index = match row.status {
             Status::Available { .. } => 0,
             Status::IncompatibleAudio { .. } if outdated.contains(&label) => 1,
-            Status::IncompatibleAudio { .. } => 2,
-            Status::MissingAudio => 3,
-            Status::Current { .. } => 4,
-            Status::DifferentTier { .. } | Status::UnsupportedResource => 5,
+            Status::IncompatibleAudio { .. } => continue,
+            Status::MissingAudio => 2,
+            Status::Current { .. } => 3,
+            Status::DifferentTier { .. } | Status::UnsupportedResource | Status::Unavailable => 4,
         };
         groups[index].push(label);
     }
-    const NAMES: [&str; 6] = [
-        "可更新",
-        "需先更新库",
-        "暂未适配",
-        "未安装",
-        "已是最新",
-        "其他",
-    ];
+    const NAMES: [&str; 5] = ["可更新", "需先更新库", "未安装", "已是最新", "其他"];
     groups
         .iter()
         .zip(NAMES)
@@ -367,13 +344,12 @@ pub fn subtitle_channel_text(
         .join(" · ")
 }
 
-/// 字幕语言包状态文字。`outdated` 的库还有新版识别库可装，`mismatched`
-/// 的库已经是最新、只是上游翻译索引绑定的音频修订和它不一致。
+/// 字幕语言包状态文字。`needs_library` 是先装好/更新对应识别库才能装的频道；
+/// 识别库已是最新、字幕包暂时没有对应版本的情况不出现在这里。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn subtitle_status_text(
     available: &[u64],
-    outdated: &[&str],
-    mismatched: &[&str],
+    needs_library: &[&str],
     current: usize,
     missing: usize,
 ) -> String {
@@ -387,39 +363,11 @@ pub fn subtitle_status_text(
             available.len(),
             size_text(bytes)
         );
-        let mut notes = Vec::new();
-        if !outdated.is_empty() {
-            notes.push(format!("{}需先更新识别库", outdated.join("、")));
+        if !needs_library.is_empty() {
+            let _ = write!(detail, "（{}识别库将一并更新）", needs_library.join("、"));
         }
-        if !mismatched.is_empty() {
-            notes.push(format!("{}字幕暂未适配", mismatched.join("、")));
-        }
-        if !notes.is_empty() {
-            let _ = write!(detail, "（{}）", notes.join("，"));
-        }
-    } else if !outdated.is_empty() {
-        let _ = write!(detail, "需先更新识别库：{}", outdated.join("、"));
-        if !mismatched.is_empty() {
-            let _ = write!(
-                detail,
-                "；{}字幕暂未适配（等字幕包更新）",
-                mismatched.join("、")
-            );
-        }
-    } else if !mismatched.is_empty() {
-        if current > 0 {
-            let _ = write!(
-                detail,
-                "已是最新（{current} 项） · {}字幕暂未适配（等字幕包更新）",
-                mismatched.join("、")
-            );
-        } else {
-            let _ = write!(
-                detail,
-                "{}字幕暂未适配（等字幕包更新）",
-                mismatched.join("、")
-            );
-        }
+    } else if !needs_library.is_empty() {
+        let _ = write!(detail, "需先安装或更新识别库：{}", needs_library.join("、"));
     } else if current > 0 {
         let _ = write!(detail, "已是最新（{current} 项）");
     } else if missing > 0 {
@@ -1798,88 +1746,61 @@ mod tests {
             subtitle_channel_text(&plan, &["NPC 对白"]),
             "可更新：电台与播客 · 需先更新库：NPC 对白 · 未安装：警频播报 · 已是最新：音乐歌词"
         );
-        // 识别库已是最新、翻译包还没适配时归入「未适配」，不再叫用户更新识别库。
+        // 识别库已是最新、字幕包暂时没有对应版本时，不在频道行里出现。
         assert_eq!(
             subtitle_channel_text(&plan, &[]),
-            "可更新：电台与播客 · 暂未适配：NPC 对白 · 未安装：警频播报 · 已是最新：音乐歌词"
+            "可更新：电台与播客 · 未安装：警频播报 · 已是最新：音乐歌词"
         );
         assert_eq!(
             subtitle_channel_text(&[row("police_legacy", Status::Available { bytes: 1 })], &[]),
             "可更新：警频播报"
         );
+        assert_eq!(
+            subtitle_channel_text(&[row("npc", Status::Unavailable)], &[]),
+            "其他：NPC 对白"
+        );
         assert_eq!(subtitle_channel_text(&[], &[]), "");
     }
 
     #[test]
-    fn subtitle_status_names_incompatible_libraries() {
+    fn subtitle_status_text_uses_simple_library_guidance() {
         use super::{subtitle_resource_label, subtitle_status_text};
         assert_eq!(subtitle_resource_label("radio"), "电台与播客");
         assert_eq!(subtitle_resource_label("music"), "音乐歌词");
         assert_eq!(subtitle_resource_label("npc"), "NPC 对白");
         assert_eq!(subtitle_resource_label("police_unified"), "警频播报");
+        assert_eq!(subtitle_resource_label("police_legacy"), "警频播报");
         assert_eq!(subtitle_resource_label("other"), "识别库");
 
-        // 还有可更新项时，也要把被跳过的库写出来，不能装作全部都会更新。
+        // 有可更新项、同时有频道需要先更新识别库：字幕勾选后库会一起更新。
         assert_eq!(
-            subtitle_status_text(&[1_000_000, 2_000_000], &[], &["警频播报"], 0, 0),
-            "2 项可更新 · 2.9 MB（警频播报字幕暂未适配）"
+            subtitle_status_text(&[1_000_000, 2_000_000], &["警频播报"], 0, 0),
+            "2 项可更新 · 2.9 MB（警频播报识别库将一并更新）"
         );
         assert_eq!(
-            subtitle_status_text(&[1_048_576], &["电台与播客"], &[], 0, 0),
-            "1 项可更新 · 1.0 MB（电台与播客需先更新识别库）"
+            subtitle_status_text(&[1_048_576], &[], 0, 0),
+            "1 项可更新 · 1.0 MB"
         );
-        // 识别库还有新版时提示先更新识别库。
+        // 只有识别库没装或需要更新时，才提示先处理识别库。
         assert_eq!(
-            subtitle_status_text(&[], &["警频播报"], &[], 0, 0),
-            "需先更新识别库：警频播报"
+            subtitle_status_text(&[], &["警频播报"], 0, 0),
+            "需先安装或更新识别库：警频播报"
         );
-        // 识别库已是最新、只是字幕包还没跟上时，不再叫用户去更新识别库，
-        // 只说清楚是字幕包暂时没适配、等它更新。
-        assert_eq!(
-            subtitle_status_text(&[], &[], &["警频播报"], 0, 0),
-            "警频播报字幕暂未适配（等字幕包更新）"
-        );
-        // 其余字幕已是最新、只有警频播报未适配时，先报「已是最新」再补一句。
-        assert_eq!(
-            subtitle_status_text(&[], &[], &["警频播报"], 3, 0),
-            "已是最新（3 项） · 警频播报字幕暂未适配（等字幕包更新）"
-        );
-        assert_eq!(
-            subtitle_status_text(&[], &["电台与播客"], &["警频播报"], 0, 0),
-            "需先更新识别库：电台与播客；警频播报字幕暂未适配（等字幕包更新）"
-        );
-        assert_eq!(
-            subtitle_status_text(&[], &[], &[], 3, 0),
-            "已是最新（3 项）"
-        );
-        assert_eq!(
-            subtitle_status_text(&[], &[], &[], 0, 2),
-            "安装识别库后可用"
-        );
-        assert_eq!(
-            subtitle_status_text(&[], &[], &[], 0, 0),
-            "暂无可更新的内容"
-        );
+        // 其余频道已是最新、没有需要安装的库时，只报「已是最新」。
+        assert_eq!(subtitle_status_text(&[], &[], 3, 0), "已是最新（3 项）");
+        assert_eq!(subtitle_status_text(&[], &[], 0, 2), "安装识别库后可用");
+        assert_eq!(subtitle_status_text(&[], &[], 0, 0), "暂无可更新的内容");
     }
 
     #[test]
-    fn skipped_subtitle_notice_splits_outdated_and_mismatched() {
+    fn skipped_subtitle_notice_only_mentions_outdated_libraries() {
         use super::subtitle_skipped_text;
-        assert_eq!(subtitle_skipped_text(&[], &[]), None);
+        assert_eq!(subtitle_skipped_text(&[]), None);
         assert_eq!(
-            subtitle_skipped_text(&["电台与播客"], &[]).as_deref(),
-            Some("电台与播客字幕需先更新识别库：本次已跳过，请更新识别库后再勾选字幕语言包。")
-        );
-        assert_eq!(
-            subtitle_skipped_text(&[], &["警频播报"]).as_deref(),
-            Some("警频播报字幕暂未适配当前识别库（字幕包还没跟上这个识别库版本），本次已跳过；等字幕包更新后再试即可。")
-        );
-        assert_eq!(
-            subtitle_skipped_text(&["电台与播客"], &["警频播报"]).as_deref(),
-            Some(concat!(
-                "电台与播客字幕需先更新识别库：本次已跳过，请更新识别库后再勾选字幕语言包。\n",
-                "警频播报字幕暂未适配当前识别库（字幕包还没跟上这个识别库版本），本次已跳过；等字幕包更新后再试即可。"
-            ))
+            subtitle_skipped_text(&["电台与播客"]).as_deref(),
+            Some(
+                "电台与播客字幕需要先更新识别库，本次已跳过；请更新对应识别库后再勾选字幕语言包。"
+            )
         );
     }
 }

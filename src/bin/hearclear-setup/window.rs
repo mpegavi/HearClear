@@ -499,7 +499,7 @@ impl SetupWindow {
         // 只补字幕不用重下整库；旧识别库的音频修订不匹配会显示为不可用。
         let section_subtitles = text(
             [20, 261, 521, 20],
-            "③ 字幕语言包 · 只换字幕文字，需与识别库音频修订匹配",
+            "③ 字幕语言包 · 只换字幕文字，需要的识别库会一起安装",
         )?;
         let subtitles_update = control(
             hwnd,
@@ -1052,10 +1052,47 @@ impl SetupWindow {
         hearclear::subtitle_updates::survey(&self.resource_dir, &self.language, index)
     }
 
-    fn subtitle_available(&self) -> bool {
-        self.subtitle_plan()
-            .iter()
+    /// 字幕语言包要装进某个频道、但该频道的识别库还没装或需要更新时，
+    /// 列出目录里当前可以一起安装/更新的识别库。
+    fn subtitle_prerequisite_packs(
+        &self,
+        plan: &[hearclear::subtitle_updates::Survey],
+    ) -> Vec<Pack> {
+        let mut packs = Vec::new();
+        for pack in Pack::ALL {
+            let needs_library = plan.iter().any(|item| {
+                hearclear::subtitle_updates::channel_for_resource(&item.resource_id)
+                    == Some(pack.channel())
+                    && matches!(
+                        item.status,
+                        hearclear::subtitle_updates::Status::MissingAudio
+                            | hearclear::subtitle_updates::Status::IncompatibleAudio { .. }
+                    )
+            });
+            if needs_library && self.pack_update_available(pack) {
+                packs.push(pack);
+            }
+        }
+        packs
+    }
+
+    /// 字幕语言包能否勾选：现在就有可更新的字幕，或所需识别库能一起下载。
+    fn subtitle_selectable(&self, plan: &[hearclear::subtitle_updates::Survey]) -> bool {
+        plan.iter()
             .any(|item| item.status.available_bytes().is_some())
+            || !self.subtitle_prerequisite_packs(plan).is_empty()
+    }
+
+    /// 勾选字幕语言包时，把还没装或需要更新的对应识别库也勾上，
+    /// 用户不用自己去判断「字幕包要先装哪个库」。
+    fn select_subtitle_prerequisites(&self) {
+        if !checked(self.subtitles_update) {
+            return;
+        }
+        let plan = self.subtitle_plan();
+        for pack in self.subtitle_prerequisite_packs(&plan) {
+            preferences::set_checked(self.packs[pack as usize], true);
+        }
     }
 
     /// 字幕语言包要跳过的识别库按原因分两组：`outdated` 是识别库本身还有
@@ -1155,7 +1192,7 @@ impl SetupWindow {
                         format!("已应用 · 警频播报 {version}")
                     }
                     resources::UpgradeState::Available => match police_installed {
-                        Some(version) => format!("可应用到已装的警频播报 {version}"),
+                        Some(version) => format!("可安装 · 当前警频播报 {version}"),
                         None => "需先安装或同时勾选警频播报".into(),
                     },
                 });
@@ -1175,7 +1212,15 @@ impl SetupWindow {
         // 音频修订对不上有两种原因：识别库本身太旧（还有新版整库可装），
         // 或识别库已经是最新、只是字幕包还绑在别的音频修订上。分开说，
         // 免得用户明明装好了最新整库，还被告知「需先更新识别库」。
-        let (outdated, mismatched) = self.subtitle_outdated_mismatched(&plan);
+        let (outdated, _mismatched) = self.subtitle_outdated_mismatched(&plan);
+        // 识别库没装或需要更新时会随字幕一起勾上，所以状态里只报「识别库将一并更新」；
+        // 识别库已是最新、字幕包暂时没有对应版本的情况不展示。
+        let needed_packs = self.subtitle_prerequisite_packs(&plan);
+        let needs_library: Vec<&str> = Pack::ALL
+            .into_iter()
+            .filter(|pack| needed_packs.contains(pack))
+            .map(Pack::label)
+            .collect();
         let current = plan
             .iter()
             .filter(|item| {
@@ -1194,19 +1239,15 @@ impl SetupWindow {
                 )
             })
             .count();
+        let selectable = self.subtitle_selectable(&plan);
         let mut subtitle_detail = String::new();
         if self.catalog_lookup.is_some() {
             subtitle_detail.push_str("正在检查…");
         } else if self.subtitle_error.is_some() {
-            subtitle_detail.push_str("暂时查不到更新");
+            subtitle_detail.push_str("暂时查不到字幕更新，请稍后点「检查更新」重试");
         } else if self.subtitle_catalog.is_some() {
-            subtitle_detail = resources::subtitle_status_text(
-                &available,
-                &outdated,
-                &mismatched,
-                current,
-                missing,
-            );
+            subtitle_detail =
+                resources::subtitle_status_text(&available, &needs_library, current, missing);
             if let Some(date) = self
                 .subtitle_catalog
                 .as_ref()
@@ -1226,7 +1267,7 @@ impl SetupWindow {
             &format!("更新字幕语言包（{}）", language_label(&self.language)),
         );
         set_text(self.subtitle_status, &subtitle_detail);
-        if available.is_empty()
+        if !selectable
             && self.catalog_lookup.is_none()
             && self.job.is_none()
             && checked(self.subtitles_update)
@@ -1313,21 +1354,21 @@ impl SetupWindow {
             .iter()
             .filter_map(|item| item.status.available_bytes())
             .reduce(|total, bytes| total + bytes);
-        let subtitles_available = subtitle_bytes.is_some();
+        let subtitles_selectable = self.subtitle_selectable(&plan);
         let mut chosen_subtitles = checked(self.subtitles_update);
-        if settle && chosen_subtitles && !subtitles_available {
+        if settle && chosen_subtitles && !subtitles_selectable {
             preferences::set_checked(self.subtitles_update, false);
             chosen_subtitles = false;
         }
         if chosen_subtitles {
             selected += 1;
-            match subtitle_bytes {
-                Some(size) => bytes += size,
-                None => known_size = false,
+            // 需要先装/更新识别库时字幕本身还没有体积，识别库那几行的体积由上面累加。
+            if let Some(size) = subtitle_bytes {
+                bytes += size;
             }
         }
-        unavailable += usize::from(chosen_subtitles && !subtitles_available);
-        let selectable_subtitles = !busy && (checking || subtitles_available || chosen_subtitles);
+        unavailable += usize::from(chosen_subtitles && !subtitles_selectable);
+        let selectable_subtitles = !busy && (checking || subtitles_selectable || chosen_subtitles);
         unsafe { EnableWindow(self.subtitles_update, i32::from(selectable_subtitles)) };
         let hint = if busy {
             "正在处理所选资源，完成后这里会显示结果。".to_owned()
@@ -1502,7 +1543,7 @@ impl SetupWindow {
                 }
                 set_text(
                     self.resource_label,
-                    &format!("资源安装目录：{}", self.resource_dir.display()),
+                    &format!("资源目录：{}", self.resource_dir.display()),
                 );
                 set_text(
                     self.preferences_status,
@@ -1531,7 +1572,7 @@ impl SetupWindow {
             .filter(|&(_, button)| checked(button))
             .map(|(pack, _)| catalog.get(pack).cloned().map(|item| (pack, item)))
             .collect();
-        let Some(selected) = selected else {
+        let Some(mut selected) = selected else {
             self.refresh_download_selection();
             return;
         };
@@ -1564,6 +1605,7 @@ impl SetupWindow {
             }
         }
         let wants_subtitles = checked(self.subtitles_update);
+        let mut auto_checked: Vec<Pack> = Vec::new();
         let subtitle_index = if wants_subtitles {
             let Some(index) = self.subtitle_catalog.clone() else {
                 set_text(
@@ -1572,24 +1614,25 @@ impl SetupWindow {
                 );
                 return;
             };
-            if !self.subtitle_available() {
-                let (outdated, mismatched) =
-                    self.subtitle_outdated_mismatched(&self.subtitle_plan());
-                let message = if !outdated.is_empty() {
-                    format!(
-                        "字幕语言包需先更新识别库：{}。请勾选对应识别库一起安装，或更新后再勾选字幕语言包。",
-                        outdated.join("、")
-                    )
-                } else if !mismatched.is_empty() {
-                    format!(
-                        "现在没有可安装的字幕语言包：{}字幕暂未适配当前识别库（字幕包还没跟上这个版本），等字幕包更新后再试。",
-                        mismatched.join("、")
-                    )
-                } else {
-                    "字幕语言包已是最新，没有需要安装的内容。".into()
-                };
-                set_text(self.status, &message);
+            let surveys = self.subtitle_plan();
+            let has_subtitles = surveys
+                .iter()
+                .any(|item| item.status.available_bytes().is_some());
+            let prerequisites = self.subtitle_prerequisite_packs(&surveys);
+            if !has_subtitles && prerequisites.is_empty() {
+                set_text(self.status, "字幕语言包已是最新，没有需要安装的内容。");
                 return;
+            }
+            // 字幕语言包需要先装或更新对应识别库时，自动把那些识别库加进本批安装，
+            // 用户在确认框里能直接看到它们和体积。
+            for pack in prerequisites {
+                if !selected.iter().any(|(chosen, _)| *chosen == pack) {
+                    if let Some(asset) = catalog.get(pack).cloned() {
+                        selected.push((pack, asset));
+                        preferences::set_checked(self.packs[pack as usize], true);
+                        auto_checked.push(pack);
+                    }
+                }
             }
             Some(index)
         } else {
@@ -1619,24 +1662,19 @@ impl SetupWindow {
                 .iter()
                 .filter(|item| item.status.available_bytes().is_some())
                 .count();
-            let skipped = surveys
-                .iter()
-                .filter_map(|item| match &item.status {
-                    hearclear::subtitle_updates::Status::IncompatibleAudio { .. } => {
-                        Some(resources::subtitle_resource_label(&item.resource_id))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            let mut line = format!(
-                "{}. 字幕语言包（{}，{count} 项",
-                plan.len() + 1,
-                language_label(&self.language)
-            );
-            if !skipped.is_empty() {
-                line.push_str(&format!("；{}字幕暂未适配，跳过", skipped.join("、")));
-            }
-            line.push('）');
+            let line = if count == 0 {
+                format!(
+                    "{}. 字幕语言包（{}，识别库更新后自动安装）",
+                    plan.len() + 1,
+                    language_label(&self.language)
+                )
+            } else {
+                format!(
+                    "{}. 字幕语言包（{}，{count} 项）",
+                    plan.len() + 1,
+                    language_label(&self.language)
+                )
+            };
             plan.push(line);
         }
         let plan = plan.join("\n");
@@ -1647,6 +1685,10 @@ impl SetupWindow {
                 self.resource_dir.display()
             ),
         ) {
+            for pack in auto_checked {
+                preferences::set_checked(self.packs[pack as usize], false);
+            }
+            self.refresh_download_selection();
             set_text(self.status, "已取消安装。");
             return;
         }
@@ -2010,6 +2052,9 @@ unsafe extern "system" fn window_proc(
                                 || lparam == state.upgrade
                                 || lparam == state.subtitles_update =>
                         {
+                            if lparam == state.subtitles_update {
+                                state.select_subtitle_prerequisites();
+                            }
                             state.refresh_download_selection();
                         }
                         (CLOSE, BN_CLICKED) => state.close(hwnd),

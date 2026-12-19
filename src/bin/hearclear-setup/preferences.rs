@@ -93,6 +93,7 @@ pub(super) struct Preferences {
     bottom_margin: f64,
     use_layout: HWND,
     layout_file: HWND,
+    browse_layout: HWND,
     resource_dir: HWND,
     layout_hint: HWND,
     settings_hotkey: HWND,
@@ -145,7 +146,7 @@ impl Preferences {
         )?;
         form.hint(
             [34, 170, 490, 22],
-            "字号请在「配色与字号」页按区域设置（五个区域可以各不相同）。",
+            "显示方式作用于对白与歌词；各区域字号在「配色与字号」页单独设置。",
         )?;
 
         form.label(
@@ -170,7 +171,7 @@ impl Preferences {
             .unwrap_or_default();
         let layout_file = form.edit([34, 283, 400, 24], &layout_text)?;
         set_cue(layout_file, "自动查找 hud-layout.json");
-        form.button([445, 282, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
+        let browse_layout = form.button([445, 282, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
         let layout_hint = form.hint([34, 312, 487, 28], "")?;
 
         form.label(
@@ -197,6 +198,7 @@ impl Preferences {
             bottom_margin: settings.bottom_margin,
             use_layout,
             layout_file,
+            browse_layout,
             resource_dir,
             layout_hint,
             settings_hotkey,
@@ -281,6 +283,11 @@ impl Preferences {
 
     pub fn refresh_layout(&self, directory: &Path) {
         let settings = self.layout_settings();
+        // 没勾「使用导入的 HUD 布局」时，路径输入框和选择按钮一起灰显。
+        let enabled = settings.use_custom_layout;
+        for control in [self.layout_file, self.browse_layout] {
+            unsafe { EnableWindow(control, i32::from(enabled)) };
+        }
         if settings.use_custom_layout {
             match settings.load_hud_layout(directory) {
                 Ok(Some(_)) => set_text(
@@ -2193,7 +2200,13 @@ mod tests {
                 .iter()
                 .all(|area| !kept_fit.blocks.get(*area).fit_text()));
             set_checked(form.show_subtitles, false);
+            // 勾着「使用导入的 HUD 布局」时可以选文件；取消勾选后路径和按钮一起灰显。
+            assert_eq!(unsafe { IsWindowEnabled(form.layout_file) }, 1);
+            assert_eq!(unsafe { IsWindowEnabled(form.browse_layout) }, 1);
             set_checked(form.use_layout, false);
+            form.refresh_layout(&directory);
+            assert_eq!(unsafe { IsWindowEnabled(form.layout_file) }, 0);
+            assert_eq!(unsafe { IsWindowEnabled(form.browse_layout) }, 0);
             unsafe {
                 SendMessageW(form.display, CB_SETCURSEL, 2, 0);
                 SendMessageW(form.language, CB_SETCURSEL, 1, 0);
