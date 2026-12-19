@@ -1476,45 +1476,38 @@ impl Engine {
         };
         let held = now < self.geometry_hold_until;
         let settle_hidden_w = !self.status.shown || self.status.progress == 0.0;
-        // 进场阶段的几何尺寸直接取终值：视觉上的展开完全交给
-        // `reveal_width` / `reveal_height` 裁切，窗口尺寸从第一帧起就稳定，
-        // 不再逐帧触发分层窗口 resize 与重绘抖动。
-        let entering_status = self.status.entering;
-        if entering_status {
-            self.card_w.snap(desired_width);
-            self.card_h.snap(target_card_h);
-        } else {
-            self.card_w.step(
-                desired_width,
-                dt,
-                reduced,
-                held && desired_width < self.card_w.value,
-                settle_hidden_w,
-            );
-            self.card_h.step(
-                target_card_h,
-                dt,
-                reduced,
-                held && target_card_h < self.card_h.value,
-                settle_hidden_w,
-            );
-        }
+        // 上游 cardW/cardH 只在 `!shown || progress == 0` 时直接对齐终值；
+        // 入场展开过程中（progress > 0）尺寸变化照常阻尼，保持平滑。
+        self.card_w.step(
+            desired_width,
+            dt,
+            reduced,
+            held && desired_width < self.card_w.value,
+            settle_hidden_w,
+        );
+        self.card_h.step(
+            target_card_h,
+            dt,
+            reduced,
+            held && target_card_h < self.card_h.value,
+            settle_hidden_w,
+        );
         let wrapper_width = self.card_w.value.min(NATIVE_MINIMAP_WIDTH);
         let wrapper_height = self.card_h.value;
-        if entering_status {
-            self.slot_h.snap(wrapper_height);
+        // 上游 statusSlotH：卡片展开中或下方没有其它仍在场的横幅时直接跟随
+        // 卡片高度；横幅仍显示时再平滑收回，免得下面的字幕条跟着跳。
+        let slot_target = if self.status.shown {
+            wrapper_height
         } else {
-            self.slot_h.step(
-                if self.status.shown {
-                    wrapper_height
-                } else {
-                    0.0
-                },
-                dt,
-                reduced,
-                false,
-                !self.status.shown,
-            );
+            0.0
+        };
+        let slot_settle = (self.status.shown && self.status.progress > 0.0)
+            || !self.major.shown
+            || self.major.entering;
+        if slot_settle {
+            self.slot_h.snap(slot_target);
+        } else {
+            self.slot_h.step(slot_target, dt, reduced, false, false);
         }
 
         let major_row_h = SUPPORT_CHIP_HEIGHT.max(meta_h);

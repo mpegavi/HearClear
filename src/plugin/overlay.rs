@@ -1670,17 +1670,26 @@ impl Drop for CaptionWindow {
     }
 }
 
-/// 约 60fps 的帧间隔。
+/// 约 60fps 的帧间隔（合成器不可用时的定时器兜底节拍）。
 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 /// 定时器会提前百微秒级唤醒；最后留一小段自旋把提交时刻对到帧点。
 const FRAME_SPIN_MARGIN: Duration = Duration::from_micros(600);
+/// 跟随桌面合成器时的帧间隔下限：超过约 220Hz 的高刷屏隔一拍提交，
+/// 240Hz 显示器约 120fps，避免渲染线程无意义地空转。
+const VSYNC_MIN_FRAME: Duration = Duration::from_micros(4_500);
 
-/// 固定节拍的帧调度器：高精度可等待定时器等到帧点前一点，再短暂自旋收尾。
-/// 旧的 `sleep(16ms)` 受 Windows 默认 15.6ms 时钟粒度影响，会随机睡成
-/// 15.6/31.2ms，且帧周期把渲染耗时算进去，导致动画帧间隔忽长忽短。
+/// 帧调度器：优先用 `DwmFlush` 对齐桌面合成器的刷新节拍，让每帧都在下一个
+/// 刷新周期准时上屏（上游 QML 的 `FrameAnimation` 也是跟随刷新率驱动）。
+/// 纯定时器按 60Hz 推进时，与显示器（常见 59.94Hz / 120Hz / 144Hz）存在相位
+/// 漂移，会周期性地跳帧或重复帧，看起来就是「偶尔一顿」；跟拍合成器之后，
+/// 60Hz 屏稳定 60fps、120/144Hz 屏稳定 120/144fps，且和桌面合成同相。
+/// 合成器不可用（远程桌面、关闭 DWM 等）时退回高精度定时器的 60fps 节拍。
 struct FramePacer {
     timer: HANDLE,
     next: Instant,
+    last: Instant,
+    vsync: bool,
+    instant_flushes: u8,
 }
 
 impl FramePacer {
@@ -1693,30 +1702,82 @@ impl FramePacer {
                 TIMER_ALL_ACCESS,
             )
         };
+        let now = Instant::now();
         Self {
             timer,
-            next: Instant::now(),
+            next: now,
+            last: now,
+            vsync: true,
+            instant_flushes: 0,
         }
     }
 
-    /// 等到本帧的提交时刻。
+    /// 等到下一帧可以提交。
     fn wait(&mut self) {
-        let now = Instant::now();
-        if self.next <= now {
-            return;
+        if self.vsync {
+            let before = Instant::now();
+            let result = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+            if result >= 0 {
+                let took = before.elapsed();
+                if took < Duration::from_millis(1) {
+                    // 合成器没有按刷新节拍阻塞：可能没有启用 DWM，别空转。
+                    self.instant_flushes += 1;
+                    if self.instant_flushes >= 3 {
+                        self.vsync = false;
+                        self.next = Instant::now();
+                    }
+                } else {
+                    self.instant_flushes = 0;
+                }
+                if self.vsync {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(self.last) < VSYNC_MIN_FRAME {
+                        // 高刷屏（>220Hz）：再等一个合成周期，避免空转。
+                        let again = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+                        if again < 0 {
+                            self.vsync = false;
+                            self.next = Instant::now();
+                        } else if Instant::now().saturating_duration_since(self.last)
+                            < VSYNC_MIN_FRAME
+                        {
+                            let deadline = self.last + VSYNC_MIN_FRAME;
+                            self.wait_until(deadline);
+                        }
+                    }
+                    self.last = Instant::now();
+                    if self.vsync {
+                        return;
+                    }
+                }
+            } else {
+                self.vsync = false;
+                self.next = Instant::now();
+            }
         }
+        let now = Instant::now();
+        self.next += FRAME_INTERVAL;
+        while self.next <= now {
+            self.next += FRAME_INTERVAL;
+        }
+        let deadline = self.next;
+        self.wait_until(deadline);
+        self.last = Instant::now();
+    }
+
+    /// 高精度定时器等到 `deadline` 前一点，再短暂自旋收尾。
+    fn wait_until(&self, deadline: Instant) {
         loop {
             let now = Instant::now();
-            if now >= self.next {
+            if now >= deadline {
                 return;
             }
-            let remaining = self.next - now;
+            let remaining = deadline - now;
             if self.timer == 0 {
                 thread::sleep(remaining);
                 return;
             }
             if remaining <= FRAME_SPIN_MARGIN {
-                while Instant::now() < self.next {
+                while Instant::now() < deadline {
                     std::hint::spin_loop();
                 }
                 return;
@@ -1729,15 +1790,6 @@ impl FramePacer {
                 continue;
             }
             unsafe { WaitForSingleObject(self.timer, INFINITE) };
-        }
-    }
-
-    /// 把下一次提交时刻推进到未来；掉帧太久时跳到下一个节拍点，避免追帧连闪。
-    fn advance(&mut self) {
-        let now = Instant::now();
-        self.next += FRAME_INTERVAL;
-        while self.next <= now {
-            self.next += FRAME_INTERVAL;
         }
     }
 }
@@ -2247,7 +2299,6 @@ impl Window {
             last_displays = displays;
             last_lyrics_mode = Some(lyrics_mode);
             last_lyric_animation = animate;
-            pacer.advance();
             pacer.wait();
         }
     }

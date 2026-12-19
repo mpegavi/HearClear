@@ -811,7 +811,7 @@ impl Plate {
         }
         let width = self.measure_width(&self.presented, limits, metrics);
         let height = (self.row_implicit_height(metrics) + 16.0).ceil();
-        if reduced || self.instant_size || self.presence.entering {
+        if reduced || self.instant_size {
             self.width_morph = None;
             self.height_morph = None;
             self.frame_width_target = width;
