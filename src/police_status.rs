@@ -14721,10 +14721,16 @@ mod projection_tests {
 
     #[test]
     fn catalog_caches_parsed_documents_and_bounds_itself() {
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("t")
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .collect::<String>();
         let path = std::env::temp_dir().join(format!(
             "hc-catalog-cache-{}-{}.sqlite",
             std::process::id(),
-            std::thread::current().name().unwrap_or("t")
+            thread
         ));
         let _ = std::fs::remove_file(&path);
         {

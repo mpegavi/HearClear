@@ -1169,11 +1169,12 @@ mod tests {
             std::env::temp_dir().join(format!("hearclear-compact-forbid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // 后台线程先把录音 1 转置进共享缓存。
-        let mut warm = compact_for_lru(&dir);
+        let mut warm = compact_for_lru(&dir.join("warm"));
         let shared = Arc::clone(&warm.shared_reference);
         assert_eq!(warm.reference_rows(1, 0, 100).unwrap(), vec![(10, 5)]);
 
-        let mut player = compact_for_lru(&dir);
+        // Windows 不允许在文件仍被映射时重建同名文件，两份 Compact 各用各的目录。
+        let mut player = compact_for_lru(&dir.join("player"));
         player.shared_reference = Arc::clone(&shared);
         player.forbid_reference_scan();
 
@@ -1192,6 +1193,8 @@ mod tests {
             1,
             "the forbidden instance must not scan"
         );
+        drop(player);
+        drop(warm);
         let _ = fs::remove_dir_all(&dir);
     }
 
