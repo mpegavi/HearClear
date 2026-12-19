@@ -427,6 +427,10 @@ pub(crate) struct Engine {
     card_h: Damped,
     slot_h: Damped,
     major_h: Damped,
+    /// 放置位置在右半边时靠右展开；在右下/下半区时整卡镜像排布（同 2.2.5.9 的
+    /// `statusAlignRight` / `statusMirrored`）。
+    align_right: bool,
+    mirrored: bool,
     settled: Vec<Deployment>,
     retained_deployments: Vec<Deployment>,
     queue: Vec<Deployment>,
@@ -471,6 +475,8 @@ impl Default for Engine {
             card_h: Damped::default(),
             slot_h: Damped::default(),
             major_h: Damped::default(),
+            align_right: false,
+            mirrored: false,
             settled: Vec::new(),
             retained_deployments: Vec::new(),
             queue: Vec::new(),
@@ -504,6 +510,12 @@ impl Default for Engine {
 impl Engine {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// 设置放置位置对应的排布方向：靠右时内容右对齐；右下/下半区时镜像。
+    pub(crate) fn set_placement(&mut self, align_right: bool, mirrored: bool) {
+        self.align_right = align_right;
+        self.mirrored = mirrored;
     }
 
     pub(crate) fn is_visible(&self) -> bool {
@@ -1534,7 +1546,11 @@ impl Engine {
             let progress = self.status.progress;
             let card_w = reveal_width(wrapper_width, progress);
             let card_h = reveal_height(wrapper_height, progress);
-            let card_x = 0.0_f32;
+            let card_x = if self.align_right {
+                (wrapper_width - card_w).max(0.0)
+            } else {
+                0.0
+            };
             let card_y = (wrapper_height - card_h) * 0.5;
             let card = Rect::new(card_x, card_y, card_w, card_h);
             card_rect = Some(card);
@@ -1552,6 +1568,7 @@ impl Engine {
                 inner_width,
                 (wrapper_height - 18.0).max(0.0),
             );
+            let content_start = elements.len();
             self.build_status_content(
                 &mut elements,
                 content_rect,
@@ -1562,6 +1579,14 @@ impl Engine {
                 reduced,
                 &card_data,
             );
+            let content_end = elements.len();
+            if self.mirrored {
+                mirror_elements(
+                    &mut elements[content_start..content_end],
+                    wrapper_width,
+                    wrapper_height,
+                );
+            }
             elements.push(Element::PopClip);
         }
 
@@ -1579,8 +1604,22 @@ impl Engine {
                 let height = reveal_height(nominal, progress);
                 let width = reveal_width(wrapper_w, progress);
                 let y = y_base + 8.0 + (nominal - height) * 0.5;
-                let banner = Rect::new(0.0, y, width, height);
-                banner_rect = Some(Rect::new(0.0, y_base, wrapper_w, wrapper_h));
+                let banner_x = if self.align_right {
+                    (wrapper_w - width).max(0.0)
+                } else {
+                    0.0
+                };
+                let banner = Rect::new(banner_x, y, width, height);
+                banner_rect = Some(Rect::new(
+                    if self.align_right {
+                        (wrapper_w - width).max(0.0)
+                    } else {
+                        0.0
+                    },
+                    y_base,
+                    width,
+                    wrapper_h,
+                ));
                 elements.push(Element::RoundRect {
                     rect: banner,
                     radius: 0.0,
@@ -1590,6 +1629,7 @@ impl Engine {
                 });
                 if width > 4.0 && height > 4.0 {
                     elements.push(Element::PushClip(banner));
+                    let banner_content_start = elements.len();
                     let row_x = banner.x + STATUS_HORIZONTAL_PADDING;
                     let row_w = (wrapper_w - 2.0 * STATUS_HORIZONTAL_PADDING).max(0.0);
                     let row_h = major_row_h;
@@ -1680,6 +1720,14 @@ impl Engine {
                             color: tone.with_alpha(0.85),
                         });
                     }
+                    let banner_content_end = elements.len();
+                    if self.mirrored {
+                        mirror_elements(
+                            &mut elements[banner_content_start..banner_content_end],
+                            wrapper_w,
+                            2.0 * banner.y + banner.h,
+                        );
+                    }
                     elements.push(Element::PopClip);
                 }
             }
@@ -1695,6 +1743,53 @@ impl Engine {
             bounds,
             card: card_rect,
             banner: banner_rect,
+        }
+    }
+}
+
+/// 把一块区域的绘制元素做上下+左右镜像（同 2.2.5.9 的 `statusMirrored`：
+/// 右下/下半区放置时行序上下翻转、列方向从右到左）。坐标按 `x_axis - x - w`
+/// 与 `y_axis - y - h` 翻转；文字只移动矩形并交换左右对齐，字形本身不翻转。
+fn mirror_elements(elements: &mut [Element], x_axis: f32, y_axis: f32) {
+    let mirror = |rect: Rect| {
+        Rect::new(
+            x_axis - rect.x - rect.w,
+            y_axis - rect.y - rect.h,
+            rect.w,
+            rect.h,
+        )
+    };
+    for element in elements {
+        match element {
+            Element::RoundRect { rect, .. } | Element::Rect { rect, .. } => *rect = mirror(*rect),
+            Element::Image { rect, .. } => *rect = mirror(*rect),
+            Element::Text(run) => {
+                run.rect = mirror(run.rect);
+                if let Some(clip) = run.clip {
+                    run.clip = Some(mirror(clip));
+                }
+                // 不滚动的文字保持可读：左右对齐跟着布局方向交换；正在滚动的
+                // 长句保留原来的滚动方向，只移动它的显示区域。
+                if run.offset_x == 0.0 {
+                    run.align = match run.align {
+                        Align::Left => Align::Right,
+                        Align::Right => Align::Left,
+                        Align::Center => Align::Center,
+                    };
+                }
+            }
+            Element::Polyline { points, .. } | Element::Polygon { points, .. } => {
+                for point in points.iter_mut() {
+                    point.0 = x_axis - point.0;
+                    point.1 = y_axis - point.1;
+                }
+            }
+            Element::Circle { cx, cy, .. } => {
+                *cx = x_axis - *cx;
+                *cy = y_axis - *cy;
+            }
+            Element::PushClip(rect) => *rect = mirror(*rect),
+            Element::PopClip => {}
         }
     }
 }
@@ -2076,6 +2171,33 @@ mod tests {
         assert!(engine.notice.is_none());
         assert_eq!(engine.settled.len(), 1);
         assert!(engine.chips.len() == 1);
+    }
+
+    #[test]
+    fn mirrored_placement_flips_the_card_rows_to_the_other_corner() {
+        let status = visual_status("visual", 5.0);
+        let plain =
+            Engine::default().update(input(1.0, 5.0, true), Some(&status), &[], &FakeMetrics);
+        let mut flipped = Engine::default();
+        flipped.set_placement(true, true);
+        let mirror = flipped.update(input(1.0, 5.0, true), Some(&status), &[], &FakeMetrics);
+        let first_text = |frame: &Frame| {
+            frame
+                .elements
+                .iter()
+                .find_map(|element| match element {
+                    Element::Text(run) => Some(run.clone()),
+                    _ => None,
+                })
+                .expect("text run")
+        };
+        let a = first_text(&plain);
+        let b = first_text(&mirror);
+        assert_eq!(a.text, b.text);
+        assert_ne!(a.rect.x, b.rect.x, "右对齐镜像后水平位置应换到另一侧");
+        assert_ne!(a.rect.y, b.rect.y, "下半区镜像后行序应上下翻转");
+        assert_eq!(a.rect.w, b.rect.w);
+        assert_eq!(a.rect.h, b.rect.h);
     }
 
     #[test]

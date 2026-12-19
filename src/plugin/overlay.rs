@@ -191,6 +191,11 @@ struct CaptionWindow {
     upstream_caption_epoch: Option<Instant>,
     /// 警频字幕条是否贴面板右边缘展开；退场期间沿用上一帧方向。
     upstream_caption_right: bool,
+    /// 警频字幕条放在下半区时贴面板底边向上展开。
+    upstream_caption_below: bool,
+    /// 状态卡放在右半边时靠右对齐；右下/下半区时镜像排布。
+    upstream_status_right: bool,
+    upstream_status_mirrored: bool,
     /// 上游状态卡最近一帧的排版结果（设计像素高度 + 是否有卡/通报在屏），
     /// 字幕条据此叠在整叠内容下方并留 8px 间隔。
     upstream_stack: Option<(f32, bool, [i32; 2])>,
@@ -329,6 +334,9 @@ impl CaptionWindow {
             upstream_caption_mode: false,
             upstream_caption_epoch: None,
             upstream_caption_right: false,
+            upstream_caption_below: false,
+            upstream_status_right: false,
+            upstream_status_mirrored: false,
             upstream_stack: None,
             upstream_caption_hint: false,
             upstream_paint: None,
@@ -914,6 +922,8 @@ impl CaptionWindow {
         if let Some(panel) = panel {
             self.panel = Some(panel);
             self.upstream_caption_right = anchor_right;
+            self.upstream_caption_below =
+                viewport.is_some_and(|v| panel.bounds[1] + panel.bounds[3] / 2 >= v[1] + v[3] / 2);
         }
         let (Some(viewport), Some(placement)) = (viewport, panel.or(self.panel)) else {
             self.upstream_stack = None;
@@ -1006,10 +1016,15 @@ impl CaptionWindow {
         // 上游 policeStack：警情卡在上、通报横幅紧随其后，警频字幕条叠在
         // 整叠内容下方；有卡或通报在屏时留 8 设计像素间隔，否则从同一
         // 左上角起（marker 与卡同锚点时）。
-        let screen_y = placement.bounds[1]
-            + stack.map_or(0, |(height, shown)| {
-                ((height + if shown { 8.0 } else { 0.0 }) * scale).round() as i32
-            });
+        let screen_y = if self.upstream_caption_below {
+            // 下半区放置：贴面板底边向上展开（同 radioAnchoredBelow）。
+            placement.bounds[1] + placement.bounds[3] - height
+        } else {
+            placement.bounds[1]
+                + stack.map_or(0, |(height, shown)| {
+                    ((height + if shown { 8.0 } else { 0.0 }) * scale).round() as i32
+                })
+        };
         let size = [width, height];
         let origin = [screen_x, screen_y];
         if self.visible
@@ -1157,6 +1172,8 @@ impl CaptionWindow {
                 look: look.clone(),
                 letter_spacing,
             };
+            self.upstream
+                .set_placement(self.upstream_status_right, self.upstream_status_mirrored);
             self.upstream.update(input, snapshot, audio_ids, &metrics)
         };
         (frame.visible && frame.bounds.w > 0.0 && frame.bounds.h > 0.0).then_some(frame)
@@ -1200,6 +1217,13 @@ impl CaptionWindow {
             }
             return;
         };
+        // 同上游 placement：右半边靠右展开，右下/下半区整卡镜像并从底边向上展开。
+        let panel_center_x = placement.bounds[0] + placement.bounds[2] / 2;
+        let panel_center_y = placement.bounds[1] + placement.bounds[3] / 2;
+        let align_right = panel_center_x >= viewport[0] + viewport[2] / 2;
+        let mirrored = align_right && panel_center_y >= viewport[1] + viewport[3] / 2;
+        self.upstream_status_right = align_right;
+        self.upstream_status_mirrored = mirrored;
         self.upstream_stack = Some((
             frame.bounds.h,
             frame.card.is_some() || frame.banner.is_some(),
@@ -1208,14 +1232,22 @@ impl CaptionWindow {
         let scale = (viewport[2] as f32 / 1920.0)
             .min(viewport[3] as f32 / 1080.0)
             .max(0.2);
-        let screen_x = placement.bounds[0];
-        let screen_y = placement.bounds[1];
         let width = (frame.bounds.w * scale).ceil() as i32;
         let height = (frame.bounds.h * scale).ceil() as i32;
         if width <= 0 || height <= 0 {
             self.upstream_paint = None;
             return;
         }
+        let screen_x = if align_right {
+            placement.bounds[0] + placement.bounds[2] - width
+        } else {
+            placement.bounds[0]
+        };
+        let screen_y = if mirrored {
+            placement.bounds[1] + placement.bounds[3] - height
+        } else {
+            placement.bounds[1]
+        };
         let size = [width, height];
         let origin = [screen_x, screen_y];
         let physical_spacing = (letter_spacing as f32 * scale).round() as i32;
