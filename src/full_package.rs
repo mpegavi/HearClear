@@ -387,6 +387,18 @@ fn apply_zip64_extra(
     Err("缺少 ZIP64 扩展字段".into())
 }
 
+/// 从完整包的 `GameSub/resources.json` 里取某个识别库的修订号。
+pub fn resource_revision<'a>(document: &'a serde_json::Value, pack: Pack) -> Option<&'a str> {
+    document["resources"].as_array()?.iter().find_map(|row| {
+        let id = row["id"].as_str()?;
+        let matches =
+            id == pack.channel().id() || (pack == Pack::Police && id.starts_with("police"));
+        matches
+            .then(|| row["revision"].as_str().filter(|text| !text.is_empty()))
+            .flatten()
+    })
+}
+
 /// 一个完整包条目是否属于某个识别库（含该库的 `languages/` 独立语言包）。
 pub fn is_pack_file(name: &str, pack: Pack) -> bool {
     if !safe_name(name) {
@@ -826,6 +838,20 @@ mod tests {
             ]
         );
         assert!(range_pieces(&parts, 19, 2).is_err());
+    }
+
+    #[test]
+    fn resource_revisions_are_read_for_each_pack() {
+        let document: serde_json::Value = serde_json::from_str(
+            r#"{"version":1,"resources":[
+                {"id":"radio","revision":"r-radio"},
+                {"id":"police_unified","revision":"r-police"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(resource_revision(&document, Pack::Radio), Some("r-radio"));
+        assert_eq!(resource_revision(&document, Pack::Police), Some("r-police"));
+        assert_eq!(resource_revision(&document, Pack::Music), None);
     }
 
     #[test]

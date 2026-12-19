@@ -1286,7 +1286,7 @@ fn rare_weight(count: usize, cap: usize) -> f64 {
 ///
 /// 1. **准入不变**。能不能进候选仍由 `upper` 里的不同哈希条数（`votes`）决定，
 ///    这里只是把已经通过的候选重新排一遍，不会凭空放进新候选。
-/// 2. **排序看加权和**。同一份命中里每条哈希只计一次（用 `BTreeSet` 去重），
+/// 2. **排序看加权和**。同一份命中里每条哈希只计一次（复用同一个缓冲排序去重），
 ///    再按 `rare_weight` 累加。同一条哈希在两个参考时间各命中一次，仍是一条证据，
 ///    否则一条罕见哈希被撞上三次就会冒充三条。
 /// 3. **排序必须全序**。加权和相同就比原始条数，再相同就比曲目编号和时间偏移，
@@ -1304,10 +1304,10 @@ fn merged_votes(upper: &VoteMap, track: i64, shift: i64) -> usize {
         + upper.get(&(track, shift + 1)).copied().unwrap_or(0)
 }
 
-fn rank_candidates(
+fn rank_candidates<S: std::hash::BuildHasher>(
     upper: &VoteMap,
     hits: &HitMap,
-    counts: &std::collections::HashMap<u32, usize>,
+    counts: &std::collections::HashMap<u32, usize, S>,
     cap: usize,
 ) -> Vec<((i64, i64), usize)> {
     // 每个哈希的稀有度权重只取决于它在库里出现的次数，先一次算好，
@@ -1320,22 +1320,25 @@ fn rank_candidates(
     let missing_weight = rare_weight(cap.max(1), cap);
     // 排名用的票数是三连合并后的值：表里存的是精确票，合并只在这一步算。
     // 分数也每个候选只算一次再排序；原先 `score` 写在比较器里，一次排序会
-    // 重复打分 O(n log n) 次，每次还要现建一个 `BTreeSet` 遍历整条 `hits`。
-    let mut ranked: Vec<((i64, i64), usize, f64)> = upper
-        .iter()
-        .map(|(&key, _)| {
-            let votes = merged_votes(upper, key.0, key.1);
-            let score = hits.get(&key).map_or(0.0, |shared| {
-                let mut distinct = std::collections::BTreeSet::new();
-                shared
-                    .iter()
-                    .filter(|(hash, _)| distinct.insert(*hash))
-                    .map(|(hash, _)| weights.get(hash).copied().unwrap_or(missing_weight))
-                    .sum::<f64>()
-            });
-            (key, votes, score)
-        })
-        .collect();
+    // 重复打分 O(n log n) 次，每次还要现建一个去重容器遍历整条 `hits`。
+    // 每个候选的命中哈希通常很少，复用同一个 Vec 排序去重比逐个分配 BTreeSet 便宜，
+    // 而且按哈希升序求和，浮点累加顺序和 BTreeSet 时一致。
+    let mut ranked: Vec<((i64, i64), usize, f64)> = Vec::with_capacity(upper.len());
+    let mut distinct: Vec<u32> = Vec::new();
+    for (&key, _) in upper {
+        let votes = merged_votes(upper, key.0, key.1);
+        let score = hits.get(&key).map_or(0.0, |shared| {
+            distinct.clear();
+            distinct.extend(shared.iter().map(|(hash, _)| *hash));
+            distinct.sort_unstable();
+            distinct.dedup();
+            distinct
+                .iter()
+                .map(|hash| weights.get(hash).copied().unwrap_or(missing_weight))
+                .sum::<f64>()
+        });
+        ranked.push((key, votes, score));
+    }
     // 比较器在 `(score, votes, key)` 上是全序（`key` 是 map 的键，互不相同），
     // 不需要稳定排序；整库查询一次要对约 128 万个 anchor 排序，稳定排序还要
     // 额外分配一份同样大的缓冲。实测 168 ms → 129 ms（release，1.28M 项）。
@@ -2905,14 +2908,14 @@ fn early_queue(
     early.truncate(EARLY_LIMIT);
 }
 
-struct PoliceSource<'a> {
+struct PoliceSource<'a, S: std::hash::BuildHasher = std::collections::hash_map::RandomState> {
     library: &'a mut Library,
     bank: &'a mut Bank,
-    counts: &'a HashMap<u32, usize>,
+    counts: &'a HashMap<u32, usize, S>,
     cap: usize,
 }
 
-impl Source for PoliceSource<'_> {
+impl<S: std::hash::BuildHasher> Source for PoliceSource<'_, S> {
     fn reference(&mut self, rid: i64) -> Option<Arc<[f32]>> {
         let duration = self.library.tracks.get(&rid)?.duration;
         self.bank.reference(rid, duration).ok().flatten()
@@ -11149,13 +11152,13 @@ impl Radio {
     /// P04: export the sequence feed and the candidate evidence separately.
     /// Dropping the feed when no candidate reaches the sequence vote threshold
     /// must not drop the lower-vote candidate evidence.
-    fn export_window_feed(
+    fn export_window_feed<S: std::hash::BuildHasher>(
         &mut self,
         time: f64,
         winlen: usize,
         candidates: &[(usize, i64, i64, f64)],
         hits: &HitMap,
-        counts: &HashMap<u32, usize>,
+        counts: &HashMap<u32, usize, S>,
     ) {
         // R04: candidate evidence belongs to one analysis window. The
         // synchronous search path has no worker `begin_job` between windows,
@@ -11236,9 +11239,9 @@ impl Radio {
         }
     }
 
-    fn police_counts(
+    fn police_counts<S: std::hash::BuildHasher>(
         &self,
-        counts: &HashMap<u32, usize>,
+        counts: &HashMap<u32, usize, S>,
         hits: &HitMap,
         candidates: &[(usize, i64, i64, f64)],
     ) -> Vec<(u32, usize)> {
@@ -11392,13 +11395,13 @@ impl Radio {
         }
     }
 
-    fn police_sequence_boost(
+    fn police_sequence_boost<S: std::hash::BuildHasher>(
         &mut self,
         samples: &[f32],
         time: f64,
         candidates: &[(usize, i64, i64, f64)],
         hits: &HitMap,
-        counts: &HashMap<u32, usize>,
+        counts: &HashMap<u32, usize, S>,
     ) -> (Option<Match>, usize) {
         let cap = self.library.config.max_postings;
         let props = self.police_proposals(candidates, hits);
@@ -11653,7 +11656,8 @@ impl Radio {
         let mut hits = HitMap::default();
         // How many recordings carry each hash, for the rarity weight. The
         // postings list is already in hand, so this costs nothing extra.
-        let mut counts = HashMap::<u32, usize>::with_capacity(query.len());
+        let mut counts =
+            FxHashMap::<u32, usize>::with_capacity_and_hasher(query.len(), FxBuild::default());
         for (hash, times) in &query {
             let postings = cached.get(hash).map(Vec::as_slice).unwrap_or(&[]);
             counts.insert(*hash, postings.len());

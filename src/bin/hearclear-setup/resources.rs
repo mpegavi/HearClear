@@ -7,7 +7,10 @@ use hearclear::full_package::{self, BundlePart, RemoteArchive, ZipEntry};
 #[cfg(windows)]
 use hearclear::release_catalog::{Fetcher, Source};
 use hearclear::{
-    database_version::{installed_version, managed_path, DatabaseVersion, BUNDLED_VERSION},
+    database_version::{
+        installed_details, installed_version, managed_path, same_content, DatabaseVersion,
+        BUNDLED_VERSION,
+    },
     radio::{Channel, Radio},
     resource_prepare, Result,
 };
@@ -95,15 +98,19 @@ pub fn fetch(
     progress: &impl Fn(u64, u64),
 ) -> Result<String> {
     check_cancel(cancel)?;
-    if let Some(version) =
-        installed_version(root, pack.channel())?.filter(|version| *version >= download.version)
-    {
-        return Ok(format!("{}已安装 {}。", pack.label(), version));
+    if let Some(details) = installed_details(root, pack.channel())? {
+        if hearclear::release_catalog::is_current(
+            download,
+            Some(details.version),
+            details.revision.as_deref(),
+        ) {
+            return Ok(format!("{}已安装 {}。", pack.label(), details.version));
+        }
     }
     if let Source::Bundle { tag, parts } = &download.source {
         status(format!("正在读取完整包 {} 的资源目录…", tag));
         progress(0, 0);
-        let mut source = BundleSource::new(pack, parts, cache)?;
+        let mut source = BundleSource::new(pack, parts, download.revision.as_deref(), cache)?;
         let needed = source.disk_need();
         let free = free_bytes(root).unwrap_or(u64::MAX);
         if free < needed {
@@ -1153,9 +1160,19 @@ fn prune_older(root: &Path, channel: Channel, installed: DatabaseVersion) -> Res
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let backup_prefix = format!("{installed}.old-");
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        // 同版本替换时留下的旧目录备份（正常成功后已删，这里清掉上次崩溃留下的）。
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&backup_prefix)
+        {
+            let _ = fs::remove_dir_all(entry.path());
             continue;
         }
         let Some(version) = entry
@@ -1298,9 +1315,21 @@ fn install_database_from_source(
 ) -> Result<RadioInstall> {
     check_cancel(cancel)?;
     let channel = pack.channel();
-    if installed_version(root, channel)?.is_some_and(|current| current >= version) {
+    let existing = installed_details(root, channel)?;
+    if same_content(
+        existing.as_ref().map(|details| details.version),
+        existing
+            .as_ref()
+            .and_then(|details| details.revision.as_deref()),
+        version,
+        revision,
+    ) {
         return Ok(RadioInstall::Existing);
     }
+    // 同一天发布的两个完整版会落到同一个版本目录；修订号不同时允许替换旧目录。
+    let replace_existing = existing
+        .as_ref()
+        .is_some_and(|details| details.version == version);
     let parent = managed_path(root, channel);
     #[cfg(windows)]
     reject_reparse(&parent)?;
@@ -1367,7 +1396,7 @@ fn install_database_from_source(
     if installed.is_dir() && !installed.join("resources.json").is_file() {
         let _ = fs::remove_dir_all(&installed);
     }
-    match publish(&ready, &installed) {
+    match publish(&ready, &installed, replace_existing) {
         Ok(Publish::Moved) => {}
         Ok(Publish::AlreadyThere) => {
             stage.finish();
@@ -1622,7 +1651,12 @@ struct BundleSource {
 
 #[cfg(windows)]
 impl BundleSource {
-    fn new(pack: Pack, parts: &[BundlePart], cache: &Path) -> Result<Self> {
+    fn new(
+        pack: Pack,
+        parts: &[BundlePart],
+        expected_revision: Option<&str>,
+        cache: &Path,
+    ) -> Result<Self> {
         let mut fetcher = release_catalog::Curl;
         for part in parts {
             let size = fetcher
@@ -1637,8 +1671,21 @@ impl BundleSource {
             }
         }
         let archive = RemoteArchive::open(&mut fetcher, parts)?;
-        if archive.entry("GameSub/resources.json").is_none() {
-            return Err("完整包里缺少资源清单。".into());
+        let manifest = archive
+            .read_entry(&mut fetcher, "GameSub/resources.json")
+            .map_err(|error| format!("完整包里缺少或读不到资源清单：{error}"))?;
+        let document: serde_json::Value = serde_json::from_slice(&manifest)?;
+        if let Some(expected) = expected_revision.filter(|text| !text.is_empty()) {
+            let actual = full_package::resource_revision(&document, pack);
+            if actual != Some(expected) {
+                let expected_short: String = expected.chars().take(12).collect();
+                let actual_short: String = actual.unwrap_or("缺失").chars().take(12).collect();
+                return Err(format!(
+                    "完整包里的{}修订与目录记录不一致（目录 {expected_short}，实际 {actual_short}），请点「检查更新」后重试。",
+                    pack.label()
+                )
+                .into());
+            }
         }
         let entries = full_package::pack_entries(archive.entries(), pack);
         if entries.is_empty() {
@@ -1714,68 +1761,71 @@ impl BundleSource {
             );
         }
         let tasks = build_download_tasks(&self.parts, data_offset, entry.compressed, task_dir)?;
-        let mut children = Vec::new();
+        fs::create_dir_all(task_dir)?;
+        let logs: Vec<PathBuf> = (0..tasks.len())
+            .map(|index| task_dir.join(format!("{index}.log")))
+            .collect();
+        for log in &logs {
+            let _ = fs::remove_file(log);
+        }
+        let mut children: Vec<Option<std::process::Child>> = Vec::with_capacity(tasks.len());
+        let mut attempts = vec![0u8; tasks.len()];
         for (index, task) in tasks.iter().enumerate() {
-            let log = task_dir.join(format!("{index}.log"));
-            let mut command = release_catalog::curl()?;
-            command
-                .args([
-                    "--connect-timeout",
-                    "20",
-                    "--max-time",
-                    "43200",
-                    "--speed-limit",
-                    "1024",
-                    "--speed-time",
-                    "30",
-                    "--retry-all-errors",
-                ])
-                .arg("--range")
-                .arg(format!("{}-{}", task.first, task.last))
-                .arg("--output")
-                .arg(&task.path)
-                .arg(&task.url)
-                .stdout(std::process::Stdio::null())
-                .stderr(File::create(&log)?);
-            match command.spawn() {
-                Ok(child) => children.push((child, log)),
+            match launch_download_task(task, &logs[index]) {
+                Ok(child) => children.push(child),
                 Err(error) => {
-                    for (child, _) in children.iter_mut() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
+                    kill_download_children(&mut children);
                     return Err(format!("无法开始下载完整包资源：{error}").into());
                 }
             }
         }
         loop {
             if cancel.load(Ordering::Relaxed) {
-                for (child, _) in children.iter_mut() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+                kill_download_children(&mut children);
                 return Err("下载已取消。".into());
             }
             let mut running = false;
-            let mut failed: Option<usize> = None;
+            let mut failed: Option<(usize, String)> = None;
             let mut bytes = 0u64;
-            for (index, (child, _)) in children.iter_mut().enumerate() {
-                bytes = bytes.saturating_add(
-                    fs::metadata(&tasks[index].path)
-                        .map_or(0, |info| info.len())
-                        .min(tasks[index].expected),
-                );
-                match child.try_wait() {
-                    Ok(Some(exit)) if exit.success() => {}
-                    Ok(Some(_)) => {
-                        failed = Some(index);
-                        break;
-                    }
+            for (index, task) in tasks.iter().enumerate() {
+                let actual = fs::metadata(&task.path).map_or(0, |info| info.len());
+                bytes = bytes.saturating_add(actual.min(task.expected));
+                let status = {
+                    let Some(slot) = children[index].as_mut() else {
+                        continue;
+                    };
+                    slot.try_wait()
+                };
+                match status {
                     Ok(None) => running = true,
-                    Err(_) => {
-                        failed = Some(index);
-                        break;
+                    Ok(Some(exit)) => {
+                        let _ = children[index].take();
+                        let actual = fs::metadata(&task.path).map_or(0, |info| info.len());
+                        if exit.success() && actual == task.expected {
+                            continue;
+                        }
+                        if attempts[index] < 2 {
+                            attempts[index] += 1;
+                            match launch_download_task(task, &logs[index]) {
+                                Ok(child) => {
+                                    let active = child.is_some();
+                                    children[index] = child;
+                                    running |= active;
+                                }
+                                Err(error) => failed = Some((index, error.to_string())),
+                            }
+                        } else {
+                            let log = fs::read_to_string(&logs[index]).unwrap_or_default();
+                            let detail: String = log.trim().chars().take(200).collect();
+                            let detail = if detail.is_empty() {
+                                format!("curl 退出状态：{exit}")
+                            } else {
+                                detail
+                            };
+                            failed = Some((index, detail));
+                        }
                     }
+                    Err(error) => failed = Some((index, error.to_string())),
                 }
             }
             let total_done = self.done.saturating_add(bytes.min(entry.compressed));
@@ -1786,41 +1836,97 @@ impl BundleSource {
                 size_text(total_done),
                 size_text(self.total)
             ));
-            if let Some(index) = failed {
-                for (child, _) in children.iter_mut() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                let log = fs::read_to_string(&children[index].1).unwrap_or_default();
-                let detail: String = log.trim().chars().take(200).collect();
+            if let Some((_, detail)) = failed {
+                kill_download_children(&mut children);
                 return Err(format!("完整包资源下载失败（{}）。\n{detail}", entry.name).into());
             }
             if !running {
+                if let Some(task) = tasks.iter().find(|task| {
+                    fs::metadata(&task.path).map_or(0, |info| info.len()) != task.expected
+                }) {
+                    let actual = fs::metadata(&task.path).map_or(0, |info| info.len());
+                    return Err(format!(
+                        "完整包资源下载不完整（{}，期望 {} 字节，收到 {actual} 字节）。",
+                        entry.name, task.expected
+                    )
+                    .into());
+                }
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let mut paths = Vec::with_capacity(tasks.len());
-        for task in &tasks {
-            let actual = fs::metadata(&task.path).map_or(0, |info| info.len());
-            if actual != task.expected {
-                return Err(format!(
-                    "完整包资源下载不完整（{}，期望 {} 字节，收到 {} 字节）。",
-                    entry.name, task.expected, actual
-                )
-                .into());
-            }
-            paths.push(task.path.clone());
-        }
-        full_package::inflate_files(
+        let paths: Vec<PathBuf> = tasks.iter().map(|task| task.path.clone()).collect();
+        if let Err(error) = full_package::inflate_files(
             &paths,
             entry.method,
             entry.uncompressed,
             entry.crc32,
             target,
             cancel,
-        )
-        .map_err(|error| format!("完整包条目 {} 解压校验失败：{error}", entry.name).into())
+        ) {
+            let _ = fs::remove_dir_all(task_dir);
+            return Err(format!("完整包条目 {} 解压校验失败：{error}", entry.name).into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn launch_download_task(task: &DownloadTask, log: &Path) -> Result<Option<std::process::Child>> {
+    let current = fs::metadata(&task.path).map_or(0, |info| info.len());
+    let have = if current > task.expected {
+        let _ = fs::remove_file(&task.path);
+        0
+    } else {
+        current
+    };
+    if have == task.expected {
+        return Ok(None);
+    }
+    let first = task.first + have;
+    if first > task.last {
+        return Err(format!("完整包分片范围异常（{first} > {}）。", task.last).into());
+    }
+    let remaining = task.last - first + 1;
+    let stdout = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&task.path)?;
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    let mut command = release_catalog::curl()?;
+    command
+        .args([
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "43200",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "30",
+            "--retry",
+            "0",
+            "--max-filesize",
+        ])
+        .arg(remaining.to_string())
+        .arg("--range")
+        .arg(format!("{first}-{}", task.last))
+        .arg(&task.url)
+        .stdout(std::process::Stdio::from(stdout))
+        .stderr(std::process::Stdio::from(stderr));
+    Ok(Some(command.spawn()?))
+}
+
+#[cfg(windows)]
+fn kill_download_children(children: &mut [Option<std::process::Child>]) {
+    for slot in children.iter_mut() {
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -1860,10 +1966,16 @@ impl PackageSource for BundleSource {
             .cloned()
             .ok_or_else(|| format!("完整包里没有 {name}。"))?;
         let target = ready.join(name);
+        let task_dir = self
+            .cache
+            .join("bundle-parts")
+            .join(component(&entry.name))
+            .join(entry.header_offset.to_string());
         // 上次取消或中断留下的文件要按长度 + CRC 确认后才跳过。
         if fs::metadata(&target).is_ok_and(|info| info.len() == entry.uncompressed)
             && crc32(&target)? == entry.crc32
         {
+            let _ = fs::remove_dir_all(&task_dir);
             self.advance(entry.compressed, progress);
             return Ok(());
         }
@@ -1872,12 +1984,6 @@ impl PackageSource for BundleSource {
             fs::create_dir_all(parent)?;
         }
         let data_offset = self.archive.data_offset(&mut self.fetcher, &entry)?;
-        let task_dir = self
-            .cache
-            .join("bundle-parts")
-            .join(component(&entry.name))
-            .join(entry.header_offset.to_string());
-        let _ = fs::remove_dir_all(&task_dir);
         fs::create_dir_all(&task_dir)?;
         let result = self.extract_inner(
             &entry,
@@ -1888,7 +1994,9 @@ impl PackageSource for BundleSource {
             status,
             progress,
         );
-        let _ = fs::remove_dir_all(&task_dir);
+        if result.is_ok() {
+            let _ = fs::remove_dir_all(&task_dir);
+        }
         result?;
         self.advance(entry.compressed, progress);
         Ok(())
@@ -2018,10 +2126,46 @@ enum Publish {
 /// `MoveFileW` 在"目标已经是目录""杀软/游戏正握着句柄"时会失败（5 / 183 / 32），
 /// 所以先重试几次，真搬不动就退化成逐文件复制再删暂存——这条路径能跨卷，
 /// 也不受 rename 的那几条限制。
-fn publish(ready: &Path, installed: &Path) -> io::Result<Publish> {
+fn publish(ready: &Path, installed: &Path, replace: bool) -> io::Result<Publish> {
     if installed.join("resources.json").is_file() {
-        return Ok(Publish::AlreadyThere);
+        if !replace {
+            return Ok(Publish::AlreadyThere);
+        }
+        // 同一天的新修订：先把旧目录挪到旁边，发布失败还能原样换回来。
+        let backup = installed.with_file_name(format!(
+            "{}.old-{}",
+            installed
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("pack"),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&backup);
+        fs::rename(installed, &backup)?;
+        return match move_published(ready, installed) {
+            Ok(outcome) => {
+                let _ = fs::remove_dir_all(&backup);
+                Ok(outcome)
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(installed);
+                if fs::rename(&backup, installed).is_err() {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "替换同版本资源失败，旧资源已备份到 {}：{error}",
+                            backup.display()
+                        ),
+                    ));
+                }
+                Err(error)
+            }
+        };
     }
+    move_published(ready, installed)
+}
+
+fn move_published(ready: &Path, installed: &Path) -> io::Result<Publish> {
     let mut last: Option<io::Error> = None;
     // 大文件（音乐字幕库 367 MB）刚写完时杀毒还在扫，句柄往往握着一个来回，
     // 所以给足 6 次、逐步拉长的退避。
@@ -2486,6 +2630,56 @@ mod tests {
                 .and_then(|source| source.tag.as_deref()),
             Some("v2.2.5.9")
         );
+
+        // 同一天、同一版本号但修订号不同：应当替换旧目录并清理备份。
+        let second_origin = serde_json::json!({
+            "kind": "bundle",
+            "tag": "v2.2.5.9",
+            "published": "2026-12-16",
+            "revision": "rev-second",
+        });
+        let outcome = super::install_database_from_source(
+            super::Pack::Radio,
+            &mut source,
+            &target,
+            "2026.12.16".parse().unwrap(),
+            Some("rev-second"),
+            Some(&second_origin),
+            &cancel,
+            &|_| {},
+            &|_, _| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, super::RadioInstall::Installed));
+        let details = hearclear::database_version::installed_details(
+            &target,
+            hearclear::radio::Channel::Radio,
+        )
+        .unwrap()
+        .expect("已安装");
+        assert_eq!(details.revision.as_deref(), Some("rev-second"));
+        let parent = target.join(".hearclear-libraries/radio");
+        let backups: Vec<_> = std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".old-"))
+            .collect();
+        assert!(backups.is_empty(), "替换成功后不应留下备份目录");
+
+        // 修订号也相同：不再重复安装。
+        let outcome = super::install_database_from_source(
+            super::Pack::Radio,
+            &mut source,
+            &target,
+            "2026.12.16".parse().unwrap(),
+            Some("rev-second"),
+            Some(&second_origin),
+            &cancel,
+            &|_| {},
+            &|_, _| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, super::RadioInstall::Existing));
         let _ = std::fs::remove_dir_all(&target);
     }
 }

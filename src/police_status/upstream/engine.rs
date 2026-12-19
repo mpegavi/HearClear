@@ -696,13 +696,14 @@ impl Engine {
             }
         }
 
-        // 通缉脉冲。
+        // 通缉脉冲。先把快照移出来，避免每帧克隆整份状态；下面几个步骤都只读它，
+        // 帧构建完再放回去。
         let display_time = if self.status.exiting {
             self.retained_status_time
         } else {
             input.audio_now
         };
-        let display_status = self.displayed.clone();
+        let display_status = self.displayed.take();
         let has_any = visible;
         let wanted_state = display_status
             .as_ref()
@@ -741,7 +742,9 @@ impl Engine {
         self.sync_chips(display_status.as_ref(), display_time, now, reduced);
 
         self.first_frame = false;
-        self.build_frame(input, display_time, display_status, metrics, dt)
+        let frame = self.build_frame(input, display_time, display_status.as_ref(), metrics, dt);
+        self.displayed = display_status;
+        frame
     }
 
     fn update_holds(&mut self, snapshot: &UpstreamStatus, audio_now: f64, audio_ids: &[String]) {
@@ -1226,7 +1229,7 @@ impl Engine {
         &mut self,
         input: Input,
         display_time: f64,
-        displayed: Option<UpstreamStatus>,
+        displayed: Option<&UpstreamStatus>,
         metrics: &dyn Metrics,
         dt: f64,
     ) -> Frame {
@@ -1249,7 +1252,7 @@ impl Engine {
 
         let empty = displayed.is_none();
         let empty_status = UpstreamStatus::default();
-        let status = displayed.as_ref().unwrap_or(&empty_status);
+        let status = displayed.unwrap_or(&empty_status);
         let columns = appearance_columns(status, display_time);
         let location = location_for_display(status, display_time);
         let mobility = status.mobility.as_ref().filter(|mobility| {

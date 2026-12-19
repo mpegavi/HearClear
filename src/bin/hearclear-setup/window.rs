@@ -1345,7 +1345,7 @@ impl SetupWindow {
         {
             preferences::set_checked(self.subtitles_update, false);
         }
-        self.refresh_download_selection();
+        self.refresh_download_selection_with_plan(&plan);
     }
 
     /// 增量包相对当前警频库走到哪一步：靠 `.applied` 标记 + 已装版本判断，
@@ -1363,6 +1363,11 @@ impl SetupWindow {
     }
 
     fn refresh_download_selection(&self) {
+        let plan = self.subtitle_plan();
+        self.refresh_download_selection_with_plan(&plan);
+    }
+
+    fn refresh_download_selection_with_plan(&self, plan: &[hearclear::subtitle_updates::Survey]) {
         let checking = self.catalog_lookup.is_some();
         let busy = self.job.is_some();
         // 「已是最新」的库没有可下载的东西：勾上只会空跑一遍校验，所以直接取消
@@ -1420,12 +1425,11 @@ impl SetupWindow {
             && !busy
             && (checking || self.catalog.is_none() || upgrade_available || chosen_upgrade);
         unsafe { EnableWindow(self.upgrade, i32::from(selectable_upgrade)) };
-        let plan = self.subtitle_plan();
         let subtitle_bytes = plan
             .iter()
             .filter_map(|item| item.status.available_bytes())
             .reduce(|total, bytes| total + bytes);
-        let subtitles_selectable = self.subtitle_selectable(&plan);
+        let subtitles_selectable = self.subtitle_selectable(plan);
         let mut chosen_subtitles = checked(self.subtitles_update);
         if settle && chosen_subtitles && !subtitles_selectable {
             preferences::set_checked(self.subtitles_update, false);
@@ -1677,6 +1681,7 @@ impl SetupWindow {
         }
         let wants_subtitles = checked(self.subtitles_update);
         let mut auto_checked: Vec<Pack> = Vec::new();
+        let mut subtitle_surveys: Vec<hearclear::subtitle_updates::Survey> = Vec::new();
         let subtitle_index = if wants_subtitles {
             let Some(index) = self.subtitle_catalog.clone() else {
                 set_text(
@@ -1690,6 +1695,7 @@ impl SetupWindow {
                 .iter()
                 .any(|item| item.status.available_bytes().is_some());
             let prerequisites = self.subtitle_prerequisite_packs(&surveys);
+            subtitle_surveys = surveys;
             if !has_subtitles && prerequisites.is_empty() {
                 set_text(self.status, "字幕语言包已是最新，没有需要安装的内容。");
                 return;
@@ -1733,8 +1739,7 @@ impl SetupWindow {
             ));
         }
         if wants_subtitles {
-            let surveys = self.subtitle_plan();
-            let count = surveys
+            let count = subtitle_surveys
                 .iter()
                 .filter(|item| item.status.available_bytes().is_some())
                 .count();
@@ -1784,7 +1789,7 @@ impl SetupWindow {
         let cache = self.download_dir.clone();
         let subtitle_locale = self.language.clone();
         let subtitle_outdated = if subtitle_index.is_some() {
-            self.subtitle_outdated_mismatched(&self.subtitle_plan()).0
+            self.subtitle_outdated_mismatched(&subtitle_surveys).0
         } else {
             Vec::new()
         };

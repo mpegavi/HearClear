@@ -257,6 +257,32 @@ pub struct InstalledDetails {
     pub source: Option<InstallSource>,
 }
 
+/// 已装内容与候选版本是否已经是同一份。
+///
+/// 已装版本号更高当然算更新；两边都有修订号时以修订号为准——同一天发布两个
+/// 完整版时版本号相同，只有修订号能分出先后；版本号更低但修订号相同也算同一份。
+/// 只要一边没有修订号，就退回按版本号比较。
+pub fn same_content(
+    installed_version: Option<DatabaseVersion>,
+    installed_revision: Option<&str>,
+    offered_version: DatabaseVersion,
+    offered_revision: Option<&str>,
+) -> bool {
+    let Some(installed_version) = installed_version else {
+        return false;
+    };
+    if installed_version > offered_version {
+        return true;
+    }
+    if let (Some(offered), Some(installed)) = (
+        offered_revision.filter(|text| !text.is_empty()),
+        installed_revision.filter(|text| !text.is_empty()),
+    ) {
+        return offered == installed;
+    }
+    installed_version >= offered_version
+}
+
 /// 读取当前生效资源的清单。旧安装没有来源字段时只返回版本号。
 pub fn installed_details(root: &Path, channel: Channel) -> Result<Option<InstalledDetails>> {
     let (version, directory) = if let Some(found) = managed_database(root, channel)? {
@@ -394,6 +420,24 @@ mod tests {
         assert_eq!(details.revision.as_deref(), Some("rev-old"));
         assert!(details.source.is_none());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn same_day_revisions_are_compared_by_revision() {
+        let day: DatabaseVersion = "2026.12.16".parse().unwrap();
+        let older: DatabaseVersion = "2026.12.7".parse().unwrap();
+        let newer: DatabaseVersion = "2026.12.20".parse().unwrap();
+        // 同一天、修订不同：需要更新。
+        assert!(!same_content(Some(day), Some("old"), day, Some("new")));
+        assert!(same_content(Some(day), Some("new"), day, Some("new")));
+        // 一边没有修订号时退回按版本号比较。
+        assert!(same_content(Some(day), None, day, Some("new")));
+        assert!(!same_content(None, None, day, Some("new")));
+        // 版本更旧但修订号相同：内容已经是同一份。
+        assert!(same_content(Some(older), Some("new"), day, Some("new")));
+        assert!(!same_content(Some(older), Some("old"), day, Some("new")));
+        // 已装版本更新：不降级。
+        assert!(same_content(Some(newer), Some("old"), day, Some("new")));
     }
 
     #[test]
