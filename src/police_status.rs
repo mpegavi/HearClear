@@ -574,16 +574,9 @@ impl Report {
             if !rules.is_empty() && rules.iter().all(|r| *r == "dispatch: all units stand down") {
                 return Some(Self::standdown("各单位撤回"));
             }
-            // Legacy archives can store complete native events with no direct UI effect.
-            // Only explicit, unambiguous native rules are projected in that case.
-            if annotation.is_null()
-                || !reviewed
-                || (annotation["ui_relevance"] == "update"
-                    && annotation["effects"].as_array().is_none_or(Vec::is_empty)
-                    && annotation["conditional_effects"]
-                        .as_array()
-                        .is_none_or(Vec::is_empty))
-            {
+            // 上游 2.2.5.9 `project()`：没有 `ui_annotation` 时才走原生规则投影；
+            // 带 annotation 的记录只认审阅效果（被拒时直接为空），不再叠加原生事实。
+            if annotation.is_null() {
                 report.native_facts(&rules, confirmed);
             }
         }
@@ -615,7 +608,9 @@ impl Report {
                 }
             }
         }
-        report.apply_speech_refs(annotation);
+        if reviewed {
+            report.apply_speech_refs(annotation);
+        }
         for fact in report
             .facts
             .iter_mut()
@@ -902,6 +897,9 @@ impl Report {
             || lost_sight
         {
             "visual_lost"
+        } else if rule == "dispatch: crime reported by alarm" {
+            // 上游 2.2.5.9：报警器触发的报案按「失去目视」处理。
+            "visual_lost"
         } else if rule.starts_with("dispatch: crime ") {
             "reported"
         } else if rule == "dispatch: response to arrival robbery in progress" {
@@ -946,29 +944,25 @@ impl Report {
             }
             "dispatch: suspects have split up" => add("suspects", "set", &[("state", "split")]),
             "dispatch: suspect known - jason duval"
-            | "dispatch: suspect known with priors - jason duval" => {
-                add(
-                    "appearance",
-                    "set",
-                    &[
-                        ("subjectId", "jason_duval"),
-                        ("name", "杰森"),
-                        ("identityConfirmed", "true"),
-                    ],
-                );
-            }
+            | "dispatch: suspect known with priors - jason duval" => add(
+                "suspects",
+                "set",
+                &[
+                    ("state", "identified"),
+                    ("label", "杰森"),
+                    ("identified", "true"),
+                ],
+            ),
             "dispatch: suspect known - lucia caminos"
-            | "dispatch: suspect known with priors - lucia caminos" => {
-                add(
-                    "appearance",
-                    "set",
-                    &[
-                        ("subjectId", "lucia_caminos"),
-                        ("name", "露西娅"),
-                        ("identityConfirmed", "true"),
-                    ],
-                );
-            }
+            | "dispatch: suspect known with priors - lucia caminos" => add(
+                "suspects",
+                "set",
+                &[
+                    ("state", "identified"),
+                    ("label", "露西娅"),
+                    ("identified", "true"),
+                ],
+            ),
             _ => {}
         }
         // 衣着槽位本身已经过核验（`verified_slots` 会过滤），所以按槽位取就够，

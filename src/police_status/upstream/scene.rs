@@ -191,19 +191,17 @@ pub(crate) enum Px {
 }
 
 impl Px {
-    /// 上游 2.2.5.9 的设计像素字号：`pxHeadline 17` / `pxBody 14` /
-    /// `pxMeta 12` / `pxCaption 16` / `pxSource 14`，说话人标签 `max(11, pxMeta-1)`。
     pub(crate) const fn default_size(self) -> f32 {
         match self {
-            Self::Headline => 17.0,
-            Self::Heading => 12.0,
-            Self::Body => 14.0,
-            Self::Support => 12.0,
-            Self::Meta => 12.0,
-            Self::Age => 12.0,
-            Self::Caption => 16.0,
-            Self::Label => 11.0,
-            Self::Source => 14.0,
+            Self::Headline => 20.0,
+            Self::Heading => 17.0,
+            Self::Body => 18.0,
+            Self::Support => 15.0,
+            Self::Meta => 15.0,
+            Self::Age => 15.0,
+            Self::Caption => 24.0,
+            Self::Label => 24.0,
+            Self::Source => 19.0,
         }
     }
 }

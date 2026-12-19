@@ -1063,6 +1063,24 @@ fn prune_older(root: &Path, channel: Channel, installed: DatabaseVersion) -> Res
     Ok(())
 }
 
+/// 新版扁平包把识别资源放在 `recognition/<folder>/` 下，旧包直接放在
+/// `<folder>/` 下；按 zip 实际内容选择根前缀，两种布局都能安装。
+fn zip_prefix(zip: &ZipArchive<File>, folder: &str) -> String {
+    let probe = format!("GameSub/recognition/{folder}/");
+    if zip.file_names().any(|name| name.starts_with(&probe)) {
+        format!("recognition/{folder}/")
+    } else {
+        format!("{folder}/")
+    }
+}
+
+/// 把模板里的旧布局根路径换成当前布局的根路径。
+#[cfg(windows)]
+fn with_prefix(name: &str, root: &str, old_root: &str) -> String {
+    name.strip_prefix(old_root)
+        .map_or_else(|| name.to_owned(), |tail| format!("{root}{tail}"))
+}
+
 fn extract(
     zip: &mut ZipArchive<File>,
     ready: &Path,
@@ -1176,19 +1194,20 @@ fn install_compact(
     name: &str,
     cancel: &AtomicBool,
 ) -> Result<serde_json::Value> {
+    let root = zip_prefix(zip, name);
     for file in RADIO_FILES {
-        extract(zip, ready, &format!("{name}/{file}"), cancel)?;
+        extract(zip, ready, &format!("{root}{file}"), cancel)?;
     }
     let mut entry = serde_json::json!({
         "id": name,
         "backend": "compact",
-        "database": format!("{name}/tracks.sqlite"),
-        "index": format!("{name}/postings.index.json"),
-        "config": format!("{name}/engine.json"),
+        "database": format!("{root}tracks.sqlite"),
+        "index": format!("{root}postings.index.json"),
+        "config": format!("{root}engine.json"),
         "subtitles": {
-            "zh-Hans": format!("{name}/subtitles.zh-Hans.sqlite"),
-            "zh-Hant": format!("{name}/subtitles.zh-Hant.sqlite"),
-            "default": format!("{name}/subtitles.zh-Hans.sqlite")
+            "zh-Hans": format!("{root}subtitles.zh-Hans.sqlite"),
+            "zh-Hant": format!("{root}subtitles.zh-Hant.sqlite"),
+            "default": format!("{root}subtitles.zh-Hans.sqlite")
         }
     });
     if name == "music" {
@@ -1196,29 +1215,32 @@ fn install_compact(
         // bank and drop-in language packs. Older database-only archives omit
         // them, so extract them only when the archive actually has them.
         let mut optional = Vec::new();
+        let lyrics = format!("{root}mission-lyrics.json");
         if zip
             .file_names()
-            .any(|candidate| candidate == "GameSub/music/mission-lyrics.json")
+            .any(|candidate| candidate == format!("GameSub/{lyrics}"))
         {
-            optional.push("music/mission-lyrics.json".to_string());
+            optional.push(lyrics.clone());
         }
         for locale in ["zh-Hans", "zh-Hant"] {
-            let relative = format!("languages/{locale}/music.sqlite");
-            if zip
-                .file_names()
-                .any(|candidate| candidate == format!("GameSub/{relative}"))
-            {
-                optional.push(relative);
+            for relative in [
+                format!("languages/{locale}/music.sqlite"),
+                format!("recognition/languages/{locale}/music.sqlite"),
+            ] {
+                if zip
+                    .file_names()
+                    .any(|candidate| candidate == format!("GameSub/{relative}"))
+                {
+                    optional.push(relative);
+                    break;
+                }
             }
         }
         for relative in &optional {
             extract(zip, ready, relative, cancel)?;
         }
-        if optional
-            .iter()
-            .any(|relative| relative == "music/mission-lyrics.json")
-        {
-            entry["mission_lyrics"] = "music/mission-lyrics.json".into();
+        if optional.iter().any(|relative| relative == &lyrics) {
+            entry["mission_lyrics"] = lyrics.into();
         }
     }
     Ok(entry)
@@ -1236,44 +1258,63 @@ fn install_npc(
     cancel: &AtomicBool,
     status: &impl Fn(String),
 ) -> Result<serde_json::Value> {
+    let root = zip_prefix(zip, "npc");
     for name in NPC_FILES {
-        extract(zip, ready, name, cancel)?;
+        let name = with_prefix(name, &root, "npc/");
+        extract(zip, ready, &name, cancel)?;
     }
     let packed = zip
         .file_names()
         .any(|name| name == "GameSub/prepare-needed.txt");
     if packed {
         for name in NPC_PACKED {
-            extract(zip, ready, name, cancel)?;
+            let name = if name.starts_with(".distribution/") {
+                name.replacen(".distribution/npc/", &format!(".distribution/{root}"), 1)
+            } else {
+                (*name).to_owned()
+            };
+            extract(zip, ready, &name, cancel)?;
         }
         resource_prepare::restore_npc(ready, cancel, status)?;
         fs::remove_dir_all(ready.join(".distribution"))?;
         fs::remove_file(ready.join("prepare-needed.txt"))?;
     } else {
         for name in [
-            "npc/track-postings.index.json",
-            "npc/track-postings.offsets.npy",
-            "npc/track-postings.packed.npy",
+            "track-postings.index.json",
+            "track-postings.offsets.npy",
+            "track-postings.packed.npy",
         ] {
+            let name = format!("{root}{name}");
             if zip
                 .file_names()
                 .any(|candidate| candidate == format!("GameSub/{name}"))
             {
-                extract(zip, ready, name, cancel)?;
+                extract(zip, ready, &name, cancel)?;
             }
         }
+    }
+    let tracks = format!("{root}track-postings.index.json");
+    // 官方展开版 NPC 包（如 2026.12.7）只有哈希分组的紧凑索引，没有逐录音
+    // 索引；安装时一次性转置生成，运行期才不会在主线程整库扫描。
+    if !ready.join(&tracks).is_file() && ready.join(format!("{root}postings.index.json")).is_file()
+    {
+        resource_prepare::build_track_postings_from_compact(
+            &ready.join(format!("{root}npc.postings.index.json")),
+            &ready.join(&tracks),
+            cancel,
+            status,
+        )?;
     }
     let mut entry = serde_json::json!({
         "id": "npc",
         "backend": "compact",
-        "database": "npc/fingerprints.sqlite",
-        "index": "npc/npc.postings.index.json",
-        "config": "npc/engine.json",
-        "conversations": "npc/conversations.json",
-        "subtitles": {"default": "npc/subtitles.zh-Hans.sqlite"}
+        "database": format!("{root}fingerprints.sqlite"),
+        "index": format!("{root}npc.postings.index.json"),
+        "config": format!("{root}engine.json"),
+        "conversations": format!("{root}conversations.json"),
+        "subtitles": {"default": format!("{root}subtitles.zh-Hans.sqlite")}
     });
-    let tracks = "npc/track-postings.index.json";
-    if ready.join(tracks).is_file() {
+    if ready.join(&tracks).is_file() {
         entry["track_index"] = tracks.into();
     }
     Ok(entry)
@@ -1286,8 +1327,9 @@ fn install_police(
     cancel: &AtomicBool,
     status: &impl Fn(String),
 ) -> Result<serde_json::Value> {
-    let stem = police_stem(zip);
-    let path = |template: &str| template.replace("{stem}", stem);
+    let root = zip_prefix(zip, "police");
+    let stem = police_stem(zip, &root);
+    let path = |template: &str| with_prefix(template, &root, "police/").replace("{stem}", stem);
     let packed = zip
         .file_names()
         .any(|name| name == "GameSub/prepare-needed.txt");
@@ -1300,9 +1342,24 @@ fn install_police(
         .iter()
         .copied()
         .chain(listed.iter().copied())
-        .map(path)
+        .map(|template| {
+            if template.starts_with(".distribution/police/") {
+                template
+                    .replacen(".distribution/police/", &format!(".distribution/{root}"), 1)
+                    .replace("{stem}", stem)
+            } else {
+                path(template)
+            }
+        })
         .collect();
     for name in &names {
+        let present = zip
+            .file_names()
+            .any(|candidate| candidate == format!("GameSub/{name}"));
+        // 新布局的数据库包可能把字幕库单独发布；缺少字幕时跳过，不阻止安装。
+        if !present && name.contains(".subtitles.") {
+            continue;
+        }
         extract(zip, ready, name, cancel)?;
     }
     for template in POLICE_OPTIONAL {
@@ -1321,16 +1378,20 @@ fn install_police(
     }
     // The DLL receives fixed local paths. Paths embedded in an upstream manifest
     // are never used to select files on the player's computer.
+    let database = path("police/{stem}.tracks.sqlite");
+    let subtitles = path("police/{stem}.subtitles.zh-Hans.sqlite");
     let mut entry = serde_json::json!({
         "id": "police_unified",
         "backend": "police_unified",
-        "database": path("police/{stem}.tracks.sqlite"),
+        "database": database,
         "index": path("police/{stem}.postings.index.json"),
         "templates": path("police/{stem}.dct.templates.json"),
-        "police_metadata": "police/police-metadata.sqlite",
+        "police_metadata": path("police/police-metadata.sqlite"),
         "config": path("police/{stem}.engine.json"),
-        "subtitles": {"default": path("police/{stem}.subtitles.zh-Hans.sqlite")}
     });
+    if ready.join(&subtitles).is_file() {
+        entry["subtitles"] = serde_json::json!({"default": subtitles});
+    }
     let spectral = path("police/{stem}.spectral.templates.json");
     if ready.join(&spectral).is_file() {
         entry["spectral_templates"] = spectral.into();
@@ -1339,18 +1400,24 @@ fn install_police(
     if ready.join(&tracks).is_file() {
         entry["track_index"] = tracks.into();
     }
-    if ready.join("police/police-reset-audio.sqlite").is_file() {
-        entry["police_reset_audio"] = "police/police-reset-audio.sqlite".into();
+    for reset in [
+        path("police/police-reset-audio.sqlite"),
+        path("police/reset-audio.sqlite"),
+    ] {
+        if ready.join(&reset).is_file() {
+            entry["police_reset_audio"] = reset.into();
+            break;
+        }
     }
     Ok(entry)
 }
 
 /// 包里真正的警频前缀。上游四种命名装的是同一份库，先认 `unified`，都没有才退回。
 #[cfg(windows)]
-fn police_stem(zip: &mut ZipArchive<File>) -> &'static str {
+fn police_stem(zip: &mut ZipArchive<File>, root: &str) -> &'static str {
     for stem in POLICE_STEMS {
         for suffix in [".tracks.sqlite", ".tracks.sqlite.zst", ".engine.json"] {
-            let probe = format!("GameSub/police/{stem}{suffix}");
+            let probe = format!("GameSub/{root}{stem}{suffix}");
             if zip.file_names().any(|name| name == probe) {
                 return stem;
             }

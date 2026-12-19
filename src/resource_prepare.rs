@@ -19,14 +19,19 @@ use std::{
 };
 
 const TRACK_BLOCK: usize = 256;
-/// 上游允许这四个前缀装同一份警频库（`prepare_resources.PREFIXES`）；文件内容
-/// 一样，只有公共前缀不同。`npc/` 由 NPC 包自己处理，这里只认警频。
-const PREFIXES: [&str; 4] = [
+/// 上游 2.2.5.9 的 `prepare_resources.PREFIXES`：旧平铺布局与新的
+/// `recognition/` 前缀布局都允许。四个警频前缀装同一份库，只有公共前缀不同。
+const PREFIXES: [&str; 8] = [
     "police/unified.",
     "police/dispatch.",
     "police/officers.",
     "police/supplement.",
+    "recognition/police/unified.",
+    "recognition/police/dispatch.",
+    "recognition/police/officers.",
+    "recognition/police/supplement.",
 ];
+const NPC_PREFIXES: [&str; 2] = ["npc/", "recognition/npc/"];
 use crate::compact::HASH_BITS;
 /// 上游四个前缀装的是同一份警频库，文件名只差公共前缀
 /// （`prepare_resources.PREFIXES`）。`{stem}` 在安装时替换成包里真正的那个。
@@ -80,7 +85,7 @@ pub const POLICE_CORE: [&str; 4] = [
     "police/{stem}.dct.templates.json",
     "police/{stem}.engine.json",
 ];
-pub const POLICE_OPTIONAL: [&str; 7] = [
+pub const POLICE_OPTIONAL: [&str; 8] = [
     "police/{stem}.spectral.entries.npy",
     "police/{stem}.spectral.packets.bin",
     "police/{stem}.spectral.templates.json",
@@ -88,6 +93,8 @@ pub const POLICE_OPTIONAL: [&str; 7] = [
     "police/{stem}.track-postings.offsets.npy",
     "police/{stem}.track-postings.packed.npy",
     "police/police-reset-audio.sqlite",
+    // 2.2.5.9 完整包把重置音频库改名为 `police/reset-audio.sqlite`。
+    "police/reset-audio.sqlite",
 ];
 
 /// Stable audio ids for one police bank's extracted streams.
@@ -183,11 +190,16 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
         .postings
         .get(&prefix)
         .ok_or("Police index recipe is missing")?;
-    let sqlites = [
-        format!("{prefix}tracks.sqlite"),
-        format!("{prefix}subtitles.zh-Hans.sqlite"),
-        "police/police-metadata.sqlite".to_string(),
-    ];
+    // 上游 `SQLITE_FILES`：旧布局的元数据库在 `police/` 下，新布局在
+    // `recognition/police/` 下；字幕库只出现在旧平铺布局。
+    let directory = &prefix[..=prefix.rfind('/').unwrap_or(0)];
+    let tracks = format!("{prefix}tracks.sqlite");
+    let metadata = format!("{directory}police-metadata.sqlite");
+    let subtitles = format!("{prefix}subtitles.zh-Hans.sqlite");
+    let mut sqlites = vec![tracks, metadata];
+    if recipe.sqlite.contains_key(&subtitles) {
+        sqlites.push(subtitles);
+    }
     // 同一个配方可以同时列 npc/ 之类别的库，这里只要求警频那一套齐全。
     if recipe.version != 1
         || recipe.block_tracks != TRACK_BLOCK
@@ -213,7 +225,11 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
         verify_file(&compressed, &spec.blob, cancel)?;
         let input = BufReader::new(File::open(compressed)?);
         let decoder = StreamingDecoder::new(input).map_err(|error| error.to_string())?;
-        let mut output = BufWriter::new(File::create(root.join(name))?);
+        let target = root.join(name);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut output = BufWriter::new(File::create(target)?);
         let written = copy_cancelled(decoder.take(spec.file.bytes + 1), &mut output, cancel)?;
         output.flush()?;
         if written != spec.file.bytes {
@@ -239,6 +255,10 @@ fn restore_postings_prefix(
     postings: &PostingSpec,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    if let Some(parent) = root.join(prefix).parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir_all(root.join(prefix))?;
     for name in [POSTINGS[0], POSTINGS[1], POSTINGS[3]] {
         let path = payload.join(format!("{prefix}{name}"));
         verify_file(&path, &postings.files[name], cancel)?;
@@ -272,9 +292,14 @@ pub fn restore_npc(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String)) ->
         return Err("NPC preparation recipe checksum differs".into());
     }
     let recipe: Recipe = serde_json::from_slice(&raw)?;
+    let prefix = NPC_PREFIXES
+        .iter()
+        .copied()
+        .find(|key| recipe.postings.contains_key(*key))
+        .ok_or("NPC index recipe is missing")?;
     let postings = recipe
         .postings
-        .get("npc/")
+        .get(prefix)
         .ok_or("NPC index recipe is missing")?;
     if recipe.version != 1
         || recipe.block_tracks != TRACK_BLOCK
@@ -286,7 +311,190 @@ pub fn restore_npc(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String)) ->
         return Err("Unsupported NPC distribution recipe".into());
     }
     status("正在重建 NPC 音频指纹索引…".into());
-    restore_postings_prefix(root, &payload, "npc/", postings, cancel)
+    restore_postings_prefix(root, &payload, prefix, postings, cancel)
+}
+
+/// Build the per-track forward index (`track-postings.*`) from an expanded
+/// compact posting pack that does not ship one.
+///
+/// The official expanded NPC archive only carries the hash-grouped compact
+/// postings; the player thread must not transpose a large index while audio is
+/// running, so the one-time transpose is done here during installation.
+pub fn build_track_postings_from_compact(
+    index_path: &Path,
+    track_index_path: &Path,
+    cancel: &AtomicBool,
+    status: &dyn Fn(String),
+) -> Result<()> {
+    use crate::compact::Npy;
+    const PAGE_FRAMES: u64 = 4096;
+    let file_name = index_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid compact index path")?;
+    let base = file_name
+        .strip_suffix("index.json")
+        .ok_or("Expected a *.index.json compact posting file")?;
+    let meta: serde_json::Value = read_json(index_path)?;
+    let frame_bits = meta["frame_bits"].as_u64().unwrap_or(0) as u32;
+    if meta["storage"].as_str() != Some("packed32")
+        || !(1..=12).contains(&frame_bits)
+        || meta["full_postings"].as_bool() != Some(true)
+    {
+        return Err("Unsupported compact index for track postings".into());
+    }
+    let metadata_sha256 = meta["metadata_sha256"].as_str().map(str::to_owned);
+    let counts = Npy::open(
+        &index_path.with_file_name(format!("{base}counts.npy")),
+        &[2, 4],
+    )?
+    .read_all(HASHES)?;
+    let offsets = Npy::open(
+        &index_path.with_file_name(format!("{base}offsets.npy")),
+        &[4, 8],
+    )?
+    .read_all(HASHES + 1)?;
+    let total = offsets[HASHES];
+    if offsets[0] != 0
+        || offsets.windows(2).any(|pair| pair[1] < pair[0])
+        || offsets
+            .windows(2)
+            .zip(counts.iter())
+            .any(|(pair, count)| pair[1] - pair[0] != *count)
+    {
+        return Err("Invalid compact posting offsets".into());
+    }
+    let mut packed = Npy::open(
+        &index_path.with_file_name(format!("{base}packed.npy")),
+        &[4],
+    )?;
+    if packed.values() != total {
+        return Err("Incomplete compact posting rows".into());
+    }
+    let slots = usize::try_from(meta["maximum_track"].as_u64().unwrap_or(0) + 1)
+        .map_err(|_| "Too many tracks")?;
+    if slots == 0 || slots > 50_000_000 {
+        return Err("Track posting layout is too large".into());
+    }
+    status("正在生成 NPC 逐录音索引…".into());
+    let mask = (1u32 << frame_bits) - 1;
+    let mut rows: Vec<Vec<u32>> = vec![Vec::new(); slots];
+    let mut bucket = 0usize;
+    let mut position = 0u64;
+    let mut maximum_frame = meta["maximum_frame"].as_u64().unwrap_or(0);
+    const BLOCK: u64 = 1 << 20;
+    while position < total {
+        check_cancel(cancel)?;
+        let count = BLOCK.min(total - position) as usize;
+        let values = packed.read_u32_range(position, count)?;
+        for (offset, value) in values.iter().enumerate() {
+            let at = position + offset as u64;
+            while bucket + 1 < HASHES && offsets[bucket + 1] <= at {
+                bucket += 1;
+            }
+            let track = usize::try_from(*value >> frame_bits).unwrap_or(usize::MAX);
+            let frame = *value & mask;
+            if track >= slots {
+                return Err("Compact posting track is out of range".into());
+            }
+            maximum_frame = maximum_frame.max(u64::from(frame));
+            rows[track].push((frame << 20) | bucket as u32);
+        }
+        position += count as u64;
+    }
+    let pages = usize::try_from(maximum_frame / PAGE_FRAMES + 1)
+        .map_err(|_| "Too many frames")?
+        .max(1);
+    if slots.saturating_mul(pages) > 50_000_000 {
+        return Err("Track posting layout is too large".into());
+    }
+    let mut offset_values: Vec<u64> = Vec::with_capacity(slots * pages + 1);
+    offset_values.push(0);
+    let mut total_rows = 0u64;
+    let frame_slots = usize::try_from(maximum_frame + 1).unwrap_or(0);
+    let mut frame_counts = vec![0usize; frame_slots];
+    let mut sorted = Vec::new();
+    let mut page_counts = vec![0u64; pages];
+    for row in &mut rows {
+        check_cancel(cancel)?;
+        // 行按 (hash 桶, 帧) 的顺序从紧凑索引里扫出来，桶号单调递增。按帧做
+        // 计数排序后，同帧内仍保持桶号升序，等价于按 (frame, hash) 排序，但比
+        // 17.9M 行的比较排序快得多。
+        frame_counts.fill(0);
+        for &value in row.iter() {
+            let frame = value >> 20;
+            if u64::from(frame) > maximum_frame {
+                return Err("Track posting frame is out of range".into());
+            }
+            frame_counts[frame as usize] += 1;
+        }
+        let mut cursor = 0usize;
+        for count in frame_counts.iter_mut() {
+            let n = *count;
+            *count = cursor;
+            cursor += n;
+        }
+        sorted.clear();
+        sorted.resize(row.len(), 0u32);
+        for &value in row.iter() {
+            let frame = (value >> 20) as usize;
+            sorted[frame_counts[frame]] = value;
+            frame_counts[frame] += 1;
+        }
+        *row = sorted.clone();
+        for value in row.iter_mut() {
+            let frame = *value >> 20;
+            let local = frame % PAGE_FRAMES as u32;
+            *value = (local << 20) | (*value & ((1 << 20) - 1));
+        }
+        page_counts.fill(0);
+        for &value in row.iter() {
+            let page_of = (value >> 20) as usize / PAGE_FRAMES as usize;
+            if page_of >= pages {
+                return Err("Track posting frame exceeds page count".into());
+            }
+            page_counts[page_of] += 1;
+        }
+        for &count in &page_counts {
+            total_rows += count;
+            offset_values.push(total_rows);
+        }
+    }
+    if total_rows != total {
+        return Err("Track posting row count differs".into());
+    }
+    let manifest = serde_json::json!({
+        "version": 2,
+        "rows": total_rows,
+        "track_slots": slots,
+        "pages_per_track": pages,
+        "maximum_frame": maximum_frame,
+        "metadata_sha256": metadata_sha256,
+    });
+    let (track_offsets, track_packed) =
+        crate::track_postings::TrackPostings::sibling_paths(track_index_path)?;
+    if let Some(parent) = track_index_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(
+        track_index_path,
+        format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+    )?;
+    write_values(
+        &track_offsets,
+        4,
+        offset_values.len(),
+        offset_values.into_iter(),
+    )?;
+    let mut output = BufWriter::new(File::create(&track_packed)?);
+    write_header(&mut output, 4, total_rows as usize)?;
+    for row in &rows {
+        for &value in row {
+            output.write_all(&value.to_le_bytes())?;
+        }
+    }
+    output.flush()?;
+    Ok(())
 }
 
 fn rebuild_indexes(root: &Path, blob: &Path, prefix: &str, cancel: &AtomicBool) -> Result<()> {
@@ -572,6 +780,73 @@ mod pack_layout_tests {
         ] {
             assert!(NPC_PACKED.contains(&name), "{name} missing from NPC_PACKED");
         }
+    }
+
+    #[test]
+    fn compact_postings_build_a_per_track_index() {
+        let dir = std::env::temp_dir().join(format!("hc-track-transpose-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let frame_bits = 10u32;
+        let mut counts = vec![0u32; HASHES];
+        let mut offsets = Vec::with_capacity(HASHES + 1);
+        offsets.push(0u64);
+        let mut packed = Vec::new();
+        // bucket 5: (track 0, frame 1), (track 2, frame 3); bucket 7: (track 0, frame 2).
+        let entries: [(usize, u32, u32); 3] = [(5, 0, 1), (5, 2, 3), (7, 0, 2)];
+        for bucket in 0..HASHES {
+            for &(at, track, frame) in &entries {
+                if at == bucket {
+                    counts[bucket] += 1;
+                    packed.push((track << frame_bits) | frame);
+                }
+            }
+            offsets.push(packed.len() as u64);
+        }
+        write_values(
+            &dir.join("npc.postings.counts.npy"),
+            4,
+            counts.len(),
+            counts.iter().map(|&v| u64::from(v)),
+        )
+        .unwrap();
+        write_values(
+            &dir.join("npc.postings.offsets.npy"),
+            8,
+            offsets.len(),
+            offsets.into_iter(),
+        )
+        .unwrap();
+        write_values(
+            &dir.join("npc.postings.packed.npy"),
+            4,
+            packed.len(),
+            packed.into_iter().map(u64::from),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("npc.postings.index.json"),
+            r#"{"storage":"packed32","frame_bits":10,"full_postings":true,"maximum_track":2,"maximum_frame":5}"#,
+        ).unwrap();
+        let cancel = AtomicBool::new(false);
+        let index = dir.join("track-postings.index.json");
+        build_track_postings_from_compact(
+            &dir.join("npc.postings.index.json"),
+            &index,
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        let (offsets_path, packed_path) =
+            crate::track_postings::TrackPostings::sibling_paths(&index).unwrap();
+        let mut reader =
+            crate::track_postings::TrackPostings::open(&index, &offsets_path, &packed_path)
+                .unwrap();
+        assert_eq!(reader.track_count(), 3);
+        assert_eq!(reader.rows(0, 0, 100).unwrap(), vec![(5, 1), (7, 2)]);
+        assert_eq!(reader.rows(2, 0, 100).unwrap(), vec![(5, 3)]);
+        assert!(reader.rows(1, 0, 100).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -553,7 +553,8 @@ impl Library {
                 "landmark" => None,
                 backend
                     if backend == "compact"
-                        || (backend == "police_unified" && channel == Channel::Police) =>
+                        || (matches!(backend, "police_unified" | "police_target")
+                            && channel == Channel::Police) =>
                 {
                     Some(root.join(entry.index.ok_or("Compact index path missing")?))
                 }

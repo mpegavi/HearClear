@@ -12,22 +12,18 @@ pub(crate) const NATIVE_MINIMAP_WIDTH: f32 = 300.0;
 pub(crate) const STATUS_MAX_HEIGHT: f32 = 520.0;
 pub(crate) const CLUE_ICON_SIZE: f32 = 16.0;
 pub(crate) const CLUE_GAP: f32 = 6.0;
-/// 上游 `chipHeight` = ceil(metaMetrics.height) + 6（12px 小字 → 24）。
-pub(crate) const SUPPORT_CHIP_HEIGHT: f32 = 24.0;
+pub(crate) const SUPPORT_CHIP_HEIGHT: f32 = 22.0;
 pub(crate) const SUPPORT_CHIP_GAP: f32 = 8.0;
+pub(crate) const CARD_TEXT_SCALE_DELTA: f32 = 0.75;
 pub(crate) const STATUS_IDLE_TIMEOUT: f64 = 30.0;
 pub(crate) const FACT_EXPIRE: f32 = 45.0;
 pub(crate) const DEPLOYMENT_DURATION: f64 = 20.0;
 pub(crate) const DEPLOYMENT_CAPTION_TAIL: f64 = 5.0;
 
-/// 上游 `cPlateBg` = rgba(0.063,0.063,0.063,0.60)。
-pub(crate) const C_PLATE_BG: Color = Color::rgba(0.063, 0.063, 0.063, 0.60);
-/// 上游 `cCaptionBg` = rgba(0.055,0.055,0.055,0.60)。
-pub(crate) const C_CAPTION_BG: Color = Color::rgba(0.055, 0.055, 0.055, 0.60);
-/// 上游 `cDivider` = rgba(1,1,1,0.13)。
-pub(crate) const C_DIVIDER: Color = Color::rgba(1.0, 1.0, 1.0, 0.13);
-/// 上游 `cInkSecondary` = #C4C4C4。
-pub(crate) const C_TEXT2: Color = Color::rgb(0xC4, 0xC4, 0xC4);
+pub(crate) const C_PLATE_BG: Color = Color::rgba(5.0 / 255.0, 8.0 / 255.0, 10.0 / 255.0, 0.60);
+pub(crate) const C_CAPTION_BG: Color = Color::rgba(5.0 / 255.0, 8.0 / 255.0, 10.0 / 255.0, 0.55);
+pub(crate) const C_DIVIDER: Color = Color::rgba(1.0, 1.0, 1.0, 0.10);
+pub(crate) const C_TEXT2: Color = Color::rgba(1.0, 1.0, 1.0, 0.66);
 pub(crate) const C_THREAT_BG: Color = Color::rgb(0x77, 0x18, 0x18);
 pub(crate) const C_WANTED_WHITE: Color = Color::rgb(0xFF, 0xFF, 0xFF);
 pub(crate) const C_WANTED_GREY: Color = Color::rgb(0x99, 0x99, 0x99);
@@ -37,10 +33,18 @@ pub(crate) const C_WANTED_INACTIVE: Color = Color::rgb(0x3B, 0x3B, 0x3B);
 pub(crate) const C_INK_PRIMARY: Color = Color::rgb(0xFF, 0xFF, 0xFF);
 pub(crate) const C_INK_SECONDARY: Color = Color::rgb(0xC4, 0xC4, 0xC4);
 pub(crate) const C_INK_MUTED: Color = Color::rgb(0xB5, 0xB9, 0xC0);
-/// 上游 `cInkProvisional` = #AAAAAA。
-pub(crate) const C_INK_PROVISIONAL: Color = Color::rgb(0xAA, 0xAA, 0xAA);
+pub(crate) const C_INK_PROVISIONAL: Color = Color::rgb(0x7E, 0x82, 0x85);
 pub(crate) const C_TRACKER: Color = Color::rgb(0xFF, 0xFF, 0xFF);
 pub(crate) const C_DANGER_BG: Color = Color::rgba(0.16, 0.045, 0.045, 0.82);
+
+/// 上游 `cardTextScale(px)`：中文卡面按字号微缩字形（0.75px 补偿）。
+pub(crate) fn card_text_scale(px: f32) -> f32 {
+    if px > 0.0 {
+        1.0 - CARD_TEXT_SCALE_DELTA / px
+    } else {
+        1.0
+    }
+}
 
 pub(crate) fn display_time(status_presence_exiting: bool, retained: f64, now: f64) -> f64 {
     if status_presence_exiting {
@@ -300,13 +304,21 @@ pub(crate) fn wanted_tone(state: &str) -> Color {
     }
 }
 
-/// 上游 `visualIconState`：通缉热度阶段固定用报案图标，其余直接用目视状态。
+/// 上游 `visualIconState`：撤回阶段无图标；热度阶段用报案图标；
+/// 只有报案/通缉样式且没有目视事实时退回报案图标；其余用目视状态。
 pub(crate) fn visual_icon_state(status: &UpstreamStatus, time: f64) -> String {
-    if wanted_heat(wanted_display_state(status, time)) {
-        "reported".to_owned()
-    } else {
-        visual_state(status, time).unwrap_or("").to_owned()
+    let display = wanted_display_state(status, time);
+    if display == "inactive" {
+        return String::new();
     }
+    if wanted_heat(display) {
+        return "reported".to_owned();
+    }
+    let visual = visual_state(status, time).unwrap_or("");
+    if display == "reported" && visual.is_empty() {
+        return "reported".to_owned();
+    }
+    visual.to_owned()
 }
 
 pub(crate) fn visual_state_label(status: &UpstreamStatus, time: f64) -> String {

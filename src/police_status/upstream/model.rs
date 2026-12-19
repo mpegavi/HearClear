@@ -1165,6 +1165,8 @@ fn refresh_wanted_style<'a>(
         }
     }
     let earliest_trait = earliest.unwrap_or(phase_at);
+    // 上游 2.2.5.9：heat → heat_known/unknown；仅当阶段是 pursuit 但目视
+    // 并非 visual/regained 时改为 responding；reported 保持 reported。
     let style_state = match phase {
         "heat" => {
             if known {
@@ -1173,7 +1175,7 @@ fn refresh_wanted_style<'a>(
                 "heat_unknown"
             }
         }
-        "reported" if known => "responding",
+        "pursuit" if !matches!(visual_state, "visual" | "regained") => "responding",
         other => other,
     };
     let updated_at = match previous {
@@ -1806,6 +1808,28 @@ mod tests {
         ]));
         assert_eq!(
             reported_known.wanted_style.clone().expect("style").state,
+            "reported"
+        );
+
+        // 阶段是 pursuit 但没有目视确认时，上游回落为 responding。
+        let pursuit_unseen = build(&collect(vec![
+            field(
+                "wantedPhase",
+                "",
+                "",
+                &[("state", "pursuit"), ("timeScope", "current")],
+                10.0,
+            ),
+            field(
+                "search",
+                "",
+                "",
+                &[("state", "active"), ("timeScope", "current")],
+                10.0,
+            ),
+        ]));
+        assert_eq!(
+            pursuit_unseen.wanted_style.clone().expect("style").state,
             "responding"
         );
     }

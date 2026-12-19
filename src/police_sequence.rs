@@ -1326,18 +1326,25 @@ impl Sequence {
             if !row.joint {
                 self.followers.clear();
             }
-            let mut winner = Hyp::new(
-                row.rid,
-                row.public.clone(),
-                row.variant.clone(),
-                row.view,
-                row.origin,
-                end,
-            );
+            // 上游 `_process`：复用已发布的赢家假设对象（保留 blocks/hashes/fit/
+            // spectral/aligned 等续跟状态），只把 `published_until` 设到它的
+            // 最后一块；不能新建一个空假设，否则长句续跟和联合谱峰路径会丢证据。
+            let mut winner = winner_hyp.unwrap_or_else(|| {
+                let mut fallback = Hyp::new(
+                    row.rid,
+                    row.public.clone(),
+                    row.variant.clone(),
+                    row.view,
+                    row.origin,
+                    end,
+                );
+                fallback.aligned = Some(row.aligned);
+                fallback.last = end;
+                fallback.fit_corr = 0.0;
+                fallback
+            });
             winner.aligned = Some(row.aligned);
-            winner.last = end;
-            winner.published_until = end;
-            winner.fit_corr = 0.0;
+            winner.published_until = winner.last;
             self.followers.push(winner);
             self.last_origin = self.last_origin.max(row.origin);
             if self.decisions.len() >= 128 {
