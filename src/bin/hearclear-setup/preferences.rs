@@ -161,7 +161,7 @@ impl Preferences {
         let use_layout = form.checkbox(
             [34, 260, 490, 22],
             USE_LAYOUT,
-            "使用导入的 HUD 布局",
+            "使用导入的界面布局",
             settings.use_custom_layout,
         )?;
         let layout_text = settings
@@ -170,7 +170,7 @@ impl Preferences {
             .map(|path| path.to_string_lossy())
             .unwrap_or_default();
         let layout_file = form.edit([34, 283, 400, 24], &layout_text)?;
-        set_cue(layout_file, "自动查找 hud-layout.json");
+        set_cue(layout_file, "自动查找布局文件");
         let browse_layout = form.button([445, 282, 81, 26], BROWSE_LAYOUT, "选择文件…")?;
         let layout_hint = form.hint([34, 312, 487, 28], "")?;
 
@@ -186,7 +186,7 @@ impl Preferences {
         let toggle_hotkey = form.hotkey([400, 388, 126, 24], settings.toggle_hotkey)?;
         form.hint(
             [34, 420, 490, 22],
-            "点击输入框后按组合键。退格、Delete 或 Esc 清空。",
+            "点击输入框后按组合键。按退格键、删除键或 Esc 键可清空。",
         )?;
 
         let page = Self {
@@ -257,7 +257,7 @@ impl Preferences {
 
     pub fn browse_layout(&self, owner: HWND, directory: &Path) -> Result<()> {
         if let Some(path) = select_layout(owner)? {
-            HudLayout::read(&path)?.ok_or("选中的 HUD 布局文件已不存在。")?;
+            HudLayout::read(&path)?.ok_or("选中的界面布局文件已不存在。")?;
             set_text(self.layout_file, &path.to_string_lossy());
             set_checked(self.use_layout, true);
             self.refresh_layout(directory);
@@ -292,15 +292,12 @@ impl Preferences {
             match settings.load_hud_layout(directory) {
                 Ok(Some(_)) => set_text(
                     self.layout_hint,
-                    "已导入 HUD 布局。拖过的位置、缩放和换行宽度优先于布局文件。",
+                    "已导入界面布局。拖过的位置、缩放和换行宽度优先于布局文件。",
                 ),
-                Ok(None) => set_text(
-                    self.layout_hint,
-                    "未找到 HUD 布局文件，使用预设字号和位置。",
-                ),
+                Ok(None) => set_text(self.layout_hint, "未找到界面布局文件，使用预设字号和位置。"),
                 Err(_) => set_text(
                     self.layout_hint,
-                    "布局文件无法读取。请选择有效的 HUD 布局，或关闭自定义布局。",
+                    "布局文件无法读取。请选择有效的界面布局文件，或关闭「使用导入的界面布局」。",
                 ),
             }
         } else {
@@ -561,7 +558,7 @@ impl StylesPage {
         form.label([126, 78, 136, 22], "字体")?;
         form.label([268, 78, 52, 22], "字间距")?;
         form.label([326, 78, 110, 22], "显示语言")?;
-        form.label([448, 78, 78, 22], "同步（ms）")?;
+        form.label([448, 78, 78, 22], "同步（毫秒）")?;
 
         let mut fonts = [0; Module::ALL.len()];
         let mut spacing = [0; Module::ALL.len()];
@@ -606,7 +603,7 @@ impl StylesPage {
         }
         form.hint(
             [34, 272, 493, 20],
-            "自动＝中英文各取一款（思源黑体＋Roboto Condensed）。字间距 −2 至 12 px。",
+            "自动＝中英文各取一款内置字体。字间距 −2 至 12 像素。",
         )?;
         form.hint(
             [34, 296, 493, 20],
@@ -905,7 +902,7 @@ impl PolicePage {
         )?;
         let card_style = form.combo_with_id(
             [163, 124, 362, 100],
-            &["常驻文字卡（原版）", "动态状态卡（新版）"],
+            &["常驻文字卡（静态）", "动态状态卡"],
             usize::from(styles.police_card_style == PoliceCardStyle::Upstream),
             POLICE_CARD_STYLE_COMBO,
         )?;
@@ -934,7 +931,7 @@ impl PolicePage {
         )?;
         form.hint(
             [34, 289, 493, 22],
-            "原版警频可选 1–10 条；动态状态卡固定 3 行，不可修改。",
+            "静态常驻卡下警频可选 1–10 条；动态状态卡固定 3 行，不可修改。",
         )?;
 
         form.group([20, 337, 521, 92], "警情卡")?;
@@ -951,7 +948,7 @@ impl PolicePage {
         // 不再和它重叠。寿命覆盖只保留在配置里，界面不再展示难懂的 .json 文件名输入。
         form.hint(
             [34, 403, 493, 22],
-            "整套切换：动态状态卡同时启用新版警情卡与警频（固定三行）；卡片宽度只作用于常驻文字卡。",
+            "整套切换：动态状态卡同时启用动态警情卡与警频（固定三行）；卡片宽度只作用于静态常驻文字卡。",
         )?;
         let page = Self {
             controls: form.controls,
@@ -989,13 +986,13 @@ impl PolicePage {
                 self.feed_backup.set(current(self.feed).max(0) as usize);
                 *self.lines_backup.borrow_mut() = entered(self.recent_lines);
             }
-            // 上游多句同屏由算法驱动，固定最多三行；显示成不能改的 3。
+            // 动态状态卡的多句同屏由算法驱动，固定最多三行；显示成不能改的 3。
             unsafe {
                 SendMessageW(self.feed, CB_SETCURSEL, 1, 0);
             }
             set_text(self.recent_lines, &MAX_UPSTREAM_CAPTION_LINES.to_string());
         }
-        for control in [self.feed, self.recent_lines] {
+        for control in [self.feed, self.recent_lines, self.card_width] {
             unsafe { EnableWindow(control, i32::from(enabled)) };
         }
     }
@@ -1034,10 +1031,12 @@ impl PolicePage {
                 "警频多条模式请输入 1 到 10 条。",
             )?
         };
-        // 旧配置的「翻页时长」已经不再影响显示，这里原样保留，不覆盖也不展示。
-        let card_width = {
+        styles.police_recent_lines = recent_lines;
+        // 动态状态卡的宽度由内容决定，卡片宽度控件已停用，保存时保留旧值，
+        // 也不因停用控件里的残留文本挡住保存。
+        if !upstream {
             let text = entered(self.card_width);
-            if text.trim().is_empty() {
+            let card_width = if text.trim().is_empty() {
                 DEFAULT_POLICE_CARD_WIDTH
             } else {
                 text.trim()
@@ -1045,10 +1044,10 @@ impl PolicePage {
                     .ok()
                     .filter(|value| POLICE_CARD_WIDTH_RANGE.contains(value))
                     .ok_or("警情卡宽度请输入 260 到 420 之间的像素数。")?
-            }
-        };
-        styles.police_recent_lines = recent_lines;
-        styles.police_card_width = (card_width != DEFAULT_POLICE_CARD_WIDTH).then_some(card_width);
+            };
+            styles.police_card_width =
+                (card_width != DEFAULT_POLICE_CARD_WIDTH).then_some(card_width);
+        }
         // `police_lifecycle` 只保留在配置里（`police_lifecycle.json` 仍生效），
         // 界面上不再提供输入框，保存时原样保留旧值。
         // 动态状态卡视图里下拉框显示的是固定值，不代表用户选择，保存时保留原值。
@@ -1224,7 +1223,7 @@ impl AppearancePage {
                 ["警频小字字号", "警情小字字号"][offset],
             )?;
             secondary[offset] = form.edit([246, under, 44, 24], "")?;
-            set_cue(secondary[offset], "px");
+            set_cue(secondary[offset], "像素");
         }
         let card_under = 228 + 54 + 26;
         form.label(
@@ -1237,7 +1236,7 @@ impl AppearancePage {
             "卡片标题字号",
         )?;
         let heading = form.edit([438, card_under, 44, 24], "")?;
-        set_cue(heading, "px");
+        set_cue(heading, "像素");
         form.group([20, 342, 521, 18], "排版")?;
         let fit = form.checkbox(
             [34, 362, 493, 24],
@@ -1248,7 +1247,7 @@ impl AppearancePage {
         // 说明放在最下面，三行，整行宽；比底部状态行高 12 px。
         form.hint(
             [34, 392, 493, 52],
-            "「段名」＝标题／标签与图标；「正文」＝字幕／数值／描述。点色块或输入 #RRGGBB；字号按 1080p。\r\n\
+            "「段名」＝标题／标签与图标；「正文」＝字幕／数值／描述。点色块或输入 6 位颜色代码（如 #FF8800）；字号以 1080 分辨率画面为准。\r\n\
 默认字号：警情卡 标题 20、段名 17、正文 18、小字 15；警频 24/24/19。标题留空＝按正文自动。\r\n\
 小字用于警情标签与徽标、警频原文行；灰字＝默认值，清空＝跟默认走。",
         )?;
@@ -1550,9 +1549,9 @@ fn hint_appearance_row(row: &[HWND; 6]) {
         set_cue(
             field,
             match index % 3 {
-                0 => "#RRGGBB",
+                0 => "#FF8800",
                 1 => "0–100",
-                _ => "px",
+                _ => "像素",
             },
         );
     }
@@ -1883,10 +1882,10 @@ fn select_layout(owner: HWND) -> Result<Option<PathBuf>> {
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
-        lpstrFilter: w!("HUD 布局 (*.json)\0*.json\0"),
+        lpstrFilter: w!("界面布局 (*.json)\0*.json\0"),
         lpstrFile: file.as_mut_ptr(),
         nMaxFile: file.len() as u32,
-        lpstrTitle: w!("选择 hud-layout.json"),
+        lpstrTitle: w!("选择界面布局文件"),
         Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..unsafe { zeroed() }
     };
@@ -1935,7 +1934,7 @@ fn select_directory(owner: HWND) -> Result<Option<PathBuf>> {
     let dialog = BrowseInfo {
         owner,
         display_name: name.as_mut_ptr(),
-        title: w!("选择存放字幕资源的 GameSub 文件夹"),
+        title: w!("选择存放字幕资源的文件夹"),
         flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
         ..unsafe { zeroed() }
     };
@@ -2064,23 +2063,33 @@ mod tests {
             assert!(police.apply(&mut police_styles).is_err());
             set_text(police.recent_lines, "9");
             police.apply(&mut police_styles)?;
-            // 切到上游外观：显示固定的 3 条并灰掉控件，保存不覆盖原版设置；
-            // 切回原版恢复原来的选择。
-            let mut upstream_styles = police_styles.clone();
-            upstream_styles.police_feed = PoliceFeedMode::Latest;
-            upstream_styles.police_recent_lines = Some(9);
+            // 切到动态状态卡：显示固定的 3 条并灰掉显示条数、多条保留和卡片宽度，
+            // 保存不覆盖静态外观的设置；切回静态恢复原来的选择。
+            let mut dynamic_styles = police_styles.clone();
+            dynamic_styles.police_feed = PoliceFeedMode::Latest;
+            dynamic_styles.police_recent_lines = Some(9);
+            dynamic_styles.police_card_width = Some(400);
             unsafe { SendMessageW(police.card_style, CB_SETCURSEL, 1, 0) };
             police.sync_style();
             assert_eq!(entered(police.recent_lines), "3");
             assert_eq!(unsafe { IsWindowEnabled(police.feed) }, 0);
-            police.apply(&mut upstream_styles)?;
-            assert_eq!(upstream_styles.police_card_style, PoliceCardStyle::Upstream);
-            assert_eq!(upstream_styles.police_feed, PoliceFeedMode::Latest);
-            assert_eq!(upstream_styles.recent_police_lines(), 9);
+            assert_eq!(unsafe { IsWindowEnabled(police.recent_lines) }, 0);
+            assert_eq!(unsafe { IsWindowEnabled(police.card_width) }, 0);
+            // 停用控件里的残留文本即使不合法，也不能挡住保存或覆盖旧值。
+            set_text(police.card_width, "999");
+            police.apply(&mut dynamic_styles)?;
+            assert_eq!(dynamic_styles.police_card_style, PoliceCardStyle::Upstream);
+            assert_eq!(dynamic_styles.police_feed, PoliceFeedMode::Latest);
+            assert_eq!(dynamic_styles.recent_police_lines(), 9);
+            assert_eq!(dynamic_styles.police_card_width(), 400);
+            set_text(police.card_width, "380");
             unsafe { SendMessageW(police.card_style, CB_SETCURSEL, 0, 0) };
             police.sync_style();
             assert_eq!(entered(police.recent_lines), "9");
+            assert_eq!(entered(police.card_width), "380");
             assert_eq!(unsafe { IsWindowEnabled(police.feed) }, 1);
+            assert_eq!(unsafe { IsWindowEnabled(police.recent_lines) }, 1);
+            assert_eq!(unsafe { IsWindowEnabled(police.card_width) }, 1);
             set_text(police.recent_lines, "13");
             assert!(police.apply(&mut police_styles).is_err());
             set_text(police.recent_lines, "6");

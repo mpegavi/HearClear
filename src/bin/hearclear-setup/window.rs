@@ -199,9 +199,7 @@ pub fn open() -> Result<()> {
     // 配色与控件外观要先就位：窗口类的背景刷从这里取，控件样式按它切换。
     theme::install();
     let exe = std::env::current_exe()?;
-    let directory = exe
-        .parent()
-        .ok_or("GameSub executable directory unavailable")?;
+    let directory = exe.parent().ok_or("找不到程序所在目录")?;
     hearclear::initialize_hud_fonts(directory);
     let settings = Settings::read(&directory.join("hearclear.json"))?;
     let module = unsafe { GetModuleHandleW(null()) };
@@ -327,7 +325,7 @@ impl SetupWindow {
         let about_version = text(
             [20, 90, 521, 22],
             &format!(
-                "版本 {}（Windows x64）　内置语音库 {BUNDLED_VERSION}",
+                "版本 {}（Windows 64 位）　内置语音库 {BUNDLED_VERSION}",
                 env!("CARGO_PKG_VERSION")
             ),
         )?;
@@ -422,7 +420,7 @@ impl SetupWindow {
         )?;
         let media_stereo_filter = checkbox(
             [34, 364, 493, 26],
-            "左右相差超过 8 dB 时隐藏车外电台，以及耳机外的播客和歌词",
+            "左右声道音量相差超过 8 分贝时，隐藏车外电台以及耳机外的播客和歌词",
             settings.media_stereo_filter,
         )?;
         let npc_mode_hint = text([34, 397, 110, 22], "NPC 对白模式")?;
@@ -442,7 +440,7 @@ impl SetupWindow {
         // 代价是一点 CPU 与后台查询量，收益是「先说一句」的对白也能被听见。
         let npc_completion_startup = checkbox(
             [34, 424, 493, 26],
-            "补全模式：额外首句探测（实验，会多占一点 CPU）",
+            "补全模式：额外首句探测（实验，会多占一点系统资源）",
             settings.npc_completion_startup,
         )?;
 

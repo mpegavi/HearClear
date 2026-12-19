@@ -357,7 +357,7 @@ impl Catalog {
         }
         let newest = newest.ok_or("未找到 LocalizationPlus 数据库发行版。")?;
         if packages.iter().all(Option::is_none) {
-            return Err("上游附件暂缺可验证的 SHA-256。".into());
+            return Err("资源附件缺少校验值。".into());
         }
         let incomplete = packages
             .iter()
@@ -392,7 +392,7 @@ impl Catalog {
             }),
             upgrade: None,
             status: Some(format!(
-                "暂时查不到上游版本。可下载内置兼容版 {}。\n{error}",
+                "暂时查不到可用版本。可下载内置兼容版 {}。\n{error}",
                 BUNDLED_VERSION
             )),
         }

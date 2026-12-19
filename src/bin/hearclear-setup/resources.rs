@@ -63,7 +63,7 @@ impl RadioInstall {
 pub fn install_local_archive(archive: &Path, root: &Path) -> Result<RadioInstall> {
     let cancel = AtomicBool::new(false);
     if sha256(archive, &cancel, &|_, _| {})? != Pack::Radio.bundled_digest() {
-        return Err("The archive does not match the bundled radio release SHA-256".into());
+        return Err("这个压缩包和内置电台库的校验值不一致。".into());
     }
     install_database(
         Pack::Radio,
@@ -429,7 +429,7 @@ fn cache_archive(
         let free = free_bytes(cache)?;
         if free < needed {
             return Err(format!(
-                "磁盘空间不足：{label}需要约 {} GiB（下载 + 解包），当前可用 {:.1} GiB。请清理后重试。",
+                "磁盘空间不足：{label}需要约 {} GB（下载 + 解包），当前可用 {:.1} GB。请清理后重试。",
                 needed / (1 << 30),
                 free as f64 / (1u64 << 30) as f64
             )
@@ -492,9 +492,9 @@ fn cache_archive(
             let bytes = fs::metadata(&partial).map_or(0, |info| info.len());
             let size = item
                 .size
-                .map_or_else(String::new, |size| format!(" / {} MiB", size / 1_048_576));
+                .map_or_else(String::new, |size| format!(" / {} MB", size / 1_048_576));
             progress(bytes, item.size.unwrap_or(0));
-            status(format!("正在下载{label}… {} MiB{size}", bytes / 1_048_576));
+            status(format!("正在下载{label}… {} MB{size}", bytes / 1_048_576));
             thread::sleep(Duration::from_millis(400));
         };
         if !exit.success() {
@@ -506,16 +506,16 @@ fn cache_archive(
         let total_text = if total == 0 {
             String::new()
         } else {
-            format!(" / {} MiB", total / 1_048_576)
+            format!(" / {} MB", total / 1_048_576)
         };
         progress(read, total);
         status(format!(
-            "正在校验{label}… {} MiB{total_text}",
+            "正在校验{label}… {} MB{total_text}",
             read / 1_048_576
         ));
     })? {
         let _ = fs::remove_file(&partial);
-        return Err(format!("{label}的文件大小或 SHA-256 与发布记录不符。").into());
+        return Err(format!("{label}的文件大小或校验值与发布记录不符。").into());
     }
     check_cancel(cancel)?;
     fs::rename(partial, &destination)?;
@@ -656,7 +656,7 @@ fn download_segmented(
             break true;
         }
         status(format!(
-            "正在下载… {} / {} MiB（{parts} 段并行）",
+            "正在下载… {} / {} MB（{parts} 段并行）",
             bytes / 1_048_576,
             size / 1_048_576
         ));
@@ -1456,7 +1456,7 @@ fn publish(ready: &Path, installed: &Path) -> io::Result<Publish> {
         let _ = fs::remove_dir_all(ready);
         return Ok(Publish::Moved);
     }
-    Err(last.unwrap_or_else(|| io::Error::other("cannot publish the new library")))
+    Err(last.unwrap_or_else(|| io::Error::other("无法把新识别库写入资源目录")))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {

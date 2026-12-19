@@ -1085,12 +1085,12 @@ impl HudLayout {
 
     fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_FILE_BYTES {
-            return Err("HUD layout exceeds the Veyra editor's 16 KiB limit".into());
+            return Err("界面布局文件超过 16 KB 上限。".into());
         }
         let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
         let config: Self = serde_json::from_slice(body)?;
         if config.version != 1.0 {
-            return Err(format!("Unsupported HUD layout version {}", config.version).into());
+            return Err(format!("不支持的界面布局文件版本：{}", config.version).into());
         }
         Ok(config)
     }

@@ -887,14 +887,14 @@ impl Settings {
             assigned.push(key);
         }
         if self.resource_dir.as_os_str().is_empty() {
-            return Err("请选择 GameSub 资源目录。".into());
+            return Err("请选择资源目录。".into());
         }
         if self
             .hud_layout_file
             .as_ref()
             .is_some_and(|value| value.as_os_str().is_empty())
         {
-            return Err("HUD 布局文件路径为空。".into());
+            return Err("界面布局文件路径为空。".into());
         }
         Ok(())
     }

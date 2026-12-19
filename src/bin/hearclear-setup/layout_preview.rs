@@ -300,7 +300,7 @@ impl State {
             "参考画面"
         };
         let label = self.selected.map_or_else(
-            || format!("{source} {w} × {h} · 选中区域查看坐标"),
+            || format!("{source} {w} × {h} · 点选区域查看位置"),
             |module| {
                 let panel = self.panel(module);
                 let [x, top, width, height] = panel.bounds;
@@ -324,7 +324,7 @@ impl State {
                     }
                 });
                 format!(
-                    "{source} {w} × {h}    X {x} / Y {y}    区域 {width} × {height} px{}",
+                    "{source} {w}×{h}  位置 {x},{y}  区域 {width}×{height} 像素{}",
                     fitted.unwrap_or_default()
                 )
             },
