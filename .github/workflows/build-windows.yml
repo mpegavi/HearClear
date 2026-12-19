@@ -10,6 +10,10 @@ on:
         description: Compile and package without running tests
         type: boolean
         default: false
+      release_tag:
+        description: Existing tag to publish (for example v3.1.7)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -17,6 +21,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
+    permissions:
+      contents: write
     env:
       CARGO_TARGET_DIR: target
     steps:
@@ -24,6 +30,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Build HearClear DLL
         shell: pwsh
@@ -62,61 +69,37 @@ jobs:
           Copy-Item -Path 'hearclear.example.json', 'hud-layout.example.json', 'README.md', 'LICENSE', 'THIRD_PARTY.md' -Destination $package
           Copy-Item -Path 'licenses', 'HearClear-fonts' -Destination $package -Recurse
 
-      - name: Upload Windows package
-        uses: actions/upload-artifact@v7
-        with:
-          name: hearclear-windows-x64
-          path: ${{ runner.temp }}/hearclear-package/
-          if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    if: github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Check out tagged release notes
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Collect Windows build
-        uses: actions/download-artifact@v8
-        with:
-          name: hearclear-windows-x64
-          path: package
-
+      # 构建和发布放在同一个任务里：不再经过 Actions artifact 存储，既省配额也不会
+      # 因为 artifact 配额耗尽而让整次发布失败。
       - name: Publish HearClear release
-        shell: bash
+        if: ${{ github.ref_type == 'tag' || inputs.release_tag != '' }}
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          notes="docs/releases/$RELEASE_TAG.md"
-          asset="HearClear-$RELEASE_TAG-windows-x64.zip"
-          test -s "$notes"
-          test -f package/HearClear.dll
-          test -f package/HearClear-Setup.exe
-          test -f package/HearClear-fonts/SourceHanSansSC-Regular.otf
-          test -f package/HearClear-fonts/RobotoCondensed-Italic.ttf
-          (cd package && zip -q -r "../$asset" .)
-          gh release create "$RELEASE_TAG" "$asset" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
-            --title "HearClear $RELEASE_TAG · Windows x64" --notes-file "$notes"
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "${{ inputs.release_tag }}" }
+          $notes = "docs/releases/$tag.md"
+          $asset = "HearClear-$tag-windows-x64.zip"
+          if (-not (Test-Path $notes) -or (Get-Item $notes).Length -eq 0) { throw "Missing release notes: $notes" }
+          $package = Join-Path $env:RUNNER_TEMP 'hearclear-package'
+          foreach ($required in @('HearClear.dll', 'HearClear-Setup.exe', 'HearClear-fonts\SourceHanSansSC-Regular.otf', 'HearClear-fonts\RobotoCondensed-Italic.ttf')) {
+            if (-not (Test-Path (Join-Path $package $required))) { throw "Missing package file: $required" }
+          }
+          Compress-Archive -Path (Join-Path $package '*') -DestinationPath $asset -Force
+          gh release create $tag $asset --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "HearClear $tag · Windows x64" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # 公开更新源：程序在终端机上靠它判断有没有新版本（匿名可读，不吃 API 配额）。
       # 没配 UPDATE_TOKEN 时脚本自己跳过，不会让发布失败。
       - name: Mirror to the public update source
-        shell: bash
+        if: ${{ github.ref_type == 'tag' || inputs.release_tag != '' }}
+        shell: pwsh
         env:
           UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          python3 scripts/publish_update.py \
-            --tag "$RELEASE_TAG" \
-            --zip "HearClear-$RELEASE_TAG-windows-x64.zip" \
-            --notes-url "https://github.com/mpegavi/hearclear-mods/releases/tag/$RELEASE_TAG" \
-            --notes-file "docs/releases/$RELEASE_TAG.md" \
-            --readme README.md
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "${{ inputs.release_tag }}" }
+          $asset = "HearClear-$tag-windows-x64.zip"
+          $notes = "docs/releases/$tag.md"
+          $python = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
+          & $python scripts/publish_update.py --tag $tag --zip $asset --notes-url "https://github.com/mpegavi/hearclear-mods/releases/tag/$tag" --notes-file $notes --readme README.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
