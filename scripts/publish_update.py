@@ -60,6 +60,12 @@ def render_public_readme(text: str) -> str:
 
 
 def main() -> int:
+    # Windows 控制台默认可能是 cp1252，打印中文会抛 UnicodeEncodeError。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     parser = argparse.ArgumentParser()
     parser.add_argument("--tag", required=True, help="例如 v2.2.20")
     parser.add_argument("--zip", required=True)

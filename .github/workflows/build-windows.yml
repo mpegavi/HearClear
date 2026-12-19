@@ -91,8 +91,15 @@ jobs:
             if (-not (Test-Path (Join-Path $package $required))) { throw "Missing package file: $required" }
           }
           Compress-Archive -Path (Join-Path $package '*') -DestinationPath $asset -Force
-          gh release create $tag $asset --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "HearClear $tag · Windows x64" --notes-file $notes
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 重复运行时可复用已创建的 release；资产缺失才补传。
+          $existing = @(gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets --jq '.assets[].name' 2>$null)
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $asset --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "HearClear $tag · Windows x64" --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($existing -notcontains $asset) {
+            gh release upload $tag $asset --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       # 公开更新源：程序在终端机上靠它判断有没有新版本（匿名可读，不吃 API 配额）。
       # 没配 UPDATE_TOKEN 时脚本自己跳过，不会让发布失败。
@@ -101,6 +108,7 @@ jobs:
         shell: pwsh
         env:
           UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+          PYTHONIOENCODING: utf-8
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "${{ inputs.release_tag }}" }
           $asset = "HearClear-$tag-windows-x64.zip"
