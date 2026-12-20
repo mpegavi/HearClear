@@ -15972,27 +15972,27 @@ impl Stream {
     }
 
     #[cfg(test)]
-    pub fn police_card(&self, now: f64) -> Option<PoliceCard> {
-        self.radio.police.as_ref()?.status.card(now)
+    pub fn police_card(&mut self, now: f64) -> Option<PoliceCard> {
+        self.radio.police.as_mut()?.status.card(now)
     }
 
     /// 结构化显示模型：Windows 渲染只消费这一份（方案 §07）。
     #[cfg(any(windows, test))]
     pub fn police_display(
-        &self,
+        &mut self,
         now: f64,
     ) -> Option<crate::police_status::display_model::DisplayCard> {
-        self.radio.police.as_ref()?.status.display_card(now)
+        self.radio.police.as_mut()?.status.display_card(now)
     }
 
     /// 上游 Veyra 状态卡快照（设置选择 `upstream` 外观时由渲染端使用）。
     #[cfg(any(windows, test))]
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn police_upstream(
-        &self,
+        &mut self,
         now: f64,
     ) -> Option<crate::police_status::upstream::UpstreamStatus> {
-        self.radio.police.as_ref()?.status.upstream_status(now)
+        self.radio.police.as_mut()?.status.upstream_status(now)
     }
 
     #[cfg(windows)]

@@ -17,6 +17,7 @@ pub(crate) mod render_policy;
 pub(crate) mod upstream;
 
 mod color;
+mod expiry;
 mod keys;
 pub(crate) mod lifecycle;
 mod metadata;
@@ -1497,6 +1498,12 @@ pub struct Status {
     wanted_stars: Option<u8>,
     /// Audio time of a wasted or busted stinger. Reports that started at or before it stay out.
     pursuit_boundary: Option<f64>,
+    /// 上游 `PoliceState._idle_boundary`：整轮警情因静默被清空的那一刻。
+    ///
+    /// 清空之后，旧时间戳的报告不能再把这一轮重新播种——上游
+    /// `apply()` 的 `stamp < self._idle_boundary` 就地拒绝。恰好落在边界上的
+    /// 那一条属于新一轮，上游特意留着。
+    idle_boundary: Option<f64>,
     /// 事实状态每次发生变化就递增；卡面缓存只在状态没变且还没到下一次
     /// 时间变化时复用（每 100ms 重建整张卡是热路径上最大的重复工作）。
     #[cfg(any(windows, test))]
@@ -1558,6 +1565,12 @@ struct Intelligence {
     /// 上游 `status['wantedStyle']`：上一次刷新得到的通缉样式（状态不变时沿用其时间）。
     #[cfg(any(windows, test))]
     wanted_style: Option<upstream::WantedStyle>,
+    /// 上游 `PoliceState._last_activity`：最近一次「活动事实真的变了」的时刻。
+    ///
+    /// 只有活动事实真的变了才刷新它：重复播报、未确认的候选、纯字幕都不算，
+    /// `lastReport` 那类诊断数据单独变化也不算。播放时钟上连续
+    /// `expiry::PURSUIT_IDLE_SEC` 秒没有刷新，就清空整轮警情。
+    last_activity: Option<f64>,
 }
 
 /// 证据来源的分类（方案 V4 §05.1 / §06）。
@@ -2369,6 +2382,9 @@ impl Status {
         self.checkpoint_at = None;
         self.facts = Intelligence::default();
         self.pursuit_boundary = None;
+        // 采集时间线重来，静默清空的边界也跟着作废：否则新时间线上早于旧
+        // 边界的报告会被一直拒绝。
+        self.idle_boundary = None;
         self.wanted_stars = None;
         if crate::trace::is_enabled() {
             crate::trace::emit(
@@ -2396,13 +2412,19 @@ impl Status {
     /// disappear. `None` leaves the idle timeout in charge.
     /// Drop pursuit facts that started at or before the stinger. A later broadcast can still open a new card.
     pub fn end_pursuit(&mut self, stamp: f64) -> bool {
-        if !stamp.is_finite() || self.pursuit_boundary.is_some_and(|bound| stamp <= bound) {
+        if !stamp.is_finite()
+            || self.pursuit_boundary.is_some_and(|bound| stamp <= bound)
+            || self.idle_boundary.is_some_and(|bound| stamp < bound)
+        {
             return false;
         }
         self.invalidate_display();
         let cleared = self.facts.fields.len();
         let round_id = self.facts.round_id;
         self.pursuit_boundary = Some(stamp);
+        // 上游 `end_pursuit` 走 `__init__`，静默清空的边界（`_idle_boundary`）
+        // 一并归零：追捕结束之后从头计。
+        self.idle_boundary = None;
         self.reports.retain(|(onset, _)| *onset > stamp);
         // 方案 V3 §05.2：结束快照要进检查点，否则后续重放会把「追捕已结束」
         // 这句摘要洗掉，卡片变成空白。
@@ -2695,10 +2717,13 @@ impl Status {
         }
         if self.pursuit_boundary.is_some_and(|bound| onset <= bound)
             || self.checkpoint_at.is_some_and(|time| onset <= time)
+            || self.idle_boundary.is_some_and(|bound| onset < bound)
         {
             if crate::trace::is_enabled() {
                 let outcome = if self.pursuit_boundary.is_some_and(|bound| onset <= bound) {
                     "before_boundary"
+                } else if self.idle_boundary.is_some_and(|bound| onset < bound) {
+                    "before_idle_boundary"
                 } else {
                     "before_checkpoint"
                 };
@@ -2719,6 +2744,11 @@ impl Status {
         }
         let tracing = crate::trace::is_enabled();
         let before_fields = tracing.then(|| self.facts.fields.clone());
+        // 上游 `apply` 的 `_check_idle(stamp)`：整轮静默到期就在这条报告之前先
+        // 清空，随后这条报告就是新一轮的第一条（恰好落在边界上的那条属于
+        // 新的一轮，上游特意留着）。
+        let clock = now.max(onset);
+        self.check_idle(clock);
         let index = self.reports.partition_point(|(time, _)| *time <= onset);
         self.reports.insert(index, (onset, report));
         let settled = self
@@ -2753,10 +2783,118 @@ impl Status {
                 }),
             );
         }
+        // 上游 `_reduce` 在合并前先按播放时钟老化一次，迟到重放之后再按当前
+        // 时钟老化一次：迟到的频道重放不能把已经过期的事实重新播种。这里在
+        // 重放之后老化，效果与上游一致（本项目每次合并都会重放整个窗口，
+        // 过期的事实会被重放带回来，所以老化必须落在重放之后）。
+        self.expire_details(clock);
+    }
+
+    /// 上游 `PoliceState.expire`：按音频播放时钟推进过期。
+    ///
+    /// 渲染端每拍都要取一次快照（上游是每 250 ms 一次 `expire(now)`），这里
+    /// 就是「没有识别通道发布时，时钟照样往前走」的那一跳。返回值为真表示
+    /// 这一跳里整轮警情被清空了（上游的 `idle_timeout`）。
+    pub fn expire(&mut self, now: f64) -> bool {
+        if !now.is_finite() {
+            return false;
+        }
+        if self.check_idle(now) {
+            return true;
+        }
+        self.expire_details(now);
+        false
+    }
+
+    /// 上游 `_check_idle`：整轮警情在播放时钟上静默够久就清空。
+    ///
+    /// 触发时清掉的不只是事实：识别历史（`reports`）、检查点、去重窗口一起
+    /// 清，否则旧时间戳的频道重放还能把这一轮重新播种。清空之后留下
+    /// `idle_boundary`：比它早的报告一律拒绝，恰好落在边界上的那条属于新
+    /// 的一轮。
+    fn check_idle(&mut self, now: f64) -> bool {
+        let Some(last) = self.facts.last_activity else {
+            return false;
+        };
+        let deadline = last + expiry::PURSUIT_IDLE_SEC;
+        if now < deadline {
+            return false;
+        }
+        self.idle_reset(deadline);
+        true
+    }
+
+    /// 上游 `PoliceState.__init__(after=...)`：清空整轮警情与识别历史。
+    fn idle_reset(&mut self, deadline: f64) {
+        let cleared = self.facts.fields.len();
+        let round = self.facts.logical_round_id();
+        let round_id = self.facts.round_id;
+        self.invalidate_display();
+        self.recent.clear();
+        self.reports.clear();
+        self.checkpoint = Intelligence::default();
+        self.checkpoint_at = None;
+        self.facts = Intelligence::default();
+        // 静默清空结束的是一轮：新一轮拿一个新的逻辑轮次 ID。
+        self.facts.round_id = round_id.wrapping_add(1);
+        self.idle_boundary = Some(deadline);
+        if crate::trace::is_enabled() {
+            crate::trace::emit(
+                "police.incident",
+                serde_json::json!({
+                    "channel": "police",
+                    "action": "reset",
+                    "reason": "idle_timeout",
+                    "incident_id": round,
+                    "display_epoch": "idle_timeout",
+                    "facts_cleared": cleared,
+                    "caption_cleared": false,
+                    "audio_time": deadline,
+                }),
+            );
+        }
+    }
+
+    /// 上游 `_expire_details`：把过期事实从事实仓库里移除，并重算通缉样式。
+    fn expire_details(&mut self, now: f64) {
+        if self.facts.fields.is_empty() {
+            return;
+        }
+        let pruned = expiry::prune(&mut self.facts.fields, now);
+        if !pruned.facts {
+            return;
+        }
+        self.invalidate_display();
+        if !pruned.traits {
+            return;
+        }
+        // 过期不是新的目视，不能唤醒卡片。样式时钟用上一次样式自己的时刻
+        // （上游 `stamp = status['wantedStyle']['updatedAt']`），所以「已知
+        // 特征」退回「未知特征」时，样式并没有变新。
+        #[cfg(any(windows, test))]
+        self.refresh_wanted_style();
+    }
+
+    /// 事实变了之后重算通缉样式（上游 `_refresh_wanted_style` + `_refresh_action`）。
+    #[cfg(any(windows, test))]
+    fn refresh_wanted_style(&mut self) {
+        let Some(previous) = self.facts.wanted_style.clone() else {
+            return;
+        };
+        let stamp = previous.updated_at;
+        let status = upstream::build_with_stamp(
+            &self.facts.fields,
+            self.facts.intelligence_update,
+            Some(&previous),
+            Some(stamp),
+        );
+        self.facts.wanted_style = status.wanted_style.clone();
     }
 
     #[cfg(test)]
-    pub fn card(&self, now: f64) -> Option<Card> {
+    pub fn card(&mut self, now: f64) -> Option<Card> {
+        // 与上游快照、显示模型同一条链路：取快照之前先按播放时钟老化事实。
+        self.expire(now);
         let mut card = self.build_card(now)?;
         // 边框的两种状态：通缉等级（越高越红）与「已失去目视」（呼吸）。
         // 都是渲染提示，不参与 `same_facts`，所以不会影响分页。
@@ -2771,9 +2909,14 @@ impl Status {
     /// 渲染端最终只消费这个返回值：`FactView` → `DisplayCard`。旧的 `card()`
     /// 保留给还没有迁移的路径，两条链路的语义必须一致（回归测试盯这一点）。
     /// 上游 Veyra 状态卡快照（外观设置为 `upstream` 时使用）。
+    ///
+    /// `now` 是音频播放时钟。上游 `live.py` 的 `snapshot()` 就是先
+    /// `police_state.expire(now)` 再取快照，所以这里同样在取快照之前把过期
+    /// 的事实从事实仓库里移除：上游快照与卡片链路看到的是同一份事实。
     #[cfg(any(windows, test))]
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn upstream_status(&self, _now: f64) -> Option<upstream::UpstreamStatus> {
+    pub fn upstream_status(&mut self, now: f64) -> Option<upstream::UpstreamStatus> {
+        self.expire(now);
         let status = upstream::build_with(
             &self.facts.fields,
             self.facts.intelligence_update,
@@ -2784,7 +2927,9 @@ impl Status {
 
     #[cfg(any(windows, test))]
     #[allow(dead_code)]
-    pub fn display_card(&self, now: f64) -> Option<display_model::DisplayCard> {
+    pub fn display_card(&mut self, now: f64) -> Option<display_model::DisplayCard> {
+        // 与上游快照同一条链路：取快照之前先按播放时钟老化事实。
+        self.expire(now);
         // L13：生命周期边沿每拍都要看，所以放在缓存判断之前——缓存命中也要
         // 知道有没有事实/组件在这 100ms 里过期了。
         self.trace_lifecycle_edges(now);
@@ -3600,6 +3745,12 @@ impl Intelligence {
                 self.intelligence_update = Some(onset);
                 self.wanted_style = None;
             }
+            // 上游把全体清除也算一次活动事实变化（状态被清掉了），所以它同样
+            // 续期 `_last_activity`；本来就没有事实可言时不算。
+            if cleared > 0 {
+                self.last_activity =
+                    Some(self.last_activity.map_or(onset, |old: f64| old.max(onset)));
+            }
             self.trace_incident("end", onset, &report.asset_id, cleared);
             return;
         }
@@ -3673,6 +3824,10 @@ impl Intelligence {
             *self = before;
             return;
         }
+        // 上游 `_reduce`：活动事实真的变了才刷新 `_last_activity`。重复播报、
+        // 未确认的候选、纯字幕都不会走到这里（`touched` 为假），诊断数据
+        // `lastReport` 单独变化也不算。时钟只前进不后退。
+        self.last_activity = Some(self.last_activity.map_or(onset, |old: f64| old.max(onset)));
         let was_idle = self.incident == Incident::Idle;
         self.incident = Incident::Active;
         self.incident_start.get_or_insert(onset);
@@ -3706,6 +3861,11 @@ impl Intelligence {
                 continue;
             }
             field.values.insert("known".into(), "true".into());
+            // 上游 `_contact` 里的 `_appearanceKnowledge[subject]` 记的是「这次
+            // 目视确认了这个人的特征」，它有自己的时钟，300 秒后过期。
+            field
+                .values
+                .insert("identityUpdatedAt".into(), onset.to_string());
             marked = true;
         }
         if marked {
@@ -3726,6 +3886,7 @@ impl Intelligence {
         };
         let mut values = BTreeMap::new();
         values.insert("known".into(), "true".into());
+        values.insert("identityUpdatedAt".into(), onset.to_string());
         self.fields
             .insert(key, KnownField::new(values, onset, String::new(), onset));
     }
@@ -4331,6 +4492,26 @@ impl Intelligence {
         for component in keys::component_names(&key.target, &fact.values) {
             if keys::component_present(&key.target, &fact.values, component) {
                 values.insert(keys::component_clock_key(component), onset.to_string());
+            }
+        }
+        // 上游 `police_ui_metadata.py:988-999`：基础描述、标记、身份各记各的
+        // 时钟，这样它们能各自过期——描述过期了，名字与「已知」徽标还在。
+        // 本项目把外貌属性拆成了各自一条事实（`detail` 就是属性名），属性的
+        // 时钟就是那条事实自己的时钟，所以这里只管基础身份那一条。
+        if key.target == "appearance" && key.detail.is_empty() {
+            if !fact.value("description").is_empty() {
+                values.insert("baseDescriptionUpdatedAt".into(), onset.to_string());
+            }
+            if !fact.value("marking").is_empty()
+                || matches!(fact.value("dyeMarked"), "true" | "1" | "yes")
+            {
+                values.insert("markingUpdatedAt".into(), onset.to_string());
+            }
+            if ["name", "identityConfirmed", "identityCandidate", "known"]
+                .iter()
+                .any(|name| !fact.value(name).is_empty())
+            {
+                values.insert("identityUpdatedAt".into(), onset.to_string());
             }
         }
         let observed_at = if key.target == "majorEvent" {
@@ -5013,9 +5194,19 @@ fn mobility_clock(values: &BTreeMap<String, String>, fallback: f64) -> f64 {
     // 方案 V3 §04.3：行时钟 = 行里仍然显示的那些组件里最旧的一个。
     // 组件按别名表判定（`model`/`modelKey`、`colorKey`/`colorLabel`…），
     // 读取也走同一张表，旧记录里的 `colorKeyUpdatedAt` 依然认。
+    // 上游 2.2.6.1 的 `_describe_mobility` 把移动细节（`movementDetail`，本项目
+    // 的 `action` 组件）也算进行时钟，这里一并还原：只补一句「正沿街逃逸」
+    // 不能把旧车型的时钟顶新。
     let mut clock = fallback;
     let mut any = false;
-    for component in ["model", "vehicleClass", "color", "modifier", "era"] {
+    for component in [
+        "model",
+        "vehicleClass",
+        "color",
+        "modifier",
+        "era",
+        "action",
+    ] {
         if !keys::component_present("mobility", values, component) {
             continue;
         }
@@ -6237,9 +6428,11 @@ mod tests {
         // 星级还在（level 3）就一直保留，不按无更新寿命收起，直到星级消失。
         assert!(status.card(145.0).is_some());
         // 卡片保留到下一次更新：没有新情报时不按寿命收起，星级归零也一样。
-        assert!(status.card(400.0).is_some());
+        // 上游 2.2.6.1 另有一条：连续 120 秒没有有效更新就整轮清空，所以这里
+        // 取整轮还活着的时刻（最后一次更新在 120 秒，静默清空在 240 秒）。
+        assert!(status.card(230.0).is_some());
         status.set_wanted_stars(Some(0));
-        assert!(status.card(400.0).is_some(), "星级归零不再把卡片收掉");
+        assert!(status.card(230.0).is_some(), "星级归零不再把卡片收掉");
         status.set_wanted_stars(None);
         assert!(status.card(110.0).is_some());
         status.apply(
@@ -6281,7 +6474,9 @@ mod tests {
         );
         // 星级还在：早就超过 idle 与事实保留窗，卡片也留着。
         assert_eq!(status.card(130.0).unwrap().heading, "目视追捕");
-        assert!(status.card(400.0).is_some());
+        // 上游 2.2.6.1：连续 120 秒没有有效更新（最后一次更新在 101 秒），整轮
+        // 警情在静默里被清空，卡片跟着走。
+        assert!(status.card(400.0).is_none());
         // 星级撤掉（降级为 heat）之后卡片仍然留着：它显示的是最后一版情报，
         // 而不是「这份情报还有效吗」。
         status.apply(
@@ -9295,21 +9490,21 @@ mod tests {
             12.0,
             12.0,
         );
-        let shows = |status: &Status, now: f64, text: &str| {
+        let shows = |status: &mut Status, now: f64, text: &str| {
             status
                 .card(now)
                 .is_some_and(|card| card.fields.iter().any(|field| field.value.contains(text)))
         };
-        assert!(shows(&status, 29.0, "空中单位"));
-        assert!(shows(&status, 29.0, "夹克"));
-        assert!(shows(&status, 29.0, "南门"));
-        assert!(!shows(&status, 29.0, "旧码头"));
-        assert!(!shows(&status, 29.0, "东站"));
+        assert!(shows(&mut status, 29.0, "空中单位"));
+        assert!(shows(&mut status, 29.0, "夹克"));
+        assert!(shows(&mut status, 29.0, "南门"));
+        assert!(!shows(&mut status, 29.0, "旧码头"));
+        assert!(!shows(&mut status, 29.0, "东站"));
         // 支援行常驻：20 秒、5 分钟之后都还在，只是时间列更旧（需求 §5.4）。
-        assert!(shows(&status, 31.0, "空中单位"));
-        assert!(shows(&status, 34.0, "空中单位"));
+        assert!(shows(&mut status, 31.0, "空中单位"));
+        assert!(shows(&mut status, 34.0, "空中单位"));
         // 新默认：在途 30/60/180，恰好 180 秒从卡面隐藏。
-        assert!(!shows(&status, 300.0, "空中单位"));
+        assert!(!shows(&mut status, 300.0, "空中单位"));
         // 收到新阶段才更新那一行。
         status.apply(
             reviewed(json!([
@@ -9318,7 +9513,7 @@ mod tests {
             301.0,
             301.0,
         );
-        assert!(shows(&status, 302.0, "空中单位已到场"));
+        assert!(shows(&mut status, 302.0, "空中单位已到场"));
         // 明确撤回才把它从活动部署里移除。
         status.apply(
             reviewed(json!([
@@ -9327,8 +9522,8 @@ mod tests {
             303.0,
             303.0,
         );
-        assert!(!shows(&status, 304.0, "空中单位已到场"));
-        assert!(shows(&status, 304.0, "空中单位已撤离"));
+        assert!(!shows(&mut status, 304.0, "空中单位已到场"));
+        assert!(shows(&mut status, 304.0, "空中单位已撤离"));
     }
 
     #[test]
@@ -10989,13 +11184,23 @@ mod tests {
     /// 方案 V4 §7.4 / E03：衣着全部过期时只说一句「衣着信息未更新」。
     #[test]
     fn stale_clothing_is_replaced_by_one_line() {
-        let card = card_of(
-            json!([
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
                 {"target":"clothing","values":{"part":"top","colorLabel":"棕色","type":"开衫","subjectId":"first"}},
                 {"target":"clothing","values":{"part":"bottom","colorLabel":"蓝色","type":"牛仔裤","subjectId":"first"}}
-            ]),
-            400.0,
+            ])),
+            100.0,
+            100.0,
         );
+        // 后面还有一次有效更新：整轮不会因为 120 秒静默被清空，衣着自己的
+        // 寿命照常走（60 秒变旧 / 120 秒历史，300 秒从事实仓库过期）。
+        status.apply(
+            reviewed(json!([{"target":"threat","values":{"label":"持械"}}])),
+            150.0,
+            150.0,
+        );
+        let card = status.display_card(250.0).expect("stale card");
         let text = snapshot(&card);
         assert!(text.contains("衣着信息未更新"), "{text}");
         assert!(!text.contains("棕色开衫"), "{text}");
@@ -11373,6 +11578,13 @@ mod tests {
             "追踪器信号正常",
             display_model::Tone::Tracker
         ));
+        // 后面还有别的有效更新，整轮不会在 120 秒静默时被清空；追踪器自己的
+        // 寿命照常走（60/120/300）。
+        status.apply(
+            reviewed(json!([{"target":"threat","values":{"label":"持械"}}])),
+            190.0,
+            190.0,
+        );
         let stale = status.display_card(250.0).expect("stale card");
         assert!(has_span(
             &stale,
@@ -11393,6 +11605,13 @@ mod tests {
         );
         let fresh = snapshot(&status.display_card(105.0).expect("fresh card"));
         assert!(!fresh.contains("上次通报"), "{fresh}");
+        // 后面还有别的有效更新，整轮不会在 120 秒静默时被清空；支援行自己的
+        // 寿命照常走（已到场 60/120/300）。
+        status.apply(
+            reviewed(json!([{"target":"threat","values":{"label":"持械"}}])),
+            190.0,
+            190.0,
+        );
         let stale = snapshot(&status.display_card(250.0).expect("stale card"));
         assert!(stale.contains("上次通报："), "{stale}");
         assert!(stale.contains("特警"), "{stale}");
@@ -12786,9 +13005,11 @@ mod tests {
     #[test]
     fn a_repeated_phase_does_not_wipe_the_card() {
         // 现场回放（2.36.0，19630 秒）：同一句「区域警戒」（heat level 1）在
-        // 上一轮最后更新 90 秒之后又被播了一次，内容和卡片上已有的一致。
+        // 上一轮最后更新之后又被播了一次，内容和卡片上已有的一致。
         // 重播不是新事件，之前它被当成新一轮：整张卡被清空，只剩标题
         // 「区域警戒 · 目标特征未知」，直到 56 秒后才有新的播报。
+        // 上游 2.2.6.1 起，连续 120 秒没有有效更新也会整轮清空，所以重播
+        // 落在静默清空之前（100 → 150）。
         let mut status = Status::default();
         status.apply(
             reviewed(json!([
@@ -12802,14 +13023,14 @@ mod tests {
             reviewed(json!([
                 {"target":"wantedPhase","values":{"state":"heat","level":"1"}}
             ])),
-            300.0,
-            300.0,
+            150.0,
+            150.0,
         );
         assert_eq!(
             status.facts.round_id, 1,
             "the same phase again is not a new round"
         );
-        let text = display_card_text(&status.display_card(301.0).unwrap());
+        let text = display_card_text(&status.display_card(151.0).unwrap());
         assert!(text.contains("事发地：典当城"), "{text}");
     }
 
@@ -13344,7 +13565,11 @@ mod tests {
         (visible, hidden)
     }
 
-    fn replay_snapshot(status: &Status, now: f64, meta: &serde_json::Value) -> serde_json::Value {
+    fn replay_snapshot(
+        status: &mut Status,
+        now: f64,
+        meta: &serde_json::Value,
+    ) -> serde_json::Value {
         use serde_json::json;
         let card = status.display_card(now);
         let (visible, hidden) = facts_json(status, now);
@@ -13452,14 +13677,14 @@ mod tests {
                 }),
             });
             // before：事件生效前同一时刻的卡片；after：生产 observe 之后同一时刻。
-            let before = replay_snapshot(&status, confirmed, &meta);
+            let before = replay_snapshot(&mut status, confirmed, &meta);
             before_lines.push(serde_json::to_string(&before).unwrap());
             status
                 .observe(Some(&catalog), id, onset, confirmed, || {
                     Ok(vec![id.to_string()])
                 })
                 .unwrap();
-            let after = replay_snapshot(&status, confirmed, &meta);
+            let after = replay_snapshot(&mut status, confirmed, &meta);
             let text = status
                 .display_card(confirmed)
                 .map(|card| card.line_texts().join(" | "))
@@ -13492,7 +13717,7 @@ mod tests {
                 "original_radio_text": Value::Null,
                 "normalized_recipe": Value::Null,
             });
-            let after = replay_snapshot(&status, now, &meta);
+            let after = replay_snapshot(&mut status, now, &meta);
             let text = status
                 .display_card(now)
                 .map(|card| card.line_texts().join(" | "))
@@ -13786,6 +14011,13 @@ mod tests {
         );
         assert!(display_card_text(&status.display_card(105.0).unwrap()).contains("空中单位在途"));
         assert!(display_card_text(&status.display_card(150.0).unwrap()).contains("空中单位"));
+        // 后面还有有效更新，整轮不会在 120 秒静默时被清空；支援行自己的寿命
+        // 照常走（在途 30/60/180，180 秒从卡面收起）。
+        status.apply(
+            reviewed(serde_json::json!([{"target":"threat","values":{"label":"持械"}}])),
+            200.0,
+            200.0,
+        );
         assert!(!display_card_text(&status.display_card(282.0).unwrap()).contains("空中单位"));
         status.apply(
             reviewed(serde_json::json!([{"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}])),
@@ -13827,6 +14059,13 @@ mod tests {
             reviewed(serde_json::json!([{"target":"tracker","values":{"state":"restored","trackedObject":"vehicle"}}])),
             100.0,
             100.0,
+        );
+        // 后面还有有效更新，整轮不会在 120 秒静默时被清空，追踪器才走得到
+        // 180 秒的隐藏边界（最后一次更新 160 秒 → 静默清空在 280 秒）。
+        restored.apply(
+            reviewed(serde_json::json!([{"target":"threat","values":{"label":"持械"}}])),
+            160.0,
+            160.0,
         );
         assert!(
             display_card_text(&restored.display_card(279.5).unwrap()).contains("追踪器信号恢复")
@@ -14122,10 +14361,21 @@ mod tests {
             display_model::Tone::ThreatPossible
         ));
 
-        let stale = card_of(
-            json!([{"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}}]),
-            225.0,
+        // 老化后（100 → 225）：威胁 60/120，120 秒后转历史。上游 2.2.6.1 起
+        // 连续 120 秒没有有效更新会整轮清空，所以先补一条 200 秒的有效更新
+        // 把这一轮续着，威胁才走得到自己的历史档。
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}}])),
+            100.0,
+            100.0,
         );
+        status.apply(
+            reviewed(json!([{"target":"deployment","values":{"unit":"特警","stage":"on_scene"}}])),
+            200.0,
+            200.0,
+        );
+        let stale = status.display_card(225.0).expect("stale card");
         let text = snapshot(&stale);
         assert!(text.contains("上次通报：持械"), "{text}");
         assert!(!text.contains("上次通报：通报"), "{text}");
@@ -14157,7 +14407,17 @@ mod tests {
         assert!(fresh_text.contains("通报持械"), "{fresh_text}");
         assert!(!fresh_text.contains("已掌握目标特征"), "{fresh_text}");
 
-        let aged = card_of(effects, 225.0);
+        // 老化（100 → 225）：威胁 60/120，120 秒后转历史。上游 2.2.6.1 起连续
+        // 120 秒没有有效更新会整轮清空，所以补一条 200 秒的同一事发地通报把
+        // 这一轮续着（内容不变，卡面正文也不变）。
+        let mut aged_status = Status::default();
+        aged_status.apply(reviewed(effects.clone()), 100.0, 100.0);
+        aged_status.apply(
+            reviewed(json!([{"target":"location","values":{"role":"incident","place":"24-7"}}])),
+            200.0,
+            200.0,
+        );
+        let aged = aged_status.display_card(225.0).expect("aged card");
         let aged_text = snapshot(&aged);
         assert!(
             aged_text.contains("标题：上次通报：区域警戒"),
@@ -14245,17 +14505,26 @@ mod tests {
         assert!(clothing.contains("红色夹克"), "{clothing}");
         assert!(!clothing.contains("红色红色"), "{clothing}");
 
-        // 整卡老化后不出现任何双前缀。
-        let aged = snapshot(&card_of(
-            json!([
+        // 整卡老化后不出现任何双前缀。上游 2.2.6.1 起连续 120 秒没有有效更新
+        // 会整轮清空，所以补一条 200 秒的同一事发地通报把这一轮续着。
+        let mut aged_status = Status::default();
+        aged_status.apply(
+            reviewed(json!([
                 {"target":"wantedPhase","values":{"state":"heat"}},
                 {"target":"location","values":{"role":"incident","place":"24-7"}},
                 {"target":"mobility","values":{"model":"超级跑车","colorLabel":"brightly colored","mode":"car"}},
                 {"target":"threat","values":{"certainty":"confirmed","weaponLabel":"手枪"}},
                 {"target":"deployment","values":{"unit":"空中单位","stage":"en_route"}}
-            ]),
-            225.0,
-        ));
+            ])),
+            100.0,
+            100.0,
+        );
+        aged_status.apply(
+            reviewed(json!([{"target":"location","values":{"role":"incident","place":"24-7"}}])),
+            200.0,
+            200.0,
+        );
+        let aged = snapshot(&aged_status.display_card(225.0).expect("aged card"));
         for doubled in [
             "上次通报：上次通报",
             "最后已知载具：最后已知",
@@ -14608,7 +14877,7 @@ mod projection_tests {
     }
 
     fn report_of(effects: serde_json::Value, now: f64) -> Vec<display_model::Projection> {
-        let status = status_with(effects);
+        let mut status = status_with(effects);
         let card = status.display_card(now).expect("display card");
         let views = status.facts.fact_views(now);
         status.facts.projection_report(&views, &card, now)
@@ -14686,7 +14955,7 @@ mod projection_tests {
     fn a_neutral_heading_without_rows_does_not_show_a_card() {
         // 只有车辆范围的目视：它既不是人物目视（不进标题），也不属于任何
         // 正文块。标题只剩兜底的「警情动态」，正文为空——整张卡都不该出。
-        let status = status_with(json!([
+        let mut status = status_with(json!([
             {"target":"visual","values":{"state":"visual","subjectScope":"vehicle"}}
         ]));
         assert!(
@@ -14698,7 +14967,7 @@ mod projection_tests {
     #[test]
     fn a_neutral_heading_with_rows_still_shows() {
         // 同样的兜底标题，但正文有警力行：卡要照常显示。
-        let status = status_with(json!([
+        let mut status = status_with(json!([
             {"target":"deployment","values":{"unit":"特警","stage":"requested"}}
         ]));
         let card = status.display_card(105.0).expect("display card");
@@ -14766,5 +15035,539 @@ mod projection_tests {
         drop(cached);
         drop(catalog);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// 上游 2.2.6.1「警情过期体系」的验收用例。
+///
+/// 逐条对应上游 `tests/test_police_expiry.py` 的 9 个用例，用本项目的类型
+/// （`Status::apply` / `Status::expire` / `Status::upstream_status`）重写；
+/// 末尾另加一条「30 秒整卡收起」的回归。
+///
+/// 时钟是本项目的音频播放时钟：`apply(report, onset, now)` 的 `onset` 是报告
+/// 自己的时间戳（上游 `report['updatedAt']`），`now` 是当时播放到的时刻（上游
+/// `snapshot(now)` / `expire(now)` 的 `now`）。两者相等就是「此刻收到此刻的
+/// 报告」；迟到的重放里 `onset < now`。
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn reviewed(effects: Value) -> Report {
+        Report::from_document(&json!({
+            "category": "dispatch_central",
+            "ui_annotation": {
+                "review_status": "accepted",
+                "review_policy": "single_agent",
+                "reviewers": ["reviewer"],
+                "ui_relevance": "update",
+                "effects": effects
+            }
+        }))
+        .unwrap()
+    }
+
+    /// 上游 `self.apply(at, **updates)`：应用一条报告并取当前快照。
+    fn apply(status: &mut Status, at: f64, effects: Value) -> Option<upstream::UpstreamStatus> {
+        status.apply(reviewed(effects), at, at);
+        status.upstream_status(at)
+    }
+
+    /// 用例 1（上游 `test_single_library_display_expires_during_silence`）：
+    /// 静默里没有新的识别通道发布，播放时钟照样走，位置到点就过期。
+    #[test]
+    fn a_single_location_display_expires_during_silence() {
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            10.0,
+            json!([{"target":"location","values":{"place":"旧地点"}}]),
+        );
+        let live = status.upstream_status(129.0).expect("still on screen");
+        assert!(live.location.is_some(), "location lives 120 s");
+        assert!(
+            status.upstream_status(130.0).is_none(),
+            "the round is cleared on the deadline"
+        );
+        assert!(status.upstream_status(131.0).is_none(), "and stays cleared");
+    }
+
+    /// 用例 2（上游 `test_ignored_effect_cannot_extend_pursuit`）：
+    /// 被忽略的候选不算活动事实变化，不能给追捕续期。
+    #[test]
+    fn an_ignored_effect_cannot_extend_the_pursuit() {
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            0.0,
+            json!([{"target":"visual","values":{"state":"visual"}}]),
+        );
+        // 已经有一条「警方目视」时，这条「有人报告看见」的候选被忽略
+        // （上游 `apply_reviewed_effects` 的 `continue`，本项目 `apply_fact`
+        // 对 visual reported/suspected 的抑制）——状态没变，就不该续期。
+        apply(
+            &mut status,
+            95.0,
+            json!([{"target":"visual","values":{"state":"reported"}}]),
+        );
+        assert!(
+            status.expire(120.0),
+            "an ignored candidate must not move the 120 s idle deadline"
+        );
+    }
+
+    /// 用例 3（上游 `test_twenty_minute_gap_without_intermediate_poll`）：
+    /// 中间没有任何轮询的长间隔里，旧载具早就过期，新目视直接开新一轮。
+    #[test]
+    fn a_twenty_minute_gap_without_an_intermediate_poll_starts_over() {
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            10.0,
+            json!([{"target":"mobility","values":{
+                "mode":"car","vehicleClass":"轿车","colorKey":"red","colorLabel":"红色"
+            }}]),
+        );
+        let fresh = apply(
+            &mut status,
+            1210.0,
+            json!([{"target":"visual","values":{"state":"visual"}}]),
+        )
+        .expect("the new sighting opens a new round");
+        assert!(fresh.mobility.is_none(), "the old vehicle is gone");
+        let style = fresh.wanted_style.clone().expect("wanted style");
+        assert_ne!(
+            style.state, "heat_known",
+            "no trait survives the idle reset"
+        );
+        assert_eq!(style.state, "pursuit");
+        assert_eq!(
+            fresh.action.clone().expect("action").state,
+            "pursuit",
+            "a fresh sighting is a pursuit, not a stale heat state"
+        );
+    }
+
+    /// 用例 4（上游 `test_expiry_tick_is_published_once_and_old_lane_cannot_repopulate`）：
+    /// 过期事件只发布一次；清空后旧时间戳的报告不能重新播种，恰好落在边界
+    /// 上的那条属于新一轮。
+    #[test]
+    fn the_expiry_tick_fires_once_and_an_old_lane_cannot_repopulate() {
+        let mut status = Status::default();
+        let old = || json!([{"target":"location","values":{"place":"旧地点"}}]);
+        status.apply(reviewed(old()), 10.0, 10.0);
+        // 纯字幕（没有事实的报告）不续期。
+        status.apply(reviewed(json!([])), 90.0, 90.0);
+        assert!(status
+            .upstream_status(129.999)
+            .and_then(|snapshot| snapshot.location)
+            .is_some());
+
+        // 130 秒：整轮清空，且只发布一次。
+        assert!(status.expire(130.0), "the idle timeout fires");
+        assert!(status.upstream_status(130.0).is_none());
+        assert!(!status.expire(131.0), "the timeout is not published twice");
+        assert!(status.facts.fields.is_empty());
+        assert!(status.checkpoint.fields.is_empty());
+
+        // 旧时间戳的报告不能把这一轮重新播种。
+        status.apply(reviewed(old()), 10.0, 131.0);
+        status.apply(
+            reviewed(json!([{"target":"location","values":{"place":"迟到"}}])),
+            129.0,
+            131.0,
+        );
+        assert!(status.upstream_status(131.0).is_none());
+
+        // 恰好落在边界（130 秒）上的那条属于新一轮。
+        let fresh = apply(
+            &mut status,
+            130.0,
+            json!([{"target":"mobility","values":{"mode":"foot"}}]),
+        )
+        .expect("a report on the boundary opens the new round");
+        assert_eq!(fresh.mobility.clone().expect("mobility").mode, "foot");
+        assert!(
+            fresh.location.is_none(),
+            "the old location must not come back with it"
+        );
+    }
+
+    /// 用例 5（上游 `test_active_pursuit_drops_each_detail_on_deadline_without_waking_hud`）：
+    /// 持续追捕里位置 120 秒、载具 180 秒、衣着 300 秒各自到期；过期之后
+    /// 「已知特征」退回「未知」，但样式时钟不前移，卡片不会被过期唤醒。
+    #[test]
+    fn a_pursuit_drops_each_detail_on_its_own_deadline_without_waking_the_card() {
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            0.0,
+            json!([
+                {"target":"wantedPhase","values":{"state":"heat"}},
+                {"target":"location","values":{"place":"旧地点"}},
+                {"target":"mobility","values":{"mode":"car","model":"旧车"}},
+                {"target":"clothing","values":{"subjectId":"suspect_a","parts":{"top":{"type":"外套"}}}}
+            ]),
+        );
+        apply(
+            &mut status,
+            100.0,
+            json!([{"target":"threat","values":{"label":"持械"}}]),
+        );
+
+        status.expire(119.99);
+        let live = status.upstream_status(119.99).expect("still live");
+        assert!(live.display_location.is_some(), "location lives 120 s");
+
+        status.expire(120.0);
+        let live = status.upstream_status(120.0).expect("still live");
+        assert!(live.location.is_none());
+        assert!(live.display_location.is_none());
+        assert!(live.known_location.is_none());
+
+        status.expire(179.99);
+        assert!(
+            status
+                .upstream_status(179.99)
+                .expect("still live")
+                .mobility
+                .is_some(),
+            "a vehicle lives 180 s"
+        );
+        status.expire(180.0);
+        assert!(status
+            .upstream_status(180.0)
+            .expect("still live")
+            .mobility
+            .is_none());
+
+        apply(
+            &mut status,
+            200.0,
+            json!([{"target":"threat","values":{"label":"持械"}}]),
+        );
+        status.expire(299.99);
+        let live = status.upstream_status(299.99).expect("still live");
+        assert_eq!(
+            live.wanted_style.clone().expect("wanted style").state,
+            "heat_known"
+        );
+        assert!(live.clothing.iter().any(|person| !person.parts.is_empty()));
+
+        status.expire(300.0);
+        let live = status.upstream_status(300.0).expect("still live");
+        assert!(live.clothing.is_empty(), "clothing expires at 300 s");
+        let style = live.wanted_style.clone().expect("wanted style");
+        assert_eq!(
+            (style.state.as_str(), style.updated_at),
+            ("heat_unknown", 0.0),
+            "forgetting a trait is not a new sighting: the style clock stays put"
+        );
+        assert_eq!(
+            live.action.clone().expect("action").updated_at,
+            0.0,
+            "the action badge keeps the old clock too"
+        );
+        assert!(
+            status.expire(320.0),
+            "silence after the last update at 200 s ends the round"
+        );
+    }
+
+    /// 用例 6（上游 `test_late_channel_replay_does_not_revive_expired_location_or_car`）：
+    /// 迟到的频道重放能带来新事实，但不能复活已经过期的位置和车。
+    #[test]
+    fn a_late_channel_replay_cannot_revive_an_expired_location_or_car() {
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            1.0,
+            json!([
+                {"target":"location","values":{"place":"旧地点"}},
+                {"target":"mobility","values":{"mode":"car","model":"旧车"}}
+            ]),
+        );
+        apply(
+            &mut status,
+            100.0,
+            json!([{"target":"threat","values":{"label":"持械"}}]),
+        );
+        status.expire(190.0);
+
+        // 迟到的频道重放：报告自己写的是 80 秒，播放时钟已经走到 190 秒。
+        status.apply(
+            reviewed(json!([{"target":"appearance","values":{"description":"短发"}}])),
+            80.0,
+            190.0,
+        );
+        let snapshot = status.upstream_status(190.0).expect("still live");
+        assert!(snapshot.mobility.is_none(), "the car stays expired");
+        assert!(
+            snapshot.display_location.is_none(),
+            "the location stays expired"
+        );
+        assert_eq!(
+            snapshot.appearance.clone().expect("person").description,
+            "短发",
+            "a genuinely new fact still lands"
+        );
+    }
+
+    /// 用例 7（上游 `test_rolled_history_cannot_restore_expired_details_or_survive_idle_reset`）：
+    /// 滚进检查点的历史不能把过期细节带回来；整轮静默清空之后，迟到的位置
+    /// 也播种不回来。
+    #[test]
+    fn a_rolled_history_cannot_restore_expired_details_or_survive_the_idle_reset() {
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            1.0,
+            json!([
+                {"target":"location","values":{"place":"旧地点"}},
+                {"target":"mobility","values":{"mode":"car","model":"旧车"}}
+            ]),
+        );
+        for at in 2..200 {
+            let at = f64::from(at);
+            apply(
+                &mut status,
+                at,
+                json!([{"target":"threat","values":{"label":"持械"}}]),
+            );
+        }
+        // 报告已经滚进检查点：旧位置确实还留在检查点里。
+        assert!(
+            status
+                .checkpoint
+                .fields
+                .keys()
+                .any(|key| key.target == "location"),
+            "the rolled history still holds the old location"
+        );
+
+        // 迟到的外貌补充：报告时间 170.5，播放时钟已经走到 199。
+        status.apply(
+            reviewed(json!([{"target":"appearance","values":{"description":"短发"}}])),
+            170.5,
+            199.0,
+        );
+        let snapshot = status.upstream_status(170.5).expect("still live");
+        assert!(snapshot.location.is_none(), "the location stays expired");
+        assert!(snapshot.mobility.is_none(), "the car stays expired");
+        assert_eq!(
+            snapshot.appearance.clone().expect("person").description,
+            "短发"
+        );
+
+        assert!(
+            status.expire(319.0),
+            "idle timeout after the update at 199 s"
+        );
+        assert!(
+            status.checkpoint.fields.is_empty(),
+            "the idle reset drops the rolled history"
+        );
+        status.apply(
+            reviewed(json!([{"target":"location","values":{"place":"迟到"}}])),
+            198.5,
+            198.5,
+        );
+        assert!(
+            status.upstream_status(198.5).is_none(),
+            "a late location cannot seed the cleared round"
+        );
+    }
+
+    /// 用例 8（上游 `test_newer_model_and_garments_survive_older_colour_and_part`）：
+    /// 较新的型号与衣物能活过较旧的涂装与部件。
+    #[test]
+    fn a_newer_model_and_garment_survive_an_older_colour_and_part() {
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            0.0,
+            json!([
+                {"target":"mobility","values":{"mode":"car","colorKey":"red","colorLabel":"红色"}},
+                {"target":"clothing","values":{"subjectId":"suspect_a","parts":{
+                    "top":{"type":"外套","typeKey":"coat","colorKey":"red","colorLabel":"红色"},
+                    "bottom":{"type":"短裤"}
+                }}}
+            ]),
+        );
+        apply(
+            &mut status,
+            100.0,
+            json!([
+                {"target":"mobility","values":{"mode":"car","model":"新型号"}},
+                {"target":"clothing","values":{"subjectId":"suspect_a","parts":{
+                    "top":{"type":"外套","typeKey":"coat"}
+                }}}
+            ]),
+        );
+
+        status.expire(180.0);
+        let snapshot = status.upstream_status(180.0).expect("still live");
+        let vehicle = snapshot.mobility.clone().expect("mobility");
+        assert_eq!(vehicle.description, "新型号");
+        assert_eq!(
+            vehicle.updated_at, 100.0,
+            "the row clock is the oldest component still shown"
+        );
+        assert!(vehicle.color_key.is_empty(), "the old paint expired");
+        assert!(vehicle.color_key_updated_at.is_none());
+
+        apply(
+            &mut status,
+            200.0,
+            json!([{"target":"threat","values":{"label":"持械"}}]),
+        );
+        status.expire(300.0);
+        let snapshot = status.upstream_status(300.0).expect("still live");
+        let person = snapshot.clothing.first().expect("clothing");
+        assert_eq!(
+            person.parts.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["top"],
+            "the older bottom expired with its type clock"
+        );
+        let top = person.parts.get("top").expect("top");
+        assert_eq!(top.description, "外套", "the type survived its colour");
+        assert!(top.color_key.is_empty());
+    }
+
+    /// 用例 9（上游 `test_reviewed_attributes_and_generic_knowledge_expire_individually`）：
+    /// 被复核的属性与通用知识各自独立过期。
+    #[test]
+    fn a_reviewed_attribute_and_generic_knowledge_expire_independently() {
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            0.0,
+            json!([
+                {"target":"appearance","values":{"subjectId":"suspect_a","description":"短发"}},
+                {"target":"appearance","values":{"subjectId":"suspect_b","known":"true"}}
+            ]),
+        );
+        apply(
+            &mut status,
+            100.0,
+            json!([{"target":"appearance","values":{
+                "subjectId":"suspect_a","attribute":"height","description":"高个子"
+            }}]),
+        );
+        apply(
+            &mut status,
+            200.0,
+            json!([{"target":"threat","values":{"label":"持械"}}]),
+        );
+
+        // 300 秒：旧的基础描述与只写着「已知」的知识过期，较新的属性留着。
+        status.expire(300.0);
+        let snapshot = status.upstream_status(300.0).expect("still live");
+        let descriptions: Vec<&str> = snapshot
+            .people
+            .iter()
+            .map(|person| person.description.as_str())
+            .collect();
+        assert_eq!(descriptions, ["高个子"]);
+
+        // 305 秒那条区域警戒：先补一条有效更新，免得上一轮超过历史窗口被
+        // 当成新一轮清掉（那是另一条规则，不是这里要验的）。
+        apply(
+            &mut status,
+            260.0,
+            json!([{"target":"threat","values":{"label":"持械"}}]),
+        );
+        apply(
+            &mut status,
+            305.0,
+            json!([{"target":"wantedPhase","values":{"state":"heat"}}]),
+        );
+        status.expire(400.0);
+        let snapshot = status.upstream_status(400.0).expect("still live");
+        assert!(
+            snapshot.people.is_empty(),
+            "every appearance detail expired at 400 s"
+        );
+        assert_eq!(
+            snapshot.wanted_style.clone().expect("wanted style").state,
+            "heat_unknown",
+            "no trait is known any more"
+        );
+    }
+
+    /// 回归：现有「30 秒没有新情报整卡收起」的行为没有被过期体系破坏，
+    /// 空快照仍然走已有的立即收起路径。
+    #[test]
+    fn the_thirty_second_card_exit_still_works_after_the_expiry_port() {
+        use crate::police_status::upstream::{Engine, Input};
+
+        struct FixedMetrics;
+        impl upstream::Metrics for FixedMetrics {
+            fn advance(&self, text: &str, size: f32, _weight: upstream::Weight) -> f32 {
+                text.chars()
+                    .map(|ch| if ch.is_ascii() { size * 0.55 } else { size })
+                    .sum()
+            }
+
+            fn line_height(&self, size: f32, _weight: upstream::Weight) -> f32 {
+                (size * 1.448).max(1.0)
+            }
+        }
+
+        let input = |wall: f64, audio_now: f64| Input {
+            wall,
+            audio_now,
+            reduced_motion: false,
+            caption_visible: false,
+            has_video_area: true,
+        };
+
+        let mut status = Status::default();
+        apply(
+            &mut status,
+            10.0,
+            json!([
+                {"target":"visual","values":{"state":"visual"}},
+                {"target":"location","values":{"place":"旧地点"}}
+            ]),
+        );
+        let snapshot = status.upstream_status(10.0).expect("snapshot");
+        let mut engine = Engine::default();
+        let opening = engine.update(input(0.0, 10.0), Some(&snapshot), &[], &FixedMetrics);
+        assert!(opening.visible, "the card opens on a fresh snapshot");
+        let shown = engine.update(input(0.5, 10.0), Some(&snapshot), &[], &FixedMetrics);
+        assert!(shown.visible && shown.card.is_some());
+
+        // 30 秒没有新情报：快照还在（120 秒静默才清空），卡片按 30 秒空闲收起。
+        let snapshot = status
+            .upstream_status(40.0)
+            .expect("facts still live at 40 s");
+        let exiting = engine.update(input(0.6, 40.0), Some(&snapshot), &[], &FixedMetrics);
+        assert!(exiting.visible, "the exit animation keeps the last frame");
+        let gone = engine.update(input(1.0, 40.0), Some(&snapshot), &[], &FixedMetrics);
+        assert!(!gone.visible);
+        assert!(gone.elements.is_empty());
+
+        // 120 秒静默后快照为空：Engine 走已有的「空快照立即收起」路径。
+        assert!(
+            status.upstream_status(200.0).is_none(),
+            "the idle reset empties the snapshot"
+        );
+        let mut second = Status::default();
+        apply(
+            &mut second,
+            10.0,
+            json!([{"target":"visual","values":{"state":"visual"}}]),
+        );
+        let snapshot = second.upstream_status(10.0).expect("snapshot");
+        let mut other = Engine::default();
+        assert!(
+            other
+                .update(input(0.0, 10.0), Some(&snapshot), &[], &FixedMetrics)
+                .visible
+        );
+        let collapsed = other.update(input(0.5, 10.5), None, &[], &FixedMetrics);
+        assert!(!collapsed.visible, "an empty snapshot collapses at once");
+        assert!(collapsed.elements.is_empty());
     }
 }

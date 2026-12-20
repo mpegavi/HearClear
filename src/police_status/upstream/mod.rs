@@ -36,6 +36,16 @@ pub(super) fn build_with(
     model::build_with(fields, intelligence_update, previous_wanted_style)
 }
 
+/// 同 `build_with`，但可以指定「样式状态变了时用哪个时刻」（过期重算用）。
+pub(super) fn build_with_stamp(
+    fields: &BTreeMap<FieldKey, KnownField>,
+    intelligence_update: Option<f64>,
+    previous_wanted_style: Option<&WantedStyle>,
+    stamp: Option<f64>,
+) -> UpstreamStatus {
+    model::build_with_stamp(fields, intelligence_update, previous_wanted_style, stamp)
+}
+
 /// 设置页「位置预览」里的动态状态卡样例，取一套覆盖主要区块的代表性状态：
 /// 追捕标题与徽标、移动与位置、嫌疑人外貌与衣着、持械标签、支援单位芯片。
 pub(crate) fn preview_status() -> UpstreamStatus {
@@ -59,6 +69,8 @@ pub(crate) fn preview_status() -> UpstreamStatus {
                 color_label: color_label.to_owned(),
                 description: kind.to_owned(),
                 updated_at: 1.0,
+                type_updated_at: Some(1.0),
+                color_updated_at: Some(1.0),
             },
         );
     }
@@ -93,6 +105,16 @@ pub(crate) fn preview_status() -> UpstreamStatus {
             color_label: "深蓝色".to_owned(),
             updated_at: 1.0,
             possible: false,
+            modifier: String::new(),
+            era: String::new(),
+            movement_detail: String::new(),
+            mode_updated_at: Some(1.0),
+            model_updated_at: Some(1.0),
+            vehicle_class_updated_at: Some(1.0),
+            color_key_updated_at: Some(1.0),
+            modifier_updated_at: None,
+            era_updated_at: None,
+            movement_detail_updated_at: None,
         }),
         location: Some(Location {
             place: "西风群岛旧码头".to_owned(),
@@ -111,6 +133,8 @@ pub(crate) fn preview_status() -> UpstreamStatus {
             description: "短发 · 戴墨镜".to_owned(),
             marking: String::new(),
             marking_updated_at: None,
+            base_description_updated_at: Some(1.0),
+            identity_updated_at: Some(1.0),
             known: true,
             dye_marked: false,
             updated_at: 1.0,

@@ -1004,6 +1004,8 @@ pub(crate) fn appearance_columns(status: &UpstreamStatus, time: f64) -> Vec<Appe
                     description: String::new(),
                     marking: String::new(),
                     marking_updated_at: None,
+                    base_description_updated_at: None,
+                    identity_updated_at: None,
                     known: false,
                     dye_marked: false,
                     updated_at,
@@ -1633,6 +1635,8 @@ mod tests {
             description: "短发".to_owned(),
             marking: String::new(),
             marking_updated_at: None,
+            base_description_updated_at: Some(updated_at),
+            identity_updated_at: None,
             known: false,
             dye_marked: false,
             updated_at,
@@ -1649,6 +1653,8 @@ mod tests {
             color_label: String::new(),
             description: description.to_owned(),
             updated_at,
+            type_updated_at: Some(updated_at),
+            color_updated_at: None,
         }
     }
 

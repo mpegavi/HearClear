@@ -371,12 +371,14 @@ pub(super) fn component_clock_key(component: &str) -> String {
 }
 
 /// 组件时钟：先看规范键，再按别名回退旧记录（方案 V3 §04.3c）。
-pub(super) fn component_clock(
+///
+/// 读不到时钟时返回 `None`——上游 `fact.get(k + 'UpdatedAt')` 缺键就是没有，
+/// 「没有时钟」和「时钟是某个数」是两回事（过期判定里前者按未过期处理）。
+pub(super) fn component_clock_value(
     target: &str,
     values: &BTreeMap<String, String>,
     component: &str,
-    fallback: f64,
-) -> f64 {
+) -> Option<f64> {
     let parse = |text: &str| {
         text.trim()
             .parse::<f64>()
@@ -387,15 +389,25 @@ pub(super) fn component_clock(
         .get(&component_clock_key(component))
         .and_then(|t| parse(t))
     {
-        return time;
+        return Some(time);
     }
     for alias in component_value_keys(target, component) {
         let key = format!("{alias}UpdatedAt");
         if let Some(time) = values.get(&key).and_then(|t| parse(t)) {
-            return time;
+            return Some(time);
         }
     }
-    fallback
+    None
+}
+
+/// 组件时钟，读不到就退回 `fallback`。
+pub(super) fn component_clock(
+    target: &str,
+    values: &BTreeMap<String, String>,
+    component: &str,
+    fallback: f64,
+) -> f64 {
+    component_clock_value(target, values, component).unwrap_or(fallback)
 }
 
 /// 组件是否在这条事实里出现过（按别名表判定，方案 V3 §04.3a）。

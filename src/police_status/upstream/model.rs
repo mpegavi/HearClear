@@ -167,6 +167,21 @@ pub(crate) struct Mobility {
     pub color_label: String,
     pub updated_at: f64,
     pub possible: bool,
+    /// 上游 2.2.6.1 起 `_describe_mobility` 会读的移动细节与修饰原文。
+    pub modifier: String,
+    pub era: String,
+    pub movement_detail: String,
+    /// 上游 `modeUpdatedAt` / `modelUpdatedAt` / …：各组件自己的时钟。
+    ///
+    /// 组件没写过时钟就是 `None`——上游 `vehicle.get(field + 'UpdatedAt')`
+    /// 读不到键时也不瞎编。`updated_at` 是这一行的时钟（仍然可见的最旧组件）。
+    pub mode_updated_at: Option<f64>,
+    pub model_updated_at: Option<f64>,
+    pub vehicle_class_updated_at: Option<f64>,
+    pub color_key_updated_at: Option<f64>,
+    pub modifier_updated_at: Option<f64>,
+    pub era_updated_at: Option<f64>,
+    pub movement_detail_updated_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,6 +192,10 @@ pub(crate) struct Person {
     pub description: String,
     pub marking: String,
     pub marking_updated_at: Option<f64>,
+    /// 上游 `baseDescriptionUpdatedAt` / `identityUpdatedAt`：基础描述与身份
+    /// 各自记时钟，这样它们能各自过期（2.2.6.1 `expire_person_facts`）。
+    pub base_description_updated_at: Option<f64>,
+    pub identity_updated_at: Option<f64>,
     pub known: bool,
     pub dye_marked: bool,
     pub updated_at: f64,
@@ -192,6 +211,9 @@ pub(crate) struct Garment {
     pub color_label: String,
     pub description: String,
     pub updated_at: f64,
+    /// 上游 `typeUpdatedAt` / `colorUpdatedAt`：款式与颜色各自的时钟。
+    pub type_updated_at: Option<f64>,
+    pub color_updated_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,6 +307,14 @@ fn get<'a>(field: &'a KnownField, key: &str) -> &'a str {
     field.value(key)
 }
 
+/// 组件自己的时钟（上游 `fact.get(field + 'UpdatedAt')`）。
+///
+/// 走 `keys::component_clock_value`：规范键优先，旧记录的别名键（
+/// `colorKeyUpdatedAt` / `movementDetailUpdatedAt`）照样认。
+fn component_clock(field: &KnownField, target: &str, component: &str) -> Option<f64> {
+    super::super::keys::component_clock_value(target, &field.values, component)
+}
+
 /// 上游显示的是角色全名（「杰森·杜瓦尔」）；HearClear 的元数据层存的是简称。
 pub(crate) fn upstream_full_name(name: &str) -> String {
     match name.trim().to_lowercase().as_str() {
@@ -303,6 +333,14 @@ fn nonempty(value: &str) -> Option<String> {
 
 fn parse_bool(value: &str) -> bool {
     matches!(value.trim(), "true" | "1" | "yes")
+}
+
+/// 读一个写成字符串的时钟（`…UpdatedAt`）。
+fn stamp_of(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|time| time.is_finite())
 }
 
 fn eligible_scope(field: &KnownField) -> bool {
@@ -550,6 +588,16 @@ fn build_mobility(fields: &BTreeMap<FieldKey, KnownField>) -> Option<Mobility> {
         color_label,
         updated_at: field.observed_at,
         possible: get(field, "evidenceCertainty") == "possible",
+        modifier,
+        era,
+        movement_detail,
+        mode_updated_at: component_clock(field, "mobility", "mode"),
+        model_updated_at: component_clock(field, "mobility", "model"),
+        vehicle_class_updated_at: component_clock(field, "mobility", "vehicleClass"),
+        color_key_updated_at: component_clock(field, "mobility", "color"),
+        modifier_updated_at: component_clock(field, "mobility", "modifier"),
+        era_updated_at: component_clock(field, "mobility", "era"),
+        movement_detail_updated_at: component_clock(field, "mobility", "action"),
     })
 }
 
@@ -593,6 +641,8 @@ fn build_people(fields: &BTreeMap<FieldKey, KnownField>) -> Vec<Person> {
         let mut marking = String::new();
         let mut marking_updated_at: Option<f64> = None;
         let mut base_description = String::new();
+        let mut base_description_updated_at: Option<f64> = None;
+        let mut identity_updated_at: Option<f64> = None;
         let mut updated_at: Option<f64> = None;
         let mut report_id = String::new();
         let mut attributes: Vec<(u8, String, String, f64)> = Vec::new();
@@ -608,10 +658,18 @@ fn build_people(fields: &BTreeMap<FieldKey, KnownField>) -> Vec<Person> {
             identity_confirmed |= parse_bool(get(field, "identityConfirmed"));
             known |= parse_bool(get(field, "known"));
             dye_marked |= parse_bool(get(field, "dyeMarked"));
+            if ["name", "identityConfirmed", "identityCandidate", "known"]
+                .iter()
+                .any(|name| !get(field, name).trim().is_empty())
+            {
+                let at = stamp_of(get(field, "identityUpdatedAt")).unwrap_or(field.observed_at);
+                identity_updated_at = Some(identity_updated_at.map_or(at, |old: f64| old.max(at)));
+            }
             let mark = get(field, "marking").trim();
-            if !mark.is_empty() && marking_updated_at.is_none_or(|at| field.observed_at >= at) {
+            let mark_at = stamp_of(get(field, "markingUpdatedAt")).unwrap_or(field.observed_at);
+            if !mark.is_empty() && marking_updated_at.is_none_or(|at| mark_at >= at) {
                 marking = mark.to_owned();
-                marking_updated_at = Some(field.observed_at);
+                marking_updated_at = Some(mark_at);
             }
             let possible = get(field, "evidenceCertainty") == "possible";
             let attribute = get(field, "attribute").trim();
@@ -631,6 +689,9 @@ fn build_people(fields: &BTreeMap<FieldKey, KnownField>) -> Vec<Person> {
             let description = get(field, "description").trim();
             if base_description.is_empty() && !description.is_empty() {
                 base_description = qualify_possible(description.to_owned(), possible);
+                base_description_updated_at = Some(
+                    stamp_of(get(field, "baseDescriptionUpdatedAt")).unwrap_or(field.observed_at),
+                );
             }
             let _ = key;
         }
@@ -709,6 +770,8 @@ fn build_people(fields: &BTreeMap<FieldKey, KnownField>) -> Vec<Person> {
             description,
             marking,
             marking_updated_at,
+            base_description_updated_at,
+            identity_updated_at,
             known,
             dye_marked,
             updated_at,
@@ -769,6 +832,8 @@ fn build_clothing(fields: &BTreeMap<FieldKey, KnownField>) -> Vec<ClothingPerson
             color_label,
             description,
             updated_at: field.observed_at,
+            type_updated_at: component_clock(field, "clothing", "type"),
+            color_updated_at: component_clock(field, "clothing", "color"),
         };
         let report_id = field.source.clone();
         let position = people
@@ -1349,6 +1414,20 @@ pub(crate) fn build_with(
     intelligence_update: Option<f64>,
     previous_wanted_style: Option<&WantedStyle>,
 ) -> UpstreamStatus {
+    build_with_stamp(fields, intelligence_update, previous_wanted_style, None)
+}
+
+/// 同 `build_with`，但可以指定「样式状态变了时用哪个时刻」。
+///
+/// 上游 `_expire_details` 在事实过期之后用样式自己的旧时刻重算样式
+/// （`stamp = status['wantedStyle']['updatedAt']`）：过期不是新的目视，样式
+/// 不能因此变新，否则卡片会被「事实过期」这件事唤醒。
+pub(crate) fn build_with_stamp(
+    fields: &BTreeMap<FieldKey, KnownField>,
+    intelligence_update: Option<f64>,
+    previous_wanted_style: Option<&WantedStyle>,
+    stamp: Option<f64>,
+) -> UpstreamStatus {
     let visual = build_visual(fields);
     let search = build_search(fields);
     let threat = build_threat(fields);
@@ -1384,7 +1463,7 @@ pub(crate) fn build_with(
         wanted_style: None,
         action: None,
     };
-    refresh_wanted_style(status, fields, previous_wanted_style, None)
+    refresh_wanted_style(status, fields, previous_wanted_style, stamp)
 }
 
 /// 上游 `visual` 之外，只有这些事实会出现在支持/位置栏；保留以便测试。
