@@ -1,6 +1,6 @@
 use super::{
     alpha::{InlineLine, Surface, LEFT, MIDDLE, RIGHT, SINGLE, WRAP},
-    lyrics_view, record, Display, Hud, LiveControls, Settings,
+    gpu, lyrics_view, record, Display, Hud, LiveControls, Settings,
 };
 use crate::{
     hotkey::{KeyPress, Modifiers},
@@ -30,6 +30,7 @@ use std::{
     path::Path,
     process::Command,
     ptr::null,
+    rc::Rc,
     sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -204,6 +205,11 @@ struct CaptionWindow {
     /// 上游状态卡 / 警频字幕条上次提交的画面缓存。
     upstream_paint: Option<UpstreamPaintCache>,
     upstream_caption_paint: Option<UpstreamPaintCache>,
+    /// 本窗口的 GPU 设备（共享设备句柄）；`None` 表示使用 GDI（`HEARCLEAR_RENDER=gdi`、
+    /// GPU 初始化失败或本窗口已运行时回退）。
+    gpu: Option<Rc<gpu::GpuDevice>>,
+    /// 待写入日志的渲染状态说明（回退 GDI 时由 `Window::run` 落盘）。
+    render_note: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -269,14 +275,21 @@ struct LayoutInputs {
 }
 
 impl CaptionWindow {
-    fn create(module: HMODULE) -> Result<Self> {
+    fn create(module: HMODULE, gpu: Option<Rc<gpu::GpuDevice>>) -> Result<Self> {
+        // GPU 路径用 DirectComposition 交换链呈现：窗口不能是 UpdateLayeredWindow 的分层窗口，
+        // 改用 WS_EX_NOREDIRECTIONBITMAP；click-through / topmost / 透明 / 不抢焦点属性保持。
+        let ex_style = if gpu.is_some() {
+            WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+        } else {
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        };
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST,
+                ex_style,
                 CLASS,
                 w!("HearClear 字幕"),
                 WS_POPUP,
@@ -341,7 +354,67 @@ impl CaptionWindow {
             upstream_caption_hint: false,
             upstream_paint: None,
             upstream_caption_paint: None,
+            gpu,
+            render_note: None,
         })
+    }
+
+    /// 创建画布：优先 GPU 交换链，失败或已回退时走现有 GDI 表面。
+    fn new_surface(&mut self, width: i32, height: i32) -> Result<Surface> {
+        if let Some(device) = self.gpu.clone() {
+            match Surface::new_gpu(self.hwnd, width, height, device) {
+                Ok(surface) => return Ok(surface),
+                Err(error) => {
+                    self.fallback_to_gdi(&format!("GPU surface creation failed: {error}"));
+                }
+            }
+        }
+        Surface::new(width, height)
+    }
+
+    /// 运行时 GPU 失败：丢弃 GPU 后端，把窗口切回分层窗口并用 GDI 重画下一帧。
+    /// 现有 DIB 画布与测量缓存仍在，切回后不需要重建字体缓存。
+    fn fallback_to_gdi(&mut self, reason: &str) {
+        let was_gpu = self.gpu.is_some() || self.surface.as_ref().is_some_and(Surface::is_gpu);
+        self.gpu = None;
+        if let Some(surface) = self.surface.as_mut() {
+            surface.disable_gpu();
+        }
+        if was_gpu {
+            // 去掉 NOREDIRECTIONBITMAP 并加回 WS_EX_LAYERED，后续呈现走 UpdateLayeredWindow。
+            unsafe {
+                let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                let next = (style & !(WS_EX_NOREDIRECTIONBITMAP as isize)) | WS_EX_LAYERED as isize;
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+                // 让新扩展样式立即生效（UpdateLayeredWindow 需要窗口已是 WS_EX_LAYERED）。
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        if self.visible {
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.visible = false;
+        }
+        self.panel = None;
+        self.upstream_paint = None;
+        self.upstream_caption_paint = None;
+        self.render_note = Some(format!(
+            "HearClear GPU renderer unavailable ({reason}); switched to GDI fallback"
+        ));
+    }
+
+    /// 进入任意绘制入口前检查：GPU 后端报告失败就立即统一回退到 GDI。
+    fn heal_gpu(&mut self) {
+        if self.surface.as_ref().is_some_and(Surface::gpu_failed) {
+            self.fallback_to_gdi("device or present error");
+        }
     }
 
     fn render(
@@ -368,6 +441,8 @@ impl CaptionWindow {
         measure: impl FnOnce(&mut Surface, HudPanel) -> i32,
         draw: impl FnOnce(&mut Surface, HudPanel),
     ) -> RenderOutcome {
+        // GPU 后端上一帧报错：先切回 GDI 并清掉绘制快照，保证下面不会命中旧的跳过缓存。
+        self.heal_gpu();
         // 面板展开/收起的裁切只作用于这一帧；提前取走，命中缓存或隐藏时也不残留。
         let reveal = self.reveal.take();
         let Some(panel) =
@@ -391,7 +466,7 @@ impl CaptionWindow {
         }
         let width = panel.bounds[2];
         if self.surface.is_none() {
-            let Ok(surface) = Surface::new(width, 1) else {
+            let Ok(surface) = self.new_surface(width, 1) else {
                 return RenderOutcome::Failed;
             };
             self.surface = Some(surface);
@@ -429,10 +504,19 @@ impl CaptionWindow {
             surface.set_latin_split(true);
             surface.set_letter_spacing(fitted.letter_spacing);
             surface.clear();
+            let reveal_clip = reveal.map(|(spec, anchor_right)| {
+                hud_motion::reveal_rect(surface.size(), spec, anchor_right)
+            });
+            if surface.is_gpu() {
+                // GPU 路径不能像 DIB 那样画完后清零裁剪区外像素：绘制前就把裁剪交给后端，
+                // 所有图元与文字自动与此区域取交。
+                surface.set_output_clip(reveal_clip);
+            }
             draw(surface, fitted);
-            if let Some((spec, anchor_right)) = reveal {
-                let clip = hud_motion::reveal_rect(surface.size(), spec, anchor_right);
-                surface.clip_to(clip);
+            if let Some(clip) = reveal_clip {
+                if !surface.is_gpu() {
+                    surface.clip_to(clip);
+                }
             }
             if surface.present(self.hwnd, x, y) {
                 if !self.visible {
@@ -905,6 +989,7 @@ impl CaptionWindow {
         stack: Option<(f32, bool)>,
         now: Instant,
     ) {
+        self.heal_gpu();
         if look.hidden() {
             if self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
@@ -942,7 +1027,7 @@ impl CaptionWindow {
             }
         };
         if self.surface.is_none() {
-            let Ok(surface) = Surface::new(512, 512) else {
+            let Ok(surface) = self.new_surface(512, 512) else {
                 return;
             };
             self.surface = Some(surface);
@@ -995,7 +1080,7 @@ impl CaptionWindow {
             return;
         }
         if self.surface.is_none() {
-            let Ok(surface) = Surface::new(width, height) else {
+            let Ok(surface) = self.new_surface(width, height) else {
                 self.upstream_captions.recycle_elements(frame.elements);
                 return;
             };
@@ -1062,7 +1147,9 @@ impl CaptionWindow {
         surface.set_letter_spacing(physical_spacing);
         let paint_started = Instant::now();
         surface.clear();
-        {
+        if surface.is_gpu() {
+            gpu::paint_elements(surface, &frame.elements, scale, [width, height], true);
+        } else {
             let mut painter = SurfacePainter {
                 surface,
                 scale,
@@ -1153,6 +1240,7 @@ impl CaptionWindow {
         audio_ids: &[String],
         now: Instant,
     ) -> Option<Frame> {
+        self.heal_gpu();
         self.upstream_mode = true;
         if look.hidden() {
             return None;
@@ -1165,7 +1253,7 @@ impl CaptionWindow {
             }
         };
         if self.surface.is_none() {
-            let Ok(surface) = Surface::new(512, 512) else {
+            let Ok(surface) = self.new_surface(512, 512) else {
                 return None;
             };
             self.surface = Some(surface);
@@ -1214,6 +1302,7 @@ impl CaptionWindow {
         font_family: &str,
         letter_spacing: i32,
     ) {
+        self.heal_gpu();
         self.upstream_mode = true;
         if let Some(panel) = panel {
             self.panel = Some(panel);
@@ -1295,7 +1384,7 @@ impl CaptionWindow {
             return;
         }
         if self.surface.is_none() {
-            let Ok(surface) = Surface::new(width, height) else {
+            let Ok(surface) = self.new_surface(width, height) else {
                 self.upstream.recycle_elements(frame.elements);
                 return;
             };
@@ -1320,7 +1409,9 @@ impl CaptionWindow {
         surface.set_letter_spacing(physical_spacing);
         let paint_started = Instant::now();
         surface.clear();
-        {
+        if surface.is_gpu() {
+            gpu::paint_elements(surface, &frame.elements, scale, [width, height], false);
+        } else {
             let mut painter = SurfacePainter {
                 surface,
                 scale,
@@ -1837,7 +1928,21 @@ impl FramePacer {
     }
 
     /// 等到下一帧可以提交。
-    fn wait(&mut self) {
+    ///
+    /// `gpu_active` 为 true 时 GPU 路径的交换链 `Present(1, 0)` 已经按刷新周期阻塞，
+    /// 这里不再 `DwmFlush`（否则每帧会叠两次 vsync）；只用高精度定时器兜底空闲帧
+    /// （画面未变化没有 Present）或 Present 没有阻塞（合成器/远程桌面立即返回）的情况，
+    /// 把节拍压在刷新周期上。`QualityGovernor` 的 30fps 降级仍通过额外调用本函数生效。
+    fn wait(&mut self, gpu_active: bool) {
+        if gpu_active {
+            self.refresh_rate();
+            let interval = self.min_frame * 4 / 3;
+            if Instant::now().saturating_duration_since(self.last) < self.min_frame {
+                self.wait_until(self.last + interval);
+            }
+            self.last = Instant::now();
+            return;
+        }
         if self.vsync {
             self.refresh_rate();
             let before = Instant::now();
@@ -2041,7 +2146,7 @@ impl QualityGovernor {
 /// 当前阴影层数档位（0 = 全部 16 层，1 = 只保留内环 8 层）。绘制线程读。
 static SHADOW_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-fn shadow_level() -> u8 {
+pub(super) fn shadow_level() -> u8 {
     SHADOW_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2050,10 +2155,37 @@ pub struct Window {
     police_card: CaptionWindow,
     lyrics_window: CaptionWindow,
     lyrics: lyrics_view::View,
+    /// 启动时的渲染后端说明，在 `run()` 开头写入日志。
+    render_note: Option<String>,
 }
 
 impl Window {
     pub fn create(module: HMODULE) -> Result<Self> {
+        // 渲染后端由 HEARCLEAR_RENDER=auto|gpu|gdi 控制；auto/gpu 都优先尝试 GPU，
+        // 设备/D2D/DirectComposition 任一初始化失败就整体退回 GDI。
+        let preference = gpu::render_preference();
+        let mut render_note;
+        let gpu_device = match preference {
+            gpu::RenderMode::Gdi => {
+                render_note = Some("HearClear renderer: gdi (HEARCLEAR_RENDER=gdi)".to_owned());
+                None
+            }
+            gpu::RenderMode::Auto | gpu::RenderMode::Gpu => match gpu::GpuDevice::new() {
+                Ok(device) => {
+                    render_note = Some(format!(
+                        "HearClear renderer: gpu ({})",
+                        device.description()
+                    ));
+                    Some(device)
+                }
+                Err(error) => {
+                    render_note = Some(format!(
+                        "HearClear renderer: gdi (GPU unavailable: {error})"
+                    ));
+                    None
+                }
+            },
+        };
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: module,
@@ -2064,16 +2196,24 @@ impl Window {
             return Err(std::io::Error::last_os_error().into());
         }
         let windows = (0..3)
-            .map(|_| CaptionWindow::create(module))
+            .map(|_| CaptionWindow::create(module, gpu_device.clone()))
             .collect::<Result<_>>()?;
-        let police_card = CaptionWindow::create(module)?;
-        let lyrics_window = CaptionWindow::create(module)?;
+        let police_card = CaptionWindow::create(module, gpu_device.clone())?;
+        let lyrics_window = CaptionWindow::create(module, gpu_device.clone())?;
         Ok(Self {
             windows,
             police_card,
             lyrics_window,
             lyrics: lyrics_view::View::default(),
+            render_note: render_note.take(),
         })
+    }
+
+    /// 是否仍有窗口配置为 GPU 路径（全部回退 GDI 后恢复 `DwmFlush` 节拍）。
+    fn gpu_presenting(&self) -> bool {
+        self.windows.iter().any(|window| window.gpu.is_some())
+            || self.police_card.gpu.is_some()
+            || self.lyrics_window.gpu.is_some()
     }
 
     pub fn run(
@@ -2106,6 +2246,9 @@ impl Window {
         let mut channel_keys = Channel::ALL.map(|_| KeyPress::default());
         let mut pacer = FramePacer::new();
         let mut governor = QualityGovernor::new();
+        if let Some(note) = self.render_note.take() {
+            record(log, &note);
+        }
         loop {
             let mut message: MSG = unsafe { zeroed() };
             while unsafe { PeekMessageW(&mut message, 0, 0, 0, PM_REMOVE) } != 0 {
@@ -2115,6 +2258,16 @@ impl Window {
                 unsafe {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
+                }
+            }
+            // 窗口运行时回退到 GDI（设备丢失等）时把说明写进日志。
+            for window in self
+                .windows
+                .iter_mut()
+                .chain([&mut self.police_card, &mut self.lyrics_window])
+            {
+                if let Some(note) = window.render_note.take() {
+                    record(log, &note);
                 }
             }
             let now = Instant::now();
@@ -2547,10 +2700,11 @@ impl Window {
             let total_ns = super::frame_timing::finish_frame();
             let commit_ns = pacer.commit_period_ns();
             governor.observe(total_ns, commit_ns);
-            pacer.wait();
+            let gpu_present = self.gpu_presenting();
+            pacer.wait(gpu_present);
             // 降级第 2 级：重绘频率降到约 30fps（每帧多等几个合成周期）。
             for _ in 0..governor.extra_waits(commit_ns) {
-                pacer.wait();
+                pacer.wait(gpu_present);
             }
         }
     }
@@ -3750,7 +3904,7 @@ struct SurfacePainter<'a> {
 
 const TAU: f32 = std::f32::consts::TAU;
 
-fn bgr(color: Color) -> [u8; 3] {
+pub(super) fn bgr(color: Color) -> [u8; 3] {
     [
         (color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
         (color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -3758,11 +3912,11 @@ fn bgr(color: Color) -> [u8; 3] {
     ]
 }
 
-fn alpha_byte(value: f32) -> u8 {
+pub(super) fn alpha_byte(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn rect_to_device(rect: Rect, scale: f32) -> [i32; 4] {
+pub(super) fn rect_to_device(rect: Rect, scale: f32) -> [i32; 4] {
     [
         (rect.x * scale).floor() as i32,
         (rect.y * scale).floor() as i32,
@@ -3771,7 +3925,7 @@ fn rect_to_device(rect: Rect, scale: f32) -> [i32; 4] {
     ]
 }
 
-fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+pub(super) fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     [
         a[0].max(b[0]),
         a[1].max(b[1]),
@@ -3820,7 +3974,7 @@ fn point_in_polygon(x: f32, y: f32, points: &[(f32, f32)]) -> bool {
 }
 
 /// 圆角矩形轮廓点：上游状态卡虚线从左上角起笔，顺时针绕一圈。
-fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
+pub(super) fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
     let r = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
     let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
     let steps = 8;
@@ -3844,7 +3998,12 @@ fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)> {
 /// 把闭合折线按 `[dash, gap]` 切成若干段连续子路径。
 /// 子路径会跨过圆角顶点保持连续，由 `paint_dash` 画圆角连接；
 /// 首尾在闭合点相接的 dash 会合并，避免 closePath 处出现平头接缝。
-fn dash_subpaths(points: &[(f32, f32)], dash: f32, gap: f32, closed: bool) -> Vec<Vec<(f32, f32)>> {
+pub(super) fn dash_subpaths(
+    points: &[(f32, f32)],
+    dash: f32,
+    gap: f32,
+    closed: bool,
+) -> Vec<Vec<(f32, f32)>> {
     let dist = |a: (f32, f32), b: (f32, f32)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
     let mut pts: Vec<(f32, f32)> = Vec::new();
     for &p in points {

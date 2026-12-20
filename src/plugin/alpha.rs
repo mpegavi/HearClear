@@ -292,6 +292,12 @@ pub struct Surface {
     text_engine: Option<Rc<font_render::Engine>>,
     text_clip: Option<[i32; 2]>,
     clip_rect: Option<[i32; 4]>,
+    /// GPU 后端（D3D11 + D2D + DirectComposition 交换链）。`None` 时走上面的 GDI 光栅路径。
+    /// DIB 画布在 GPU 模式下也保留（容量同步增长），运行时 GPU 失败可立即切回 GDI 回退。
+    gpu: Option<super::gpu::GpuSurface>,
+    /// 本帧的整帧输出裁剪（面板展开/收起的 reveal 动画）。GDI 画完后用 `clip_to` 清零外部像素；
+    /// GPU 路径在绘制前设置，所有绘制自动与此裁剪求交，避免绘制后无法擦除已提交图元。
+    output_clip: Option<[i32; 4]>,
 }
 
 impl Surface {
@@ -322,7 +328,70 @@ impl Surface {
             text_engine: font_render::engine(),
             text_clip: None,
             clip_rect: None,
+            gpu: None,
+            output_clip: None,
         })
+    }
+
+    /// 创建带 GPU 后端的画布：先建好同一套 DIB（测量/回退用），再为 `hwnd` 建交换链与
+    /// DirectComposition 视觉树。失败时返回错误，由调用方决定回退 GDI。
+    pub fn new_gpu(
+        hwnd: HWND,
+        width: i32,
+        height: i32,
+        device: Rc<super::gpu::GpuDevice>,
+    ) -> Result<Self> {
+        let mut surface = Self::new(width, height)?;
+        let gpu = super::gpu::GpuSurface::new(hwnd, width, height, device)
+            .map_err(std::io::Error::other)?;
+        surface.gpu = Some(gpu);
+        Ok(surface)
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// GPU 后端是否报告了设备/呈现错误（下一帧由窗口切回 GDI 回退）。
+    pub fn gpu_failed(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|gpu| gpu.failed())
+    }
+
+    /// 丢弃 GPU 后端，保留 DIB 画布与测量缓存，后续按 GDI 路径继续渲染。
+    pub fn disable_gpu(&mut self) {
+        self.gpu = None;
+        self.output_clip = None;
+        self.last_mask = None;
+        self.shadow_key = None;
+    }
+
+    /// 设置本帧 GPU 输出裁剪（GDI 后端不读这个字段，仍走画完后的 `clip_to`）。
+    pub fn set_output_clip(&mut self, clip: Option<[i32; 4]>) {
+        self.output_clip = clip;
+    }
+
+    /// 当前 GPU 整帧输出裁剪（供 `D2DPainter` 的图元绘制取交集）。
+    pub(super) fn frame_clip(&self) -> Option<[i32; 4]> {
+        self.output_clip
+    }
+
+    /// GPU 后端访问器（`D2DPainter` 直接绘制 D2D 图元用）；GDI 模式下返回 `None`。
+    pub(super) fn gpu_mut(&mut self) -> Option<&mut super::gpu::GpuSurface> {
+        self.gpu.as_mut()
+    }
+
+    /// GDI `fill_rect` 的默认裁剪：`clip_rect` 与 `view` 取交，再与 GPU 输出裁剪取交。
+    fn effective_view_clip(&self) -> [i32; 4] {
+        let base = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
+        match self.output_clip {
+            Some(output) => [
+                base[0].max(output[0]),
+                base[1].max(output[1]),
+                base[2].min(output[2]),
+                base[3].min(output[3]),
+            ],
+            None => base,
+        }
     }
 
     pub fn size(&self) -> [i32; 2] {
@@ -365,12 +434,23 @@ impl Surface {
             self.height = canvas_height;
             self.clip_rect = None;
             self.text_clip = None;
+            self.output_clip = None;
+            if let Some(gpu) = self.gpu.as_mut() {
+                // GPU 交换链缓冲与容量同步只增不减；失败只置 failed 标记，由上层回退 GDI。
+                let _ = gpu.resize(canvas_width, canvas_height);
+            }
         }
         self.view = [width, height];
         Ok(())
     }
 
     pub fn clear(&mut self) {
+        // 每帧重新开始，上一帧的整帧输出裁剪不带入下一帧。
+        self.output_clip = None;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.clear();
+            return;
+        }
         let (width, height) = (self.view[0] as usize, self.view[1] as usize);
         let stride = self.width as usize;
         let pixels = self.canvas.pixels_mut();
@@ -460,6 +540,13 @@ impl Surface {
         if alpha == 0 {
             return;
         }
+        if self.gpu.is_some() {
+            let clip = self.effective_view_clip();
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.fill(bounds, [b, g, r, alpha], Some(clip));
+            }
+            return;
+        }
         let clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
         let left = bounds[0].max(clip[0]).max(0);
         let top = bounds[1].max(clip[1]).max(0);
@@ -500,6 +587,11 @@ impl Surface {
     ///
     /// 画完之后、`present` 之前调用；像素是预乘 BGRA，清零即全透明。
     pub fn clip_to(&mut self, [left, top, right, bottom]: [i32; 4]) {
+        if self.gpu.is_some() {
+            // GPU 模式在绘制前通过 `set_output_clip` 应用同一裁剪；这里只更新状态。
+            self.output_clip = Some([left, top, right, bottom]);
+            return;
+        }
         let (width, height) = (self.width as usize, self.height as usize);
         let left = left.clamp(0, self.width) as usize;
         let right = right.clamp(left as i32, self.width) as usize;
@@ -1042,6 +1134,42 @@ impl Surface {
         progress: Option<u8>,
         plain: bool,
     ) {
+        if self.gpu.is_some() {
+            // 字体族/字重/字间距/斜体的取值与 GDI `style()` 完全一致；GPU 后端用同一份
+            // DirectWrite 布局（私有字体集合）绘制。
+            let family = match face {
+                FontFace::Subtitle => self.font_family.clone(),
+                FontFace::Symbol => font_render::SYMBOL_FAMILY.to_owned(),
+            };
+            let request = super::gpu::GpuTextRequest {
+                text,
+                bounds,
+                size,
+                bold,
+                family: &family,
+                italic: self.italic && face == FontFace::Subtitle,
+                latin_split: self.latin_split,
+                spacing: if face == FontFace::Subtitle {
+                    self.letter_spacing
+                } else {
+                    0
+                },
+                flags,
+                color: [b, g, r, opacity],
+                progress,
+                plain,
+                view: self.view,
+                canvas: [self.width, self.height],
+                clip: self.clip_rect,
+                output_clip: self.output_clip,
+                text_clip: self.text_clip,
+            };
+            let engine = self.text_engine.clone();
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.draw_text(&engine, &request);
+            }
+            return;
+        }
         if opacity == 0 || text.is_empty() || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return;
         }
@@ -1277,6 +1405,33 @@ impl Surface {
         taps: &[(i32, i32, u8)],
         shadow: [u8; 3],
     ) {
+        if self.gpu.is_some() {
+            let family = self.font_family.clone();
+            let request = super::gpu::GpuShadowRequest {
+                text,
+                bounds,
+                size,
+                bold,
+                flags,
+                color,
+                taps,
+                shadow,
+                family: &family,
+                italic: self.italic,
+                latin_split: self.latin_split,
+                spacing: self.letter_spacing,
+                view: self.view,
+                canvas: [self.width, self.height],
+                clip: self.clip_rect,
+                output_clip: self.output_clip,
+                text_clip: self.text_clip,
+            };
+            let engine = self.text_engine.clone();
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.draw_shadowed_text(&engine, &request);
+            }
+            return;
+        }
         let [b, g, r, opacity] = color;
         if opacity == 0
             || text.is_empty()
@@ -1503,6 +1658,12 @@ impl Surface {
     }
 
     pub fn fill(&mut self, [left, top, right, bottom]: [i32; 4], [b, g, r, a]: [u8; 4]) {
+        let clip = self.output_clip;
+        if let Some(gpu) = self.gpu.as_mut() {
+            // 与 GDI `fill` 一致：只受画布容量约束（整帧 reveal 裁剪除外）。
+            gpu.fill([left, top, right, bottom], [b, g, r, a], clip);
+            return;
+        }
         let width = self.width as usize;
         let left = left.clamp(0, self.width) as usize;
         let right = right.clamp(left as i32, self.width) as usize;
@@ -1516,7 +1677,11 @@ impl Surface {
         }
     }
 
-    pub fn present(&self, hwnd: HWND, x: i32, y: i32) -> bool {
+    pub fn present(&mut self, hwnd: HWND, x: i32, y: i32) -> bool {
+        let view = self.view;
+        if let Some(gpu) = self.gpu.as_mut() {
+            return gpu.present(x, y, view);
+        }
         let where_to = POINT { x, y };
         // 只提交本帧用到的那一块（左上角），位图本身可以比它大。
         let size = SIZE {

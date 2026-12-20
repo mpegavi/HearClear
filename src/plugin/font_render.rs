@@ -324,6 +324,22 @@ impl Engine {
         Some(layout)
     }
 
+    pub(super) fn gpu_layout(
+        &self,
+        text: &[u16],
+        bounds: [i32; 2],
+        style: Style<'_>,
+        flags: u32,
+        trim: bool,
+    ) -> Option<IDWriteTextLayout> {
+        // GPU 路径与现有遮罩路径共用同一份布局缓存、私有字体集合、字重/字间距规则。
+        self.layout(text, bounds, style, flags, trim)
+    }
+
+    pub(super) fn write_factory(&self) -> &IDWriteFactory {
+        &self.write
+    }
+
     pub(super) fn measure(
         &self,
         text: &[u16],
@@ -453,6 +469,16 @@ fn metrics(layout: &IDWriteTextLayout) -> Option<DWRITE_TEXT_METRICS> {
     let mut metrics = DWRITE_TEXT_METRICS::default();
     unsafe { layout.GetMetrics(&mut metrics) }.ok()?;
     Some(metrics)
+}
+
+/// 与 `Engine::mask` 返回的行高口径一致：总高除以行数后四舍五入，至少 1。
+pub(super) fn layout_line_height(layout: &IDWriteTextLayout) -> Option<i32> {
+    let metrics = metrics(layout)?;
+    Some(
+        (metrics.height / metrics.lineCount.max(1) as f32)
+            .round()
+            .max(1.0) as i32,
+    )
 }
 
 fn private_fonts(write: &IDWriteFactory, directory: &Path) -> Option<IDWriteFontCollection> {

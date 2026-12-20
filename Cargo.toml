@@ -1,6 +1,6 @@
 [package]
 name = "hearclear"
-version = "3.1.12"
+version = "3.1.13"
 edition = "2021"
 rust-version = "1.88"
 license = "GPL-3.0-only"
@@ -25,7 +25,11 @@ unicode-normalization = "0.1.24"
 windows = { version = "0.58", default-features = false, features = [
     "Foundation_Numerics",
     "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging"
 ] }
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Media",
