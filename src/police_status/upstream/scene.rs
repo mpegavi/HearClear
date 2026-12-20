@@ -128,6 +128,14 @@ pub(crate) struct TextRun {
     pub clip: Option<Rect>,
 }
 
+/// 软阴影的一层采样：设计像素下的偏移与相对不透明度（上游 16 层 tap）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShadowTap {
+    pub dx: f32,
+    pub dy: f32,
+    pub alpha: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Element {
     RoundRect {
@@ -164,6 +172,13 @@ pub(crate) enum Element {
         end_angle: f32,
     },
     Text(TextRun),
+    /// 带多层软阴影的文字（上游警频字幕条：8 个角度 × 2 个半径 = 16 层黑色
+    /// tap）。绘制层把 16 层烘焙成一张位图再与正文一次合成，观感与逐层叠画一致。
+    ShadowedText {
+        run: TextRun,
+        taps: Vec<ShadowTap>,
+        shadow: Color,
+    },
     /// 预栅格化上游图标（`icons.rs`），`rect` 为设计坐标下的正方形区域。
     Image {
         rect: Rect,

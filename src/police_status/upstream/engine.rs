@@ -457,6 +457,9 @@ pub(crate) struct Engine {
     input_visible: bool,
     reduced_motion: bool,
     pub(crate) last_bounds: Option<Rect>,
+    /// 常驻的绘制指令缓冲：每帧 clear 后复用容量（`build_frame` 取出，
+    /// 调用方用完经 `recycle_elements` 还回来），避免每帧重新分配 Vec。
+    elements_spare: Vec<Element>,
 }
 
 impl Default for Engine {
@@ -503,6 +506,7 @@ impl Default for Engine {
             input_visible: false,
             reduced_motion: false,
             last_bounds: None,
+            elements_spare: Vec::new(),
         }
     }
 }
@@ -1237,6 +1241,22 @@ fn structure_keys(status: &UpstreamStatus) -> BTreeSet<String> {
 }
 
 impl Engine {
+    /// 取常驻的绘制指令缓冲：保留容量，只清空上一帧的内容。
+    fn take_elements(&mut self) -> Vec<Element> {
+        let mut elements = std::mem::take(&mut self.elements_spare);
+        elements.clear();
+        elements
+    }
+
+    /// 把调用方用过的绘制指令缓冲还回引擎，下一帧直接复用它的容量。
+    /// 只保留容量更大的一份；绘制顺序与结果不受影响。
+    pub(crate) fn recycle_elements(&mut self, mut elements: Vec<Element>) {
+        elements.clear();
+        if elements.capacity() >= self.elements_spare.capacity() {
+            self.elements_spare = elements;
+        }
+    }
+
     fn build_frame(
         &mut self,
         input: Input,
@@ -1538,7 +1558,7 @@ impl Engine {
             settle_major,
         );
 
-        let mut elements = Vec::new();
+        let mut elements = self.take_elements();
         let mut card_rect = None;
         let mut banner_rect = None;
 
@@ -1763,7 +1783,7 @@ fn mirror_elements(elements: &mut [Element], x_axis: f32, y_axis: f32) {
         match element {
             Element::RoundRect { rect, .. } | Element::Rect { rect, .. } => *rect = mirror(*rect),
             Element::Image { rect, .. } => *rect = mirror(*rect),
-            Element::Text(run) => {
+            Element::Text(run) | Element::ShadowedText { run, .. } => {
                 run.rect = mirror(run.rect);
                 if let Some(clip) = run.clip {
                     run.clip = Some(mirror(clip));

@@ -8,8 +8,8 @@ use crate::{
     hud_motion::{self, Reveal},
     police_feed::{complete_rows, FeedEntry},
     police_status::upstream::{
-        self, Align, Color, Element, Frame, Input, Metrics, Painter, Rect, Stroke, TextRun, VAlign,
-        Weight,
+        self, Align, Color, Element, Frame, Input, Metrics, Painter, Rect, ShadowTap, Stroke,
+        TextRun, VAlign, Weight,
     },
     police_status::{
         card_review_window,
@@ -960,6 +960,7 @@ impl CaptionWindow {
         let physical_spacing = (letter_spacing as f32 * scale).round() as i32;
         // 推进/测量期间用设计像素字间距；绘制前再切回物理像素。
         surface.set_letter_spacing(letter_spacing);
+        let layout_started = Instant::now();
         let frame = {
             let metrics = SurfaceMetrics {
                 surface: std::cell::RefCell::new(surface),
@@ -976,6 +977,7 @@ impl CaptionWindow {
                 &metrics,
             )
         };
+        super::frame_timing::record_since(super::frame_timing::LAYOUT, layout_started);
         if !frame.visible || frame.bounds.w <= 0.0 || frame.bounds.h <= 0.0 {
             self.upstream_caption_paint = None;
             if self.visible {
@@ -994,6 +996,7 @@ impl CaptionWindow {
         }
         if self.surface.is_none() {
             let Ok(surface) = Surface::new(width, height) else {
+                self.upstream_captions.recycle_elements(frame.elements);
                 return;
             };
             self.surface = Some(surface);
@@ -1006,6 +1009,7 @@ impl CaptionWindow {
                 .as_mut()
                 .is_none_or(|surface| surface.resize(width, height).is_err())
         {
+            self.upstream_captions.recycle_elements(frame.elements);
             return;
         }
         let screen_x = if self.upstream_caption_right {
@@ -1045,14 +1049,18 @@ impl CaptionWindow {
                 )
             })
         {
+            // 画面没变：把本帧的绘制指令缓冲还给引擎，下一帧直接复用容量。
+            self.upstream_captions.recycle_elements(frame.elements);
             return;
         }
         let Some(surface) = &mut self.surface else {
+            self.upstream_captions.recycle_elements(frame.elements);
             return;
         };
         surface.set_font_family(font_family);
         surface.set_latin_split(true);
         surface.set_letter_spacing(physical_spacing);
+        let paint_started = Instant::now();
         surface.clear();
         {
             let mut painter = SurfacePainter {
@@ -1063,10 +1071,18 @@ impl CaptionWindow {
             };
             painter.draw(&frame.elements);
         }
-        if surface.present(self.hwnd, screen_x, screen_y) {
+        super::frame_timing::record_since(super::frame_timing::PAINT, paint_started);
+        let present_started = Instant::now();
+        let presented = surface.present(self.hwnd, screen_x, screen_y);
+        super::frame_timing::record_since(super::frame_timing::PRESENT, present_started);
+        if presented {
             if !self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 self.visible = true;
+            }
+            // 上一帧的指令缓冲先还回引擎，本帧的缓冲移交给画面缓存。
+            if let Some(old) = self.upstream_caption_paint.take() {
+                self.upstream_captions.recycle_elements(old.elements);
             }
             self.upstream_caption_paint = Some(UpstreamPaintCache::new(
                 frame.elements,
@@ -1078,6 +1094,8 @@ impl CaptionWindow {
                 true,
                 physical_spacing,
             ));
+        } else {
+            self.upstream_captions.recycle_elements(frame.elements);
         }
     }
 
@@ -1165,6 +1183,8 @@ impl CaptionWindow {
             // 上游 inputStatusVisible：showStatus（警情卡显示开关）与频道可见性任一关闭都不显示。
             has_video_area: status_enabled,
         };
+        // 帧耗时分段统计：这一段是排版（文字度量/断行/状态机推进）。
+        let layout_started = Instant::now();
         let frame = {
             let metrics = SurfaceMetrics {
                 surface: std::cell::RefCell::new(surface),
@@ -1176,6 +1196,7 @@ impl CaptionWindow {
                 .set_placement(self.upstream_status_right, self.upstream_status_mirrored);
             self.upstream.update(input, snapshot, audio_ids, &metrics)
         };
+        super::frame_timing::record_since(super::frame_timing::LAYOUT, layout_started);
         (frame.visible && frame.bounds.w > 0.0 && frame.bounds.h > 0.0).then_some(frame)
     }
 
@@ -1269,10 +1290,13 @@ impl CaptionWindow {
                 )
             })
         {
+            // 画面没变：把本帧的绘制指令缓冲还给引擎，下一帧直接复用容量。
+            self.upstream.recycle_elements(frame.elements);
             return;
         }
         if self.surface.is_none() {
             let Ok(surface) = Surface::new(width, height) else {
+                self.upstream.recycle_elements(frame.elements);
                 return;
             };
             self.surface = Some(surface);
@@ -1285,6 +1309,7 @@ impl CaptionWindow {
                 .as_mut()
                 .is_none_or(|surface| surface.resize(width, height).is_err())
         {
+            self.upstream.recycle_elements(frame.elements);
             return;
         }
         let Some(surface) = &mut self.surface else {
@@ -1293,6 +1318,7 @@ impl CaptionWindow {
         surface.set_font_family(font_family);
         surface.set_latin_split(false);
         surface.set_letter_spacing(physical_spacing);
+        let paint_started = Instant::now();
         surface.clear();
         {
             let mut painter = SurfacePainter {
@@ -1303,10 +1329,18 @@ impl CaptionWindow {
             };
             painter.draw(&frame.elements);
         }
-        if surface.present(self.hwnd, screen_x, screen_y) {
+        super::frame_timing::record_since(super::frame_timing::PAINT, paint_started);
+        let present_started = Instant::now();
+        let presented = surface.present(self.hwnd, screen_x, screen_y);
+        super::frame_timing::record_since(super::frame_timing::PRESENT, present_started);
+        if presented {
             if !self.visible {
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 self.visible = true;
+            }
+            // 上一帧的指令缓冲先还回引擎，本帧的缓冲移交给画面缓存。
+            if let Some(old) = self.upstream_paint.take() {
+                self.upstream.recycle_elements(old.elements);
             }
             self.upstream_paint = Some(UpstreamPaintCache::new(
                 frame.elements,
@@ -1318,6 +1352,8 @@ impl CaptionWindow {
                 false,
                 physical_spacing,
             ));
+        } else {
+            self.upstream.recycle_elements(frame.elements);
         }
     }
 
@@ -1706,9 +1742,46 @@ impl Drop for CaptionWindow {
 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 /// 定时器会提前百微秒级唤醒；最后留一小段自旋把提交时刻对到帧点。
 const FRAME_SPIN_MARGIN: Duration = Duration::from_micros(600);
-/// 跟随桌面合成器时的帧间隔下限：超过约 220Hz 的高刷屏隔一拍提交，
-/// 240Hz 显示器约 120fps，避免渲染线程无意义地空转。
-const VSYNC_MIN_FRAME: Duration = Duration::from_micros(4_500);
+/// 拿不到合成器刷新率时的帧间隔下限（旧行为）：超过约 220Hz 的高刷屏隔一拍
+/// 提交，240Hz 显示器约 120fps，避免渲染线程无意义地空转。
+const VSYNC_MIN_FRAME_FALLBACK: Duration = Duration::from_micros(4_500);
+/// 真实刷新率超过这个值时隔一拍提交（240Hz 档次按 120fps 走）。
+const HALVE_REFRESH_ABOVE_HZ: u32 = 200;
+/// 每隔多少帧重新探测一次刷新率（切换显示器/改分辨率/换刷新率时跟上）。
+const REFRESH_PROBE_FRAMES: u32 = 240;
+
+/// 查询合成器的真实刷新率并换算成「两次提交的最小间隔」。
+///
+/// 上游刷新周期 = 1/refresh；下限取周期的 3/4 再乘隔拍倍数：正常每次
+/// `DwmFlush` 正好阻塞一个刷新周期，比下限略长，不会误判；真的比下限还快
+/// 时才等下一拍。拿不到合成信息（返回失败、分子分母非法、超出合理范围）
+/// 一律返回 `None`，调用方保留上一次成功值或旧常量。
+fn probe_min_frame() -> Option<Duration> {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+    let mut info: DWM_TIMING_INFO = unsafe { zeroed() };
+    info.cbSize = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
+    let result = unsafe { DwmGetCompositionTimingInfo(0, &mut info) };
+    if result < 0 {
+        return None;
+    }
+    let denominator = info.rateRefresh.uiDenominator;
+    if denominator == 0 {
+        return None;
+    }
+    let hz = (f64::from(info.rateRefresh.uiNumerator) / f64::from(denominator)).round() as i64;
+    if !(20..=1000).contains(&hz) {
+        return None;
+    }
+    let period_ns = 1_000_000_000u64 / hz as u64;
+    let divisor: u64 = if hz as u32 > HALVE_REFRESH_ABOVE_HZ {
+        2
+    } else {
+        1
+    };
+    Some(Duration::from_nanos(
+        period_ns.saturating_mul(divisor) * 3 / 4,
+    ))
+}
 
 /// 帧调度器：优先用 `DwmFlush` 对齐桌面合成器的刷新节拍，让每帧都在下一个
 /// 刷新周期准时上屏（上游 QML 的 `FrameAnimation` 也是跟随刷新率驱动）。
@@ -1722,6 +1795,11 @@ struct FramePacer {
     last: Instant,
     vsync: bool,
     instant_flushes: u8,
+    /// 两次提交的最小间隔下限：由真实刷新率自适应得出，探测失败时沿用
+    /// 上一次成功值；从未探测成功则保持 [VSYNC_MIN_FRAME_FALLBACK]。
+    min_frame: Duration,
+    /// 距离下次重新探测刷新率还差多少帧。
+    probe_countdown: u32,
 }
 
 impl FramePacer {
@@ -1741,12 +1819,27 @@ impl FramePacer {
             last: now,
             vsync: true,
             instant_flushes: 0,
+            min_frame: probe_min_frame().unwrap_or(VSYNC_MIN_FRAME_FALLBACK),
+            probe_countdown: REFRESH_PROBE_FRAMES,
+        }
+    }
+
+    /// 周期性重新探测刷新率。探测失败保留上一次成功值，不会在两个值之间抖动。
+    fn refresh_rate(&mut self) {
+        if self.probe_countdown > 0 {
+            self.probe_countdown -= 1;
+            return;
+        }
+        self.probe_countdown = REFRESH_PROBE_FRAMES;
+        if let Some(min_frame) = probe_min_frame() {
+            self.min_frame = min_frame;
         }
     }
 
     /// 等到下一帧可以提交。
     fn wait(&mut self) {
         if self.vsync {
+            self.refresh_rate();
             let before = Instant::now();
             let result = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
             if result >= 0 {
@@ -1763,16 +1856,16 @@ impl FramePacer {
                 }
                 if self.vsync {
                     let now = Instant::now();
-                    if now.saturating_duration_since(self.last) < VSYNC_MIN_FRAME {
-                        // 高刷屏（>220Hz）：再等一个合成周期，避免空转。
+                    if now.saturating_duration_since(self.last) < self.min_frame {
+                        // 超过 200Hz 的高刷屏：再等一个合成周期，避免空转。
                         let again = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
                         if again < 0 {
                             self.vsync = false;
                             self.next = Instant::now();
                         } else if Instant::now().saturating_duration_since(self.last)
-                            < VSYNC_MIN_FRAME
+                            < self.min_frame
                         {
-                            let deadline = self.last + VSYNC_MIN_FRAME;
+                            let deadline = self.last + self.min_frame;
                             self.wait_until(deadline);
                         }
                     }
@@ -1794,6 +1887,16 @@ impl FramePacer {
         let deadline = self.next;
         self.wait_until(deadline);
         self.last = Instant::now();
+    }
+
+    /// 目标提交间隔（纳秒）：跟拍合成器时取实际刷新周期（`min_frame` 是其
+    /// 3/4 倍），否则取 60Hz 定时器兜底间隔。用于超预算降级的帧预算换算。
+    fn commit_period_ns(&self) -> u64 {
+        if self.vsync {
+            (self.min_frame.as_nanos() as u64) * 4 / 3
+        } else {
+            FRAME_INTERVAL.as_nanos() as u64
+        }
     }
 
     /// 高精度定时器等到 `deadline` 前一点，再短暂自旋收尾。
@@ -1832,6 +1935,114 @@ impl Drop for FramePacer {
             unsafe { CloseHandle(self.timer) };
         }
     }
+}
+
+/// 超预算降级的梯子：
+///   0 = 全质量；
+///   1 = 阴影只保留内环 8 层（砍掉外环 0.08 的 8 层，画面对比度不变、光晕略收）；
+///   2 = 在 1 的基础上把重绘频率降到约 30fps（多等一个合成周期再提交）。
+///
+/// 连续 [OVERRUN_FRAMES] 帧的工作耗时（排版+绘制+上屏）超过帧预算的
+/// [OVERRUN_BUDGET_PERCENT]% 才降一级；连续 [RECOVER_FRAMES] 帧回落到预算的
+/// [RECOVER_BUDGET_PERCENT]% 以下才升回一级——两边都带迟滞，单帧卡顿不会误触发。
+/// 只降低「画得多精细/多频繁」，绝不让 layered window 掉帧（每次提交都是完整画面，
+/// 跳过的是重复绘制而不是提交）。`HEARCLEAR_QUALITY_ADAPT=off` 可整体关闭。
+struct QualityGovernor {
+    enabled: bool,
+    level: u8,
+    overrun: u32,
+    recovered: u32,
+    budget_ns: u64,
+}
+
+const OVERRUN_FRAMES: u32 = 8;
+const RECOVER_FRAMES: u32 = 180;
+const OVERRUN_BUDGET_PERCENT: u64 = 85;
+const RECOVER_BUDGET_PERCENT: u64 = 60;
+/// 降级第 2 级的提交间隔目标（约 30fps）。
+const LOW_RATE_INTERVAL_NS: u64 = 33_333_333;
+
+impl QualityGovernor {
+    fn new() -> Self {
+        let enabled = !std::env::var("HEARCLEAR_QUALITY_ADAPT").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        });
+        Self {
+            enabled,
+            level: 0,
+            overrun: 0,
+            recovered: 0,
+            budget_ns: 0,
+        }
+    }
+
+    /// 单帧观察：`work_ns` 是排版+绘制+上屏的合计耗时，`commit_ns` 是目标提交间隔。
+    fn observe(&mut self, work_ns: u64, commit_ns: u64) {
+        if !self.enabled || work_ns == 0 || commit_ns == 0 {
+            return;
+        }
+        self.budget_ns = commit_ns;
+        let over_budget = work_ns * 100 > commit_ns * OVERRUN_BUDGET_PERCENT;
+        let easy = work_ns * 100 < commit_ns * RECOVER_BUDGET_PERCENT;
+        if over_budget {
+            self.recovered = 0;
+            self.overrun = self.overrun.saturating_add(1);
+            if self.overrun >= OVERRUN_FRAMES && self.level < 2 {
+                self.overrun = 0;
+                self.set_level(self.level + 1);
+            }
+        } else if easy {
+            self.overrun = 0;
+            self.recovered = self.recovered.saturating_add(1);
+            if self.recovered >= RECOVER_FRAMES && self.level > 0 {
+                self.recovered = 0;
+                self.set_level(self.level - 1);
+            }
+        } else {
+            // 预算区间内：两边的计数都清掉，避免半好半坏时累积误触发。
+            self.overrun = 0;
+            self.recovered = 0;
+        }
+    }
+
+    fn set_level(&mut self, level: u8) {
+        if self.level == level {
+            return;
+        }
+        self.level = level;
+        SHADOW_LEVEL.store(
+            if level >= 1 { 1 } else { 0 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::trace::emit(
+            "hud.quality",
+            serde_json::json!({
+                "level": level,
+                "budget_us": self.budget_ns / 1000,
+                "shadow_taps": if level >= 1 { 8 } else { 16 },
+                "low_rate": level >= 2,
+            }),
+        );
+    }
+
+    /// 降级到约 30fps 时每帧额外多等的合成周期数。
+    fn extra_waits(&self, commit_ns: u64) -> u32 {
+        if self.level < 2 || commit_ns == 0 {
+            return 0;
+        }
+        let cycles = LOW_RATE_INTERVAL_NS.div_ceil(commit_ns).max(1) as u32;
+        cycles.saturating_sub(1)
+    }
+}
+
+/// 当前阴影层数档位（0 = 全部 16 层，1 = 只保留内环 8 层）。绘制线程读。
+static SHADOW_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn shadow_level() -> u8 {
+    SHADOW_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct Window {
@@ -1894,6 +2105,7 @@ impl Window {
         let mut setup_key = KeyPress::default();
         let mut channel_keys = Channel::ALL.map(|_| KeyPress::default());
         let mut pacer = FramePacer::new();
+        let mut governor = QualityGovernor::new();
         loop {
             let mut message: MSG = unsafe { zeroed() };
             while unsafe { PeekMessageW(&mut message, 0, 0, 0, PM_REMOVE) } != 0 {
@@ -2331,7 +2543,15 @@ impl Window {
             last_displays = displays;
             last_lyrics_mode = Some(lyrics_mode);
             last_lyric_animation = animate;
+            // 帧耗时分段统计：到汇总周期就写一条 hud.frame_timing 事件。
+            let total_ns = super::frame_timing::finish_frame();
+            let commit_ns = pacer.commit_period_ns();
+            governor.observe(total_ns, commit_ns);
             pacer.wait();
+            // 降级第 2 级：重绘频率降到约 30fps（每帧多等几个合成周期）。
+            for _ in 0..governor.extra_waits(commit_ns) {
+                pacer.wait();
+            }
         }
     }
 }
@@ -3943,11 +4163,100 @@ impl SurfacePainter<'_> {
                     *end_angle,
                 ),
                 Element::Text(run) => self.text(run),
+                Element::ShadowedText { run, taps, shadow } => {
+                    self.shadowed_text(run, taps, *shadow)
+                }
                 Element::Image { rect, name, alpha } => self.image(*rect, name, *alpha),
                 Element::PushClip(rect) => self.push_clip(*rect),
                 Element::PopClip => self.pop_clip(),
             }
         }
+    }
+    /// 带 16 层软阴影的文字：阴影由 `Surface` 烘焙成位图后一次合成，正文最后叠上去。
+    /// 每个 tap 的偏移按物理像素单独四舍五入（与逐层画时各自取整的结果一致）。
+    fn shadowed_text(&mut self, run: &TextRun, taps: &[ShadowTap], shadow: Color) {
+        let total = run.color.a;
+        if total <= 0.0
+            || run.text.is_empty()
+            || run.rect.w <= 0.0
+            || run.rect.h <= 0.0
+            || taps.is_empty()
+        {
+            return;
+        }
+        // 超预算降级第 1 级：只保留内环 8 层（0.27），砍掉外环 8 层（0.08）。
+        let reduced;
+        let taps: &[ShadowTap] = if shadow_level() >= 1 && taps.len() > 8 {
+            reduced = taps
+                .iter()
+                .copied()
+                .filter(|tap| tap.alpha >= 0.2)
+                .collect::<Vec<_>>();
+            if reduced.is_empty() {
+                return;
+            }
+            reduced.as_slice()
+        } else {
+            taps
+        };
+        let units: Vec<u16> = run.text.encode_utf16().collect();
+        if self.caption_fonts {
+            self.surface.set_latin_split(!upstream::has_cjk(&run.text));
+        }
+        let scale = self.scale;
+        let size = (run.size * scale).round().max(1.0) as i32;
+        let bold = matches!(run.weight, Weight::Medium | Weight::DemiBold);
+        let width_px = self.surface.text_width(&units, size, bold);
+        if width_px <= 0 {
+            return;
+        }
+        let width = width_px as f32 / scale;
+        let base_x = match run.align {
+            Align::Left => run.rect.x,
+            Align::Center => run.rect.x + (run.rect.w - width) * 0.5,
+            Align::Right => run.rect.right() - width,
+        };
+        let x = ((base_x + run.offset_x) * scale).round() as i32;
+        let y = (run.rect.y * scale).round() as i32;
+        let h = (run.rect.h * scale).round().max(size as f32) as i32;
+        let flags = LEFT
+            | SINGLE
+            | if run.valign == VAlign::Middle {
+                MIDDLE
+            } else {
+                0
+            };
+        // 每层阴影的物理偏移 = 「该层自己的取整位置」减去「正文的取整位置」，
+        // 保证与逐层绘制时 `SurfacePainter::text` 的各自取整完全一致。
+        let tap_pixels: Vec<(i32, i32, u8)> = taps
+            .iter()
+            .map(|tap| {
+                let tx = ((base_x + run.offset_x + tap.dx) * scale).round() as i32;
+                let ty = ((run.rect.y + tap.dy) * scale).round() as i32;
+                let alpha = alpha_byte(total * tap.alpha * shadow.a);
+                (tx - x, ty - y, alpha)
+            })
+            .collect();
+        let brush = bgr(run.color);
+        let color = [brush[0], brush[1], brush[2], alpha_byte(total)];
+        let bounds = [x, y, x + width_px + 2, y + h];
+        let previous = self.current_clip();
+        if let Some(clip) = run.clip {
+            let clip_device = intersect(previous, rect_to_device(clip, scale));
+            self.surface.set_clip_rect(Some(clip_device));
+        }
+        let shadow_brush = bgr(shadow);
+        self.surface.shadowed_text(
+            &units,
+            bounds,
+            size,
+            bold,
+            flags,
+            color,
+            &tap_pixels,
+            shadow_brush,
+        );
+        self.surface.set_clip_rect(Some(previous));
     }
 }
 

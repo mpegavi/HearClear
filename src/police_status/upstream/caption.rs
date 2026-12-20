@@ -5,7 +5,7 @@
 use super::engine::{reveal_height, reveal_width};
 use super::model::UpstreamStatus;
 use super::scene::{
-    Align, Color, Element, InkKind, Metrics, Px, Rect, Stroke, TextRun, VAlign, Weight,
+    Align, Color, Element, InkKind, Metrics, Px, Rect, ShadowTap, Stroke, TextRun, VAlign, Weight,
 };
 use crate::ui_motion;
 
@@ -1157,11 +1157,28 @@ pub(crate) struct CaptionEngine {
     ordered: Vec<usize>,
     limits: Option<Limits>,
     newest_key: String,
+    /// 常驻的绘制指令缓冲：每帧 clear 后复用容量，避免每帧重新分配 Vec。
+    elements_spare: Vec<Element>,
 }
 
 impl CaptionEngine {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// 取常驻的绘制指令缓冲：保留容量，只清空上一帧的内容。
+    fn take_elements(&mut self) -> Vec<Element> {
+        let mut elements = std::mem::take(&mut self.elements_spare);
+        elements.clear();
+        elements
+    }
+
+    /// 把调用方用过的绘制指令缓冲还回引擎，下一帧直接复用它的容量。
+    pub(crate) fn recycle_elements(&mut self, mut elements: Vec<Element>) {
+        elements.clear();
+        if elements.capacity() >= self.elements_spare.capacity() {
+            self.elements_spare = elements;
+        }
     }
 
     pub(crate) fn is_visible(&self) -> bool {
@@ -1278,7 +1295,7 @@ impl CaptionEngine {
             }
         }
         let newest_key = self.newest_key.clone();
-        let mut elements = Vec::new();
+        let mut elements = self.take_elements();
 
         for &slot_index in &self.ordered {
             let row_y: f32 = self
@@ -1623,28 +1640,38 @@ impl CaptionEngine {
     }
 }
 
-fn shadowed_text(elements: &mut Vec<Element>, run: TextRun) {
-    let base_alpha = run.color.a;
-    if base_alpha <= 0.0 {
-        return;
-    }
-    const TAPS: usize = 8;
-    for index in 0..TAPS {
+/// 上游 `subtitleShadowTaps`：8 个角度 × 2 个半径 = 16 层黑色软阴影。
+/// 内环半径 1.5、不透明度 0.27；外环半径 3、不透明度 0.08（角度偏移 22.5°）。
+fn shadow_taps() -> Vec<ShadowTap> {
+    let mut taps = Vec::with_capacity(16);
+    for index in 0..8 {
         let angle = index as f32 * std::f32::consts::PI / 4.0;
-        for (radius, angle_offset, tap_alpha) in [
+        for (radius, angle_offset, alpha) in [
             (1.5_f32, 0.0_f32, 0.27_f32),
             (3.0, std::f32::consts::PI / 8.0, 0.08),
         ] {
             let angle = angle + angle_offset;
-            let dx = radius * angle.cos();
-            let dy = radius * angle.sin();
-            let mut shadow = run.clone();
-            shadow.rect = Rect::new(run.rect.x + dx, run.rect.y + dy, run.rect.w, run.rect.h);
-            shadow.color = Color::rgba(0.0, 0.0, 0.0, base_alpha * tap_alpha);
-            elements.push(Element::Text(shadow));
+            taps.push(ShadowTap {
+                dx: radius * angle.cos(),
+                dy: radius * angle.sin(),
+                alpha,
+            });
         }
     }
-    elements.push(Element::Text(run));
+    taps
+}
+
+/// 一段带 16 层软阴影的文字。阴影参数（层数、偏移、每层不透明度）与上游一致，
+/// 由绘制层烘焙成一张位图后一次合成，不再在指令列表里展开 16 份黑色副本。
+fn shadowed_text(elements: &mut Vec<Element>, run: TextRun) {
+    if run.color.a <= 0.0 {
+        return;
+    }
+    elements.push(Element::ShadowedText {
+        run,
+        taps: shadow_taps(),
+        shadow: Color::rgba(0.0, 0.0, 0.0, 1.0),
+    });
 }
 
 fn draw_speaker_icon(elements: &mut Vec<Element>, role: &str, x: f32, y: f32, ink: Color) {
@@ -2016,17 +2043,13 @@ mod tests {
         }
     }
 
-    /// 只取正文/标签文本，跳过 16 个黑色阴影副本。
+    /// 只取正文/标签文本；阴影已并入 `ShadowedText`，不再有独立的黑色副本。
     fn texts(frame: &CaptionFrame) -> Vec<&str> {
         frame
             .elements
             .iter()
             .filter_map(|element| match element {
-                Element::Text(run)
-                    if run.color.r > 0.0 || run.color.g > 0.0 || run.color.b > 0.0 =>
-                {
-                    Some(run.text.as_str())
-                }
+                Element::ShadowedText { run, .. } | Element::Text(run) => Some(run.text.as_str()),
                 _ => None,
             })
             .collect()
@@ -2038,10 +2061,7 @@ mod tests {
             .iter()
             .rev()
             .find_map(|element| match element {
-                Element::Text(run)
-                    if run.text == text
-                        && (run.color.r > 0.0 || run.color.g > 0.0 || run.color.b > 0.0) =>
-                {
+                Element::ShadowedText { run, .. } | Element::Text(run) if run.text == text => {
                     Some(run)
                 }
                 _ => None,
@@ -2298,7 +2318,7 @@ mod tests {
             .elements
             .iter()
             .find_map(|element| match element {
-                Element::Text(run) if run.text == "各单位注意。" => Some(run),
+                Element::ShadowedText { run, .. } if run.text == "各单位注意。" => Some(run),
                 _ => None,
             })
             .expect("primary");
@@ -2728,16 +2748,35 @@ mod tests {
         let items = [item("a", "各单位注意，最后位置在旧码头。", "dispatcher")];
         engine.update(0.0, &items, false, 1920.0, false, &FakeMetrics);
         let frame = engine.update(0.36, &items, false, 1920.0, false, &FakeMetrics);
-        let black = frame
+        let shadowed: Vec<&Vec<ShadowTap>> = frame
             .elements
             .iter()
-            .filter(|element| {
-                matches!(element, Element::Text(run)
-                if run.color.r == 0.0 && run.color.g == 0.0 && run.color.b == 0.0)
+            .filter_map(|element| match element {
+                Element::ShadowedText { taps, .. } => Some(taps),
+                _ => None,
             })
-            .count();
+            .collect();
         // 两段文字（角色标签与正文）各 8 个角度 × 2 个半径 = 16 层阴影。
-        assert_eq!(black, 32);
+        assert_eq!(shadowed.len(), 2);
+        for taps in &shadowed {
+            assert_eq!(taps.len(), 16);
+            // 内环半径 1.5 @ 0.27，外环半径 3 @ 0.08（与上游 subtitleShadowTaps 一致）。
+            let inner: Vec<_> = taps
+                .iter()
+                .filter(|tap| (tap.alpha - 0.27).abs() < 1e-6)
+                .collect();
+            let outer: Vec<_> = taps
+                .iter()
+                .filter(|tap| (tap.alpha - 0.08).abs() < 1e-6)
+                .collect();
+            assert_eq!((inner.len(), outer.len()), (8, 8));
+            for tap in inner {
+                assert!(((tap.dx * tap.dx + tap.dy * tap.dy).sqrt() - 1.5).abs() < 1e-3);
+            }
+            for tap in outer {
+                assert!(((tap.dx * tap.dx + tap.dy * tap.dy).sqrt() - 3.0).abs() < 1e-3);
+            }
+        }
         assert_eq!(texts(&frame).len(), 2);
 
         let long = "这是一个非常非常长的警频句子，用来测试字幕底板宽度会被上限截断而不是无限延伸直到超出屏幕之外。";

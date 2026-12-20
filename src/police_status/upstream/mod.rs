@@ -21,8 +21,8 @@ pub(crate) use icons::icon_rgba;
 pub(crate) use model::{is_visible_support_unit, UpstreamStatus, WantedStyle};
 #[allow(unused_imports)]
 pub(crate) use scene::{
-    Align, Color, Element, InkKind, Metrics, Painter, Px, Rect, Stroke, TextRun, UpstreamLook,
-    VAlign, Weight,
+    Align, Color, Element, InkKind, Metrics, Painter, Px, Rect, ShadowTap, Stroke, TextRun,
+    UpstreamLook, VAlign, Weight,
 };
 
 use super::{FieldKey, KnownField};

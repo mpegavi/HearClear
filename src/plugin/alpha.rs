@@ -22,6 +22,8 @@ struct Bitmap {
     handle: HBITMAP,
     previous: HGDIOBJ,
     data: *mut [u8; 4],
+    width: i32,
+    height: i32,
     pixels: usize,
 }
 
@@ -73,6 +75,8 @@ impl Bitmap {
             handle,
             previous,
             data: data.cast(),
+            width,
+            height,
             pixels: width as usize * height as usize,
         })
     }
@@ -119,6 +123,86 @@ struct WidthEntry {
     width: i32,
 }
 
+/// 排版缓存容量上限（宽度 / 测量高度 / 省略边界各一份）。
+const LAYOUT_CACHE_LIMIT: usize = 2048;
+/// `layout_key` 里区分调用类别的标签，避免测量高度与省略边界共用同一个键。
+const MEASURE_TAG: u64 = 1;
+const FIT_TAG: u64 = 2;
+
+/// 多行排版 / 断行高度：上游引擎每帧对同一段文字反复问 `measure`（换行后的
+/// 行高、原文行高、行数），DirectWrite 的布局缓存只省掉建布局，取度量与
+/// GDI `DrawTextW(DT_CALCRECT)` 的回退路径仍要每次真算。
+struct MeasureEntry {
+    text: Vec<u16>,
+    width: i32,
+    size: i32,
+    bold: bool,
+    flags: u32,
+    spacing: i32,
+    latin_split: bool,
+    italic: bool,
+    value: i32,
+}
+
+impl MeasureEntry {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        text: &[u16],
+        width: i32,
+        size: i32,
+        bold: bool,
+        flags: u32,
+        spacing: i32,
+        latin_split: bool,
+        italic: bool,
+    ) -> bool {
+        self.width == width
+            && self.size == size
+            && self.bold == bold
+            && self.flags == flags
+            && self.spacing == spacing
+            && self.latin_split == latin_split
+            && self.italic == italic
+            && self.text.as_slice() == text
+    }
+}
+
+/// 省略边界（`GetTextExtentExPointW` / DirectWrite 聚类宽度）：上游字幕条
+/// 滚动与分页每帧都要问一遍「这段文字在给定宽度里放得下几个字符」。
+struct FitEntry {
+    text: Vec<u16>,
+    width: i32,
+    size: i32,
+    bold: bool,
+    spacing: i32,
+    latin_split: bool,
+    italic: bool,
+    value: usize,
+}
+
+impl FitEntry {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        text: &[u16],
+        width: i32,
+        size: i32,
+        bold: bool,
+        spacing: i32,
+        latin_split: bool,
+        italic: bool,
+    ) -> bool {
+        self.width == width
+            && self.size == size
+            && self.bold == bold
+            && self.spacing == spacing
+            && self.latin_split == latin_split
+            && self.italic == italic
+            && self.text.as_slice() == text
+    }
+}
+
 /// 上一段画进遮罩位图的文字。警频字幕条每个字带 16 层阴影（8 个角度 × 2 个
 /// 半径），它们只有位置和颜色不同、字形完全一样；记住上一次的字形遮罩后，
 /// 后面 16 次只需要按整数偏移读取覆盖度重新上色，不必重复排字和栅格化。
@@ -156,6 +240,25 @@ impl TextMaskCache {
     }
 }
 
+/// 烘焙后的软阴影缓存键：文字、字形参数、画布矩形、阴影覆盖区、每层偏移与
+/// 不透明度、正文/阴影颜色。任一项变化都要重新烘焙，保证缩放/字间距/主题
+/// 切换后不会复用旧图。字体族切换走 `clear_fonts` 一并清空。
+#[derive(PartialEq)]
+struct ShadowKey {
+    text: Vec<u16>,
+    size: i32,
+    bold: bool,
+    flags: u32,
+    bounds: [i32; 4],
+    region: [i32; 4],
+    spacing: i32,
+    latin_split: bool,
+    italic: bool,
+    taps: Vec<(i32, i32, u8)>,
+    alpha: u8,
+    shadow: [u8; 3],
+}
+
 pub struct Surface {
     /// 位图的实际容量（只增不减）。
     width: i32,
@@ -170,10 +273,17 @@ pub struct Surface {
     canvas: Bitmap,
     mask: Bitmap,
     last_mask: Option<TextMaskCache>,
+    /// 烘焙后的软阴影位图（预乘 BGRA，通常为黑色）。键不变时每帧只需一次合成。
+    shadow_bitmap: Option<Bitmap>,
+    shadow_key: Option<ShadowKey>,
     fonts: HashMap<(i32, bool, bool, String), HFONT>,
     /// 文本宽度记忆化：上游引擎每帧会反复量同一段文字（含逐字符省略），
     /// 避免每次都重新编码 UTF-16 并走 DirectWrite / GDI 测量。
     widths: HashMap<u64, WidthEntry>,
+    /// 排版结果缓存：多行度量高度（`measure`）与省略边界（`fitted_units`）。
+    /// 键覆盖文本与全部字形参数；字体族变化走 `clear_fonts` 整体清空。
+    measures: HashMap<u64, MeasureEntry>,
+    fits: HashMap<u64, FitEntry>,
     font_family: String,
     letter_spacing: i32,
     /// 上游状态卡用单一字体（思源黑体），不把拉丁字符换成 Roboto Condensed。
@@ -199,8 +309,12 @@ impl Surface {
             canvas,
             mask,
             last_mask: None,
+            shadow_bitmap: None,
+            shadow_key: None,
             fonts: HashMap::new(),
             widths: HashMap::new(),
+            measures: HashMap::new(),
+            fits: HashMap::new(),
             font_family: AUTO_FONT_FAMILY.into(),
             letter_spacing: 0,
             latin_split: true,
@@ -452,7 +566,11 @@ impl Surface {
     }
 
     fn clear_fonts(&mut self) {
+        // 字体族变了：所有以字体为前提的排版缓存一起失效。
         self.widths.clear();
+        self.measures.clear();
+        self.fits.clear();
+        self.shadow_key = None;
         for (_, font) in self.fonts.drain().filter(|&(_, font)| font != 0) {
             unsafe { DeleteObject(font) };
         }
@@ -519,6 +637,59 @@ impl Surface {
         if text.is_empty() || width < 1 {
             return 0;
         }
+        let key = layout_key(
+            text.iter().copied(),
+            text.len(),
+            size,
+            bold,
+            self.letter_spacing,
+            self.latin_split,
+            self.italic,
+            [MEASURE_TAG, width as u64, u64::from(flags)],
+        );
+        if let Some(entry) = self.measures.get(&key) {
+            if entry.matches(
+                text,
+                width,
+                size,
+                bold,
+                flags,
+                self.letter_spacing,
+                self.latin_split,
+                self.italic,
+            ) {
+                return entry.value;
+            }
+        }
+        let value = self.measure_uncached(text, width, size, bold, flags);
+        if self.measures.len() >= LAYOUT_CACHE_LIMIT {
+            self.measures.clear();
+        }
+        self.measures.insert(
+            key,
+            MeasureEntry {
+                text: text.to_vec(),
+                width,
+                size,
+                bold,
+                flags,
+                spacing: self.letter_spacing,
+                latin_split: self.latin_split,
+                italic: self.italic,
+                value,
+            },
+        );
+        value
+    }
+
+    fn measure_uncached(
+        &mut self,
+        text: &[u16],
+        width: i32,
+        size: i32,
+        bold: bool,
+        flags: u32,
+    ) -> i32 {
         if let Some(height) = self.text_engine.as_ref().and_then(|engine| {
             engine.measure(
                 text,
@@ -669,6 +840,50 @@ impl Surface {
         if text.is_empty() || width <= 0 {
             return 0;
         }
+        let key = layout_key(
+            text.iter().copied(),
+            text.len(),
+            size,
+            bold,
+            self.letter_spacing,
+            self.latin_split,
+            self.italic,
+            [FIT_TAG, width as u64, 0],
+        );
+        if let Some(entry) = self.fits.get(&key) {
+            if entry.matches(
+                text,
+                width,
+                size,
+                bold,
+                self.letter_spacing,
+                self.latin_split,
+                self.italic,
+            ) {
+                return entry.value;
+            }
+        }
+        let value = self.fitted_units_uncached(text, width, size, bold);
+        if self.fits.len() >= LAYOUT_CACHE_LIMIT {
+            self.fits.clear();
+        }
+        self.fits.insert(
+            key,
+            FitEntry {
+                text: text.to_vec(),
+                width,
+                size,
+                bold,
+                spacing: self.letter_spacing,
+                latin_split: self.latin_split,
+                italic: self.italic,
+                value,
+            },
+        );
+        value
+    }
+
+    fn fitted_units_uncached(&mut self, text: &[u16], width: i32, size: i32, bold: bool) -> usize {
         if let Some(units) = self
             .text_engine
             .as_ref()
@@ -851,76 +1066,11 @@ impl Surface {
         }
         let raw_dirty = [left, top, right, bottom];
         let cacheable = plain && progress.is_none();
-        // 同一条文字（例如 16 层阴影的各个偏移）只有位置不同：字形遮罩可以直接
-        // 复用，按整数偏移读取覆盖度，省掉重复的 DirectWrite 排版与栅格化。
-        let reused = if cacheable {
-            self.last_mask.as_ref().and_then(|cache| {
-                if !cache.matches(text, bounds, size, bold, face, flags) {
-                    return None;
-                }
-                let shift_x = bounds[0] - cache.anchor[0];
-                let shift_y = bounds[1] - cache.anchor[1];
-                if shift_x.abs() > 32 || shift_y.abs() > 32 {
-                    return None;
-                }
-                // 这一块要读取的源区域必须落在上次真正画进遮罩的区域里。
-                let source = [
-                    left - shift_x,
-                    top - shift_y,
-                    right - shift_x,
-                    bottom - shift_y,
-                ];
-                let inside = source[0] >= cache.dirty[0]
-                    && source[1] >= cache.dirty[1]
-                    && source[2] <= cache.dirty[2]
-                    && source[3] <= cache.dirty[3];
-                inside.then_some((cache.dirty, [shift_x, shift_y]))
-            })
-        } else {
-            None
-        };
-        let mut line_height = bounds[3] - bounds[1];
-        let (sample_rect, shift) = if let Some((sample_rect, shift)) = reused {
-            (sample_rect, shift)
-        } else {
-            let dc = self.mask.dc;
-            let rendered = self
-                .text_engine
-                .as_ref()
-                .and_then(|engine| {
-                    engine.mask(
-                        dc,
-                        raw_dirty,
-                        bounds,
-                        text,
-                        self.style(size, bold, face),
-                        flags,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    let font = self.fallback_font(text, size, bold, face);
-                    self.gdi_mask(dc, raw_dirty, bounds, text, font, flags)
-                });
-            if flags & SINGLE == 0 {
-                line_height = rendered;
-            }
-            if cacheable {
-                self.last_mask = Some(TextMaskCache {
-                    text: text.to_vec(),
-                    size,
-                    bold,
-                    face,
-                    flags,
-                    width: bounds[2] - bounds[0],
-                    height: bounds[3] - bounds[1],
-                    anchor: [bounds[0], bounds[1]],
-                    dirty: raw_dirty,
-                });
-            } else {
-                // 带描边或逐字显现的文字也会写遮罩，旧缓存不再可信。
-                self.last_mask = None;
-            }
-            (raw_dirty, [0, 0])
+        let (sample_rect, shift, rendered_line_height) =
+            self.prepare_mask(raw_dirty, bounds, text, size, bold, face, flags, cacheable);
+        let line_height = match rendered_line_height {
+            Some(rendered) if flags & SINGLE == 0 => rendered,
+            _ => bounds[3] - bounds[1],
         };
         let lines = ((bounds[3] - bounds[1] + line_height - 1) / line_height).max(1);
         let close = ((outline + 0.5 - 1.414).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1024,6 +1174,278 @@ impl Surface {
                     ],
                 );
             }
+        }
+    }
+
+    /// 准备字形遮罩：命中 `last_mask` 时按整数偏移复用，否则调用 DirectWrite /
+    /// GDI 栅格化并刷新缓存。返回（可采样区域，相对锚点的平移，新栅格化的行高）。
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_mask(
+        &mut self,
+        raw_dirty: [i32; 4],
+        bounds: [i32; 4],
+        text: &[u16],
+        size: i32,
+        bold: bool,
+        face: FontFace,
+        flags: u32,
+        cacheable: bool,
+    ) -> ([i32; 4], [i32; 2], Option<i32>) {
+        // 同一条文字（例如 16 层阴影的各个偏移）只有位置不同：字形遮罩可以直接
+        // 复用，按整数偏移读取覆盖度，省掉重复的 DirectWrite 排版与栅格化。
+        let reused = if cacheable {
+            self.last_mask.as_ref().and_then(|cache| {
+                if !cache.matches(text, bounds, size, bold, face, flags) {
+                    return None;
+                }
+                let shift_x = bounds[0] - cache.anchor[0];
+                let shift_y = bounds[1] - cache.anchor[1];
+                if shift_x.abs() > 32 || shift_y.abs() > 32 {
+                    return None;
+                }
+                // 这一块要读取的源区域必须落在上次真正画进遮罩的区域里。
+                let source = [
+                    raw_dirty[0] - shift_x,
+                    raw_dirty[1] - shift_y,
+                    raw_dirty[2] - shift_x,
+                    raw_dirty[3] - shift_y,
+                ];
+                let inside = source[0] >= cache.dirty[0]
+                    && source[1] >= cache.dirty[1]
+                    && source[2] <= cache.dirty[2]
+                    && source[3] <= cache.dirty[3];
+                inside.then_some((cache.dirty, [shift_x, shift_y]))
+            })
+        } else {
+            None
+        };
+        if let Some((sample_rect, shift)) = reused {
+            return (sample_rect, shift, None);
+        }
+        let dc = self.mask.dc;
+        let rendered = self
+            .text_engine
+            .as_ref()
+            .and_then(|engine| {
+                engine.mask(
+                    dc,
+                    raw_dirty,
+                    bounds,
+                    text,
+                    self.style(size, bold, face),
+                    flags,
+                )
+            })
+            .unwrap_or_else(|| {
+                let font = self.fallback_font(text, size, bold, face);
+                self.gdi_mask(dc, raw_dirty, bounds, text, font, flags)
+            });
+        if cacheable {
+            self.last_mask = Some(TextMaskCache {
+                text: text.to_vec(),
+                size,
+                bold,
+                face,
+                flags,
+                width: bounds[2] - bounds[0],
+                height: bounds[3] - bounds[1],
+                anchor: [bounds[0], bounds[1]],
+                dirty: raw_dirty,
+            });
+        } else {
+            // 带描边或逐字显现的文字也会写遮罩，旧缓存不再可信。
+            self.last_mask = None;
+        }
+        (raw_dirty, [0, 0], Some(rendered))
+    }
+
+    /// 带多层软阴影的文字：把 `taps` 各层（各自的偏移与不透明度）烘焙成一张
+    /// 预乘位图并缓存，再与正文一次合成。
+    ///
+    /// 与逐层叠画的一致性：阴影层逐层 `blend` 对颜色通道等价于按 `1-(1-a_i)`
+    /// 连乘；烘焙层用同一套 `blend` 逐层累加后一次 AlphaBlend，层数、偏移、
+    /// 每层不透明度与逐层画完全相同，只有 8 位舍入可能差 1 级。
+    #[allow(clippy::too_many_arguments)]
+    pub fn shadowed_text(
+        &mut self,
+        text: &[u16],
+        bounds: [i32; 4],
+        size: i32,
+        bold: bool,
+        flags: u32,
+        color: [u8; 4],
+        taps: &[(i32, i32, u8)],
+        shadow: [u8; 3],
+    ) {
+        let [b, g, r, opacity] = color;
+        if opacity == 0
+            || text.is_empty()
+            || taps.is_empty()
+            || bounds[0] >= bounds[2]
+            || bounds[1] >= bounds[3]
+        {
+            return;
+        }
+        let face = FontFace::Subtitle;
+        let [clip_top, clip_bottom] = self.text_clip.unwrap_or([0, self.height]);
+        let rect_clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
+        let left = bounds[0].max(0).max(rect_clip[0]);
+        let top = bounds[1].max(0).max(clip_top).max(rect_clip[1]);
+        let right = bounds[2].min(self.width).min(rect_clip[2]);
+        let bottom = bounds[3]
+            .min(self.height)
+            .min(clip_bottom)
+            .min(rect_clip[3]);
+        if left >= right || top >= bottom {
+            return;
+        }
+        // 正文遮罩：与纯色文字同一套栅格化口径（无描边、可复用）。
+        let raw_dirty = [left, top, right, bottom];
+        let (sample_rect, shift, _) =
+            self.prepare_mask(raw_dirty, bounds, text, size, bold, face, flags, true);
+        // 阴影覆盖区 = 正文区域按最大偏移量外扩，并夹到画布与裁剪区。
+        let (pad_x, pad_y) = taps.iter().fold((0, 0), |(px, py), &(dx, dy, _)| {
+            (px.max(dx.abs()), py.max(dy.abs()))
+        });
+        let region = [
+            (left - pad_x).max(0).max(rect_clip[0]),
+            (top - pad_y).max(0).max(clip_top).max(rect_clip[1]),
+            (right + pad_x).min(self.width).min(rect_clip[2]),
+            (bottom + pad_y)
+                .min(self.height)
+                .min(clip_bottom)
+                .min(rect_clip[3]),
+        ];
+        if region[0] < region[2] && region[1] < region[3] {
+            let key = ShadowKey {
+                text: text.to_vec(),
+                size,
+                bold,
+                flags,
+                bounds,
+                region,
+                spacing: self.letter_spacing,
+                latin_split: self.latin_split,
+                italic: self.italic,
+                taps: taps.to_vec(),
+                alpha: opacity,
+                shadow,
+            };
+            if self.shadow_key.as_ref() != Some(&key) {
+                if self.bake_shadow(&key, sample_rect, shift) {
+                    self.shadow_key = Some(key);
+                } else {
+                    self.shadow_key = None;
+                }
+            }
+            self.blit_shadow(region);
+        }
+        // 正文叠在阴影之上（命中 `last_mask`，只走一次覆盖率合成）。
+        self.plain_text(text, bounds, size, bold, flags, [b, g, r, opacity]);
+    }
+
+    /// 把 `taps` 各层累加进 `shadow_bitmap`（只在缓存键变化时调用）。
+    /// 返回是否烘焙成功；失败时下次重新尝试。
+    fn bake_shadow(&mut self, key: &ShadowKey, sample_rect: [i32; 4], shift: [i32; 2]) -> bool {
+        let [rx, ry, rright, rbottom] = key.region;
+        let width = (rright - rx) as i32;
+        let height = (rbottom - ry) as i32;
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let recreate = self
+            .shadow_bitmap
+            .as_ref()
+            .is_none_or(|bitmap| bitmap.width < width || bitmap.height < height);
+        if recreate {
+            match Bitmap::new(width, height) {
+                Ok(bitmap) => self.shadow_bitmap = Some(bitmap),
+                Err(_) => {
+                    self.shadow_bitmap = None;
+                    return false;
+                }
+            }
+        }
+        let mask_stride = self.width as usize;
+        let mask_pixels = self.mask.pixels();
+        let sample = |x: i32, y: i32| -> u8 {
+            let sx = x - shift[0];
+            let sy = y - shift[1];
+            if sx < sample_rect[0]
+                || sy < sample_rect[1]
+                || sx >= sample_rect[2]
+                || sy >= sample_rect[3]
+            {
+                return 0;
+            }
+            mask_pixels[sy as usize * mask_stride + sx as usize][0]
+        };
+        let Some(bitmap) = self.shadow_bitmap.as_mut() else {
+            return false;
+        };
+        let stride = bitmap.width as usize;
+        let pixels = bitmap.pixels_mut();
+        let (uw, uh) = (width as usize, height as usize);
+        for row in 0..uh {
+            let cy = ry + row as i32;
+            let start = row * stride;
+            pixels[start..start + uw].fill([0; 4]);
+            for col in 0..uw {
+                let cx = rx + col as i32;
+                let mut acc: u32 = 0;
+                for &(dx, dy, tap_alpha) in &key.taps {
+                    let fill = sample(cx - dx, cy - dy);
+                    if fill == 0 {
+                        continue;
+                    }
+                    // 与 `blend` 相同：源叠在目标上 = a + acc*(255-a)/255。
+                    let alpha = u32::from(premultiply(fill, tap_alpha));
+                    acc = alpha + u32::from(premultiply(acc.min(255) as u8, (255 - alpha) as u8));
+                }
+                if acc > 0 {
+                    let alpha = acc.min(255) as u8;
+                    pixels[start + col] = [
+                        premultiply(key.shadow[0], alpha),
+                        premultiply(key.shadow[1], alpha),
+                        premultiply(key.shadow[2], alpha),
+                        alpha,
+                    ];
+                }
+            }
+        }
+        true
+    }
+
+    /// 把烘焙好的阴影位图按 AlphaBlend 叠到画布（预乘源叠在预乘目标上）。
+    fn blit_shadow(&mut self, region: [i32; 4]) {
+        let Some(bitmap) = self.shadow_bitmap.as_ref() else {
+            return;
+        };
+        let width = region[2] - region[0];
+        let height = region[3] - region[1];
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            // 画布此前由 CPU 直接写入 DIB 内存，先冲刷 GDI 批处理再混合。
+            GdiFlush();
+            AlphaBlend(
+                self.canvas.dc,
+                region[0],
+                region[1],
+                width,
+                height,
+                bitmap.dc,
+                0,
+                0,
+                width,
+                height,
+                blend,
+            );
+            GdiFlush();
         }
     }
 
@@ -1334,6 +1756,28 @@ fn width_key(
     mix(u64::from(spacing as u32));
     mix(u64::from(latin_split));
     mix(u64::from(italic));
+    hash
+}
+
+/// 排版缓存的键：在 `width_key`（文本 + 字号/字重/字间距/中英分排/斜体）之上
+/// 再混入调用类别与附加参数（可用宽度、对齐标志），保证三类结果互不撞键。
+/// 注意 `width_key` 不含字体族——字体族切换走 `clear_fonts` 整体清空缓存。
+#[allow(clippy::too_many_arguments)]
+fn layout_key(
+    units: impl Iterator<Item = u16>,
+    len: usize,
+    size: i32,
+    bold: bool,
+    spacing: i32,
+    latin_split: bool,
+    italic: bool,
+    extra: [u64; 3],
+) -> u64 {
+    let mut hash = width_key(units, len, size, bold, spacing, latin_split, italic);
+    for value in extra {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     hash
 }
 

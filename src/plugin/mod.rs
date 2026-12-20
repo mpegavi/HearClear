@@ -1,6 +1,7 @@
 mod alpha;
 mod audio;
 mod font_render;
+mod frame_timing;
 mod lyrics_view;
 mod overlay;
 pub use font_render::initialize_hud_fonts;
