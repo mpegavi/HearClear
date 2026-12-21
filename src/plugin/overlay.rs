@@ -2935,6 +2935,7 @@ impl DialogueRows {
                     false,
                     [prefix_width, prefix_height],
                     0,
+                    0,
                 )
             });
             let height = first.as_ref().map_or_else(
@@ -2997,7 +2998,7 @@ impl DialogueRows {
         let body_end = (top + self.body_height).min(bottom);
         let body = style.paint.body;
         if let Some(first) = &self.first {
-            let [prefix, line, rest] = first.left_bounds([edge, top, right, body_end]);
+            let [prefix, line, _trail, rest] = first.left_bounds([edge, top, right, body_end]);
             surface.text(
                 &self.label,
                 prefix,
@@ -3231,6 +3232,7 @@ impl BroadcastRow {
                         false,
                         [label_width, lead_height],
                         0,
+                        0,
                     )
                 });
         let label_height = if first.is_none() {
@@ -3397,7 +3399,7 @@ impl BroadcastRow {
             [left, bounds[1] + dy, right, bounds[3] + dy]
         };
         if let Some(first) = &self.first {
-            let [label, line, rest] = first.left_bounds([edge, top, right, split]);
+            let [label, line, _trail, rest] = first.left_bounds([edge, top, right, split]);
             surface.text(
                 &self.label,
                 shift(label, 0, frame.label_dy),

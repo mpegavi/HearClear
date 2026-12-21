@@ -14,6 +14,7 @@ mod downmix;
 mod fingerprint;
 mod latest_queue;
 mod library;
+pub mod lyric_layout;
 pub mod lyric_text;
 mod media_balance;
 mod media_hint;
@@ -35,6 +36,9 @@ mod sqlite;
 mod stream_extract;
 mod stream_index;
 mod stream_session;
+// 描边环口径：Windows 端由插件的渲染路径使用；非 Windows 构建下只有单元测试用到。
+#[cfg_attr(not(windows), allow(dead_code))]
+mod text_ring;
 pub mod trace;
 mod track_postings;
 pub mod ui_motion;

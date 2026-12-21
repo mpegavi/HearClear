@@ -124,6 +124,13 @@ impl Layout {
     }
 }
 
+/// 一行的边界：文本里这一行从 `start` 到 `end`（UTF-16 下标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LineSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
 struct Target {
     dc: ID2D1DCRenderTarget,
     white: ID2D1SolidColorBrush,
@@ -351,6 +358,51 @@ impl Engine {
         metrics(&layout).map(|metrics| metrics.height.ceil() as i32)
     }
 
+    /// 文本在给定宽度下的真实行数与平均行高。
+    ///
+    /// 与 `Engine::mask` 返回的行高口径一致（总高除以行数后四舍五入），
+    /// GDI 与 GPU 两条渲染路径都拿这一份数字来分带，避免两边行高口径不一致。
+    pub(super) fn line_metrics(
+        &self,
+        text: &[u16],
+        width: i32,
+        style: Style<'_>,
+        flags: u32,
+    ) -> Option<(i32, i32)> {
+        let layout = self.layout(text, [width.max(1), 16_384], style, flags & !MIDDLE, false)?;
+        rows_of(&layout)
+    }
+
+    /// 文本在给定宽度下每一行的边界（行尾处的 UTF-16 下标）。
+    ///
+    /// 用来按可见行数截断文本：切在行边界上，不会把半个字切掉。
+    /// `GetLineMetrics` 需要 Windows 10 1703 以上，取不到时返回 `None`，
+    /// 由调用方退回到按字符宽度贪心分行。
+    pub(super) fn line_spans(
+        &self,
+        text: &[u16],
+        width: i32,
+        style: Style<'_>,
+        flags: u32,
+    ) -> Option<Vec<LineSpan>> {
+        let layout = self.layout(text, [width.max(1), 16_384], style, flags & !MIDDLE, false)?;
+        let metrics = metrics(&layout)?;
+        let count = metrics.lineCount.max(1) as usize;
+        let mut buffer = vec![DWRITE_LINE_METRICS::default(); count];
+        let mut actual = 0u32;
+        unsafe { layout.GetLineMetrics(Some(&mut buffer), &mut actual) }.ok()?;
+        let mut spans = Vec::with_capacity(count);
+        let mut start = 0usize;
+        for line in buffer.iter().take(actual as usize) {
+            let end = (start + line.length as usize).min(text.len());
+            spans.push(LineSpan { start, end });
+            start = end.saturating_add(line.newlineLength as usize);
+        }
+        // 行边界必须能覆盖整段文本，否则说明这一版 DirectWrite 的口径和预期
+        // 不一样，交给调用方走兜底路径。
+        (start >= text.len() && !spans.is_empty()).then_some(spans)
+    }
+
     pub(super) fn width(&self, text: &[u16], style: Style<'_>) -> Option<i32> {
         let layout = self.layout(text, [32_768, 16_384], style, SINGLE, false)?;
         metrics(&layout).map(|metrics| metrics.widthIncludingTrailingWhitespace.ceil() as i32)
@@ -381,7 +433,7 @@ impl Engine {
         text: &[u16],
         style: Style<'_>,
         flags: u32,
-    ) -> Option<i32> {
+    ) -> Option<(i32, i32)> {
         let layout = self.layout(
             text,
             [bounds[2] - bounds[0], bounds[3] - bounds[1]],
@@ -389,7 +441,6 @@ impl Engine {
             flags,
             true,
         )?;
-        let metrics = metrics(&layout)?;
         let mut paint = self.target.borrow_mut();
         if paint.is_none() {
             *paint = self.make_target();
@@ -423,11 +474,7 @@ impl Engine {
             *paint = None;
             return None;
         }
-        Some(
-            (metrics.height / metrics.lineCount.max(1) as f32)
-                .round()
-                .max(1.0) as i32,
-        )
+        rows_of(&layout)
     }
 
     fn make_target(&self) -> Option<Target> {
@@ -471,14 +518,22 @@ fn metrics(layout: &IDWriteTextLayout) -> Option<DWRITE_TEXT_METRICS> {
     Some(metrics)
 }
 
-/// 与 `Engine::mask` 返回的行高口径一致：总高除以行数后四舍五入，至少 1。
-pub(super) fn layout_line_height(layout: &IDWriteTextLayout) -> Option<i32> {
+/// 排版结果的行数与平均行高。
+///
+/// 行高口径：总高除以行数后四舍五入，至少 1。GDI 与 GPU 两条渲染路径都用这一份
+/// 数字分带，保证逐字进度的切分位置一致。
+fn rows_of(layout: &IDWriteTextLayout) -> Option<(i32, i32)> {
     let metrics = metrics(layout)?;
-    Some(
-        (metrics.height / metrics.lineCount.max(1) as f32)
-            .round()
-            .max(1.0) as i32,
-    )
+    let count = metrics.lineCount.max(1);
+    let height = (metrics.height / count as f32).round().max(1.0) as i32;
+    Some((height, count as i32))
+}
+
+/// 排版结果的行数与平均行高（GPU 路径分带用）。
+///
+/// 行高口径与 `Engine::mask` 返回的一致：总高除以行数后四舍五入，至少 1。
+pub(super) fn layout_rows(layout: &IDWriteTextLayout) -> Option<(i32, i32)> {
+    rows_of(layout)
 }
 
 fn private_fonts(write: &IDWriteFactory, directory: &Path) -> Option<IDWriteFontCollection> {

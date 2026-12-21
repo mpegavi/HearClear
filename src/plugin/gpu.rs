@@ -972,12 +972,8 @@ impl GpuSurface {
         let Some(engine) = engine.as_ref() else {
             return;
         };
-        let outline = if request.plain {
-            0.0
-        } else {
-            (request.size as f32 * 0.052).clamp(0.8, 2.6)
-        };
-        let radius = outline.ceil() as i32;
+        let weights = crate::text_ring::ring_weights(request.size);
+        let radius = if request.plain { 0 } else { weights.radius };
         let view = [0, 0, request.view[0], request.view[1]];
         let clip = intersect(
             request.clip.unwrap_or(view),
@@ -1015,11 +1011,12 @@ impl GpuSurface {
             x: bounds[0] as f32,
             y: bounds[1] as f32,
         };
-        let line_height = match font_render::layout_line_height(&layout) {
-            Some(rendered) if request.flags & SINGLE == 0 => rendered,
-            _ => bounds[3] - bounds[1],
+        // 行数用排版给出的真实行数：文本被截断成几行，逐字进度就按几行摊算，
+        // 不再靠「可用高度 ÷ 行高」反推。GDI 侧用的是同一份口径。
+        let (line_height, lines) = match font_render::layout_rows(&layout) {
+            Some((height, count)) if request.flags & SINGLE == 0 => (height, count),
+            _ => (bounds[3] - bounds[1], 1),
         };
-        let lines = ((bounds[3] - bounds[1] + line_height - 1) / line_height).max(1);
         if request.plain {
             if request.progress.is_none() {
                 self.draw_plain_clipped(
@@ -1044,9 +1041,9 @@ impl GpuSurface {
             );
             return;
         }
-        let near = ((outline - 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let edge = ((outline + 0.5 - radius as f32).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let close = ((outline + 0.5 - 1.414).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let near = weights.near;
+        let edge = weights.edge;
+        let close = weights.close;
         // 没有逐字进度时整块一次画完，不按行分带（多行换行时平均行高可能切到字形）。
         let Some(progress) = request.progress else {
             self.draw_text_ring(
@@ -1070,8 +1067,7 @@ impl GpuSurface {
             if band_top >= band_bottom {
                 continue;
             }
-            let amount = (i32::from(progress) * lines - line * 100).clamp(0, 100);
-            let cut = bounds[0] + (bounds[2] - bounds[0]) * amount / 100;
+            let cut = crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line);
             let played = opacity;
             let unplayed = premultiply_u8(opacity, 174);
             let played_clip = [left, band_top, cut.min(right), band_bottom];
@@ -1127,14 +1123,11 @@ impl GpuSurface {
                 continue;
             }
             let (cut, played, unplayed) = match progress {
-                Some(progress) => {
-                    let amount = (i32::from(progress) * lines - line * 100).clamp(0, 100);
-                    (
-                        bounds[0] + (bounds[2] - bounds[0]) * amount / 100,
-                        opacity,
-                        premultiply_u8(opacity, 174),
-                    )
-                }
+                Some(progress) => (
+                    crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line),
+                    opacity,
+                    premultiply_u8(opacity, 174),
+                ),
                 None => (dirty[2], opacity, opacity),
             };
             let played_clip = [dirty[0], band_top, cut.min(dirty[2]), band_bottom];
@@ -1175,6 +1168,15 @@ impl GpuSurface {
     }
 
     /// 经典描边文字：整层最大混合（主字形 + 环采样），再用图层透明度一次合成。
+    ///
+    /// 最大混合在这里不是「把字加粗」：GDI 侧逐像素算的是
+    /// `ring = max(字形覆盖率, 各方向邻域采样 × 权重)`，而 D2D 的 MAX 图层
+    /// 在 alpha 通道上得到的正是同一个 `max`——主字形是一层（权重 1），各方向
+    /// 的暗色偏移副本是另一层（权重 near / edge / close），逐通道取最大值后
+    /// alpha 就是 `ring`。颜色通道上 GPU 取的是
+    /// `max(正文色 × 覆盖率, 9/255 × 邻域采样)`，只可能比 GDI 的
+    /// `正文色 × 覆盖率 + (ring - 覆盖率) × 9/255` 更暗，不会更亮。
+    /// 两套口径的等价关系由 `crate::text_ring` 的单元测试逐值比对。
     #[allow(clippy::too_many_arguments)]
     fn draw_text_ring(
         &mut self,

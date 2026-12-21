@@ -2,6 +2,7 @@ use super::alpha::{InlineLine, Surface, CENTER, LEFT, MIDDLE, SINGLE, WRAP};
 use crate::{
     caption_timing::reading_time,
     hud_layout::{HudPanel, Module},
+    lyric_layout,
     radio::{Cue, Lyrics},
     ui_motion, Display, LyricsMode,
 };
@@ -447,7 +448,10 @@ fn lyric_text(cue: &Cue, mode: Display) -> (String, String) {
 
 #[derive(Default)]
 struct LyricRow {
+    /// 首行文字（音符行）或整块文字（普通行）。
     main: Vec<u16>,
+    /// 后续行文字：只有音符行才有，普通行整块放在 `main` 里。
+    rest: Vec<u16>,
     detail: Vec<u16>,
     size: i32,
     detail_size: i32,
@@ -469,37 +473,62 @@ impl LyricRow {
         note_size: i32,
     ) -> Self {
         let (primary, original) = lyric_text(cue, mode);
-        let main = encode(&primary);
+        let source = encode(&primary);
         let detail = if strong {
             encode(&original)
         } else {
             Vec::new()
         };
         let detail_size = (size * 7 / 10).max(9);
-        let note = if note_size > 0 && !main.is_empty() {
+        // 主文本能占的高度：先给下方的原文/译文留位置，再压一道 4 行的上限。
+        let max_main = (available.max(size) - if detail.is_empty() { 0 } else { detail_size })
+            .max(size.min(available.max(1)));
+        let budget = max_main.min((size * 4).max(note_size));
+
+        let note = if note_size > 0 && !source.is_empty() {
             let width_note = surface.music_note_width(note_size);
             Some(InlineLine::measure(
                 surface,
-                &main,
+                &source,
                 width,
                 size,
                 strong,
                 [width_note, note_size],
                 (size / 12).max(1),
+                // 行尾再放一个同样大小的音符：♪ 文本 ♪
+                width_note,
             ))
         } else {
             None
         };
-        let max_main = (available.max(size) - if detail.is_empty() { 0 } else { detail_size })
-            .max(size.min(available.max(1)));
-        let main_height = note
-            .as_ref()
-            .map_or_else(
-                || surface.measure(&main, width, size, strong, CENTER | WRAP),
-                InlineLine::height,
-            )
-            .min(max_main)
-            .min((size * 4).max(note_size));
+
+        // 可见行数：排版给出真实行数 N，按可用高度算能放下几行 M，文本截断到 M 行。
+        // 截断切在行边界上，不会把半个字切掉；面板变高变矮时只有 M 会变。
+        let (main, rest, main_height) = match &note {
+            Some(line) => {
+                // 音符行：首行独占一行，剩余高度再放若干行后续文字。
+                let first = source[..line.first_end].to_vec();
+                let first_height = line.first_height();
+                let tail = &source[line.rest_start..];
+                let rows = surface.text_rows(tail, width, size, strong, CENTER | WRAP);
+                let fit =
+                    lyric_layout::rows_that_fit(rows.count, rows.row_height, budget - first_height);
+                let rest = lyric_layout::truncate_rows(tail, &rows.ends, fit);
+                let rest_height = if rest.is_empty() {
+                    0
+                } else {
+                    surface.measure(&rest, width, size, strong, CENTER | WRAP)
+                };
+                (first, rest, first_height + rest_height)
+            }
+            None => {
+                let rows = surface.text_rows(&source, width, size, strong, CENTER | WRAP);
+                let fit = lyric_layout::visible_rows(rows.count, rows.row_height, budget);
+                let main = lyric_layout::truncate_rows(&source, &rows.ends, fit);
+                let main_height = surface.measure(&main, width, size, strong, CENTER | WRAP);
+                (main, Vec::new(), main_height)
+            }
+        };
         let detail_height = surface
             .with_original(|surface| {
                 surface.measure(&detail, width, detail_size, false, CENTER | WRAP)
@@ -508,6 +537,7 @@ impl LyricRow {
             .min(detail_size * 3);
         Self {
             main,
+            rest,
             detail,
             size,
             detail_size,
@@ -528,7 +558,7 @@ impl LyricRow {
         active: bool,
         progress: Option<u8>,
     ) {
-        if self.main.is_empty() || top < area[1] || top >= area[3] {
+        if (self.main.is_empty() && self.rest.is_empty()) || top < area[1] || top >= area[3] {
             return;
         }
         let [left, _, right, bottom] = area;
@@ -539,18 +569,17 @@ impl LyricRow {
             if active { 255 } else { 170 },
         );
         if let Some(note) = &self.note {
-            let [prefix, line, rest] = note.bounds([left, top, right, split]);
+            let [prefix, line, trail, rest] = note.bounds([left, top, right, split]);
+            // 进度按**可见**字符数拆成首段/次段：首段唱到哪儿，次段接着唱。
+            // 面板只放得下一行时次段为空，整体进度全部落在首段，这一行从头扫到尾。
             let (first_progress, rest_progress) = progress.map_or((None, None), |percent| {
-                let first = note.first_end.max(1);
-                let later = self.main.len().saturating_sub(note.rest_start);
-                let covered = usize::from(percent) * (first + later);
-                let a = (covered / first).min(100) as u8;
-                let b = (covered.saturating_sub(first * 100) / later.max(1)).min(100) as u8;
-                (Some(a), Some(b))
+                let (head, tail) =
+                    lyric_layout::split_progress(percent, self.main.len(), self.rest.len());
+                (Some(head), Some(tail))
             });
             surface.music_note(prefix, self.note_size, style.paint.prefix.bgra(ACTIVE, 255));
             surface.lyric_text(
-                &self.main[..note.first_end],
+                &self.main,
                 line,
                 self.size,
                 self.strong,
@@ -558,15 +587,19 @@ impl LyricRow {
                 color,
                 first_progress,
             );
-            surface.lyric_text(
-                &self.main[note.rest_start..],
-                rest,
-                self.size,
-                self.strong,
-                CENTER | WRAP,
-                color,
-                rest_progress,
-            );
+            // 尾音符：紧贴首行文字末尾，不参与逐字变暗。
+            surface.music_note(trail, self.note_size, style.paint.prefix.bgra(ACTIVE, 255));
+            if !self.rest.is_empty() {
+                surface.lyric_text(
+                    &self.rest,
+                    rest,
+                    self.size,
+                    self.strong,
+                    CENTER | WRAP,
+                    color,
+                    rest_progress,
+                );
+            }
         } else {
             surface.lyric_text(
                 &self.main,

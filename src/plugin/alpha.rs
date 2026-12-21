@@ -17,6 +17,16 @@ pub const WRAP: u32 = DT_WORDBREAK;
 pub const MIDDLE: u32 = DT_VCENTER;
 const TEXT_FLAGS: u32 = DT_NOPREFIX | DT_END_ELLIPSIS;
 
+/// 文本在给定宽度下的分行结果：真实行数、平均行高、每行行尾处的 UTF-16 下标。
+pub struct TextRows {
+    /// 真实行数（至少 1）。
+    pub count: i32,
+    /// 平均行高（像素，至少 1）。
+    pub row_height: i32,
+    /// 每行行尾处的 UTF-16 下标，长度与行数一致。
+    pub ends: Vec<usize>,
+}
+
 struct Bitmap {
     dc: HDC,
     handle: HBITMAP,
@@ -1021,6 +1031,80 @@ impl Surface {
         (fit.max(0) as usize).min(text.len())
     }
 
+    /// 文本在给定宽度下的分行结果。
+    ///
+    /// 行数决定逐字进度按几行摊算，行边界决定按可见行数截断文本的位置——
+    /// GDI 与 GPU 两条渲染路径共用这一份结果，两边的表现才不会不一致。
+    pub fn text_rows(
+        &mut self,
+        text: &[u16],
+        width: i32,
+        size: i32,
+        bold: bool,
+        flags: u32,
+    ) -> TextRows {
+        if text.is_empty() || width < 1 {
+            return TextRows {
+                count: 1,
+                row_height: size.max(1),
+                ends: Vec::new(),
+            };
+        }
+        let engine = self.text_engine.clone();
+        let spans = engine.as_ref().and_then(|engine| {
+            let style = self.style(size, bold, FontFace::Subtitle);
+            engine.line_spans(text, width, style, flags)
+        });
+        let ends = match spans {
+            Some(spans) => spans.into_iter().map(|span| span.end).collect(),
+            None => self.greedy_line_ends(text, width, size, bold),
+        };
+        let metrics = engine.as_ref().and_then(|engine| {
+            let style = self.style(size, bold, FontFace::Subtitle);
+            engine.line_metrics(text, width, style, flags)
+        });
+        let (row_height, count) = metrics.unwrap_or((size.max(1), 1));
+        TextRows {
+            count: count.max(ends.len() as i32).max(1),
+            row_height: row_height.max(1),
+            ends,
+        }
+    }
+
+    /// 兜底的分行：DirectWrite 拿不到行边界时，按字符宽度贪心折行。
+    ///
+    /// 只在没有 DirectWrite（或系统版本太老）时才会走到这里；正常情况下
+    /// 走的是排版给出的真实行边界。
+    fn greedy_line_ends(&mut self, text: &[u16], width: i32, size: i32, bold: bool) -> Vec<usize> {
+        let mut ends = Vec::new();
+        let mut start = 0usize;
+        while start < text.len() {
+            if let Some(offset) = text[start..]
+                .iter()
+                .position(|&unit| unit == 10 || unit == 13)
+            {
+                let end = start + offset;
+                ends.push(end);
+                let mut next = end + 1;
+                if text.get(end) == Some(&10) && text.get(next) == Some(&13) {
+                    next += 1;
+                }
+                start = next;
+                continue;
+            }
+            let fit = self.fitted_units(&text[start..], width, size, bold);
+            let end = (start + fit).min(text.len());
+            if end >= text.len() {
+                ends.push(text.len());
+                break;
+            }
+            let end = if end > start { end } else { start + 1 };
+            ends.push(end);
+            start = end;
+        }
+        ends
+    }
+
     pub fn text(
         &mut self,
         text: &[u16],
@@ -1173,12 +1257,8 @@ impl Surface {
         if opacity == 0 || text.is_empty() || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return;
         }
-        let outline = if plain {
-            0.0
-        } else {
-            (size as f32 * 0.052).clamp(0.8, 2.6)
-        };
-        let radius = outline.ceil() as i32;
+        let weights = crate::text_ring::ring_weights(size);
+        let radius = if plain { 0 } else { weights.radius };
         let left = (bounds[0] - radius).max(0);
         let [clip_top, clip_bottom] = self.text_clip.unwrap_or([0, self.height]);
         let rect_clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
@@ -1194,16 +1274,18 @@ impl Surface {
         }
         let raw_dirty = [left, top, right, bottom];
         let cacheable = plain && progress.is_none();
-        let (sample_rect, shift, rendered_line_height) =
+        let (sample_rect, shift, rendered) =
             self.prepare_mask(raw_dirty, bounds, text, size, bold, face, flags, cacheable);
-        let line_height = match rendered_line_height {
-            Some(rendered) if flags & SINGLE == 0 => rendered,
-            _ => bounds[3] - bounds[1],
+        // 行数用排版给出的真实行数：文本被截断成几行，逐字进度就按几行摊算，
+        // 不再靠「可用高度 ÷ 行高」反推（反推会把半行也算进去，切点就会落在
+        // 别的行上）。
+        let (line_height, lines) = match rendered {
+            Some((height, count)) if flags & SINGLE == 0 => (height, count),
+            _ => (bounds[3] - bounds[1], 1),
         };
-        let lines = ((bounds[3] - bounds[1] + line_height - 1) / line_height).max(1);
-        let close = ((outline + 0.5 - 1.414).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let edge = ((outline + 0.5 - radius as f32).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let near = ((outline - 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let near = weights.near;
+        let edge = weights.edge;
+        let close = weights.close;
         let source = self.mask.pixels();
         let pixels = self.canvas.pixels_mut();
         let canvas_width = self.width as usize;
@@ -1225,8 +1307,7 @@ impl Surface {
             for y in top..bottom {
                 let cut = progress.map_or(right, |progress| {
                     let line = ((y - bounds[1]) / line_height).clamp(0, lines - 1);
-                    let amount = (i32::from(progress) * lines - line * 100).clamp(0, 100);
-                    bounds[0] + (bounds[2] - bounds[0]) * amount / 100
+                    crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line)
                 });
                 for x in left..right {
                     let fill = sample(x, y);
@@ -1256,8 +1337,7 @@ impl Surface {
         for y in top..bottom {
             let cut = progress.map_or(right, |progress| {
                 let line = ((y - bounds[1]) / line_height).clamp(0, lines - 1);
-                let amount = (i32::from(progress) * lines - line * 100).clamp(0, 100);
-                bounds[0] + (bounds[2] - bounds[0]) * amount / 100
+                crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line)
             });
             for x in left..right {
                 let fill = sample(x, y);
@@ -1284,8 +1364,8 @@ impl Surface {
                 if ring == 0 {
                     continue;
                 }
-                let shade = (u16::from(ring - fill) * 9 / 255) as u8;
-                let ink = [b, g, r].map(|c| premultiply(c, fill) + shade);
+                let [ink_b, ink_g, ink_r, alpha] =
+                    crate::text_ring::gdi_composite(fill, ring, [b, g, r]);
                 let off = y as usize * canvas_width + x as usize;
                 let opacity = if x < cut {
                     opacity
@@ -1295,10 +1375,10 @@ impl Surface {
                 blend(
                     &mut pixels[off],
                     [
-                        premultiply(ink[0], opacity),
-                        premultiply(ink[1], opacity),
-                        premultiply(ink[2], opacity),
-                        premultiply(ring, opacity),
+                        premultiply(ink_b, opacity),
+                        premultiply(ink_g, opacity),
+                        premultiply(ink_r, opacity),
+                        premultiply(alpha, opacity),
                     ],
                 );
             }
@@ -1306,7 +1386,7 @@ impl Surface {
     }
 
     /// 准备字形遮罩：命中 `last_mask` 时按整数偏移复用，否则调用 DirectWrite /
-    /// GDI 栅格化并刷新缓存。返回（可采样区域，相对锚点的平移，新栅格化的行高）。
+    /// GDI 栅格化并刷新缓存。返回（可采样区域，相对锚点的平移，新栅格化的行数与行高）。
     #[allow(clippy::too_many_arguments)]
     fn prepare_mask(
         &mut self,
@@ -1318,7 +1398,7 @@ impl Surface {
         face: FontFace,
         flags: u32,
         cacheable: bool,
-    ) -> ([i32; 4], [i32; 2], Option<i32>) {
+    ) -> ([i32; 4], [i32; 2], Option<(i32, i32)>) {
         // 同一条文字（例如 16 层阴影的各个偏移）只有位置不同：字形遮罩可以直接
         // 复用，按整数偏移读取覆盖度，省掉重复的 DirectWrite 排版与栅格化。
         let reused = if cacheable {
@@ -1612,7 +1692,7 @@ impl Surface {
         text: &[u16],
         font: HFONT,
         flags: u32,
-    ) -> i32 {
+    ) -> (i32, i32) {
         let mut target = rect(bounds);
         let mut metrics: TEXTMETRICW = unsafe { std::mem::zeroed() };
         unsafe {
@@ -1630,7 +1710,9 @@ impl Surface {
                 SelectObject(dc, previous);
             }
         }
-        metrics.tmHeight.max(1)
+        let height = metrics.tmHeight.max(1);
+        let lines = ((bounds[3] - bounds[1] + height - 1) / height).max(1);
+        (height, lines)
     }
 
     pub fn blit(&self, target: HDC, x: i32, y: i32) {
@@ -1781,6 +1863,8 @@ pub struct InlineLine {
     pub rest_start: usize,
     lead_width: i32,
     text_width: i32,
+    /// 行尾槽位（尾音符）的宽度，0 表示没有。
+    trail_width: i32,
     gap: i32,
     first_height: i32,
     height: i32,
@@ -1795,12 +1879,24 @@ impl InlineLine {
         bold: bool,
         [lead_width, lead_height]: [i32; 2],
         gap: i32,
+        trail_width: i32,
     ) -> Self {
         let newline = text
             .iter()
             .position(|&unit| unit == 10 || unit == 13)
             .unwrap_or(text.len());
-        let fit = surface.fitted_units(&text[..newline], width - lead_width - gap, font, bold);
+        // 行尾槽位也要从首行的可用宽度里扣掉，否则首行会被尾音符挤出边界。
+        let trail = if trail_width > 0 {
+            gap + trail_width
+        } else {
+            0
+        };
+        let fit = surface.fitted_units(
+            &text[..newline],
+            width - lead_width - gap - trail,
+            font,
+            bold,
+        );
         let mut end = fit;
         if end > 0
             && text
@@ -1840,6 +1936,7 @@ impl InlineLine {
             rest_start,
             lead_width,
             text_width,
+            trail_width: trail_width.max(0),
             gap,
             first_height,
             height,
@@ -1850,36 +1947,30 @@ impl InlineLine {
         self.height
     }
 
-    pub fn bounds(&self, [left, top, right, bottom]: [i32; 4]) -> [[i32; 4]; 3] {
-        self.aligned_bounds([left, top, right, bottom], true)
+    /// 首行的高度（音符行里首行独占一行）。
+    pub fn first_height(&self) -> i32 {
+        self.first_height
     }
 
-    pub fn left_bounds(&self, bounds: [i32; 4]) -> [[i32; 4]; 3] {
+    /// 四块矩形：前置槽位、首行文字、行尾槽位、后续行。
+    pub fn bounds(&self, bounds: [i32; 4]) -> [[i32; 4]; 4] {
+        self.aligned_bounds(bounds, true)
+    }
+
+    pub fn left_bounds(&self, bounds: [i32; 4]) -> [[i32; 4]; 4] {
         self.aligned_bounds(bounds, false)
     }
 
-    fn aligned_bounds(
-        &self,
-        [left, top, right, bottom]: [i32; 4],
-        centered: bool,
-    ) -> [[i32; 4]; 3] {
-        let width = self.lead_width + self.gap + self.text_width;
-        let start = if centered {
-            left + ((right - left - width) / 2).max(0)
-        } else {
-            left
-        };
-        let split = (top + self.first_height).min(bottom);
-        [
-            [start, top, (start + self.lead_width).min(right), split],
-            [
-                (start + self.lead_width + self.gap).min(right),
-                top,
-                (start + width).min(right),
-                split,
-            ],
-            [left, split, right, bottom],
-        ]
+    fn aligned_bounds(&self, bounds: [i32; 4], centered: bool) -> [[i32; 4]; 4] {
+        crate::lyric_layout::inline_rects(
+            bounds,
+            self.lead_width,
+            self.text_width,
+            self.trail_width,
+            self.gap,
+            self.first_height,
+            centered,
+        )
     }
 }
 
