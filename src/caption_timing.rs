@@ -12,21 +12,24 @@ pub fn reading_time(cue: &Cue) -> Duration {
     Duration::from_secs_f64((1.15 + units / 6.0).clamp(2.4, 7.0))
 }
 
+/// 历史旧句在内存里最多保留的句数（最近的在前）。
+pub const MAX_HISTORY: usize = 8;
+
 #[derive(Default)]
 pub struct StableCaption {
     shown: Option<Caption>,
     waiting: Option<(Caption, f64)>,
-    companion: Option<(Caption, f64)>,
+    /// 聊天式历史：被新句替换下来的旧句，最近的在前（`[0]` 紧挨当前句上方），
+    /// 最多保留 `MAX_HISTORY` 句；当前句到期时整段清空。
+    history: Vec<Caption>,
     replace_after: f64,
     hide_after: f64,
 }
 
 impl StableCaption {
-    pub fn companion(&self, now: f64) -> Option<Caption> {
-        self.companion
-            .as_ref()
-            .filter(|(caption, until)| now < *until && self.shown.as_ref() != Some(caption))
-            .map(|(caption, _)| caption.clone())
+    /// 当前句之前的历史旧句，最近的在前，供显示层按字幕带高度决定画几行。
+    pub fn history(&self) -> Vec<Caption> {
+        self.history.clone()
     }
 
     pub fn present(
@@ -40,15 +43,6 @@ impl StableCaption {
                 self.waiting = None;
                 self.hide_after = self.hide_after.max(now + 0.45);
             } else {
-                if channel != Channel::Police {
-                    if let Some((pending, _)) = self
-                        .waiting
-                        .as_ref()
-                        .filter(|(pending, _)| *pending != next)
-                    {
-                        self.companion = Some((pending.clone(), now + 1.8));
-                    }
-                }
                 self.waiting = Some((next, now));
             }
         }
@@ -89,14 +83,13 @@ impl StableCaption {
                     (read * 0.45).clamp(0.85, 1.45)
                 };
                 self.replace_after = now + minimum;
-                if channel != Channel::Police
-                    && self.companion(now).is_none()
-                    && now < self.hide_after
-                {
-                    self.companion = self
-                        .shown
-                        .take()
-                        .map(|old| (old, self.hide_after.min(now + 1.8)));
+                // 新句替换当前句时把旧句推进历史（最近的在前，最多 8 句）。
+                // 警频保持原来的单行语义，不进历史。
+                if channel != Channel::Police && now < self.hide_after {
+                    if let Some(previous) = self.shown.take() {
+                        self.history.insert(0, previous);
+                        self.history.truncate(MAX_HISTORY);
+                    }
                 }
                 self.hide_after = now + hold;
                 self.shown = Some(caption);
@@ -104,6 +97,7 @@ impl StableCaption {
         }
         if now >= self.hide_after {
             self.shown = None;
+            self.history.clear();
         }
         self.shown.clone()
     }
@@ -179,11 +173,68 @@ mod tests {
             present(&mut stage, Some("latest"), 0.7),
             Some(caption("first"))
         );
-        assert_eq!(stage.companion(0.7), Some(caption("second")));
+        // 还没替换当前句：历史为空（"second" 只是被更新的等待句顶掉）。
+        assert!(stage.history().is_empty());
         assert_eq!(present(&mut stage, None, 1.1), Some(caption("latest")));
+        // 旧 shown 进入历史，不再 1.8 秒过期，留到当前句到期。
+        assert_eq!(stage.history(), vec![caption("first")]);
         assert_eq!(present(&mut stage, None, 2.9), Some(caption("latest")));
-        assert_eq!(stage.companion(2.9), None);
+        assert_eq!(stage.history(), vec![caption("first")]);
         assert_eq!(present(&mut stage, None, 3.6), None);
+        assert!(stage.history().is_empty());
+    }
+
+    #[test]
+    fn history_keeps_the_eight_most_recent_previous_lines() {
+        let mut stage = StableCaption::default();
+        let present = |stage: &mut StableCaption, text: &str, time| {
+            stage.present(Some(caption(text)), time, Channel::Npc)
+        };
+        // 0.0 显示第一句，之后每 1.2s 替换一次（最小间隔 1.08s）。
+        assert_eq!(present(&mut stage, "line0", 0.0), Some(caption("line0")));
+        for index in 1..=10 {
+            let text = format!("line{index}");
+            let now = index as f64 * 1.2;
+            assert_eq!(present(&mut stage, &text, now), Some(caption(&text)));
+        }
+        // 当前句 line10，历史保留最近 8 句 line9..line2（最近的在前）。
+        let history = stage.history();
+        assert_eq!(history.len(), MAX_HISTORY);
+        assert_eq!(history[0], caption("line9"));
+        assert_eq!(history[7], caption("line2"));
+    }
+
+    #[test]
+    fn history_clears_when_the_current_line_expires() {
+        let mut stage = StableCaption::default();
+        assert_eq!(
+            stage.present(Some(caption("old")), 0.0, Channel::Npc),
+            Some(caption("old"))
+        );
+        assert_eq!(
+            stage.present(Some(caption("new")), 1.2, Channel::Npc),
+            Some(caption("new"))
+        );
+        assert_eq!(stage.history(), vec![caption("old")]);
+        // 当前句 hold 2.4s：1.2 + 2.4 = 3.6 到期，历史跟着清空。
+        assert_eq!(stage.present(None, 3.5, Channel::Npc), Some(caption("new")));
+        assert_eq!(stage.history(), vec![caption("old")]);
+        assert_eq!(stage.present(None, 3.7, Channel::Npc), None);
+        assert!(stage.history().is_empty());
+    }
+
+    #[test]
+    fn police_does_not_keep_history() {
+        let mut stage = StableCaption::default();
+        assert_eq!(
+            stage.present(Some(caption("one")), 0.0, Channel::Police),
+            Some(caption("one"))
+        );
+        assert_eq!(
+            stage.present(Some(caption("two")), 1.2, Channel::Police),
+            Some(caption("two"))
+        );
+        assert!(stage.history().is_empty());
     }
 
     #[test]

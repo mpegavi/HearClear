@@ -102,6 +102,79 @@ pub fn primary_lines_threshold(show_secondary: bool, line_ratio: f32) -> f32 {
     6.0 + secondary_extra + lines * 12.0 * line_ratio
 }
 
+/// 按**实际字号**算出的、字幕带放得下的主行数（至少 1 行）。
+///
+/// 上游 `primaryLines` 给的是「最多几行」，同时用 `fontPx` 把字号缩到刚好
+/// 放得下（`GSC:160-168`）：`fit = (band.height - 6 - (showSecondary ? 3 : 0))
+/// / ((primaryLines + (showSecondary ? .8 : 0)) * lineRatio)`。上游的字号跟着
+/// 带走，所以「上限几行」就等于「放得下几行」。
+///
+/// 我们的字号不一定跟着缩：`fit_text` 关闭时字号就是用户设定的值（默认关闭），
+/// 这时上游那条上限**不等于**带里放得下的行数——带里明明只够一行、却按两行
+/// 排版，文字会溢出字幕带（面板被内容撑高，字幕压到别的模块上）。
+/// 这里按实际字号再算一次：`floor((band.height - 6 - (showSecondary ? 3 : 0))
+/// / (fontPx * lineRatio))`。
+pub fn lines_that_fit(
+    band_height: i32,
+    font_size: i32,
+    show_secondary: bool,
+    line_ratio: f32,
+) -> i32 {
+    let line_ratio = line_ratio.max(0.01);
+    let vertical = band_height as f32 - 6.0 - if show_secondary { 3.0 } else { 0.0 };
+    let row = font_size.max(1) as f32 * line_ratio;
+    ((vertical / row).floor() as i32).max(1)
+}
+
+/// 主行数：上游的上限与「按实际字号放得下的行数」取小。
+///
+/// 上游 `maximumLineCount: primaryLines`（`GSC:238`）决定最多几行，
+/// 超出部分 `ElideRight` 截断。我们额外受实际字号约束：带里放不下几行
+/// 就只排几行，测量与绘制用同一个结果，不会一个按 1 行、另一个按 2 行画。
+pub fn max_primary_lines(
+    band_height: i32,
+    show_secondary: bool,
+    line_ratio: f32,
+    font_size: i32,
+) -> i32 {
+    primary_lines(band_height, show_secondary, line_ratio).min(lines_that_fit(
+        band_height,
+        font_size,
+        show_secondary,
+        line_ratio,
+    ))
+}
+
+/// 聊天式历史字幕的可见块数：从最下面开始（当前句在前、随后由近到远的旧句），
+/// 块高加上 `gap` 间距累加不超过可用高度才显示，放不下的最旧行不画。
+///
+/// `heights` 按「当前句、最近旧句、更早旧句…」排列；`available_height` 是字幕带
+/// 扣除上下留白后的内容高度（由调用方从 `band_height` 算出）；返回包含当前句在内的
+/// 可见块数。当前句（第一块）即使单独超过可用高度也保留，避免整条字幕消失。
+pub fn stacked_blocks_that_fit(heights: &[i32], gap: i32, available_height: i32) -> usize {
+    let gap = gap.max(0);
+    let mut used = 0i32;
+    let mut count = 0usize;
+    for &height in heights {
+        let height = height.max(0);
+        let cost = if count == 0 { height } else { gap + height };
+        if count > 0 && used.saturating_add(cost) > available_height {
+            break;
+        }
+        used = used.saturating_add(cost);
+        count += 1;
+    }
+    count
+}
+
+/// 历史旧句的整体不透明度（约 70–80%）：当前句保持原亮度，旧句略暗区分新旧。
+pub const HISTORY_OPACITY_PERCENT: u8 = 75;
+
+/// 历史旧句在 0..=255 下的整体 alpha（75% → 191）。
+pub fn history_alpha() -> u8 {
+    ((u16::from(HISTORY_OPACITY_PERCENT) * 255 + 50) / 100) as u8
+}
+
 /// 上游 `fontPx` 的 `fit` 部分（未提供自定义 placement 时）：
 /// `fit = (band.height - 6 - (showSecondary ? 3 : 0)) / ((primaryLines + (showSecondary ? 0.8 : 0)) * lineRatio)`，
 /// `fontPx = max(12, min(desired, fit))`。
@@ -410,5 +483,136 @@ mod tests {
         assert!(pixels
             .iter()
             .any(|&(dx, dy, _)| dx.abs() == 3 || dy.abs() == 3));
+    }
+
+    /// 按实际字号算字幕带放得下几行。
+    ///
+    /// 上游的 `primaryLines` 是上限，字号跟着缩时上限就是放得下的行数；我们
+    /// `fit_text` 关闭（默认）时字号就是用户设定值，上限不再等于放得下的行数。
+    #[test]
+    fn 按实际字号算放得下的行数() {
+        let ratio = 1.4;
+        // 双语、字号 27：行高 = 27 * 1.4 = 37.8。
+        // 高度 81：(81 - 6 - 3) / 37.8 = 1.90 → 1 行。
+        assert_eq!(lines_that_fit(81, 27, true, ratio), 1);
+        // 高度 82：(82 - 6 - 3) / 37.8 = 1.93 → 1 行；83：(83-9)/37.8 = 1.96 → 1 行。
+        assert_eq!(lines_that_fit(82, 27, true, ratio), 1);
+        // 高度 130：(130 - 9) / 37.8 = 3.2 → 3 行。
+        assert_eq!(lines_that_fit(130, 27, true, ratio), 3);
+        // 单语（不扣副行的 3px）：(60 - 6) / 37.8 = 1.43 → 1 行。
+        assert_eq!(lines_that_fit(60, 27, false, ratio), 1);
+        // 缩过字号（fit_text 开启）后同样的带能放更多行。
+        // 高度 130、字号 18：(130 - 9) / (18 * 1.4) = 4.80 → 4 行。
+        assert_eq!(lines_that_fit(130, 18, true, ratio), 4);
+        // 带里连一行都放不下时至少保留 1 行（由省略号收尾）。
+        assert_eq!(lines_that_fit(23, 27, true, ratio), 1);
+        assert_eq!(lines_that_fit(0, 27, true, ratio), 1);
+        // 1 行→2 行的边界：双语 27px 字号需要带高 ≥ 2*37.8 + 9 = 84.6。
+        // 84 → (84 - 9) / 37.8 = 1.98 → 1 行；85 → 2.01 → 2 行。
+        assert_eq!(lines_that_fit(84, 27, true, ratio), 1);
+        assert_eq!(lines_that_fit(85, 27, true, ratio), 2);
+    }
+
+    /// 行数 = 上游上限与「按实际字号放得下的行数」取小。
+    ///
+    /// 这是「单行被排成多行」的回归防线：字幕带只够一行、字号又不缩时，
+    /// 上游那条上限仍然是 2 行，按上限排版文字会溢出字幕带。
+    #[test]
+    fn 行数取上游上限与放得下行数的较小值() {
+        let ratio = 1.4;
+        // 上游上限：双语 56、双语带 81 → 上限 2 行；但 27px 字号只放得下 1 行。
+        assert_eq!(primary_lines(81, true, ratio), 2);
+        assert_eq!(max_primary_lines(81, true, ratio, 27), 1);
+        // 默认字幕带 135、27px 字号：放得下 3 行，上限 2 行 → 仍是 2 行。
+        assert_eq!(primary_lines(135, true, ratio), 2);
+        assert_eq!(max_primary_lines(135, true, ratio, 27), 2);
+        // 缩过字号后上限仍然生效（不会被放大成更多行）。
+        assert_eq!(max_primary_lines(135, true, ratio, 18), 2);
+        // 单语：带 60、字号 27 → 上限 2 行，实际只放得下 1 行。
+        assert_eq!(primary_lines(60, false, ratio), 2);
+        assert_eq!(max_primary_lines(60, false, ratio, 27), 1);
+        // 带很矮时上游上限本来就是 1 行，两边一致。
+        assert_eq!(max_primary_lines(39, false, ratio, 27), 1);
+    }
+
+    /// 宽度变化会改变折行数：同一段文本在宽字幕带里一行放得下，在窄带里折成
+    /// 3 行；按行数截断后只画允许的行，并在最后一行补省略号。
+    #[test]
+    fn 宽度变化导致折行数变化() {
+        // 20 个字符，每个 1px。
+        let units: Vec<u16> = std::iter::repeat_n(b'x' as u16, 20).collect();
+        let fits = |slice: &[u16], width: i32| slice.len() as i32 <= width;
+        // 宽 20：一行放得下，不截断。
+        let wide = clamp_to_lines(&units, &[20], 2, |_| 20, fits, &[ELLIPSIS]);
+        assert!(!wide.elided);
+        assert_eq!(wide.lines, 1);
+        assert_eq!(wide.units, units);
+        // 窄宽 8：折成 3 行（8/8/4），上限 2 行 → 截断并补省略号。
+        let narrow = clamp_to_lines(&units, &[8, 16, 20], 2, |_| 8, fits, &[ELLIPSIS]);
+        assert!(narrow.elided);
+        assert_eq!(narrow.lines, 2);
+        // 第二行 8px 里留 1 个位置给省略号：7 个 x + '…'，共 16 个单元。
+        assert_eq!(narrow.units.len(), 16);
+        assert_eq!(*narrow.units.last().unwrap(), ELLIPSIS);
+    }
+
+    /// 聊天式历史字幕：能显示几块由字幕带可用高度与块高 + 间距决定。
+    #[test]
+    fn 历史字幕按带高决定显示几块() {
+        // 单行块高 38、间距 9、可用高度 117（默认带 135 扣上下各 9）：
+        // 2 块 = 38+9+38 = 85 ≤ 117；3 块 = 132 > 117 → 只显示 2 块。
+        assert_eq!(stacked_blocks_that_fit(&[38, 38, 38], 9, 117), 2);
+        // 可用高度 132 才放得下 3 块。
+        assert_eq!(stacked_blocks_that_fit(&[38, 38, 38], 9, 132), 3);
+        // 单行带 50 扣留白后 32：只放得下当前句 1 块，历史一行不画。
+        assert_eq!(stacked_blocks_that_fit(&[38, 38], 9, 32), 1);
+        // 当前句带原文（70 高）：可用 117 放不下第二块（70+9+70 = 149）。
+        assert_eq!(stacked_blocks_that_fit(&[70, 70], 9, 117), 1);
+        // 可用高度 149 才能放下两块。
+        assert_eq!(stacked_blocks_that_fit(&[70, 70], 9, 149), 2);
+        // 当前句单独就超过可用高度也保留，后面的历史不再画。
+        assert_eq!(stacked_blocks_that_fit(&[200, 38], 9, 117), 1);
+        // 两行当前句（76 高）+ 单行历史（38）刚好 76+9+38 = 123 ≤ 140。
+        assert_eq!(stacked_blocks_that_fit(&[76, 38], 9, 140), 2);
+        // 没有块时返回 0。
+        assert_eq!(stacked_blocks_that_fit(&[], 9, 117), 0);
+    }
+
+    /// 历史旧句用更低的不透明度区分新旧（当前句保持 255）。
+    #[test]
+    fn 历史旧句比当前句更暗() {
+        let alpha = history_alpha();
+        assert_eq!(alpha, 191); // 75%
+        assert!(alpha < 255);
+        assert!(alpha >= 178); // 约 70%
+        assert!(alpha <= 204); // 约 80%
+    }
+
+    /// 放不下时不缩字号：按带高与实际字号定行数上限，折行超出就截断加省略号。
+    #[test]
+    fn 放不下时保持字号按带高限行并截断省略() {
+        let ratio = 1.4;
+        let font = 27;
+        // 双语单行带 81：上游上限 2 行，但 27px 字号只放得下 1 行。
+        assert_eq!(primary_lines(81, true, ratio), 2);
+        let max_lines = max_primary_lines(81, true, ratio, font);
+        assert_eq!(max_lines, 1);
+        // 20 个字符每字符 1px、宽 10px：折成 2 行，限制 1 行 → 截断并补 '…'。
+        let units: Vec<u16> = std::iter::repeat_n(b'x' as u16, 20).collect();
+        let fits = |slice: &[u16], width: i32| slice.len() as i32 <= width;
+        let clamped = clamp_to_lines(
+            &units,
+            &[10, 20],
+            max_lines as usize,
+            |_| 10,
+            fits,
+            &[ELLIPSIS],
+        );
+        assert!(clamped.elided);
+        assert_eq!(clamped.lines, 1);
+        assert_eq!(clamped.units.len(), 10);
+        assert_eq!(*clamped.units.last().unwrap(), ELLIPSIS);
+        // 带够高时同样 27px 可以排 2 行（不因放不下而缩字号）。
+        assert_eq!(max_primary_lines(135, true, ratio, font), 2);
     }
 }

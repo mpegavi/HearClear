@@ -472,11 +472,6 @@ impl HudPanel {
     }
 
     #[cfg(windows)]
-    pub(crate) fn content_height_limit(&self) -> i32 {
-        self.max_height
-    }
-
-    #[cfg(windows)]
     pub(crate) fn set_preview_height(&mut self, height: i32) {
         self.bounds[3] = height;
         self.max_height = height;

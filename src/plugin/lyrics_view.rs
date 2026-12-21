@@ -53,6 +53,11 @@ pub struct View {
     read_until: Option<Instant>,
     /// 本帧只有逐字进度变了（没有换行、没有滑入）：可以只重画当前行。
     partial: bool,
+    /// 上一帧的实际呈现模式（单行/多行）：由 `draw` 按真实面板高度判定，
+    /// `update` 用它决定还要不要跑换句滑动。
+    mode: Option<LyricsMode>,
+    /// 上一帧的多行布局是不是 compact（面板放不下邻居行、没有可滚的行）。
+    compact: bool,
 }
 
 impl View {
@@ -65,6 +70,16 @@ impl View {
     ) -> bool {
         // 默认整帧重画：只有「纯逐字进度变化」这一种情况才走局部重画。
         self.partial = false;
+        // 「是否单行」看上一帧判定出来的实际模式：单行、或多行布局已经 compact
+        // （面板放不下邻居行、没有可滚的行）时都不跑换句滑动——否则面板被拉矮
+        // 之后仍会看到整块歌词上下滑一格的残影。
+        let effective = self.mode.unwrap_or(mode);
+        let scrolling = effective == LyricsMode::Scroll && !self.compact;
+        if !scrolling {
+            // 单行/无行可滚：不留上一帧的滚动状态，换句时不会带出半帧位移。
+            self.slide = None;
+            self.pending = None;
+        }
         if mode == LyricsMode::SingleLine {
             if let Some(line) = next.as_ref().filter(|line| line.active) {
                 let same = self.current.as_ref().is_some_and(|current| {
@@ -123,7 +138,7 @@ impl View {
             _ => false,
         };
         if !unchanged {
-            let slide = animate && mode == LyricsMode::Scroll && next.is_some();
+            let slide = animate && scrolling && next.is_some();
             let same_song = self
                 .current
                 .as_ref()
@@ -165,10 +180,8 @@ impl View {
         };
         // 只有逐字进度变了、又没有滑入动画时，行位置是稳的：
         // 这时 Scroll 只重画当前行（静态行零成本）；单行模式没有持久行带，走整帧重画。
-        self.partial = mode == LyricsMode::Scroll
-            && progress_changed
-            && self.slide.is_none()
-            && self.pending.is_none();
+        self.partial =
+            scrolling && progress_changed && self.slide.is_none() && self.pending.is_none();
         if !animate && (self.slide.take().is_some() || self.pending.take().is_some()) {
             return true;
         }
@@ -241,11 +254,25 @@ impl View {
         self.partial = false;
         let Some(current) = &self.current else { return };
         let [width, height] = surface.size();
-        // 单行模式，或多行面板高度被压到只够一行时，都走同一条单行绘制路径：
+        let font = style.font_size;
+        // 「是否单行」只判一次（`lyric_layout::effective_mode`）：设置里的单行模式，
+        // 或多行面板被压到放不下第二行时，都走同一条单行绘制路径。
         // 字号固定为 font、前后音符与原文照常画，不会在 compact 的临界点被压小再跳回。
-        if lyrics_mode == LyricsMode::SingleLine
-            || lyric_layout::single_line_fallback(height, style.font_size)
-        {
+        let effective = lyric_layout::effective_mode(lyrics_mode, height, font);
+        // 多行布局矮到放不下邻居行时没有可滚的行：换句不再上下滑动。
+        let edge = (font / 3).max(4);
+        let wide = (width - edge * 2).max(1);
+        let compact = lyric_layout::compact_layout(height, wide, font);
+        // 实际模式变了（面板被拉高/压矮）：丢掉滚动状态，切回来时整帧重建，
+        // 不会出现半帧跳变。
+        if self.mode != Some(effective) || self.compact != compact {
+            self.mode = Some(effective);
+            self.compact = compact;
+            self.slide = None;
+            self.pending = None;
+            self.layout = None;
+        }
+        if effective == LyricsMode::SingleLine {
             // 单行画进的是同一个持久位图：丢掉 Scroll 布局缓存，切回多行时
             // 必须整帧重建，不能拿旧布局做局部行带重画。
             self.layout = None;
@@ -413,7 +440,9 @@ impl Rows {
         let ([width, height], font, mode, _, icon, _, note) = key;
         let edge = (font / 3).max(4);
         let wide = (width - edge * 2).max(1);
-        let compact = height < 7 * font || wide < 8 * font;
+        // compact 的判定与换句滑动共用同一套口径（`lyric_layout::compact_layout`）：
+        // 排成 compact 就没有邻居行可滚，换句时也不该再上下滑动。
+        let compact = lyric_layout::compact_layout(height, wide, font);
         let metadata = if !compact || !current.show_neighbors {
             SongMetadata::new(surface, current, wide, font)
         } else {

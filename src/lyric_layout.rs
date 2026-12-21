@@ -13,6 +13,8 @@
 //! 进度刻度是 `0..=10000`（百分位的 100 倍）：切点因此能落在字符内部，
 //! 高亮是连续扫过整行，而不是一个字符亮完再跳下一个。
 
+use crate::settings::LyricsMode;
+
 /// 逐字进度的刻度：`0..=10000` 表示 `0%..=100%`，比百分位细 100 倍。
 ///
 /// 切点最终落在像素上，刻度只要比像素分辨率细就够；用整数刻度（而不是浮点）
@@ -234,6 +236,33 @@ pub fn scroll_from_direction(direction: i32) -> f64 {
 /// 字号固定为 `font`，不会在 compact 的 `body / 2` 临界点被压小再跳回。
 pub fn single_line_fallback(height: i32, font: i32) -> bool {
     font > 0 && height > 0 && height <= font.saturating_mul(3)
+}
+
+/// 歌词面板的实际呈现模式：单行，还是多行（滚动）。
+///
+/// 「是否单行」只在这里判一次：设置里的单行模式，或多行面板被压到放不下
+/// 第二行（`height <= font * 3`）时都按单行表现。
+///
+/// 换句状态机（`View::update`）与绘制（`View::draw`）用同一个结果，
+/// 不会出现「按单行画、却还在跑多行滑动」的半帧错位。
+pub fn effective_mode(setting: LyricsMode, height: i32, font: i32) -> LyricsMode {
+    if setting == LyricsMode::SingleLine || single_line_fallback(height, font) {
+        LyricsMode::SingleLine
+    } else {
+        setting
+    }
+}
+
+/// 多行（Scroll）布局的 compact 判定：面板太矮或太窄时只画当前句。
+///
+/// 与多行排版（`Rows::new`）用同一套口径：高度不足 `font * 7`、或可用宽度
+/// 不足 `font * 8` 时按 compact 排版——上一句/下一句都不画。
+///
+/// compact 时**没有可滚的行**：换句只剩「当前句整块上下滑一格再淡入」，
+/// 看着像面板还很高、其实底下没有内容。`View::update` 用同一判定决定换句
+/// 还要不要跑滑动，避免面板被拉矮后仍留下上下滑动的残影。
+pub fn compact_layout(height: i32, wide: i32, font: i32) -> bool {
+    font > 0 && (height < font.saturating_mul(7) || wide < font.saturating_mul(8))
 }
 
 /// 槽位内字形 ink 相对绘制盒左右边的内缩（像素）。
@@ -931,5 +960,85 @@ mod tests {
             previous = current;
         }
         assert_eq!(transitions, vec![(1, true), (font * 3 + 1, false)]);
+    }
+
+    /// 「是否单行」只有一处判定：设置里的单行模式，或面板被压到放不下第二行
+    /// （`height <= font * 3`）时都按单行表现。`update` 与 `draw` 用同一个结果，
+    /// 不会出现「按单行画、却还在跑多行滑动」。
+    #[test]
+    fn 有效模式只判一次() {
+        let font = 27;
+        // 设置里的单行模式：与高度无关，永远是单行。
+        assert_eq!(
+            effective_mode(LyricsMode::SingleLine, font * 8, font),
+            LyricsMode::SingleLine
+        );
+        assert_eq!(
+            effective_mode(LyricsMode::SingleLine, 0, font),
+            LyricsMode::SingleLine
+        );
+        // 多行设置：高度不超过 `font * 3` 时按单行表现，边界两侧分明。
+        assert_eq!(
+            effective_mode(LyricsMode::Scroll, font * 3, font),
+            LyricsMode::SingleLine
+        );
+        assert_eq!(
+            effective_mode(LyricsMode::Scroll, font * 3 + 1, font),
+            LyricsMode::Scroll
+        );
+        assert_eq!(
+            effective_mode(LyricsMode::Scroll, font * 8, font),
+            LyricsMode::Scroll
+        );
+        // 高度/字号无效时按多行处理（没有可画的字号时不该误判成单行）。
+        assert_eq!(
+            effective_mode(LyricsMode::Scroll, 0, font),
+            LyricsMode::Scroll
+        );
+        assert_eq!(
+            effective_mode(LyricsMode::Scroll, font, 0),
+            LyricsMode::Scroll
+        );
+    }
+
+    /// 有效模式随高度只在阈值处切换一次，不来回跳。
+    #[test]
+    fn 有效模式随高度只切换一次() {
+        let font = 27;
+        let mut transitions = Vec::new();
+        let mut previous = effective_mode(LyricsMode::Scroll, 0, font);
+        for height in 1..=font * 8 {
+            let current = effective_mode(LyricsMode::Scroll, height, font);
+            if current != previous {
+                transitions.push((height, current));
+            }
+            previous = current;
+        }
+        assert_eq!(
+            transitions,
+            vec![
+                (1, LyricsMode::SingleLine),
+                (font * 3 + 1, LyricsMode::Scroll)
+            ]
+        );
+    }
+
+    /// compact（面板放不下邻居行）时没有可滚的行，换句不该再上下滑动。
+    ///
+    /// 判定口径与多行排版（`Rows::new`）一致：高度不足 `font * 7`、
+    /// 或可用宽度不足 `font * 8`。
+    #[test]
+    fn 面板放不下邻居行时判定为compact() {
+        let font = 27;
+        let wide = font * 20;
+        // 高度边界：`font * 7` 刚好放得下邻居行。
+        assert!(!compact_layout(font * 7, wide, font));
+        assert!(compact_layout(font * 7 - 1, wide, font));
+        assert!(compact_layout(font * 3, wide, font));
+        // 宽度边界：可用宽度不足 `font * 8` 时也放不下邻居行。
+        assert!(!compact_layout(font * 7, font * 8, font));
+        assert!(compact_layout(font * 7, font * 8 - 1, font));
+        // 字号无效时不判定（没有可排的字号）。
+        assert!(!compact_layout(0, 0, 0));
     }
 }

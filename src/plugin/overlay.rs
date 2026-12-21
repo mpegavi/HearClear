@@ -138,7 +138,8 @@ struct CaptionWindow {
     module: HMODULE,
     surface: Option<Surface>,
     caption: Option<Caption>,
-    companion: Option<Caption>,
+    /// 聊天式历史旧句，最近的在前（`[0]` 紧挨当前句上方）。
+    companions: Vec<Caption>,
     police_broadcasts: Vec<FeedEntry>,
     broadcast_slide: Option<BroadcastSlide>,
     /// 警频切句的分层过渡：退场锁旧句，到点原子换新句。
@@ -331,7 +332,7 @@ impl CaptionWindow {
             module,
             surface: None,
             caption: None,
-            companion: None,
+            companions: Vec::new(),
             police_broadcasts: Vec::new(),
             broadcast_slide: None,
             radio_switch: None,
@@ -645,7 +646,7 @@ impl CaptionWindow {
     fn caption(
         &mut self,
         caption: Option<Caption>,
-        companion: Option<Caption>,
+        companions: Vec<Caption>,
         panel: Option<HudPanel>,
         font_family: &str,
         display: Display,
@@ -657,7 +658,7 @@ impl CaptionWindow {
             self.leave_upstream_captions();
         }
         let changed = self.caption != caption
-            || self.companion != companion
+            || self.companions != companions
             || !self.police_broadcasts.is_empty()
             || was_upstream;
         self.police_broadcasts.clear();
@@ -666,7 +667,7 @@ impl CaptionWindow {
         self.panel_motion = None;
         self.panel_collapse = None;
         self.last_shown.clear();
-        let panel = panel.filter(|_| caption.is_some() || companion.is_some());
+        let panel = panel.filter(|_| caption.is_some() || !companions.is_empty());
         // 绘制阶段沿用测量时的字幕带高度：`render_content` 会把增高后的 fitted 面板
         // 交给绘制闭包，若拿它当 band.height 会让行数/副行在测量与绘制间来回跳。
         let draw_panel = panel;
@@ -683,35 +684,32 @@ impl CaptionWindow {
                             + style.top_inset.unwrap_or(edge).max(3)
                     });
                 }
-                let lines = [companion.as_ref(), caption.as_ref()];
-                let rows: i32 = lines
-                    .into_iter()
-                    .flatten()
-                    .map(|caption| {
-                        DialogueRows::measure(surface, caption, display, kind, style).height()
-                    })
-                    .sum();
+                let blocks =
+                    dialogue_blocks(surface, style, caption.as_ref(), &companions, display, kind);
+                if blocks.is_empty() {
+                    return 0;
+                }
                 let edge = caption_edge(style.font_size);
-                rows + edge
-                    + style.top_inset.unwrap_or(edge).max(3)
-                    + if companion.is_some() && caption.is_some() {
-                        edge
-                    } else {
-                        0
-                    }
+                let rows: i32 = blocks.iter().map(|(rows, _)| rows.height()).sum();
+                let gaps = edge * (blocks.len() as i32 - 1);
+                rows + gaps + edge + style.top_inset.unwrap_or(edge).max(3)
             },
             |surface, style| {
                 let style = draw_panel.unwrap_or(style);
-                if let (Some(caption), Some(companion)) = (&caption, &companion) {
-                    draw_dialogue_pair(surface, style, caption, companion, display, kind);
-                } else if let Some(caption) = caption.as_ref().or(companion.as_ref()) {
-                    draw_caption(surface, style, caption, display, kind);
+                if kind == Module::PoliceRadio {
+                    if let Some(caption) = caption.as_ref() {
+                        draw_caption(surface, style, caption, display, kind);
+                    }
+                    return;
                 }
+                let blocks =
+                    dialogue_blocks(surface, style, caption.as_ref(), &companions, display, kind);
+                draw_dialogue_stack(surface, style, &blocks);
             },
         );
         if changed {
             self.caption = caption;
-            self.companion = companion;
+            self.companions = companions;
         }
     }
 
@@ -1075,7 +1073,7 @@ impl CaptionWindow {
     /// 切到整套上游外观时，把经典警频窗口留下的排版/切句状态一次清干净。
     fn abandon_classic_caption(&mut self) {
         self.caption = None;
-        self.companion = None;
+        self.companions.clear();
         self.police_broadcasts.clear();
         self.broadcast_slide = None;
         self.radio_switch = None;
@@ -2709,14 +2707,13 @@ impl Window {
             if let Some(lyrics) = hud.lyrics.as_ref().filter(|_| visible_channels.music) {
                 for channel in [Channel::Radio, Channel::Npc] {
                     let index = channel as usize;
-                    for line in [&mut hud.captions[index], &mut hud.companions[index]] {
-                        if line
-                            .as_ref()
-                            .is_some_and(|caption| lyric_duplicate(lyrics, caption))
-                        {
-                            *line = None;
-                        }
+                    if hud.captions[index]
+                        .as_ref()
+                        .is_some_and(|caption| lyric_duplicate(lyrics, caption))
+                    {
+                        hud.captions[index] = None;
                     }
+                    hud.companions[index].retain(|caption| !lyric_duplicate(lyrics, caption));
                 }
             }
             let lyrics_mode = settings.subtitle_styles.lyrics_mode(layout.as_ref());
@@ -2725,17 +2722,17 @@ impl Window {
             let animate = allow_motion && !settings.steady_lyrics;
             let tick = self.lyrics.update(now, hud.lyrics, lyrics_mode, animate);
             if hud.captions[Channel::Radio as usize].is_some()
-                || hud.companions[Channel::Radio as usize].is_some()
+                || !hud.companions[Channel::Radio as usize].is_empty()
                 || self.lyrics.visible(lyrics_mode)
             {
                 hud.captions[Channel::Npc as usize] = None;
-                hud.companions[Channel::Npc as usize] = None;
+                hud.companions[Channel::Npc as usize].clear();
             }
             let police_mode = settings.subtitle_styles.police_display;
             let recent = settings.subtitle_styles.police_feed == PoliceFeedMode::Recent;
             let has_caption = |channel: Channel| {
                 hud.captions[channel as usize].is_some()
-                    || hud.companions[channel as usize].is_some()
+                    || !hud.companions[channel as usize].is_empty()
             };
             let card_style = settings.subtitle_styles.police_card_style;
             let displays = Channel::ALL.map(|channel| settings.channel_display(channel));
@@ -2768,12 +2765,10 @@ impl Window {
                     police_audio_ids.push(id.to_owned());
                 }
             }
-            for line in [
-                &hud.captions[Channel::Police as usize],
-                &hud.companions[Channel::Police as usize],
-            ]
-            .into_iter()
-            .filter_map(|line| line.as_ref())
+            let police_caption = hud.captions[Channel::Police as usize].as_ref();
+            for line in police_caption
+                .into_iter()
+                .chain(hud.companions[Channel::Police as usize].iter())
             {
                 let id = line.audio_id.trim();
                 if !id.is_empty() && !police_audio_ids.iter().any(|known| known == id) {
@@ -2956,7 +2951,7 @@ impl Window {
                 } else {
                     window.caption(
                         hud.captions[index].take(),
-                        hud.companions[index].take(),
+                        std::mem::take(&mut hud.companions[index]),
                         panel,
                         family,
                         displays[index],
@@ -3194,6 +3189,51 @@ fn caption_edge(font: i32) -> i32 {
     (font / 3).max(4)
 }
 
+/// 上游 `lineRatio = FontMetrics.height / 100`：用当前字体 100px 单行行高量出。
+fn caption_line_ratio(surface: &mut Surface) -> f32 {
+    let probe = [0x4E2Du16];
+    (surface.measure(&probe, 1000, 100, false, SINGLE) as f32 / 100.0).max(0.1)
+}
+
+/// 经典字幕一帧的排版：当前句固定在最后（最下面），历史旧句往上按由近到远排列。
+///
+/// 每块用 `DialogueRows::measure` 量体（不缩字号），再用 `stacked_blocks_that_fit`
+/// 按「块高 + `edge` 间距累加 ≤ 字幕带可用高度」决定能显示几块；放不下的最旧行不画。
+/// 可用高度与 `DialogueRows::measure` 同口径（`band_height - edge - max(top_inset, 3)`），
+/// 这样选中的块不会把面板撑高、画到字幕带外。
+/// 返回从上到下的绘制顺序，以及每块是否为历史旧句。
+fn dialogue_blocks(
+    surface: &mut Surface,
+    style: HudPanel,
+    caption: Option<&Caption>,
+    companions: &[Caption],
+    display: Display,
+    kind: Module,
+) -> Vec<(DialogueRows, bool)> {
+    let edge = caption_edge(style.font_size);
+    let band_height = style.bounds[3].max(1);
+    let available = (band_height - edge - style.top_inset.unwrap_or(edge).max(3)).max(1);
+    // 先按从下到上（当前句 → 最近的旧句 → 更早的旧句）量体，再决定能放几块。
+    let mut stack = Vec::with_capacity(companions.len() + 1);
+    if let Some(caption) = caption {
+        let rows = DialogueRows::measure(surface, caption, display, kind, style);
+        if rows.height() > 0 {
+            stack.push((rows, false));
+        }
+    }
+    for companion in companions {
+        let rows = DialogueRows::measure(surface, companion, display, kind, style);
+        if rows.height() > 0 {
+            stack.push((rows, true));
+        }
+    }
+    let heights: Vec<i32> = stack.iter().map(|(rows, _)| rows.height()).collect();
+    let count = caption_layout::stacked_blocks_that_fit(&heights, edge, available);
+    stack.truncate(count);
+    stack.reverse();
+    stack
+}
+
 fn caption_text(caption: &Caption, display: Display) -> (Vec<u16>, Vec<u16>) {
     // 与上游 GameSubCaption.qml:117-118 相同的 primary / secondary 选择。
     let selection = caption_layout::select(display, &caption.cue.source, &caption.cue.translation);
@@ -3223,37 +3263,35 @@ fn draw_caption(
     } else {
         let rows = DialogueRows::measure(surface, caption, display, kind, style);
         let (top, bottom) = position(rows.height());
-        rows.draw(surface, top, bottom, style);
+        rows.draw(surface, top, bottom, style, 255);
     }
 }
 
-fn draw_dialogue_pair(
-    surface: &mut Surface,
-    style: HudPanel,
-    primary: &Caption,
-    companion: &Caption,
-    display: Display,
-    kind: Module,
-) {
-    let primary = DialogueRows::measure(surface, primary, display, kind, style);
-    let companion = DialogueRows::measure(surface, companion, display, kind, style);
+/// 从上到下画一叠字幕块：历史旧句用较低的不透明度，当前句保持原亮度。
+fn draw_dialogue_stack(surface: &mut Surface, style: HudPanel, blocks: &[(DialogueRows, bool)]) {
+    if blocks.is_empty() {
+        return;
+    }
     let edge = caption_edge(style.font_size);
     let height = surface.size()[1];
-    let available_top = style.top_inset.unwrap_or(0).max(3);
-    let top = style
+    let content: i32 = blocks.iter().map(|(rows, _)| rows.height()).sum::<i32>()
+        + edge * (blocks.len() as i32 - 1);
+    let mut cursor = style
         .top_inset
-        .unwrap_or((height - primary.height() - companion.height() - 2 * edge).max(edge))
+        .unwrap_or_else(|| (height - content - edge).max(edge))
         .max(3);
-    if top + companion.height() + edge + primary.height() <= height {
-        companion.draw(surface, top, top + companion.height(), style);
-        let top = top + companion.height() + edge;
-        primary.draw(surface, top, top + primary.height(), style);
-    } else {
-        let top = style
-            .top_inset
-            .unwrap_or((height - primary.height() - edge).max(available_top))
-            .max(3);
-        primary.draw(surface, top, (top + primary.height()).min(height), style);
+    let history_alpha = caption_layout::history_alpha();
+    for (rows, history) in blocks {
+        let next = cursor + rows.height();
+        let bottom = next.min(height);
+        rows.draw(
+            surface,
+            cursor,
+            bottom,
+            style,
+            if *history { history_alpha } else { 255 },
+        );
+        cursor = next + edge;
     }
 }
 
@@ -3309,8 +3347,12 @@ impl DialogueRows {
         if !selection.visible() {
             return empty;
         }
-        let available =
-            (style.content_height_limit() - edge - style.top_inset.unwrap_or(edge).max(3)).max(1);
+        // 上游 `showSecondary` 与 `primaryLines` 都由字幕带高度（`band.height`）决定；
+        // 我们用配置给这一块的字幕带高度 `style.bounds[3]`。
+        let band_height = style.bounds[3].max(1);
+        // 副行（原文）也留在字幕带里：带是上游给字幕的固定区域，超出部分由
+        // `clip` 裁掉；我们这里直接不画，让整条字幕始终待在带内。
+        let available = (band_height - edge - style.top_inset.unwrap_or(edge).max(3)).max(1);
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
         } else {
@@ -3320,30 +3362,31 @@ impl DialogueRows {
             ))
         };
         // 上游 `lineRatio = FontMetrics.height / 100`：用当前字体 100px 单行行高量出。
-        let probe = [0x4E2Du16];
-        let line_ratio =
-            (surface.measure(&probe, 1000, 100, false, SINGLE) as f32 / 100.0).max(0.1);
-        // 上游 `showSecondary` 与 `primaryLines` 都由字幕带高度（`band.height`）决定；
-        // 我们用配置给这一块的字幕带高度 `style.bounds[3]`。
-        let band_height = style.bounds[3].max(1);
+        let line_ratio = caption_line_ratio(surface);
         if !caption_layout::band_fits_one_line(band_height, line_ratio) {
             return empty;
         }
         let has_secondary = !original.is_empty();
         let show_secondary = caption_layout::show_secondary(band_height, has_secondary, line_ratio);
-        let max_lines = caption_layout::primary_lines(band_height, show_secondary, line_ratio);
+        let upstream_lines = caption_layout::primary_lines(band_height, show_secondary, line_ratio);
         // 上游始终按字幕带适配字号；我们的自动缩字是 `fit_text` 开关，开启时走同一公式。
+        // 关闭（默认）时保持用户设定字号不动，放不下靠折行与下面的行数上限处理。
         let font_size = if style.fit_text {
             caption_layout::fitted_font_size(
                 preferred,
                 band_height,
                 show_secondary,
-                max_lines,
+                upstream_lines,
                 line_ratio,
             )
         } else {
             preferred
         };
+        // 行数由「字幕带高度 + 实际字号」共同决定：上游给的是上限，字号跟着缩时
+        // 上限就是放得下的行数；不缩字号（`fit_text` 关闭，默认）时还要按实际字号
+        // 再算一次带里真放得下几行——只够一行却按两行排版，文字会溢出字幕带。
+        let max_lines =
+            caption_layout::max_primary_lines(band_height, show_secondary, line_ratio, font_size);
         let prefix_size =
             (style.prefix_size * font_size / preferred.max(1)).clamp(1, (width / 5).max(1));
         let prefix_width = if label.is_empty() {
@@ -3359,32 +3402,44 @@ impl DialogueRows {
         // 上游主行：`Text.Wrap; maximumLineCount: primaryLines; elide: ElideRight`。
         let ellipsis = caption_layout::ellipsis_units();
         let ends = dialogue_line_ends(surface, &primary, width, first_width, font_size, false);
-        let clamped = caption_layout::clamp_to_lines(
-            &primary,
-            &ends,
-            max_lines as usize,
-            |line| if line == 0 { first_width } else { width },
-            |slice, limit| surface.text_width(slice, font_size, false) <= limit,
-            &ellipsis,
-        );
-        let primary = clamped.units;
-        let first = (!label.is_empty() && !primary.is_empty()).then(|| {
-            let prefix_height = surface.measure(&label, width, prefix_size, false, SINGLE);
-            InlineLine::measure(
-                surface,
+        // `lines_that_fit` 按上游 6 + 3 的常数估算可用高度，而实际排版可用高度按
+        // `caption_edge` 上下各扣一点；临界带高下公式放行的多行会撑高面板、画到
+        // 字幕带外。这里按实测 `body_height <= available` 收紧行数上限（不缩字号），
+        // 超出部分仍由 `clamp_to_lines` 截断并补省略号。
+        let mut line_cap = max_lines.max(1);
+        let (primary, first, body_height) = loop {
+            let clamped = caption_layout::clamp_to_lines(
                 &primary,
-                width,
-                font_size,
-                false,
-                [prefix_width, prefix_height],
-                0,
-                0,
-            )
-        });
-        let body_height = first.as_ref().map_or_else(
-            || surface.measure(&primary, width, font_size, false, LEFT | WRAP),
-            InlineLine::height,
-        );
+                &ends,
+                line_cap as usize,
+                |line| if line == 0 { first_width } else { width },
+                |slice, limit| surface.text_width(slice, font_size, false) <= limit,
+                &ellipsis,
+            );
+            let units = clamped.units;
+            let first = (!label.is_empty() && !units.is_empty()).then(|| {
+                let prefix_height = surface.measure(&label, width, prefix_size, false, SINGLE);
+                InlineLine::measure(
+                    surface,
+                    &units,
+                    width,
+                    font_size,
+                    false,
+                    [prefix_width, prefix_height],
+                    0,
+                    0,
+                )
+            });
+            let body = first.as_ref().map_or_else(
+                || surface.measure(&units, width, font_size, false, LEFT | WRAP),
+                InlineLine::height,
+            );
+            // 只剩一行时无处可减：字号不缩，单行仍放不下由区域本身兜底。
+            if body <= available || line_cap <= 1 {
+                break (units, first, body);
+            }
+            line_cap -= 1;
+        };
         let original_size = (font_size * 4 / 5).max(9).min(font_size);
         // 上游 originalLine：`maximumLineCount: 1; elide: ElideRight`，且只有
         // `showSecondary` 成立时才显示。
@@ -3438,7 +3493,7 @@ impl DialogueRows {
         self.body_height + self.original_gap + self.original_height
     }
 
-    fn draw(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel) {
+    fn draw(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel, alpha: u8) {
         if self.body_height <= 0 && self.original_height <= 0 {
             return;
         }
@@ -3447,6 +3502,8 @@ impl DialogueRows {
         let right = surface.size()[0] - edge;
         let body_end = (top + self.body_height).min(bottom);
         let body = style.paint.body;
+        // 整块统一乘一个不透明度：当前句 alpha=255 保持原值，历史旧句更低以区分新旧。
+        let dim = |opacity: u8| ((u16::from(opacity) * u16::from(alpha) + 127) / 255) as u8;
         if let Some(first) = &self.first {
             let [prefix, line, _trail, rest] = first.left_bounds([edge, top, right, body_end]);
             draw_dialogue_text(
@@ -3457,7 +3514,7 @@ impl DialogueRows {
                 self.prefix_size,
                 false,
                 LEFT | SINGLE | MIDDLE,
-                style.paint.prefix.bgra(self.accent, 255),
+                style.paint.prefix.bgra(self.accent, dim(255)),
             );
             draw_dialogue_text(
                 surface,
@@ -3467,7 +3524,7 @@ impl DialogueRows {
                 font,
                 false,
                 LEFT | SINGLE | MIDDLE,
-                body.bgra(WHITE, 255),
+                body.bgra(WHITE, dim(255)),
             );
             draw_dialogue_text(
                 surface,
@@ -3477,7 +3534,7 @@ impl DialogueRows {
                 font,
                 false,
                 LEFT | WRAP,
-                body.bgra(WHITE, 255),
+                body.bgra(WHITE, dim(255)),
             );
         } else {
             draw_dialogue_text(
@@ -3488,7 +3545,7 @@ impl DialogueRows {
                 self.prefix_size,
                 false,
                 LEFT | WRAP,
-                style.paint.prefix.bgra(self.accent, 255),
+                style.paint.prefix.bgra(self.accent, dim(255)),
             );
             draw_dialogue_text(
                 surface,
@@ -3498,12 +3555,12 @@ impl DialogueRows {
                 font,
                 false,
                 LEFT | WRAP,
-                body.bgra(WHITE, 255),
+                body.bgra(WHITE, dim(255)),
             );
         }
         if self.original_height > 0 {
             let original_top = body_end + self.original_gap;
-            let original_color = body.bgra(ORIGINAL, 220);
+            let original_color = body.bgra(ORIGINAL, dim(220));
             surface.with_original(|surface| {
                 draw_dialogue_text(
                     surface,

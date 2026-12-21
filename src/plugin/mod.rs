@@ -143,7 +143,8 @@ fn module_path(module: HMODULE) -> Result<PathBuf> {
 #[derive(Clone, Default)]
 struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
-    companions: [Option<Caption>; Channel::ALL.len()],
+    /// 聊天式历史旧句，最近的在前（`[0]` 紧挨当前句上方），每通道最多 8 句。
+    companions: [Vec<Caption>; Channel::ALL.len()],
     police: Option<DisplayCard>,
     #[cfg(any(windows, test))]
     police_upstream: Option<crate::police_status::upstream::UpstreamStatus>,
@@ -395,7 +396,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
                             hud.status[channel as usize] = ChannelStatus::Failed;
                             hud.detail[channel as usize] = "通道线程崩溃（内部错误）".into();
                             hud.captions[channel as usize] = None;
-                            hud.companions[channel as usize] = None;
+                            hud.companions[channel as usize].clear();
                         }
                         record(
                             &panic_log,
@@ -505,7 +506,7 @@ impl ChannelWorker<'_> {
             hud.loaded[index] = loaded.to_string();
             if status != ChannelStatus::Ready {
                 hud.captions[self.channel as usize] = None;
-                hud.companions[self.channel as usize] = None;
+                hud.companions[self.channel as usize].clear();
                 if self.channel == Channel::Police {
                     hud.police = None;
                     #[cfg(any(windows, test))]
@@ -1149,7 +1150,7 @@ fn match_audio(
                 police_feed::observe(&mut hud.police_broadcasts, partner, now);
             }
             hud.captions[slot] = current;
-            hud.companions[slot] = stable.companion(clock_now);
+            hud.companions[slot] = stable.history();
             if channel == Channel::Music {
                 hud.lyrics = lyrics;
             }
