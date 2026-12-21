@@ -1284,12 +1284,6 @@ impl GpuSurface {
             Some((height, count)) if request.flags & SINGLE == 0 => (height, count),
             _ => (bounds[3] - bounds[1], 1),
         };
-        // 逐字切点用的字形簇边界（每行一组，相对布局原点）；拿不到时退回线性切点。
-        let glyph_edges = if request.progress.is_some() {
-            font_render::line_cluster_edges(&layout, request.text.len()).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         if request.plain {
             if request.progress.is_none() {
                 self.draw_plain_clipped(
@@ -1311,7 +1305,6 @@ impl GpuSurface {
                 lines,
                 bounds,
                 [left, top, right, bottom],
-                &glyph_edges,
             );
             return;
         }
@@ -1341,7 +1334,7 @@ impl GpuSurface {
             if band_top >= band_bottom {
                 continue;
             }
-            let cut = snapped_cut(bounds[0], bounds[2], progress, lines, line, &glyph_edges);
+            let cut = crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line);
             let played = opacity;
             let unplayed = premultiply_u8(opacity, 174);
             let played_clip = [left, band_top, cut.min(right), band_bottom];
@@ -1387,7 +1380,6 @@ impl GpuSurface {
         lines: i32,
         bounds: [i32; 4],
         dirty: [i32; 4],
-        glyph_edges: &[Vec<f32>],
     ) {
         for line in 0..lines {
             let band_top = (bounds[1] + line * line_height).max(dirty[1]);
@@ -1399,7 +1391,7 @@ impl GpuSurface {
             }
             let (cut, played, unplayed) = match progress {
                 Some(progress) => (
-                    snapped_cut(bounds[0], bounds[2], progress, lines, line, glyph_edges),
+                    crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line),
                     opacity,
                     premultiply_u8(opacity, 174),
                 ),
@@ -1781,30 +1773,6 @@ fn upstream_color(color: Color, alpha: f32) -> D2D1_COLOR_F {
 
 fn premultiply_u8(value: u8, alpha: u8) -> u8 {
     (u16::from(value) * u16::from(alpha) / 255) as u8
-}
-
-/// 逐字切点：把按行摊算的进度吸附到该行字形簇边界（绝对 x 坐标）。
-///
-/// `glyph_edges` 是 `font_render::line_cluster_edges` 给出的相对布局原点坐标；
-/// 加上 `left`（布局原点）后交给 `lyric_layout::snapped_row_cut` 做纯逻辑吸附。
-fn snapped_cut(
-    left: i32,
-    right: i32,
-    progress: u8,
-    rows: i32,
-    row: i32,
-    glyph_edges: &[Vec<f32>],
-) -> i32 {
-    let edges = glyph_edges
-        .get(row as usize)
-        .map(|edges| {
-            edges
-                .iter()
-                .map(|&x| left + x.round() as i32)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    crate::lyric_layout::snapped_row_cut(left, right, progress, rows, row, &edges)
 }
 
 /// 送给 GPU 经典文字绘制的一次请求；所有几何量都已按调用方口径换算成物理像素。

@@ -425,11 +425,7 @@ impl Engine {
         Some(units)
     }
 
-    /// 栅格化字形遮罩，同时返回每行字形簇边界（相对布局原点的 x）。
-    ///
-    /// 逐字进度用它把切点吸附到字形边界；拿不到行/簇度量时边界为空，
-    /// 调用方退回线性切点。
-    pub(super) fn mask_with_edges(
+    pub(super) fn mask(
         &self,
         dc: isize,
         dirty: [i32; 4],
@@ -437,7 +433,7 @@ impl Engine {
         text: &[u16],
         style: Style<'_>,
         flags: u32,
-    ) -> Option<(i32, i32, Vec<Vec<f32>>)> {
+    ) -> Option<(i32, i32)> {
         let layout = self.layout(
             text,
             [bounds[2] - bounds[0], bounds[3] - bounds[1]],
@@ -478,8 +474,7 @@ impl Engine {
             *paint = None;
             return None;
         }
-        let edges = line_cluster_edges(&layout, text.len()).unwrap_or_default();
-        rows_of(&layout).map(|(height, lines)| (height, lines, edges))
+        rows_of(&layout)
     }
 
     fn make_target(&self) -> Option<Target> {
@@ -539,75 +534,6 @@ fn rows_of(layout: &IDWriteTextLayout) -> Option<(i32, i32)> {
 /// 行高口径与 `Engine::mask` 返回的一致：总高除以行数后四舍五入，至少 1。
 pub(super) fn layout_rows(layout: &IDWriteTextLayout) -> Option<(i32, i32)> {
     rows_of(layout)
-}
-
-/// 每行字形簇边界：按行给出递增的 x 坐标列表（相对布局左上角，单位 DIP=像素）。
-///
-/// 每个元素依次是该行各字形簇的左边界，最后补上该行最后一个簇的右边界；
-/// 居中/靠右对齐与换行偏移都由 DirectWrite 的命中测试给出，调用方只需再加上
-/// 布局原点 `bounds[0]` 就是绝对坐标。取不到行边界或文本长度对不上时返回 `None`。
-pub(super) fn line_cluster_edges(
-    layout: &IDWriteTextLayout,
-    text_len: usize,
-) -> Option<Vec<Vec<f32>>> {
-    let metrics = metrics(layout)?;
-    let count = metrics.lineCount.max(1) as usize;
-    let mut buffer = vec![DWRITE_LINE_METRICS::default(); count];
-    let mut actual = 0u32;
-    unsafe { layout.GetLineMetrics(Some(&mut buffer), &mut actual) }.ok()?;
-    let actual = (actual as usize).min(count);
-    if actual == 0 {
-        return None;
-    }
-    let mut spans = Vec::with_capacity(actual);
-    let mut start = 0usize;
-    for line in buffer.iter().take(actual) {
-        let end = (start + line.length as usize).min(text_len);
-        spans.push((start, end));
-        start = end.saturating_add(line.newlineLength as usize);
-    }
-    if start < text_len {
-        return None;
-    }
-    let mut rows = Vec::with_capacity(actual);
-    for (start, end) in spans {
-        let mut edges: Vec<f32> = Vec::new();
-        let mut last_right = 0.0f32;
-        let mut any = false;
-        let mut position = start as u32;
-        let end = end as u32;
-        while position < end {
-            let mut x = 0.0f32;
-            let mut y = 0.0f32;
-            let mut hit = DWRITE_HIT_TEST_METRICS::default();
-            if unsafe { layout.HitTestTextPosition(position, BOOL(0), &mut x, &mut y, &mut hit) }
-                .is_err()
-            {
-                break;
-            }
-            if hit.length == 0 {
-                position += 1;
-                continue;
-            }
-            let left = hit.left;
-            let right = hit.left + hit.width;
-            if edges.last().is_none_or(|&last| (left - last).abs() > 0.01) {
-                edges.push(left);
-            }
-            any = true;
-            last_right = right;
-            position += hit.length.max(1);
-        }
-        if any
-            && edges
-                .last()
-                .is_none_or(|&last| (last_right - last).abs() > 0.01)
-        {
-            edges.push(last_right);
-        }
-        rows.push(if any { edges } else { Vec::new() });
-    }
-    Some(rows)
 }
 
 fn private_fonts(write: &IDWriteFactory, directory: &Path) -> Option<IDWriteFontCollection> {

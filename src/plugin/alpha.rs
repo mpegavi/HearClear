@@ -1307,27 +1307,15 @@ impl Surface {
         // 行数用排版给出的真实行数：文本被截断成几行，逐字进度就按几行摊算，
         // 不再靠「可用高度 ÷ 行高」反推（反推会把半行也算进去，切点就会落在
         // 别的行上）。
-        let (line_height, lines, glyph_edges) = match rendered {
-            Some((height, count, edges)) if flags & SINGLE == 0 => (height, count, edges),
-            Some((_, _, edges)) => (bounds[3] - bounds[1], 1, edges),
-            None => (bounds[3] - bounds[1], 1, Vec::new()),
+        let (line_height, lines) = match rendered {
+            Some((height, count)) if flags & SINGLE == 0 => (height, count),
+            _ => (bounds[3] - bounds[1], 1),
         };
-        // 逐字切点：按行吸附到 DirectWrite 给的字形簇边界（绝对 x 坐标），
-        // 比例字体下不会切在半个字中间；拿不到边界时退回线性切点。
+        // 逐字切点：按行宽比例线性推进，高亮平滑扫过整行。
         let cuts: Vec<i32> = match progress {
             Some(progress) => (0..lines)
                 .map(|line| {
-                    let edges = glyph_edges
-                        .get(line as usize)
-                        .map(|row| {
-                            row.iter()
-                                .map(|&x| bounds[0] + x.round() as i32)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    crate::lyric_layout::snapped_row_cut(
-                        bounds[0], bounds[2], progress, lines, line, &edges,
-                    )
+                    crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line)
                 })
                 .collect(),
             None => Vec::new(),
@@ -1436,8 +1424,7 @@ impl Surface {
     }
 
     /// 准备字形遮罩：命中 `last_mask` 时按整数偏移复用，否则调用 DirectWrite /
-    /// GDI 栅格化并刷新缓存。返回（可采样区域，相对锚点的平移，
-    /// 新栅格化的行数、行高与每行字形簇边界）。
+    /// GDI 栅格化并刷新缓存。返回（可采样区域，相对锚点的平移，新栅格化的行数与行高）。
     #[allow(clippy::too_many_arguments)]
     fn prepare_mask(
         &mut self,
@@ -1449,7 +1436,7 @@ impl Surface {
         face: FontFace,
         flags: u32,
         cacheable: bool,
-    ) -> ([i32; 4], [i32; 2], Option<(i32, i32, Vec<Vec<f32>>)>) {
+    ) -> ([i32; 4], [i32; 2], Option<(i32, i32)>) {
         // 同一条文字（例如 16 层阴影的各个偏移）只有位置不同：字形遮罩可以直接
         // 复用，按整数偏移读取覆盖度，省掉重复的 DirectWrite 排版与栅格化。
         let reused = if cacheable {
@@ -1486,7 +1473,7 @@ impl Surface {
             .text_engine
             .as_ref()
             .and_then(|engine| {
-                engine.mask_with_edges(
+                engine.mask(
                     dc,
                     raw_dirty,
                     bounds,
@@ -1497,8 +1484,7 @@ impl Surface {
             })
             .unwrap_or_else(|| {
                 let font = self.fallback_font(text, size, bold, face);
-                let (height, lines) = self.gdi_mask(dc, raw_dirty, bounds, text, font, flags);
-                (height, lines, Vec::new())
+                self.gdi_mask(dc, raw_dirty, bounds, text, font, flags)
             });
         if cacheable {
             self.last_mask = Some(TextMaskCache {
@@ -1918,7 +1904,7 @@ mod tests {
         assert!(engine.fit(&words, normal / 2, style).unwrap() < words.len());
         let rect = [0, 0, 280, 56];
         assert!(engine
-            .mask_with_edges(surface.mask.dc, rect, rect, &words, style, LEFT | SINGLE)
+            .mask(surface.mask.dc, rect, rect, &words, style, LEFT | SINGLE)
             .is_some());
         let pixels = surface.mask.pixels();
         assert!(pixels.iter().any(|pixel| pixel[0] > 200));
