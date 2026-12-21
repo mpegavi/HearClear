@@ -12763,7 +12763,10 @@ impl Radio {
     }
 
     fn has_lyric_text(cue: &Cue) -> bool {
-        !cue.source.trim().is_empty() || !cue.translation.trim().is_empty()
+        // 按显示规则清理后再判断：只有句末标点的行（“…”/“。”）清理后是空串，
+        // 与空行一样跳过，不能把它选成当前句却画不出任何字。
+        !crate::lyric_text::display_text(cue.source.trim()).is_empty()
+            || !crate::lyric_text::display_text(cue.translation.trim()).is_empty()
     }
 
     /// Which lyric rows surround the playhead.
@@ -13275,6 +13278,37 @@ mod tests {
         let blank = [lyric(0.0, 2.0, ""), lyric(2.0, 4.0, "  ")];
         assert_eq!(
             Radio::lyric_window(&blank, 1.0),
+            super::LyricWindow {
+                prev: None,
+                center: None,
+                next: None,
+                current: None,
+            }
+        );
+    }
+
+    /// 只有句末标点的 cue 在显示时会被清成空串：如果窗口仍把它当成正文句，
+    /// 当前行就会选中它却画不出任何字（多行模式下当前句整行消失）。
+    #[test]
+    fn a_punctuation_only_cue_is_skipped_like_a_blank_one() {
+        let cues = [
+            lyric(0.0, 2.0, "first"),
+            lyric(2.0, 5.0, "..."),
+            lyric(5.0, 8.0, "second"),
+        ];
+        assert_eq!(
+            Radio::lyric_window(&cues, 3.0),
+            super::LyricWindow {
+                prev: Some(0),
+                center: Some(2),
+                next: None,
+                current: None,
+            },
+            "只有标点的 cue 显示时是空的，不能成为当前句"
+        );
+        let only_punctuation = [lyric(0.0, 2.0, "。 . ")];
+        assert_eq!(
+            Radio::lyric_window(&only_punctuation, 1.0),
             super::LyricWindow {
                 prev: None,
                 center: None,

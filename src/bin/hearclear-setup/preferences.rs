@@ -5,6 +5,7 @@ use super::{
 use hearclear::{
     hotkey::{Hotkey, Modifiers},
     hud_layout::{HudLayout, HudPanel, Module},
+    parse_music_note,
     radio::Channel,
     settings_layout, BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceCardStyle,
     PoliceDisplay, PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY,
@@ -530,6 +531,8 @@ pub(super) struct StylesPage {
     fonts: [HWND; Module::ALL.len()],
     spacing: [HWND; Module::ALL.len()],
     lyrics_mode: HWND,
+    /// 歌词两侧的音符字符（单个字符，留空为 ♪）。
+    lyrics_note: HWND,
     /// 字体示例行：用当前那一行的字体画「中文示例 Abc 123」。
     preview_label: HWND,
     preview_row: Cell<usize>,
@@ -625,6 +628,21 @@ impl StylesPage {
             &["QQ 式滚动歌词", "单行歌词"],
             usize::from(styles.lyrics_mode(layout.as_ref()) == LyricsMode::SingleLine),
         )?;
+        form.label(
+            [
+                34,
+                settings_layout::field_label_y(416),
+                92,
+                settings_layout::LABEL_HEIGHT,
+            ],
+            "歌词音符",
+        )?;
+        let lyrics_note = form.edit(
+            [126, 416, 92, 24],
+            styles.blocks.lyrics.music_note.as_deref().unwrap_or(""),
+        )?;
+        set_cue(lyrics_note, "♪");
+        form.hint([228, 417, 308, 22], "单个字符，留空使用默认 ♪（U+266A）")?;
         Ok(Self {
             controls: form.controls,
             original: styles.clone(),
@@ -633,6 +651,7 @@ impl StylesPage {
             fonts,
             spacing,
             lyrics_mode,
+            lyrics_note,
             preview_label,
             preview_row: Cell::new(0),
         })
@@ -794,6 +813,13 @@ impl StylesPage {
                 block.letter_spacing = value;
             }
         }
+        let note = entered(self.lyrics_note);
+        let note = note.trim();
+        if note.is_empty() {
+            styles.blocks.lyrics.music_note = None;
+        } else if let Some(note) = parse_music_note(note) {
+            styles.blocks.lyrics.music_note = Some(note.to_string());
+        }
         styles
     }
 
@@ -801,6 +827,11 @@ impl StylesPage {
         let styles = self.preview_values();
         for control in self.spacing {
             parse_spacing(&entered(control))?;
+        }
+        let note = entered(self.lyrics_note);
+        let note = note.trim();
+        if !note.is_empty() && parse_music_note(note).is_none() {
+            return Err("歌词音符请填单个字符（例如 ♪ ♫ ♩ ♬ 🎵），留空使用默认 ♪。".into());
         }
         let mut blocks = [styles.radio, styles.music, styles.npc, styles.police];
         for (i, style) in blocks.iter_mut().enumerate() {
@@ -2028,12 +2059,15 @@ mod tests {
             assert_eq!(styles.values()?.blocks.lyrics.font_family, None);
             let mut custom = initial.clone();
             custom.subtitle_styles.blocks.dialogue.font_family = Some("Unlisted Test Font".into());
+            custom.subtitle_styles.blocks.lyrics.music_note = Some("🎵".into());
             let custom_page = StylesPage::create(parent, module, &custom, &directory)?;
             assert_eq!(combo_text(custom_page.fonts[0]), "Unlisted Test Font");
             assert_eq!(
                 custom_page.values()?.blocks.dialogue.font_family.as_deref(),
                 Some("Unlisted Test Font")
             );
+            assert_eq!(entered(custom_page.lyrics_note), "🎵");
+            assert_eq!(custom_page.values()?.blocks.lyrics.music_note(), '🎵');
             let police = PolicePage::create(parent, module, &initial.subtitle_styles)?;
             let mut police_styles = styles.values()?;
             // 旧配置里的翻页时长已经不在界面上：保存时原样带回去，不能被清掉。
@@ -2107,6 +2141,16 @@ mod tests {
             assert!(styles.values().is_err());
             set_text(styles.spacing[0], "");
             assert_eq!(styles.values()?.blocks.dialogue.letter_spacing, 0);
+            // 歌词音符：留空为默认 ♪，单个字符（含增补平面字符）可保存，多个字符报错。
+            assert_eq!(entered(styles.lyrics_note), "");
+            assert_eq!(styles.values()?.blocks.lyrics.music_note, None);
+            assert_eq!(styles.values()?.blocks.lyrics.music_note(), '♪');
+            set_text(styles.lyrics_note, "♫");
+            assert_eq!(styles.values()?.blocks.lyrics.music_note, Some("♫".into()));
+            set_text(styles.lyrics_note, " ♪♪ ");
+            assert!(styles.values().is_err());
+            set_text(styles.lyrics_note, "");
+            assert_eq!(styles.values()?.blocks.lyrics.music_note, None);
             // 音频同步和字间距一样：清空按 0 算，越界才报错。
             set_text(styles.offsets[0], "");
             assert_eq!(styles.values()?.radio.offset_ms, 0);

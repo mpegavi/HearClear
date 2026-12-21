@@ -75,6 +75,8 @@ pub struct HudPanel {
     pub letter_spacing: i32,
     /// 放不下时是否缩字；关掉时字号就是设定的值。
     pub fit_text: bool,
+    /// 音乐歌词两侧的音符字符（默认 ♪）。
+    pub music_note: char,
     pub paint: BlockPaint,
     pub top_inset: Option<i32>,
     max_height: i32,
@@ -450,6 +452,7 @@ impl HudPanel {
             heading_size,
             letter_spacing: (f64::from(block.letter_spacing) * height_scale).round() as i32,
             fit_text: block.fit_text(),
+            music_note: block.music_note(),
             paint: block.paint,
             top_inset,
             max_height: max_height.max(panel_height),
@@ -968,6 +971,20 @@ mod tests {
         assert_eq!(radio_scaled.font_size, 30);
         assert_eq!(radio_scaled.prefix_size, 30);
         assert_eq!(radio_scaled.secondary_size, 24);
+    }
+
+    #[test]
+    fn the_music_note_setting_reaches_the_rendered_panel() {
+        let mut settings = Settings::default();
+        let default = HudPanel::place(Module::Lyrics, [1920, 1080], &settings, None);
+        assert_eq!(default.music_note, '♪');
+        settings.subtitle_styles.blocks.lyrics.music_note = Some("♫".into());
+        let custom = HudPanel::place(Module::Lyrics, [1920, 1080], &settings, None);
+        assert_eq!(custom.music_note, '♫');
+        // 填错的值按默认 ♪ 渲染。
+        settings.subtitle_styles.blocks.lyrics.music_note = Some("too many".into());
+        let fallback = HudPanel::place(Module::Lyrics, [1920, 1080], &settings, None);
+        assert_eq!(fallback.music_note, '♪');
     }
 }
 

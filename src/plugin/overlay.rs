@@ -22,7 +22,7 @@ use crate::{
     present_policy::{DeviceFault, RebuildDecision, RebuildLimiter},
     radio::{Caption, Channel},
     runtime_status::{HudStatus, Report},
-    ui_motion, Channels, LyricsMode, PoliceCardStyle, PoliceFeedMode, Result,
+    ui_motion, Channels, PoliceCardStyle, PoliceFeedMode, Result,
 };
 use std::{
     ffi::c_void,
@@ -2715,8 +2715,9 @@ impl Window {
                 }
             }
             let lyrics_mode = settings.subtitle_styles.lyrics_mode(layout.as_ref());
-            let animate =
-                lyrics_mode == LyricsMode::Scroll && allow_motion && !settings.steady_lyrics;
+            // 关掉动态效果（或系统禁用动画）时不做滑动和逐字扫亮；
+            // 单行与多行模式都按逐字进度绘制，多行另外带换句滑动。
+            let animate = allow_motion && !settings.steady_lyrics;
             let tick = self.lyrics.update(now, hud.lyrics, lyrics_mode, animate);
             if hud.captions[Channel::Radio as usize].is_some()
                 || hud.companions[Channel::Radio as usize].is_some()

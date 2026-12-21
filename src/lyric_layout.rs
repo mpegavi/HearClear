@@ -98,6 +98,100 @@ pub fn truncate_rows(text: &[u16], ends: &[usize], rows: i32) -> Vec<u16> {
     text[..cut].to_vec()
 }
 
+/// 按实测高度收行：先按平均行高估一个行数，再逐行减少到实测高度不超过可用高度。
+///
+/// 排版给出的行高是四舍五入后的平均值，实际量出来的一组行可能比“行数 × 平均行高”
+/// 多几像素；如果直接用平均行高算出的行数去截断，整行高度会悄悄超过可用高度，
+/// 被 `Rows` 的下边界夹到可见区上方，整句歌词反而一帧都画不出来。
+///
+/// `total_rows` 是排版给出的真实行数，`minimum` 是最少保留的行数（音符行的后续行
+/// 可以为 0，普通行至少 1）。`measure(count)` 返回截断成 `count` 行后的实测高度。
+pub fn fit_to_height(
+    total_rows: i32,
+    row_height: i32,
+    available: i32,
+    minimum: i32,
+    mut measure: impl FnMut(i32) -> i32,
+) -> i32 {
+    let total = total_rows.max(1);
+    let floor = minimum.clamp(0, total);
+    let mut rows = rows_that_fit(total_rows, row_height, available)
+        .max(floor)
+        .min(total);
+    while rows > floor && measure(rows) > available {
+        rows -= 1;
+    }
+    rows
+}
+
+/// 当前行在可用区里的顶边：静止时垂直居中，并始终夹在可见区内。
+///
+/// 旧公式 `(center + motion).min((area_bottom - height).max(edge))` 在行高略超过
+/// 可用高度时会算出小于 `area_top` 的顶边，随后 `LyricRow::draw` 因 `top < area_top`
+/// 直接跳过整行——多行歌词被截断得刚好差一两像素时，整句就“跳掉不显示”。
+/// 这里把顶边下限钉在 `area_top`：内容再高也从可见区顶端开始画，不会整行消失。
+pub fn row_top(area_top: i32, area_bottom: i32, height: i32, motion: i32) -> i32 {
+    let center = area_top + ((area_bottom - area_top - height) / 2).max(0);
+    let limit = (area_bottom - height).max(area_top);
+    (center + motion).clamp(area_top, limit.max(area_top))
+}
+
+/// 换句滑动的剩余相位：1 = 起点，0 = 静止。
+///
+/// 用 smoothstep 的补曲线：两端速度都为 0，起步不会猛冲、落点轻轻停住；
+/// 旧口径 `1 - ease_out_quint` 等价于 `(1-t)^5`，到一半时间就已经走完 97%，
+/// 看起来像先跳一下再慢慢挪。
+pub fn slide_phase(elapsed_seconds: f64, duration_seconds: f64) -> f64 {
+    if duration_seconds <= 0.0 {
+        return 0.0;
+    }
+    let t = (elapsed_seconds / duration_seconds).clamp(0.0, 1.0) as f32;
+    f64::from(1.0 - crate::ui_motion::smoothstep(t))
+}
+
+/// 滑动位移：起点偏移按相位缩到 0（逐像素取整）。
+pub fn slide_shift(offset: i32, phase: f64) -> i32 {
+    (f64::from(offset) * phase).round() as i32
+}
+
+/// 滑入时当前行的透明度：起点与“下一句”一样淡（170），落点满亮（255）。
+pub fn slide_opacity(phase: f64) -> u8 {
+    (255.0 - 85.0 * phase.clamp(0.0, 1.0)).round() as u8
+}
+
+/// 换句滑动时三个槽位（上一句、当前句、下一句）的起点偏移。
+///
+/// 每条记录是（曲句下标，顶边坐标）：`new` 是新布局的静止顶边，`old` 是切换那一帧
+/// 旧布局真正画在屏上的顶边。同一条歌词在新旧布局里都出现时，新画面直接对齐它
+/// 旧的位置（偏移 = 旧顶边 - 新静止顶边），第一帧位置不跳、也不按行高差硬凑位移；
+/// 没出现过的槽位（新进来的下一句、跳段时的上下句）跟随当前句的位移。
+/// `direction` 为 +1（往后翻，歌词从下往上走）或 -1（往前翻）；`fallback` 是
+/// 完全没有可匹配旧行时整叠的起始位移（正数向下）。
+pub fn slide_offsets(
+    new: &[Option<(usize, i32)>; 3],
+    old: Option<&[Option<(usize, i32)>; 3]>,
+    direction: i32,
+    fallback: i32,
+) -> [i32; 3] {
+    let mut matched: [Option<i32>; 3] = [None; 3];
+    if let Some(old) = old {
+        for (slot, entry) in new.iter().enumerate() {
+            let Some((index, top)) = entry else { continue };
+            if let Some((_, old_top)) = old
+                .iter()
+                .flatten()
+                .find(|(old_index, _)| old_index == index)
+            {
+                matched[slot] = Some(old_top - top);
+            }
+        }
+    }
+    let direction: i32 = if direction < 0 { -1 } else { 1 };
+    let current = matched[1].unwrap_or_else(|| direction.saturating_mul(fallback.max(0)));
+    matched[1] = Some(current);
+    matched.map(|offset| offset.unwrap_or(current))
+}
+
 /// 一行里四块矩形的排布：前置槽位、首行文字、行尾槽位、后续行。
 ///
 /// 居中时按「前置槽位 + 间距 + 首行文字 + 间距 + 行尾槽位」的总宽居中，
@@ -370,5 +464,107 @@ mod tests {
         assert_eq!(rest[0], 30);
         assert_eq!(rest[1], 20);
         assert_eq!(rest[2], 200);
+    }
+
+    /// 平均行高四舍五入后，实测高度可能比“行数 × 平均行高”多出几像素：
+    /// 旧的 `rows_that_fit` 会多留一行，整行高度超过可用高度；`fit_to_height`
+    /// 必须按实测高度再收一行。
+    #[test]
+    fn 实测高度超过可用高度时少显示一行() {
+        // 平均行高 30、可用 60：rows_that_fit 给出 2 行；实际每行 30.4，2 行实测 61。
+        assert_eq!(rows_that_fit(5, 30, 60), 2);
+        let measured = |rows: i32| {
+            if rows == 0 {
+                0
+            } else {
+                (f64::from(rows) * 30.4).ceil() as i32
+            }
+        };
+        assert_eq!(measured(2), 61);
+        assert_eq!(fit_to_height(5, 30, 60, 0, measured), 1);
+        assert!(measured(1) <= 60);
+
+        // 音符行：后续行最少可以收成 0 行（只剩带音符的首行）。
+        assert_eq!(fit_to_height(5, 30, 20, 0, measured), 0);
+        // 普通行最少保留 1 行，即使一行也放不下，后面由 row_top 钉在可见区内。
+        assert_eq!(fit_to_height(5, 30, -10, 1, measured), 1);
+        // 实测不超限时与 rows_that_fit 一致。
+        assert_eq!(fit_to_height(5, 30, 60, 0, |rows| rows * 30), 2);
+    }
+
+    /// 复现“多行歌词整句跳掉”：旧公式在行高略大于可用高度时算出 top < area_top，
+    /// `LyricRow::draw` 的 `top < area[1]` 守卫会直接跳过整行（上一句/下一句也一起
+    /// 被挤出画布）。`row_top` 把顶边夹回可见区，至少从可见区顶端画出来。
+    #[test]
+    fn 行高略超可用高度时整行不会被夹出可见区() {
+        let (area_top, area_bottom) = (54, 162); // 可用高度 108，顶边带标题区
+        let edge = 9;
+        let height = 110; // 比可用高度多 2 像素
+        let center = area_top + ((area_bottom - area_top - height) / 2).max(0);
+        let old_last_top = (area_bottom - height).max(edge);
+        let old_top = (center + 0).min(old_last_top);
+        assert!(
+            old_top < area_top,
+            "旧公式把顶边算到 {old_top} < {area_top}，整行会被 draw 跳过"
+        );
+        assert_eq!(row_top(area_top, area_bottom, height, 0), area_top);
+
+        // 行高正常时仍垂直居中。
+        assert_eq!(row_top(50, 250, 100, 0), 100);
+        // 滑入位移很大时也不越过可见区下限/上限。
+        assert_eq!(row_top(50, 250, 100, 300), 150);
+        assert!(row_top(50, 250, 140, 300) >= 50);
+        assert!(row_top(50, 250, 100, -40) >= 50);
+    }
+
+    /// 换句滑动：同一条歌词从旧位置出发，第一条帧位置连续，不按新旧行高差跳。
+    #[test]
+    fn 滑动偏移按真实旧位置对齐而不是按行高估算() {
+        // 往后翻：旧画面 [prev(9, -), current(0, 90), next(1, 150)]；
+        // 新画面静止位置 [prev(0, 100), current(1, 120), next(2, 200)]。
+        let new: [Option<(usize, i32)>; 3] = [Some((0, 100)), Some((1, 120)), Some((2, 200))];
+        let old: [Option<(usize, i32)>; 3] = [None, Some((0, 90)), Some((1, 150))];
+        let offsets = slide_offsets(&new, Some(&old), 1, 80);
+        assert_eq!(offsets[0], 90 - 100);
+        assert_eq!(offsets[1], 150 - 120);
+        // 新进来的下一句跟随当前句的位移。
+        assert_eq!(offsets[2], offsets[1]);
+        // 起点（相位 1）三条槽位都回到旧画面真正画在屏上的位置。
+        assert_eq!(new[0].unwrap().1 + slide_shift(offsets[0], 1.0), 90);
+        assert_eq!(new[1].unwrap().1 + slide_shift(offsets[1], 1.0), 150);
+        // 终点（相位 0）回到静止位置。
+        assert_eq!(new[0].unwrap().1 + slide_shift(offsets[0], 0.0), 100);
+        assert_eq!(new[1].unwrap().1 + slide_shift(offsets[1], 0.0), 120);
+
+        // 往前翻：旧 current(1) 落到新 next，旧 prev(0) 落到新 current。
+        let new: [Option<(usize, i32)>; 3] = [None, Some((0, 80)), Some((1, 140))];
+        let old: [Option<(usize, i32)>; 3] = [Some((0, 40)), Some((1, 100)), Some((2, 160))];
+        let offsets = slide_offsets(&new, Some(&old), -1, 60);
+        assert_eq!(offsets[1], 40 - 80);
+        assert_eq!(offsets[2], 100 - 140);
+        // 新出来的上一句跟随当前句的位移。
+        assert_eq!(offsets[0], offsets[1]);
+        assert_eq!(new[1].unwrap().1 + slide_shift(offsets[1], 1.0), 40);
+        assert_eq!(new[2].unwrap().1 + slide_shift(offsets[2], 1.0), 100);
+
+        // 换歌/首次出现没有可匹配旧行：整叠按方向平移一个行距后滑入。
+        let new: [Option<(usize, i32)>; 3] = [Some((3, 100)), Some((4, 120)), Some((5, 200))];
+        assert_eq!(slide_offsets(&new, None, 1, 90), [90, 90, 90]);
+        assert_eq!(slide_offsets(&new, None, -1, 90), [-90, -90, -90]);
+    }
+
+    #[test]
+    fn 滑动曲线两端为零且中途不会提前走完() {
+        assert_eq!(slide_phase(0.0, 0.21), 1.0);
+        assert!(slide_phase(0.105, 0.21) > 0.45 && slide_phase(0.105, 0.21) < 0.55);
+        assert_eq!(slide_phase(0.21, 0.21), 0.0);
+        assert_eq!(slide_phase(0.5, 0.21), 0.0);
+        // 起步第一个小步只剩 84% 位移，旧曲线 (1-t)^5 只剩 24%（一上来就冲掉四分之三）。
+        let old = (0.75f64).powi(5);
+        let new = slide_phase(0.0525, 0.21);
+        assert!(new > old, "新曲线 {new} 应比旧曲线 {old} 起步更缓");
+        assert_eq!(slide_opacity(1.0), 170);
+        assert_eq!(slide_opacity(0.0), 255);
+        assert!(slide_opacity(0.5) > 170 && slide_opacity(0.5) < 255);
     }
 }

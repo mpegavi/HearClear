@@ -1201,27 +1201,44 @@ impl Surface {
         );
     }
 
-    pub fn music_note_width(&mut self, size: i32) -> i32 {
+    pub fn music_note_width(&mut self, size: i32, note: char) -> i32 {
         if size < 1 {
             return 0;
         }
         let extra = self.letter_spacing;
         self.set_letter_spacing(0);
+        // 音符按 UTF-16 编码（增补平面字符如 🎵 占两个单元），与绘制用同一串。
+        let mut encoded = [0u16; 2];
+        let units = note.encode_utf16(&mut encoded);
         let width = self
-            .measure_width(&['♫' as u16], size, false, FontFace::Symbol)
+            .measure_width(units, size, false, FontFace::Symbol)
             .max(1);
         self.set_letter_spacing(extra);
         width
     }
 
-    pub fn music_note(&mut self, bounds: [i32; 4], size: i32, color: [u8; 4]) {
+    /// 音符与歌词文字之间的间距：取歌词字体里一个空格的宽度（随字号/字重变化）。
+    ///
+    /// 以前写死为字号/12（默认 27 号字只有 2px），而音符按 `prefix_size`
+    /// （字号的 5/3）绘制，音符与文字会贴在一起。`bold` 是歌词文字的字重，
+    /// 与 `text_width` 的口径一致。
+    pub fn music_note_gap(&mut self, size: i32, bold: bool) -> i32 {
+        if size < 1 {
+            return 0;
+        }
+        self.text_width(&[' ' as u16], size, bold).max(1)
+    }
+
+    pub fn music_note(&mut self, bounds: [i32; 4], size: i32, color: [u8; 4], note: char) {
         if size < 1 || color[3] == 0 {
             return;
         }
         let extra = self.letter_spacing;
         self.set_letter_spacing(0);
+        let mut encoded = [0u16; 2];
+        let units = note.encode_utf16(&mut encoded);
         self.draw_text(
-            &['♫' as u16],
+            units,
             bounds,
             size,
             false,

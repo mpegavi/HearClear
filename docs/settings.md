@@ -85,6 +85,7 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 - 显示语言 `subtitle_styles.<频道>.display`：留空 = 跟随全局（下拉第一项「全局·…」随「通用」页的显示方式刷新）。
 - 同步 `subtitle_styles.<频道>.offset_ms`：−5000–5000 ms，留空按 0 算；正数提前、负数延后。
 - 歌词样式 `subtitle_styles.lyrics_mode`：`scroll`（QQ 式滚动）/ `single-line`（单行）。
+- 歌词音符 `subtitle_styles.blocks.lyrics.music_note`：音乐歌词两侧的音符字符，必须是单个可见字符（默认 `♪` U+266A，也可以填 `♫` `♩` `♬` 或增补平面字符如 `🎵`）；留空即默认；多字符/空白字符保存时会被拒绝。
 
 ## 五、配色与字号
 

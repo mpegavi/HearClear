@@ -235,6 +235,16 @@ pub enum LyricsMode {
 
 pub const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
 pub const AUTO_FONT_FAMILY: &str = "自动（中英分开）";
+/// 音乐歌词两侧的默认音符：单个八分音符 ♪（U+266A）。
+pub const DEFAULT_MUSIC_NOTE: char = '♪';
+
+/// 解析音乐音符设置：必须是单个非空白、非控制字符（增补平面字符如 🎵 也算一个）。
+pub fn parse_music_note(value: &str) -> Option<char> {
+    let value = value.trim();
+    let mut chars = value.chars();
+    let note = chars.next()?;
+    (chars.next().is_none() && !note.is_whitespace() && !note.is_control()).then_some(note)
+}
 /// 随包分发的思源黑体。五个区域默认都用它；混排里的英文与数字由渲染端
 /// 换用同一包里的 Roboto Condensed（见 `RECOMMENDED_LATIN_FONT_FAMILY`），
 /// 所以钉住这一款字体不会把英文变成宽字距的汉字字形。
@@ -349,6 +359,9 @@ pub struct BlockStyle {
     /// 电台和路人的换行宽度，相对模块名义宽度，按 5% 一档。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrap_width: Option<f64>,
+    /// 音乐歌词两侧的音符字符（单个字符，默认 ♪）。只有歌词 block 使用。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music_note: Option<String>,
     #[serde(skip_serializing_if = "BlockPaint::is_default")]
     pub paint: BlockPaint,
 }
@@ -372,6 +385,7 @@ impl Default for BlockStyle {
             scale: None,
             fit_text: None,
             wrap_width: None,
+            music_note: None,
             paint: BlockPaint::default(),
         }
     }
@@ -384,6 +398,14 @@ impl BlockStyle {
 
     pub fn font_family(&self) -> &str {
         self.font_family.as_deref().unwrap_or(AUTO_FONT_FAMILY)
+    }
+
+    /// 音乐歌词两侧的音符字符；未设置或填错的旧值回退到默认 ♪，渲染不会因缺字崩。
+    pub fn music_note(&self) -> char {
+        self.music_note
+            .as_deref()
+            .and_then(parse_music_note)
+            .unwrap_or(DEFAULT_MUSIC_NOTE)
     }
 }
 
@@ -813,6 +835,13 @@ impl Settings {
             }) {
                 return Err("请输入有效的字体名称。".into());
             }
+            if module == Module::Lyrics
+                && style.music_note.as_deref().is_some_and(|value| {
+                    !value.trim().is_empty() && parse_music_note(value).is_none()
+                })
+            {
+                return Err("歌词音符请填单个字符（例如 ♪ ♫ ♩ ♬ 🎵），留空使用默认 ♪。".into());
+            }
             if style.position.is_some_and(|position| {
                 !(0.0..=1.0).contains(&position.x) || !(0.0..=1.0).contains(&position.y)
             }) {
@@ -909,6 +938,76 @@ pub fn configured_resource_directory(directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_music_note_defaults_to_eighth_note_and_roundtrips() -> Result<()> {
+        assert_eq!(DEFAULT_MUSIC_NOTE, '\u{266a}');
+        assert_eq!(BlockStyles::default().lyrics.music_note(), '♪');
+        assert_eq!(parse_music_note("♪"), Some('♪'));
+        assert_eq!(parse_music_note(" ♫ "), Some('♫'));
+        // 增补平面字符在 UTF-16 里占两格，仍算单个字符。
+        assert_eq!(parse_music_note("🎵"), Some('🎵'));
+        for bad in ["", "   ", "ab", "♪♪", "a b", "\n", "\u{0}"] {
+            assert_eq!(parse_music_note(bad), None, "非法音符 {bad:?}");
+        }
+        let root = std::env::temp_dir().join(format!("gamesub-note-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, "{}")?;
+        assert_eq!(
+            Settings::read(&file)?
+                .subtitle_styles
+                .blocks
+                .lyrics
+                .music_note(),
+            '♪'
+        );
+        fs::write(
+            &file,
+            r#"{"subtitle_styles":{"blocks":{"lyrics":{"music_note":"♫"}}}}"#,
+        )?;
+        let read = Settings::read(&file)?;
+        assert_eq!(read.subtitle_styles.blocks.lyrics.music_note(), '♫');
+        assert_eq!(
+            read.subtitle_styles.blocks.lyrics.music_note,
+            Some("♫".into())
+        );
+        // 空串按留空处理，回退默认。
+        fs::write(
+            &file,
+            r#"{"subtitle_styles":{"blocks":{"lyrics":{"music_note":""}}}}"#,
+        )?;
+        assert_eq!(
+            Settings::read(&file)?
+                .subtitle_styles
+                .blocks
+                .lyrics
+                .music_note(),
+            '♪'
+        );
+        // 多个字符/空白字符在读取与保存时都要报错。
+        fs::write(
+            &file,
+            r#"{"subtitle_styles":{"blocks":{"lyrics":{"music_note":"♪♪"}}}}"#,
+        )?;
+        assert!(Settings::read(&file).is_err());
+        let mut astral = Settings::default();
+        astral.subtitle_styles.blocks.lyrics.music_note = Some("🎵".into());
+        astral.save(&file)?;
+        assert_eq!(
+            Settings::read(&file)?
+                .subtitle_styles
+                .blocks
+                .lyrics
+                .music_note(),
+            '🎵'
+        );
+        let mut invalid = Settings::default();
+        invalid.subtitle_styles.blocks.lyrics.music_note = Some("ab".into());
+        assert!(invalid.save(&file).is_err());
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
 
     #[test]
     fn police_card_style_defaults_to_persistent_and_roundtrips_kebab_case() {
