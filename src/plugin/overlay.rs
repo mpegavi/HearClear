@@ -1,5 +1,5 @@
 use super::{
-    alpha::{InlineLine, Surface, LEFT, MIDDLE, RIGHT, SINGLE, WRAP},
+    alpha::{InlineLine, PresentStatus, Surface, LEFT, MIDDLE, RIGHT, SINGLE, WRAP},
     gpu, lyrics_view, record, Display, Hud, LiveControls, Settings,
 };
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
         lifecycle::AGE_COLUMN_EM,
         render_policy::{self, RedrawReasons, RenderOutcome},
     },
+    present_policy::{DeviceFault, RebuildDecision, RebuildLimiter},
     radio::{Caption, Channel},
     runtime_status::{HudStatus, Report},
     ui_motion, Channels, LyricsMode, PoliceCardStyle, PoliceFeedMode, Result,
@@ -132,6 +133,8 @@ impl UpstreamPaintCache {
 
 struct CaptionWindow {
     hwnd: HWND,
+    /// 创建窗口用的模块句柄：窗口句柄失效时用它重建窗口。
+    module: HMODULE,
     surface: Option<Surface>,
     caption: Option<Caption>,
     companion: Option<Caption>,
@@ -208,6 +211,16 @@ struct CaptionWindow {
     /// 本窗口的 GPU 设备（共享设备句柄）；`None` 表示使用 GDI（`HEARCLEAR_RENDER=gdi`、
     /// GPU 初始化失败或本窗口已运行时回退）。
     gpu: Option<Rc<gpu::GpuDevice>>,
+    /// 本窗口的 GPU 表面启用持久后台位图（歌词窗口逐行脏区重画）。
+    retained_gpu: bool,
+    /// 上一次提交没有真正上屏（延后或失败）：下一帧必须重试，不能命中跳过缓存。
+    present_retry: bool,
+    /// 本帧是否真正提交成功（帧调度相位用）。
+    frame_presented: bool,
+    /// 本帧提交被延后（`WAS_STILL_DRAWING`）：下一帧尽快重试。
+    frame_deferred: bool,
+    /// 设备丢失（可恢复）：请求上层重建共享设备与各窗口交换链。
+    gpu_rebuild_requested: bool,
     /// 待写入日志的渲染状态说明（回退 GDI 时由 `Window::run` 落盘）。
     render_note: Option<String>,
 }
@@ -274,40 +287,47 @@ struct LayoutInputs {
     visible: [bool; Module::ALL.len()],
 }
 
+/// 建立一个覆盖层窗口：GPU 路径用 DirectComposition 交换链呈现，窗口不能是
+/// UpdateLayeredWindow 的分层窗口，改用 WS_EX_NOREDIRECTIONBITMAP；
+/// click-through / topmost / 透明 / 不抢焦点属性保持。
+fn create_overlay_window(module: HMODULE, gpu: bool) -> Result<HWND> {
+    let ex_style = if gpu {
+        WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW
+            | WS_EX_TOPMOST
+    } else {
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+    };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            CLASS,
+            w!("HearClear 字幕"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            module,
+            null::<c_void>(),
+        )
+    };
+    if hwnd == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(hwnd)
+}
+
 impl CaptionWindow {
     fn create(module: HMODULE, gpu: Option<Rc<gpu::GpuDevice>>) -> Result<Self> {
-        // GPU 路径用 DirectComposition 交换链呈现：窗口不能是 UpdateLayeredWindow 的分层窗口，
-        // 改用 WS_EX_NOREDIRECTIONBITMAP；click-through / topmost / 透明 / 不抢焦点属性保持。
-        let ex_style = if gpu.is_some() {
-            WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_TRANSPARENT
-                | WS_EX_NOACTIVATE
-                | WS_EX_TOOLWINDOW
-                | WS_EX_TOPMOST
-        } else {
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
-        };
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                CLASS,
-                w!("HearClear 字幕"),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                module,
-                null::<c_void>(),
-            )
-        };
-        if hwnd == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let hwnd = create_overlay_window(module, gpu.is_some())?;
         Ok(Self {
             hwnd,
+            module,
             surface: None,
             caption: None,
             companion: None,
@@ -355,6 +375,11 @@ impl CaptionWindow {
             upstream_paint: None,
             upstream_caption_paint: None,
             gpu,
+            retained_gpu: false,
+            present_retry: false,
+            frame_presented: false,
+            frame_deferred: false,
+            gpu_rebuild_requested: false,
             render_note: None,
         })
     }
@@ -363,13 +388,23 @@ impl CaptionWindow {
     fn new_surface(&mut self, width: i32, height: i32) -> Result<Surface> {
         if let Some(device) = self.gpu.clone() {
             match Surface::new_gpu(self.hwnd, width, height, device) {
-                Ok(surface) => return Ok(surface),
+                Ok(surface) => {
+                    let mut surface = surface;
+                    if self.retained_gpu {
+                        surface.enable_retained();
+                    }
+                    return Ok(surface);
+                }
                 Err(error) => {
                     self.fallback_to_gdi(&format!("GPU surface creation failed: {error}"));
                 }
             }
         }
-        Surface::new(width, height)
+        let mut surface = Surface::new(width, height)?;
+        if self.retained_gpu {
+            surface.enable_retained();
+        }
+        Ok(surface)
     }
 
     /// 运行时 GPU 失败：丢弃 GPU 后端，把窗口切回分层窗口并用 GDI 重画下一帧。
@@ -405,16 +440,78 @@ impl CaptionWindow {
         self.panel = None;
         self.upstream_paint = None;
         self.upstream_caption_paint = None;
+        self.present_retry = false;
+        self.gpu_rebuild_requested = false;
         self.render_note = Some(format!(
             "HearClear GPU renderer unavailable ({reason}); switched to GDI fallback"
         ));
     }
 
-    /// 进入任意绘制入口前检查：GPU 后端报告失败就立即统一回退到 GDI。
+    /// 进入任意绘制入口前检查 GPU 后端状态。
+    ///
+    /// 致命错误立即统一回退到 GDI；设备丢失（可恢复）只标记「需要重建」，
+    /// 由 `Window` 统一重建共享设备与各窗口交换链（见 `Window::handle_gpu_faults`）。
     fn heal_gpu(&mut self) {
-        if self.surface.as_ref().is_some_and(Surface::gpu_failed) {
-            self.fallback_to_gdi("device or present error");
+        match self.surface.as_ref().and_then(Surface::gpu_fault) {
+            Some(DeviceFault::Fatal) => self.fallback_to_gdi("device or present error"),
+            Some(DeviceFault::Recoverable) => {
+                self.gpu_rebuild_requested = true;
+            }
+            None => {}
         }
+    }
+
+    /// 重建共享设备时清理本窗口的旧 GPU 表面与绘制缓存。
+    fn reset_gpu_surface(&mut self) {
+        // 丢弃旧 Surface 会连带释放交换链、D2D 位图与 DirectComposition 视觉树。
+        self.surface = None;
+        self.panel = None;
+        self.upstream_paint = None;
+        self.upstream_caption_paint = None;
+        self.present_retry = true;
+        self.gpu_rebuild_requested = false;
+        self.frame_presented = false;
+        self.frame_deferred = false;
+    }
+
+    /// 覆盖层窗口句柄是否仍然有效。
+    fn window_valid(&self) -> bool {
+        unsafe { IsWindow(self.hwnd) != 0 }
+    }
+
+    /// 窗口句柄失效时重建窗口与 GPU 表面（交换链与视觉树都绑定在旧句柄上）。
+    fn recreate_window(&mut self) -> bool {
+        unsafe { DestroyWindow(self.hwnd) };
+        match create_overlay_window(self.module, self.gpu.is_some()) {
+            Ok(hwnd) => {
+                self.hwnd = hwnd;
+                self.surface = None;
+                self.panel = None;
+                self.upstream_paint = None;
+                self.upstream_caption_paint = None;
+                self.present_retry = true;
+                self.visible = false;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// 让本窗口下一帧整块重画（游戏窗口被重建、位置/尺寸变化后用）。
+    fn invalidate_paint(&mut self) {
+        self.panel = None;
+        self.upstream_paint = None;
+        self.upstream_caption_paint = None;
+        self.present_retry = true;
+    }
+
+    /// 本窗口是否还有时间驱动的动画在跑（切句、展开收起、退出淡出）。
+    fn window_animation_active(&self) -> bool {
+        self.broadcast_slide.is_some()
+            || self.radio_switch.is_some()
+            || self.panel_motion.is_some()
+            || self.panel_collapse.is_some()
+            || self.card_exit_started.is_some()
     }
 
     fn render(
@@ -457,6 +554,7 @@ impl CaptionWindow {
         if self.panel == Some(panel)
             && self.visible
             && !dirty
+            && !self.present_retry
             && self
                 .surface
                 .as_ref()
@@ -518,13 +616,26 @@ impl CaptionWindow {
                     surface.clip_to(clip);
                 }
             }
-            if surface.present(self.hwnd, x, y) {
-                if !self.visible {
-                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+            match surface.present(self.hwnd, x, y) {
+                PresentStatus::Presented => {
+                    self.present_retry = false;
+                    self.frame_presented = true;
+                    if !self.visible {
+                        // 恢复可见：SW_SHOWNOACTIVATE 与 SW_SHOWNA 同值，不抢焦点。
+                        unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                    }
+                    self.panel = Some(panel);
+                    self.visible = true;
+                    return RenderOutcome::Presented;
                 }
-                self.panel = Some(panel);
-                self.visible = true;
-                return RenderOutcome::Presented;
+                PresentStatus::Deferred => {
+                    // 本帧没提交（队列里还有上一帧）：不算失败，但必须下一帧重试。
+                    self.frame_deferred = true;
+                    self.present_retry = true;
+                }
+                PresentStatus::Failed => {
+                    self.present_retry = true;
+                }
             }
         }
         RenderOutcome::Failed
@@ -1160,29 +1271,40 @@ impl CaptionWindow {
         }
         super::frame_timing::record_since(super::frame_timing::PAINT, paint_started);
         let present_started = Instant::now();
-        let presented = surface.present(self.hwnd, screen_x, screen_y);
+        let status = surface.present(self.hwnd, screen_x, screen_y);
         super::frame_timing::record_since(super::frame_timing::PRESENT, present_started);
-        if presented {
-            if !self.visible {
-                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
-                self.visible = true;
+        match status {
+            PresentStatus::Presented => {
+                self.present_retry = false;
+                self.frame_presented = true;
+                if !self.visible {
+                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                    self.visible = true;
+                }
+                // 上一帧的指令缓冲先还回引擎，本帧的缓冲移交给画面缓存。
+                if let Some(old) = self.upstream_caption_paint.take() {
+                    self.upstream_captions.recycle_elements(old.elements);
+                }
+                self.upstream_caption_paint = Some(UpstreamPaintCache::new(
+                    frame.elements,
+                    frame.bounds,
+                    origin,
+                    size,
+                    scale,
+                    font_family,
+                    true,
+                    physical_spacing,
+                ));
             }
-            // 上一帧的指令缓冲先还回引擎，本帧的缓冲移交给画面缓存。
-            if let Some(old) = self.upstream_caption_paint.take() {
-                self.upstream_captions.recycle_elements(old.elements);
+            PresentStatus::Deferred => {
+                self.frame_deferred = true;
+                self.present_retry = true;
+                self.upstream_captions.recycle_elements(frame.elements);
             }
-            self.upstream_caption_paint = Some(UpstreamPaintCache::new(
-                frame.elements,
-                frame.bounds,
-                origin,
-                size,
-                scale,
-                font_family,
-                true,
-                physical_spacing,
-            ));
-        } else {
-            self.upstream_captions.recycle_elements(frame.elements);
+            PresentStatus::Failed => {
+                self.present_retry = true;
+                self.upstream_captions.recycle_elements(frame.elements);
+            }
         }
     }
 
@@ -1422,29 +1544,40 @@ impl CaptionWindow {
         }
         super::frame_timing::record_since(super::frame_timing::PAINT, paint_started);
         let present_started = Instant::now();
-        let presented = surface.present(self.hwnd, screen_x, screen_y);
+        let status = surface.present(self.hwnd, screen_x, screen_y);
         super::frame_timing::record_since(super::frame_timing::PRESENT, present_started);
-        if presented {
-            if !self.visible {
-                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
-                self.visible = true;
+        match status {
+            PresentStatus::Presented => {
+                self.present_retry = false;
+                self.frame_presented = true;
+                if !self.visible {
+                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                    self.visible = true;
+                }
+                // 上一帧的指令缓冲先还回引擎，本帧的缓冲移交给画面缓存。
+                if let Some(old) = self.upstream_paint.take() {
+                    self.upstream.recycle_elements(old.elements);
+                }
+                self.upstream_paint = Some(UpstreamPaintCache::new(
+                    frame.elements,
+                    frame.bounds,
+                    origin,
+                    size,
+                    scale,
+                    font_family,
+                    false,
+                    physical_spacing,
+                ));
             }
-            // 上一帧的指令缓冲先还回引擎，本帧的缓冲移交给画面缓存。
-            if let Some(old) = self.upstream_paint.take() {
-                self.upstream.recycle_elements(old.elements);
+            PresentStatus::Deferred => {
+                self.frame_deferred = true;
+                self.present_retry = true;
+                self.upstream.recycle_elements(frame.elements);
             }
-            self.upstream_paint = Some(UpstreamPaintCache::new(
-                frame.elements,
-                frame.bounds,
-                origin,
-                size,
-                scale,
-                font_family,
-                false,
-                physical_spacing,
-            ));
-        } else {
-            self.upstream.recycle_elements(frame.elements);
+            PresentStatus::Failed => {
+                self.present_retry = true;
+                self.upstream.recycle_elements(frame.elements);
+            }
         }
     }
 
@@ -1840,6 +1973,8 @@ const VSYNC_MIN_FRAME_FALLBACK: Duration = Duration::from_micros(4_500);
 const HALVE_REFRESH_ABOVE_HZ: u32 = 200;
 /// 每隔多少帧重新探测一次刷新率（切换显示器/改分辨率/换刷新率时跟上）。
 const REFRESH_PROBE_FRAMES: u32 = 240;
+/// GPU 路径下 Present 被延后时的重试间隔：短等待，尽快把这一帧补上。
+const GPU_RETRY_WAIT: Duration = Duration::from_millis(1);
 
 /// 查询合成器的真实刷新率并换算成「两次提交的最小间隔」。
 ///
@@ -1891,6 +2026,11 @@ struct FramePacer {
     min_frame: Duration,
     /// 距离下次重新探测刷新率还差多少帧。
     probe_countdown: u32,
+    /// 最近一次真正提交上屏的时刻：GPU 路径的相位基准。
+    ///
+    /// `Present` 不再阻塞后，节拍完全由这里推出来：下一帧最早在
+    /// 「上次提交 + 一个刷新周期」提交，既不忙等也不会把刷新率拉爆。
+    last_present: Option<Instant>,
 }
 
 impl FramePacer {
@@ -1912,6 +2052,7 @@ impl FramePacer {
             instant_flushes: 0,
             min_frame: probe_min_frame().unwrap_or(VSYNC_MIN_FRAME_FALLBACK),
             probe_countdown: REFRESH_PROBE_FRAMES,
+            last_present: None,
         }
     }
 
@@ -1927,22 +2068,11 @@ impl FramePacer {
         }
     }
 
-    /// 等到下一帧可以提交。
+    /// 等到下一帧可以提交（GDI 路径）。
     ///
-    /// `gpu_active` 为 true 时 GPU 路径的交换链 `Present(1, 0)` 已经按刷新周期阻塞，
-    /// 这里不再 `DwmFlush`（否则每帧会叠两次 vsync）；只用高精度定时器兜底空闲帧
-    /// （画面未变化没有 Present）或 Present 没有阻塞（合成器/远程桌面立即返回）的情况，
-    /// 把节拍压在刷新周期上。`QualityGovernor` 的 30fps 降级仍通过额外调用本函数生效。
-    fn wait(&mut self, gpu_active: bool) {
-        if gpu_active {
-            self.refresh_rate();
-            let interval = self.min_frame * 4 / 3;
-            if Instant::now().saturating_duration_since(self.last) < self.min_frame {
-                self.wait_until(self.last + interval);
-            }
-            self.last = Instant::now();
-            return;
-        }
+    /// 优先 `DwmFlush` 对齐桌面合成器的刷新节拍；合成器不可用（远程桌面、关闭 DWM）
+    /// 时退回高精度定时器。`QualityGovernor` 的 30fps 降级通过额外调用本函数生效。
+    fn wait_cpu(&mut self) {
         if self.vsync {
             self.refresh_rate();
             let before = Instant::now();
@@ -1991,6 +2121,52 @@ impl FramePacer {
         }
         let deadline = self.next;
         self.wait_until(deadline);
+        self.last = Instant::now();
+    }
+
+    /// GPU 路径的等待：Present 不再阻塞，节拍完全由刷新率相位控制。
+    ///
+    /// - `presented_at`：本帧真正提交成功的时刻（有则说明这一帧已经上屏）。
+    ///   下一帧最早在「上次提交 + 一个刷新周期」提交，不会早到撞上还没翻转的帧，
+    ///   也不会把刷新率拉爆；`extra_cycles` 是 `QualityGovernor` 的 30fps 降级拍数。
+    /// - `deferred`：本帧 Present 返回「上一帧还在绘制」，本帧没有提交。
+    ///   这时按上一帧的相位等到那个刷新点就立刻重试，不整周期空等。
+    /// - 两者都没有：画面静止，按空闲节拍醒来轮询状态（不忙等）。
+    fn wait_gpu(&mut self, presented_at: Option<Instant>, deferred: bool, extra_cycles: u32) {
+        self.refresh_rate();
+        let period = self.min_frame * 4 / 3;
+        let now = Instant::now();
+        if let Some(at) = presented_at {
+            self.last_present = Some(at);
+        }
+        if deferred {
+            let deadline = match self.last_present {
+                Some(last) if last + period > now => last + period,
+                _ => now + GPU_RETRY_WAIT,
+            };
+            self.wait_until(deadline);
+            self.last = Instant::now();
+            return;
+        }
+        if let Some(last) = self.last_present {
+            let deadline = last + period * (1 + extra_cycles);
+            if deadline > now {
+                self.wait_until(deadline);
+            } else if extra_cycles > 0 {
+                // 降级到约 30fps：再等一个刷新周期。
+                self.wait_until(now + period);
+            } else {
+                // 画面静止（这一帧没有提交）：按空闲节拍醒来轮询状态，不忙等。
+                self.wait_until(now + FRAME_INTERVAL);
+            }
+            self.last = Instant::now();
+            return;
+        }
+        // 还没有提交过（刚启动或一直在跳过）：沿用原来的空闲节拍，不忙等。
+        let interval = period * (1 + extra_cycles);
+        if now.saturating_duration_since(self.last) < self.min_frame || extra_cycles > 0 {
+            self.wait_until(self.last + interval);
+        }
         self.last = Instant::now();
     }
 
@@ -2199,7 +2375,10 @@ impl Window {
             .map(|_| CaptionWindow::create(module, gpu_device.clone()))
             .collect::<Result<_>>()?;
         let police_card = CaptionWindow::create(module, gpu_device.clone())?;
-        let lyrics_window = CaptionWindow::create(module, gpu_device.clone())?;
+        let mut lyrics_window = CaptionWindow::create(module, gpu_device.clone())?;
+        // 歌词窗口启用 GPU 持久后台位图：逐字进度变化时只重画变化的行带，
+        // 静态行（上一句、下一句、曲名歌手）零成本。
+        lyrics_window.retained_gpu = true;
         Ok(Self {
             windows,
             police_card,
@@ -2214,6 +2393,130 @@ impl Window {
         self.windows.iter().any(|window| window.gpu.is_some())
             || self.police_card.gpu.is_some()
             || self.lyrics_window.gpu.is_some()
+    }
+
+    /// 是否有时间驱动的动画在跑（歌词滑入、警频切句、面板展开收起、卡片退场）。
+    fn time_animation_active(&self) -> bool {
+        self.lyrics.animating()
+            || self
+                .windows
+                .iter()
+                .any(CaptionWindow::window_animation_active)
+            || self.police_card.window_animation_active()
+            || self.lyrics_window.window_animation_active()
+    }
+
+    /// 是否还欠一帧动画终态（卡片淡入/高亮/高度过渡结束后要补的那一帧）。
+    fn animation_settlement_pending(&self) -> bool {
+        self.windows
+            .iter()
+            .any(|window| window.animation_settlement.pending())
+            || self.police_card.animation_settlement.pending()
+            || self.lyrics_window.animation_settlement.pending()
+    }
+
+    /// 处理 GPU 故障：致命错误退 GDI；设备丢失按退避与次数上限重建共享设备。
+    ///
+    /// 重建流程：先查旧设备的 `IDXGIFactory::IsCurrent()` 与
+    /// `IDCompositionDevice::CheckDeviceState()`（写进日志便于事后定位），再丢掉
+    /// 各窗口的旧交换链与视觉树，最后重建共享设备并挂回各窗口；重建失败按
+    /// `RebuildLimiter` 的退避重试，超过上限才退 GDI。
+    fn handle_gpu_faults(
+        &mut self,
+        now: Instant,
+        log: &Path,
+        limiter: &mut RebuildLimiter,
+        clock: Instant,
+    ) {
+        let mut recoverable = false;
+        let mut fatal = false;
+        for window in self
+            .windows
+            .iter_mut()
+            .chain([&mut self.police_card, &mut self.lyrics_window])
+        {
+            match window.surface.as_ref().and_then(Surface::gpu_fault) {
+                Some(DeviceFault::Fatal) => fatal = true,
+                Some(DeviceFault::Recoverable) => recoverable = true,
+                None => {}
+            }
+            if window.gpu_rebuild_requested {
+                recoverable = true;
+            }
+        }
+        if fatal {
+            for window in self
+                .windows
+                .iter_mut()
+                .chain([&mut self.police_card, &mut self.lyrics_window])
+            {
+                window.fallback_to_gdi("device or present error");
+            }
+            return;
+        }
+        if !recoverable {
+            return;
+        }
+        let now_ns = now
+            .saturating_duration_since(clock)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        match limiter.decide(now_ns) {
+            RebuildDecision::Backoff => {}
+            RebuildDecision::Exhausted => {
+                for window in self
+                    .windows
+                    .iter_mut()
+                    .chain([&mut self.police_card, &mut self.lyrics_window])
+                {
+                    window.fallback_to_gdi("GPU device lost; rebuild budget exhausted");
+                }
+            }
+            RebuildDecision::Attempt => {
+                limiter.begin_attempt(now_ns);
+                let healthy = self
+                    .windows
+                    .iter()
+                    .chain([&self.police_card, &self.lyrics_window])
+                    .find_map(|window| window.gpu.as_ref())
+                    .is_some_and(|device| device.healthy());
+                match gpu::GpuDevice::new() {
+                    Ok(device) => {
+                        limiter.record_success();
+                        for window in self
+                            .windows
+                            .iter_mut()
+                            .chain([&mut self.police_card, &mut self.lyrics_window])
+                        {
+                            window.reset_gpu_surface();
+                            window.gpu = Some(device.clone());
+                        }
+                        record(
+                            log,
+                            &format!(
+                                "HearClear GPU device rebuilt after device loss (old device healthy={healthy})"
+                            ),
+                        );
+                    }
+                    Err(error) => {
+                        limiter.record_failure(now_ns);
+                        record(
+                            log,
+                            &format!("HearClear GPU device rebuild failed: {error}"),
+                        );
+                        if limiter.decide(now_ns) == RebuildDecision::Exhausted {
+                            for window in self
+                                .windows
+                                .iter_mut()
+                                .chain([&mut self.police_card, &mut self.lyrics_window])
+                            {
+                                window.fallback_to_gdi("GPU device rebuild failed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn run(
@@ -2246,6 +2549,11 @@ impl Window {
         let mut channel_keys = Channel::ALL.map(|_| KeyPress::default());
         let mut pacer = FramePacer::new();
         let mut governor = QualityGovernor::new();
+        // 设备重建的退避与次数上限（纯逻辑在 `present_policy` 里）。
+        let mut rebuild_limiter = RebuildLimiter::new();
+        let rebuild_clock = Instant::now();
+        // 上一帧看到的游戏前台窗口句柄：游戏窗口被重建时用来发现并整块重画。
+        let mut last_game_window: Option<HWND> = None;
         if let Some(note) = self.render_note.take() {
             record(log, &note);
         }
@@ -2269,6 +2577,9 @@ impl Window {
                 if let Some(note) = window.render_note.take() {
                     record(log, &note);
                 }
+                // 每帧重置提交状态：帧调度要知道这一帧有没有真的上屏。
+                window.frame_presented = false;
+                window.frame_deferred = false;
             }
             let now = Instant::now();
             let refresh = now >= next_refresh;
@@ -2324,6 +2635,34 @@ impl Window {
                 }
             }
             let foreground = foreground_bounds(pid);
+            // 游戏窗口被兼容层/分辨率切换重建后，前台窗口句柄会换新：
+            // 覆盖层是独立的顶层窗口，不会跟着游戏窗口一起消失，但要整块重画一次，
+            // 按新的位置与尺寸重新提交画面。
+            let game_window = foreground_window(pid);
+            if game_window != last_game_window {
+                if last_game_window.is_some() {
+                    record(log, "HearClear game window replaced; overlay repainting");
+                }
+                last_game_window = game_window;
+                for window in self
+                    .windows
+                    .iter_mut()
+                    .chain([&mut self.police_card, &mut self.lyrics_window])
+                {
+                    window.invalidate_paint();
+                }
+            }
+            // 覆盖层窗口句柄失效（被外部销毁）：重建窗口与交换链/视觉树，
+            // 重建失败按现有逻辑退 GDI。
+            for window in self
+                .windows
+                .iter_mut()
+                .chain([&mut self.police_card, &mut self.lyrics_window])
+            {
+                if !window.window_valid() && !window.recreate_window() {
+                    window.fallback_to_gdi("overlay window handle lost");
+                }
+            }
             let key = |vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
             let modifiers = Modifiers {
                 ctrl: key(VK_CONTROL),
@@ -2645,6 +2984,14 @@ impl Window {
                     view.draw(surface, style, displays[index], lyrics_mode, now, animate)
                 },
             );
+            // 设备丢失：可恢复的先重建共享设备，致命的退回 GDI。
+            self.handle_gpu_faults(Instant::now(), log, &mut rebuild_limiter, rebuild_clock);
+            let any_presented = self.windows.iter().any(|window| window.frame_presented)
+                || self.police_card.frame_presented
+                || self.lyrics_window.frame_presented;
+            let any_deferred = self.windows.iter().any(|window| window.frame_deferred)
+                || self.police_card.frame_deferred
+                || self.lyrics_window.frame_deferred;
             if refresh {
                 if let Some(report) = &mut report {
                     let display = HudStatus {
@@ -2701,10 +3048,28 @@ impl Window {
             let commit_ns = pacer.commit_period_ns();
             governor.observe(total_ns, commit_ns);
             let gpu_present = self.gpu_presenting();
-            pacer.wait(gpu_present);
             // 降级第 2 级：重绘频率降到约 30fps（每帧多等几个合成周期）。
-            for _ in 0..governor.extra_waits(commit_ns) {
-                pacer.wait(gpu_present);
+            let extra = governor.extra_waits(commit_ns);
+            // 这一帧要不要画：有内容变化或动画在跑才画；上一帧没提交成功就重试。
+            let activity = crate::present_policy::FrameActivity {
+                content_changed: any_presented,
+                animating: crate::present_policy::animation_running(
+                    self.time_animation_active(),
+                    self.animation_settlement_pending(),
+                ),
+                present_deferred: any_deferred,
+            };
+            let action = crate::present_policy::frame_action(activity);
+            let deferred = matches!(action, crate::present_policy::FrameAction::Retry);
+            if gpu_present {
+                // GPU 路径：Present 不阻塞，节拍由刷新率相位控制。
+                let presented_at = any_presented.then(Instant::now);
+                pacer.wait_gpu(presented_at, deferred, extra);
+            } else {
+                pacer.wait_cpu();
+                for _ in 0..extra {
+                    pacer.wait_cpu();
+                }
             }
         }
     }
@@ -2739,11 +3104,21 @@ fn reload_layout(path: Option<&Path>, log: &Path) -> Option<HudLayout> {
     }
 }
 
-fn foreground_bounds(pid: u32) -> Option<[i32; 4]> {
+/// 当前前台窗口是不是游戏进程的窗口（游戏窗口被兼容层/分辨率切换重建后，
+/// 这里返回的是新句柄）。
+fn foreground_window(pid: u32) -> Option<HWND> {
     let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd == 0 {
+        return None;
+    }
     let mut owner = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
-    if owner != pid || unsafe { IsIconic(hwnd) } != 0 {
+    (owner == pid).then_some(hwnd)
+}
+
+fn foreground_bounds(pid: u32) -> Option<[i32; 4]> {
+    let hwnd = foreground_window(pid)?;
+    if unsafe { IsIconic(hwnd) } != 0 {
         return None;
     }
     let mut rect: RECT = unsafe { zeroed() };

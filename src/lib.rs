@@ -28,6 +28,7 @@ mod police_reset;
 mod police_sequence;
 mod police_status;
 mod police_waveform;
+pub mod present_policy;
 mod rolling_votes;
 mod settings;
 pub mod settings_layout;

@@ -305,6 +305,8 @@ pub struct Surface {
     /// GPU 后端（D3D11 + D2D + DirectComposition 交换链）。`None` 时走上面的 GDI 光栅路径。
     /// DIB 画布在 GPU 模式下也保留（容量同步增长），运行时 GPU 失败可立即切回 GDI 回退。
     gpu: Option<super::gpu::GpuSurface>,
+    /// 是否启用 GPU 持久后台位图（逐行脏区重画；只有歌词窗口启用）。
+    retained: bool,
     /// 本帧的整帧输出裁剪（面板展开/收起的 reveal 动画）。GDI 画完后用 `clip_to` 清零外部像素；
     /// GPU 路径在绘制前设置，所有绘制自动与此裁剪求交，避免绘制后无法擦除已提交图元。
     output_clip: Option<[i32; 4]>,
@@ -339,6 +341,7 @@ impl Surface {
             text_clip: None,
             clip_rect: None,
             gpu: None,
+            retained: false,
             output_clip: None,
         })
     }
@@ -362,9 +365,30 @@ impl Surface {
         self.gpu.is_some()
     }
 
-    /// GPU 后端是否报告了设备/呈现错误（下一帧由窗口切回 GDI 回退）。
-    pub fn gpu_failed(&self) -> bool {
-        self.gpu.as_ref().is_some_and(|gpu| gpu.failed())
+    /// GPU 后端报告的故障分类：可恢复（设备丢失，走重建）或致命（退 GDI）。
+    pub fn gpu_fault(&self) -> Option<crate::present_policy::DeviceFault> {
+        self.gpu.as_ref().and_then(|gpu| gpu.fault())
+    }
+
+    /// 打开持久后台位图模式：本窗口的绘制先落到持久位图，`present` 时整块复制
+    /// 到交换链。这样逐行更新时只需要重画变化的行带（静态行零成本）。
+    pub fn enable_retained(&mut self) {
+        self.retained = true;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_retained();
+        }
+    }
+
+    /// 本帧是否可以只重画一个行带（GPU 持久模式已就绪）。
+    pub fn can_partial_band(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|gpu| gpu.can_partial_band())
+    }
+
+    /// 把本帧的整帧清空改成只清空这个行带（GPU 持久模式）。
+    pub fn mark_partial_band(&mut self, band: [i32; 4]) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.mark_partial_band(band);
+        }
     }
 
     /// 丢弃 GPU 后端，保留 DIB 画布与测量缓存，后续按 GDI 路径继续渲染。
@@ -446,8 +470,12 @@ impl Surface {
             self.text_clip = None;
             self.output_clip = None;
             if let Some(gpu) = self.gpu.as_mut() {
-                // GPU 交换链缓冲与容量同步只增不减；失败只置 failed 标记，由上层回退 GDI。
+                // GPU 交换链缓冲与容量同步只增不减；失败只记故障，由上层决定重建或回退 GDI。
                 let _ = gpu.resize(canvas_width, canvas_height);
+                if self.retained {
+                    // 持久后台位图模式在扩容后继续沿用（位图本身按新容量重建）。
+                    gpu.set_retained();
+                }
             }
         }
         self.view = [width, height];
@@ -1279,9 +1307,30 @@ impl Surface {
         // 行数用排版给出的真实行数：文本被截断成几行，逐字进度就按几行摊算，
         // 不再靠「可用高度 ÷ 行高」反推（反推会把半行也算进去，切点就会落在
         // 别的行上）。
-        let (line_height, lines) = match rendered {
-            Some((height, count)) if flags & SINGLE == 0 => (height, count),
-            _ => (bounds[3] - bounds[1], 1),
+        let (line_height, lines, glyph_edges) = match rendered {
+            Some((height, count, edges)) if flags & SINGLE == 0 => (height, count, edges),
+            Some((_, _, edges)) => (bounds[3] - bounds[1], 1, edges),
+            None => (bounds[3] - bounds[1], 1, Vec::new()),
+        };
+        // 逐字切点：按行吸附到 DirectWrite 给的字形簇边界（绝对 x 坐标），
+        // 比例字体下不会切在半个字中间；拿不到边界时退回线性切点。
+        let cuts: Vec<i32> = match progress {
+            Some(progress) => (0..lines)
+                .map(|line| {
+                    let edges = glyph_edges
+                        .get(line as usize)
+                        .map(|row| {
+                            row.iter()
+                                .map(|&x| bounds[0] + x.round() as i32)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    crate::lyric_layout::snapped_row_cut(
+                        bounds[0], bounds[2], progress, lines, line, &edges,
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
         };
         let near = weights.near;
         let edge = weights.edge;
@@ -1301,14 +1350,18 @@ impl Surface {
             }
             source[sy as usize * canvas_width + sx as usize][0]
         };
+        let cut_at = |y: i32| -> i32 {
+            if progress.is_none() {
+                return right;
+            }
+            let line = ((y - bounds[1]) / line_height).clamp(0, lines - 1);
+            cuts.get(line as usize).copied().unwrap_or(right)
+        };
         if plain {
             // 纯色字形（有底板的状态卡/字幕条）：不需要逐像素采样邻域做描边，
             // 直接把遮罩覆盖率乘上颜色叠加，省掉每像素十几次采样。
             for y in top..bottom {
-                let cut = progress.map_or(right, |progress| {
-                    let line = ((y - bounds[1]) / line_height).clamp(0, lines - 1);
-                    crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line)
-                });
+                let cut = cut_at(y);
                 for x in left..right {
                     let fill = sample(x, y);
                     if fill == 0 {
@@ -1335,10 +1388,7 @@ impl Surface {
             return;
         }
         for y in top..bottom {
-            let cut = progress.map_or(right, |progress| {
-                let line = ((y - bounds[1]) / line_height).clamp(0, lines - 1);
-                crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line)
-            });
+            let cut = cut_at(y);
             for x in left..right {
                 let fill = sample(x, y);
                 let mut ring = fill
@@ -1386,7 +1436,8 @@ impl Surface {
     }
 
     /// 准备字形遮罩：命中 `last_mask` 时按整数偏移复用，否则调用 DirectWrite /
-    /// GDI 栅格化并刷新缓存。返回（可采样区域，相对锚点的平移，新栅格化的行数与行高）。
+    /// GDI 栅格化并刷新缓存。返回（可采样区域，相对锚点的平移，
+    /// 新栅格化的行数、行高与每行字形簇边界）。
     #[allow(clippy::too_many_arguments)]
     fn prepare_mask(
         &mut self,
@@ -1398,7 +1449,7 @@ impl Surface {
         face: FontFace,
         flags: u32,
         cacheable: bool,
-    ) -> ([i32; 4], [i32; 2], Option<(i32, i32)>) {
+    ) -> ([i32; 4], [i32; 2], Option<(i32, i32, Vec<Vec<f32>>)>) {
         // 同一条文字（例如 16 层阴影的各个偏移）只有位置不同：字形遮罩可以直接
         // 复用，按整数偏移读取覆盖度，省掉重复的 DirectWrite 排版与栅格化。
         let reused = if cacheable {
@@ -1435,7 +1486,7 @@ impl Surface {
             .text_engine
             .as_ref()
             .and_then(|engine| {
-                engine.mask(
+                engine.mask_with_edges(
                     dc,
                     raw_dirty,
                     bounds,
@@ -1446,7 +1497,8 @@ impl Surface {
             })
             .unwrap_or_else(|| {
                 let font = self.fallback_font(text, size, bold, face);
-                self.gdi_mask(dc, raw_dirty, bounds, text, font, flags)
+                let (height, lines) = self.gdi_mask(dc, raw_dirty, bounds, text, font, flags);
+                (height, lines, Vec::new())
             });
         if cacheable {
             self.last_mask = Some(TextMaskCache {
@@ -1759,10 +1811,17 @@ impl Surface {
         }
     }
 
-    pub fn present(&mut self, hwnd: HWND, x: i32, y: i32) -> bool {
+    /// 提交一帧。`Deferred` 表示本帧没提交（`DXGI_ERROR_WAS_STILL_DRAWING`），
+    /// 不是失败：调用方下一帧必须重试，不能把它当成「已经上屏」。
+    pub fn present(&mut self, hwnd: HWND, x: i32, y: i32) -> PresentStatus {
         let view = self.view;
         if let Some(gpu) = self.gpu.as_mut() {
-            return gpu.present(x, y, view);
+            return match gpu.present(x, y, view) {
+                crate::present_policy::PresentOutcome::Presented => PresentStatus::Presented,
+                crate::present_policy::PresentOutcome::Retry => PresentStatus::Deferred,
+                crate::present_policy::PresentOutcome::Recoverable
+                | crate::present_policy::PresentOutcome::Fatal => PresentStatus::Failed,
+            };
         }
         let where_to = POINT { x, y };
         // 只提交本帧用到的那一块（左上角），位图本身可以比它大。
@@ -1777,7 +1836,7 @@ impl Surface {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        unsafe {
+        let updated = unsafe {
             UpdateLayeredWindow(
                 hwnd,
                 0,
@@ -1789,8 +1848,22 @@ impl Surface {
                 &blend,
                 ULW_ALPHA,
             ) != 0
+        };
+        if updated {
+            PresentStatus::Presented
+        } else {
+            PresentStatus::Failed
         }
     }
+}
+
+/// 一次提交的结局：`Presented` 已上屏，`Deferred` 本帧没提交（下一帧重试），
+/// `Failed` 提交失败（设备丢失或回退 GDI）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentStatus {
+    Presented,
+    Deferred,
+    Failed,
 }
 
 #[cfg(test)]
@@ -1845,7 +1918,7 @@ mod tests {
         assert!(engine.fit(&words, normal / 2, style).unwrap() < words.len());
         let rect = [0, 0, 280, 56];
         assert!(engine
-            .mask(surface.mask.dc, rect, rect, &words, style, LEFT | SINGLE)
+            .mask_with_edges(surface.mask.dc, rect, rect, &words, style, LEFT | SINGLE)
             .is_some());
         let pixels = surface.mask.pixels();
         assert!(pixels.iter().any(|pixel| pixel[0] > 200));

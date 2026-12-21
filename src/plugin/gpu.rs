@@ -25,6 +25,9 @@ use super::{
 use crate::police_status::upstream::{
     Color, Element, Painter, Rect, ShadowTap, Stroke, TextRun, VAlign, Weight,
 };
+use crate::present_policy::{
+    classify_device_fault, classify_present_code, DeviceFault, PresentOutcome,
+};
 use std::{collections::HashMap, ffi::c_void, mem::ManuallyDrop, rc::Rc};
 use windows::{
     core::Interface,
@@ -57,8 +60,9 @@ use windows::{
             Dxgi::{
                 CreateDXGIFactory2, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput,
                 IDXGISurface, IDXGISwapChain1, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT,
-                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT,
             },
         },
         UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER},
@@ -239,6 +243,17 @@ impl GpuDevice {
             },
         )
     }
+
+    /// 重建前检查设备状态：DXGI 工厂是否仍是当前工厂，DirectComposition 设备是否可用。
+    pub(super) fn healthy(&self) -> bool {
+        unsafe {
+            self.factory.IsCurrent().as_bool()
+                && self
+                    .dcomp
+                    .CheckDeviceState()
+                    .is_ok_and(|state| state.as_bool())
+        }
+    }
 }
 
 fn create_rendering_params(
@@ -275,20 +290,36 @@ fn create_rendering_params(
     }
 }
 
+/// 持久后台位图待清空区域：整帧重画清全部，逐行更新只清变化行带。
+#[derive(Clone, Copy)]
+enum PendingClear {
+    Full,
+    Band([i32; 4]),
+}
+
 /// 单个 overlay 窗口的 GPU 画布：交换链 + D2D 设备上下文 + DirectComposition 视觉树。
 pub(super) struct GpuSurface {
     device: Rc<GpuDevice>,
     hwnd: WinHwnd,
     swap_chain: IDXGISwapChain1,
+    /// 交换链 backbuffer 对应的 D2D 位图（直接模式画在它上面；持久模式只用于拷回）。
     target: Option<ID2D1Bitmap1>,
     context: ID2D1DeviceContext,
-    _composition_target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    composition_target: IDCompositionTarget,
+    visual: IDCompositionVisual,
     brush: ID2D1SolidColorBrush,
     /// 交换链缓冲尺寸（只增不减，与 `Surface` 的容量一致）。
     buffer: [i32; 2],
     drawing: bool,
-    failed: bool,
+    /// 首次故障决定后续处理：可恢复走重建，致命退 GDI。
+    fault: Option<DeviceFault>,
+    /// 持久后台位图模式（歌词窗口逐行脏区重画用）：所有绘制先落到 `backing`，
+    /// `present` 时整块复制到交换链。其它窗口保持直接画交换链。
+    retained: bool,
+    /// 持久后台位图（容量大小；既是渲染目标也可作为拷贝源）。
+    backing: Option<ID2D1Bitmap1>,
+    /// 本帧开始前需要清空的范围（`clear()` 记下，第一次真正绘制前执行）。
+    pending_clear: Option<PendingClear>,
     window: Option<[i32; 4]>,
     layer: Option<ID2D1Layer>,
     round_cap: Option<ID2D1StrokeStyle>,
@@ -371,12 +402,15 @@ impl GpuSurface {
                 swap_chain,
                 target: None,
                 context,
-                _composition_target: composition_target,
-                _visual: visual,
+                composition_target,
+                visual,
                 brush,
                 buffer: [width, height],
                 drawing: false,
-                failed: false,
+                fault: None,
+                retained: false,
+                backing: None,
+                pending_clear: None,
                 window: None,
                 layer: None,
                 round_cap: None,
@@ -388,16 +422,66 @@ impl GpuSurface {
         }
     }
 
-    pub(super) fn failed(&self) -> bool {
-        self.failed
+    pub(super) fn fault(&self) -> Option<DeviceFault> {
+        self.fault
+    }
+
+    fn record_fault(&mut self, fault: DeviceFault) {
+        // 第一次故障定性为准：设备丢失后后续调用往往报别的错，不能把可恢复
+        // 覆盖成致命而跳过重建。
+        if self.fault.is_none() {
+            self.fault = Some(fault);
+        }
+    }
+
+    fn record_error(&mut self, error: &windows::core::Error) -> PresentOutcome {
+        let fault = classify_device_fault(error.code().0);
+        self.record_fault(fault);
+        match fault {
+            DeviceFault::Recoverable => PresentOutcome::Recoverable,
+            DeviceFault::Fatal => PresentOutcome::Fatal,
+        }
+    }
+
+    fn fault_outcome(&self) -> PresentOutcome {
+        match self.fault {
+            Some(DeviceFault::Recoverable) => PresentOutcome::Recoverable,
+            _ => PresentOutcome::Fatal,
+        }
+    }
+
+    /// 打开歌词窗口的持久后台位图模式（逐行脏区重画）。
+    pub(super) fn set_retained(&mut self) {
+        if !self.retained {
+            self.retained = true;
+            self.pending_clear = Some(PendingClear::Full);
+        }
+    }
+
+    /// 是否可以在本帧只重画某个行带（持久位图已存在且本帧还没开始绘制）。
+    pub(super) fn can_partial_band(&self) -> bool {
+        self.retained && self.backing.is_some() && self.fault.is_none() && !self.drawing
+    }
+
+    /// 把本帧的整帧清空改成「只清空这个行带」；调用方之后只重画该行带。
+    pub(super) fn mark_partial_band(&mut self, band: [i32; 4]) {
+        if !self.can_partial_band() {
+            return;
+        }
+        if matches!(self.pending_clear, Some(PendingClear::Full)) {
+            self.pending_clear = Some(PendingClear::Band(band));
+        }
     }
 
     fn create_target(&mut self) -> Result<(), String> {
         unsafe {
-            let back: IDXGISurface = self
-                .swap_chain
-                .GetBuffer(0)
-                .map_err(|error| format!("IDXGISwapChain::GetBuffer 失败: {error}"))?;
+            let back: IDXGISurface = match self.swap_chain.GetBuffer(0) {
+                Ok(back) => back,
+                Err(error) => {
+                    self.record_fault(classify_device_fault(error.code().0));
+                    return Err(format!("IDXGISwapChain::GetBuffer 失败: {error}"));
+                }
+            };
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -408,13 +492,47 @@ impl GpuSurface {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: ManuallyDrop::new(None),
             };
-            let target = self
+            let target = match self
                 .context
                 .CreateBitmapFromDxgiSurface(&back, Some(&props))
-                .map_err(|error| format!("CreateBitmapFromDxgiSurface 失败: {error}"))?;
-            self.context.SetTarget(&target);
+            {
+                Ok(target) => target,
+                Err(error) => {
+                    self.record_fault(classify_device_fault(error.code().0));
+                    return Err(format!("CreateBitmapFromDxgiSurface 失败: {error}"));
+                }
+            };
             self.target = Some(target);
             Ok(())
+        }
+    }
+
+    /// 释放所有 backbuffer 引用（EndDraw → SetTarget(None) → 位图），
+    /// 之后才能安全调用 `ResizeBuffers` 或丢弃整条交换链。
+    fn release_targets(&mut self) {
+        if self.drawing {
+            let ended = unsafe { self.context.EndDraw(None, None) };
+            self.drawing = false;
+            if let Err(error) = ended {
+                self.record_fault(classify_device_fault(error.code().0));
+            }
+        }
+        unsafe {
+            let _ = self.context.SetTarget(None::<&ID2D1Image>);
+        }
+        self.target = None;
+        self.backing = None;
+        self.pending_clear = None;
+    }
+
+    /// 释放交换链/视觉树/合成目标的引用（重建或销毁前按此顺序清理）。
+    fn release_composition(&mut self) {
+        self.release_targets();
+        unsafe {
+            let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
+            let _ = self
+                .composition_target
+                .SetRoot(None::<&IDCompositionVisual>);
         }
     }
 
@@ -425,21 +543,12 @@ impl GpuSurface {
         if width <= self.buffer[0] && height <= self.buffer[1] {
             return Ok(());
         }
-        if self.failed {
+        if self.fault.is_some() {
             return Err("GPU 画布已失效".to_owned());
         }
-        if self.drawing {
-            let ended = unsafe { self.context.EndDraw(None, None) };
-            self.drawing = false;
-            if let Err(error) = ended {
-                self.failed = true;
-                return Err(format!("EndDraw 失败: {error}"));
-            }
-        }
-        self.target = None;
-        unsafe {
-            self.context.SetTarget(None::<&ID2D1Image>);
-        }
+        // ResizeBuffers 前确保释放所有 backbuffer 引用：先 EndDraw，再 SetTarget(None)，
+        // 然后才释放 D2D 目标位图与持久后台位图。
+        self.release_targets();
         let resized = unsafe {
             self.swap_chain.ResizeBuffers(
                 0,
@@ -450,26 +559,125 @@ impl GpuSurface {
             )
         };
         if let Err(error) = resized {
-            self.failed = true;
+            let fault = classify_device_fault(error.code().0);
+            self.record_fault(fault);
             return Err(format!("ResizeBuffers 失败: {error}"));
         }
         self.buffer = [width, height];
         if let Err(error) = self.create_target() {
-            self.failed = true;
             return Err(error);
+        }
+        if self.retained {
+            self.pending_clear = Some(PendingClear::Full);
         }
         Ok(())
     }
 
+    fn ensure_backing(&mut self) -> bool {
+        if self.backing.is_some() {
+            return true;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            // 目标位图同时作为拷贝源：不能带 CANNOT_DRAW。
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let created = unsafe {
+            self.context.CreateBitmap(
+                D2D_SIZE_U {
+                    width: self.buffer[0] as u32,
+                    height: self.buffer[1] as u32,
+                },
+                None,
+                0,
+                &props,
+            )
+        };
+        match created {
+            Ok(bitmap) => {
+                self.backing = Some(bitmap);
+                self.pending_clear = Some(PendingClear::Full);
+                true
+            }
+            Err(error) => {
+                self.record_fault(classify_device_fault(error.code().0));
+                false
+            }
+        }
+    }
+
+    /// 在当前 target 上执行本帧待清空区域（整帧或某个行带）。
+    ///
+    /// 行带清空不能依赖 `Clear`（它会清整张目标），改用 COPY 混合把透明色
+    /// 直接写进裁剪后的矩形，其它行的像素保持原样。
+    fn apply_pending_clear(&mut self) {
+        let Some(clear) = self.pending_clear.take() else {
+            return;
+        };
+        let transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        match clear {
+            PendingClear::Full => unsafe {
+                self.context
+                    .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                self.context.Clear(Some(&transparent));
+            },
+            PendingClear::Band(band) => {
+                let canvas = [0, 0, self.buffer[0], self.buffer[1]];
+                let band = intersect(band, canvas);
+                if band[0] >= band[2] || band[1] >= band[3] {
+                    return;
+                }
+                let rect = device_rect(band);
+                unsafe {
+                    self.context
+                        .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
+                    self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    self.brush.SetColor(&transparent);
+                    self.context.FillRectangle(&rect, &self.brush);
+                    self.context
+                        .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                    self.context.PopAxisAlignedClip();
+                }
+            }
+        }
+    }
+
     fn ensure_draw(&mut self) -> bool {
-        if self.failed {
+        if self.fault.is_some() {
             return false;
         }
         if self.drawing {
             return true;
         }
+        if self.retained {
+            if !self.ensure_backing() {
+                return false;
+            }
+            let Some(backing) = self.backing.as_ref() else {
+                self.record_fault(DeviceFault::Fatal);
+                return false;
+            };
+            unsafe {
+                self.context.SetTarget(backing);
+                self.context.BeginDraw();
+            }
+            self.drawing = true;
+            self.apply_pending_clear();
+            return true;
+        }
         let Some(target) = self.target.as_ref() else {
-            self.failed = true;
+            self.record_fault(DeviceFault::Fatal);
             return false;
         };
         unsafe {
@@ -481,6 +689,14 @@ impl GpuSurface {
     }
 
     pub(super) fn clear(&mut self) {
+        if self.fault.is_some() {
+            return;
+        }
+        if self.retained {
+            // 持久模式：先记下整帧清空，等知道本帧有没有行带请求后再执行。
+            self.pending_clear = Some(PendingClear::Full);
+            return;
+        }
         if !self.ensure_draw() {
             return;
         }
@@ -497,17 +713,57 @@ impl GpuSurface {
         }
     }
 
-    /// 结束本帧绘制、定位窗口并按 vsync 提交交换链。返回 false 时上层退回 GDI。
-    pub(super) fn present(&mut self, x: i32, y: i32, view: [i32; 2]) -> bool {
-        if self.failed {
-            return false;
+    /// 结束本帧绘制、定位窗口并提交交换链。
+    ///
+    /// `Present(0, DXGI_PRESENT_DO_NOT_WAIT)` 不阻塞游戏线程；返回
+    /// `DXGI_ERROR_WAS_STILL_DRAWING` 时本帧没提交但不算失败（`Retry`），
+    /// 设备丢失码走 `Recoverable` 重建，其余错误按 `Fatal` 退 GDI。
+    pub(super) fn present(&mut self, x: i32, y: i32, view: [i32; 2]) -> PresentOutcome {
+        if self.fault.is_some() {
+            return self.fault_outcome();
         }
-        if self.drawing {
+        if self.retained {
+            if self.pending_clear.is_some() && !self.ensure_draw() {
+                return self.fault_outcome();
+            }
+            if self.drawing {
+                let ended = unsafe { self.context.EndDraw(None, None) };
+                self.drawing = false;
+                if let Err(error) = ended {
+                    return self.record_error(&error);
+                }
+            }
+            // 把持久后台位图整块复制到交换链 backbuffer：SOURCE_COPY 连透明像素一起覆盖，
+            // 不依赖 backbuffer 上一帧内容（flip 模型双缓冲内容不可依赖）。
+            let Some(swap_target) = self.target.as_ref() else {
+                self.record_fault(DeviceFault::Fatal);
+                return PresentOutcome::Fatal;
+            };
+            let Some(backing) = self.backing.as_ref() else {
+                self.record_fault(DeviceFault::Fatal);
+                return PresentOutcome::Fatal;
+            };
+            let failure = unsafe {
+                self.context.SetTarget(swap_target);
+                self.context.BeginDraw();
+                // DrawImage 本身不返回 HRESULT，出错由 EndDraw 报出来。
+                self.context.DrawImage(
+                    backing,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    D2D1_COMPOSITE_MODE_SOURCE_COPY,
+                );
+                self.context.EndDraw(None, None).err()
+            };
+            if let Some(error) = failure {
+                return self.record_error(&error);
+            }
+        } else if self.drawing {
             let ended = unsafe { self.context.EndDraw(None, None) };
             self.drawing = false;
-            if let Err(_error) = ended {
-                self.failed = true;
-                return false;
+            if let Err(error) = ended {
+                return self.record_error(&error);
             }
         }
         let rect = [x, y, view[0], view[1]];
@@ -526,23 +782,34 @@ impl GpuSurface {
                 )
             };
             if positioned.is_err() {
-                self.failed = true;
-                return false;
+                self.record_fault(DeviceFault::Fatal);
+                return PresentOutcome::Fatal;
             }
             self.window = Some(rect);
         }
-        // Present(1, 0)：同步间隔 1 = 跟随 vsync；flip model 交换链在 DWM 合成下按刷新节拍提交。
-        let presented = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
-        if presented.ok().is_err() {
-            self.failed = true;
-            return false;
+        // 同步间隔 0 + DO_NOT_WAIT：不阻塞主循环，节拍交给 FramePacer 的刷新率相位。
+        let code = unsafe {
+            self.swap_chain
+                .Present(0, DXGI_PRESENT(0) | DXGI_PRESENT_DO_NOT_WAIT)
         }
-        true
+        .0;
+        match classify_present_code(code) {
+            PresentOutcome::Presented => PresentOutcome::Presented,
+            PresentOutcome::Retry => PresentOutcome::Retry,
+            PresentOutcome::Recoverable => {
+                self.record_fault(DeviceFault::Recoverable);
+                PresentOutcome::Recoverable
+            }
+            PresentOutcome::Fatal => {
+                self.record_fault(DeviceFault::Fatal);
+                PresentOutcome::Fatal
+            }
+        }
     }
 
     /// 在给定裁剪区内执行一段绘制：先与交换链缓冲取交集，再压入 D2D 轴对齐裁剪。
     fn clipped(&mut self, clip: [i32; 4], draw: impl FnOnce(&mut Self)) {
-        if self.failed {
+        if self.fault.is_some() {
             return;
         }
         let canvas = [0, 0, self.buffer[0], self.buffer[1]];
@@ -605,8 +872,8 @@ impl GpuSurface {
                 D2D1_LINE_JOIN_ROUND,
             ) {
                 Ok(style) => self.round_cap = Some(style),
-                Err(_) => {
-                    self.failed = true;
+                Err(error) => {
+                    self.record_fault(classify_device_fault(error.code().0));
                     return false;
                 }
             }
@@ -618,8 +885,8 @@ impl GpuSurface {
                 D2D1_LINE_JOIN_ROUND,
             ) {
                 Ok(style) => self.flat_cap = Some(style),
-                Err(_) => {
-                    self.failed = true;
+                Err(error) => {
+                    self.record_fault(classify_device_fault(error.code().0));
                     return false;
                 }
             }
@@ -939,8 +1206,8 @@ impl GpuSurface {
                 self.icons.insert(name.to_owned(), bitmap);
                 true
             }
-            Err(_) => {
-                self.failed = true;
+            Err(error) => {
+                self.record_fault(classify_device_fault(error.code().0));
                 false
             }
         }
@@ -957,7 +1224,7 @@ impl GpuSurface {
         engine: &Option<Rc<font_render::Engine>>,
         request: &GpuTextRequest<'_>,
     ) {
-        if self.failed {
+        if self.fault.is_some() {
             return;
         }
         let [b, g, r, opacity] = request.color;
@@ -1017,6 +1284,12 @@ impl GpuSurface {
             Some((height, count)) if request.flags & SINGLE == 0 => (height, count),
             _ => (bounds[3] - bounds[1], 1),
         };
+        // 逐字切点用的字形簇边界（每行一组，相对布局原点）；拿不到时退回线性切点。
+        let glyph_edges = if request.progress.is_some() {
+            font_render::line_cluster_edges(&layout, request.text.len()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if request.plain {
             if request.progress.is_none() {
                 self.draw_plain_clipped(
@@ -1038,6 +1311,7 @@ impl GpuSurface {
                 lines,
                 bounds,
                 [left, top, right, bottom],
+                &glyph_edges,
             );
             return;
         }
@@ -1067,7 +1341,7 @@ impl GpuSurface {
             if band_top >= band_bottom {
                 continue;
             }
-            let cut = crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line);
+            let cut = snapped_cut(bounds[0], bounds[2], progress, lines, line, &glyph_edges);
             let played = opacity;
             let unplayed = premultiply_u8(opacity, 174);
             let played_clip = [left, band_top, cut.min(right), band_bottom];
@@ -1113,6 +1387,7 @@ impl GpuSurface {
         lines: i32,
         bounds: [i32; 4],
         dirty: [i32; 4],
+        glyph_edges: &[Vec<f32>],
     ) {
         for line in 0..lines {
             let band_top = (bounds[1] + line * line_height).max(dirty[1]);
@@ -1124,7 +1399,7 @@ impl GpuSurface {
             }
             let (cut, played, unplayed) = match progress {
                 Some(progress) => (
-                    crate::lyric_layout::row_cut(bounds[0], bounds[2], progress, lines, line),
+                    snapped_cut(bounds[0], bounds[2], progress, lines, line, glyph_edges),
                     opacity,
                     premultiply_u8(opacity, 174),
                 ),
@@ -1202,8 +1477,8 @@ impl GpuSurface {
             let created = unsafe { self.context.CreateLayer(None) };
             match created {
                 Ok(layer) => self.layer = Some(layer),
-                Err(_) => {
-                    self.failed = true;
+                Err(error) => {
+                    self.record_fault(classify_device_fault(error.code().0));
                     return;
                 }
             }
@@ -1305,7 +1580,7 @@ impl GpuSurface {
         engine: &Option<Rc<font_render::Engine>>,
         request: &GpuShadowRequest<'_>,
     ) {
-        if self.failed {
+        if self.fault.is_some() {
             return;
         }
         let [b, g, r, opacity] = request.color;
@@ -1412,6 +1687,14 @@ impl GpuSurface {
     }
 }
 
+impl Drop for GpuSurface {
+    fn drop(&mut self) {
+        // 释放顺序：先 EndDraw，再 SetTarget(None)，然后释放位图，最后断开
+        // 视觉树与合成目标的引用（与 ResizeBuffers 的纪律一致）。
+        self.release_composition();
+    }
+}
+
 fn arc_geometry(
     gpu: &GpuSurface,
     cx: f32,
@@ -1498,6 +1781,30 @@ fn upstream_color(color: Color, alpha: f32) -> D2D1_COLOR_F {
 
 fn premultiply_u8(value: u8, alpha: u8) -> u8 {
     (u16::from(value) * u16::from(alpha) / 255) as u8
+}
+
+/// 逐字切点：把按行摊算的进度吸附到该行字形簇边界（绝对 x 坐标）。
+///
+/// `glyph_edges` 是 `font_render::line_cluster_edges` 给出的相对布局原点坐标；
+/// 加上 `left`（布局原点）后交给 `lyric_layout::snapped_row_cut` 做纯逻辑吸附。
+fn snapped_cut(
+    left: i32,
+    right: i32,
+    progress: u8,
+    rows: i32,
+    row: i32,
+    glyph_edges: &[Vec<f32>],
+) -> i32 {
+    let edges = glyph_edges
+        .get(row as usize)
+        .map(|edges| {
+            edges
+                .iter()
+                .map(|&x| left + x.round() as i32)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    crate::lyric_layout::snapped_row_cut(left, right, progress, rows, row, &edges)
 }
 
 /// 送给 GPU 经典文字绘制的一次请求；所有几何量都已按调用方口径换算成物理像素。

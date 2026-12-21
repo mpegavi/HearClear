@@ -21,6 +21,8 @@ pub struct View {
     layout: Option<Rows>,
     lost_at: Option<Instant>,
     read_until: Option<Instant>,
+    /// 本帧只有逐字进度变了（没有换行、没有滑入）：可以只重画当前行。
+    partial: bool,
 }
 
 impl View {
@@ -31,6 +33,8 @@ impl View {
         mode: LyricsMode,
         animate: bool,
     ) -> bool {
+        // 默认整帧重画：只有「纯逐字进度变化」这一种情况才走局部重画。
+        self.partial = false;
         if mode == LyricsMode::SingleLine {
             if let Some(line) = next.as_ref().filter(|line| line.active) {
                 let same = self.current.as_ref().is_some_and(|current| {
@@ -106,6 +110,9 @@ impl View {
             }
             _ => false,
         };
+        // 只有逐字进度变了、又没有滑入动画在跑时，行位置是稳的：
+        // 这时只重画当前行（静态行零成本）。
+        self.partial = progress_changed && self.slide.is_none();
         if !animate && self.slide.take().is_some() {
             return true;
         }
@@ -114,6 +121,11 @@ impl View {
             return true;
         }
         self.slide.is_some() || progress_changed
+    }
+
+    /// 是否还有时间驱动的动画在跑（切行滑入）。
+    pub fn animating(&self) -> bool {
+        self.slide.is_some()
     }
 
     pub fn visible(&self, mode: LyricsMode) -> bool {
@@ -160,15 +172,26 @@ impl View {
             note_size(style, width, height),
             style.letter_spacing,
         );
-        if self
+        let stale = self
             .layout
             .as_ref()
-            .is_none_or(|rows| rows.key != key || rows.font_family != surface.font_family())
-        {
+            .is_none_or(|rows| rows.key != key || rows.font_family != surface.font_family());
+        if stale {
             self.layout = Some(Rows::new(surface, key, current));
         }
+        // 只有逐字进度变化、且没有任何滑入动画时，才走局部重画：
+        // 上一句、下一句、曲名歌手这些行在持久位图里保持原样。
+        let partial = self.partial && !stale && self.slide.is_none();
+        self.partial = false;
         if let Some(rows) = &self.layout {
             let progress = if animate { current.progress } else { None };
+            if partial && surface.can_partial_band() {
+                if let Some(band) = rows.active_band() {
+                    surface.mark_partial_band(band);
+                    rows.draw_active(surface, style, progress);
+                    return;
+                }
+            }
             rows.draw(surface, self.travel(now), style, progress);
         }
     }
@@ -316,6 +339,55 @@ impl Rows {
             show_lines: current.show_neighbors,
             metadata,
         }
+    }
+
+    /// 当前行所占的行带（局部重画时只清空并重画这一块）。
+    ///
+    /// 行带覆盖当前行的全部绘制范围（正文、换行余下部分、原文/译文与音符），
+    /// 上下各留一点描边环的余量；余量不超过行间距，不会碰到上一句/下一句。
+    fn active_band(&self) -> Option<[i32; 4]> {
+        let ([width, height], font, _, _, _) = self.key;
+        let gap = (font / 3).max(4);
+        let ring = |size: i32| crate::text_ring::ring_weights(size).radius;
+        let pad = ring(self.current.size)
+            .max(ring(self.current.detail_size))
+            .max(ring(self.current.note_size))
+            .saturating_add(1)
+            .min(gap);
+        let (_, top) = self.current_area();
+        let band = [
+            0,
+            (top - pad).max(0),
+            width,
+            (top + self.current.height + pad).min(height),
+        ];
+        if band[0] >= band[2] || band[1] >= band[3] {
+            return None;
+        }
+        Some(band)
+    }
+
+    /// 局部重画：只画当前行（其它行保持在持久位图里）。
+    fn draw_active(&self, surface: &mut Surface, style: HudPanel, progress: Option<u8>) {
+        let (area, top) = self.current_area();
+        self.current
+            .draw(surface, area, top, style, self.active, progress);
+    }
+
+    /// 当前行的绘制区域与顶边（没有滑入位移）。
+    fn current_area(&self) -> ([i32; 4], i32) {
+        let ([width, height], _font, _, _, _) = self.key;
+        let left = self.edge;
+        let right = width - self.edge;
+        let header = if self.metadata.height() > 0 {
+            self.metadata.height() + self.edge
+        } else {
+            0
+        };
+        let area = [left, self.edge + header, right, height - self.edge];
+        let last_top = (area[3] - self.current.height).max(self.edge);
+        let top = self.center.min(last_top);
+        (area, top)
     }
 
     fn draw(&self, surface: &mut Surface, phase: f64, style: HudPanel, progress: Option<u8>) {
