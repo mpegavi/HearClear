@@ -3,6 +3,7 @@ use super::{
     gpu, lyrics_view, record, Display, Hud, LiveControls, Settings,
 };
 use crate::{
+    caption_layout,
     hotkey::{KeyPress, Modifiers},
     hud_layout::{compose_panels, HudLayout, HudPanel, Module},
     hud_motion::{self, Reveal},
@@ -666,6 +667,9 @@ impl CaptionWindow {
         self.panel_collapse = None;
         self.last_shown.clear();
         let panel = panel.filter(|_| caption.is_some() || companion.is_some());
+        // 绘制阶段沿用测量时的字幕带高度：`render_content` 会把增高后的 fitted 面板
+        // 交给绘制闭包，若拿它当 band.height 会让行数/副行在测量与绘制间来回跳。
+        let draw_panel = panel;
         self.render_content(
             panel,
             font_family,
@@ -697,6 +701,7 @@ impl CaptionWindow {
                     }
             },
             |surface, style| {
+                let style = draw_panel.unwrap_or(style);
                 if let (Some(caption), Some(companion)) = (&caption, &companion) {
                     draw_dialogue_pair(surface, style, caption, companion, display, kind);
                 } else if let Some(caption) = caption.as_ref().or(companion.as_ref()) {
@@ -3190,19 +3195,9 @@ fn caption_edge(font: i32) -> i32 {
 }
 
 fn caption_text(caption: &Caption, display: Display) -> (Vec<u16>, Vec<u16>) {
-    let source = caption.cue.source.trim();
-    let translation = caption.cue.translation.trim();
-    let primary = if display == Display::Source && !source.is_empty() || translation.is_empty() {
-        source
-    } else {
-        translation
-    };
-    let original = if display == Display::Bilingual && source != primary {
-        encode(source)
-    } else {
-        Vec::new()
-    };
-    (encode(primary), original)
+    // 与上游 GameSubCaption.qml:117-118 相同的 primary / secondary 选择。
+    let selection = caption_layout::select(display, &caption.cue.source, &caption.cue.translation);
+    (encode(&selection.primary), encode(&selection.secondary))
 }
 
 fn draw_caption(
@@ -3273,6 +3268,10 @@ struct DialogueRows {
     first: Option<InlineLine>,
     body_height: i32,
     original_height: i32,
+    /// 主行与副行之间的间隔（上游 `Column.spacing`：npc 3px，其余 2px）。
+    original_gap: i32,
+    /// 只有非 NPC 才有 16 层柔光阴影（上游 `shadowTaps` 对 npc 返回空数组）。
+    shadow: bool,
 }
 
 impl DialogueRows {
@@ -3283,71 +3282,141 @@ impl DialogueRows {
         kind: Module,
         style: HudPanel,
     ) -> Self {
-        let (primary, original) = caption_text(caption, display);
-        let label = if kind == Module::Npc {
-            "路人："
-        } else if caption.podcast {
-            "播客："
-        } else {
-            "电台："
-        };
+        let selection =
+            caption_layout::select(display, &caption.cue.source, &caption.cue.translation);
+        let primary = encode(&selection.primary);
+        let original = encode(&selection.secondary);
         let accent = kind.default_inks()[0];
-        let label = encode(label);
+        let shadow = kind != Module::Npc;
         let preferred = style.font_size;
         let edge = caption_edge(preferred);
         let width = (surface.size()[0] - 2 * edge).max(1);
+        let empty = Self {
+            primary: Vec::new(),
+            original: Vec::new(),
+            label: Vec::new(),
+            accent,
+            prefix_size: style.prefix_size,
+            font_size: preferred,
+            original_size: (preferred * 4 / 5).max(9).min(preferred),
+            first: None,
+            body_height: 0,
+            original_height: 0,
+            original_gap: 0,
+            shadow,
+        };
+        // 上游 captionVisible：primary.trim() 为空时整条不显示（包括标签）。
+        if !selection.visible() {
+            return empty;
+        }
         let available =
             (style.content_height_limit() - edge - style.top_inset.unwrap_or(edge).max(3)).max(1);
-        let measure_primary = |surface: &mut Surface, size: i32| {
-            let prefix_size = (style.prefix_size * size / preferred).clamp(1, (width / 5).max(1));
-            let first = (style.paint.prefix.opacity != 0 && !primary.is_empty()).then(|| {
-                let prefix_width = surface.text_width(&label, prefix_size, false);
-                let prefix_height = surface.measure(&label, width, prefix_size, false, SINGLE);
-                InlineLine::measure(
-                    surface,
-                    &primary,
-                    width,
-                    size,
-                    false,
-                    [prefix_width, prefix_height],
-                    0,
-                    0,
-                )
-            });
-            let height = first.as_ref().map_or_else(
-                || surface.measure(&primary, width, size, false, LEFT | WRAP),
-                InlineLine::height,
-            );
-            (first, height, prefix_size)
+        let label = if style.paint.prefix.opacity == 0 {
+            Vec::new()
+        } else {
+            encode(caption_layout::dialogue_label(
+                kind == Module::Npc,
+                caption.podcast,
+            ))
         };
-        let min = (preferred * 2 / 3).max(12).min(preferred);
-        let mut font_size = preferred;
-        let (mut first, mut body_height, mut prefix_size) = measure_primary(surface, font_size);
-        // 缩字只算「允许」时的兜底：默认关，字号就是设定值，多了换行。
-        if style.fit_text {
-            for smaller in [(preferred * 5 / 6).max(min), min] {
-                if body_height <= available || smaller >= font_size {
-                    break;
-                }
-                font_size = smaller;
-                (first, body_height, prefix_size) = measure_primary(surface, font_size);
-            }
+        // 上游 `lineRatio = FontMetrics.height / 100`：用当前字体 100px 单行行高量出。
+        let probe = [0x4E2Du16];
+        let line_ratio =
+            (surface.measure(&probe, 1000, 100, false, SINGLE) as f32 / 100.0).max(0.1);
+        // 上游 `showSecondary` 与 `primaryLines` 都由字幕带高度（`band.height`）决定；
+        // 我们用配置给这一块的字幕带高度 `style.bounds[3]`。
+        let band_height = style.bounds[3].max(1);
+        if !caption_layout::band_fits_one_line(band_height, line_ratio) {
+            return empty;
         }
+        let has_secondary = !original.is_empty();
+        let show_secondary = caption_layout::show_secondary(band_height, has_secondary, line_ratio);
+        let max_lines = caption_layout::primary_lines(band_height, show_secondary, line_ratio);
+        // 上游始终按字幕带适配字号；我们的自动缩字是 `fit_text` 开关，开启时走同一公式。
+        let font_size = if style.fit_text {
+            caption_layout::fitted_font_size(
+                preferred,
+                band_height,
+                show_secondary,
+                max_lines,
+                line_ratio,
+            )
+        } else {
+            preferred
+        };
+        let prefix_size =
+            (style.prefix_size * font_size / preferred.max(1)).clamp(1, (width / 5).max(1));
+        let prefix_width = if label.is_empty() {
+            0
+        } else {
+            surface.text_width(&label, prefix_size, false)
+        };
+        let first_width = if !label.is_empty() && !primary.is_empty() {
+            (width - prefix_width).max(1)
+        } else {
+            width
+        };
+        // 上游主行：`Text.Wrap; maximumLineCount: primaryLines; elide: ElideRight`。
+        let ellipsis = caption_layout::ellipsis_units();
+        let ends = dialogue_line_ends(surface, &primary, width, first_width, font_size, false);
+        let clamped = caption_layout::clamp_to_lines(
+            &primary,
+            &ends,
+            max_lines as usize,
+            |line| if line == 0 { first_width } else { width },
+            |slice, limit| surface.text_width(slice, font_size, false) <= limit,
+            &ellipsis,
+        );
+        let primary = clamped.units;
+        let first = (!label.is_empty() && !primary.is_empty()).then(|| {
+            let prefix_height = surface.measure(&label, width, prefix_size, false, SINGLE);
+            InlineLine::measure(
+                surface,
+                &primary,
+                width,
+                font_size,
+                false,
+                [prefix_width, prefix_height],
+                0,
+                0,
+            )
+        });
+        let body_height = first.as_ref().map_or_else(
+            || surface.measure(&primary, width, font_size, false, LEFT | WRAP),
+            InlineLine::height,
+        );
         let original_size = (font_size * 4 / 5).max(9).min(font_size);
-        let original_height = if !original.is_empty() {
+        // 上游 originalLine：`maximumLineCount: 1; elide: ElideRight`，且只有
+        // `showSecondary` 成立时才显示。
+        let original_gap = if kind == Module::Npc { 3 } else { 2 };
+        let (original, original_height) = if show_secondary {
             surface.with_original(|surface| {
-                let remaining = (available - body_height).max(0);
-                let line = surface.measure(&original, width, original_size, false, SINGLE);
-                if remaining >= line {
-                    surface
-                        .measure(&original, width, original_size, false, LEFT | WRAP)
-                        .min(remaining)
+                let ends = surface
+                    .text_rows(&original, width, original_size, false, LEFT | WRAP)
+                    .ends;
+                let ends = if ends.is_empty() {
+                    vec![original.len()]
                 } else {
-                    0
+                    ends
+                };
+                let clamped = caption_layout::clamp_to_lines(
+                    &original,
+                    &ends,
+                    1,
+                    |_| width,
+                    |slice, limit| surface.text_width(slice, original_size, false) <= limit,
+                    &ellipsis,
+                );
+                let remaining = (available - body_height - original_gap).max(0);
+                let line = surface.measure(&clamped.units, width, original_size, false, SINGLE);
+                if remaining >= line {
+                    (clamped.units, line)
+                } else {
+                    (Vec::new(), 0)
                 }
             })
         } else {
-            0
+            (Vec::new(), 0)
         };
         Self {
             primary,
@@ -3360,14 +3429,19 @@ impl DialogueRows {
             first,
             body_height,
             original_height,
+            original_gap: if original_height > 0 { original_gap } else { 0 },
+            shadow,
         }
     }
 
     fn height(&self) -> i32 {
-        self.body_height + self.original_height
+        self.body_height + self.original_gap + self.original_height
     }
 
     fn draw(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel) {
+        if self.body_height <= 0 && self.original_height <= 0 {
+            return;
+        }
         let font = self.font_size;
         let edge = caption_edge(style.font_size);
         let right = surface.size()[0] - edge;
@@ -3375,7 +3449,9 @@ impl DialogueRows {
         let body = style.paint.body;
         if let Some(first) = &self.first {
             let [prefix, line, _trail, rest] = first.left_bounds([edge, top, right, body_end]);
-            surface.text(
+            draw_dialogue_text(
+                surface,
+                self.shadow,
                 &self.label,
                 prefix,
                 self.prefix_size,
@@ -3383,7 +3459,9 @@ impl DialogueRows {
                 LEFT | SINGLE | MIDDLE,
                 style.paint.prefix.bgra(self.accent, 255),
             );
-            surface.text(
+            draw_dialogue_text(
+                surface,
+                self.shadow,
                 &self.primary[..first.first_end],
                 line,
                 font,
@@ -3391,7 +3469,9 @@ impl DialogueRows {
                 LEFT | SINGLE | MIDDLE,
                 body.bgra(WHITE, 255),
             );
-            surface.text(
+            draw_dialogue_text(
+                surface,
+                self.shadow,
                 &self.primary[first.rest_start..],
                 rest,
                 font,
@@ -3400,7 +3480,19 @@ impl DialogueRows {
                 body.bgra(WHITE, 255),
             );
         } else {
-            surface.text(
+            draw_dialogue_text(
+                surface,
+                self.shadow,
+                &self.label,
+                [edge, top, right, body_end],
+                self.prefix_size,
+                false,
+                LEFT | WRAP,
+                style.paint.prefix.bgra(self.accent, 255),
+            );
+            draw_dialogue_text(
+                surface,
+                self.shadow,
                 &self.primary,
                 [edge, top, right, body_end],
                 font,
@@ -3410,22 +3502,123 @@ impl DialogueRows {
             );
         }
         if self.original_height > 0 {
+            let original_top = body_end + self.original_gap;
+            let original_color = body.bgra(ORIGINAL, 220);
             surface.with_original(|surface| {
-                surface.text(
+                draw_dialogue_text(
+                    surface,
+                    self.shadow,
                     &self.original,
                     [
                         edge,
-                        body_end,
+                        original_top,
                         right,
-                        bottom.min(body_end + self.original_height),
+                        bottom.min(original_top + self.original_height),
                     ],
                     self.original_size,
                     false,
                     LEFT | WRAP,
-                    body.bgra(ORIGINAL, 220),
+                    original_color,
                 );
             });
         }
+    }
+}
+
+/// 与 `InlineLine` 相同的首行缩进口径，量出主行每一行末尾的 UTF-16 下标。
+///
+/// 有内联前缀时首行可用宽度比后续行窄；否则两个宽度相同，直接一次分行。
+fn dialogue_line_ends(
+    surface: &mut Surface,
+    text: &[u16],
+    width: i32,
+    first_width: i32,
+    size: i32,
+    bold: bool,
+) -> Vec<usize> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if first_width == width {
+        let rows = surface.text_rows(text, width.max(1), size, bold, LEFT | WRAP);
+        return if rows.ends.is_empty() {
+            vec![text.len()]
+        } else {
+            rows.ends
+        };
+    }
+    let first = surface.text_rows(text, first_width.max(1), size, bold, LEFT | WRAP);
+    let first_end = first
+        .ends
+        .first()
+        .copied()
+        .unwrap_or(text.len())
+        .min(text.len());
+    let mut ends = vec![first_end];
+    let mut start = first_end;
+    while start < text.len() && matches!(text[start], 10 | 13) {
+        start += 1;
+    }
+    while start < text.len() && ends.len() < 64 {
+        let rows = surface.text_rows(&text[start..], width.max(1), size, bold, LEFT | WRAP);
+        let Some(&step) = rows.ends.first() else {
+            break;
+        };
+        if step == 0 {
+            break;
+        }
+        start = start.saturating_add(step).min(text.len());
+        ends.push(start);
+        if rows.count <= 1 {
+            break;
+        }
+        while start < text.len() && matches!(text[start], 10 | 13) {
+            start += 1;
+        }
+    }
+    ends
+}
+
+/// 经典字幕正文：非 NPC 先画 16 层柔光阴影再画描边文字；NPC 只有描边（上游
+/// `shadowTaps` 对 npc 返回空数组）。`color[3]` 为整体不透明度，阴影随之缩放。
+#[allow(clippy::too_many_arguments)]
+fn draw_dialogue_text(
+    surface: &mut Surface,
+    shadow: bool,
+    text: &[u16],
+    bounds: [i32; 4],
+    size: i32,
+    bold: bool,
+    flags: u32,
+    color: [u8; 4],
+) {
+    if text.is_empty() || color[3] == 0 {
+        return;
+    }
+    if shadow {
+        let base = caption_layout::shadow_taps_pixels();
+        let taps: Vec<(i32, i32, u8)> = base
+            .iter()
+            .map(|&(dx, dy, opacity)| {
+                (
+                    dx,
+                    dy,
+                    ((u32::from(opacity) * u32::from(color[3]) + 127) / 255) as u8,
+                )
+            })
+            .collect();
+        surface.shadowed_outline_text(
+            text,
+            bounds,
+            size,
+            bold,
+            flags,
+            color,
+            &taps,
+            caption_layout::SHADOW_INK,
+        );
+    } else {
+        surface.text(text, bounds, size, bold, flags, color);
     }
 }
 

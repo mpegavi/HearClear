@@ -206,6 +206,8 @@ impl HudPanel {
                     }
                     Module::PoliceRadio if upstream_police => font_size,
                     Module::PoliceStatus => font_size * 3 / 4,
+                    // 上游 GameSubCaption：前缀与正文同字号同字重，只有颜色不同。
+                    Module::Dialogue | Module::Npc => font_size,
                     _ => font_size * 4 / 5,
                 },
                 |size| (f64::from(size) * viewport_scale).round() as i32,

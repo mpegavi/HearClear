@@ -136,69 +136,156 @@ pub fn row_top(area_top: i32, area_bottom: i32, height: i32, motion: i32) -> i32
     (center + motion).clamp(area_top, limit.max(area_top))
 }
 
-/// 换句滑动的剩余相位：1 = 起点，0 = 静止。
+/// 换句滚动的时长：与上游 `Behavior on scrollIndex` 的 380ms 一致。
+pub const SCROLL_DURATION_MS: u64 = 380;
+
+/// 换句滚动的缓动进度：0（起点）→ 1（落点），InOutCubic。
 ///
-/// 用 smoothstep 的补曲线：两端速度都为 0，起步不会猛冲、落点轻轻停住；
-/// 旧口径 `1 - ease_out_quint` 等价于 `(1-t)^5`，到一半时间就已经走完 97%，
-/// 看起来像先跳一下再慢慢挪。
-pub fn slide_phase(elapsed_seconds: f64, duration_seconds: f64) -> f64 {
+/// 上游用 `NumberAnimation { duration: 380; easing.type: Easing.InOutCubic }`
+/// 驱动唯一的滚动标量；这里返回该标量从旧中心到新中心已经走过的比例。
+pub fn scroll_progress(elapsed_seconds: f64, duration_seconds: f64) -> f64 {
     if duration_seconds <= 0.0 {
-        return 0.0;
+        return 1.0;
     }
     let t = (elapsed_seconds / duration_seconds).clamp(0.0, 1.0) as f32;
-    f64::from(1.0 - crate::ui_motion::smoothstep(t))
+    f64::from(crate::ui_motion::ease_in_out_cubic(t))
 }
 
-/// 滑动位移：起点偏移按相位缩到 0（逐像素取整）。
-pub fn slide_shift(offset: i32, phase: f64) -> i32 {
-    (f64::from(offset) * phase).round() as i32
-}
-
-/// 滑入时当前行的透明度：起点与“下一句”一样淡（170），落点满亮（255）。
-pub fn slide_opacity(phase: f64) -> u8 {
-    (255.0 - 85.0 * phase.clamp(0.0, 1.0)).round() as u8
-}
-
-/// 换句滑动时三个槽位（上一句、当前句、下一句）的起点偏移。
+/// 当前显示的中心行号（滚动标量）：从 `from` 滚到 `to`。
 ///
-/// 每条记录是（曲句下标，顶边坐标）：`new` 是新布局的静止顶边，`old` 是切换那一帧
-/// 旧布局真正画在屏上的顶边。同一条歌词在新旧布局里都出现时，新画面直接对齐它
-/// 旧的位置（偏移 = 旧顶边 - 新静止顶边），第一帧位置不跳、也不按行高差硬凑位移；
-/// 没出现过的槽位（新进来的下一句、跳段时的上下句）跟随当前句的位移。
-/// `direction` 为 +1（往后翻，歌词从下往上走）或 -1（往前翻）；`fallback` 是
-/// 完全没有可匹配旧行时整叠的起始位移（正数向下）。
-pub fn slide_offsets(
-    new: &[Option<(usize, i32)>; 3],
-    old: Option<&[Option<(usize, i32)>; 3]>,
-    direction: i32,
-    fallback: i32,
-) -> [i32; 3] {
-    let mut matched: [Option<i32>; 3] = [None; 3];
-    if let Some(old) = old {
-        for (slot, entry) in new.iter().enumerate() {
-            let Some((index, top)) = entry else { continue };
-            if let Some((_, old_top)) = old
-                .iter()
-                .flatten()
-                .find(|(old_index, _)| old_index == index)
-            {
-                matched[slot] = Some(old_top - top);
-            }
-        }
-    }
-    let direction: i32 = if direction < 0 { -1 } else { 1 };
-    let current = matched[1].unwrap_or_else(|| direction.saturating_mul(fallback.max(0)));
-    matched[1] = Some(current);
-    matched.map(|offset| offset.unwrap_or(current))
+/// 单位是「行号」的实数；所有行共用这一个标量，位置只由它决定，
+/// 因此换句时整列同步移动，不会各走各的。
+pub fn scroll_position(from: f64, to: f64, progress: f64) -> f64 {
+    from + (to - from) * progress.clamp(0.0, 1.0)
 }
 
-/// 一行里四块矩形的排布：前置槽位、首行文字、行尾槽位、后续行。
+/// 行相对滚动中心的相位：0 = 中心，负 = 上方（已唱），正 = 下方（待唱）。
+pub fn wheel_phase(row: f64, scroll: f64) -> f64 {
+    row - scroll
+}
+
+/// 上游 `wheelPhase` 的透明度公式：
+/// `(1 - min(1, |phase|) * (phase < 0 ? .74 : .44)) * clamp(0, 1, 2 - |phase|)`。
+///
+/// 中心行（相位 0）为 1；上一句（-1）为 0.26、下一句（+1）为 0.56；
+/// 相位到 ±2 时为 0——新进入窗口的行从这里淡入，离开三行窗口的行在这里淡出。
+pub fn wheel_opacity(phase: f64) -> f64 {
+    let abs = phase.abs();
+    let slope = if phase < 0.0 { 0.74 } else { 0.44 };
+    let dim = 1.0 - abs.min(1.0) * slope;
+    let window = (2.0 - abs).clamp(0.0, 1.0);
+    (dim * window).clamp(0.0, 1.0)
+}
+
+/// 行透明度（0..=255），口径与 `wheel_opacity` 相同。
+pub fn wheel_alpha(phase: f64) -> u8 {
+    (wheel_opacity(phase) * 255.0).round() as u8
+}
+
+/// 统一行距（像素，中心到中心）：当前句与邻居句高度的平均再加行间距。
+///
+/// 与上游 `rowHeight = currentLyricHeight / 2 + neighborExtent / 2 + 16`
+/// 同一个口径；换句时按 InOutCubic 从旧行距过渡到新行距。
+pub fn row_step(current_height: i32, neighbor_height: i32, gap: i32) -> f64 {
+    (f64::from(current_height) + f64::from(neighbor_height)) / 2.0 + f64::from(gap)
+}
+
+/// 行距过渡采样。
+pub fn scroll_step(from_step: f64, to_step: f64, progress: f64) -> f64 {
+    from_step + (to_step - from_step) * progress.clamp(0.0, 1.0)
+}
+
+/// 滚动采样：返回（中心行偏移，统一行距像素）。
+///
+/// 所有行的位移都从这个共享的 `base` 加上 `slot * step` 得到：
+/// 相邻槽位间距恒为整像素 `step`，每帧每行的位移都等于 `base` 的变化量，
+/// 做到真正的等距、同速。`scroll` 是上面那个连续滚动标量。
+pub fn wheel_offsets(scroll: f64, row_step: f64) -> (i32, i32) {
+    let step = row_step.round().max(1.0) as i32;
+    let base = (-scroll * f64::from(step)).round() as i32;
+    (base, step)
+}
+
+/// 槽位 `slot`（相对当前句：-2..=2）在滚轮上的中心偏移。
+pub fn slot_offset(base: i32, step: i32, slot: i32) -> i32 {
+    base + step * slot
+}
+
+/// 新布局的起始滚动标量：当前句在旧布局槽位 `old_slot` 时，让它第一帧维持原相位。
+///
+/// 旧布局里当前句槽位为 0、相位 = `0 - old_scroll`；新布局里它在 `old_slot`，
+/// 要让第一帧相位不变：`old_slot - from = -old_scroll` ⇒ `from = old_scroll - old_slot`。
+pub fn scroll_from_slot(old_slot: i32, old_scroll: f64) -> f64 {
+    old_scroll - f64::from(old_slot)
+}
+
+/// 没有可对齐的旧行时整叠滑入的起始滚动标量：向后翻从下方（+1 相位）滚入。
+pub fn scroll_from_direction(direction: i32) -> f64 {
+    let direction = if direction < 0 { -1 } else { 1 };
+    -f64::from(direction)
+}
+
+/// 多行（Scroll）面板高度被压到只够一行时，改用单行绘制路径。
+///
+/// 依据：单行模式的面板高度是 `max(font * 2, prefix_size * 6 / 5)`（默认
+/// `prefix ≈ 5/3 font` 时就是 `2 * font`）；多行布局 compact 收缩的底线是
+/// `font * 3`（`hud_layout.rs::compose_panels` 的 `base.font_size * minimum`，
+/// `minimum = 3`）。高度不超过 `font * 3` 时没有多余行可滚，按单行画，
+/// 字号固定为 `font`，不会在 compact 的 `body / 2` 临界点被压小再跳回。
+pub fn single_line_fallback(height: i32, font: i32) -> bool {
+    font > 0 && height > 0 && height <= font.saturating_mul(3)
+}
+
+/// 槽位内字形 ink 相对绘制盒左右边的内缩（像素）。
+///
+/// 布局盒是槽位的 advance 宽度（`widthIncludingTrailingWhitespace.ceil()`）；
+/// 字形 ink 实际占据 `[left + inset.left, right - inset.right]`。由 DirectWrite
+/// `GetOverhangMetrics` 得到：`overhang.left/right` 是字形越过布局盒边缘的距离
+/// （负值表示缩进），所以左内缩 = `-overhang.left`、右内缩 = `-overhang.right`。
+/// 拿不到度量时是 `(0, 0)`，排版退回原来的 advance 口径。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InkInset {
+    pub left: i32,
+    pub right: i32,
+}
+
+impl InkInset {
+    /// 度量不可信（负值/把槽位吃光）时退回 `(0, 0)`，即原来的 advance 口径。
+    pub fn sanitized(self, width: i32) -> Self {
+        usable_inset(width, self)
+    }
+
+    /// 槽位里字形 ink 的宽度（像素，至少 1）。
+    pub fn ink_width(self, width: i32) -> i32 {
+        ink_width(width, usable_inset(width, self))
+    }
+}
+
+/// 内缩是否可信：必须非负且给字形留下正的 ink 宽度，否则退回 advance 口径。
+fn usable_inset(width: i32, inset: InkInset) -> InkInset {
+    if width <= 0 || inset.left < 0 || inset.right < 0 || inset.left + inset.right >= width {
+        InkInset::default()
+    } else {
+        inset
+    }
+}
+
+/// 去掉左右内缩后的字形 ink 宽度（像素）。
+fn ink_width(width: i32, inset: InkInset) -> i32 {
+    if width <= 0 {
+        0
+    } else {
+        (width - inset.left - inset.right).max(1)
+    }
+}
+
+/// 一行里四块矩形的排布：前置槽位、首行文字、行尾槽位、后续行（不加 ink 修正）。
 ///
 /// 居中时按「前置槽位 + 间距 + 首行文字 + 间距 + 行尾槽位」的总宽居中，
 /// 行尾槽位（尾音符）紧贴首行文字末尾，间距与前置那一侧沿用同一个 `gap`。
 /// 尾槽位是独立的矩形：尾音符单独画，不参与逐字变暗。
 pub fn inline_rects(
-    [left, top, right, bottom]: [i32; 4],
+    bounds: [i32; 4],
     lead_width: i32,
     text_width: i32,
     trail_width: i32,
@@ -206,24 +293,77 @@ pub fn inline_rects(
     first_height: i32,
     centered: bool,
 ) -> [[i32; 4]; 4] {
-    let trail = if trail_width > 0 {
-        gap + trail_width
+    let zero = InkInset::default();
+    inline_rects_ink(
+        bounds,
+        lead_width,
+        zero,
+        text_width,
+        zero,
+        trail_width,
+        zero,
+        gap,
+        first_height,
+        centered,
+    )
+}
+
+/// 按字形 ink 边界排布四块矩形：两侧视觉空隙都等于 `gap`。
+///
+/// 槽位宽度本身（advance）不变，只调整各槽位的落点：前置音符的 ink 右缘到
+/// 首行文字 ink 左缘、首行文字 ink 右缘到行尾音符 ink 左缘，都是恰好 `gap`。
+/// 这样左右两侧都去掉了 advance 里的 side bearing，视觉空隙对称；总宽按
+/// 「ink 宽 + gap」居中。字形仍然画在各自完整的 advance 槽位里，不会被裁切。
+#[allow(clippy::too_many_arguments)]
+pub fn inline_rects_ink(
+    [left, top, right, bottom]: [i32; 4],
+    lead_width: i32,
+    lead_ink: InkInset,
+    text_width: i32,
+    text_ink: InkInset,
+    trail_width: i32,
+    trail_ink: InkInset,
+    gap: i32,
+    first_height: i32,
+    centered: bool,
+) -> [[i32; 4]; 4] {
+    let lead_width = lead_width.max(0);
+    let text_width = text_width.max(0);
+    let trail_width = trail_width.max(0);
+    let lead_ink = usable_inset(lead_width, lead_ink);
+    let text_ink = usable_inset(text_width, text_ink);
+    let trail_ink = usable_inset(trail_width, trail_ink);
+    let lead_ink_width = ink_width(lead_width, lead_ink);
+    let text_ink_width = ink_width(text_width, text_ink);
+    let trail_ink_width = ink_width(trail_width, trail_ink);
+    let trail_span = if trail_width > 0 {
+        gap + trail_ink_width
     } else {
         0
     };
-    let total = lead_width + gap + text_width + trail;
-    let start = if centered {
+    let total = lead_ink_width + gap + text_ink_width + trail_span;
+    let ink_left = if centered {
         left + ((right - left - total) / 2).max(0)
     } else {
         left
     };
+    // 各槽位按「ink 边缘贴齐视觉间隙」反推绘制盒落点（盒宽仍是完整 advance）。
+    let lead_left = ink_left - lead_ink.left;
+    let lead_right = lead_left + lead_width;
+    let text_left = ink_left + lead_ink_width + gap - text_ink.left;
+    let text_right = text_left + text_width;
+    let (trail_left, trail_right) = if trail_width > 0 {
+        let trail_ink_left = text_right - text_ink.right + gap;
+        let trail_left = trail_ink_left - trail_ink.left;
+        (trail_left, trail_left + trail_width)
+    } else {
+        // 没有尾音符时尾槽位是空矩形（沿用旧口径：贴在文字末尾后一个 gap 处）。
+        let empty = (text_right + gap).min(right);
+        (empty, empty)
+    };
     let split = (top + first_height).min(bottom);
-    let text_left = (start + lead_width + gap).min(right);
-    let text_right = (text_left + text_width).min(right);
-    let trail_left = (text_right + gap).min(right);
-    let trail_right = (trail_left + trail_width).min(right);
     [
-        [start, top, (start + lead_width).min(right), split],
+        [lead_left, top, lead_right, split],
         [text_left, top, text_right, split],
         [trail_left, top, trail_right, split],
         [left, split, right, bottom],
@@ -517,54 +657,279 @@ mod tests {
         assert!(row_top(50, 250, 100, -40) >= 50);
     }
 
-    /// 换句滑动：同一条歌词从旧位置出发，第一条帧位置连续，不按新旧行高差跳。
+    /// 尾音符前的视觉空隙必须与首音符前一致：两侧都按字形 ink 边缘对齐 `gap`。
+    ///
+    /// 构造用户遇到的不对称：音符槽位 advance 里 ink 偏右（左内缩大、右内缩小），
+    /// 旧 advance 口径下文字→尾音符的视觉空隙会比首音符→文字大；ink 口径下两者相等。
     #[test]
-    fn 滑动偏移按真实旧位置对齐而不是按行高估算() {
-        // 往后翻：旧画面 [prev(9, -), current(0, 90), next(1, 150)]；
-        // 新画面静止位置 [prev(0, 100), current(1, 120), next(2, 200)]。
-        let new: [Option<(usize, i32)>; 3] = [Some((0, 100)), Some((1, 120)), Some((2, 200))];
-        let old: [Option<(usize, i32)>; 3] = [None, Some((0, 90)), Some((1, 150))];
-        let offsets = slide_offsets(&new, Some(&old), 1, 80);
-        assert_eq!(offsets[0], 90 - 100);
-        assert_eq!(offsets[1], 150 - 120);
-        // 新进来的下一句跟随当前句的位移。
-        assert_eq!(offsets[2], offsets[1]);
-        // 起点（相位 1）三条槽位都回到旧画面真正画在屏上的位置。
-        assert_eq!(new[0].unwrap().1 + slide_shift(offsets[0], 1.0), 90);
-        assert_eq!(new[1].unwrap().1 + slide_shift(offsets[1], 1.0), 150);
-        // 终点（相位 0）回到静止位置。
-        assert_eq!(new[0].unwrap().1 + slide_shift(offsets[0], 0.0), 100);
-        assert_eq!(new[1].unwrap().1 + slide_shift(offsets[1], 0.0), 120);
-
-        // 往前翻：旧 current(1) 落到新 next，旧 prev(0) 落到新 current。
-        let new: [Option<(usize, i32)>; 3] = [None, Some((0, 80)), Some((1, 140))];
-        let old: [Option<(usize, i32)>; 3] = [Some((0, 40)), Some((1, 100)), Some((2, 160))];
-        let offsets = slide_offsets(&new, Some(&old), -1, 60);
-        assert_eq!(offsets[1], 40 - 80);
-        assert_eq!(offsets[2], 100 - 140);
-        // 新出来的上一句跟随当前句的位移。
-        assert_eq!(offsets[0], offsets[1]);
-        assert_eq!(new[1].unwrap().1 + slide_shift(offsets[1], 1.0), 40);
-        assert_eq!(new[2].unwrap().1 + slide_shift(offsets[2], 1.0), 100);
-
-        // 换歌/首次出现没有可匹配旧行：整叠按方向平移一个行距后滑入。
-        let new: [Option<(usize, i32)>; 3] = [Some((3, 100)), Some((4, 120)), Some((5, 200))];
-        assert_eq!(slide_offsets(&new, None, 1, 90), [90, 90, 90]);
-        assert_eq!(slide_offsets(&new, None, -1, 90), [-90, -90, -90]);
+    fn 音符两侧视觉空隙按字形ink对齐() {
+        // 音符槽位 12，字形 ink 占 [4, 10]（左内缩 4、右内缩 2）；
+        // 文字槽位 60，字形 ink 占 [1, 52]（左内缩 1、右内缩 8）。
+        let lead_ink = InkInset { left: 4, right: 2 };
+        let text_ink = InkInset { left: 1, right: 8 };
+        let gap = 9;
+        let bounds = [0, 0, 300, 40];
+        let [lead, line, trail, _] = inline_rects_ink(
+            bounds, 12, lead_ink, 60, text_ink, 12, lead_ink, gap, 20, true,
+        );
+        let lead_ink_right = lead[2] - lead_ink.right;
+        let text_ink_left = line[0] + text_ink.left;
+        let text_ink_right = line[2] - text_ink.right;
+        let trail_ink_left = trail[0] + lead_ink.left;
+        assert_eq!(text_ink_left - lead_ink_right, gap);
+        assert_eq!(trail_ink_left - text_ink_right, gap);
+        // 对照旧口径：两侧视觉空隙 = gap + 各自 bearing，尾侧更大（用户看到的现象）。
+        let old = inline_rects(bounds, 12, 60, 12, gap, 20, true);
+        let old_lead_gap = old[1][0] - old[0][2];
+        let old_trail_gap = old[2][0] - old[1][2];
+        assert_eq!(old_lead_gap, gap);
+        assert_eq!(old_trail_gap, gap);
+        // 旧口径实际视觉空隙还要加上 bearing。
+        assert_eq!(old_trail_gap + text_ink.right + lead_ink.left, gap + 12);
+        assert_eq!(old_lead_gap + lead_ink.right + text_ink.left, gap + 3);
+        // 槽位宽度（advance）本身不变，只是落点变了，绘制盒不会裁到字形。
+        assert_eq!(lead[2] - lead[0], 12);
+        assert_eq!(line[2] - line[0], 60);
+        assert_eq!(trail[2] - trail[0], 12);
+        // 居中按 ink 总宽算：(12-4-2) + gap + (60-1-8) + gap + (12-4-2) = 6+9+51+9+6 = 81。
+        let total = 6 + gap + 51 + gap + 6;
+        let ink_left = (300 - total) / 2;
+        assert_eq!(lead_ink_right, ink_left + 6);
+        assert_eq!(trail_ink_left + 6, ink_left + total);
     }
 
+    /// 没有尾槽位时与旧口径一致，且给 0 宽槽位传内缩不会算出负宽度。
     #[test]
-    fn 滑动曲线两端为零且中途不会提前走完() {
-        assert_eq!(slide_phase(0.0, 0.21), 1.0);
-        assert!(slide_phase(0.105, 0.21) > 0.45 && slide_phase(0.105, 0.21) < 0.55);
-        assert_eq!(slide_phase(0.21, 0.21), 0.0);
-        assert_eq!(slide_phase(0.5, 0.21), 0.0);
-        // 起步第一个小步只剩 84% 位移，旧曲线 (1-t)^5 只剩 24%（一上来就冲掉四分之三）。
-        let old = (0.75f64).powi(5);
-        let new = slide_phase(0.0525, 0.21);
-        assert!(new > old, "新曲线 {new} 应比旧曲线 {old} 起步更缓");
-        assert_eq!(slide_opacity(1.0), 170);
-        assert_eq!(slide_opacity(0.0), 255);
-        assert!(slide_opacity(0.5) > 170 && slide_opacity(0.5) < 255);
+    fn 无尾槽位和异常内缩退回advance口径() {
+        let bounds = [0, 0, 200, 40];
+        let zero = InkInset::default();
+        let plain = inline_rects(bounds, 10, 60, 0, 5, 20, true);
+        let inked = inline_rects_ink(bounds, 10, zero, 60, zero, 0, zero, 5, 20, true);
+        assert_eq!(plain, inked);
+        assert_eq!(inked[2][0], inked[2][2]);
+        // 内缩把槽位吃光（left + right >= width）视为度量异常：退回 advance 口径，不变 0。
+        let broken = InkInset {
+            left: 20,
+            right: 20,
+        };
+        let fallback = inline_rects_ink(bounds, 10, broken, 60, zero, 10, broken, 5, 20, true);
+        let old = inline_rects(bounds, 10, 60, 10, 5, 20, true);
+        assert_eq!(fallback, old);
+        // 负内缩（度量越界）同样退回。
+        let negative = InkInset { left: -2, right: 4 };
+        let fallback = inline_rects_ink(bounds, 10, negative, 60, zero, 10, negative, 5, 20, true);
+        assert_eq!(fallback, old);
+        // 左对齐时 ink 左缘贴在 left 上。
+        let [lead, _, _, _] = inline_rects_ink(
+            [30, 0, 200, 40],
+            10,
+            InkInset { left: 3, right: 2 },
+            60,
+            zero,
+            0,
+            zero,
+            5,
+            20,
+            false,
+        );
+        assert_eq!(lead[0] + 3, 30);
+    }
+
+    /// 换句滚动曲线：380ms InOutCubic，0→1，端点精确，中段对称。
+    #[test]
+    fn 滚动进度按缓动曲线在380毫秒走完() {
+        let duration = SCROLL_DURATION_MS as f64 / 1000.0;
+        assert_eq!(scroll_progress(0.0, duration), 0.0);
+        assert_eq!(scroll_progress(duration, duration), 1.0);
+        assert_eq!(scroll_progress(0.5, duration), 1.0);
+        // 中点是 0.5；0.25 处为 4*0.25^3 = 0.0625（起步缓），0.75 处为 0.9375。
+        let middle = scroll_progress(0.190, duration);
+        assert!((middle - 0.5).abs() < 1e-6, "middle={middle}");
+        let quarter = scroll_progress(0.095, duration);
+        assert!((quarter - 0.0625).abs() < 1e-4, "quarter={quarter}");
+        let three = scroll_progress(0.285, duration);
+        assert!((three - 0.9375).abs() < 1e-4, "three={three}");
+        // 时长为 0 时直接落到终点，不会卡在起点。
+        assert_eq!(scroll_progress(0.0, 0.0), 1.0);
+        // 单调不减。
+        let mut last = 0.0;
+        for step in 0..=100 {
+            let value = scroll_progress(f64::from(step) / 100.0 * duration, duration);
+            assert!(value >= last - 1e-9, "step={step}");
+            assert!((0.0..=1.0).contains(&value));
+            last = value;
+        }
+    }
+
+    /// 一列行共享同一个滚动标量：换句过程中任意时刻都等距同速平移。
+    #[test]
+    fn 三行共享滚动标量_任意采样等距同速() {
+        let step = 90.0;
+        // 往后翻：中心行号从 -1（旧中心在坐标 -1）滚到 0，四个槽位 -2..=1 都可见。
+        let duration = SCROLL_DURATION_MS as f64 / 1000.0;
+        let mut start_positions: Option<[i32; 4]> = None;
+        for sample in 0..=20 {
+            let elapsed = duration * f64::from(sample) / 20.0;
+            let progress = scroll_progress(elapsed, duration);
+            let scroll = scroll_position(-1.0, 0.0, progress);
+            let (base, step_px) = wheel_offsets(scroll, step);
+            let offsets: [i32; 4] =
+                std::array::from_fn(|i| slot_offset(base, step_px, i as i32 - 2));
+            // 静止间距恒等于统一行距（等距）。
+            for pair in offsets.windows(2) {
+                assert_eq!(pair[1] - pair[0], 90, "sample={sample} offsets={offsets:?}");
+            }
+            // 每一行相对起点的位移完全相同（同速）：offsets[i] - start[i] 处处相等。
+            match start_positions {
+                None => start_positions = Some(offsets),
+                Some(start) => {
+                    let shift = offsets[0] - start[0];
+                    for i in 0..4 {
+                        assert_eq!(
+                            offsets[i] - start[i],
+                            shift,
+                            "sample={sample} i={i} offsets={offsets:?}"
+                        );
+                    }
+                }
+            }
+            if sample == 0 {
+                // 起点：旧中心（槽位 -1）在 0 处，新中心（槽位 0）在 +1 行下方。
+                assert_eq!(offsets[1], 0);
+                assert_eq!(offsets[2], 90);
+                assert_eq!(offsets[3], 180);
+            }
+            if sample == 20 {
+                // 落点：新中心回到 0，上一句在 -1 行。
+                assert_eq!(offsets[2], 0);
+                assert_eq!(offsets[1], -90);
+            }
+        }
+        // 中点时中心行号 -0.5：槽位 -1 与 0 的偏移正好是半行（±45）。
+        let mid = scroll_position(-1.0, 0.0, scroll_progress(duration / 2.0, duration));
+        let (base, step_px) = wheel_offsets(mid, step);
+        assert_eq!(base, 45);
+        assert_eq!(
+            slot_offset(base, step_px, 0) - slot_offset(base, step_px, -1),
+            90
+        );
+    }
+
+    /// 相位边界的透明度：0 满亮、±1 与上游一致的 0.56 / 0.26、±2 完全不可见。
+    #[test]
+    fn 相位边界透明度与上游公式一致() {
+        assert!((wheel_opacity(0.0) - 1.0).abs() < 1e-9);
+        assert!((wheel_opacity(1.0) - 0.56).abs() < 1e-9);
+        assert!((wheel_opacity(-1.0) - 0.26).abs() < 1e-9);
+        assert!((wheel_opacity(0.5) - 0.78).abs() < 1e-9);
+        assert!((wheel_opacity(-0.5) - 0.63).abs() < 1e-9);
+        assert_eq!(wheel_opacity(2.0), 0.0);
+        assert_eq!(wheel_opacity(-2.0), 0.0);
+        assert_eq!(wheel_opacity(2.5), 0.0);
+        assert_eq!(wheel_opacity(-9.0), 0.0);
+        assert_eq!(wheel_alpha(0.0), 255);
+        assert_eq!(wheel_alpha(1.0), 143);
+        assert_eq!(wheel_alpha(-1.0), 66);
+        assert_eq!(wheel_alpha(2.0), 0);
+        assert_eq!(wheel_alpha(-2.0), 0);
+    }
+
+    /// 进入/离开窗口的行按相位淡入淡出：|phase| 从 1 到 2 单调降到 0，反向单调升。
+    #[test]
+    fn 进入与离开窗口的行透明度单调变化() {
+        let mut leave = 255u8;
+        for i in 0..=20 {
+            let phase = 1.0 + f64::from(i) / 20.0;
+            let alpha = wheel_alpha(phase);
+            assert!(alpha <= leave, "phase={phase} alpha={alpha}");
+            leave = alpha;
+        }
+        assert_eq!(leave, 0);
+
+        let mut enter = 0u8;
+        for i in (0..=20).rev() {
+            let phase = 1.0 + f64::from(i) / 20.0;
+            let alpha = wheel_alpha(phase);
+            assert!(alpha >= enter, "phase={phase} alpha={alpha}");
+            enter = alpha;
+        }
+        assert_eq!(enter, 143);
+
+        // 上方离开/进入分支同样连续到 0。
+        assert!(wheel_alpha(-1.2) < wheel_alpha(-1.0));
+        assert!(wheel_alpha(-1.8) < wheel_alpha(-1.2));
+        assert_eq!(wheel_alpha(-2.0), 0);
+        // 移出相位窗口后是 0，不会反向变亮。
+        assert_eq!(wheel_alpha(3.0), 0);
+        assert_eq!(wheel_alpha(-3.0), 0);
+    }
+
+    /// 行距过渡：当前句/邻居句高度推导统一行距，换句时同一时长过渡。
+    #[test]
+    fn 统一行距与过渡() {
+        // 当前 40、邻居 32、间距 9：中心到中心 = (40+32)/2 + 9 = 45。
+        assert_eq!(row_step(40, 32, 9), 45.0);
+        // 没有邻居时退化为当前行高 + 间距。
+        assert_eq!(row_step(40, 40, 9), 49.0);
+        let progress = scroll_progress(0.19, 0.38);
+        assert_eq!(scroll_step(45.0, 55.0, 0.0), 45.0);
+        assert_eq!(scroll_step(45.0, 55.0, 1.0), 55.0);
+        assert!((scroll_step(45.0, 55.0, progress) - 50.0).abs() < 1e-6);
+        // 行距变化时整列依然共用同一个整数行距。
+        let step = scroll_step(45.0, 55.0, progress);
+        let (base, step_px) = wheel_offsets(0.0, step);
+        assert_eq!(base, 0);
+        assert_eq!(step_px, 50);
+        assert_eq!(slot_offset(base, step_px, 1), 50);
+        assert_eq!(slot_offset(base, step_px, -1), -50);
+    }
+
+    /// 打断滚动时用旧槽位还原当前句相位：第一帧位置不跳。
+    #[test]
+    fn 打断滚动时按旧槽位换算起始滚动标量() {
+        // 顺序往后翻：新当前句是旧布局的下一句（槽位 +1），旧静止滚动 0 →
+        // 新起点 -1（整列从下方一行处滚上来）。
+        assert_eq!(scroll_from_slot(1, 0.0), -1.0);
+        // 顺序往前翻：新当前句是旧布局的上一句（槽位 -1）→ 新起点 +1。
+        assert_eq!(scroll_from_slot(-1, 0.0), 1.0);
+        // 滚动中途打断：旧标量已经走到 -0.5，新当前句当时在旧槽位 +1，
+        // 第一帧相位 = +1 - (-1.5) = +2.5? 不：旧相位 = 槽位 - 旧标量 = 1.5，
+        // 新起点 = -0.5 - 1 = -1.5，新相位 = 0 - (-1.5) = +1.5，与旧相位一致。
+        let old_scroll = -0.5;
+        let from = scroll_from_slot(1, old_scroll);
+        assert_eq!(from, -1.5);
+        assert_eq!(wheel_phase(0.0, from), 1.5);
+        assert_eq!(wheel_phase(1.0, old_scroll), 1.5);
+        // 没有可匹配旧行：按方向整叠平移一行后滑入。
+        assert_eq!(scroll_from_direction(1), -1.0);
+        assert_eq!(scroll_from_direction(-1), 1.0);
+        assert_eq!(scroll_from_direction(-5), 1.0);
+    }
+
+    /// 多行面板高度只够一行时退回单行绘制；边界两侧都不跳字号。
+    #[test]
+    fn 多行高度只够一行时退回单行() {
+        let font = 27;
+        // 正常多行高度（8 × font）不触发。
+        assert!(!single_line_fallback(font * 8, font));
+        assert!(!single_line_fallback(font * 3 + 1, font));
+        // 单行面板高度（2 × font）与 compact 收缩底线（3 × font）都走单行。
+        assert!(single_line_fallback(font * 2, font));
+        assert!(single_line_fallback(font * 3, font));
+        assert!(single_line_fallback(font + 1, font));
+        // 非正字号/高度不触发（没有可画的字号）。
+        assert!(!single_line_fallback(0, font));
+        assert!(!single_line_fallback(font * 3, 0));
+        // 随高度只在阈值处切换：高度 1..=3*font 走单行，3*font+1 起回到多行。
+        let mut transitions = Vec::new();
+        let mut previous = single_line_fallback(0, font);
+        for height in 1..=font * 8 {
+            let current = single_line_fallback(height, font);
+            if current != previous {
+                transitions.push((height, current));
+            }
+            previous = current;
+        }
+        assert_eq!(transitions, vec![(1, true), (font * 3 + 1, false)]);
     }
 }

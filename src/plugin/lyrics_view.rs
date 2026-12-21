@@ -2,33 +2,45 @@ use super::alpha::{InlineLine, Surface, CENTER, LEFT, MIDDLE, SINGLE, WRAP};
 use crate::{
     caption_timing::reading_time,
     hud_layout::{HudPanel, Module},
-    lyric_layout,
+    lyric_layout::{self, InkInset},
     radio::{Cue, Lyrics},
     Display, LyricsMode,
 };
 use std::time::{Duration, Instant};
 
-const SLIDE: Duration = Duration::from_millis(210);
+/// 换句滚动时长：与上游 `Behavior on scrollIndex` 的 380ms 一致。
+const SLIDE: Duration = Duration::from_millis(lyric_layout::SCROLL_DURATION_MS);
 const SCROLL_HOLD: Duration = Duration::from_millis(1400);
 const ACTIVE: [u8; 3] = Module::Lyrics.default_inks()[1];
 const DETAIL: [u8; 3] = [216, 222, 218];
 const NEIGHBOR: [u8; 3] = [169, 182, 174];
+/// 当前句在五行槽位（-2..=+2）里的槽位号。
+const CURRENT_SLOT: i32 = 0;
 
-/// 已解析好的换句滑动：三槽位（上一句、当前句、下一句）的起点偏移。
+/// 已解析好的换句滚动：所有行共享一个滚动标量，行距用同一时长过渡。
 struct Slide {
     start: Instant,
-    offsets: [i32; 3],
+    /// 起点滚动标量（行号，实数）；终点恒为 0（新布局的当前句）。
+    from_scroll: f64,
+    /// 起点/终点统一行距（像素，实数）：换句时按 InOutCubic 过渡。
+    from_step: f64,
+    to_step: f64,
 }
 
-/// 刚发生换句、还没拿到新布局三槽位静止位置时的滑动快照。
+/// 刚发生换句、还没拿到新布局时的滚动快照。
 struct PendingSlide {
     start: Instant,
-    /// 切换瞬间旧布局三槽位真正画在屏上的（曲句下标，顶边）。
-    old: Option<[Option<(usize, i32)>; 3]>,
+    /// 切换瞬间旧布局真正画在屏上的五行槽位与滚动状态。
+    old: Option<ScrollSnapshot>,
     /// +1 往后翻（歌词向上走），-1 往前翻。
     direction: i32,
-    /// 没有可匹配旧行时的整叠起始位移；0 表示按新布局当前行行高推。
-    fallback: i32,
+}
+
+/// 旧布局的五行快照（槽位 -2..=+2 的曲句下标）与当前滚动状态。
+struct ScrollSnapshot {
+    indices: [Option<usize>; 5],
+    scroll: f64,
+    step: f64,
 }
 
 #[derive(Default)]
@@ -121,34 +133,22 @@ impl View {
                 (Some(old), Some(new)) if same_song && new.index < old.index => -1,
                 _ => 1,
             };
-            // 同歌时记录旧布局三条槽位真正画在屏上的位置（含正在进行的滑动相位），
-            // 让新画面从旧位置出发；换歌或首次出现则没有可对齐的旧行。
+            // 同歌时记录旧布局五行槽位与当前滚动状态（含正在进行的滚动），
+            // 新画面从旧状态继续滚；换歌或首次出现则没有可对齐的旧行。
             let old = if slide && same_song {
-                let phase = self.phase(now);
-                let offsets = self.slide.as_ref().map_or([0; 3], |slide| slide.offsets);
-                self.layout.as_ref().map(|rows| {
-                    let rest = rows.rest_tops();
-                    [
-                        rest[0].map(|(index, top)| {
-                            (index, top + lyric_layout::slide_shift(offsets[0], phase))
-                        }),
-                        rest[1].map(|(index, top)| {
-                            (index, top + lyric_layout::slide_shift(offsets[1], phase))
-                        }),
-                        rest[2].map(|(index, top)| {
-                            (index, top + lyric_layout::slide_shift(offsets[2], phase))
-                        }),
-                    ]
+                let (scroll, step) = self.scroll_now(now);
+                self.layout.as_ref().map(|rows| ScrollSnapshot {
+                    indices: rows.slot_indices(),
+                    scroll,
+                    step,
                 })
             } else {
                 None
             };
-            let fallback = self.layout.as_ref().map_or(0, Rows::row_step);
             self.pending = slide.then_some(PendingSlide {
                 start: now,
                 old,
                 direction,
-                fallback,
             });
             self.slide = None;
             self.current = next;
@@ -200,14 +200,32 @@ impl View {
         })
     }
 
-    /// 当前滑动的剩余相位：1 = 起点，0 = 静止。
-    fn phase(&self, now: Instant) -> f64 {
-        self.slide.as_ref().map_or(0.0, |slide| {
-            lyric_layout::slide_phase(
+    /// 当前滚动已经走过的比例：0 = 起点，1 = 落点（无滚动时为 1）。
+    fn slide_progress(&self, now: Instant) -> f64 {
+        self.slide.as_ref().map_or(1.0, |slide| {
+            lyric_layout::scroll_progress(
                 now.saturating_duration_since(slide.start).as_secs_f64(),
                 SLIDE.as_secs_f64(),
             )
         })
+    }
+
+    /// 当前画在屏上的滚动状态（滚动标量，实际行距像素）。
+    ///
+    /// 换句打断正在进行的滚动时，用它作为新滚动的起点，第一帧位置不跳。
+    fn scroll_now(&self, now: Instant) -> (f64, f64) {
+        match &self.slide {
+            Some(slide) => {
+                let progress = self.slide_progress(now);
+                (
+                    lyric_layout::scroll_position(slide.from_scroll, 0.0, progress),
+                    lyric_layout::scroll_step(slide.from_step, slide.to_step, progress)
+                        .round()
+                        .max(1.0),
+                )
+            }
+            None => (0.0, self.layout.as_ref().map_or(0.0, Rows::row_step)),
+        }
     }
 
     pub fn draw(
@@ -222,7 +240,12 @@ impl View {
         let partial = self.partial;
         self.partial = false;
         let Some(current) = &self.current else { return };
-        if lyrics_mode == LyricsMode::SingleLine {
+        let [width, height] = surface.size();
+        // 单行模式，或多行面板高度被压到只够一行时，都走同一条单行绘制路径：
+        // 字号固定为 font、前后音符与原文照常画，不会在 compact 的临界点被压小再跳回。
+        if lyrics_mode == LyricsMode::SingleLine
+            || lyric_layout::single_line_fallback(height, style.font_size)
+        {
             // 单行画进的是同一个持久位图：丢掉 Scroll 布局缓存，切回多行时
             // 必须整帧重建，不能拿旧布局做局部行带重画。
             self.layout = None;
@@ -234,7 +257,6 @@ impl View {
             }
             return;
         }
-        let [width, height] = surface.size();
         let key = (
             [width, height],
             style.font_size,
@@ -251,27 +273,41 @@ impl View {
         if stale {
             self.layout = Some(Rows::new(surface, key, current));
         }
-        // 只有逐字进度变化、且没有任何滑入动画时，才走局部重画：
+        // 只有逐字进度变化、且没有任何滚动动画时，才走局部重画：
         // 上一句、下一句、曲名歌手这些行在持久位图里保持原样。
         let partial = partial && !stale && self.slide.is_none() && self.pending.is_none();
         if let Some(rows) = &self.layout {
             if let Some(pending) = self.pending.take() {
-                let new_slots = rows.rest_tops();
-                let fallback = if pending.fallback > 0 {
-                    pending.fallback
-                } else {
-                    rows.row_step()
+                let to_step = rows.row_step();
+                let (from_scroll, from_step) = match &pending.old {
+                    Some(old) => {
+                        // 新当前句在旧布局的槽位（-2..=2）；按旧滚动标量让它在
+                        // 第一帧维持原相位，换句打断滚动时位置也不跳。
+                        let old_slot = old
+                            .indices
+                            .iter()
+                            .position(|&index| index == Some(rows.current_index))
+                            .map(|slot| slot as i32 - 2);
+                        let scroll = old_slot.map_or_else(
+                            || lyric_layout::scroll_from_direction(pending.direction),
+                            |slot| lyric_layout::scroll_from_slot(slot, old.scroll),
+                        );
+                        (scroll, old.step.max(1.0))
+                    }
+                    None => (
+                        lyric_layout::scroll_from_direction(pending.direction),
+                        to_step,
+                    ),
                 };
-                let offsets = lyric_layout::slide_offsets(
-                    &new_slots,
-                    pending.old.as_ref(),
-                    pending.direction,
-                    fallback,
-                );
-                self.slide = Some(Slide {
-                    start: pending.start,
-                    offsets,
-                });
+                // 起点与落点一致（同位置刷新）时不需要跑时间曲线。
+                if from_scroll.abs() > 1e-9 || (from_step - to_step).abs() > 0.5 {
+                    self.slide = Some(Slide {
+                        start: pending.start,
+                        from_scroll,
+                        from_step,
+                        to_step,
+                    });
+                }
             }
             let progress = if animate { current.progress } else { None };
             if partial && surface.can_partial_band() {
@@ -281,14 +317,15 @@ impl View {
                     return;
                 }
             }
-            let offsets = self.slide.as_ref().map_or([0; 3], |slide| slide.offsets);
-            // 没有实际位移（例如同位置刷新）时不淡入也不跑时间曲线。
-            let phase = if offsets.iter().all(|&offset| offset == 0) {
-                0.0
-            } else {
-                self.phase(now)
-            };
-            rows.draw(surface, offsets, phase, style, progress);
+            let frame = self.slide.as_ref().map(|slide| {
+                let progress = self.slide_progress(now);
+                (
+                    lyric_layout::scroll_position(slide.from_scroll, 0.0, progress),
+                    lyric_layout::scroll_step(slide.from_step, slide.to_step, progress),
+                )
+            });
+            let (scroll, step) = frame.unwrap_or((0.0, rows.row_step()));
+            rows.draw(surface, scroll, step, style, progress);
         }
     }
 }
@@ -301,10 +338,13 @@ struct Rows {
     edge: i32,
     current: LyricRow,
     current_index: usize,
-    prev: Option<LyricRow>,
-    prev_index: Option<usize>,
-    next: Option<LyricRow>,
-    next_index: Option<usize>,
+    /// 槽位 -1 / +1：上一句、下一句。
+    prev: Option<(usize, LyricRow)>,
+    next: Option<(usize, LyricRow)>,
+    /// 槽位 -2 / +2：离场的上一句 / 进入的下一句（相位 ±2 时不可见，
+    /// 换句滚动时从这里淡入淡出，避免三行窗口边缘的行瞬间出现/消失）。
+    outer_prev: Option<(usize, LyricRow)>,
+    outer_next: Option<(usize, LyricRow)>,
     active: bool,
     show_lines: bool,
     metadata: SongMetadata,
@@ -417,18 +457,42 @@ impl Rows {
                 )
             })
         };
+        // 找到前后各两条有文字的曲句：±1 与 Lyrics.prev/next 一致，±2 用于滚动
+        // 进出窗口时的淡入淡出（上游按曲句号把远处行留在模型里，动画只动标量）。
+        let outer_prev_index = current.prev.and_then(|prev| {
+            (0..prev)
+                .rev()
+                .find(|&index| has_lyric_text(&current.song.cues[index]))
+        });
+        let outer_next_index = current.next.and_then(|next| {
+            ((next + 1)..current.song.cues.len())
+                .find(|&index| has_lyric_text(&current.song.cues[index]))
+        });
         let prev = if !compact {
-            current.prev.and_then(|index| neighbor(surface, index))
+            current
+                .prev
+                .and_then(|index| neighbor(surface, index).map(|row| (index, row)))
         } else {
             None
         };
         let next = if !compact {
-            current.next.and_then(|index| neighbor(surface, index))
+            current
+                .next
+                .and_then(|index| neighbor(surface, index).map(|row| (index, row)))
         } else {
             None
         };
-        let prev_index = prev.as_ref().and_then(|_| current.prev);
-        let next_index = next.as_ref().and_then(|_| current.next);
+        // 外侧两行只在多行布局且显示邻居时才有意义（相位 ±2 平时不可见）。
+        let outer_prev = if !compact && current.show_neighbors {
+            outer_prev_index.and_then(|index| neighbor(surface, index).map(|row| (index, row)))
+        } else {
+            None
+        };
+        let outer_next = if !compact && current.show_neighbors {
+            outer_next_index.and_then(|index| neighbor(surface, index).map(|row| (index, row)))
+        } else {
+            None
+        };
         Self {
             key,
             font_family: surface.font_family().into(),
@@ -436,9 +500,9 @@ impl Rows {
             current: current_row,
             current_index: current.index,
             prev,
-            prev_index,
             next,
-            next_index,
+            outer_prev,
+            outer_next,
             active: current.active,
             show_lines: current.show_neighbors,
             metadata,
@@ -450,26 +514,34 @@ impl Rows {
         (font / 3).max(4)
     }
 
-    /// 没有可对齐的旧行时整叠滑入的距离：当前行高 + 行间距。
-    fn row_step(&self) -> i32 {
-        self.current.height + self.gap()
+    /// 槽位 `slot`（-2..=2）对应的（曲句下标，行）。
+    fn slot_row(&self, slot: i32) -> Option<(usize, &LyricRow)> {
+        match slot {
+            -2 => self.outer_prev.as_ref().map(|(index, row)| (*index, row)),
+            -1 => self.prev.as_ref().map(|(index, row)| (*index, row)),
+            0 => Some((self.current_index, &self.current)),
+            1 => self.next.as_ref().map(|(index, row)| (*index, row)),
+            2 => self.outer_next.as_ref().map(|(index, row)| (*index, row)),
+            _ => None,
+        }
     }
 
-    /// 三条槽位静止时的（曲句下标，顶边）：上一句、当前句、下一句。
-    fn rest_tops(&self) -> [Option<(usize, i32)>; 3] {
-        let (_, top) = self.current_area();
-        let gap = self.gap();
-        [
-            self.prev
-                .as_ref()
-                .zip(self.prev_index)
-                .map(|(row, index)| (index, top - row.height - gap)),
-            Some((self.current_index, top)),
-            self.next
-                .as_ref()
-                .zip(self.next_index)
-                .map(|(_, index)| (index, top + self.current.height + gap)),
-        ]
+    /// 五行槽位（-2..=+2）各自的曲句下标。
+    fn slot_indices(&self) -> [Option<usize>; 5] {
+        std::array::from_fn(|slot| self.slot_row(slot as i32 - 2).map(|(index, _)| index))
+    }
+
+    /// 统一行距（中心到中心）：当前句与邻居句高度的平均再加行间距。
+    ///
+    /// 与上游 `rowHeight` 同口径；没有邻居时退化为当前行高 + 间距。
+    fn row_step(&self) -> f64 {
+        let neighbor = [self.prev.as_ref(), self.next.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|(_, row)| row.height)
+            .max()
+            .unwrap_or(self.current.height);
+        lyric_layout::row_step(self.current.height, neighbor, self.gap())
     }
 
     /// 当前行所占的行带（局部重画时只清空并重画这一块）。
@@ -501,8 +573,10 @@ impl Rows {
     /// 局部重画：只画当前行（其它行保持在持久位图里）。
     fn draw_active(&self, surface: &mut Surface, style: HudPanel, progress: Option<u16>) {
         let (area, top) = self.current_area();
+        // 静止时中心行相位 0：透明度为 1；未开唱（间奏）时沿用 170 的暗度。
+        let fade = if self.active { 255 } else { 170 };
         self.current
-            .draw(surface, area, top, style, self.active, progress, 255);
+            .draw(surface, area, top, style, self.active, progress, fade);
     }
 
     fn header(&self) -> i32 {
@@ -523,11 +597,16 @@ impl Rows {
         (area, top)
     }
 
+    /// 按共享滚动标量画五行槽位（槽位 -2..=+2）。
+    ///
+    /// 所有行的位置只由 `scroll` 和统一行距 `step` 决定：`wheel_offsets` 给出
+    /// 中心行偏移与整像素行距，槽位 `slot` 再加 `slot * step`。因此换句时整列
+    /// 等距、同速平移；透明度按上游 `wheelPhase` 公式随相位变化，±2 处为 0。
     fn draw(
         &self,
         surface: &mut Surface,
-        offsets: [i32; 3],
-        phase: f64,
+        scroll: f64,
+        step: f64,
         style: HudPanel,
         progress: Option<u16>,
     ) {
@@ -540,29 +619,43 @@ impl Rows {
             return;
         }
         let area = [left, self.edge + self.header(), right, height - self.edge];
-        let slots = self.rest_tops();
-        let shift = |slot: usize| lyric_layout::slide_shift(offsets[slot], phase);
-        if let (Some(prev), Some((_, top))) = (&self.prev, slots[0]) {
-            prev.draw(surface, area, top + shift(0), style, false, None, 255);
-        }
-        let current_top = slots[1].map_or(area[1], |(_, top)| top + shift(1));
-        let fade = if self.active {
-            lyric_layout::slide_opacity(phase)
-        } else {
-            255
+        let (_, current_top) = self.current_area();
+        // 静止中心行的中心 y：其它行按统一行距围绕它上下排。
+        let center = f64::from(current_top) + f64::from(self.current.height) / 2.0;
+        let (base, step_px) = lyric_layout::wheel_offsets(scroll, step);
+        let draw_rows = |surface: &mut Surface| {
+            // 从最外侧画到当前句，当前句压在最上层。
+            for slot in [-2, -1, 0, 1, 2] {
+                let Some((_, row)) = self.slot_row(slot) else {
+                    continue;
+                };
+                let phase = lyric_layout::wheel_phase(f64::from(slot), scroll);
+                let fade = if slot == CURRENT_SLOT {
+                    let opacity = lyric_layout::wheel_opacity(phase)
+                        * if self.active { 1.0 } else { 170.0 / 255.0 };
+                    (opacity * 255.0).round() as u8
+                } else {
+                    lyric_layout::wheel_alpha(phase)
+                };
+                if fade == 0 {
+                    continue;
+                }
+                let offset = lyric_layout::slot_offset(base, step_px, slot);
+                let top = (center + f64::from(offset) - f64::from(row.height) / 2.0).round() as i32;
+                let row_progress = if slot == CURRENT_SLOT { progress } else { None };
+                row.draw(
+                    surface,
+                    area,
+                    top,
+                    style,
+                    slot == CURRENT_SLOT && self.active,
+                    row_progress,
+                    fade,
+                );
+            }
         };
-        self.current.draw(
-            surface,
-            area,
-            current_top,
-            style,
-            self.active,
-            progress,
-            fade,
-        );
-        if let (Some(next), Some((_, top))) = (&self.next, slots[2]) {
-            next.draw(surface, area, top + shift(2), style, false, None, 255);
-        }
+        // 滚出歌词区的行按可见区上下边裁切（上游 viewport.clip），避免压到标题/歌手。
+        surface.with_vertical_text_clip([area[1], area[3]], draw_rows);
     }
 }
 
@@ -614,27 +707,85 @@ fn draw_single_line(
     } else {
         0
     };
-    let detail_total = if detail_width > 0 {
-        detail_gap + detail_width
+    // 音符与文字的视觉空隙按字形 ink 边缘对齐 gap（与多行音符行同一套公式）：
+    // 前置音符 ink 右缘 → 主文字 ink 左缘、末尾文字 ink 右缘 → 尾音符 ink 左缘
+    // 都是 gap；没有音符（icon == 0）时退回原 advance 口径，居中方式不变。
+    let (note_ink, primary_ink, detail_ink) = if icon > 0 {
+        let note_ink = surface.music_note_ink(icon, note).sanitized(note_width);
+        let primary_ink = surface
+            .text_ink(&primary, font, true, text_width, LEFT | SINGLE | MIDDLE)
+            .sanitized(text_width);
+        let detail_ink = if detail_width > 0 {
+            surface
+                .with_original(|surface| {
+                    surface.text_ink(
+                        &original,
+                        original_size,
+                        false,
+                        detail_width,
+                        LEFT | SINGLE | MIDDLE,
+                    )
+                })
+                .sanitized(detail_width)
+        } else {
+            InkInset::default()
+        };
+        (note_ink, primary_ink, detail_ink)
     } else {
-        0
+        (
+            InkInset::default(),
+            InkInset::default(),
+            InkInset::default(),
+        )
     };
-    let left = edge + ((available - text_width - detail_total) / 2).max(0);
-    surface.music_note(
-        [left, 0, left + note_width, height],
-        icon,
-        style.paint.prefix.bgra(ACTIVE, 255),
-        note,
-    );
+    let note_ink_width = note_ink.ink_width(note_width);
+    let primary_ink_width = primary_ink.ink_width(text_width);
+    // 主文字 ink 左缘到最后一块文字 ink 右缘的视觉宽度（原文几何保持原样）。
+    let middle_visual = if detail_width > 0 {
+        primary_ink_width
+            + primary_ink.right
+            + detail_gap
+            + detail_ink.left
+            + detail_ink.ink_width(detail_width)
+    } else {
+        primary_ink_width
+    };
+    let total_visual = if icon > 0 {
+        note_ink_width + gap + middle_visual + gap + note_ink_width
+    } else {
+        middle_visual
+    };
+    let ink_left = edge + ((width - edge * 2 - total_visual) / 2).max(0);
+    let lead_left = if icon > 0 {
+        ink_left - note_ink.left
+    } else {
+        ink_left
+    };
+    let primary_left = if icon > 0 {
+        ink_left + note_ink_width + gap - primary_ink.left
+    } else {
+        ink_left
+    };
+    let detail_left = primary_left + text_width + detail_gap;
+    // 末尾文字 ink 右缘 + gap = 尾音符 ink 左缘；反推尾音符完整槽位的左边界。
+    let last_ink_right = if detail_width > 0 {
+        detail_left + detail_width - detail_ink.right
+    } else {
+        primary_left + text_width - primary_ink.right
+    };
+    let trail_left = last_ink_right + gap - note_ink.left;
+    if icon > 0 {
+        surface.music_note(
+            [lead_left, 0, lead_left + note_width, height],
+            icon,
+            style.paint.prefix.bgra(ACTIVE, 255),
+            note,
+        );
+    }
     // 单行模式同样逐字高亮：progress 按整行（rows = 1）线性切分。
     surface.lyric_text(
         &primary,
-        [
-            left + note_width + gap,
-            0,
-            (left + note_width + gap + text_width).min(width - edge),
-            height,
-        ],
+        [primary_left, 0, primary_left + text_width, height],
         font,
         true,
         LEFT | SINGLE | MIDDLE,
@@ -642,11 +793,10 @@ fn draw_single_line(
         progress,
     );
     if detail_width > 0 {
-        let start = left + note_width + gap + text_width + detail_gap;
         surface.with_original(|surface| {
             surface.text(
                 &original,
-                [start, 0, start + detail_width, height],
+                [detail_left, 0, detail_left + detail_width, height],
                 original_size,
                 false,
                 LEFT | SINGLE | MIDDLE,
@@ -656,7 +806,6 @@ fn draw_single_line(
     }
     // 行尾音符：紧贴整行（含原文）末尾，与前置音符同一字号、同色。
     if icon > 0 {
-        let trail_left = left + note_width + gap + text_width + detail_total + gap;
         surface.music_note(
             [trail_left, 0, trail_left + note_width, height],
             icon,
@@ -664,6 +813,12 @@ fn draw_single_line(
             note,
         );
     }
+}
+
+/// 曲句是否含有可显示的文字（与 `radio.rs` 的判定一致）。
+fn has_lyric_text(cue: &Cue) -> bool {
+    !crate::lyric_text::display_text(cue.source.trim()).is_empty()
+        || !crate::lyric_text::display_text(cue.translation.trim()).is_empty()
 }
 
 fn lyric_text(cue: &Cue, mode: Display) -> (String, String) {
@@ -724,17 +879,24 @@ impl LyricRow {
 
         let note = if note_size > 0 && !source.is_empty() {
             let width_note = surface.music_note_width(note_size, note);
+            // 音符字形在槽位（advance 宽、居中绘制）里的 ink 内缩：前后槽位按
+            // ink 边缘贴齐 gap，左右视觉空隙相等（取不到度量时退回 advance 口径）。
+            let note_ink = surface
+                .music_note_ink(note_size, note)
+                .sanitized(width_note);
             let gap = surface.music_note_gap(size, strong);
-            Some(InlineLine::measure(
+            Some(InlineLine::measure_inked(
                 surface,
                 &source,
                 width,
                 size,
                 strong,
                 [width_note, note_size],
+                note_ink,
                 gap,
                 // 行尾再放一个同样大小的音符：♪ 文本 ♪
                 width_note,
+                note_ink,
             ))
         } else {
             None
@@ -815,7 +977,12 @@ impl LyricRow {
         progress: Option<u16>,
         fade: u8,
     ) {
-        if (self.main.is_empty() && self.rest.is_empty()) || top < area[1] || top >= area[3] {
+        // 滚动时行可以只露出一部分：按上下边相交判定，再由调用方的纵向裁剪
+        // （`with_vertical_text_clip`）把超出歌词区的部分裁掉，离开/进入时平滑淡出。
+        if (self.main.is_empty() && self.rest.is_empty())
+            || top + self.height <= area[1]
+            || top >= area[3]
+        {
             return;
         }
         let [left, _, right, bottom] = area;
@@ -823,10 +990,8 @@ impl LyricRow {
         let ink = style.paint.body;
         let scale =
             |alpha: u8| -> u8 { ((u16::from(alpha) * u16::from(fade) + 127) / 255).min(255) as u8 };
-        let color = ink.bgra(
-            if active { ACTIVE } else { NEIGHBOR },
-            scale(if active { 255 } else { 170 }),
-        );
+        // `fade` 就是该行最终透明度（0..=255），由滚动相位公式算出；active 只决定颜色。
+        let color = ink.bgra(if active { ACTIVE } else { NEIGHBOR }, fade);
         if let Some(note) = &self.note {
             let [prefix, line, trail, rest] = note.bounds([left, top, right, split]);
             // 进度按**可见**字符数拆成首段/次段：首段唱到哪儿，次段接着唱。

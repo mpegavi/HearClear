@@ -5,6 +5,9 @@ pub mod broadcast_front;
 pub mod builder;
 mod compact;
 mod conversation_catalog;
+// 字幕显示逻辑：Windows 端由经典字幕绘制使用，非 Windows 构建下只有单元测试用到。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod caption_layout;
 // 采集层只在 Windows 编译，非 Windows 构建时这里的下混函数只在测试里用到。
 #[cfg(any(windows, test))]
 mod caption_timing;

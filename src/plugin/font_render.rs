@@ -408,6 +408,31 @@ impl Engine {
         metrics(&layout).map(|metrics| metrics.widthIncludingTrailingWhitespace.ceil() as i32)
     }
 
+    /// 文本布局的字形 ink 相对布局盒左右边的内缩（像素）。
+    ///
+    /// `IDWriteTextLayout::GetOverhangMetrics` 返回字形越过布局盒边缘的距离：
+    /// 负值表示字形缩在盒内，所以内缩 = `-overhang.left` / `-overhang.right`。
+    /// 布局盒宽取 `width`（与绘制时的槽位同宽，居中/左对齐口径一致），这样算出的
+    /// 内缩可直接用于把音符/文字的 ink 边缘贴齐视觉间距。
+    /// DirectWrite 不可用（或调用失败）时返回 `None`，调用方退回 advance 口径。
+    pub(super) fn ink_insets(
+        &self,
+        text: &[u16],
+        width: i32,
+        style: Style<'_>,
+        flags: u32,
+    ) -> Option<(i32, i32)> {
+        if text.is_empty() || width < 1 {
+            return None;
+        }
+        let layout = self.layout(text, [width, 16_384], style, flags, false)?;
+        let overhang = unsafe { layout.GetOverhangMetrics() }.ok()?;
+        Some((
+            (-overhang.left).round() as i32,
+            (-overhang.right).round() as i32,
+        ))
+    }
+
     pub(super) fn fit(&self, text: &[u16], width: i32, style: Style<'_>) -> Option<usize> {
         let layout = self.layout(text, [32_768, 16_384], style, SINGLE, false)?;
         let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); text.len()];

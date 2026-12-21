@@ -1,7 +1,7 @@
 //! Reusable premultiplied BGRA surface for the click-through HUD.
 
 use super::font_render;
-use crate::{Result, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY};
+use crate::{lyric_layout::InkInset, Result, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY};
 use std::{collections::HashMap, ffi::c_void, mem::size_of, ptr::null_mut, rc::Rc};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
@@ -1217,6 +1217,58 @@ impl Surface {
         width
     }
 
+    /// 音符字形在它的槽位（宽度 `music_note_width`，居中绘制）里的 ink 内缩。
+    ///
+    /// 用 DirectWrite overhang 度量算「字形真正画在哪」：槽位是 advance 宽度，
+    /// 字形 ink 可能偏左/偏右，前后留白不对称。拿不到度量时返回 `(0, 0)`，
+    /// 排版退回原来的 advance 口径。
+    pub fn music_note_ink(&mut self, size: i32, note: char) -> InkInset {
+        if size < 1 {
+            return InkInset::default();
+        }
+        let width = self.music_note_width(size, note);
+        let extra = self.letter_spacing;
+        self.set_letter_spacing(0);
+        let mut encoded = [0u16; 2];
+        let units = note.encode_utf16(&mut encoded);
+        let inset = {
+            let style = self.style(size, false, FontFace::Symbol);
+            let engine = self.text_engine.clone();
+            engine
+                .as_ref()
+                .and_then(|engine| engine.ink_insets(units, width, style, CENTER | SINGLE | MIDDLE))
+                .map(|(left, right)| InkInset { left, right })
+                .unwrap_or_default()
+        };
+        self.set_letter_spacing(extra);
+        inset
+    }
+
+    /// 文本在给定绘制盒宽度里的字形 ink 内缩（像素）。
+    ///
+    /// `flags` 要与实际绘制时一致（左对齐 / 单行 / 垂直居中）；字体族、字重、
+    /// 字间距、斜体都取当前 `Surface` 的设置。拿不到 DirectWrite 度量时返回
+    /// `(0, 0)`，排版退回 advance 口径。
+    pub fn text_ink(
+        &mut self,
+        text: &[u16],
+        size: i32,
+        bold: bool,
+        width: i32,
+        flags: u32,
+    ) -> InkInset {
+        if text.is_empty() || size < 1 || width < 1 {
+            return InkInset::default();
+        }
+        let style = self.style(size, bold, FontFace::Subtitle);
+        let engine = self.text_engine.clone();
+        engine
+            .as_ref()
+            .and_then(|engine| engine.ink_insets(text, width, style, flags))
+            .map(|(left, right)| InkInset { left, right })
+            .unwrap_or_default()
+    }
+
     /// 音符与歌词文字之间的间距：取歌词字体里一个空格的宽度（随字号/字重变化）。
     ///
     /// 以前写死为字号/12（默认 27 号字只有 2px），而音符按 `prefix_size`
@@ -1528,6 +1580,8 @@ impl Surface {
     /// 与逐层叠画的一致性：阴影层逐层 `blend` 对颜色通道等价于按 `1-(1-a_i)`
     /// 连乘；烘焙层用同一套 `blend` 逐层累加后一次 AlphaBlend，层数、偏移、
     /// 每层不透明度与逐层画完全相同，只有 8 位舍入可能差 1 级。
+    ///
+    /// 正文走无描边的纯色字形（上游全屏字幕条/警频路径）。
     #[allow(clippy::too_many_arguments)]
     pub fn shadowed_text(
         &mut self,
@@ -1539,6 +1593,41 @@ impl Surface {
         color: [u8; 4],
         taps: &[(i32, i32, u8)],
         shadow: [u8; 3],
+    ) {
+        self.shadowed_text_with(text, bounds, size, bold, flags, color, taps, shadow, false);
+    }
+
+    /// 带多层软阴影 + 经典描边环的文字（经典字幕非 NPC 路径）。
+    ///
+    /// 上游 `GameSubCaption` 的电台/播客字幕同时有 16 层柔光阴影和描边；
+    /// 阴影层与 [`Self::shadowed_text`] 相同，正文改走带描边环的 `draw_text`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn shadowed_outline_text(
+        &mut self,
+        text: &[u16],
+        bounds: [i32; 4],
+        size: i32,
+        bold: bool,
+        flags: u32,
+        color: [u8; 4],
+        taps: &[(i32, i32, u8)],
+        shadow: [u8; 3],
+    ) {
+        self.shadowed_text_with(text, bounds, size, bold, flags, color, taps, shadow, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shadowed_text_with(
+        &mut self,
+        text: &[u16],
+        bounds: [i32; 4],
+        size: i32,
+        bold: bool,
+        flags: u32,
+        color: [u8; 4],
+        taps: &[(i32, i32, u8)],
+        shadow: [u8; 3],
+        outline: bool,
     ) {
         if self.gpu.is_some() {
             let family = self.font_family.clone();
@@ -1560,6 +1649,7 @@ impl Surface {
                 clip: self.clip_rect,
                 output_clip: self.output_clip,
                 text_clip: self.text_clip,
+                outline,
             };
             let engine = self.text_engine.clone();
             if let Some(gpu) = self.gpu.as_mut() {
@@ -1567,14 +1657,49 @@ impl Surface {
             }
             return;
         }
+        if !self.shadow_layer(text, bounds, size, bold, flags, color[3], taps, shadow) {
+            return;
+        }
         let [b, g, r, opacity] = color;
+        if outline {
+            // 正文叠在阴影之上：带描边环的经典文字口径。
+            self.draw_text(
+                text,
+                bounds,
+                size,
+                bold,
+                FontFace::Subtitle,
+                flags,
+                [b, g, r, opacity],
+                None,
+                false,
+            );
+        } else {
+            // 正文叠在阴影之上（命中 `last_mask`，只走一次覆盖率合成）。
+            self.plain_text(text, bounds, size, bold, flags, [b, g, r, opacity]);
+        }
+    }
+
+    /// 只画柔光阴影层（GDI 路径）；正文由调用方按描边/纯色口径另行叠上。
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_layer(
+        &mut self,
+        text: &[u16],
+        bounds: [i32; 4],
+        size: i32,
+        bold: bool,
+        flags: u32,
+        opacity: u8,
+        taps: &[(i32, i32, u8)],
+        shadow: [u8; 3],
+    ) -> bool {
         if opacity == 0
             || text.is_empty()
             || taps.is_empty()
             || bounds[0] >= bounds[2]
             || bounds[1] >= bounds[3]
         {
-            return;
+            return false;
         }
         let face = FontFace::Subtitle;
         let [clip_top, clip_bottom] = self.text_clip.unwrap_or([0, self.height]);
@@ -1587,7 +1712,7 @@ impl Surface {
             .min(clip_bottom)
             .min(rect_clip[3]);
         if left >= right || top >= bottom {
-            return;
+            return false;
         }
         // 正文遮罩：与纯色文字同一套栅格化口径（无描边、可复用）。
         let raw_dirty = [left, top, right, bottom];
@@ -1630,8 +1755,7 @@ impl Surface {
             }
             self.blit_shadow(region);
         }
-        // 正文叠在阴影之上（命中 `last_mask`，只走一次覆盖率合成）。
-        self.plain_text(text, bounds, size, bold, flags, [b, g, r, opacity]);
+        true
     }
 
     /// 把 `taps` 各层累加进 `shadow_bitmap`（只在缓存键变化时调用）。
@@ -1938,9 +2062,12 @@ pub struct InlineLine {
     pub first_end: usize,
     pub rest_start: usize,
     lead_width: i32,
+    lead_ink: InkInset,
     text_width: i32,
+    text_ink: InkInset,
     /// 行尾槽位（尾音符）的宽度，0 表示没有。
     trail_width: i32,
+    trail_ink: InkInset,
     gap: i32,
     first_height: i32,
     height: i32,
@@ -1956,6 +2083,68 @@ impl InlineLine {
         [lead_width, lead_height]: [i32; 2],
         gap: i32,
         trail_width: i32,
+    ) -> Self {
+        Self::measure_impl(
+            surface,
+            text,
+            width,
+            font,
+            bold,
+            [lead_width, lead_height],
+            InkInset::default(),
+            gap,
+            trail_width,
+            InkInset::default(),
+            false,
+        )
+    }
+
+    /// 与 `measure` 相同，但按字形 ink 边界排布前后槽位（歌词音符行用）。
+    ///
+    /// `lead_ink` / `trail_ink` 是音符字形在各自槽位里的 ink 内缩；首行文字的
+    /// ink 内缩在内部按实际绘制的字体/盒宽量出。两侧视觉空隙因此都等于 `gap`，
+    /// advance 口径下「尾音符前比首音符前大」的不对称被消掉。
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_inked(
+        surface: &mut Surface,
+        text: &[u16],
+        width: i32,
+        font: i32,
+        bold: bool,
+        [lead_width, lead_height]: [i32; 2],
+        lead_ink: InkInset,
+        gap: i32,
+        trail_width: i32,
+        trail_ink: InkInset,
+    ) -> Self {
+        Self::measure_impl(
+            surface,
+            text,
+            width,
+            font,
+            bold,
+            [lead_width, lead_height],
+            lead_ink,
+            gap,
+            trail_width,
+            trail_ink,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn measure_impl(
+        surface: &mut Surface,
+        text: &[u16],
+        width: i32,
+        font: i32,
+        bold: bool,
+        [lead_width, lead_height]: [i32; 2],
+        lead_ink: InkInset,
+        gap: i32,
+        trail_width: i32,
+        trail_ink: InkInset,
+        with_ink: bool,
     ) -> Self {
         let newline = text
             .iter()
@@ -2002,6 +2191,13 @@ impl InlineLine {
         }
         let first = &text[..end];
         let text_width = surface.text_width(first, font, bold);
+        // 首行文字按 `LEFT | SINGLE | MIDDLE` 画在宽 `text_width` 的盒里，
+        // 用同一口径量字形 ink 内缩（取不到度量时是 (0,0)，退回 advance）。
+        let text_ink = if with_ink {
+            surface.text_ink(first, font, bold, text_width, LEFT | SINGLE | MIDDLE)
+        } else {
+            InkInset::default()
+        };
         let first_height = surface
             .measure(first, width, font, bold, SINGLE)
             .max(lead_height);
@@ -2011,8 +2207,11 @@ impl InlineLine {
             first_end: end,
             rest_start,
             lead_width,
+            lead_ink,
             text_width,
+            text_ink,
             trail_width: trail_width.max(0),
+            trail_ink,
             gap,
             first_height,
             height,
@@ -2038,11 +2237,14 @@ impl InlineLine {
     }
 
     fn aligned_bounds(&self, bounds: [i32; 4], centered: bool) -> [[i32; 4]; 4] {
-        crate::lyric_layout::inline_rects(
+        crate::lyric_layout::inline_rects_ink(
             bounds,
             self.lead_width,
+            self.lead_ink,
             self.text_width,
+            self.text_ink,
             self.trail_width,
+            self.trail_ink,
             self.gap,
             self.first_height,
             centered,

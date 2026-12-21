@@ -1588,16 +1588,21 @@ impl GpuSurface {
         let Some(engine) = engine.as_ref() else {
             return;
         };
+        // 描边环会画到正文盒外 `radius` 像素；无描边路径 radius = 0。
+        let weights = crate::text_ring::ring_weights(request.size);
+        let radius = if request.outline { weights.radius } else { 0 };
         let view = [0, 0, request.view[0], request.view[1]];
         let rect_clip = intersect(
             request.clip.unwrap_or(view),
             request.output_clip.unwrap_or(view),
         );
         let [clip_top, clip_bottom] = request.text_clip.unwrap_or([0, request.canvas[1]]);
-        let left = bounds[0].max(0).max(rect_clip[0]);
-        let top = bounds[1].max(0).max(clip_top).max(rect_clip[1]);
-        let right = bounds[2].min(request.canvas[0]).min(rect_clip[2]);
-        let bottom = bounds[3]
+        let left = (bounds[0] - radius).max(0).max(rect_clip[0]);
+        let top = (bounds[1] - radius).max(0).max(clip_top).max(rect_clip[1]);
+        let right = (bounds[2] + radius)
+            .min(request.canvas[0])
+            .min(rect_clip[2]);
+        let bottom = (bounds[3] + radius)
             .min(request.canvas[1])
             .min(clip_bottom)
             .min(rect_clip[3]);
@@ -1668,14 +1673,28 @@ impl GpuSurface {
                 });
             }
         }
-        // 正文：与 `plain_text` 同一口径（无描边，整块裁剪到正文区域）。
-        self.draw_plain_clipped(
-            &layout,
-            origin,
-            [b, g, r],
-            opacity,
-            [left, top, right, bottom],
-        );
+        // 正文：经典字幕走描边环，其余（全屏字幕条/警频）走无描边纯色。
+        if request.outline {
+            self.draw_text_ring(
+                &layout,
+                origin,
+                [b, g, r],
+                radius,
+                weights.near,
+                weights.edge,
+                weights.close,
+                opacity,
+                [left, top, right, bottom],
+            );
+        } else {
+            self.draw_plain_clipped(
+                &layout,
+                origin,
+                [b, g, r],
+                opacity,
+                [left, top, right, bottom],
+            );
+        }
     }
 }
 
@@ -1818,6 +1837,8 @@ pub(super) struct GpuShadowRequest<'a> {
     pub clip: Option<[i32; 4]>,
     pub output_clip: Option<[i32; 4]>,
     pub text_clip: Option<[i32; 2]>,
+    /// true：正文按经典描边环绘制（`GameSubCaption` 电台/播客）；false：无描边纯色。
+    pub outline: bool,
 }
 
 /// 把上游 `Element` 描述层画到 GPU 表面；等价于 GDI 侧的 `SurfacePainter`。
