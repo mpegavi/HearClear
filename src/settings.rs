@@ -35,6 +35,26 @@ pub enum NpcMode {
     Precision,
 }
 
+/// 聊天式字幕历史在停顿后的处理方式（`subtitle_styles.caption_history`）。
+///
+/// `Clear` 是原有行为：当前句 hold 到期时历史一起清空、字幕窗口隐藏。
+/// `Keep` 在当前句到期后继续显示历史旧句（仍为 75% 亮度），直到保留超时
+/// （`caption_timing::HISTORY_KEEP_SECONDS`）仍没有新句才清空。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptionHistory {
+    #[default]
+    Clear,
+    Keep,
+}
+
+impl CaptionHistory {
+    /// 停顿后是否继续保留历史旧句。
+    pub fn keeps_history(self) -> bool {
+        self == Self::Keep
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Channels {
@@ -478,6 +498,8 @@ pub struct SubtitleStyles {
     /// 读不出来或条目非法时逐条跳过并告警，不影响启动。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_lifecycle: Option<String>,
+    /// 聊天式字幕历史在停顿后的处理：`clear`（默认）立即清空，`keep` 保留到超时。
+    pub caption_history: CaptionHistory,
 }
 
 impl Default for SubtitleStyles {
@@ -505,6 +527,7 @@ impl Default for SubtitleStyles {
             police_card_scale: None,
             police_card_width: None,
             police_lifecycle: None,
+            caption_history: CaptionHistory::default(),
         }
     }
 }
@@ -1005,6 +1028,49 @@ mod tests {
         let mut invalid = Settings::default();
         invalid.subtitle_styles.blocks.lyrics.music_note = Some("ab".into());
         assert!(invalid.save(&file).is_err());
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// 字幕历史默认「清除」（保持原有行为），JSON 用 kebab-case 的
+    /// `clear` / `keep`，旧配置缺字段时也读成默认清除。
+    #[test]
+    fn caption_history_defaults_to_clear_and_roundtrips() -> Result<()> {
+        assert_eq!(
+            SubtitleStyles::default().caption_history,
+            CaptionHistory::Clear
+        );
+        assert!(!CaptionHistory::Clear.keeps_history());
+        assert!(CaptionHistory::Keep.keeps_history());
+        let json = serde_json::to_value(SubtitleStyles::default()).unwrap();
+        assert_eq!(json["caption_history"], "clear");
+        let keep: SubtitleStyles =
+            serde_json::from_value(serde_json::json!({"caption_history": "keep"})).unwrap();
+        assert_eq!(keep.caption_history, CaptionHistory::Keep);
+        let legacy: SubtitleStyles = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.caption_history, CaptionHistory::Clear);
+        assert!(serde_json::from_value::<SubtitleStyles>(
+            serde_json::json!({"caption_history": "retain"})
+        )
+        .is_err());
+
+        // 整份设置存盘再读回：保留模式不能丢，默认仍是清除。
+        let root =
+            std::env::temp_dir().join(format!("gamesub-caption-history-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, "{}")?;
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.caption_history,
+            CaptionHistory::Clear
+        );
+        let mut settings = Settings::default();
+        settings.subtitle_styles.caption_history = CaptionHistory::Keep;
+        settings.save(&file)?;
+        assert_eq!(
+            Settings::read(&file)?.subtitle_styles.caption_history,
+            CaptionHistory::Keep
+        );
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

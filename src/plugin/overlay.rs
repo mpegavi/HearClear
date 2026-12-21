@@ -3214,21 +3214,28 @@ fn dialogue_blocks(
     let band_height = style.bounds[3].max(1);
     let available = (band_height - edge - style.top_inset.unwrap_or(edge).max(3)).max(1);
     // 先按从下到上（当前句 → 最近的旧句 → 更早的旧句）量体，再决定能放几块。
-    let mut stack = Vec::with_capacity(companions.len() + 1);
-    if let Some(caption) = caption {
-        let rows = DialogueRows::measure(surface, caption, display, kind, style);
-        if rows.height() > 0 {
-            stack.push((rows, false));
-        }
+    // 保留模式停顿后当前句为 None、只剩历史旧句时走同一套规则（可测的计数在
+    // `caption_layout::dialogue_blocks_that_fit`）；此时历史块仍按旧句 75% 亮度画。
+    let current = caption
+        .map(|caption| DialogueRows::measure(surface, caption, display, kind, style))
+        .filter(|rows| rows.height() > 0);
+    let history: Vec<DialogueRows> = companions
+        .iter()
+        .map(|companion| DialogueRows::measure(surface, companion, display, kind, style))
+        .filter(|rows| rows.height() > 0)
+        .collect();
+    let history_heights: Vec<i32> = history.iter().map(DialogueRows::height).collect();
+    let count = caption_layout::dialogue_blocks_that_fit(
+        current.as_ref().map(DialogueRows::height),
+        &history_heights,
+        edge,
+        available,
+    );
+    let mut stack = Vec::with_capacity(history.len() + usize::from(current.is_some()));
+    if let Some(rows) = current {
+        stack.push((rows, false));
     }
-    for companion in companions {
-        let rows = DialogueRows::measure(surface, companion, display, kind, style);
-        if rows.height() > 0 {
-            stack.push((rows, true));
-        }
-    }
-    let heights: Vec<i32> = stack.iter().map(|(rows, _)| rows.height()).collect();
-    let count = caption_layout::stacked_blocks_that_fit(&heights, edge, available);
+    stack.extend(history.into_iter().map(|rows| (rows, true)));
     stack.truncate(count);
     stack.reverse();
     stack

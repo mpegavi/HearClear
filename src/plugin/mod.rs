@@ -17,7 +17,7 @@ use crate::{
     police_status::display_model::DisplayCard,
     radio::{Caption, Channel, Lyrics, Radio, Stream},
     runtime_status::{ChannelStatus, Report},
-    settings::{Display, NpcMode, Settings, MAX_SUBTITLE_OFFSET_MS},
+    settings::{CaptionHistory, Display, NpcMode, Settings, MAX_SUBTITLE_OFFSET_MS},
     Result,
 };
 use std::{
@@ -182,6 +182,8 @@ struct LiveControls {
     npc_mode: AtomicU8,
     /// 补全模式下的额外首句探测（实验开关，默认关）。
     npc_completion_startup: AtomicBool,
+    /// 字幕历史停顿后是否保留（`CaptionHistory::Keep`）。
+    keep_caption_history: AtomicBool,
     /// Set when the DLL is being torn down so every loop can leave promptly.
     stop: AtomicBool,
 }
@@ -196,6 +198,9 @@ impl LiveControls {
             media_stereo_filter: AtomicBool::new(settings.media_stereo_filter),
             npc_mode: AtomicU8::new(npc_mode_code(settings.npc_mode)),
             npc_completion_startup: AtomicBool::new(settings.npc_completion_startup),
+            keep_caption_history: AtomicBool::new(
+                settings.subtitle_styles.caption_history.keeps_history(),
+            ),
             stop: AtomicBool::new(false),
         }
     }
@@ -219,6 +224,10 @@ impl LiveControls {
             .store(npc_mode_code(settings.npc_mode), Ordering::Relaxed);
         self.npc_completion_startup
             .store(settings.npc_completion_startup, Ordering::Relaxed);
+        self.keep_caption_history.store(
+            settings.subtitle_styles.caption_history.keeps_history(),
+            Ordering::Relaxed,
+        );
     }
 
     fn enable_channel(&self, channel: Channel) {
@@ -1101,7 +1110,12 @@ fn match_audio(
         let current = if channel == Channel::Music {
             None
         } else {
-            stable.present(recognized.clone(), clock_now, channel)
+            let history_mode = if controls.keep_caption_history.load(Ordering::Relaxed) {
+                CaptionHistory::Keep
+            } else {
+                CaptionHistory::Clear
+            };
+            stable.present(recognized.clone(), clock_now, channel, history_mode)
         };
         if lyrics.as_ref().is_some_and(|lyrics| lyrics.active) {
             stats.had_caption = true;

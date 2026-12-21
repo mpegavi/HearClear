@@ -1,4 +1,7 @@
-use crate::radio::{Caption, Channel, Cue};
+use crate::{
+    radio::{Caption, Channel, Cue},
+    settings::CaptionHistory,
+};
 use std::time::Duration;
 
 pub fn reading_time(cue: &Cue) -> Duration {
@@ -15,12 +18,17 @@ pub fn reading_time(cue: &Cue) -> Duration {
 /// 历史旧句在内存里最多保留的句数（最近的在前）。
 pub const MAX_HISTORY: usize = 8;
 
+/// 「保留」模式下，当前句到期（`hide_after`）之后历史旧句还能停留在屏幕上的时长（秒）。
+/// 超过这个时间仍没有新句就清空历史、隐藏窗口，不会永久残留。
+pub const HISTORY_KEEP_SECONDS: f64 = 25.0;
+
 #[derive(Default)]
 pub struct StableCaption {
     shown: Option<Caption>,
     waiting: Option<(Caption, f64)>,
     /// 聊天式历史：被新句替换下来的旧句，最近的在前（`[0]` 紧挨当前句上方），
-    /// 最多保留 `MAX_HISTORY` 句；当前句到期时整段清空。
+    /// 最多保留 `MAX_HISTORY` 句。清除模式（默认）下当前句到期时整段清空；
+    /// 保留模式下继续留到 `hide_after + HISTORY_KEEP_SECONDS`。
     history: Vec<Caption>,
     replace_after: f64,
     hide_after: f64,
@@ -37,6 +45,7 @@ impl StableCaption {
         next: Option<Caption>,
         now: f64,
         channel: Channel,
+        history_mode: CaptionHistory,
     ) -> Option<Caption> {
         if let Some(next) = next {
             if self.shown.as_ref() == Some(&next) {
@@ -97,7 +106,17 @@ impl StableCaption {
         }
         if now >= self.hide_after {
             self.shown = None;
-            self.history.clear();
+            match history_mode {
+                // 默认：停顿超过当前句 hold 就整段清空（原有行为）。
+                CaptionHistory::Clear => self.history.clear(),
+                // 保留：当前句退场后历史继续留在屏幕上，但只多留固定时长；
+                // 从 hide_after 起算超过 HISTORY_KEEP_SECONDS 仍无新句就清空。
+                CaptionHistory::Keep => {
+                    if now >= self.hide_after + HISTORY_KEEP_SECONDS {
+                        self.history.clear();
+                    }
+                }
+            }
         }
         self.shown.clone()
     }
@@ -138,6 +157,8 @@ mod tests {
         }
     }
 
+    use crate::settings::CaptionHistory::{Clear, Keep};
+
     #[test]
     fn a_slow_police_line_stays_until_its_voice_ends() {
         let mut stage = StableCaption::default();
@@ -145,21 +166,21 @@ mod tests {
         // about five seconds and the line would vanish mid-sentence.
         let slow = slow_caption("收到收到", 10.0);
         assert_eq!(
-            stage.present(Some(slow.clone()), 0.0, Channel::Police),
+            stage.present(Some(slow.clone()), 0.0, Channel::Police, Clear),
             Some(slow.clone())
         );
         assert_eq!(
-            stage.present(None, 11.9, Channel::Police),
+            stage.present(None, 11.9, Channel::Police, Clear),
             Some(slow.clone())
         );
-        assert_eq!(stage.present(None, 12.1, Channel::Police), None);
+        assert_eq!(stage.present(None, 12.1, Channel::Police, Clear), None);
     }
 
     #[test]
     fn fast_dialogue_shows_first_immediately_and_catches_up_without_a_backlog() {
         let mut stage = StableCaption::default();
         let present = |stage: &mut StableCaption, text: Option<&str>, time| {
-            stage.present(text.map(caption), time, Channel::Npc)
+            stage.present(text.map(caption), time, Channel::Npc, Clear)
         };
         assert_eq!(
             present(&mut stage, Some("first"), 0.0),
@@ -188,7 +209,7 @@ mod tests {
     fn history_keeps_the_eight_most_recent_previous_lines() {
         let mut stage = StableCaption::default();
         let present = |stage: &mut StableCaption, text: &str, time| {
-            stage.present(Some(caption(text)), time, Channel::Npc)
+            stage.present(Some(caption(text)), time, Channel::Npc, Clear)
         };
         // 0.0 显示第一句，之后每 1.2s 替换一次（最小间隔 1.08s）。
         assert_eq!(present(&mut stage, "line0", 0.0), Some(caption("line0")));
@@ -208,18 +229,124 @@ mod tests {
     fn history_clears_when_the_current_line_expires() {
         let mut stage = StableCaption::default();
         assert_eq!(
-            stage.present(Some(caption("old")), 0.0, Channel::Npc),
+            stage.present(Some(caption("old")), 0.0, Channel::Npc, Clear),
             Some(caption("old"))
         );
         assert_eq!(
-            stage.present(Some(caption("new")), 1.2, Channel::Npc),
+            stage.present(Some(caption("new")), 1.2, Channel::Npc, Clear),
             Some(caption("new"))
         );
         assert_eq!(stage.history(), vec![caption("old")]);
         // 当前句 hold 2.4s：1.2 + 2.4 = 3.6 到期，历史跟着清空。
-        assert_eq!(stage.present(None, 3.5, Channel::Npc), Some(caption("new")));
+        assert_eq!(
+            stage.present(None, 3.5, Channel::Npc, Clear),
+            Some(caption("new"))
+        );
         assert_eq!(stage.history(), vec![caption("old")]);
-        assert_eq!(stage.present(None, 3.7, Channel::Npc), None);
+        assert_eq!(stage.present(None, 3.7, Channel::Npc, Clear), None);
+        assert!(stage.history().is_empty());
+    }
+
+    #[test]
+    fn keep_mode_retains_history_after_the_current_line_expires() {
+        let mut stage = StableCaption::default();
+        assert_eq!(
+            stage.present(Some(caption("old")), 0.0, Channel::Npc, Keep),
+            Some(caption("old"))
+        );
+        assert_eq!(
+            stage.present(Some(caption("new")), 1.2, Channel::Npc, Keep),
+            Some(caption("new"))
+        );
+        assert_eq!(stage.history(), vec![caption("old")]);
+        // 当前句 hold 2.4s：3.6 到期后当前句消失，但历史保留在屏幕上。
+        assert_eq!(stage.present(None, 3.7, Channel::Npc, Keep), None);
+        assert_eq!(stage.history(), vec![caption("old")]);
+        // 保留超时前一刻仍在；从 hide_after 起算超过 HISTORY_KEEP_SECONDS 才清空。
+        let deadline = 3.6 + HISTORY_KEEP_SECONDS;
+        assert_eq!(
+            stage.present(None, deadline - 0.1, Channel::Npc, Keep),
+            None
+        );
+        assert_eq!(stage.history(), vec![caption("old")]);
+        assert_eq!(
+            stage.present(None, deadline + 0.1, Channel::Npc, Keep),
+            None
+        );
+        assert!(stage.history().is_empty());
+    }
+
+    #[test]
+    fn keep_mode_lets_a_new_line_continue_the_retained_history() {
+        let mut stage = StableCaption::default();
+        assert_eq!(
+            stage.present(Some(caption("old")), 0.0, Channel::Npc, Keep),
+            Some(caption("old"))
+        );
+        assert_eq!(
+            stage.present(Some(caption("new")), 1.2, Channel::Npc, Keep),
+            Some(caption("new"))
+        );
+        // 停顿：当前句退场，历史保留（"old" 仍在）。
+        assert_eq!(stage.present(None, 3.7, Channel::Npc, Keep), None);
+        assert_eq!(stage.history(), vec![caption("old")]);
+        // 新句在保留超时前到来：直接成为当前句（原亮度），历史继续留在上面。
+        assert_eq!(
+            stage.present(Some(caption("later")), 6.0, Channel::Npc, Keep),
+            Some(caption("later"))
+        );
+        assert_eq!(stage.history(), vec![caption("old")]);
+        // 再替换一次：新句把 "later" 推进历史，旧的 "old" 继续排在后面。
+        assert_eq!(
+            stage.present(Some(caption("next")), 7.2, Channel::Npc, Keep),
+            Some(caption("next"))
+        );
+        assert_eq!(stage.history(), vec![caption("later"), caption("old")]);
+        // 新句把保留超时也重新起算：next 的 hide_after = 7.2 + 2.4 = 9.6。
+        let next_hide = 9.6;
+        assert_eq!(
+            stage.present(None, next_hide + 0.1, Channel::Npc, Keep),
+            None
+        );
+        assert_eq!(stage.history(), vec![caption("later"), caption("old")]);
+        assert_eq!(
+            stage.present(
+                None,
+                next_hide + HISTORY_KEEP_SECONDS + 0.1,
+                Channel::Npc,
+                Keep
+            ),
+            None
+        );
+        assert!(stage.history().is_empty());
+    }
+
+    #[test]
+    fn a_line_after_the_keep_timeout_starts_fresh() {
+        // 保留超时已过、历史已清空后新句才来：照常显示当前句，历史从空开始。
+        let mut stage = StableCaption::default();
+        assert_eq!(
+            stage.present(Some(caption("old")), 0.0, Channel::Npc, Keep),
+            Some(caption("old"))
+        );
+        assert_eq!(
+            stage.present(Some(caption("new")), 1.2, Channel::Npc, Keep),
+            Some(caption("new"))
+        );
+        assert_eq!(
+            stage.present(None, 3.6 + HISTORY_KEEP_SECONDS + 0.1, Channel::Npc, Keep),
+            None
+        );
+        assert!(stage.history().is_empty());
+        assert_eq!(
+            stage.present(
+                Some(caption("fresh")),
+                3.6 + HISTORY_KEEP_SECONDS + 1.0,
+                Channel::Npc,
+                Keep
+            ),
+            Some(caption("fresh"))
+        );
         assert!(stage.history().is_empty());
     }
 
@@ -227,12 +354,37 @@ mod tests {
     fn police_does_not_keep_history() {
         let mut stage = StableCaption::default();
         assert_eq!(
-            stage.present(Some(caption("one")), 0.0, Channel::Police),
+            stage.present(Some(caption("one")), 0.0, Channel::Police, Clear),
             Some(caption("one"))
         );
         assert_eq!(
-            stage.present(Some(caption("two")), 1.2, Channel::Police),
+            stage.present(Some(caption("two")), 1.2, Channel::Police, Clear),
             Some(caption("two"))
+        );
+        assert!(stage.history().is_empty());
+    }
+
+    #[test]
+    fn police_stays_single_line_in_keep_mode() {
+        let mut stage = StableCaption::default();
+        assert_eq!(
+            stage.present(Some(caption("one")), 0.0, Channel::Police, Keep),
+            Some(caption("one"))
+        );
+        assert_eq!(
+            stage.present(Some(caption("two")), 1.2, Channel::Police, Keep),
+            Some(caption("two"))
+        );
+        assert!(stage.history().is_empty());
+        // 警频到期仍然直接消失，不受保留模式影响（hold 走警频自己的公式）。
+        let hold = crate::police_feed::reading_seconds(&caption("two"));
+        assert_eq!(
+            stage.present(None, 1.2 + hold - 0.1, Channel::Police, Keep),
+            Some(caption("two"))
+        );
+        assert_eq!(
+            stage.present(None, 1.2 + hold + 0.1, Channel::Police, Keep),
+            None
         );
         assert!(stage.history().is_empty());
     }
@@ -245,11 +397,14 @@ mod tests {
         let mut stage = StableCaption::default();
         let slow = slow_caption("收到", 6.0);
         assert_eq!(
-            stage.present(Some(slow.clone()), 0.0, Channel::Npc),
+            stage.present(Some(slow.clone()), 0.0, Channel::Npc, Clear),
             Some(slow.clone())
         );
-        assert_eq!(stage.present(None, 5.9, Channel::Npc), Some(slow.clone()));
-        assert_eq!(stage.present(None, 6.1, Channel::Npc), None);
+        assert_eq!(
+            stage.present(None, 5.9, Channel::Npc, Clear),
+            Some(slow.clone())
+        );
+        assert_eq!(stage.present(None, 6.1, Channel::Npc, Clear), None);
     }
 
     #[test]
@@ -260,10 +415,10 @@ mod tests {
         let dense = slow_caption("这是一句比较长而且语速很快的台词", 0.4);
         let read = reading_time(&dense.cue).as_secs_f64();
         assert!(stage
-            .present(Some(dense.clone()), 0.0, Channel::Npc)
+            .present(Some(dense.clone()), 0.0, Channel::Npc, Clear)
             .is_some());
         assert_eq!(
-            stage.present(None, read - 0.1, Channel::Npc),
+            stage.present(None, read - 0.1, Channel::Npc, Clear),
             Some(dense.clone())
         );
     }
@@ -276,13 +431,16 @@ mod tests {
         let feed = crate::police_feed::reading_seconds(&caption);
         let mut stage = StableCaption::default();
         assert_eq!(
-            stage.present(Some(caption.clone()), 0.0, Channel::Police),
+            stage.present(Some(caption.clone()), 0.0, Channel::Police, Clear),
             Some(caption.clone())
         );
         assert_eq!(
-            stage.present(None, feed - 0.1, Channel::Police),
+            stage.present(None, feed - 0.1, Channel::Police, Clear),
             Some(caption.clone())
         );
-        assert_eq!(stage.present(None, feed + 0.1, Channel::Police), None);
+        assert_eq!(
+            stage.present(None, feed + 0.1, Channel::Police, Clear),
+            None
+        );
     }
 }

@@ -170,6 +170,26 @@ pub fn stacked_blocks_that_fit(heights: &[i32], gap: i32, available_height: i32)
 /// 历史旧句的整体不透明度（约 70–80%）：当前句保持原亮度，旧句略暗区分新旧。
 pub const HISTORY_OPACITY_PERCENT: u8 = 75;
 
+/// 字幕栈的可见块数：`current` 是当前句量出的高度（没有当前句或量不出时为 `None`），
+/// `history` 是历史旧句高度（最近的在前）。
+///
+/// 当前句缺席（「保留」模式停顿后只剩历史）时规则与平时一致：从最近的一句开始按
+/// 「块高 + `gap` ≤ 可用高度」累加，放不下的更旧行不画；最近的一块即使单独超过
+/// 可用高度也保留，不会因为当前句不在就把历史整段藏掉。
+pub fn dialogue_blocks_that_fit(
+    current: Option<i32>,
+    history: &[i32],
+    gap: i32,
+    available_height: i32,
+) -> usize {
+    let mut heights = Vec::with_capacity(history.len() + usize::from(current.is_some()));
+    if let Some(height) = current.filter(|height| *height > 0) {
+        heights.push(height);
+    }
+    heights.extend(history.iter().copied().filter(|height| *height > 0));
+    stacked_blocks_that_fit(&heights, gap, available_height)
+}
+
 /// 历史旧句在 0..=255 下的整体 alpha（75% → 191）。
 pub fn history_alpha() -> u8 {
     ((u16::from(HISTORY_OPACITY_PERCENT) * 255 + 50) / 100) as u8
@@ -576,6 +596,24 @@ mod tests {
         assert_eq!(stacked_blocks_that_fit(&[76, 38], 9, 140), 2);
         // 没有块时返回 0。
         assert_eq!(stacked_blocks_that_fit(&[], 9, 117), 0);
+    }
+
+    /// 保留模式停顿后当前句为 None、只剩历史：历史照常按带高排，最近一句不会被藏掉。
+    #[test]
+    fn 当前句缺席时仍按带高显示历史旧句() {
+        // 有当前句时与 stacked_blocks_that_fit 同口径。
+        assert_eq!(dialogue_blocks_that_fit(Some(38), &[38, 38], 9, 117), 2);
+        assert_eq!(dialogue_blocks_that_fit(Some(38), &[38, 38], 9, 32), 1);
+        // 当前句量不出（高度 0）或不存在：只由历史旧句组成，最近一句仍显示。
+        assert_eq!(dialogue_blocks_that_fit(Some(0), &[38, 38], 9, 32), 1);
+        assert_eq!(dialogue_blocks_that_fit(None, &[38, 38], 9, 32), 1);
+        // 带够高时历史两行都显示，更旧的一行仍受可用高度限制。
+        assert_eq!(dialogue_blocks_that_fit(None, &[38, 38, 38], 9, 117), 2);
+        assert_eq!(dialogue_blocks_that_fit(None, &[38, 38, 38], 9, 132), 3);
+        // 历史也没有时返回 0（面板随后隐藏）。
+        assert_eq!(dialogue_blocks_that_fit(None, &[], 9, 117), 0);
+        // 高度 0 的历史块不占位置。
+        assert_eq!(dialogue_blocks_that_fit(Some(38), &[0, 38], 9, 117), 2);
     }
 
     /// 历史旧句用更低的不透明度区分新旧（当前句保持 255）。

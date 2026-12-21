@@ -18,6 +18,7 @@
     "lyrics_position": "follow-layout",
     "police_display": "radio-and-card",
     "police_card_style": "persistent",
+    "caption_history": "clear",
     "police_feed": "recent",
     "police_recent_lines": 6
   },

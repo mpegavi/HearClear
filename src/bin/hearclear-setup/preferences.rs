@@ -7,9 +7,9 @@ use hearclear::{
     hud_layout::{HudLayout, HudPanel, Module},
     parse_music_note,
     radio::Channel,
-    settings_layout, BlockPaint, Channels, Display, InkStyle, LyricsMode, NpcMode, PoliceCardStyle,
-    PoliceDisplay, PoliceFeedMode, Result, Settings, SubtitleStyles, AUTO_FONT_FAMILY,
-    DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_WIDTH, DEFAULT_POLICE_RECENT_LINES,
+    settings_layout, BlockPaint, CaptionHistory, Channels, Display, InkStyle, LyricsMode, NpcMode,
+    PoliceCardStyle, PoliceDisplay, PoliceFeedMode, Result, Settings, SubtitleStyles,
+    AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY, DEFAULT_POLICE_CARD_WIDTH, DEFAULT_POLICE_RECENT_LINES,
     LETTER_SPACING_RANGE, MAX_FONT_SIZE, MAX_POLICE_RECENT_LINES, MAX_SUBTITLE_OFFSET_MS,
     MAX_UPSTREAM_CAPTION_LINES, MIN_POLICE_RECENT_LINES, MIN_RENDERED_FONT_SIZE,
     POLICE_CARD_WIDTH_RANGE, RECOMMENDED_FONT_FAMILY, RECOMMENDED_LATIN_FONT_FAMILY,
@@ -531,6 +531,8 @@ pub(super) struct StylesPage {
     fonts: [HWND; Module::ALL.len()],
     spacing: [HWND; Module::ALL.len()],
     lyrics_mode: HWND,
+    /// 聊天式字幕历史在停顿后的处理：停顿后清除（默认）/ 保留。
+    caption_history: HWND,
     /// 歌词两侧的音符字符（单个字符，留空为 ♪）。
     lyrics_note: HWND,
     /// 字体示例行：用当前那一行的字体画「中文示例 Abc 123」。
@@ -556,7 +558,7 @@ impl StylesPage {
             .then(|| settings.load_hud_layout(directory).ok().flatten())
             .flatten();
         form.group([20, 54, 521, 266], "分频道字体与语言")?;
-        form.group([20, 358, 521, 82], "歌词")?;
+        form.group([20, 358, 521, 82], "歌词与字幕历史")?;
         form.label([34, 78, 86, 22], "区域")?;
         form.label([126, 78, 136, 22], "字体")?;
         form.label([268, 78, 52, 22], "字间距")?;
@@ -624,9 +626,25 @@ impl StylesPage {
             "歌词样式",
         )?;
         let lyrics_mode = form.combo(
-            [126, 384, 400, 96],
+            [126, 384, 160, 96],
             &["QQ 式滚动歌词", "单行歌词"],
             usize::from(styles.lyrics_mode(layout.as_ref()) == LyricsMode::SingleLine),
+        )?;
+        // 字幕历史与歌词样式同一行排布：右半边留给「停顿后清除 / 保留」下拉框，
+        // 不新增行高，避免挤压页面底部状态行。
+        form.label(
+            [
+                302,
+                settings_layout::combo_label_y(384),
+                70,
+                settings_layout::LABEL_HEIGHT,
+            ],
+            "字幕历史",
+        )?;
+        let caption_history = form.combo(
+            [376, 384, 150, 96],
+            &["停顿后清除", "停顿后保留"],
+            usize::from(styles.caption_history == CaptionHistory::Keep),
         )?;
         form.label(
             [
@@ -651,6 +669,7 @@ impl StylesPage {
             fonts,
             spacing,
             lyrics_mode,
+            caption_history,
             lyrics_note,
             preview_label,
             preview_row: Cell::new(0),
@@ -804,6 +823,11 @@ impl StylesPage {
         } else {
             LyricsMode::Scroll
         });
+        styles.caption_history = if current(self.caption_history) == 1 {
+            CaptionHistory::Keep
+        } else {
+            CaptionHistory::Clear
+        };
         for (i, module) in Module::ALL.into_iter().enumerate() {
             let block = styles.blocks.get_mut(module);
             let name = combo_text(self.fonts[i]);
@@ -2057,9 +2081,14 @@ mod tests {
             assert!(unsafe { SendMessageW(styles.fonts[0], CB_GETCOUNT, 0, 0) } >= 2);
             unsafe { SendMessageW(styles.fonts[1], CB_SETCURSEL, 0, 0) };
             assert_eq!(styles.values()?.blocks.lyrics.font_family, None);
+            // 字幕历史默认「停顿后清除」，下拉框回显第一项。
+            assert_eq!(current(styles.caption_history), 0);
+            assert_eq!(combo_text(styles.caption_history), "停顿后清除");
+            assert_eq!(styles.values()?.caption_history, CaptionHistory::Clear);
             let mut custom = initial.clone();
             custom.subtitle_styles.blocks.dialogue.font_family = Some("Unlisted Test Font".into());
             custom.subtitle_styles.blocks.lyrics.music_note = Some("🎵".into());
+            custom.subtitle_styles.caption_history = CaptionHistory::Keep;
             let custom_page = StylesPage::create(parent, module, &custom, &directory)?;
             assert_eq!(combo_text(custom_page.fonts[0]), "Unlisted Test Font");
             assert_eq!(
@@ -2068,6 +2097,10 @@ mod tests {
             );
             assert_eq!(entered(custom_page.lyrics_note), "🎵");
             assert_eq!(custom_page.values()?.blocks.lyrics.music_note(), '🎵');
+            // 旧配置里的「保留」要能在界面上回显为第二项，保存时原样带回。
+            assert_eq!(current(custom_page.caption_history), 1);
+            assert_eq!(combo_text(custom_page.caption_history), "停顿后保留");
+            assert_eq!(custom_page.values()?.caption_history, CaptionHistory::Keep);
             let police = PolicePage::create(parent, module, &initial.subtitle_styles)?;
             let mut police_styles = styles.values()?;
             // 旧配置里的翻页时长已经不在界面上：保存时原样带回去，不能被清掉。
@@ -2151,6 +2184,11 @@ mod tests {
             assert!(styles.values().is_err());
             set_text(styles.lyrics_note, "");
             assert_eq!(styles.values()?.blocks.lyrics.music_note, None);
+            // 字幕历史下拉框：选中第二项保存为 Keep，切回第一项恢复 Clear。
+            unsafe { SendMessageW(styles.caption_history, CB_SETCURSEL, 1, 0) };
+            assert_eq!(styles.values()?.caption_history, CaptionHistory::Keep);
+            unsafe { SendMessageW(styles.caption_history, CB_SETCURSEL, 0, 0) };
+            assert_eq!(styles.values()?.caption_history, CaptionHistory::Clear);
             // 音频同步和字间距一样：清空按 0 算，越界才报错。
             set_text(styles.offsets[0], "");
             assert_eq!(styles.values()?.radio.offset_ms, 0);
