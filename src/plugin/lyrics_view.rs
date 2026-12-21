@@ -823,13 +823,15 @@ fn draw_single_line(
     );
     if detail_width > 0 {
         surface.with_original(|surface| {
-            surface.text(
+            // 原文副行与主行同一进度逐字（双语时中英文一起扫）。
+            surface.lyric_text(
                 &original,
                 [detail_left, 0, detail_left + detail_width, height],
                 original_size,
                 false,
                 LEFT | SINGLE | MIDDLE,
                 style.paint.body.bgra(DETAIL, 205),
+                progress,
             );
         });
     }
@@ -1066,13 +1068,15 @@ impl LyricRow {
             );
         }
         surface.with_original(|surface| {
-            surface.text(
+            // 原文副行与主行同一进度逐字（双语时中英文一起扫）。
+            surface.lyric_text(
                 &self.detail,
                 [left, split, right, (top + self.height).min(bottom)],
                 self.detail_size,
                 false,
                 CENTER | WRAP,
                 ink.bgra(DETAIL, scale(205)),
+                progress,
             );
         });
     }

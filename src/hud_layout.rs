@@ -478,6 +478,19 @@ impl HudPanel {
     }
 }
 
+/// 预览框的画布像素宽换算回 1920×1080 设计稿宽度，供上游引擎按框宽重排。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn preview_design_width(width: i32, preview_scale: f32) -> f32 {
+    (width as f32 / preview_scale.max(1e-3)).max(1.0)
+}
+
+/// 上游预览按视口比例直出，不随模块框等比缩小；超出框的部分由预览 surface
+/// 像窗口边缘一样裁掉，字体大小始终与真实 HUD 的视口缩放一致。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn upstream_preview_scale(preview_scale: f32) -> f32 {
+    preview_scale.max(0.05)
+}
+
 /// 把模块面板放到视口里的最终位置（视口原点 + 设计坐标）。
 #[cfg(any(windows, test))]
 pub(crate) fn place(
@@ -982,6 +995,27 @@ mod tests {
         settings.subtitle_styles.blocks.lyrics.music_note = Some("too many".into());
         let fallback = HudPanel::place(Module::Lyrics, [1920, 1080], &settings, None);
         assert_eq!(fallback.music_note, '♪');
+    }
+
+    #[test]
+    fn preview_design_width_maps_box_pixels_back_to_the_design_canvas() {
+        // 288 高画布对应 1080p 设计稿时缩放约为 0.2667：128 画布像素 ≈ 480 设计像素。
+        let scale = 288.0 / 1080.0;
+        let design = preview_design_width(128, scale);
+        assert!((design - 480.0).abs() < 0.5, "{design}");
+        // 宽度翻倍，换算出的设计宽度也翻倍（预览框变宽会放宽上游排版上限）。
+        let wider = preview_design_width(256, scale);
+        assert!((wider - 960.0).abs() < 1.0, "{wider}");
+        // 极端小的缩放不会除零或得到负数。
+        assert!(preview_design_width(1, 0.0) >= 1.0);
+    }
+
+    #[test]
+    fn upstream_preview_scale_follows_the_viewport_not_the_module_box() {
+        let scale = 288.0 / 1080.0;
+        assert_eq!(upstream_preview_scale(scale), scale);
+        // 极小画布仍保留原下限，避免上游绘制指令全部缩成 0。
+        assert_eq!(upstream_preview_scale(0.01), 0.05);
     }
 }
 

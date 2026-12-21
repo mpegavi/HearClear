@@ -223,6 +223,7 @@ mod preview_tests {
                 reduced_motion: true,
                 caption_visible: false,
                 has_video_area: true,
+                width_limit: 0.0,
             },
             Some(&status),
             &[],

@@ -5,7 +5,9 @@ use super::{
 use crate::{
     caption_layout,
     hotkey::{KeyPress, Modifiers},
-    hud_layout::{compose_panels, HudLayout, HudPanel, Module},
+    hud_layout::{
+        compose_panels, preview_design_width, upstream_preview_scale, HudLayout, HudPanel, Module,
+    },
     hud_motion::{self, Reveal},
     police_feed::{complete_rows, FeedEntry},
     police_status::upstream::{
@@ -1395,6 +1397,8 @@ impl CaptionWindow {
             caption_visible,
             // 上游 inputStatusVisible：showStatus（警情卡显示开关）与频道可见性任一关闭都不显示。
             has_video_area: status_enabled,
+            // 真实 HUD 固定沿用上游 300 设计像素上限。
+            width_limit: 0.0,
         };
         // 帧耗时分段统计：这一段是排版（文字度量/断行/状态机推进）。
         let layout_started = Instant::now();
@@ -7179,19 +7183,17 @@ fn sample_caption(text: &str, original: &str, speaker: &str) -> Caption {
 fn paint_upstream_preview(
     surface: &mut Surface,
     elements: &[Element],
-    bounds: Rect,
     preview_scale: f32,
     caption_fonts: bool,
     letter_spacing: i32,
 ) {
     let [width, height] = surface.size();
-    if bounds.w <= 0.0 || bounds.h <= 0.0 || width < 1 || height < 1 {
+    if width < 1 || height < 1 {
         return;
     }
-    let scale = preview_scale
-        .min(width as f32 / bounds.w)
-        .min(height as f32 / bounds.h)
-        .max(0.05);
+    // 与真实 HUD 一样按视口比例直出：宽度已在引擎里按预览框设计宽重排，
+    // 高度超出预览框的部分由 surface 裁剪，不再整体等比缩小。
+    let scale = upstream_preview_scale(preview_scale);
     surface.set_letter_spacing((letter_spacing as f32 * scale).round() as i32);
     let mut painter = SurfacePainter {
         surface,
@@ -7211,6 +7213,8 @@ fn draw_sample(
     preview_scale: f32,
 ) {
     let upstream_style = settings.subtitle_styles.police_card_style == PoliceCardStyle::Upstream;
+    // 预览框画布宽换算回 1920×1080 设计宽度，上游引擎按框宽重排/折行。
+    let design_width = preview_design_width(surface.size()[0], preview_scale);
     match module {
         Module::Dialogue => draw_caption(
             surface,
@@ -7276,16 +7280,9 @@ fn draw_sample(
                         letter_spacing: spacing,
                     };
                     let mut engine = upstream::CaptionEngine::default();
-                    engine.update(1.0, &items, true, 1920.0, false, &metrics)
+                    engine.update(1.0, &items, true, design_width, false, &metrics)
                 };
-                paint_upstream_preview(
-                    surface,
-                    &frame.elements,
-                    frame.bounds,
-                    preview_scale,
-                    true,
-                    spacing,
-                );
+                paint_upstream_preview(surface, &frame.elements, preview_scale, true, spacing);
                 return;
             }
             if settings.subtitle_styles.police_feed == PoliceFeedMode::Recent {
@@ -7336,20 +7333,14 @@ fn draw_sample(
                             reduced_motion: true,
                             caption_visible: false,
                             has_video_area: true,
+                            width_limit: design_width,
                         },
                         Some(&status),
                         &[],
                         &metrics,
                     )
                 };
-                paint_upstream_preview(
-                    surface,
-                    &frame.elements,
-                    frame.bounds,
-                    preview_scale,
-                    false,
-                    spacing,
-                );
+                paint_upstream_preview(surface, &frame.elements, preview_scale, false, spacing);
                 return;
             }
             draw_card(

@@ -2949,4 +2949,30 @@ mod tests {
             source.color.a
         );
     }
+
+    #[test]
+    fn narrower_design_width_reflows_the_caption_plate_to_the_preview_box() {
+        let items = [item(
+            "a",
+            "各单位注意，最后位置在旧码头，请附近的单位立即前往支援。",
+            "dispatcher",
+        )];
+        let mut wide = CaptionEngine::default();
+        let wide_frame = wide.update(0.0, &items, true, 1920.0, false, &FakeMetrics);
+        let mut narrow = CaptionEngine::default();
+        let narrow_frame = narrow.update(0.0, &items, true, 300.0, false, &FakeMetrics);
+        assert!(wide_frame.visible && narrow_frame.visible);
+        // max_width = (design_width - 64).clamp(0, 620)：300 设计宽度 → 上限 236。
+        assert!(
+            narrow_frame.bounds.w <= 236.0 + 1e-3,
+            "{}",
+            narrow_frame.bounds.w
+        );
+        assert!(
+            narrow_frame.bounds.w < wide_frame.bounds.w - 1.0,
+            "{} vs {}",
+            narrow_frame.bounds.w,
+            wide_frame.bounds.w
+        );
+    }
 }

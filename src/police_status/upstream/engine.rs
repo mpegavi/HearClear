@@ -29,6 +29,10 @@ pub(crate) struct Input {
     pub reduced_motion: bool,
     pub caption_visible: bool,
     pub has_video_area: bool,
+    /// 状态卡最大设计宽度（1080p 设计像素，仍受上游 300 上限约束）；
+    /// 0 表示沿用上游默认 `NATIVE_MINIMAP_WIDTH`。位置预览用它让卡片随
+    /// 预览框宽度重排，真实 HUD 不需要覆盖。
+    pub width_limit: f32,
 }
 
 pub(crate) struct Frame {
@@ -1346,7 +1350,12 @@ impl Engine {
                 || threat.is_some());
 
         // desiredStatusWidth（上游 2.2.5.9）
-        let width_limit = NATIVE_MINIMAP_WIDTH;
+        // 上游固定取小地图宽度 300；预览传入更窄的框宽时收窄上限，让内容重排/裁剪。
+        let width_limit = if input.width_limit > 0.0 {
+            input.width_limit.min(NATIVE_MINIMAP_WIDTH)
+        } else {
+            NATIVE_MINIMAP_WIDTH
+        };
         let mut values = vec![0.0_f32];
         if header_visible {
             let age_width = if primary_at >= 0.0 {
@@ -1524,7 +1533,7 @@ impl Engine {
             held && target_card_h < self.card_h.value,
             settle_hidden_w,
         );
-        let wrapper_width = self.card_w.value.min(NATIVE_MINIMAP_WIDTH);
+        let wrapper_width = self.card_w.value.min(width_limit);
         let wrapper_height = self.card_h.value;
         // 上游 statusSlotH：卡片展开中或下方没有其它仍在场的横幅时直接跟随
         // 卡片高度；横幅仍显示时再平滑收回，免得下面的字幕条跟着跳。
@@ -1937,6 +1946,7 @@ mod tests {
             reduced_motion: reduced,
             caption_visible: false,
             has_video_area: true,
+            width_limit: 0.0,
         }
     }
 
@@ -2040,6 +2050,46 @@ mod tests {
         assert!(shown.card.is_some_and(|card| card.w >= 260.0));
         let gone = engine.update(input(0.016, 35.0, true), Some(&status), &[], &FakeMetrics);
         assert!(!gone.visible);
+    }
+
+    #[test]
+    fn width_limit_narrows_the_status_card_for_the_preview_box() {
+        let status = visual_status("visual", 5.0);
+        let mut standard = Engine::default();
+        let normal = standard.update(input(0.0, 5.0, true), Some(&status), &[], &FakeMetrics);
+        assert!(normal.bounds.w >= 260.0, "{}", normal.bounds.w);
+
+        // 预览框比上游 260 最小宽度还窄时，卡片收到框宽并触发内容重排。
+        let mut narrow = Engine::default();
+        let constrained = narrow.update(
+            Input {
+                width_limit: 220.0,
+                ..input(0.0, 5.0, true)
+            },
+            Some(&status),
+            &[],
+            &FakeMetrics,
+        );
+        assert!(constrained.visible);
+        assert!(
+            constrained.bounds.w <= 220.0 && constrained.bounds.w > 0.0,
+            "{}",
+            constrained.bounds.w
+        );
+        assert!(constrained.card.is_some_and(|card| card.w <= 220.0));
+
+        // 框宽超过上游 300 上限时仍按 300 排版，和真实 HUD 一致。
+        let mut wide = Engine::default();
+        let capped = wide.update(
+            Input {
+                width_limit: 1920.0,
+                ..input(0.0, 5.0, true)
+            },
+            Some(&status),
+            &[],
+            &FakeMetrics,
+        );
+        assert_eq!(capped.bounds.w, normal.bounds.w);
     }
 
     #[test]

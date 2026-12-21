@@ -15520,6 +15520,7 @@ mod expiry_tests {
             reduced_motion: false,
             caption_visible: false,
             has_video_area: true,
+            width_limit: 0.0,
         };
 
         let mut status = Status::default();
