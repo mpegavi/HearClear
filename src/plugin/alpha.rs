@@ -1186,7 +1186,7 @@ impl Surface {
         bold: bool,
         flags: u32,
         color: [u8; 4],
-        progress: Option<u8>,
+        progress: Option<u16>,
     ) {
         self.draw_text(
             text,
@@ -1243,7 +1243,7 @@ impl Surface {
         face: FontFace,
         flags: u32,
         [b, g, r, opacity]: [u8; 4],
-        progress: Option<u8>,
+        progress: Option<u16>,
         plain: bool,
     ) {
         if self.gpu.is_some() {

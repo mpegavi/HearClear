@@ -368,7 +368,7 @@ impl Rows {
     }
 
     /// 局部重画：只画当前行（其它行保持在持久位图里）。
-    fn draw_active(&self, surface: &mut Surface, style: HudPanel, progress: Option<u8>) {
+    fn draw_active(&self, surface: &mut Surface, style: HudPanel, progress: Option<u16>) {
         let (area, top) = self.current_area();
         self.current
             .draw(surface, area, top, style, self.active, progress);
@@ -390,7 +390,7 @@ impl Rows {
         (area, top)
     }
 
-    fn draw(&self, surface: &mut Surface, phase: f64, style: HudPanel, progress: Option<u8>) {
+    fn draw(&self, surface: &mut Surface, phase: f64, style: HudPanel, progress: Option<u16>) {
         let ([width, height], font, _, _, _) = self.key;
         let gap = (font / 3).max(4);
         let left = self.edge;
@@ -628,7 +628,7 @@ impl LyricRow {
         top: i32,
         style: HudPanel,
         active: bool,
-        progress: Option<u8>,
+        progress: Option<u16>,
     ) {
         if (self.main.is_empty() && self.rest.is_empty()) || top < area[1] || top >= area[3] {
             return;

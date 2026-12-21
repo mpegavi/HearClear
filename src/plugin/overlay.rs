@@ -7132,7 +7132,7 @@ fn draw_sample(
                     next: Some(2),
                     active: true,
                     show_neighbors: true,
-                    progress: Some(55),
+                    progress: Some(5500),
                 }),
                 mode,
                 false,

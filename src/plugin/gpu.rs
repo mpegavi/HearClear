@@ -1375,7 +1375,7 @@ impl GpuSurface {
         origin: D2D_POINT_2F,
         [b, g, r]: [u8; 3],
         opacity: u8,
-        progress: Option<u8>,
+        progress: Option<u16>,
         line_height: i32,
         lines: i32,
         bounds: [i32; 4],
@@ -1788,7 +1788,7 @@ pub(super) struct GpuTextRequest<'a> {
     pub flags: u32,
     /// [b, g, r, opacity]
     pub color: [u8; 4],
-    pub progress: Option<u8>,
+    pub progress: Option<u16>,
     pub plain: bool,
     pub view: [i32; 2],
     pub canvas: [i32; 2],

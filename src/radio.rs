@@ -11,6 +11,7 @@ use crate::{
         shared_extraction, shared_hashes, shared_resample, speech_band, Analyzer, Extraction, HOP,
     },
     library::Library,
+    lyric_layout::PROGRESS_SCALE,
     media_hint::{suppress_media, MediaHint},
     mission_lyrics::{MissionLyrics, MissionPresentation, OrdinaryMusic, RadioLine},
     police_sequence::{Arrival, Proposal, Source},
@@ -273,7 +274,8 @@ pub struct Lyrics {
     pub next: Option<usize>,
     pub active: bool,
     pub show_neighbors: bool,
-    pub progress: Option<u8>,
+    /// 逐字进度：`0..=PROGRESS_SCALE` 表示这一句已经唱过的比例。
+    pub progress: Option<u16>,
 }
 
 impl PartialEq for Lyrics {
@@ -12805,9 +12807,12 @@ impl Radio {
             let cue = &song.cues[index];
             let span = cue.end - cue.start;
             if span > 0.0 {
-                (((position - cue.start) / span) * 100.0).clamp(0.0, 100.0) as u8
+                // 整句按时间推进，刻度取 `PROGRESS_SCALE`（百分位的 100 倍）：
+                // 切点因此能落在字符内部，高亮是连续扫过而不是一格一格跳。
+                (((position - cue.start) / span) * f64::from(PROGRESS_SCALE))
+                    .clamp(0.0, f64::from(PROGRESS_SCALE)) as u16
             } else {
-                100
+                PROGRESS_SCALE
             }
         });
         Lyrics {

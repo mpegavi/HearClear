@@ -6,9 +6,18 @@
 //! 2. 按面板可用高度算可见行数 `M = min(N, floor(可用高 / 行高))`；
 //! 3. 文本按 `M` 行截断（切在行边界上，不会把半个字切掉）；
 //! 4. 逐字进度按 `M` 摊算：第 `row` 行的点亮比例是
-//!    `(progress × M - row × 100)`，钳在 `0..=100`。
+//!    `(progress × M - row × PROGRESS_SCALE)`，钳在 `0..=PROGRESS_SCALE`。
 //!
 //! 面板高度变化时只有 `M` 会变，进度不会跳；只有一行时这一行从头扫到尾。
+//!
+//! 进度刻度是 `0..=10000`（百分位的 100 倍）：切点因此能落在字符内部，
+//! 高亮是连续扫过整行，而不是一个字符亮完再跳下一个。
+
+/// 逐字进度的刻度：`0..=10000` 表示 `0%..=100%`，比百分位细 100 倍。
+///
+/// 切点最终落在像素上，刻度只要比像素分辨率细就够；用整数刻度（而不是浮点）
+/// 是为了让 GDI 与 GPU 两条渲染路径算出的切点完全一致。
+pub const PROGRESS_SCALE: u16 = 10_000;
 
 /// 可用高度能放下的行数（可以为 0）。
 pub fn rows_that_fit(total_rows: i32, row_height: i32, available: i32) -> i32 {
@@ -24,39 +33,52 @@ pub fn visible_rows(total_rows: i32, row_height: i32, available: i32) -> i32 {
     rows_that_fit(total_rows, row_height, available).max(1)
 }
 
-/// 整体进度落到第 `row` 行上的点亮比例（0..=100）。
+/// 整体进度落到第 `row` 行上的点亮比例（`0..=PROGRESS_SCALE`）。
 ///
 /// `rows` 是可见行数 `M`，`row` 是可见行里的行号（从 0 开始）。
-pub fn row_amount(progress: u8, rows: i32, row: i32) -> u8 {
+pub fn row_amount(progress: u16, rows: i32, row: i32) -> u16 {
     if rows <= 0 {
         return 0;
     }
-    (i32::from(progress) * rows - row * 100).clamp(0, 100) as u8
+    let scale = i32::from(PROGRESS_SCALE);
+    (i32::from(progress) * rows - row * scale).clamp(0, scale) as u16
 }
 
 /// 第 `row` 行的逐字切点 x 坐标（已播与未播的分界）。
 ///
 /// 已播区间是 `[left, cut)`、未播区间是 `[cut, right)`，两块互不重叠——
 /// 切点上的字符只会被切点两侧各画一次（各占自己那半边），不会被整字重复绘制。
-pub fn row_cut(left: i32, right: i32, progress: u8, rows: i32, row: i32) -> i32 {
-    left + (right - left) * i32::from(row_amount(progress, rows, row)) / 100
+///
+/// 切点按比例线性落在行内：进度刻度足够细时，切点能落在字符内部，
+/// 高亮是连续扫过而不是一格一格跳。
+pub fn row_cut(left: i32, right: i32, progress: u16, rows: i32, row: i32) -> i32 {
+    let width = i64::from(right - left);
+    let amount = i64::from(row_amount(progress, rows, row));
+    left + (width * amount / i64::from(PROGRESS_SCALE)) as i32
 }
 
 /// 音符行：按可见字符数把整体进度拆成首段/次段两段。
 ///
 /// 音符行分成「首行」和「后续行」两段分别绘制，两段的进度必须接得上：
-/// 已唱字符数 = `percent × 可见总字符数 / 100`，首段亮到该字符数，
+/// 已唱字符数 = `percent × 可见总字符数 / PROGRESS_SCALE`，首段亮到该字符数，
 /// 次段接着亮剩下的部分。`rest_chars` 只算**可见**的后续文字——面板只放得下
 /// 一行时次段为空，整体进度全部落在首段上，这一行从头扫到尾。
-pub fn split_progress(percent: u8, first_chars: usize, rest_chars: usize) -> (u8, u8) {
-    let first = first_chars.max(1);
-    let total = first.saturating_add(rest_chars);
-    let covered = usize::from(percent) * total / 100;
-    let head = (covered.min(first) * 100 / first).min(100) as u8;
-    let tail = if rest_chars == 0 {
+///
+/// 已唱字符数全程保留小数：先整除成「整字」再换算成百分比，会把切点量化到
+/// 字符边界上（一个字符亮完才跳下一个）。这里把除法留到最后一步，
+/// 首段/次段的比例因此是连续的，切点能落在字符内部。
+pub fn split_progress(percent: u16, first_chars: usize, rest_chars: usize) -> (u16, u16) {
+    let scale = u64::from(PROGRESS_SCALE);
+    let first = first_chars.max(1) as u64;
+    let rest = rest_chars as u64;
+    let total = first + rest;
+    // `covered` 的单位是「刻度 × 字符」：percent 先乘字符数，不先除刻度。
+    let covered = u64::from(percent) * total;
+    let head = (covered.min(first * scale) / first).min(scale) as u16;
+    let tail = if rest == 0 {
         0
     } else {
-        (covered.saturating_sub(first) * 100 / rest_chars).min(100) as u8
+        (covered.saturating_sub(first * scale) / rest).min(scale) as u16
     };
     (head, tail)
 }
@@ -153,18 +175,18 @@ mod tests {
     fn 逐字进度按可见行数摊算() {
         // 单行：整行从头扫到尾。
         assert_eq!(row_amount(0, 1, 0), 0);
-        assert_eq!(row_amount(50, 1, 0), 50);
-        assert_eq!(row_amount(100, 1, 0), 100);
+        assert_eq!(row_amount(5000, 1, 0), 5000);
+        assert_eq!(row_amount(PROGRESS_SCALE, 1, 0), PROGRESS_SCALE);
         // 三行：逐行点亮，每行占三分之一的进度。
         assert_eq!(row_amount(0, 3, 0), 0);
-        assert_eq!(row_amount(33, 3, 0), 99);
-        assert_eq!(row_amount(33, 3, 1), 0);
-        assert_eq!(row_amount(66, 3, 1), 98);
-        assert_eq!(row_amount(66, 3, 2), 0);
-        assert_eq!(row_amount(100, 3, 2), 100);
+        assert_eq!(row_amount(3333, 3, 0), 9999);
+        assert_eq!(row_amount(3333, 3, 1), 0);
+        assert_eq!(row_amount(6666, 3, 1), 9998);
+        assert_eq!(row_amount(6666, 3, 2), 0);
+        assert_eq!(row_amount(PROGRESS_SCALE, 3, 2), PROGRESS_SCALE);
         // 已点亮的行不会回退。
-        assert_eq!(row_amount(100, 3, 0), 100);
-        assert_eq!(row_amount(100, 3, 1), 100);
+        assert_eq!(row_amount(PROGRESS_SCALE, 3, 0), PROGRESS_SCALE);
+        assert_eq!(row_amount(PROGRESS_SCALE, 3, 1), PROGRESS_SCALE);
     }
 
     #[test]
@@ -174,7 +196,7 @@ mod tests {
         for left in [0, 17, 100] {
             for width in [1, 60, 240] {
                 let right = left + width;
-                for progress in 0..=100u8 {
+                for progress in 0..=PROGRESS_SCALE {
                     for rows in 1..=4i32 {
                         for row in 0..rows {
                             let cut = row_cut(left, right, progress, rows, row);
@@ -192,24 +214,100 @@ mod tests {
     #[test]
     fn 单行时切点覆盖整行() {
         assert_eq!(row_cut(10, 110, 0, 1, 0), 10);
-        assert_eq!(row_cut(10, 110, 50, 1, 0), 60);
-        assert_eq!(row_cut(10, 110, 100, 1, 0), 110);
+        assert_eq!(row_cut(10, 110, 5000, 1, 0), 60);
+        assert_eq!(row_cut(10, 110, PROGRESS_SCALE, 1, 0), 110);
+    }
+
+    /// 切点必须连续推进：相邻进度值的切点位移不超过 1 像素。
+    ///
+    /// 这是「逐字跳格」的回归防线——旧实现把已唱字符数整除成整字，
+    /// 首段进度只能取 `100 / 首段字数` 的整数倍，10 个字的行只有 11 个取值，
+    /// 切点每次整整跳一个字（300 像素的行上就是每次跳 30 像素）。
+    #[test]
+    fn 切点连续推进_单行不按整字跳格() {
+        // 场景：多行歌词高度拉到只剩一行，首段 10 个字排满 300 像素（每字 30 像素）。
+        let first = 10usize;
+        let width = 300i32;
+        let char_width = width / first as i32;
+        let mut visited = std::collections::BTreeSet::new();
+        let mut previous = row_cut(0, width, split_progress(0, first, 0).0, 1, 0);
+        visited.insert(previous);
+        for percent in 1..=PROGRESS_SCALE {
+            let head = split_progress(percent, first, 0).0;
+            let cut = row_cut(0, width, head, 1, 0);
+            assert!(cut >= previous, "percent={percent} 切点回退了");
+            assert!(
+                cut - previous <= 1,
+                "percent={percent} 切点一次跳了 {} 像素",
+                cut - previous
+            );
+            assert!(
+                cut - previous < char_width,
+                "percent={percent} 切点跳了整字"
+            );
+            visited.insert(cut);
+            previous = cut;
+        }
+        assert_eq!(previous, width);
+        // 切点扫过整行的每一个像素（含字符内部），不是只停在字与字之间。
+        assert_eq!(visited.len(), width as usize + 1);
+    }
+
+    /// 首段/次段两段都要连续推进，且两段的边界仍然接得上。
+    #[test]
+    fn 切点连续推进_首段与次段都连续() {
+        let width = 300i32;
+        let mut previous_head = row_cut(0, width, split_progress(0, 10, 10).0, 1, 0);
+        let mut previous_tail = row_cut(0, width, split_progress(0, 10, 10).1, 1, 0);
+        for percent in 1..=PROGRESS_SCALE {
+            let (head, tail) = split_progress(percent, 10, 10);
+            let head_cut = row_cut(0, width, head, 1, 0);
+            let tail_cut = row_cut(0, width, tail, 1, 0);
+            assert!(
+                head_cut >= previous_head,
+                "percent={percent} 首段切点回退了"
+            );
+            assert!(
+                tail_cut >= previous_tail,
+                "percent={percent} 次段切点回退了"
+            );
+            assert!(head_cut - previous_head <= 1, "percent={percent} 首段跳格");
+            assert!(tail_cut - previous_tail <= 1, "percent={percent} 次段跳格");
+            previous_head = head_cut;
+            previous_tail = tail_cut;
+        }
+        assert_eq!(previous_head, width);
+        assert_eq!(previous_tail, width);
+        // 首段唱满的那一刻次段还没开始：两段按可见字符数接得上。
+        let (head, tail) = split_progress(5000, 10, 10);
+        assert_eq!(head, PROGRESS_SCALE);
+        assert_eq!(tail, 0);
+    }
+
+    /// 只剩一行时（次段为空），首段进度就是整体进度本身，不能再按字符数取整。
+    #[test]
+    fn 进度拆分保留小数_单行与整体线性对应() {
+        for percent in 0..=PROGRESS_SCALE {
+            let (head, tail) = split_progress(percent, 10, 0);
+            assert_eq!(head, percent, "percent={percent}");
+            assert_eq!(tail, 0, "percent={percent}");
+        }
     }
 
     #[test]
     fn 进度拆分按可见字符数计算() {
         // 首段 10 字、次段 10 字：50% 时首段刚好唱完。
         assert_eq!(split_progress(0, 10, 10), (0, 0));
-        assert_eq!(split_progress(50, 10, 10), (100, 0));
-        assert_eq!(split_progress(75, 10, 10), (100, 50));
-        assert_eq!(split_progress(100, 10, 10), (100, 100));
+        assert_eq!(split_progress(5000, 10, 10), (10000, 0));
+        assert_eq!(split_progress(7500, 10, 10), (10000, 5000));
+        assert_eq!(split_progress(PROGRESS_SCALE, 10, 10), (10000, 10000));
         // 次段没有可见字符时，整体进度全部落在首段。
         assert_eq!(split_progress(0, 10, 0), (0, 0));
-        assert_eq!(split_progress(50, 10, 0), (50, 0));
-        assert_eq!(split_progress(100, 10, 0), (100, 0));
+        assert_eq!(split_progress(5000, 10, 0), (5000, 0));
+        assert_eq!(split_progress(PROGRESS_SCALE, 10, 0), (10000, 0));
         // 首段比次段长时，首段先占满。
-        assert_eq!(split_progress(25, 20, 20), (50, 0));
-        assert_eq!(split_progress(50, 20, 20), (100, 0));
+        assert_eq!(split_progress(2500, 20, 20), (5000, 0));
+        assert_eq!(split_progress(5000, 20, 20), (10000, 0));
     }
 
     #[test]
