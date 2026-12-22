@@ -213,6 +213,13 @@ impl State {
         HudPanel::place(module, self.viewport, &self.settings, self.layout.as_ref())
     }
 
+    /// 「设计像素（1920×1080）→ 预览画布像素」的比例，和真实 HUD 的
+    /// `min(视口宽/1920, 视口高/1080)` 同一口径。绘制与读数共用这一份。
+    fn preview_scale(&self) -> f32 {
+        let [_, _, frame_width, frame_height] = self.frame();
+        (f64::from(frame_width) / 1920.0).min(f64::from(frame_height) / 1080.0) as f32
+    }
+
     fn bounds(&self, module: Module) -> [i32; 4] {
         let [x, y, width, height] = self.panel(module).bounds;
         let [left, top, w, h] = self.frame();
@@ -308,7 +315,15 @@ impl State {
                 Some("行数不适用（按内容条数）".to_owned())
             }
             Some(module) => {
-                let panel = self.panel(module);
+                let mut panel = self.panel(module);
+                let [left, top, right, bottom] = self.bounds(module);
+                let box_size = [(right - left).max(1), (bottom - top).max(1)];
+                let preview_scale = self.preview_scale();
+                let lyrics_mode = self
+                    .settings
+                    .subtitle_styles
+                    .lyrics_mode(self.layout.as_ref());
+                panel.set_preview_geometry(box_size, preview_scale, lyrics_mode);
                 let count = self.painter.caption_lines(module, &panel, &self.settings);
                 Some(match count {
                     Some(count) => format!("可显示 {count} 行"),
@@ -450,15 +465,22 @@ impl State {
             let game = rect([x, y, x + w, y + h]);
             FillRect(dc, &game, panel);
             FrameRect(dc, &game, border);
-            let [_, _, frame_width, frame_height] = self.frame();
             // 「设计像素（1920×1080）→ 预览画布像素」的比例，和真实 HUD 的
             // `min(视口宽/1920, 视口高/1080)` 同一口径。经典字幕与上游内容都用
             // 它缩放，同一页里各模块的「字相对框有多大」才一致。
-            let preview_scale =
-                (f64::from(frame_width) / 1920.0).min(f64::from(frame_height) / 1080.0);
+            let preview_scale = self.preview_scale();
+            let lyrics_mode = self
+                .settings
+                .subtitle_styles
+                .lyrics_mode(self.layout.as_ref());
             for module in self.order() {
                 let [x, y, right, bottom] = self.bounds(module);
-                let panel = self.panel(module);
+                let mut panel = self.panel(module);
+                panel.set_preview_geometry(
+                    [(right - x).max(1), (bottom - y).max(1)],
+                    preview_scale,
+                    lyrics_mode,
+                );
                 self.painter.draw(
                     dc,
                     module,
@@ -466,7 +488,7 @@ impl State {
                     panel,
                     &self.settings,
                     self.layout.as_ref(),
-                    preview_scale as f32,
+                    preview_scale,
                 );
             }
             SetBkMode(dc, TRANSPARENT as i32);

@@ -17,6 +17,16 @@ const NEIGHBOR: [u8; 3] = [169, 182, 174];
 /// 当前句在五行槽位（-2..=+2）里的槽位号。
 const CURRENT_SLOT: i32 = 0;
 
+/// 位置预览等比缩小时，按缩放千分比换算绝对下限（游戏内 `permille == 1000`
+/// 原样返回）。否则缩略图里的 9/10px 下限会把标题、邻居行撑得比正文还大。
+fn preview_min(permille: i32, value: i32) -> i32 {
+    if permille == 1000 {
+        return value;
+    }
+    let scaled = (i64::from(value) * i64::from(permille.max(1)) + 500) / 1000;
+    scaled.max(1) as i32
+}
+
 /// 已解析好的换句滚动：所有行共享一个滚动标量，行距用同一时长过渡。
 struct Slide {
     start: Instant,
@@ -58,6 +68,8 @@ pub struct View {
     mode: Option<LyricsMode>,
     /// 上一帧的多行布局是不是 compact（面板放不下邻居行、没有可滚的行）。
     compact: bool,
+    /// 上一帧实际画出来的歌词文字行数（位置预览的「可显示 N 行」读数用）。
+    drawn_lines: i32,
 }
 
 impl View {
@@ -241,6 +253,11 @@ impl View {
         }
     }
 
+    /// 上一帧实际画出的歌词文字行数（标题/歌手不计入歌词行）。
+    pub(crate) fn drawn_lines(&self) -> i32 {
+        self.drawn_lines
+    }
+
     pub fn draw(
         &mut self,
         surface: &mut Surface,
@@ -250,6 +267,7 @@ impl View {
         now: Instant,
         animate: bool,
     ) {
+        self.drawn_lines = 0;
         let partial = self.partial;
         self.partial = false;
         let Some(current) = &self.current else { return };
@@ -260,7 +278,7 @@ impl View {
         // 字号固定为 font、前后音符与原文照常画，不会在 compact 的临界点被压小再跳回。
         let effective = lyric_layout::effective_mode(lyrics_mode, height, font);
         // 多行布局矮到放不下邻居行时没有可滚的行：换句不再上下滑动。
-        let edge = (font / 3).max(4);
+        let edge = (font / 3).max(preview_min(style.preview_scale_permille, 4));
         let wide = (width - edge * 2).max(1);
         let compact = lyric_layout::compact_layout(height, wide, font);
         // 实际模式变了（面板被拉高/压矮）：丢掉滚动状态，切回来时整帧重建，
@@ -281,6 +299,7 @@ impl View {
             if let Some(cue) = current.song.cues.get(current.index) {
                 let progress = if animate { current.progress } else { None };
                 draw_single_line(surface, cue, style, mode, progress);
+                self.drawn_lines = 1;
             }
             return;
         }
@@ -292,6 +311,7 @@ impl View {
             note_size(style, width, height),
             style.letter_spacing,
             style.music_note,
+            style.preview_scale_permille,
         );
         let stale = self
             .layout
@@ -341,6 +361,7 @@ impl View {
                 if let Some(band) = rows.active_band() {
                     surface.mark_partial_band(band);
                     rows.draw_active(surface, style, progress);
+                    self.drawn_lines = rows.current.lines.max(1);
                     return;
                 }
             }
@@ -352,12 +373,12 @@ impl View {
                 )
             });
             let (scroll, step) = frame.unwrap_or((0.0, rows.row_step()));
-            rows.draw(surface, scroll, step, style, progress);
+            self.drawn_lines = rows.draw(surface, scroll, step, style, progress);
         }
     }
 }
 
-type LayoutKey = ([i32; 2], i32, Display, LyricsMode, i32, i32, char);
+type LayoutKey = ([i32; 2], i32, Display, LyricsMode, i32, i32, char, i32);
 
 struct Rows {
     key: LayoutKey,
@@ -388,12 +409,12 @@ struct SongMetadata {
 }
 
 impl SongMetadata {
-    fn new(surface: &mut Surface, current: &Lyrics, width: i32, font: i32) -> Self {
+    fn new(surface: &mut Surface, current: &Lyrics, width: i32, font: i32, permille: i32) -> Self {
         let encode = |text: &str| text.trim().encode_utf16().take(160).collect::<Vec<_>>();
         let title = encode(&current.song.title);
         let artist = encode(&current.song.artist);
-        let title_size = (font * 3 / 4).max(9);
-        let artist_size = (font * 3 / 5).max(8);
+        let title_size = (font * 3 / 4).max(preview_min(permille, 9));
+        let artist_size = (font * 3 / 5).max(preview_min(permille, 8));
         let title_height = surface
             .measure(&title, width, title_size, true, CENTER | WRAP)
             .min(title_size * 3);
@@ -437,21 +458,21 @@ impl SongMetadata {
 
 impl Rows {
     fn new(surface: &mut Surface, key: LayoutKey, current: &Lyrics) -> Self {
-        let ([width, height], font, mode, _, icon, _, note) = key;
-        let edge = (font / 3).max(4);
+        let ([width, height], font, mode, _, icon, _, note, permille) = key;
+        let edge = (font / 3).max(preview_min(permille, 4));
         let wide = (width - edge * 2).max(1);
         // compact 的判定与换句滑动共用同一套口径（`lyric_layout::compact_layout`）：
         // 排成 compact 就没有邻居行可滚，换句时也不该再上下滑动。
         let compact = lyric_layout::compact_layout(height, wide, font);
         let metadata = if !compact || !current.show_neighbors {
-            SongMetadata::new(surface, current, wide, font)
+            SongMetadata::new(surface, current, wide, font, permille)
         } else {
             SongMetadata::default()
         };
         let header = metadata.height() + if metadata.height() > 0 { edge } else { 0 };
         let body = (height - 2 * edge - header).max(1);
         let main_size = if compact {
-            font.min((body / 2).max(10))
+            font.min((body / 2).max(preview_min(permille, 10)))
         } else {
             font
         };
@@ -469,6 +490,7 @@ impl Rows {
                     current.active,
                     icon,
                     note,
+                    permille,
                 )
             })
             .unwrap_or_default();
@@ -479,10 +501,11 @@ impl Rows {
                     cue,
                     mode,
                     [wide, body / 4],
-                    (font * 4 / 5).max(10),
+                    (font * 4 / 5).max(preview_min(permille, 10)),
                     false,
                     0,
                     note,
+                    permille,
                 )
             })
         };
@@ -539,8 +562,8 @@ impl Rows {
     }
 
     fn gap(&self) -> i32 {
-        let ([_, _], font, _, _, _, _, _) = self.key;
-        (font / 3).max(4)
+        let ([_, _], font, _, _, _, _, _, permille) = self.key;
+        (font / 3).max(preview_min(permille, 4))
     }
 
     /// 槽位 `slot`（-2..=2）对应的（曲句下标，行）。
@@ -578,8 +601,8 @@ impl Rows {
     /// 行带覆盖当前行的全部绘制范围（正文、换行余下部分、原文/译文与音符），
     /// 上下各留一点描边环的余量；余量不超过行间距，不会碰到上一句/下一句。
     fn active_band(&self) -> Option<[i32; 4]> {
-        let ([width, height], font, _, _, _, _, _) = self.key;
-        let gap = (font / 3).max(4);
+        let ([width, height], font, _, _, _, _, _, permille) = self.key;
+        let gap = (font / 3).max(preview_min(permille, 4));
         let ring = |size: i32| crate::text_ring::ring_weights(size).radius;
         let pad = ring(self.current.size)
             .max(ring(self.current.detail_size))
@@ -618,7 +641,7 @@ impl Rows {
 
     /// 当前行的绘制区域与静止顶边。
     fn current_area(&self) -> ([i32; 4], i32) {
-        let ([width, height], _, _, _, _, _, _) = self.key;
+        let ([width, height], _, _, _, _, _, _, _) = self.key;
         let left = self.edge;
         let right = width - self.edge;
         let area = [left, self.edge + self.header(), right, height - self.edge];
@@ -638,20 +661,21 @@ impl Rows {
         step: f64,
         style: HudPanel,
         progress: Option<u16>,
-    ) {
-        let ([width, height], _, _, _, _, _, _) = self.key;
+    ) -> i32 {
+        let ([width, height], _, _, _, _, _, _, _) = self.key;
         let left = self.edge;
         let right = width - self.edge;
         self.metadata
             .draw(surface, [left, self.edge, right, height - self.edge], style);
         if !self.show_lines {
-            return;
+            return 0;
         }
         let area = [left, self.edge + self.header(), right, height - self.edge];
         let (_, current_top) = self.current_area();
         // 静止中心行的中心 y：其它行按统一行距围绕它上下排。
         let center = f64::from(current_top) + f64::from(self.current.height) / 2.0;
         let (base, step_px) = lyric_layout::wheel_offsets(scroll, step);
+        let mut visible_lines = 0i32;
         let draw_rows = |surface: &mut Surface| {
             // 从最外侧画到当前句，当前句压在最上层。
             for slot in [-2, -1, 0, 1, 2] {
@@ -672,19 +696,26 @@ impl Rows {
                 let offset = lyric_layout::slot_offset(base, step_px, slot);
                 let top = (center + f64::from(offset) - f64::from(row.height) / 2.0).round() as i32;
                 let row_progress = if slot == CURRENT_SLOT { progress } else { None };
-                row.draw(
-                    surface,
-                    area,
-                    top,
-                    style,
-                    slot == CURRENT_SLOT && self.active,
-                    row_progress,
-                    fade,
-                );
+                if row.lines > 0
+                    && top + row.height > area[1]
+                    && top < area[3]
+                    && row.draw(
+                        surface,
+                        area,
+                        top,
+                        style,
+                        slot == CURRENT_SLOT && self.active,
+                        row_progress,
+                        fade,
+                    )
+                {
+                    visible_lines += row.lines;
+                }
             }
         };
         // 滚出歌词区的行按可见区上下边裁切（上游 viewport.clip），避免压到标题/歌手。
         surface.with_vertical_text_clip([area[1], area[3]], draw_rows);
+        visible_lines
     }
 }
 
@@ -714,7 +745,7 @@ fn draw_single_line(
     let primary = flatten(&primary);
     let original = flatten(&original);
     let [width, height] = surface.size();
-    let edge = (font / 3).max(4);
+    let edge = (font / 3).max(preview_min(style.preview_scale_permille, 4));
     let icon = note_size(style, width, height);
     let note_width = surface.music_note_width(icon, note);
     let gap = if icon > 0 {
@@ -726,8 +757,10 @@ fn draw_single_line(
     let trail = if icon > 0 { gap + note_width } else { 0 };
     let available = (width - edge * 2 - note_width - gap - trail).max(0);
     let text_width = surface.text_width(&primary, font, true).min(available);
-    let original_size = (font * 4 / 5).max(8).min(font);
-    let detail_gap = (font / 3).max(4);
+    let original_size = (font * 4 / 5)
+        .max(preview_min(style.preview_scale_permille, 8))
+        .min(font);
+    let detail_gap = (font / 3).max(preview_min(style.preview_scale_permille, 4));
     let detail_budget = available - text_width - detail_gap;
     let detail_width = if !original.is_empty() && detail_budget >= original_size * 2 {
         surface
@@ -879,6 +912,8 @@ struct LyricRow {
     detail_size: i32,
     main_height: i32,
     height: i32,
+    /// 这一行实际画出来的文字行数（主文本折行 + 可见原文行）。
+    lines: i32,
     strong: bool,
     note: Option<InlineLine>,
     note_size: i32,
@@ -894,6 +929,7 @@ impl LyricRow {
         strong: bool,
         note_size: i32,
         note: char,
+        permille: i32,
     ) -> Self {
         let (primary, original) = lyric_text(cue, mode);
         let source = encode(&primary);
@@ -902,7 +938,7 @@ impl LyricRow {
         } else {
             Vec::new()
         };
-        let detail_size = (size * 7 / 10).max(9);
+        let detail_size = (size * 7 / 10).max(preview_min(permille, 9));
         // 主文本能占的高度：先给下方的原文/译文留位置，再压一道 4 行的上限。
         let max_main = (available.max(size) - if detail.is_empty() { 0 } else { detail_size })
             .max(size.min(available.max(1)));
@@ -937,7 +973,7 @@ impl LyricRow {
         // 截断切在行边界上，不会把半个字切掉；面板变高变矮时只有 M 会变。
         // 再按实测高度校验一遍：平均行高四舍五入后多算的一行会让整行超出可用高度，
         // 被 Rows 夹到可见区上方而整句消失。
-        let (main, rest, main_height) = match &note {
+        let (main, rest, main_height, main_lines) = match &note {
             Some(line) => {
                 // 音符行：首行独占一行，剩余高度再放若干行后续文字。
                 let first = source[..line.first_end].to_vec();
@@ -964,7 +1000,9 @@ impl LyricRow {
                 } else {
                     surface.measure(&rest, width, size, strong, CENTER | WRAP)
                 };
-                (first, rest, first_height + rest_height)
+                let lines =
+                    i32::from(!first.is_empty()) + if rest.is_empty() { 0 } else { fit.max(1) };
+                (first, rest, first_height + rest_height, lines)
             }
             None => {
                 let rows = surface.text_rows(&source, width, size, strong, CENTER | WRAP);
@@ -975,7 +1013,8 @@ impl LyricRow {
                     });
                 let main = lyric_layout::truncate_rows(&source, &rows.ends, fit);
                 let main_height = surface.measure(&main, width, size, strong, CENTER | WRAP);
-                (main, Vec::new(), main_height)
+                let lines = if main.is_empty() { 0 } else { fit.max(1) };
+                (main, Vec::new(), main_height, lines)
             }
         };
         let detail_height = surface
@@ -984,6 +1023,14 @@ impl LyricRow {
             })
             .min((available - main_height).max(0))
             .min(detail_size * 3);
+        let detail_lines = if detail.is_empty() || detail_height <= 0 {
+            0
+        } else {
+            surface.with_original(|surface| {
+                let rows = surface.text_rows(&detail, width, detail_size, false, CENTER | WRAP);
+                lyric_layout::rows_that_fit(rows.count, rows.row_height, detail_height).max(1)
+            })
+        };
         Self {
             main,
             rest,
@@ -992,6 +1039,7 @@ impl LyricRow {
             detail_size,
             main_height,
             height: main_height + detail_height,
+            lines: main_lines + detail_lines,
             strong,
             note,
             note_size,
@@ -1007,14 +1055,14 @@ impl LyricRow {
         active: bool,
         progress: Option<u16>,
         fade: u8,
-    ) {
+    ) -> bool {
         // 滚动时行可以只露出一部分：按上下边相交判定，再由调用方的纵向裁剪
         // （`with_vertical_text_clip`）把超出歌词区的部分裁掉，离开/进入时平滑淡出。
         if (self.main.is_empty() && self.rest.is_empty())
             || top + self.height <= area[1]
             || top >= area[3]
         {
-            return;
+            return false;
         }
         let [left, _, right, bottom] = area;
         let split = (top + self.main_height).min(bottom);
@@ -1079,6 +1127,7 @@ impl LyricRow {
                 progress,
             );
         });
+        true
     }
 }
 

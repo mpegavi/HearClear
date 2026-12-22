@@ -814,7 +814,7 @@ impl CaptionWindow {
                             true,
                             |surface, style| broadcast_panel_height(surface, style, rows, display),
                             |surface, style| {
-                                let (_, heights, parts) = draw_broadcast_rows(
+                                let (_, heights, parts, _) = draw_broadcast_rows(
                                     surface,
                                     style,
                                     rows,
@@ -1016,7 +1016,7 @@ impl CaptionWindow {
             // 已按设置截断）。
             |surface, style| broadcast_panel_height(surface, style, rows, display),
             |surface, style| {
-                let (paged, heights, parts) = draw_broadcast_rows(
+                let (paged, heights, parts, _) = draw_broadcast_rows(
                     surface, style, rows, &pages, now, display, leave_gap, frame,
                 );
                 paginated = paged;
@@ -3193,6 +3193,55 @@ fn caption_edge(font: i32) -> i32 {
     (font / 3).max(4)
 }
 
+/// 位置预览里按缩放千分比换算像素值（游戏内 `permille == 1000` 时原样返回）。
+fn preview_scaled_px(value: i32, permille: i32) -> i32 {
+    if permille == 1000 {
+        return value;
+    }
+    let scaled = (i64::from(value) * i64::from(permille.max(1)) + 500) / 1000;
+    scaled.max(1).min(i64::from(i32::MAX)) as i32
+}
+
+/// 字幕块左右留白：游戏内按实际字号算；位置预览按缩放前的字号算再等比缩放，
+/// 这样缩略图里的留白与游戏同一框高成同一比例，不会因为字号变小被 4px 下限撑大。
+fn panel_edge(style: &HudPanel) -> i32 {
+    if style.preview_scale_permille == 1000 {
+        caption_edge(style.font_size)
+    } else {
+        preview_scaled_px(
+            caption_edge(style.design_font_size.max(1)),
+            style.preview_scale_permille,
+        )
+    }
+}
+
+/// 顶部留白的下限（游戏内 3px，预览按同一比例缩放）。
+fn panel_top_min(style: &HudPanel) -> i32 {
+    if style.preview_scale_permille == 1000 {
+        3
+    } else {
+        preview_scaled_px(3, style.preview_scale_permille)
+    }
+}
+
+/// 字幕块顶部留白，与游戏内 `top_inset.unwrap_or(edge).max(3)` 同口径。
+fn panel_top_inset(style: &HudPanel) -> i32 {
+    style
+        .top_inset
+        .unwrap_or_else(|| panel_edge(style))
+        .max(panel_top_min(style))
+}
+
+/// 副行（原文）字号：游戏内按 `(font*4/5).max(9)`；位置预览等比缩放时不再套
+/// 未缩放的 9px 下限，否则缩略图里的原文行会比游戏里相对更大。
+fn panel_original_size(style: &HudPanel, font_size: i32) -> i32 {
+    if style.preview_scale_permille == 1000 {
+        (font_size * 4 / 5).max(9).min(font_size)
+    } else {
+        (font_size * 4 / 5).max(1).min(font_size)
+    }
+}
+
 /// 上游 `lineRatio = FontMetrics.height / 100`：用当前字体 100px 单行行高量出。
 fn caption_line_ratio(surface: &mut Surface) -> f32 {
     let probe = [0x4E2Du16];
@@ -3214,9 +3263,9 @@ fn dialogue_blocks(
     display: Display,
     kind: Module,
 ) -> Vec<(DialogueRows, bool)> {
-    let edge = caption_edge(style.font_size);
+    let edge = panel_edge(&style);
     let band_height = style.bounds[3].max(1);
-    let available = (band_height - edge - style.top_inset.unwrap_or(edge).max(3)).max(1);
+    let available = (band_height - edge - panel_top_inset(&style)).max(1);
     // 先按从下到上（当前句 → 最近的旧句 → 更早的旧句）量体，再决定能放几块。
     // 保留模式停顿后当前句为 None、只剩历史旧句时走同一套规则（可测的计数在
     // `caption_layout::dialogue_blocks_that_fit`）；此时历史块仍按旧句 75% 亮度画。
@@ -3283,14 +3332,14 @@ fn draw_dialogue_stack(surface: &mut Surface, style: HudPanel, blocks: &[(Dialog
     if blocks.is_empty() {
         return;
     }
-    let edge = caption_edge(style.font_size);
+    let edge = panel_edge(&style);
     let height = surface.size()[1];
     let content: i32 = blocks.iter().map(|(rows, _)| rows.height()).sum::<i32>()
         + edge * (blocks.len() as i32 - 1);
     let mut cursor = style
         .top_inset
         .unwrap_or_else(|| (height - content - edge).max(edge))
-        .max(3);
+        .max(panel_top_min(&style));
     let history_alpha = caption_layout::history_alpha();
     for (rows, history) in blocks {
         let next = cursor + rows.height();
@@ -3316,6 +3365,8 @@ struct DialogueRows {
     original_size: i32,
     first: Option<InlineLine>,
     body_height: i32,
+    /// 主文本实际折出的行数（由 `clamp_to_lines` 的结果给出，包含截断后的行数）。
+    body_lines: i32,
     original_height: i32,
     /// 主行与副行之间的间隔（上游 `Column.spacing`：npc 3px，其余 2px）。
     original_gap: i32,
@@ -3338,7 +3389,7 @@ impl DialogueRows {
         let accent = kind.default_inks()[0];
         let shadow = kind != Module::Npc;
         let preferred = style.font_size;
-        let edge = caption_edge(preferred);
+        let edge = panel_edge(&style);
         let width = (surface.size()[0] - 2 * edge).max(1);
         let empty = Self {
             primary: Vec::new(),
@@ -3347,9 +3398,10 @@ impl DialogueRows {
             accent,
             prefix_size: style.prefix_size,
             font_size: preferred,
-            original_size: (preferred * 4 / 5).max(9).min(preferred),
+            original_size: panel_original_size(&style, preferred),
             first: None,
             body_height: 0,
+            body_lines: 0,
             original_height: 0,
             original_gap: 0,
             shadow,
@@ -3359,11 +3411,28 @@ impl DialogueRows {
             return empty;
         }
         // 上游 `showSecondary` 与 `primaryLines` 都由字幕带高度（`band.height`）决定；
-        // 我们用配置给这一块的字幕带高度 `style.bounds[3]`。
+        // 我们用配置给这一块的字幕带高度 `style.bounds[3]`。位置预览把整块等比缩到
+        // 缩略图里时，带高/字号按缩放前（游戏内）的值判定，保证和游戏同一框高一致。
         let band_height = style.bounds[3].max(1);
+        let (design_band, design_font) = if style.preview_scale_permille == 1000 {
+            (band_height, preferred)
+        } else {
+            (
+                if style.design_band_height > 0 {
+                    style.design_band_height
+                } else {
+                    band_height
+                },
+                if style.design_font_size > 0 {
+                    style.design_font_size
+                } else {
+                    preferred
+                },
+            )
+        };
         // 副行（原文）也留在字幕带里：带是上游给字幕的固定区域，超出部分由
         // `clip` 裁掉；我们这里直接不画，让整条字幕始终待在带内。
-        let available = (band_height - edge - style.top_inset.unwrap_or(edge).max(3)).max(1);
+        let available = (band_height - edge - panel_top_inset(&style)).max(1);
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
         } else {
@@ -3374,30 +3443,40 @@ impl DialogueRows {
         };
         // 上游 `lineRatio = FontMetrics.height / 100`：用当前字体 100px 单行行高量出。
         let line_ratio = caption_line_ratio(surface);
-        if !caption_layout::band_fits_one_line(band_height, line_ratio) {
+        if !caption_layout::band_fits_one_line(design_band, line_ratio) {
             return empty;
         }
         let has_secondary = !original.is_empty();
-        let show_secondary = caption_layout::show_secondary(band_height, has_secondary, line_ratio);
-        let upstream_lines = caption_layout::primary_lines(band_height, show_secondary, line_ratio);
+        let show_secondary = caption_layout::show_secondary(design_band, has_secondary, line_ratio);
+        let upstream_lines = caption_layout::primary_lines(design_band, show_secondary, line_ratio);
         // 上游始终按字幕带适配字号；我们的自动缩字是 `fit_text` 开关，开启时走同一公式。
         // 关闭（默认）时保持用户设定字号不动，放不下靠折行与下面的行数上限处理。
-        let font_size = if style.fit_text {
-            caption_layout::fitted_font_size(
-                preferred,
-                band_height,
+        let (font_size, design_font_size) = if style.fit_text {
+            let fitted = caption_layout::fitted_font_size(
+                design_font,
+                design_band,
                 show_secondary,
                 upstream_lines,
                 line_ratio,
-            )
+            );
+            let scaled = if style.preview_scale_permille == 1000 {
+                fitted
+            } else {
+                preview_scaled_px(fitted, style.preview_scale_permille)
+            };
+            (scaled, fitted)
         } else {
-            preferred
+            (preferred, design_font)
         };
         // 行数由「字幕带高度 + 实际字号」共同决定：上游给的是上限，字号跟着缩时
         // 上限就是放得下的行数；不缩字号（`fit_text` 关闭，默认）时还要按实际字号
         // 再算一次带里真放得下几行——只够一行却按两行排版，文字会溢出字幕带。
-        let max_lines =
-            caption_layout::max_primary_lines(band_height, show_secondary, line_ratio, font_size);
+        let max_lines = caption_layout::max_primary_lines(
+            design_band,
+            show_secondary,
+            line_ratio,
+            design_font_size,
+        );
         let prefix_size =
             (style.prefix_size * font_size / preferred.max(1)).clamp(1, (width / 5).max(1));
         let prefix_width = if label.is_empty() {
@@ -3418,7 +3497,7 @@ impl DialogueRows {
         // 字幕带外。这里按实测 `body_height <= available` 收紧行数上限（不缩字号），
         // 超出部分仍由 `clamp_to_lines` 截断并补省略号。
         let mut line_cap = max_lines.max(1);
-        let (primary, first, body_height) = loop {
+        let (primary, first, body_height, body_lines) = loop {
             let clamped = caption_layout::clamp_to_lines(
                 &primary,
                 &ends,
@@ -3427,6 +3506,7 @@ impl DialogueRows {
                 |slice, limit| surface.text_width(slice, font_size, false) <= limit,
                 &ellipsis,
             );
+            let lines = clamped.lines as i32;
             let units = clamped.units;
             let first = (!label.is_empty() && !units.is_empty()).then(|| {
                 let prefix_height = surface.measure(&label, width, prefix_size, false, SINGLE);
@@ -3447,14 +3527,19 @@ impl DialogueRows {
             );
             // 只剩一行时无处可减：字号不缩，单行仍放不下由区域本身兜底。
             if body <= available || line_cap <= 1 {
-                break (units, first, body);
+                break (units, first, body, lines);
             }
             line_cap -= 1;
         };
-        let original_size = (font_size * 4 / 5).max(9).min(font_size);
+        let original_size = panel_original_size(&style, font_size);
         // 上游 originalLine：`maximumLineCount: 1; elide: ElideRight`，且只有
         // `showSecondary` 成立时才显示。
         let original_gap = if kind == Module::Npc { 3 } else { 2 };
+        let original_gap = if style.preview_scale_permille == 1000 {
+            original_gap
+        } else {
+            preview_scaled_px(original_gap, style.preview_scale_permille)
+        };
         let (original, original_height) = if show_secondary {
             surface.with_original(|surface| {
                 let ends = surface
@@ -3494,6 +3579,7 @@ impl DialogueRows {
             original_size,
             first,
             body_height,
+            body_lines,
             original_height,
             original_gap: if original_height > 0 { original_gap } else { 0 },
             shadow,
@@ -3504,12 +3590,17 @@ impl DialogueRows {
         self.body_height + self.original_gap + self.original_height
     }
 
+    /// 这一块实际画出来的文字行数（主文本折行 + 可见的原文副行）。
+    fn visible_lines(&self) -> i32 {
+        self.body_lines + i32::from(self.original_height > 0)
+    }
+
     fn draw(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel, alpha: u8) {
         if self.body_height <= 0 && self.original_height <= 0 {
             return;
         }
         let font = self.font_size;
-        let edge = caption_edge(style.font_size);
+        let edge = panel_edge(&style);
         let right = surface.size()[0] - edge;
         let body_end = (top + self.body_height).min(bottom);
         let body = style.paint.body;
@@ -3734,7 +3825,7 @@ fn draw_broadcast_rows(
     display: Display,
     leave: Option<(usize, i32)>,
     newest: RadioFrame,
-) -> (bool, Vec<i32>, Vec<(String, usize)>) {
+) -> (bool, Vec<i32>, Vec<(String, usize)>, i32) {
     let lines = rows.iter().zip(pages.iter().copied()).map(|(entry, page)| {
         let age = now.saturating_duration_since(entry.arrived_at).as_secs();
         (
@@ -3757,10 +3848,26 @@ fn draw_broadcasts<'a>(
     display: Display,
     leave: Option<(usize, i32)>,
     newest: RadioFrame,
-) -> (bool, Vec<i32>, Vec<(String, usize)>) {
+) -> (bool, Vec<i32>, Vec<(String, usize)>, i32) {
     let height = surface.size()[1];
-    let gap = (style.font_size / 3).max(4).min((height / 8).max(1));
-    let top_edge = style.top_inset.unwrap_or(gap).max(3).min(height / 4);
+    let gap = if style.preview_scale_permille == 1000 {
+        (style.font_size / 3).max(4).min((height / 8).max(1))
+    } else {
+        preview_scaled_px(
+            (style.design_font_size.max(1) / 3).max(4),
+            style.preview_scale_permille,
+        )
+        .min((height / 8).max(1))
+    };
+    let top_edge = if style.preview_scale_permille == 1000 {
+        style.top_inset.unwrap_or(gap).max(3).min(height / 4)
+    } else {
+        style
+            .top_inset
+            .unwrap_or(gap)
+            .max(panel_top_min(&style))
+            .min(height / 4)
+    };
     let bottom_edge = height - gap;
     let available = (bottom_edge - top_edge).max(0);
     let mut paginated = false;
@@ -3789,6 +3896,7 @@ fn draw_broadcasts<'a>(
     } else {
         count
     };
+    let drawn_lines: i32 = rows.iter().take(count).map(|(row, _)| row.lines).sum();
     // 最新一行贴底；旧行在它上方，随被移走行留下的空隙收拢。
     let mut bottom = bottom_edge;
     for (index, (row, opacity)) in rows.iter().take(count).enumerate() {
@@ -3812,7 +3920,7 @@ fn draw_broadcasts<'a>(
         });
         bottom = top - gap;
     }
-    (paginated, heights, part_counts)
+    (paginated, heights, part_counts, drawn_lines)
 }
 
 struct BroadcastRow {
@@ -3826,6 +3934,8 @@ struct BroadcastRow {
     label_height: i32,
     main_height: i32,
     original_height: i32,
+    /// 这一行实际画出来的文字行数（标签、正文、原文各自折行后的总行数）。
+    lines: i32,
 }
 
 impl BroadcastRow {
@@ -3884,6 +3994,39 @@ impl BroadcastRow {
         let original_height = surface.with_original(|surface| {
             surface.measure(&original, width, secondary, false, LEFT | WRAP)
         });
+        let line_count =
+            |surface: &mut Surface, text: &[u16], size: i32, bold: bool, flags: u32| {
+                if text.is_empty() {
+                    0
+                } else {
+                    surface
+                        .text_rows(text, width, size, bold, flags)
+                        .count
+                        .max(1)
+                }
+            };
+        let main_lines = if primary.is_empty() {
+            0
+        } else if let Some(line) = &first {
+            let rest = &primary[line.rest_start.min(primary.len())..];
+            1 + if rest.is_empty() {
+                0
+            } else {
+                line_count(surface, rest, font, false, LEFT | WRAP)
+            }
+        } else {
+            line_count(surface, &primary, font, false, LEFT | WRAP)
+        };
+        let label_lines = if label.is_empty() || label_height <= 0 {
+            0
+        } else {
+            line_count(surface, &label, prefix, true, LEFT | WRAP)
+        };
+        let original_lines = if original.is_empty() || original_height <= 0 {
+            0
+        } else {
+            line_count(surface, &original, secondary, false, LEFT | WRAP)
+        };
         Self {
             primary,
             original,
@@ -3895,6 +4038,7 @@ impl BroadcastRow {
             label_height,
             main_height,
             original_height,
+            lines: label_lines + main_lines + original_lines,
         }
     }
 
@@ -7040,18 +7184,21 @@ fn draw_card_dim(
 #[derive(Default)]
 pub struct PreviewPainter {
     panels: [Option<PreviewFrame>; Module::ALL.len()],
-    /// 量行高用的临时画布：位置预览的「可显示 N 行」读数要用真实字体度量。
-    probe: Option<Surface>,
 }
 
 struct PreviewFrame {
     surface: Surface,
     key: PreviewKey,
+    /// 这一帧实际画出来的文字行数（警情卡不按行排，为 `None`）。
+    lines: Option<i32>,
 }
 
 #[derive(Clone, PartialEq)]
 struct PreviewKey {
     size: [i32; 2],
+    panel: HudPanel,
+    lyrics_mode: crate::settings::LyricsMode,
+    preview_scale_bits: u32,
     card_style: PoliceCardStyle,
     feed: PoliceFeedMode,
     recent_lines: u8,
@@ -7072,19 +7219,55 @@ impl PreviewPainter {
         target: HDC,
         module: Module,
         [x, y, width, height]: [i32; 4],
-        mut panel: HudPanel,
+        panel: HudPanel,
         settings: &Settings,
         layout: Option<&HudLayout>,
         preview_scale: f32,
     ) {
-        if width < 1 || height < 1 {
+        let (preview_scale, lyrics_mode) = panel
+            .preview_geometry()
+            .map(|(_, scale, mode)| (scale, mode))
+            .unwrap_or_else(|| (preview_scale, settings.subtitle_styles.lyrics_mode(layout)));
+        if self
+            .ensure_frame(
+                module,
+                [width, height],
+                panel,
+                settings,
+                preview_scale,
+                lyrics_mode,
+            )
+            .is_none()
+        {
             return;
         }
         let Some(index) = Module::ALL.iter().position(|&current| current == module) else {
             return;
         };
+        if let Some(frame) = &self.panels[index] {
+            frame.surface.blit(target, x, y);
+        }
+    }
+
+    /// 准备（必要时重画）某个模块的预览画布；读数和绘制共用同一帧。
+    fn ensure_frame(
+        &mut self,
+        module: Module,
+        [width, height]: [i32; 2],
+        mut panel: HudPanel,
+        settings: &Settings,
+        preview_scale: f32,
+        lyrics_mode: crate::settings::LyricsMode,
+    ) -> Option<()> {
+        if width < 1 || height < 1 {
+            return None;
+        }
+        let index = Module::ALL.iter().position(|&current| current == module)?;
         let key = PreviewKey {
             size: [width, height],
+            panel,
+            lyrics_mode,
+            preview_scale_bits: preview_scale.to_bits(),
             card_style: settings.subtitle_styles.police_card_style,
             feed: settings.subtitle_styles.police_feed,
             recent_lines: settings.subtitle_styles.recent_police_lines(),
@@ -7095,7 +7278,7 @@ impl PreviewPainter {
         let cache = &mut self.panels[index];
         if cache.as_ref().is_none_or(|frame| frame.key != key) {
             let Ok(mut surface) = Surface::new(width, height) else {
-                return;
+                return None;
             };
             // 缩放口径：经典字幕的字号已经是「视口像素」（`HudPanel::place` 按视口
             // 缩放过了），所以按「框画布高 / 框视口高」缩一次就是「视口像素 →
@@ -7103,7 +7286,13 @@ impl PreviewPainter {
             // `preview_scale`（「设计像素 → 预览像素」，与真实 HUD 同一口径）。
             // 两者换算到同一处：设计像素 × preview_scale，于是同一页里各模块的
             // 「字相对框有多大」一致。
-            let ratio = f64::from(height) / f64::from(panel.bounds[3]);
+            //
+            // 同时记下缩放前的字号、带高与缩放比例：`caption_layout` 里带绝对
+            // 像素下限的阈值（如 6/9/12、留白 4/3）按这个比例换算，缩略图和游戏
+            // 同一框高才会判定出相同的行数。
+            let design_band_height = panel.bounds[3].max(1);
+            let design_font_size = panel.font_size.max(1);
+            let ratio = f64::from(height) / f64::from(design_band_height);
             let scale = |size| (f64::from(size) * ratio).round() as i32;
             panel.font_size = scale(panel.font_size).max(1);
             panel.prefix_size = scale(panel.prefix_size).max(1);
@@ -7111,23 +7300,34 @@ impl PreviewPainter {
             panel.heading_size = scale(panel.heading_size).max(1);
             panel.letter_spacing = scale(panel.letter_spacing);
             panel.top_inset = panel.top_inset.map(scale);
+            panel.preview_scale_permille = (ratio * 1000.0).round().clamp(1.0, 1_000_000.0) as i32;
+            panel.design_font_size = design_font_size;
+            panel.design_band_height = design_band_height;
             panel.set_preview_height(height);
             surface.set_font_family(settings.subtitle_styles.blocks.get(module).font_family());
             surface.set_letter_spacing(panel.letter_spacing);
-            draw_sample(&mut surface, panel, module, settings, layout, preview_scale);
-            *cache = Some(PreviewFrame { surface, key });
+            let lines = draw_sample(
+                &mut surface,
+                panel,
+                module,
+                settings,
+                lyrics_mode,
+                preview_scale,
+            );
+            *cache = Some(PreviewFrame {
+                surface,
+                key,
+                lines,
+            });
         }
-        if let Some(frame) = cache {
-            frame.surface.blit(target, x, y);
-        }
+        Some(())
     }
 
-    /// 位置预览用：这块区域按当前设置能放下几行字幕。
+    /// 位置预览用：这块区域按当前设置实际画出几行字幕。
     ///
-    /// 行数按游戏内的排版口径算：可用高度 = 字幕带高 - 上下留白（`caption_edge`
-    /// 与 `top_inset`），行高 = 字号 × 行高比（`caption_line_ratio`，用真实字体
-    /// 量出来，与游戏内一致）。双语模式下的原文行也占一行，一并从可用高度里
-    /// 扣掉。
+    /// 读数直接取自预览画面这一帧的实际排版结果（消息块、折行、副行与歌词行都
+    /// 走与游戏相同的 `caption_layout` 口径），因此「可显示 N 行」必然等于预览
+    /// 画面实际画出的行数，也与同样框高下游戏会显示的行数同口径。
     ///
     /// 警情卡不是按行排版的（标题 + 结构化条目），返回 `None`，调用方按
     /// 「不适用」显示。
@@ -7137,79 +7337,20 @@ impl PreviewPainter {
         panel: &HudPanel,
         settings: &Settings,
     ) -> Option<i32> {
-        let line_ratio = self.line_ratio(module, settings)?;
-        let band = panel.bounds[3].max(1);
-        let font = panel.font_size.max(1);
-        match module {
-            Module::Dialogue | Module::Npc => {
-                let edge = caption_edge(font);
-                let inset = panel.top_inset.unwrap_or(edge).max(3);
-                let mut available = (band - edge - inset).max(1);
-                let (translation, original) = match module {
-                    Module::Npc => SAMPLE_NPC,
-                    _ => SAMPLE_DIALOGUE,
-                };
-                let display = settings.channel_display(match module {
-                    Module::Npc => Channel::Npc,
-                    _ => Channel::Radio,
-                });
-                let selection = caption_layout::select(display, original, translation);
-                if !selection.secondary.is_empty() {
-                    // 双语：原文行也占一行，行距与游戏内一致（路人 3px，其余 2px）。
-                    let original_size = (font * 4 / 5).max(9).min(font);
-                    let gap = if module == Module::Npc { 3 } else { 2 };
-                    let original_height = (original_size as f32 * line_ratio).ceil() as i32;
-                    available = (available - gap - original_height).max(1);
-                }
-                Some(caption_layout::lines_in_available(
-                    available, font, line_ratio,
-                ))
-            }
-            Module::Lyrics => {
-                // 歌词区：曲名与歌手各占一行，剩下的高度给歌词文字。
-                let edge = (font / 3).max(4);
-                let title = (font * 3 / 4).max(9);
-                let artist = (font * 3 / 5).max(8);
-                let available = (band - edge * 2 - title - artist).max(1);
-                Some(caption_layout::lines_in_available(
-                    available, font, line_ratio,
-                ))
-            }
-            Module::PoliceRadio => {
-                // 警频：每条播报按正文字号排版，行数与对白同一口径。
-                let edge = caption_edge(font);
-                let inset = panel.top_inset.unwrap_or(edge).max(3);
-                let available = (band - edge - inset).max(1);
-                Some(caption_layout::lines_in_available(
-                    available, font, line_ratio,
-                ))
-            }
-            Module::PoliceStatus => None,
+        if module == Module::PoliceStatus {
+            return None;
         }
-    }
-
-    /// 量出当前字体的行高比（`caption_line_ratio`：100px 单行行高 / 100）。
-    ///
-    /// 优先复用已经画好的那块预览画布（字体族已经设好），还没有就临时开一张。
-    fn line_ratio(&mut self, module: Module, settings: &Settings) -> Option<f32> {
-        let family = settings
-            .subtitle_styles
-            .blocks
-            .get(module)
-            .font_family()
-            .to_owned();
-        if let Some(index) = Module::ALL.iter().position(|&current| current == module) {
-            if let Some(frame) = self.panels[index].as_mut() {
-                frame.surface.set_font_family(&family);
-                return Some(caption_line_ratio(&mut frame.surface));
-            }
-        }
-        if self.probe.is_none() {
-            self.probe = Surface::new(256, 256).ok();
-        }
-        let probe = self.probe.as_mut()?;
-        probe.set_font_family(&family);
-        Some(caption_line_ratio(probe))
+        let (box_size, preview_scale, lyrics_mode) = panel.preview_geometry()?;
+        self.ensure_frame(
+            module,
+            box_size,
+            *panel,
+            settings,
+            preview_scale,
+            lyrics_mode,
+        )?;
+        let index = Module::ALL.iter().position(|&current| current == module)?;
+        self.panels[index].as_ref().and_then(|frame| frame.lines)
     }
 }
 
@@ -7263,31 +7404,199 @@ fn upstream_radio_look(settings: &Settings) -> upstream::UpstreamLook {
     }
 }
 
-/// 预览用的示例文本（译文, 原文）。绘制与「可显示 N 行」读数共用同一份，
+/// 预览用的示例文本（译文, 原文）：绘制与「可显示 N 行」读数共用同一份，
 /// 免得读数按的示例和画出来的不一样。
 ///
-/// 电台与播客是一段连贯的夜话：前面播客预告港口改建，接着电台说港口封路要绕
-/// 行，当前这句提醒滨海路车多。
+/// 电台与播客是一段连贯的夜话（路况播报 + 播客穿插），NPC 是一段问路对话，
+/// 都是一段连续、自洽的聊天；长句在默认宽度下会折成两行，框拉高时能一直填到
+/// 游戏上限（`MAX_HISTORY = 8` 条旧句 + 当前句，单块最多 2 行）。
+struct DialogueSample {
+    translation: &'static str,
+    original: &'static str,
+    /// true = 播客前缀「播客：」，false = 电台前缀「电台：」。
+    podcast: bool,
+}
+
 const SAMPLE_DIALOGUE: (&str, &str) = (
     "滨海路车多，出发前记得看看路况。",
     "Check traffic before taking the coast road.",
 );
-const SAMPLE_PODCAST: (&str, &str) = (
-    "这里是《城市夜谈》，今晚聊港口的改建。",
-    "This is City Talk, tonight on the port redevelopment.",
-);
-const SAMPLE_RADIO_OLD: (&str, &str) = (
-    "港口那边今晚封路，走滨海路要绕行。",
-    "The port road is closed tonight, detour via the coast road.",
-);
+
+/// 时间顺序从早到晚排列（末尾最新）；绘制时倒过来取最近的 8 条作历史句。
+const SAMPLE_DIALOGUE_HISTORY: &[DialogueSample] = &[
+    DialogueSample {
+        translation: "各位晚上好，欢迎收听今晚的《城市夜谈》，我是主持人小周，节目开始前先看看听众发来的路况留言。",
+        original: "Good evening, welcome to tonight's City Talk, I'm your host Xiao Zhou, and before we begin let's check the traffic messages from our listeners.",
+        podcast: true,
+    },
+    DialogueSample {
+        translation: "临时路况提醒：港口东侧路段从今晚十点开始封闭施工，预计持续到明天清晨六点，请过往车辆提前绕行。",
+        original: "Traffic advisory: the east port road closes at ten tonight for construction until six tomorrow morning, please detour in advance.",
+        podcast: false,
+    },
+    DialogueSample {
+        translation: "有听众说封路以后从市中心去码头要绕到北边立交桥，比平时多花二十来分钟，导航还没更新这条消息。",
+        original: "A listener says getting to the port from downtown now means looping by the north overpass, roughly twenty minutes slower, and the navigation apps have not updated yet.",
+        podcast: true,
+    },
+    DialogueSample {
+        translation: "施工方表示今晚会加派人员在主要路口疏导，沿线也摆好了临时指示牌，请大家按照现场指挥依次通过。",
+        original: "The contractor says extra staff will direct traffic at the main junctions tonight and temporary signs are in place, so please follow on-site directions.",
+        podcast: false,
+    },
+    DialogueSample {
+        translation: "我们刚刚联系上一位出租车司机，他说从老城区出来以后一路都在排队，尤其是靠近港区入口那一段车流几乎没动过，建议大家今晚尽量别往码头方向挤。",
+        original: "We just reached a taxi driver who says traffic has been backed up all the way from the old town, especially near the port entrance where it barely moves, so he advises avoiding the docks tonight.",
+        podcast: true,
+    },
+    DialogueSample {
+        translation: "收到现场反馈：滨海路东段由西向东方向车流明显增多，几个信号灯路口已经排起长队，准备去港口的司机请提前从北岸大道绕行。",
+        original: "Feedback from the scene: eastbound traffic on the coast road has grown noticeably and several signalized junctions are backed up, so drivers heading to the port should take the north shore road instead.",
+        podcast: false,
+    },
+    DialogueSample {
+        translation: "说到绕行路线，有住在海边的听众提醒，北岸大道晚上路灯比较暗，靠近堤岸那一段还有横风，骑车和开小车的朋友经过时一定要放慢速度、把车灯打开。",
+        original: "Speaking of detours, a listener living by the sea warns that the north shore road is dimly lit at night and crosswinds hit near the seawall, so cyclists and small cars should slow down and turn their lights on.",
+        podcast: true,
+    },
+    DialogueSample {
+        translation: "另外提醒各位：老码头出口附近今晚潮水上涨，最外侧车道已经临时封闭，现场摆了反光锥桶，经过的时候请减速慢行并注意避让施工人员。",
+        original: "Also a reminder: the tide has risen near the old dock exit tonight and the outermost lane is temporarily closed, with reflective cones in place, so slow down and watch for construction workers when passing.",
+        podcast: false,
+    },
+    DialogueSample {
+        translation: "节目组收到一段语音留言，一位在码头附近工作的听众说，他们今晚要赶在封路前把最后一批货装完，希望路过的车辆能多给大货车留一点转弯的空间。",
+        original: "We received a voice message from a listener working near the docks who says they must finish loading the last shipment before the closure, and hopes passing cars will give the trucks more room to turn.",
+        podcast: true,
+    },
+    DialogueSample {
+        translation: "刚刚接到更新：滨海路与灯塔街交叉口发生一起轻微剐蹭，车辆正在等待拖车，现场只剩一条车道可通行，请后方来车耐心排队不要占用应急通道。",
+        original: "An update just came in: a minor sideswipe at the coast road and Lighthouse Street junction has vehicles waiting for a tow truck and only one lane open, so please queue patiently and keep the emergency lane clear.",
+        podcast: false,
+    },
+    DialogueSample {
+        translation: "还有听众问夜里隧道安不安全，交警说灯光偏暗但通行正常，骑车经过记得开灯。",
+        original: "A listener asked about the tunnel at night; police say it is dim but open, so cyclists should use lights.",
+        podcast: false,
+    },
+    DialogueSample {
+        translation: "施工方补充说，如果今晚天气允许，他们会尽量提前一小时拆除围挡，请留意最新路况播报。",
+        original: "The contractor may remove the barriers an hour early if weather holds, so watch the latest traffic report.",
+        podcast: true,
+    },
+];
+
 const SAMPLE_NPC: (&str, &str) = (
     "便利店就在前面那个路口。",
     "The store is at the next corner.",
 );
-const SAMPLE_NPC_OLD: (&str, &str) = (
-    "前面那家便利店还开着吗？",
-    "Is that convenience store still open?",
-);
+
+/// 时间顺序从早到晚排列（末尾最新）；绘制时倒过来取最近的 8 条作历史句。
+const SAMPLE_NPC_HISTORY: &[(&str, &str)] = &[
+    (
+        "请问附近还有开着的便利店吗？我绕了两圈都没找到。",
+        "Excuse me, is there a convenience store still open nearby? I have been around twice and could not find one.",
+    ),
+    (
+        "前面那条街拐角原来有一家，不知道这么晚还营不营业。",
+        "There used to be one on the corner of the next street, I am not sure whether it is still open this late.",
+    ),
+    (
+        "我刚从那边过来，灯还亮着，门口停了一辆送货车。",
+        "I just came from there, the lights are still on and a delivery van is parked outside.",
+    ),
+    (
+        "那太好了，我手机快没电了，想进去买根充电线。",
+        "That is great, my phone is almost out of battery and I want to buy a charging cable there.",
+    ),
+    (
+        "你顺着这条路一直往前走，看到第二个红绿灯别过马路，右手边那栋旧楼底层就是那家便利店，招牌有点小，晚上很容易被路边的树挡住。",
+        "Keep walking straight down this road, at the second traffic light do not cross, and the convenience store is on the ground floor of the old building on your right; the sign is small and easily hidden by the trees at night.",
+    ),
+    (
+        "如果走到前面那个加油站还没看见，就说明你走过头了，往回退半条街，在修车铺旁边有个小铁门，从那个门进去就是便利店的后门。",
+        "If you reach the gas station ahead and still do not see it, you have gone too far; back up half a block, there is a small iron gate beside the repair shop and that gate leads to the store's back door.",
+    ),
+    (
+        "对了，那家店门口最近在修人行道，砖头堆得有点乱，你过去的时候注意脚下，别踩到那些松动的路沿石，晚上也没有路灯照着。",
+        "By the way, they are repairing the sidewalk in front of the store and the bricks are piled a bit messily, so watch your step and avoid the loose curb stones, there is no streetlight there at night.",
+    ),
+    (
+        "他们收银台旁边还有一台自助热水机，夜里跑车的司机都爱去那儿接热水，不过杯子要自己带，店里卖的那种纸杯经常一到半夜就断货。",
+        "There is a self-service hot water machine next to the counter and night drivers love to stop there for hot water, but bring your own cup because the paper cups they sell often run out around midnight.",
+    ),
+    (
+        "我上次去买东西的时候，店员说他们一般凌晨两点才关门，要是你去得晚，可以先看看卷帘门是不是拉下来了一半，别以为已经打烊了。",
+        "When I shopped there last time the clerk said they usually close around two in the morning, so if you go late, check whether the shutter is only half pulled down and do not assume they are closed.",
+    ),
+    (
+        "停车的话别停在门口那条窄巷子里，里面经常有货车倒车进出，最好停到斜对面药店旁边的空地，走两步路就到了，也不会挡到别人。",
+        "If you are parking, do not stop in the narrow alley by the entrance because trucks often back in and out; park on the open lot beside the pharmacy across the street, it is just a short walk and will not block anyone.",
+    ),
+    (
+        "要是店里没有你要的充电线，就问一下老板，他柜台下面还放着一箱没拆封的配件。",
+        "If they do not have the cable you need, ask the owner, he keeps an unopened box of accessories under the counter.",
+    ),
+    (
+        "我得赶紧过去了，谢谢你指路，这么晚还能碰到人问清楚，真是帮了大忙。",
+        "I should get going, thanks for the directions; it is lucky to find someone to ask this late, you really helped.",
+    ),
+];
+
+/// 警频示例（译文, 原文, 说话人）：**最新的在前**，与游戏里
+/// `police_broadcasts` 的顺序一致，绘制时按设置截取最近的若干条，最新一条贴底。
+const SAMPLE_POLICE_BROADCASTS: &[(&str, &str, &str)] = &[
+    (
+        "各单位注意，最后位置在旧码头。",
+        "All units, last seen at the old pier.",
+        "dispatch",
+    ),
+    (
+        "地面单位已到达旧码头入口，正在封锁两侧通道。",
+        "Ground unit has reached the old pier entrance and is closing both access lanes.",
+        "officer",
+    ),
+    (
+        "收到，注意港口今晚有施工车辆进出，不要让无关车辆进入现场。",
+        "Copy that, note there is construction traffic at the port tonight, keep unrelated vehicles out of the scene.",
+        "dispatch",
+    ),
+    (
+        "空中单位已抵达搜索区，码头东侧堆场发现一名可疑人员。",
+        "Air unit is over the search area and spots a suspect in the yard east of the pier.",
+        "heli",
+    ),
+    (
+        "地面小队正从东侧包抄，请空中单位保持照明。",
+        "Ground team is moving around from the east, air unit please keep the area lit.",
+        "officer",
+    ),
+    (
+        "通报：嫌犯可能换乘一辆深色厢式货车，车牌被遮挡。",
+        "Advisory: the suspect may have switched to a dark box truck with an obscured plate.",
+        "dispatch",
+    ),
+    (
+        "在旧码头出口发现一辆熄火货车，驾驶室没有人。",
+        "A stalled truck was found at the old pier exit with nobody in the cab.",
+        "officer",
+    ),
+    (
+        "空中单位看到有人沿防波堤向灯塔方向步行，请附近单位前往拦截。",
+        "Air unit sees someone walking along the breakwater toward the lighthouse, nearby units please intercept.",
+        "heli",
+    ),
+    (
+        "所有单位注意，嫌犯已进入灯塔下方仓库，请求增援。",
+        "All units, the suspect has entered the warehouse below the lighthouse, requesting backup.",
+        "dispatch",
+    ),
+    (
+        "增援已到，正准备进入仓库，请保持频道畅通。",
+        "Backup has arrived and is about to enter the warehouse, please keep the channel clear.",
+        "officer",
+    ),
+];
 
 fn sample_caption(text: &str, original: &str, speaker: &str) -> Caption {
     Caption {
@@ -7312,25 +7621,40 @@ fn sample_podcast_caption(text: &str, original: &str) -> Caption {
     }
 }
 
-/// 位置预览里电台/路人/播客正文的衰减系数（百分比）。
-///
-/// 只影响预览：正文按设置里的不透明度再乘这一档（默认 100% → 70%），频道前缀
-/// 保持设置里的不透明度，于是前缀更突出、正文退到后面。游戏内渲染走的是另一条
-/// 路径，这里不改 `Settings` 默认值，也不改游戏内的绘制。
-const PREVIEW_BODY_DIM_PERCENT: u8 = 70;
-
-/// 按设置值再淡一档正文不透明度（仅预览用）。
-fn dim_preview_body(panel: &mut HudPanel) {
-    panel.paint.body.opacity =
-        (u16::from(panel.paint.body.opacity) * u16::from(PREVIEW_BODY_DIM_PERCENT) / 100) as u8;
+/// 电台/播客历史句：取最近 `MAX_HISTORY` 条（与游戏 `StableCaption` 的保留上限
+/// 一致），由近到远排列，供 `draw_preview_dialogue_stack` 先量最近的一块。
+fn sample_dialogue_history() -> Vec<Caption> {
+    SAMPLE_DIALOGUE_HISTORY
+        .iter()
+        .rev()
+        .take(crate::caption_timing::MAX_HISTORY)
+        .map(|line| {
+            if line.podcast {
+                sample_podcast_caption(line.translation, line.original)
+            } else {
+                sample_caption(line.translation, line.original, "")
+            }
+        })
+        .collect()
 }
 
-/// 位置预览：把示例句排成一摞聊天式字幕（当前句 + 历史句）。
+/// NPC 历史句：同样取最近 `MAX_HISTORY` 条，由近到远排列。
+fn sample_npc_history() -> Vec<Caption> {
+    SAMPLE_NPC_HISTORY
+        .iter()
+        .rev()
+        .take(crate::caption_timing::MAX_HISTORY)
+        .map(|&(translation, original)| sample_caption(translation, original, ""))
+        .collect()
+}
+
+/// 位置预览：把示例句排成一摞聊天式字幕（当前句 + 历史句），并返回实际画出的
+/// 文字行数（主文本折行 + 可见的原文副行），供「可显示 N 行」读数直接使用。
 ///
 /// 完全走游戏里那一套：`DialogueRows::measure` 量体、`clamp_to_lines` 截断、
 /// `dialogue_blocks_that_fit` 决定放得下几条、`draw_dialogue_stack` 绘制——当前句
 /// 保持满亮，历史句用 `caption_layout::history_alpha()`（75%）的亮度，与游戏内
-/// 「保留历史」模式一致。`history` 由近到远排列；放不下的最旧几条不画。
+/// 聊天式历史一致。`history` 由近到远排列；放不下的最旧几条不画。
 fn draw_preview_dialogue_stack(
     surface: &mut Surface,
     panel: HudPanel,
@@ -7338,9 +7662,9 @@ fn draw_preview_dialogue_stack(
     display: Display,
     history: &[Caption],
     current: &Caption,
-) {
-    let edge = caption_edge(panel.font_size);
-    let available = (panel.bounds[3] - edge - panel.top_inset.unwrap_or(edge).max(3)).max(1);
+) -> i32 {
+    let edge = panel_edge(&panel);
+    let available = (panel.bounds[3] - edge - panel_top_inset(&panel)).max(1);
     let current_rows = DialogueRows::measure(surface, current, display, kind, panel);
     let history_rows: Vec<DialogueRows> = history
         .iter()
@@ -7353,7 +7677,21 @@ fn draw_preview_dialogue_stack(
         edge,
         available,
     );
-    let history_shown = shown.saturating_sub(1).min(history_rows.len());
+    // 读数用同一套 `caption_layout` 块选择与行数统计，避免读数与画面两套口径。
+    let mut metrics: Vec<(i32, i32)> = Vec::with_capacity(history_rows.len() + 1);
+    if current_rows.height() > 0 {
+        metrics.push((current_rows.height(), current_rows.visible_lines()));
+    }
+    metrics.extend(
+        history_rows
+            .iter()
+            .filter(|rows| rows.height() > 0)
+            .map(|rows| (rows.height(), rows.visible_lines())),
+    );
+    let drawn_lines = caption_layout::stacked_lines_that_fit(&metrics, edge, available);
+    let current_visible = usize::from(current_rows.height() > 0);
+    let visible_history = history_rows.iter().filter(|rows| rows.height() > 0).count();
+    let history_shown = shown.saturating_sub(current_visible).min(visible_history);
     let mut blocks: Vec<(DialogueRows, bool)> = Vec::new();
     // 由近到远取放得下的历史句，倒过来排成「上面最旧、下面最新」，当前句垫底。
     for rows in history_rows.into_iter().take(history_shown).rev() {
@@ -7361,6 +7699,7 @@ fn draw_preview_dialogue_stack(
     }
     blocks.push((current_rows, false));
     draw_dialogue_stack(surface, panel, &blocks);
+    drawn_lines
 }
 
 fn paint_upstream_preview(
@@ -7391,81 +7730,66 @@ fn paint_upstream_preview(
 
 fn draw_sample(
     surface: &mut Surface,
-    mut panel: HudPanel,
+    panel: HudPanel,
     module: Module,
     settings: &Settings,
-    layout: Option<&HudLayout>,
+    lyrics_mode: crate::settings::LyricsMode,
     preview_scale: f32,
-) {
+) -> Option<i32> {
     let upstream_style = settings.subtitle_styles.police_card_style == PoliceCardStyle::Upstream;
     // 预览框画布宽换算回 1920×1080 设计宽度，上游引擎按框宽重排/折行。
     let design_width = preview_design_width(surface.size()[0], preview_scale);
-    // 电台/路人/播客的正文在预览里淡一档，频道前缀（颜色、字号都来自设置）因此
-    // 更突出。只改预览的这一份面板，游戏内渲染不受影响。
-    if matches!(module, Module::Dialogue | Module::Npc) {
-        dim_preview_body(&mut panel);
-    }
     match module {
         Module::Dialogue => {
             // 电台与播客共用这一块区域：当前句（电台）亮着，前面几条历史句按
-            // 游戏内聊天式历史的亮度（`history_alpha()`）显示，其中一条是播客，
-            // 这样「电台：」「播客：」两个前缀都能看到。前缀的文字、颜色、
-            // 不透明度、字号都取设置里的值。
-            let history = [
-                sample_podcast_caption(SAMPLE_PODCAST.0, SAMPLE_PODCAST.1),
-                sample_caption(SAMPLE_RADIO_OLD.0, SAMPLE_RADIO_OLD.1, ""),
-            ];
+            // 游戏内聊天式历史的亮度（`history_alpha()`）显示，其中穿插播客，
+            // 这样「电台：」「播客：」两个前缀都能看到。样式（字号、颜色、
+            // 不透明度、前缀色）完全取设置里的值。
+            let history = sample_dialogue_history();
             let current = sample_caption(SAMPLE_DIALOGUE.0, SAMPLE_DIALOGUE.1, "");
-            draw_preview_dialogue_stack(
+            Some(draw_preview_dialogue_stack(
                 surface,
                 panel,
                 module,
                 settings.channel_display(Channel::Radio),
                 &history,
                 &current,
-            );
+            ))
         }
         Module::Npc => {
-            let history = [sample_caption(SAMPLE_NPC_OLD.0, SAMPLE_NPC_OLD.1, "")];
+            let history = sample_npc_history();
             let current = sample_caption(SAMPLE_NPC.0, SAMPLE_NPC.1, "");
-            draw_preview_dialogue_stack(
+            Some(draw_preview_dialogue_stack(
                 surface,
                 panel,
                 module,
                 settings.channel_display(Channel::Npc),
                 &history,
                 &current,
-            );
+            ))
         }
         Module::PoliceRadio => {
-            let first = sample_caption(
-                "各单位注意，最后位置在旧码头。",
-                "All units, last seen at the old pier.",
-                "dispatch",
-            );
             let display = settings.channel_display(Channel::Police);
             if upstream_style {
                 // 上游样式固定展示上游栈的并发效果（最多三行），不受
                 // 「单条 / 多条最多保留」这两个原版设置影响。
                 let mut items: Vec<upstream::CaptionItem> = Vec::new();
-                let second =
-                    sample_caption("地面单位正在接近。", "Ground unit approaching.", "officer");
-                let third = sample_caption(
-                    "空中单位已抵达搜索区。",
-                    "Air unit over the search area.",
-                    "heli",
-                );
-                for caption in [&third, &second, &first]
-                    .into_iter()
+                for &(text, original, speaker) in SAMPLE_POLICE_BROADCASTS
+                    .iter()
                     .take(settings.subtitle_styles.upstream_feed_limit())
                 {
-                    if let Some(item) = upstream::item_from_caption(caption, display, 0.0) {
+                    let caption = sample_caption(text, original, speaker);
+                    if let Some(item) = upstream::item_from_caption(&caption, display, 0.0) {
                         items.push(item);
                     }
                 }
+                let lines: i32 = items
+                    .iter()
+                    .map(|item| 1 + i32::from(item.show_english && !item.source_text.is_empty()))
+                    .sum();
                 let look = upstream_radio_look(settings);
                 if look.hidden() {
-                    return;
+                    return Some(0);
                 }
                 let spacing = settings.subtitle_styles.blocks.police_radio.letter_spacing;
                 surface.set_font_family(settings.subtitle_styles.blocks.police_radio.font_family());
@@ -7492,40 +7816,44 @@ fn draw_sample(
                     true,
                     spacing,
                 );
-                return;
+                return Some(lines);
             }
             if settings.subtitle_styles.police_feed == PoliceFeedMode::Recent {
-                let second =
-                    sample_caption("地面单位正在接近。", "Ground unit approaching.", "officer");
-                let third = sample_caption(
-                    "空中单位已抵达搜索区。",
-                    "Air unit over the search area.",
-                    "heli",
-                );
-                let broadcasts = [third, second, first];
-                // 最新一条是「正在播」的：年龄 0 满亮；更早的两条给足年龄，让
-                // 游戏里的 `row_fade` 把它们压到自己的下限，当前条因此更突出。
-                let ages = [240u32, 120, 0];
-                let _ = draw_broadcasts(
+                // 与游戏一致：按「多条最多保留」截取最近的若干条，最新一条贴底。
+                // 最新一条年龄 0 满亮；更早的给足年龄，让游戏里的 `row_fade`
+                // 把它们压到自己的下限，当前条因此更突出。
+                let count = usize::from(settings.subtitle_styles.recent_police_lines())
+                    .clamp(1, SAMPLE_POLICE_BROADCASTS.len());
+                let broadcasts: Vec<Caption> = SAMPLE_POLICE_BROADCASTS[..count]
+                    .iter()
+                    .map(|&(text, original, speaker)| sample_caption(text, original, speaker))
+                    .collect();
+                let (_, _, _, lines) = draw_broadcasts(
                     surface,
                     panel,
                     broadcasts
                         .iter()
-                        .zip(ages)
-                        .map(|(caption, age)| (caption, 0, age)),
+                        .enumerate()
+                        .map(|(index, caption)| (caption, 0, if index == 0 { 0 } else { 240 })),
                     display,
                     None,
                     RadioFrame::full(),
                 );
+                Some(lines)
             } else {
-                draw_caption(surface, panel, &first, display, module);
+                let &(text, original, speaker) = &SAMPLE_POLICE_BROADCASTS[0];
+                let newest = sample_caption(text, original, speaker);
+                let row = BroadcastRow::measure(surface, &newest, display, panel);
+                let lines = row.lines;
+                draw_caption(surface, panel, &newest, display, module);
+                Some(lines)
             }
         }
         Module::PoliceStatus => {
             if upstream_style {
                 let look = upstream_status_look(settings);
                 if look.hidden() {
-                    return;
+                    return None;
                 }
                 let spacing = settings.subtitle_styles.blocks.police_status.letter_spacing;
                 surface
@@ -7567,7 +7895,7 @@ fn draw_sample(
                     false,
                     spacing,
                 );
-                return;
+                return None;
             }
             draw_card(
                 surface,
@@ -7582,6 +7910,7 @@ fn draw_sample(
                 &mut Vec::new(),
                 &mut Vec::new(),
             );
+            None
         }
         Module::Lyrics => {
             let cues = [
@@ -7595,7 +7924,7 @@ fn draw_sample(
                 artist: "示例歌手".into(),
                 cues: cues.to_vec().into(),
             });
-            let mode = settings.subtitle_styles.lyrics_mode(layout);
+            let mode = lyrics_mode;
             let now = Instant::now();
             let mut view = lyrics_view::View::default();
             view.update(
@@ -7620,6 +7949,37 @@ fn draw_sample(
                 now,
                 true,
             );
+            Some(view.drawn_lines())
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_sample_tests {
+    use super::*;
+
+    /// 预览样本数量足够填满高框，同时历史句不超过游戏 `MAX_HISTORY` 上限。
+    #[test]
+    fn 预览样本数量足够且不超过游戏历史上限() {
+        assert!(SAMPLE_DIALOGUE_HISTORY.len() >= 12);
+        assert!(SAMPLE_NPC_HISTORY.len() >= 12);
+        assert!(
+            SAMPLE_POLICE_BROADCASTS.len() >= usize::from(crate::settings::MAX_POLICE_RECENT_LINES)
+        );
+        assert_eq!(
+            sample_dialogue_history().len(),
+            crate::caption_timing::MAX_HISTORY
+        );
+        assert_eq!(
+            sample_npc_history().len(),
+            crate::caption_timing::MAX_HISTORY
+        );
+        // 当前句 1 行 + 历史句按 2 行估：可用 382 时由框高选出 4 条历史 + 当前 = 9 行，
+        // 不会在样本耗尽前提前停住。
+        let blocks: Vec<(i32, i32)> = std::iter::once((38, 1))
+            .chain(sample_dialogue_history().iter().map(|_| (76, 2)))
+            .collect();
+        assert_eq!(caption_layout::stacked_lines_that_fit(&blocks, 9, 382), 9);
+        assert!(blocks.len() > 5);
     }
 }

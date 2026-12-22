@@ -79,6 +79,17 @@ pub struct HudPanel {
     pub music_note: char,
     pub paint: BlockPaint,
     pub top_inset: Option<i32>,
+    /// 位置预览的等比缩放千分比（游戏内恒为 1000）。预览把面板缩进缩略图时，
+    /// 排版里的绝对下限/阈值按这个比例换算，缩略图和游戏同一框高才会得出同样的行数。
+    pub preview_scale_permille: i32,
+    /// 缩放前的游戏内字号与字幕带高度（游戏内与当前值相同），供 `caption_layout`
+    /// 的绝对阈值判定使用。
+    pub design_font_size: i32,
+    pub design_band_height: i32,
+    /// 位置预览的画布尺寸、画布缩放比例（f32 bits）与歌词呈现模式；游戏内为 None。
+    preview_box_size: [i32; 2],
+    preview_scale_bits: u32,
+    preview_lyrics_mode: Option<LyricsMode>,
     max_height: i32,
 }
 
@@ -457,6 +468,12 @@ impl HudPanel {
             music_note: block.music_note(),
             paint: block.paint,
             top_inset,
+            preview_scale_permille: 1000,
+            design_font_size: font_size,
+            design_band_height: panel_height,
+            preview_box_size: [0, 0],
+            preview_scale_bits: 0,
+            preview_lyrics_mode: None,
             max_height: max_height.max(panel_height),
         }
     }
@@ -475,6 +492,30 @@ impl HudPanel {
     pub(crate) fn set_preview_height(&mut self, height: i32) {
         self.bounds[3] = height;
         self.max_height = height;
+    }
+
+    /// 位置预览调用：记下这块框在画布上的尺寸、画布缩放比例与歌词模式，
+    /// 供「可显示 N 行」读数按与绘制完全相同的画面帧计算行数。
+    pub fn set_preview_geometry(
+        &mut self,
+        box_size: [i32; 2],
+        preview_scale: f32,
+        lyrics_mode: LyricsMode,
+    ) {
+        self.preview_box_size = [box_size[0].max(1), box_size[1].max(1)];
+        self.preview_scale_bits = preview_scale.max(0.0).to_bits();
+        self.preview_lyrics_mode = Some(lyrics_mode);
+    }
+
+    #[cfg(any(windows, test))]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn preview_geometry(&self) -> Option<([i32; 2], f32, LyricsMode)> {
+        let lyrics_mode = self.preview_lyrics_mode?;
+        Some((
+            self.preview_box_size,
+            f32::from_bits(self.preview_scale_bits),
+            lyrics_mode,
+        ))
     }
 }
 

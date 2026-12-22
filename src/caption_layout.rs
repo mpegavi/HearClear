@@ -178,6 +178,30 @@ pub fn stacked_blocks_that_fit(heights: &[i32], gap: i32, available_height: i32)
 /// 历史旧句的整体不透明度（约 70–80%）：当前句保持原亮度，旧句略暗区分新旧。
 pub const HISTORY_OPACITY_PERCENT: u8 = 75;
 
+/// 聊天式历史字幕的可见行数：与 `stacked_blocks_that_fit` 用同一套块选择规则，
+/// 返回被选中的块实际折行后的总行数。
+///
+/// `blocks` 按「当前句、最近旧句、更早旧句…」排列，每项是（块高, 该块实际行数）。
+/// 位置预览的「可显示 N 行」读数直接采用画面实际排出来的块与行数，不再单独按
+/// 行高做容量估算，避免出现读数是容量、画面是块高的两套口径。
+pub fn stacked_lines_that_fit(blocks: &[(i32, i32)], gap: i32, available_height: i32) -> i32 {
+    let gap = gap.max(0);
+    let mut used = 0i32;
+    let mut lines = 0i32;
+    let mut count = 0usize;
+    for &(height, block_lines) in blocks {
+        let height = height.max(0);
+        let cost = if count == 0 { height } else { gap + height };
+        if count > 0 && used.saturating_add(cost) > available_height {
+            break;
+        }
+        used = used.saturating_add(cost);
+        lines = lines.saturating_add(block_lines.max(0));
+        count += 1;
+    }
+    lines
+}
+
 /// 字幕栈的可见块数：`current` 是当前句量出的高度（没有当前句或量不出时为 `None`），
 /// `history` 是历史旧句高度（最近的在前）。
 ///
@@ -637,6 +661,75 @@ mod tests {
         assert_eq!(dialogue_blocks_that_fit(None, &[], 9, 117), 0);
         // 高度 0 的历史块不占位置。
         assert_eq!(dialogue_blocks_that_fit(Some(38), &[0, 38], 9, 117), 2);
+    }
+
+    /// 聊天式历史字幕的可见行数：按块选择结果统计实际折行后的总行数。
+    #[test]
+    fn 历史字幕按实际块行数统计总数() {
+        // 单行块高 38、间距 9、可用高度 117：选当前句 + 最近旧句共 2 块，总行数 2。
+        assert_eq!(
+            stacked_lines_that_fit(&[(38, 1), (38, 1), (38, 1)], 9, 117),
+            2
+        );
+        // 当前句折成 2 行（76 高）+ 一条单行旧句（38 高）：76 + 9 + 38 = 123 > 117 → 只算当前句 2 行。
+        assert_eq!(stacked_lines_that_fit(&[(76, 2), (38, 1)], 9, 117), 2);
+        // 可用 123 时两块都放下：2 + 1 = 3 行。
+        assert_eq!(stacked_lines_that_fit(&[(76, 2), (38, 1)], 9, 123), 3);
+        // 与 dialogue_blocks_that_fit 的块选择完全一致：选中的块数相同，
+        // 行数就是这些块的行数之和。
+        let blocks = [(76, 2), (38, 1), (76, 2), (38, 1)];
+        let gap = 9;
+        let available = 250;
+        let heights: Vec<i32> = blocks.iter().map(|&(height, _)| height).collect();
+        let count = dialogue_blocks_that_fit(None, &heights, gap, available);
+        let expected: i32 = blocks.iter().take(count).map(|&(_, lines)| lines).sum();
+        assert_eq!(stacked_lines_that_fit(&blocks, gap, available), expected);
+        // 当前句单独就超过可用高度也保留，行数照算；后面的旧句不再计入。
+        assert_eq!(stacked_lines_that_fit(&[(200, 2), (38, 1)], 9, 117), 2);
+        // 没有块时返回 0。
+        assert_eq!(stacked_lines_that_fit(&[], 9, 117), 0);
+    }
+
+    /// 位置预览的矮框 1 行 / 高框多行：读数与预览都按块高 + 间距选出同样的块，
+    /// 再统计这些块实际折行后的总行数。
+    #[test]
+    fn 矮框一行高框多行时读数与块行数一致() {
+        // 预览缩略图尺度下的示例：单行块高 10、两行块高 20、间距 2。
+        let gap = 2;
+        // 矮框可用 12：当前句单行块（10）放得下，下一条历史（2+20）放不下 → 1 行。
+        assert_eq!(
+            stacked_lines_that_fit(&[(10, 1), (20, 2), (20, 2)], gap, 12),
+            1
+        );
+        // 高框可用 76：当前句 10 + 3 条历史各 2 行（10+22+22+22 = 76）→ 7 行。
+        assert_eq!(
+            stacked_lines_that_fit(&[(10, 1), (20, 2), (20, 2), (20, 2)], gap, 76),
+            7
+        );
+        // 再拉高到可用 98 时第 5 块（2+20）仍放不下（76+22 = 98 刚好放下 → 9 行）。
+        assert_eq!(
+            stacked_lines_that_fit(&[(10, 1), (20, 2), (20, 2), (20, 2), (20, 2)], gap, 98),
+            9
+        );
+    }
+
+    /// 样本块数量足够填满常见的大框：9 块（游戏上限 8 条历史 + 当前句）、
+    /// 每块折成 2 行时，高框里画面行数由可用高度决定，不会被块数量提前卡住。
+    #[test]
+    fn 样本块足够填满常见高框() {
+        let row = 38;
+        let gap = 9;
+        let blocks: Vec<(i32, i32)> = (0..9).map(|_| (row * 2, 2)).collect();
+        // 400 高（去留白后可用 382）：4 块 2 行 = 8 行，4*76 + 3*9 = 331 ≤ 382；
+        // 第 5 块再加 76 + 9 = 416 > 382 → 8 行，由框高决定而非样本数量。
+        let lines = stacked_lines_that_fit(&blocks, gap, 382);
+        assert_eq!(lines, 8);
+        assert!(
+            lines < 9 * 2,
+            "must stop because of height, not sample count"
+        );
+        // 高框可用 756：9 块全部放下 = 18 行（9*76 + 8*9 = 756）。
+        assert_eq!(stacked_lines_that_fit(&blocks, gap, 756), 18);
     }
 
     /// 历史旧句用更低的不透明度区分新旧（当前句保持 255）。
