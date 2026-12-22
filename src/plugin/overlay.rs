@@ -7040,6 +7040,8 @@ fn draw_card_dim(
 #[derive(Default)]
 pub struct PreviewPainter {
     panels: [Option<PreviewFrame>; Module::ALL.len()],
+    /// 量行高用的临时画布：位置预览的「可显示 N 行」读数要用真实字体度量。
+    probe: Option<Surface>,
 }
 
 struct PreviewFrame {
@@ -7095,6 +7097,12 @@ impl PreviewPainter {
             let Ok(mut surface) = Surface::new(width, height) else {
                 return;
             };
+            // 缩放口径：经典字幕的字号已经是「视口像素」（`HudPanel::place` 按视口
+            // 缩放过了），所以按「框画布高 / 框视口高」缩一次就是「视口像素 →
+            // 预览像素」；上游内容排版在 1920×1080 设计像素里，比例是
+            // `preview_scale`（「设计像素 → 预览像素」，与真实 HUD 同一口径）。
+            // 两者换算到同一处：设计像素 × preview_scale，于是同一页里各模块的
+            // 「字相对框有多大」一致。
             let ratio = f64::from(height) / f64::from(panel.bounds[3]);
             let scale = |size| (f64::from(size) * ratio).round() as i32;
             panel.font_size = scale(panel.font_size).max(1);
@@ -7112,6 +7120,96 @@ impl PreviewPainter {
         if let Some(frame) = cache {
             frame.surface.blit(target, x, y);
         }
+    }
+
+    /// 位置预览用：这块区域按当前设置能放下几行字幕。
+    ///
+    /// 行数按游戏内的排版口径算：可用高度 = 字幕带高 - 上下留白（`caption_edge`
+    /// 与 `top_inset`），行高 = 字号 × 行高比（`caption_line_ratio`，用真实字体
+    /// 量出来，与游戏内一致）。双语模式下的原文行也占一行，一并从可用高度里
+    /// 扣掉。
+    ///
+    /// 警情卡不是按行排版的（标题 + 结构化条目），返回 `None`，调用方按
+    /// 「不适用」显示。
+    pub fn caption_lines(
+        &mut self,
+        module: Module,
+        panel: &HudPanel,
+        settings: &Settings,
+    ) -> Option<i32> {
+        let line_ratio = self.line_ratio(module, settings)?;
+        let band = panel.bounds[3].max(1);
+        let font = panel.font_size.max(1);
+        match module {
+            Module::Dialogue | Module::Npc => {
+                let edge = caption_edge(font);
+                let inset = panel.top_inset.unwrap_or(edge).max(3);
+                let mut available = (band - edge - inset).max(1);
+                let (translation, original) = match module {
+                    Module::Npc => SAMPLE_NPC,
+                    _ => SAMPLE_DIALOGUE,
+                };
+                let display = settings.channel_display(match module {
+                    Module::Npc => Channel::Npc,
+                    _ => Channel::Radio,
+                });
+                let selection = caption_layout::select(display, original, translation);
+                if !selection.secondary.is_empty() {
+                    // 双语：原文行也占一行，行距与游戏内一致（路人 3px，其余 2px）。
+                    let original_size = (font * 4 / 5).max(9).min(font);
+                    let gap = if module == Module::Npc { 3 } else { 2 };
+                    let original_height = (original_size as f32 * line_ratio).ceil() as i32;
+                    available = (available - gap - original_height).max(1);
+                }
+                Some(caption_layout::lines_in_available(
+                    available, font, line_ratio,
+                ))
+            }
+            Module::Lyrics => {
+                // 歌词区：曲名与歌手各占一行，剩下的高度给歌词文字。
+                let edge = (font / 3).max(4);
+                let title = (font * 3 / 4).max(9);
+                let artist = (font * 3 / 5).max(8);
+                let available = (band - edge * 2 - title - artist).max(1);
+                Some(caption_layout::lines_in_available(
+                    available, font, line_ratio,
+                ))
+            }
+            Module::PoliceRadio => {
+                // 警频：每条播报按正文字号排版，行数与对白同一口径。
+                let edge = caption_edge(font);
+                let inset = panel.top_inset.unwrap_or(edge).max(3);
+                let available = (band - edge - inset).max(1);
+                Some(caption_layout::lines_in_available(
+                    available, font, line_ratio,
+                ))
+            }
+            Module::PoliceStatus => None,
+        }
+    }
+
+    /// 量出当前字体的行高比（`caption_line_ratio`：100px 单行行高 / 100）。
+    ///
+    /// 优先复用已经画好的那块预览画布（字体族已经设好），还没有就临时开一张。
+    fn line_ratio(&mut self, module: Module, settings: &Settings) -> Option<f32> {
+        let family = settings
+            .subtitle_styles
+            .blocks
+            .get(module)
+            .font_family()
+            .to_owned();
+        if let Some(index) = Module::ALL.iter().position(|&current| current == module) {
+            if let Some(frame) = self.panels[index].as_mut() {
+                frame.surface.set_font_family(&family);
+                return Some(caption_line_ratio(&mut frame.surface));
+            }
+        }
+        if self.probe.is_none() {
+            self.probe = Surface::new(256, 256).ok();
+        }
+        let probe = self.probe.as_mut()?;
+        probe.set_font_family(&family);
+        Some(caption_line_ratio(probe))
     }
 }
 
@@ -7165,6 +7263,32 @@ fn upstream_radio_look(settings: &Settings) -> upstream::UpstreamLook {
     }
 }
 
+/// 预览用的示例文本（译文, 原文）。绘制与「可显示 N 行」读数共用同一份，
+/// 免得读数按的示例和画出来的不一样。
+///
+/// 电台与播客是一段连贯的夜话：前面播客预告港口改建，接着电台说港口封路要绕
+/// 行，当前这句提醒滨海路车多。
+const SAMPLE_DIALOGUE: (&str, &str) = (
+    "滨海路车多，出发前记得看看路况。",
+    "Check traffic before taking the coast road.",
+);
+const SAMPLE_PODCAST: (&str, &str) = (
+    "这里是《城市夜谈》，今晚聊港口的改建。",
+    "This is City Talk, tonight on the port redevelopment.",
+);
+const SAMPLE_RADIO_OLD: (&str, &str) = (
+    "港口那边今晚封路，走滨海路要绕行。",
+    "The port road is closed tonight, detour via the coast road.",
+);
+const SAMPLE_NPC: (&str, &str) = (
+    "便利店就在前面那个路口。",
+    "The store is at the next corner.",
+);
+const SAMPLE_NPC_OLD: (&str, &str) = (
+    "前面那家便利店还开着吗？",
+    "Is that convenience store still open?",
+);
+
 fn sample_caption(text: &str, original: &str, speaker: &str) -> Caption {
     Caption {
         audio_id: String::new(),
@@ -7180,9 +7304,69 @@ fn sample_caption(text: &str, original: &str, speaker: &str) -> Caption {
     }
 }
 
+/// 播客示例：电台与播客共用「电台与播客」这一块区域，靠 `podcast` 标记区分前缀。
+fn sample_podcast_caption(text: &str, original: &str) -> Caption {
+    Caption {
+        podcast: true,
+        ..sample_caption(text, original, "")
+    }
+}
+
+/// 位置预览里电台/路人/播客正文的衰减系数（百分比）。
+///
+/// 只影响预览：正文按设置里的不透明度再乘这一档（默认 100% → 70%），频道前缀
+/// 保持设置里的不透明度，于是前缀更突出、正文退到后面。游戏内渲染走的是另一条
+/// 路径，这里不改 `Settings` 默认值，也不改游戏内的绘制。
+const PREVIEW_BODY_DIM_PERCENT: u8 = 70;
+
+/// 按设置值再淡一档正文不透明度（仅预览用）。
+fn dim_preview_body(panel: &mut HudPanel) {
+    panel.paint.body.opacity =
+        (u16::from(panel.paint.body.opacity) * u16::from(PREVIEW_BODY_DIM_PERCENT) / 100) as u8;
+}
+
+/// 位置预览：把示例句排成一摞聊天式字幕（当前句 + 历史句）。
+///
+/// 完全走游戏里那一套：`DialogueRows::measure` 量体、`clamp_to_lines` 截断、
+/// `dialogue_blocks_that_fit` 决定放得下几条、`draw_dialogue_stack` 绘制——当前句
+/// 保持满亮，历史句用 `caption_layout::history_alpha()`（75%）的亮度，与游戏内
+/// 「保留历史」模式一致。`history` 由近到远排列；放不下的最旧几条不画。
+fn draw_preview_dialogue_stack(
+    surface: &mut Surface,
+    panel: HudPanel,
+    kind: Module,
+    display: Display,
+    history: &[Caption],
+    current: &Caption,
+) {
+    let edge = caption_edge(panel.font_size);
+    let available = (panel.bounds[3] - edge - panel.top_inset.unwrap_or(edge).max(3)).max(1);
+    let current_rows = DialogueRows::measure(surface, current, display, kind, panel);
+    let history_rows: Vec<DialogueRows> = history
+        .iter()
+        .map(|caption| DialogueRows::measure(surface, caption, display, kind, panel))
+        .collect();
+    let heights: Vec<i32> = history_rows.iter().map(|rows| rows.height()).collect();
+    let shown = caption_layout::dialogue_blocks_that_fit(
+        Some(current_rows.height()),
+        &heights,
+        edge,
+        available,
+    );
+    let history_shown = shown.saturating_sub(1).min(history_rows.len());
+    let mut blocks: Vec<(DialogueRows, bool)> = Vec::new();
+    // 由近到远取放得下的历史句，倒过来排成「上面最旧、下面最新」，当前句垫底。
+    for rows in history_rows.into_iter().take(history_shown).rev() {
+        blocks.push((rows, true));
+    }
+    blocks.push((current_rows, false));
+    draw_dialogue_stack(surface, panel, &blocks);
+}
+
 fn paint_upstream_preview(
     surface: &mut Surface,
     elements: &[Element],
+    bounds: Rect,
     preview_scale: f32,
     caption_fonts: bool,
     letter_spacing: i32,
@@ -7191,9 +7375,10 @@ fn paint_upstream_preview(
     if width < 1 || height < 1 {
         return;
     }
-    // 与真实 HUD 一样按视口比例直出：宽度已在引擎里按预览框设计宽重排，
-    // 高度超出预览框的部分由 surface 裁剪，不再整体等比缩小。
-    let scale = upstream_preview_scale(preview_scale);
+    // 上游内容按 1920×1080 设计像素排版（引擎已经按预览框的宽度重排过），这里
+    // 画到预览画布上。比例先取视口比例（与真实 HUD 一致），再按内容包围盒
+    // fit 一次：框比内容小就整块等比缩小，内容完整可见，不会被裁掉一半。
+    let scale = upstream_preview_scale(preview_scale, [width, height], [bounds.w, bounds.h]);
     surface.set_letter_spacing((letter_spacing as f32 * scale).round() as i32);
     let mut painter = SurfacePainter {
         surface,
@@ -7206,7 +7391,7 @@ fn paint_upstream_preview(
 
 fn draw_sample(
     surface: &mut Surface,
-    panel: HudPanel,
+    mut panel: HudPanel,
     module: Module,
     settings: &Settings,
     layout: Option<&HudLayout>,
@@ -7215,29 +7400,43 @@ fn draw_sample(
     let upstream_style = settings.subtitle_styles.police_card_style == PoliceCardStyle::Upstream;
     // 预览框画布宽换算回 1920×1080 设计宽度，上游引擎按框宽重排/折行。
     let design_width = preview_design_width(surface.size()[0], preview_scale);
+    // 电台/路人/播客的正文在预览里淡一档，频道前缀（颜色、字号都来自设置）因此
+    // 更突出。只改预览的这一份面板，游戏内渲染不受影响。
+    if matches!(module, Module::Dialogue | Module::Npc) {
+        dim_preview_body(&mut panel);
+    }
     match module {
-        Module::Dialogue => draw_caption(
-            surface,
-            panel,
-            &sample_caption(
-                "滨海路车多，出发前记得看看路况。",
-                "Check traffic before taking the coast road.",
-                "",
-            ),
-            settings.channel_display(Channel::Radio),
-            module,
-        ),
-        Module::Npc => draw_caption(
-            surface,
-            panel,
-            &sample_caption(
-                "便利店就在前面那个路口。",
-                "The store is at the next corner.",
-                "",
-            ),
-            settings.channel_display(Channel::Npc),
-            module,
-        ),
+        Module::Dialogue => {
+            // 电台与播客共用这一块区域：当前句（电台）亮着，前面几条历史句按
+            // 游戏内聊天式历史的亮度（`history_alpha()`）显示，其中一条是播客，
+            // 这样「电台：」「播客：」两个前缀都能看到。前缀的文字、颜色、
+            // 不透明度、字号都取设置里的值。
+            let history = [
+                sample_podcast_caption(SAMPLE_PODCAST.0, SAMPLE_PODCAST.1),
+                sample_caption(SAMPLE_RADIO_OLD.0, SAMPLE_RADIO_OLD.1, ""),
+            ];
+            let current = sample_caption(SAMPLE_DIALOGUE.0, SAMPLE_DIALOGUE.1, "");
+            draw_preview_dialogue_stack(
+                surface,
+                panel,
+                module,
+                settings.channel_display(Channel::Radio),
+                &history,
+                &current,
+            );
+        }
+        Module::Npc => {
+            let history = [sample_caption(SAMPLE_NPC_OLD.0, SAMPLE_NPC_OLD.1, "")];
+            let current = sample_caption(SAMPLE_NPC.0, SAMPLE_NPC.1, "");
+            draw_preview_dialogue_stack(
+                surface,
+                panel,
+                module,
+                settings.channel_display(Channel::Npc),
+                &history,
+                &current,
+            );
+        }
         Module::PoliceRadio => {
             let first = sample_caption(
                 "各单位注意，最后位置在旧码头。",
@@ -7280,9 +7479,19 @@ fn draw_sample(
                         letter_spacing: spacing,
                     };
                     let mut engine = upstream::CaptionEngine::default();
+                    // 宽度口径：预览按这块框自己的设计宽度排版（`design_width`），
+                    // 与警情卡那边同一个口径；真实 HUD 用的是视口宽度（上限 620），
+                    // 框比视口窄时预览才会收窄，其余情况两者完全一致。
                     engine.update(1.0, &items, true, design_width, false, &metrics)
                 };
-                paint_upstream_preview(surface, &frame.elements, preview_scale, true, spacing);
+                paint_upstream_preview(
+                    surface,
+                    &frame.elements,
+                    frame.bounds,
+                    preview_scale,
+                    true,
+                    spacing,
+                );
                 return;
             }
             if settings.subtitle_styles.police_feed == PoliceFeedMode::Recent {
@@ -7294,10 +7503,16 @@ fn draw_sample(
                     "heli",
                 );
                 let broadcasts = [third, second, first];
+                // 最新一条是「正在播」的：年龄 0 满亮；更早的两条给足年龄，让
+                // 游戏里的 `row_fade` 把它们压到自己的下限，当前条因此更突出。
+                let ages = [240u32, 120, 0];
                 let _ = draw_broadcasts(
                     surface,
                     panel,
-                    broadcasts.iter().map(|caption| (caption, 0, 0)),
+                    broadcasts
+                        .iter()
+                        .zip(ages)
+                        .map(|(caption, age)| (caption, 0, age)),
                     display,
                     None,
                     RadioFrame::full(),
@@ -7326,6 +7541,10 @@ fn draw_sample(
                         letter_spacing: spacing,
                     };
                     let mut engine = upstream::Engine::default();
+                    // 宽度口径：预览按这块框自己的设计宽度排版（`design_width`），
+                    // 引擎内部再夹到上游自己的上限 300 设计像素——所以框宽 ≥300 时
+                    // 预览与真实 HUD 逐像素一致（真实 HUD 固定走 300），框宽 <300
+                    // 时预览收窄，卡片按框重排。和警频那边是同一套口径。
                     engine.update(
                         Input {
                             wall: 1.0,
@@ -7340,7 +7559,14 @@ fn draw_sample(
                         &metrics,
                     )
                 };
-                paint_upstream_preview(surface, &frame.elements, preview_scale, false, spacing);
+                paint_upstream_preview(
+                    surface,
+                    &frame.elements,
+                    frame.bounds,
+                    preview_scale,
+                    false,
+                    spacing,
+                );
                 return;
             }
             draw_card(

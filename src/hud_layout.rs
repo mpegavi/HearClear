@@ -479,16 +479,39 @@ impl HudPanel {
 }
 
 /// 预览框的画布像素宽换算回 1920×1080 设计稿宽度，供上游引擎按框宽重排。
+///
+/// 预览画布是整个视口的缩略图，所以「画布像素 → 设计稿像素」的比例就是视口
+/// 比例；这里把它换算回来，上游引擎就按这块框自己的设计宽度排版（折行、
+/// 警情卡的宽度上限都跟着框走）。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn preview_design_width(width: i32, preview_scale: f32) -> f32 {
     (width as f32 / preview_scale.max(1e-3)).max(1.0)
 }
 
-/// 上游预览按视口比例直出，不随模块框等比缩小；超出框的部分由预览 surface
-/// 像窗口边缘一样裁掉，字体大小始终与真实 HUD 的视口缩放一致。
+/// 上游预览的缩放系数：先按视口比例直出，再按内容包围盒 fit 一次。
+///
+/// `preview_scale` 是「设计像素 → 预览画布像素」的比例（和真实 HUD 同一口径）；
+/// `box_size` 是预览框的画布像素，`content_size` 是上游内容的设计像素包围盒。
+/// 两者相除就是「把整块内容塞进框里」需要的比例，取与视口比例的较小者：
+///
+/// * 框够大时比例就是视口比例，上游内容与真实 HUD 逐像素一致，字相对框一样大；
+/// * 框不够大时整块等比缩小，内容完整可见，不会被裁掉一半。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) fn upstream_preview_scale(preview_scale: f32) -> f32 {
-    preview_scale.max(0.05)
+pub(crate) fn upstream_preview_scale(
+    preview_scale: f32,
+    box_size: [i32; 2],
+    content_size: [f32; 2],
+) -> f32 {
+    let mut scale = preview_scale.max(0.05);
+    let [box_width, box_height] = box_size;
+    let [content_width, content_height] = content_size;
+    if content_width > 0.0 && box_width > 0 {
+        scale = scale.min(box_width as f32 / content_width);
+    }
+    if content_height > 0.0 && box_height > 0 {
+        scale = scale.min(box_height as f32 / content_height);
+    }
+    scale.max(0.05)
 }
 
 /// 把模块面板放到视口里的最终位置（视口原点 + 设计坐标）。
@@ -1011,11 +1034,24 @@ mod tests {
     }
 
     #[test]
-    fn upstream_preview_scale_follows_the_viewport_not_the_module_box() {
+    fn upstream_preview_scale_fits_the_content_into_the_module_box() {
         let scale = 288.0 / 1080.0;
-        assert_eq!(upstream_preview_scale(scale), scale);
+        // 内容比框小：按视口比例直出，与真实 HUD 完全一致。
+        assert_eq!(
+            upstream_preview_scale(scale, [512, 288], [100.0, 50.0]),
+            scale
+        );
+        // 内容比框宽（3000 设计像素 × 0.2667 ≈ 800 画布像素 > 512）：缩到刚好塞进框里。
+        let wide = upstream_preview_scale(scale, [512, 288], [3000.0, 100.0]);
+        assert!((wide - 512.0 / 3000.0).abs() < 1e-6, "{wide}");
+        // 内容比框高：按高度缩。
+        let tall = upstream_preview_scale(scale, [512, 288], [100.0, 2000.0]);
+        assert!((tall - 288.0 / 2000.0).abs() < 1e-6, "{tall}");
         // 极小画布仍保留原下限，避免上游绘制指令全部缩成 0。
-        assert_eq!(upstream_preview_scale(0.01), 0.05);
+        assert_eq!(
+            upstream_preview_scale(0.01, [512, 288], [100.0, 50.0]),
+            0.05
+        );
     }
 }
 

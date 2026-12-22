@@ -120,10 +120,18 @@ pub fn lines_that_fit(
     show_secondary: bool,
     line_ratio: f32,
 ) -> i32 {
-    let line_ratio = line_ratio.max(0.01);
     let vertical = band_height as f32 - 6.0 - if show_secondary { 3.0 } else { 0.0 };
-    let row = font_size.max(1) as f32 * line_ratio;
-    ((vertical / row).floor() as i32).max(1)
+    lines_in_available(vertical.floor() as i32, font_size, line_ratio)
+}
+
+/// 可用高度里放得下几行（行高 = 字号 × 行高比，至少 1 行）。
+///
+/// `lines_that_fit` 按上游「带高 - 6 - 副行 3」估算可用高度再套这个公式；
+/// 调用方已经按自己的留白（`caption_edge`、`top_inset`）扣过可用高度时，
+/// 直接用这个函数，不要再让上游那层常数扣一次。
+pub fn lines_in_available(available: i32, font_size: i32, line_ratio: f32) -> i32 {
+    let row = font_size.max(1) as f32 * line_ratio.max(0.01);
+    ((available.max(0) as f32 / row).floor() as i32).max(1)
 }
 
 /// 主行数：上游的上限与「按实际字号放得下的行数」取小。
@@ -531,6 +539,21 @@ mod tests {
         // 84 → (84 - 9) / 37.8 = 1.98 → 1 行；85 → 2.01 → 2 行。
         assert_eq!(lines_that_fit(84, 27, true, ratio), 1);
         assert_eq!(lines_that_fit(85, 27, true, ratio), 2);
+    }
+
+    /// 位置预览的「可显示 N 行」读数：调用方按自己的留白扣过可用高度后直接算行数。
+    #[test]
+    fn 按可用高度直接算放得下的行数() {
+        let ratio = 1.4;
+        // 行高 27 × 1.4 = 37.8：可用 117 → floor(3.09) = 3 行。
+        assert_eq!(lines_in_available(117, 27, ratio), 3);
+        // 与 lines_that_fit 同一公式：带高扣掉上游的 6 + 副行 3 之后两边一致。
+        assert_eq!(
+            lines_that_fit(135, 27, true, ratio),
+            lines_in_available(135 - 9, 27, ratio)
+        );
+        // 一行都放不下时至少保留 1 行。
+        assert_eq!(lines_in_available(0, 27, ratio), 1);
     }
 
     /// 行数 = 上游上限与「按实际字号放得下的行数」取小。

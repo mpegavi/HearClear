@@ -292,16 +292,33 @@ impl State {
         self.update_readout();
     }
 
-    fn update_readout(&self) {
+    fn update_readout(&mut self) {
         let [w, h] = self.viewport;
         let source = if self.live_viewport {
             "游戏画面"
         } else {
             "参考画面"
         };
-        let label = self.selected.map_or_else(
-            || format!("{source} {w} × {h} · 点选区域查看位置"),
-            |module| {
+        // 选中模块这块区域按当前设置能放下几行字幕：行高用真实字体量（与游戏内
+        // 同一口径），拖动改高度时立刻跟着变。
+        let lines = match self.selected {
+            None => None,
+            Some(Module::PoliceStatus) => {
+                // 警情卡按内容条目排版，不是按行。
+                Some("行数不适用（按内容条数）".to_owned())
+            }
+            Some(module) => {
+                let panel = self.panel(module);
+                let count = self.painter.caption_lines(module, &panel, &self.settings);
+                Some(match count {
+                    Some(count) => format!("可显示 {count} 行"),
+                    None => "行数不适用".to_owned(),
+                })
+            }
+        };
+        let label = match self.selected {
+            None => format!("{source} {w} × {h} · 点选区域查看位置"),
+            Some(module) => {
                 let panel = self.panel(module);
                 let [x, top, width, height] = panel.bounds;
                 let y = if panel.top_inset.is_some() {
@@ -324,11 +341,12 @@ impl State {
                     }
                 });
                 format!(
-                    "{source} {w}×{h}  位置 {x},{y}  区域 {width}×{height} 像素{}",
-                    fitted.unwrap_or_default()
+                    "{source} {w}×{h}  位置 {x},{y}  区域 {width}×{height} 像素{}  {}",
+                    fitted.unwrap_or_default(),
+                    lines.unwrap_or_default()
                 )
-            },
-        );
+            }
+        };
         set_text(self.readout, &label);
     }
 
@@ -432,8 +450,12 @@ impl State {
             let game = rect([x, y, x + w, y + h]);
             FillRect(dc, &game, panel);
             FrameRect(dc, &game, border);
-            let [_, _, _, frame_height] = self.frame();
-            let preview_scale = f64::from(frame_height) / 1080.0;
+            let [_, _, frame_width, frame_height] = self.frame();
+            // 「设计像素（1920×1080）→ 预览画布像素」的比例，和真实 HUD 的
+            // `min(视口宽/1920, 视口高/1080)` 同一口径。经典字幕与上游内容都用
+            // 它缩放，同一页里各模块的「字相对框有多大」才一致。
+            let preview_scale =
+                (f64::from(frame_width) / 1920.0).min(f64::from(frame_height) / 1080.0);
             for module in self.order() {
                 let [x, y, right, bottom] = self.bounds(module);
                 let panel = self.panel(module);
