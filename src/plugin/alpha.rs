@@ -1894,7 +1894,17 @@ impl Surface {
         (height, lines)
     }
 
-    pub fn blit(&self, target: HDC, x: i32, y: i32) {
+    /// 把这一帧左上角 `[width, height]` 的一块画到目标画布的 `(x, y)`。
+    ///
+    /// 位置预览节流重排时沿用上一帧：旧帧比现在的框大时只画进框里，
+    /// 免得旧内容溢出到框外（框缩小时按游戏的口径裁掉，多出来的地方
+    /// 本来也放不下）。
+    pub fn blit_part(&self, target: HDC, x: i32, y: i32, width: i32, height: i32) {
+        let width = width.clamp(0, self.width);
+        let height = height.clamp(0, self.height);
+        if width <= 0 || height <= 0 {
+            return;
+        }
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -1906,13 +1916,13 @@ impl Surface {
                 target,
                 x,
                 y,
-                self.width,
-                self.height,
+                width,
+                height,
                 self.canvas.dc,
                 0,
                 0,
-                self.width,
-                self.height,
+                width,
+                height,
                 blend,
             )
         };

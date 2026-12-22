@@ -7,6 +7,7 @@ use crate::{
     hotkey::{KeyPress, Modifiers},
     hud_layout::{
         compose_panels, preview_design_width, upstream_preview_scale, HudLayout, HudPanel, Module,
+        PanelContent,
     },
     hud_motion::{self, Reveal},
     police_feed::{complete_rows, FeedEntry},
@@ -25,6 +26,7 @@ use crate::{
     present_policy::{DeviceFault, RebuildDecision, RebuildLimiter},
     radio::{Caption, Channel},
     runtime_status::{HudStatus, Report},
+    settings::ModuleStyleKey,
     ui_motion, Channels, PoliceCardStyle, PoliceFeedMode, Result,
 };
 use std::{
@@ -7184,7 +7186,20 @@ fn draw_card_dim(
 #[derive(Default)]
 pub struct PreviewPainter {
     panels: [Option<PreviewFrame>; Module::ALL.len()],
+    /// 拖动进行中：重排按 `RELAYOUT_INTERVAL` 节流。
+    ///
+    /// 改高度、改缩放、改换行宽度时文字确实要变，但每个鼠标事件都重排一次
+    /// （DirectWrite 排版 + 重新建位图）会把拖动卡成幻灯片。节流期间沿用
+    /// 上一帧：画面与「可显示 N 行」读数都出自这一帧，两边始终一致。
+    throttled: bool,
+    /// 有必须重排的改动（松手、刷新）：下一次绘制一定要重排。
+    pending: bool,
+    /// 上一次真正重排的时刻（节流用）。
+    last_relayout: Option<Instant>,
 }
+
+/// 拖动过程中两次重排之间的最小间隔：每秒 20 次，拖动跟手，文字也不会重排到卡。
+const RELAYOUT_INTERVAL: Duration = Duration::from_millis(50);
 
 struct PreviewFrame {
     surface: Surface,
@@ -7193,24 +7208,59 @@ struct PreviewFrame {
     lines: Option<i32>,
 }
 
+/// 预览帧的缓存键：只收**会改变画面内容**的东西。
+///
+/// 位置不在键里：位置只决定「画到画布的哪里」，与这一帧画什么无关。
+/// 键里带了位置的话，每拖动一下都要重排一次文字，拖动直接卡住。
 #[derive(Clone, PartialEq)]
 struct PreviewKey {
+    /// 预览画布尺寸（画布像素）。
     size: [i32; 2],
-    panel: HudPanel,
-    lyrics_mode: crate::settings::LyricsMode,
-    preview_scale_bits: u32,
-    card_style: PoliceCardStyle,
-    feed: PoliceFeedMode,
-    recent_lines: u8,
-    display: Display,
-    police_display: crate::PoliceDisplay,
-    /// 字体、字号、颜色、不透明度或字间距变了，预览也必须重画。
-    styles: crate::SubtitleStyles,
+    /// 面板内容：字号、行距、留白、颜色……
+    panel: PanelContent,
+    /// 这块区域的样式指纹：字体族、显示模式、警情与警频的全局外观……
+    styles: ModuleStyleKey,
+}
+
+/// 算某个模块这一帧的缓存键。
+fn preview_key(
+    module: Module,
+    size: [i32; 2],
+    panel: &HudPanel,
+    settings: &Settings,
+    layout: Option<&HudLayout>,
+) -> PreviewKey {
+    PreviewKey {
+        size,
+        panel: panel.content(),
+        styles: settings.module_style_key(module, layout),
+    }
 }
 
 impl PreviewPainter {
     pub fn clear(&mut self) {
         self.panels = Default::default();
+        self.pending = true;
+    }
+
+    /// 拖动开始：接下来的重排按 `RELAYOUT_INTERVAL` 节流。
+    pub fn begin_drag(&mut self) {
+        self.throttled = true;
+    }
+
+    /// 拖动结束：下一次绘制一定要重排到最终状态（松手时的那一帧）。
+    pub fn end_drag(&mut self) {
+        self.throttled = false;
+        self.pending = true;
+    }
+
+    /// 现在能不能重排：不在拖动中，或者有必须重排的改动，或者距上次重排够久了。
+    fn may_relayout(&self) -> bool {
+        if self.pending || !self.throttled {
+            return true;
+        }
+        self.last_relayout
+            .is_none_or(|last| last.elapsed() >= RELAYOUT_INTERVAL)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7234,6 +7284,7 @@ impl PreviewPainter {
                 [width, height],
                 panel,
                 settings,
+                layout,
                 preview_scale,
                 lyrics_mode,
             )
@@ -7245,7 +7296,17 @@ impl PreviewPainter {
             return;
         };
         if let Some(frame) = &self.panels[index] {
-            frame.surface.blit(target, x, y);
+            // 节流期间沿用的是上一帧，尺寸可能和现在的框不同：只画进框里，
+            // 免得旧内容溢出到框外（框缩小时按游戏的口径裁掉，多出来的地方
+            // 本来也放不下）。
+            let [frame_width, frame_height] = frame.surface.size();
+            frame.surface.blit_part(
+                target,
+                x,
+                y,
+                width.min(frame_width),
+                height.min(frame_height),
+            );
         }
     }
 
@@ -7256,6 +7317,7 @@ impl PreviewPainter {
         [width, height]: [i32; 2],
         mut panel: HudPanel,
         settings: &Settings,
+        layout: Option<&HudLayout>,
         preview_scale: f32,
         lyrics_mode: crate::settings::LyricsMode,
     ) -> Option<()> {
@@ -7263,20 +7325,16 @@ impl PreviewPainter {
             return None;
         }
         let index = Module::ALL.iter().position(|&current| current == module)?;
-        let key = PreviewKey {
-            size: [width, height],
-            panel,
-            lyrics_mode,
-            preview_scale_bits: preview_scale.to_bits(),
-            card_style: settings.subtitle_styles.police_card_style,
-            feed: settings.subtitle_styles.police_feed,
-            recent_lines: settings.subtitle_styles.recent_police_lines(),
-            display: settings.channel_display(Channel::Police),
-            police_display: settings.subtitle_styles.police_display,
-            styles: settings.subtitle_styles.clone(),
-        };
-        let cache = &mut self.panels[index];
-        if cache.as_ref().is_none_or(|frame| frame.key != key) {
+        let key = preview_key(module, [width, height], &panel, settings, layout);
+        let stale = self.panels[index]
+            .as_ref()
+            .is_none_or(|frame| frame.key != key);
+        if stale {
+            // 节流只挡「更新」：还没画过这一帧的模块立刻画，别让预览空着。
+            if self.panels[index].is_some() && !self.may_relayout() {
+                // 节流窗口内：沿用上一帧。画面与读数都出自这一帧，两边一致。
+                return Some(());
+            }
             let Ok(mut surface) = Surface::new(width, height) else {
                 return None;
             };
@@ -7314,11 +7372,13 @@ impl PreviewPainter {
                 lyrics_mode,
                 preview_scale,
             );
-            *cache = Some(PreviewFrame {
+            self.panels[index] = Some(PreviewFrame {
                 surface,
                 key,
                 lines,
             });
+            self.last_relayout = Some(Instant::now());
+            self.pending = false;
         }
         Some(())
     }
@@ -7336,6 +7396,7 @@ impl PreviewPainter {
         module: Module,
         panel: &HudPanel,
         settings: &Settings,
+        layout: Option<&HudLayout>,
     ) -> Option<i32> {
         if module == Module::PoliceStatus {
             return None;
@@ -7346,6 +7407,7 @@ impl PreviewPainter {
             box_size,
             *panel,
             settings,
+            layout,
             preview_scale,
             lyrics_mode,
         )?;
@@ -7666,9 +7728,11 @@ fn draw_preview_dialogue_stack(
     let edge = panel_edge(&panel);
     let available = (panel.bounds[3] - edge - panel_top_inset(&panel)).max(1);
     let current_rows = DialogueRows::measure(surface, current, display, kind, panel);
+    // 历史旧句按游戏的口径过滤：量不出高度（整条不可见）的句子不画，也不占块位。
     let history_rows: Vec<DialogueRows> = history
         .iter()
         .map(|caption| DialogueRows::measure(surface, caption, display, kind, panel))
+        .filter(|rows| rows.height() > 0)
         .collect();
     let heights: Vec<i32> = history_rows.iter().map(|rows| rows.height()).collect();
     let shown = caption_layout::dialogue_blocks_that_fit(
@@ -7685,12 +7749,11 @@ fn draw_preview_dialogue_stack(
     metrics.extend(
         history_rows
             .iter()
-            .filter(|rows| rows.height() > 0)
             .map(|rows| (rows.height(), rows.visible_lines())),
     );
     let drawn_lines = caption_layout::stacked_lines_that_fit(&metrics, edge, available);
     let current_visible = usize::from(current_rows.height() > 0);
-    let visible_history = history_rows.iter().filter(|rows| rows.height() > 0).count();
+    let visible_history = history_rows.len();
     let history_shown = shown.saturating_sub(current_visible).min(visible_history);
     let mut blocks: Vec<(DialogueRows, bool)> = Vec::new();
     // 由近到远取放得下的历史句，倒过来排成「上面最旧、下面最新」，当前句垫底。
@@ -7699,7 +7762,9 @@ fn draw_preview_dialogue_stack(
     }
     blocks.push((current_rows, false));
     draw_dialogue_stack(surface, panel, &blocks);
-    drawn_lines
+    // 上限兜底：历史块数受 `MAX_HISTORY` 约束，单块主文本 ≤ 2 行、原文副行 ≤ 1 行，
+    // 所以整摞最多也就这么多行（实际还要受字幕带高度约束）。
+    drawn_lines.min(caption_layout::preview_limits::dialogue_stack_lines())
 }
 
 fn paint_upstream_preview(
@@ -7783,10 +7848,14 @@ fn draw_sample(
                         items.push(item);
                     }
                 }
+                // 上游字幕栈的块数上限是 `MAX_UPSTREAM_CAPTION_LINES`（游戏里
+                // `visibleCaptionInputs.slice(0, 3)`）：最多三块，每块最多两行
+                // 文字（主行 + 原文副行）。
                 let lines: i32 = items
                     .iter()
                     .map(|item| 1 + i32::from(item.show_english && !item.source_text.is_empty()))
-                    .sum();
+                    .sum::<i32>()
+                    .min(caption_layout::preview_limits::upstream_stack_lines());
                 let look = upstream_radio_look(settings);
                 if look.hidden() {
                     return Some(0);
@@ -7822,7 +7891,11 @@ fn draw_sample(
                 // 与游戏一致：按「多条最多保留」截取最近的若干条，最新一条贴底。
                 // 最新一条年龄 0 满亮；更早的给足年龄，让游戏里的 `row_fade`
                 // 把它们压到自己的下限，当前条因此更突出。
+                // 条数再按游戏上限 `MAX_POLICE_RECENT_LINES` 兜一层底。
                 let count = usize::from(settings.subtitle_styles.recent_police_lines())
+                    .min(usize::from(
+                        caption_layout::preview_limits::POLICE_RECENT_BLOCKS,
+                    ))
                     .clamp(1, SAMPLE_POLICE_BROADCASTS.len());
                 let broadcasts: Vec<Caption> = SAMPLE_POLICE_BROADCASTS[..count]
                     .iter()
@@ -7913,6 +7986,10 @@ fn draw_sample(
             None
         }
         Module::Lyrics => {
+            // 三句歌词正好铺满滚动窗口看得见的三行（上一句 / 当前句 / 下一句）：
+            // 更外侧的 ±2 槽位在游戏里透明度为 0，不画。读数取 `drawn_lines`，只数
+            // 歌词行（主行 + 原文副行），标题与歌手不计入；压矮进入单行 / 紧凑模式
+            // 时只画 1 行，读数跟着变 1。
             let cues = [
                 sample_caption("路灯在身后亮起", "The streetlights come on", "").cue,
                 sample_caption("沿着海岸走到天亮", "Follow the coast until dawn", "").cue,
@@ -7981,5 +8058,54 @@ mod preview_sample_tests {
             .collect();
         assert_eq!(caption_layout::stacked_lines_that_fit(&blocks, 9, 382), 9);
         assert!(blocks.len() > 5);
+    }
+
+    /// 缓存键不能带位置：只挪位置不重排文字（DirectWrite 排版很贵，
+    /// 每拖动一下都重排一遍，拖动会卡成幻灯片）。
+    #[test]
+    fn 位置变了不触发重排() {
+        let settings = Settings::default();
+        let panel = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, None);
+        let mut moved = panel;
+        moved.bounds[0] += 320;
+        moved.bounds[1] += 140;
+        let key = preview_key(Module::Dialogue, [160, 90], &panel, &settings, None);
+        assert_eq!(
+            key,
+            preview_key(Module::Dialogue, [160, 90], &moved, &settings, None)
+        );
+        // 框的尺寸变了就是内容变了，必须重排。
+        assert_ne!(
+            key,
+            preview_key(Module::Dialogue, [160, 96], &moved, &settings, None)
+        );
+        // 样式变了（字号）也必须重排。
+        let mut bigger = settings.clone();
+        bigger
+            .subtitle_styles
+            .blocks
+            .get_mut(Module::Dialogue)
+            .text_size
+            .replace(30);
+        assert_ne!(
+            key,
+            preview_key(Module::Dialogue, [160, 90], &moved, &bigger, None)
+        );
+    }
+
+    /// 拖动中按固定间隔重排；松手后一定要重排到最终状态。
+    #[test]
+    fn 拖动中重排按间隔节流() {
+        let mut painter = PreviewPainter::default();
+        // 不在拖动中：随时可以重排。
+        assert!(painter.may_relayout());
+        painter.begin_drag();
+        assert!(painter.may_relayout());
+        painter.last_relayout = Some(Instant::now());
+        // 刚排过：这一段时间沿用上一帧，画面与读数都出自那一帧。
+        assert!(!painter.may_relayout());
+        // 松手：下一次绘制必须重排到最终状态。
+        painter.end_drag();
+        assert!(painter.may_relayout());
     }
 }

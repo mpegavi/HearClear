@@ -307,7 +307,9 @@ impl State {
             "参考画面"
         };
         // 选中模块这块区域按当前设置能放下几行字幕：行高用真实字体量（与游戏内
-        // 同一口径），拖动改高度时立刻跟着变。
+        // 同一口径），读数直接取自预览画面那一帧（画面画几行就读到几行）。
+        // 拖动改高度时跟着变；拖动中重排由 `PreviewPainter` 按固定间隔节流，
+        // 节流期间画面与读数都沿用上一帧，松手后立刻排到最终状态。
         let lines = match self.selected {
             None => None,
             Some(Module::PoliceStatus) => {
@@ -324,7 +326,12 @@ impl State {
                     .subtitle_styles
                     .lyrics_mode(self.layout.as_ref());
                 panel.set_preview_geometry(box_size, preview_scale, lyrics_mode);
-                let count = self.painter.caption_lines(module, &panel, &self.settings);
+                let count = self.painter.caption_lines(
+                    module,
+                    &panel,
+                    &self.settings,
+                    self.layout.as_ref(),
+                );
                 Some(match count {
                     Some(count) => format!("可显示 {count} 行"),
                     None => "行数不适用".to_owned(),
@@ -627,13 +634,13 @@ unsafe extern "system" fn window_proc(
             let cursor = point(lparam);
             let target = state.borrow().target(cursor);
             if let Some((module, gesture)) = target {
-                let mut state = state.borrow_mut();
-                let bounds = state.panel(module).bounds;
-                let block = state.settings.subtitle_styles.blocks.get(module);
+                let mut preview = state.borrow_mut();
+                let bounds = preview.panel(module).bounds;
+                let block = preview.settings.subtitle_styles.blocks.get(module);
                 let (saved_position, saved_size, saved_scale, saved_wrap) =
                     (block.position, block.size, block.scale, block.wrap_width);
-                state.selected = Some(module);
-                state.drag = Some(Drag {
+                preview.selected = Some(module);
+                preview.drag = Some(Drag {
                     start_cursor: cursor,
                     bounds,
                     saved_position,
@@ -643,12 +650,15 @@ unsafe extern "system" fn window_proc(
                     gesture,
                     moved: false,
                 });
-                state.update_readout();
-                drop(state);
+                preview.update_readout();
+                drop(preview);
                 unsafe {
                     SetFocus(hwnd);
                     SetCapture(hwnd);
                 }
+                // 拖动中：改高度/缩放/换行时文字确实要重排，但每个鼠标事件都
+                // 重排一次会把拖动卡成幻灯片——按固定间隔重排，松手再排一次。
+                state.borrow_mut().painter.begin_drag();
                 redraw(hwnd);
             }
             return 0;
@@ -677,12 +687,16 @@ unsafe extern "system" fn window_proc(
                 state.drag.take().is_some()
             };
             if dragging {
+                // 松手：下一次绘制一定要重排到最终状态。
+                state.borrow_mut().painter.end_drag();
                 unsafe { ReleaseCapture() };
             }
             return 0;
         }
         WM_CAPTURECHANGED => {
-            state.borrow_mut().drag = None;
+            let mut state = state.borrow_mut();
+            state.drag = None;
+            state.painter.end_drag();
             return 0;
         }
         WM_CHAR if wparam == usize::from(b' ') => {

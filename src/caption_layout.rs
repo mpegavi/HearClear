@@ -56,6 +56,63 @@ pub fn select(display: Display, original: &str, translation: &str) -> Selection 
     }
 }
 
+/// 位置预览的「行数」口径与各模块的游戏上限。
+///
+/// 位置预览读数「可显示 N 行」里的 N 是**画面上实际画出的文字行数**：
+/// 主文本折出来的行 + 看得见的原文副行（歌词不含标题与歌手）。同时 N 不得
+/// 越过游戏自己的上限，否则预览会显示出游戏放不下的内容。
+///
+/// 各模块的上限来源：
+///
+/// | 模块 | 上限 | 常量出处 |
+/// |---|---|---|
+/// | 对白（电台/播客、NPC 对白） | 历史旧句 8 块 | `caption_timing::MAX_HISTORY` |
+/// | 对白 | 单块主文本 2 行 | `primary_lines`（上游 `maximumLineCount`） |
+/// | 对白 | 单块原文副行 1 行 | 上游 `originalLine: maximumLineCount: 1` |
+/// | 歌词 | 滚动窗口可见 3 行（±2 槽位透明不画） | `plugin::lyrics_view` 的 -2..=+2 |
+/// | 警频（原版外观） | 最多保留 10 条 | `settings::MAX_POLICE_RECENT_LINES` |
+/// | 警频（上游外观） | 字幕栈 3 块 | `settings::MAX_UPSTREAM_CAPTION_LINES` |
+/// | 警情卡 | 按内容条数排版，不按行 | —— |
+pub mod preview_limits {
+    use crate::settings::MAX_POLICE_RECENT_LINES;
+    use crate::settings::MAX_UPSTREAM_CAPTION_LINES;
+
+    /// 对白类：历史旧句的块数上限（游戏里 `StableCaption` 最多保留这么多句）。
+    ///
+    /// 等于 `caption_timing::MAX_HISTORY`；这里写成字面量是为了让这个上限
+    /// 在非 Windows 构建里也能用，`上限与游戏常量一致` 那个测试盯着它。
+    pub const DIALOGUE_HISTORY_BLOCKS: usize = 8;
+    /// 对白类：单块主文本的行数上限（上游 `maximumLineCount: primaryLines`，最多 2 行）。
+    pub const DIALOGUE_PRIMARY_LINES: i32 = 2;
+    /// 对白类：单块原文副行的行数上限（上游 `originalLine: maximumLineCount: 1`）。
+    pub const DIALOGUE_ORIGINAL_LINES: i32 = 1;
+    /// 警频（原版外观）：最多保留的条数上限。
+    pub const POLICE_RECENT_BLOCKS: u8 = MAX_POLICE_RECENT_LINES;
+    /// 警频（上游外观）：字幕栈的块数上限。
+    pub const UPSTREAM_STACK_BLOCKS: usize = MAX_UPSTREAM_CAPTION_LINES;
+    /// 警频（上游外观）：一个字幕块里的文字行数上限（主行 + 原文副行）。
+    pub const UPSTREAM_BLOCK_LINES: i32 = 2;
+
+    /// 对白类：一块字幕最多能画出的文字行数（主文本 + 原文副行）。
+    pub fn dialogue_block_lines(primary_lines: i32, has_original: bool) -> i32 {
+        primary_lines.clamp(0, DIALOGUE_PRIMARY_LINES)
+            + i32::from(has_original) * DIALOGUE_ORIGINAL_LINES
+    }
+
+    /// 对白类：整摞字幕（当前句 + 历史旧句）能画出的文字行数上限。
+    ///
+    /// 实际画出的行数还要受字幕带高度约束（放不下的旧句不画），
+    /// 这个上限只是「最多也就这么多行」的硬边界。
+    pub fn dialogue_stack_lines() -> i32 {
+        (DIALOGUE_HISTORY_BLOCKS as i32 + 1) * dialogue_block_lines(DIALOGUE_PRIMARY_LINES, true)
+    }
+
+    /// 警频（上游外观）：整个字幕栈能画出的文字行数上限。
+    pub fn upstream_stack_lines() -> i32 {
+        UPSTREAM_STACK_BLOCKS as i32 * UPSTREAM_BLOCK_LINES
+    }
+}
+
 /// 经典字幕的前缀标签：上游 `prefix` 在 `npc` / `radio` / `podcast` 下分别给出
 /// 「路人：」「电台：」「播客：」（简体中文用全角冒号）。
 pub fn dialogue_label(npc: bool, podcast: bool) -> &'static str {
@@ -381,6 +438,65 @@ pub fn ellipsis_units() -> [u16; 1] {
 mod tests {
     use super::*;
     use crate::hud_layout::Module;
+
+    /// 位置预览的「上限」必须和游戏自己的常量一致：预览画出的行数／块数
+    /// 不得越过游戏的上限。
+    #[test]
+    fn 预览行数上限与游戏常量一致() {
+        use crate::settings::{MAX_POLICE_RECENT_LINES, MAX_UPSTREAM_CAPTION_LINES};
+        // 旧句保留上限：字面量必须和游戏里 `StableCaption` 的一致。
+        assert_eq!(
+            preview_limits::DIALOGUE_HISTORY_BLOCKS,
+            crate::caption_timing::MAX_HISTORY
+        );
+        // 上游字幕栈的块数上限（`visibleCaptionInputs.slice(0, 3)`）。
+        assert_eq!(
+            preview_limits::UPSTREAM_STACK_BLOCKS,
+            MAX_UPSTREAM_CAPTION_LINES
+        );
+        // 警频「多条最多保留」的条数上限。
+        assert_eq!(
+            preview_limits::POLICE_RECENT_BLOCKS,
+            MAX_POLICE_RECENT_LINES
+        );
+        // 单块主文本最多 2 行：上游 `primaryLines` 只会给 1 或 2 行。
+        assert_eq!(
+            preview_limits::DIALOGUE_PRIMARY_LINES,
+            primary_lines(10_000, true, 0.3)
+        );
+        assert_eq!(
+            preview_limits::DIALOGUE_PRIMARY_LINES,
+            primary_lines(10_000, false, 0.3)
+        );
+        // 带再高也不会超过这个上限。
+        assert!(max_primary_lines(10_000, true, 0.3, 27) <= preview_limits::DIALOGUE_PRIMARY_LINES);
+        // 整摞字幕 = (历史块数 + 当前句) × (主文本 + 原文副行)。
+        assert_eq!(preview_limits::dialogue_stack_lines(), 9 * 3);
+        // 单块的行数：主文本按上限截断，原文副行算 1 行。
+        assert_eq!(preview_limits::dialogue_block_lines(2, true), 3);
+        assert_eq!(preview_limits::dialogue_block_lines(5, true), 3);
+        assert_eq!(preview_limits::dialogue_block_lines(1, false), 1);
+        // 上游字幕栈：3 块 × 每块最多 2 行。
+        assert_eq!(preview_limits::upstream_stack_lines(), 6);
+    }
+
+    /// 聊天式历史字幕的行数：块选择与行数统计必须是同一套口径，
+    /// 读到的行数就是画面上画出的行数。
+    #[test]
+    fn 历史字幕的行数与块选择同口径() {
+        // 当前句 1 行 + 历史句按 2 行估：块选择与行数统计选出同一摞块。
+        let blocks: Vec<(i32, i32)> = std::iter::once((38, 1))
+            .chain(std::iter::repeat((76, 2)).take(8))
+            .collect();
+        let count = stacked_blocks_that_fit(
+            &blocks.iter().map(|(height, _)| *height).collect::<Vec<_>>(),
+            9,
+            382,
+        );
+        assert_eq!(stacked_lines_that_fit(&blocks, 9, 382), 9);
+        // 选中的块数不会超过历史块上限 + 当前句。
+        assert!(count <= preview_limits::DIALOGUE_HISTORY_BLOCKS + 1);
+    }
 
     #[test]
     fn prefix_inks_match_upstream() {

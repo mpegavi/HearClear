@@ -532,6 +532,65 @@ impl Default for SubtitleStyles {
     }
 }
 
+/// 警情与警频的全局外观：外观样式、播报模式、保留条数、显示内容、寿命。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoliceStyleKey {
+    pub card_style: PoliceCardStyle,
+    pub feed: PoliceFeedMode,
+    pub recent_lines: u8,
+    pub display: PoliceDisplay,
+    pub idle_seconds: u8,
+}
+
+/// 位置预览里「这块区域画什么」用的样式指纹。
+///
+/// 只收**会改变这块区域画面**的样式：字体族、字间距、显示模式、歌词模式、
+/// 警情与警频的全局外观。字号、颜色、行距这些已经进了面板本身
+/// （`HudPanel::content`）。
+///
+/// **位置与尺寸不在里面**：它们只决定「画到哪、框多大」，不影响「画什么」。
+/// 位置预览的缓存键用它，于是换位置不重排文字（DirectWrite 排版很贵），
+/// 拖动才顺；改高度、缩放、改换行宽度仍然会重排。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleStyleKey {
+    /// 这块区域用的字体族。
+    pub font_family: String,
+    /// 未经缩放的原始字间距（上游警频那条路径用的是原始值）。
+    pub letter_spacing: i32,
+    /// 这块区域使用的显示模式（单语 / 原文 / 双语）。
+    pub display: Display,
+    /// 歌词呈现模式（滚动 / 单行）。
+    pub lyrics_mode: LyricsMode,
+    /// 警情与警频的全局外观（只对警情卡与警频两块有意义）。
+    pub police: PoliceStyleKey,
+}
+
+impl Settings {
+    /// 位置预览用：这块区域「画什么」的样式指纹（位置与尺寸除外）。
+    pub fn module_style_key(&self, module: Module, layout: Option<&HudLayout>) -> ModuleStyleKey {
+        let channel = match module {
+            Module::Dialogue => Channel::Radio,
+            Module::Lyrics => Channel::Music,
+            Module::Npc => Channel::Npc,
+            Module::PoliceRadio | Module::PoliceStatus => Channel::Police,
+        };
+        let block = self.subtitle_styles.blocks.get(module);
+        ModuleStyleKey {
+            font_family: block.font_family().to_owned(),
+            letter_spacing: block.letter_spacing,
+            display: self.channel_display(channel),
+            lyrics_mode: self.subtitle_styles.lyrics_mode(layout),
+            police: PoliceStyleKey {
+                card_style: self.subtitle_styles.police_card_style,
+                feed: self.subtitle_styles.police_feed,
+                recent_lines: self.subtitle_styles.recent_police_lines(),
+                display: self.subtitle_styles.police_display,
+                idle_seconds: self.subtitle_styles.police_idle_seconds(),
+            },
+        }
+    }
+}
+
 impl SubtitleStyles {
     pub fn recent_police_lines(&self) -> u8 {
         self.police_recent_lines
@@ -961,6 +1020,45 @@ pub fn configured_resource_directory(directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 位置预览的样式指纹不能带位置与尺寸：只挪位置不该让预览重排文字。
+    #[test]
+    fn 位置变了不影响样式指纹() {
+        let mut settings = Settings::default();
+        let before = settings.module_style_key(Module::Dialogue, None);
+        let block = settings.subtitle_styles.blocks.get_mut(Module::Dialogue);
+        block.position = Some(HudPosition { x: 0.2, y: 0.3 });
+        block.size = Some(HudSize {
+            width: 0.4,
+            height: 0.2,
+        });
+        assert_eq!(before, settings.module_style_key(Module::Dialogue, None));
+        // 字间距变了就是画面变了，指纹必须跟着变（字号走面板那条路）。
+        settings
+            .subtitle_styles
+            .blocks
+            .get_mut(Module::Dialogue)
+            .letter_spacing = 2;
+        assert_ne!(before, settings.module_style_key(Module::Dialogue, None));
+        // 字体族变了也要跟着变。
+        let mut custom = Settings::default();
+        custom
+            .subtitle_styles
+            .blocks
+            .get_mut(Module::Dialogue)
+            .font_family = Some("自定义字体".into());
+        assert_ne!(
+            custom.module_style_key(Module::Dialogue, None),
+            Settings::default().module_style_key(Module::Dialogue, None)
+        );
+        // 显示模式（单语 ↔ 双语）变了也要跟着变：双语会多一行原文副行。
+        let mut bilingual = Settings::default();
+        bilingual.display = Display::Bilingual;
+        assert_ne!(
+            bilingual.module_style_key(Module::Dialogue, None),
+            Settings::default().module_style_key(Module::Dialogue, None)
+        );
+    }
 
     #[test]
     fn the_music_note_defaults_to_eighth_note_and_roundtrips() -> Result<()> {

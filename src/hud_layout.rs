@@ -64,6 +64,38 @@ impl Module {
     }
 }
 
+/// 面板里**与位置无关**的内容：字号、行距、留白、颜色等。
+///
+/// 位置（`bounds` 的 x/y）只决定「画到画布的哪里」，不影响「画什么」。
+/// 位置预览的缓存键必须只看这个：把位置算进键里，每拖动一下都会重排一次
+/// 文字（DirectWrite 排版 + 重新建位图都很贵），拖动直接卡成幻灯片。
+///
+/// 字幕带高（`bounds[3]`）算内容：它决定这块框能放下几行字。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PanelContent {
+    /// 字幕带高度（游戏内的视口像素）。
+    pub band_height: i32,
+    pub font_size: i32,
+    pub prefix_size: i32,
+    pub secondary_size: i32,
+    pub heading_size: i32,
+    pub letter_spacing: i32,
+    /// 放不下时是否缩字。
+    pub fit_text: bool,
+    /// 歌词两侧的音符字符。
+    pub music_note: char,
+    /// 颜色与不透明度。
+    pub paint: BlockPaint,
+    /// 顶部留白。
+    pub top_inset: Option<i32>,
+    /// 位置预览的等比缩放千分比（游戏内恒为 1000）。
+    pub preview_scale_permille: i32,
+    /// 缩放前的游戏内字号。
+    pub design_font_size: i32,
+    /// 缩放前的游戏内字幕带高度。
+    pub design_band_height: i32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HudPanel {
     pub bounds: [i32; 4],
@@ -494,6 +526,27 @@ impl HudPanel {
         self.max_height = height;
     }
 
+    /// 这块面板里**与位置无关**的内容（字号、行距、留白、颜色……）。
+    ///
+    /// 位置预览的缓存键用它：位置只决定画到画布的哪里，不影响画什么。
+    pub fn content(&self) -> PanelContent {
+        PanelContent {
+            band_height: self.bounds[3],
+            font_size: self.font_size,
+            prefix_size: self.prefix_size,
+            secondary_size: self.secondary_size,
+            heading_size: self.heading_size,
+            letter_spacing: self.letter_spacing,
+            fit_text: self.fit_text,
+            music_note: self.music_note,
+            paint: self.paint,
+            top_inset: self.top_inset,
+            preview_scale_permille: self.preview_scale_permille,
+            design_font_size: self.design_font_size,
+            design_band_height: self.design_band_height,
+        }
+    }
+
     /// 位置预览调用：记下这块框在画布上的尺寸、画布缩放比例与歌词模式，
     /// 供「可显示 N 行」读数按与绘制完全相同的画面帧计算行数。
     pub fn set_preview_geometry(
@@ -651,6 +704,25 @@ pub(crate) fn compose_panels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 位置预览的缓存键不能带位置：只挪位置不该让预览重排一遍文字。
+    #[test]
+    fn 位置变了不影响面板内容() {
+        let settings = Settings::default();
+        let panel = HudPanel::place(Module::Dialogue, [1920, 1080], &settings, None);
+        let mut moved = panel;
+        moved.bounds[0] += 200;
+        moved.bounds[1] += 100;
+        assert_eq!(panel.content(), moved.content());
+        // 字幕带高变了就是内容变了（这块框能放下几行字变了）。
+        let mut taller = panel;
+        taller.bounds[3] += 40;
+        assert_ne!(panel.content(), taller.content());
+        // 字号、行距、留白变了也都是内容变了。
+        let mut bigger = panel;
+        bigger.font_size += 2;
+        assert_ne!(panel.content(), bigger.content());
+    }
 
     #[test]
     fn subtitle_band_avoidance_preserves_the_viewport_origin() {
