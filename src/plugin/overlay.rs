@@ -8121,12 +8121,13 @@ mod preview_sample_tests {
         );
         // 样式变了（字号）也必须重排。
         let mut bigger = settings.clone();
+        // 默认 text_size 就是 30：拿 30 当「改大了」等于没改，换成 40。
         bigger
             .subtitle_styles
             .blocks
             .get_mut(Module::Dialogue)
             .text_size
-            .replace(30);
+            .replace(40);
         assert_ne!(
             key,
             preview_key(Module::Dialogue, [160, 90], &moved, &bigger, None)
