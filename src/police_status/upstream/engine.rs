@@ -1779,6 +1779,34 @@ impl Engine {
 /// 把一块区域的绘制元素做上下+左右镜像（同 2.2.5.9 的 `statusMirrored`：
 /// 右下/下半区放置时行序上下翻转、列方向从右到左）。坐标按 `x_axis - x - w`
 /// 与 `y_axis - y - h` 翻转；文字只移动矩形并交换左右对齐，字形本身不翻转。
+/// 把一帧绘制指令整体向下平移（上游警频字幕条下半区放置时贴面板底边）。
+pub(crate) fn shift_elements_y(elements: &mut [Element], dy: f32) {
+    if dy == 0.0 {
+        return;
+    }
+    for element in elements {
+        match element {
+            Element::RoundRect { rect, .. }
+            | Element::Rect { rect, .. }
+            | Element::Image { rect, .. } => rect.y += dy,
+            Element::Text(run) | Element::ShadowedText { run, .. } => {
+                run.rect.y += dy;
+                if let Some(clip) = run.clip.as_mut() {
+                    clip.y += dy;
+                }
+            }
+            Element::Polyline { points, .. } | Element::Polygon { points, .. } => {
+                for point in points.iter_mut() {
+                    point.1 += dy;
+                }
+            }
+            Element::Circle { cy, .. } => *cy += dy,
+            Element::PushClip(rect) => rect.y += dy,
+            Element::PopClip => {}
+        }
+    }
+}
+
 fn mirror_elements(elements: &mut [Element], x_axis: f32, y_axis: f32) {
     let mirror = |rect: Rect| {
         Rect::new(

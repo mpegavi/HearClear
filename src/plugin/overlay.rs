@@ -742,13 +742,21 @@ impl CaptionWindow {
             (Some(_), None) => true,
             _ => false,
         };
-        let leave = removed_broadcast(&self.police_broadcasts, &broadcasts).and_then(|index| {
-            self.broadcast_heights
-                .get(index)
-                .copied()
-                .filter(|height| *height > 0)
-                .map(|height| (index, height))
-        });
+        // `leave` 记的是"上一帧列表里的下标"，只对纯删除（某条过期/被清掉）成立：
+        // 新播报插到最前面并挤掉最旧一条时，新旧下标会整体错一位，把最旧可见行
+        // 当成被移走的那行去收空隙（顶部那一行会被裁掉一下）。所以只在不是
+        // "新播报到达"的情况下才做留空动画。
+        let leave = if newest_arrived {
+            None
+        } else {
+            removed_broadcast(&self.police_broadcasts, &broadcasts).and_then(|index| {
+                self.broadcast_heights
+                    .get(index)
+                    .copied()
+                    .filter(|height| *height > 0)
+                    .map(|height| (index, height))
+            })
+        };
         if !animate {
             // 关闭动效（reducedMotion）：展开/收起与切句分层都直接到终态。
             self.broadcast_slide = None;
@@ -1164,7 +1172,7 @@ impl CaptionWindow {
         // 推进/测量期间用设计像素字间距；绘制前再切回物理像素。
         surface.set_letter_spacing(letter_spacing);
         let layout_started = Instant::now();
-        let frame = {
+        let mut frame = {
             let metrics = SurfaceMetrics {
                 surface: std::cell::RefCell::new(surface),
                 caption_fonts: true,
@@ -1194,6 +1202,16 @@ impl CaptionWindow {
         // 窗口尺寸保持稳定，避免每一帧都改分层窗口大小。
         let full_height = self.upstream_captions.capacity_height().max(frame.bounds.h);
         let height = (full_height * scale).ceil() as i32;
+        // 下半区放置：窗口底边贴着面板底边，但行是从窗口顶边往下排的；只有 1~2 行时
+        // 内容会悬在底边上方 80/40 像素。把这一帧的绘制指令整体下移到窗口底边，
+        // 才是「贴面板底边向上展开」。
+        if self.upstream_caption_below {
+            let dy = (full_height - frame.bounds.h).max(0.0);
+            if dy > 0.0 {
+                upstream::shift_elements_y(&mut frame.elements, dy);
+                frame.bounds.y += dy;
+            }
+        }
         if width <= 0 || height <= 0 {
             return;
         }
@@ -4183,57 +4201,71 @@ impl BroadcastRow {
         };
         if let Some(first) = &self.first {
             let [label, line, _trail, rest] = first.left_bounds([edge, top, right, split]);
-            surface.text(
-                &self.label,
-                shift(label, 0, frame.label_dy),
-                prefix_size,
-                true,
-                LEFT | SINGLE | MIDDLE,
-                prefix,
-            );
-            surface.text(
-                &self.primary[..first.first_end],
-                shift(line, frame.body_dx, 0),
-                font,
-                false,
-                LEFT | SINGLE | MIDDLE,
-                ink,
-            );
-            surface.text(
-                &self.primary[first.rest_start..],
-                shift(rest, frame.body_dx, 0),
-                font,
-                false,
-                LEFT | WRAP,
-                ink,
-            );
+            // 切句动效会临时平移绘制矩形：裁在自己的列里，滑入的正文不会压到
+            // 左边的说话人标签，上浮的标签也不会掉进正文行里。
+            surface.with_text_clip_rect(label, |surface| {
+                surface.text(
+                    &self.label,
+                    shift(label, 0, frame.label_dy),
+                    prefix_size,
+                    true,
+                    LEFT | SINGLE | MIDDLE,
+                    prefix,
+                );
+            });
+            surface.with_text_clip_rect([line[0], line[1], right, line[3]], |surface| {
+                surface.text(
+                    &self.primary[..first.first_end],
+                    shift(line, frame.body_dx, 0),
+                    font,
+                    false,
+                    LEFT | SINGLE | MIDDLE,
+                    ink,
+                );
+            });
+            surface.with_text_clip_rect([rest[0], rest[1], right, rest[3]], |surface| {
+                surface.text(
+                    &self.primary[first.rest_start..],
+                    shift(rest, frame.body_dx, 0),
+                    font,
+                    false,
+                    LEFT | WRAP,
+                    ink,
+                );
+            });
         } else {
-            surface.text(
-                &self.label,
-                shift([edge, top, right, body_top], 0, frame.label_dy),
-                prefix_size,
-                true,
-                LEFT | WRAP,
-                prefix,
-            );
-            surface.text(
-                &self.primary,
-                shift([edge, body_top, right, split], frame.body_dx, 0),
-                font,
-                false,
-                LEFT | WRAP,
-                ink,
-            );
+            surface.with_text_clip_rect([edge, top, right, body_top], |surface| {
+                surface.text(
+                    &self.label,
+                    shift([edge, top, right, body_top], 0, frame.label_dy),
+                    prefix_size,
+                    true,
+                    LEFT | WRAP,
+                    prefix,
+                );
+            });
+            surface.with_text_clip_rect([edge, body_top, right, split], |surface| {
+                surface.text(
+                    &self.primary,
+                    shift([edge, body_top, right, split], frame.body_dx, 0),
+                    font,
+                    false,
+                    LEFT | WRAP,
+                    ink,
+                );
+            });
         }
         surface.with_original(|surface| {
-            surface.text(
-                &self.original,
-                shift([edge, split, right, bottom], frame.body_dx, 0),
-                original_size,
-                false,
-                LEFT | WRAP,
-                body.bgra(ORIGINAL, body_opacity.min(215)),
-            );
+            surface.with_text_clip_rect([edge, split, right, bottom], |surface| {
+                surface.text(
+                    &self.original,
+                    shift([edge, split, right, bottom], frame.body_dx, 0),
+                    original_size,
+                    false,
+                    LEFT | WRAP,
+                    body.bgra(ORIGINAL, body_opacity.min(215)),
+                );
+            });
         });
     }
 }

@@ -695,6 +695,21 @@ impl Surface {
         self.text_clip = previous;
     }
 
+    /// 在 `render` 期间把文字/图元裁剪到给定矩形（与已有裁剪取交），画完恢复。
+    /// 切句滑入这类会临时平移绘制矩形的文字用它裁在自己的列里，不压到相邻文字。
+    pub fn with_text_clip_rect(&mut self, [left, top, right, bottom]: [i32; 4], render: impl FnOnce(&mut Self)) {
+        let previous = self.clip_rect;
+        let base = previous.unwrap_or([0, 0, self.view[0], self.view[1]]);
+        self.clip_rect = Some([
+            base[0].max(left),
+            base[1].max(top),
+            base[2].min(right),
+            base[3].min(bottom),
+        ]);
+        render(self);
+        self.clip_rect = previous;
+    }
+
     fn clear_fonts(&mut self) {
         // 字体族变了：所有以字体为前提的排版缓存一起失效。
         self.widths.clear();

@@ -14,7 +14,7 @@ pub(crate) use caption::{
     CaptionItem,
 };
 #[allow(unused_imports)]
-pub(crate) use engine::{Engine, Frame, Input};
+pub(crate) use engine::{shift_elements_y, Engine, Frame, Input};
 #[allow(unused_imports)]
 pub(crate) use icons::icon_rgba;
 #[allow(unused_imports)]

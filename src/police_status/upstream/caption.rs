@@ -42,6 +42,13 @@ fn radio_text_scale(px: f32) -> f32 {
     }
 }
 
+/// 缩小后的实际绘制字号：绘制层按 `(size * scale).round()` 取整数像素排字，
+/// 量宽也要用同一个整数，否则 24×0.9375=22.5 会按 22.5 量、按 23 画，
+/// 行尾约 2% 的字宽被裁掉（短句不滚动、最后半个字看不到）。
+fn radio_drawn_size(px: f32) -> f32 {
+    (px * radio_text_scale(px)).round().max(1.0)
+}
+
 fn has_kana(text: &str) -> bool {
     text.chars()
         .any(|ch| matches!(ch as u32, 0x3041..=0x3096 | 0x30a1..=0x30fa | 0xff66..=0xff9d))
@@ -447,7 +454,8 @@ impl Ticker {
 
     fn prepare(&mut self, now: f64, input: TickerInput<'_>, metrics: &dyn Metrics) -> TickerDraw {
         let line = single_line(input.text);
-        let advance = metrics.advance(&line, input.size, input.weight) * input.scale;
+        let drawn = (input.size * input.scale).round().max(1.0);
+        let advance = metrics.advance(&line, drawn, input.weight);
         let overflow = (advance.ceil() - input.width).max(0.0);
         let reading = (2.5 + input.reading_len as f32 / 4.0).clamp(4.0, 60.0);
         let pps = 42.0_f32.max(overflow / (reading - 3.2).max(1.0));
@@ -573,11 +581,12 @@ fn ticker_pages(
     let width = width.max(1.0);
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();
+    let drawn = (size * scale).round().max(1.0);
     for ch in text.chars() {
         if !line.is_empty() {
             let mut candidate = line.clone();
             candidate.push(ch);
-            if metrics.advance(&candidate, size, weight) * scale > width {
+            if metrics.advance(&candidate, drawn, weight) > width {
                 out.push(std::mem::take(&mut line));
             }
         }
@@ -594,7 +603,8 @@ fn speaker_width(label: &str, metrics: &dyn Metrics) -> f32 {
         0.0
     } else {
         let size = metrics.px(Px::Label);
-        (metrics.advance(&format!("{label}:"), size, Weight::Medium) * radio_text_scale(size))
+        metrics
+            .advance(&format!("{label}:"), radio_drawn_size(size), Weight::Medium)
             .ceil()
             + RADIO_ICON_SIZE
             + SPEAKER_GAP
@@ -748,13 +758,12 @@ impl Plate {
             speaker_width(value.label, metrics)
         };
         let primary_size = metrics.px(Px::Caption);
-        let primary = metrics.advance(&single_line(&value.text), primary_size, Weight::Medium)
-            * radio_text_scale(primary_size);
+        let primary =
+            metrics.advance(&single_line(&value.text), radio_drawn_size(primary_size), Weight::Medium);
         let source = if value.show_english && !value.source_text.is_empty() {
             let source_text = single_line(&value.source_text);
             let source_size = metrics.px(Px::Source);
-            metrics.advance(&source_text, source_size, source_weight(&source_text))
-                * radio_text_scale(source_size)
+            metrics.advance(&source_text, radio_drawn_size(source_size), source_weight(&source_text))
         } else {
             0.0
         };
@@ -1426,8 +1435,8 @@ impl CaptionEngine {
                     let label_text = format!("{}:", presented.label);
                     let label_size = metrics.px(Px::Label);
                     let label_scale = radio_text_scale(label_size);
-                    let label_w = (metrics.advance(&label_text, label_size, Weight::Medium)
-                        * label_scale)
+                    let label_w = metrics
+                        .advance(&label_text, radio_drawn_size(label_size), Weight::Medium)
                         .ceil();
                     let label_h =
                         (metrics.line_height_for(&label_text, label_size, Weight::Medium)
