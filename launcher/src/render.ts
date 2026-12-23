@@ -1760,6 +1760,13 @@ async function loadPreviewFrame(dragging = false): Promise<void> {
       lines: Record<string, number | null>
     }
     const pixels = new Uint8ClampedArray(buffer, 4 + headerLength)
+    // Windows 帧把没画东西的地方填成 #1b2127 的底色；把正好是这个底色的像素
+    // 抠成透明，页面里那层夜城背景才能透出来（画了字/卡片的像素保持不透明）。
+    for (let index = 0; index < pixels.length; index += 4) {
+      if (pixels[index] === 0x1b && pixels[index + 1] === 0x21 && pixels[index + 2] === 0x27) {
+        pixels[index + 3] = 0
+      }
+    }
     state.previewImage = {
       width: header.width,
       height: header.height,
