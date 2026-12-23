@@ -22,7 +22,7 @@ use std::{
 };
 
 use hearclear::{
-    database_version::{installed_details, installed_version, BUNDLED_VERSION},
+    database_version::{installed_details, BUNDLED_VERSION},
     hud_layout::{HudPanel, Module},
     radio::Channel,
     release_catalog::{Catalog, Pack, Source},
@@ -463,12 +463,13 @@ fn channel_key(channel: Channel) -> &'static str {
 /// 逻辑与旧设置程序的 `refresh_channels` 一致。
 fn channel_live_json(directory: &Path, settings: &Settings) -> Value {
     let root = settings.resource_root(directory);
-    let names = ["电台与播客", "音乐歌词", "NPC 对白", "警频播报"];
     let default_note = "勾选设置默认开关。「游戏内状态」会跟随游戏内的快捷键刷新。";
     let mut channels = Map::new();
     #[cfg(windows)]
     let (running, note) = {
+        use hearclear::database_version::installed_version;
         use hearclear::runtime_status::{ChannelStatus, Report};
+        let names = ["电台与播客", "音乐歌词", "NPC 对白", "警频播报"];
         let live = Report::running(directory);
         let resources = live
             .as_ref()

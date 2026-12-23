@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
-use hearclear::hud_layout::{HudLayout, HudPanel, Module};
+use hearclear::hud_layout::{HudLayout, Module};
+#[cfg(windows)]
+use hearclear::hud_layout::HudPanel;
 use hearclear::Settings;
 
 /// 一次预览渲染的结果：rgba 像素 + 每个模块「可显示 N 行」读数（警情卡不适用）。
@@ -20,6 +22,7 @@ pub struct Frame {
     pub lines: serde_json::Value,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Request {
     settings: Settings,
     layout: Option<HudLayout>,
@@ -221,6 +224,7 @@ fn render_frame(
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn module_key(module: Module) -> &'static str {
     match module {
         Module::Dialogue => "dialogue",

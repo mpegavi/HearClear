@@ -48,7 +48,7 @@ use windows_sys::{
                 ODT_STATIC,
             },
             Input::KeyboardAndMouse::{
-                EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, VK_BACK, VK_CONTROL,
+                EnableWindow, GetFocus, GetKeyState, VK_BACK, VK_CONTROL,
                 VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB,
             },
             Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS},
@@ -2024,6 +2024,7 @@ mod tests {
     use super::*;
     use std::fs;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
     #[test]
     fn a_swatch_blends_the_colour_with_its_opacity() {

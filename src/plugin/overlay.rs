@@ -4751,18 +4751,6 @@ pub(super) fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     ]
 }
 
-fn sd_round_rect(px: f32, py: f32, rect: Rect, radius: f32, scale: f32) -> f32 {
-    let dx = px + 0.5 - (rect.x + rect.w * 0.5) * scale;
-    let dy = py + 0.5 - (rect.y + rect.h * 0.5) * scale;
-    let hw = (rect.w * scale * 0.5).max(0.0);
-    let hh = (rect.h * scale * 0.5).max(0.0);
-    let r = (radius * scale).clamp(0.0, hw.min(hh));
-    let qx = dx.abs() - (hw - r);
-    let qy = dy.abs() - (hh - r);
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    outside + qx.max(qy).min(0.0) - r
-}
-
 fn segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let dx = bx - ax;
     let dy = by - ay;

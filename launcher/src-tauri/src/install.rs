@@ -5,7 +5,6 @@
 //! `AtomicBool` 控制；其余规则（校验值、路径、发布顺序、失败保留旧库）保持一致。
 
 use crate::net::{self, Download};
-use hearclear::database_version::InstalledDetails;
 use hearclear::full_package::{self, BundlePart, RemoteArchive, ZipEntry};
 use hearclear::release_catalog::{Fetcher, Source};
 use hearclear::{
@@ -402,83 +401,6 @@ pub fn subtitle_skipped_text(outdated: &[&str]) -> Option<String> {
     }
 }
 
-/// 按识别库逐频道列出字幕语言包状态，紧跟汇总行。分组顺序固定：
-/// 可更新 → 需先更新库 → 未安装 → 已是最新 → 其他；空组省略。
-/// 识别库已是最新、字幕包暂时没有对应版本的行不展示，不让用户面对这类细节。
-pub fn subtitle_channel_text(
-    plan: &[hearclear::subtitle_updates::Survey],
-    outdated: &[&str],
-) -> String {
-    use hearclear::subtitle_updates::Status;
-    let mut groups: [Vec<&'static str>; 5] = Default::default();
-    for pack in Pack::ALL {
-        let label = pack.label();
-        let (id, desired) = match pack {
-            Pack::Radio => ("radio", Channel::Radio),
-            Pack::Music => ("music", Channel::Music),
-            Pack::Npc => ("npc", Channel::Npc),
-            Pack::Police => ("police_unified", Channel::Police),
-        };
-        let Some(row) = plan.iter().find(|row| row.resource_id == id).or_else(|| {
-            plan.iter().find(|row| {
-                hearclear::subtitle_updates::channel_for_resource(&row.resource_id) == Some(desired)
-            })
-        }) else {
-            continue;
-        };
-        let index = match row.status {
-            Status::Available { .. } => 0,
-            Status::IncompatibleAudio { .. } if outdated.contains(&label) => 1,
-            Status::IncompatibleAudio { .. } => continue,
-            Status::MissingAudio => 2,
-            Status::Current { .. } => 3,
-            Status::DifferentTier { .. } | Status::UnsupportedResource | Status::Unavailable => 4,
-        };
-        groups[index].push(label);
-    }
-    const NAMES: [&str; 5] = ["可更新", "需先更新库", "未安装", "已是最新", "其他"];
-    groups
-        .iter()
-        .zip(NAMES)
-        .filter(|(labels, _)| !labels.is_empty())
-        .map(|(labels, name)| format!("{name}：{}", labels.join("、")))
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
-/// 字幕语言包状态文字。`needs_library` 是先装好/更新对应识别库才能装的频道；
-/// 识别库已是最新、字幕包暂时没有对应版本的情况不出现在这里。
-pub fn subtitle_status_text(
-    available: &[u64],
-    needs_library: &[&str],
-    current: usize,
-    missing: usize,
-) -> String {
-    use std::fmt::Write;
-    let mut detail = String::new();
-    if !available.is_empty() {
-        let bytes: u64 = available.iter().sum();
-        let _ = write!(
-            detail,
-            "{} 项可更新 · {}",
-            available.len(),
-            size_text(bytes)
-        );
-        if !needs_library.is_empty() {
-            let _ = write!(detail, "（{}识别库将一并更新）", needs_library.join("、"));
-        }
-    } else if !needs_library.is_empty() {
-        let _ = write!(detail, "需先安装或更新识别库：{}", needs_library.join("、"));
-    } else if current > 0 {
-        let _ = write!(detail, "已是最新（{current} 项）");
-    } else if missing > 0 {
-        detail.push_str("安装识别库后可用");
-    } else {
-        detail.push_str("暂无可更新的内容");
-    }
-    detail
-}
-
 /// 体积写法：整库是 GB 级，字幕语言包是 MB/KB 级，统一走这一个函数。
 pub fn size_text(bytes: u64) -> String {
     if bytes >= 1 << 30 {
@@ -488,15 +410,6 @@ pub fn size_text(bytes: u64) -> String {
     } else {
         format!("{} KB", bytes.div_ceil(1024))
     }
-}
-
-/// 当前装的是否已经就是 `download` 这一份（按版本或资源修订号判断）。
-pub fn install_is_current(download: &Download, installed: Option<&InstalledDetails>) -> bool {
-    hearclear::release_catalog::is_current(
-        download,
-        installed.map(|details| details.version),
-        installed.and_then(|details| details.revision.as_deref()),
-    )
 }
 
 /// Download `item` into the cache (or reuse a verified copy) and hand back the path.
@@ -2030,11 +1943,6 @@ fn component(name: &str) -> String {
         })
         .collect()
 }
-/// 系统里的 curl（Windows 用系统目录里的 curl.exe，其它平台用 PATH 里的 curl）。
-pub fn system_curl() -> Result<PathBuf> {
-    Ok(crate::net::curl_program())
-}
-
 fn sha256(path: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> Result<String> {
     let mut file = File::open(path)?;
     let total = file.metadata().map(|info| info.len()).unwrap_or(0);
@@ -2227,35 +2135,6 @@ impl Drop for Stage {
             return;
         }
         let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// 增量包应用过没有：`<cache>/<文件名>.applied` 里存的是"应用之后已装的警频版本"。
-///
-/// 这枚标记由 `fetch_upgrade` 在应用成功后写入，这里供界面回读——否则增量包
-/// 装完了界面一点反应都没有（它改的是警频库，不是自己那一行）。
-pub fn upgrade_applied(cache: &Path, filename: &str) -> Option<DatabaseVersion> {
-    let text = fs::read_to_string(cache.join(format!("{filename}.applied"))).ok()?;
-    text.trim().parse::<DatabaseVersion>().ok()
-}
-
-/// 一个增量包相对"当前已装的警频库"处在哪一步。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpgradeState {
-    /// 没应用过；或者应用过，但玩家后来把警频库换回了更旧的整库。
-    Available,
-    /// 应用过，且现在装的警频库不比它旧。
-    Applied(DatabaseVersion),
-}
-pub fn upgrade_state(
-    installed: Option<DatabaseVersion>,
-    applied: Option<DatabaseVersion>,
-) -> UpgradeState {
-    match (installed, applied) {
-        (Some(installed), Some(applied)) if installed >= applied => {
-            UpgradeState::Applied(installed)
-        }
-        _ => UpgradeState::Available,
     }
 }
 

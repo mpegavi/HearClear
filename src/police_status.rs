@@ -2516,6 +2516,7 @@ impl Status {
         );
     }
 
+    #[cfg(test)]
     pub fn observe(
         &mut self,
         catalog: Option<&Catalog>,

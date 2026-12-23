@@ -433,6 +433,7 @@ impl Surface {
     }
 
     /// 位图容量（只增不减的那一块）。
+    #[cfg(test)]
     pub fn capacity(&self) -> [i32; 2] {
         [self.width, self.height]
     }
@@ -501,38 +502,6 @@ impl Surface {
     /// 设置本帧的像素/文字裁剪矩形（上游状态卡的分层裁切用）；`None` 清除。
     pub fn set_clip_rect(&mut self, clip: Option<[i32; 4]>) {
         self.clip_rect = clip;
-    }
-
-    /// 直接编辑画布像素（预乘 BGRA），已排除画布外部；裁剪由调用方给出。
-    pub fn with_pixels(&mut self, render: impl FnOnce(&mut [[u8; 4]], usize, usize, [i32; 4])) {
-        let clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
-        let pixels = self.canvas.pixels_mut();
-        render(pixels, self.width as usize, self.height as usize, clip);
-    }
-
-    /// 以直通色 + 覆盖率把单个像素叠加到预乘画布上。
-    pub fn blend_straight(&mut self, x: i32, y: i32, [b, g, r]: [u8; 3], alpha: u8) {
-        let clip = self.clip_rect.unwrap_or([0, 0, self.view[0], self.view[1]]);
-        if alpha == 0
-            || x < clip[0].max(0)
-            || y < clip[1].max(0)
-            || x >= clip[2].min(self.width)
-            || y >= clip[3].min(self.height)
-        {
-            return;
-        }
-        let width = self.width as usize;
-        let pixels = self.canvas.pixels_mut();
-        let index = y as usize * width + x as usize;
-        blend(
-            &mut pixels[index],
-            [
-                premultiply(b, alpha),
-                premultiply(g, alpha),
-                premultiply(r, alpha),
-                alpha,
-            ],
-        );
     }
 
     /// 批量叠加（一次 GdiFlush）：`pixels` 为可编辑画布，`visit` 返回每个要画的像素。
@@ -674,10 +643,6 @@ impl Surface {
             self.last_mask = None;
         }
         unsafe { SetTextCharacterExtra(self.mask.dc, spacing) };
-    }
-
-    pub fn letter_spacing(&self) -> i32 {
-        self.letter_spacing
     }
 
     pub fn with_original<T>(&mut self, render: impl FnOnce(&mut Self) -> T) -> T {
