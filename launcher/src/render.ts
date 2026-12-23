@@ -1041,7 +1041,7 @@ const LP_ORDER = ['dialogue', 'lyrics', 'npc', 'policeRadio', 'policeStatus']
 // 旧设置程序的画布坐标：512×288 设计单位（16:9）
 const LP_W = 512
 const LP_H = 288
-const LP_GRIP = 8 // 边缘拖拽容差（画布单位）
+const LP_GRIP = 12 // 边缘拖拽容差（画布单位）：手柄小的时候更容易抓住
 
 type LpGesture = 'move' | 'width' | 'height' | 'both'
 const LP_CURSOR: Record<LpGesture, string> = {
@@ -1701,11 +1701,10 @@ export function leavePreviewFullscreen(): void {
 
 const PREVIEW_FRAME_WIDTH = 1024
 const PREVIEW_FRAME_HEIGHT = 576
-/// 静止帧按画布的设备像素渲染（高分屏不发糊，上限 4K）；拖动中用低一档分辨率
-/// 换 20~25fps 的同步帧，松手后再补一张高清帧。
+/// 静止帧与拖动中的同步帧用同一分辨率（按画布设备像素，最高 4K）：
+/// 拖动时如果换一档分辨率，画布位图会被重新缩放，字会先糊一下再变清楚。
 const PREVIEW_FRAME_MAX_WIDTH = 3840
-const PREVIEW_DRAG_WIDTH = 1400
-const PREVIEW_DRAG_INTERVAL = 45
+const PREVIEW_DRAG_INTERVAL = 90
 let previewFrameTimer: number | undefined
 let previewDragTimer: number | undefined
 let previewFrameSeq = 0
@@ -1753,9 +1752,8 @@ async function loadPreviewFrame(dragging = false): Promise<void> {
   if (!windowsPreview() || state.page !== 'preview' || !state.preview) return
   const seq = ++previewFrameSeq
   try {
-    const [frameWidth, frameHeight] = previewFrameSize(
-      dragging ? PREVIEW_DRAG_WIDTH : PREVIEW_FRAME_MAX_WIDTH,
-    )
+    // 拖动帧与静止帧同分辨率：位图尺寸不变，浏览器不会重新缩放。
+    const [frameWidth, frameHeight] = previewFrameSize(PREVIEW_FRAME_MAX_WIDTH)
     // 有背景图时让 DIB 留透明底，画布叠在背景图上；否则沿用不透明深色底。
     const transparent = !!previewBackdrop
     const buffer = await previewFrame(

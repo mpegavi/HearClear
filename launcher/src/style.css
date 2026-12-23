@@ -2557,3 +2557,17 @@ html.lp-fullscreen .lp-wrap {
   flex: 0 1 auto;
   min-width: 0;
 }
+
+/* 位置预览：画布尽量占满页面（去掉卡片边框与内边距），拖动区域更大 */
+#settings-content.is-preview .lp-card {
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.lp-grip {
+  width: 1.9%;
+  height: 3.4%;
+}
