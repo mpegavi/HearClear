@@ -2358,18 +2358,70 @@ function renderResourcesPage(): string {
 function renderAboutPage(): string {
   const boot = state.boot
   const platform = boot?.platform === 'windows' ? 'Windows 64 位' : 'macOS 开发预览'
-  return `<section class="adv-section card"><h3 class="adv-section-title">HearClear</h3>
-    <div class="about-hero">
-      <div class="about-name">
-        <b>HearClear</b>
-        <span class="about-version">版本 ${esc(boot?.version ?? '')} · 内置语音库 ${esc(boot?.bundledVersion ?? '')} · ${platform}</span>
-      </div>
-      <div class="about-body">
-        <p>它把游戏里的电台与播客、音乐歌词、NPC 对白和警频播报实时识别成字幕，直接叠加在游戏画面上；警频播报可以同时上屏多条，也可以另附一张实时更新的警情卡（追捕 / 区域警戒 / 目标特征 / 载具）。</p>
-        <p>所有识别都在本机完成，音频不会上传。字幕库装好以后，断网也能正常使用。</p>
-        <p>字幕库在「资源下载」页安装与更新；设置程序本身有新版本时，用下方「程序更新」里的「检查新版本」下载并自动安装。</p>
-      </div>
+  const language = resourceLanguageLabel()
+  const tags = [
+    platform,
+    'GPL-3.0-only',
+    `内置识别库 ${boot?.bundledVersion ?? ''}`,
+    '本地识别 · 不上传音频',
+    '离线可用',
+  ]
+  const features: { title: string; items: string[] }[] = [
+    {
+      title: '识别与字幕',
+      items: [
+        '电台与播客、音乐歌词（含剧情歌曲）、NPC 对白、警频播报四个独立频道，各装各的。',
+        '每个频道可单独选显示语言：中文优先 / 仅显示原文 / 中英双语。',
+        '警频播报可以同时上屏多条，并配一张实时更新的警情卡（常驻文字卡 / 动态状态卡两种外观）。',
+      ],
+    },
+    {
+      title: '样式与排版',
+      items: [
+        '每个区域独立设置字体、字间距、颜色、不透明度与字号；字号以 1920×1080 为基准。',
+        '字幕的位置与大小在「位置预览」里直接拖动，也能用 hud-layout.json 导入；歌词支持滚动与单行两种样式。',
+        '可关闭歌词的滚动、扫亮等动态效果；识别库与字幕语言包都能增量更新。',
+      ],
+    },
+    {
+      title: '资源与更新',
+      items: [
+        '四个识别库各自独立安装与更新，字幕语言包按语言单独更新。',
+        '设置程序可以检查并安装程序新版本：下载后校验大小与摘要，再自动替换。',
+        '识别库装好以后，断网也能继续识别与显示字幕。',
+      ],
+    },
+    {
+      title: '快捷键与隐私',
+      items: [
+        'Ctrl+Shift+U 打开设置，Ctrl+Shift+Y 切换全部字幕，Ctrl+Shift+1–4 分别开关四个频道。',
+        '音频识别全部在本机完成，不上传任何录音；配置与资源都只存在本地目录。',
+        '程序随 Mod 目录一起分发，不绑定特定加载器。',
+      ],
+    },
+  ]
+  return `<section class="adv-section card about-hero-card">
+    <div class="about-name">
+      <b>HearClear</b>
+      <span class="about-version">版本 ${esc(boot?.version ?? '')} · 数据库语言 ${esc(language)}</span>
     </div>
+    <div class="about-tags">${tags.map((tag) => `<span class="about-tag">${esc(tag)}</span>`).join('')}</div>
+    <div class="about-body">
+      <p>它把游戏里的电台与播客、音乐歌词、NPC 对白和警频播报实时识别成字幕，直接叠加在游戏画面上；警频播报可以同时上屏多条，也可以另附一张实时更新的警情卡（追捕 / 区域警戒 / 目标特征 / 载具）。</p>
+      <p>所有识别都在本机完成，音频不会上传。字幕库装好以后，断网也能正常使用。</p>
+      <p>字幕库在「资源下载」页安装与更新；设置程序本身有新版本时，用下方「程序更新」里的「检查新版本」下载并自动安装。</p>
+    </div>
+  </section>
+  <section class="adv-section card">
+    <h3 class="adv-section-title">功能要点</h3>
+    <div class="about-features">${features
+      .map(
+        (group) => `<div class="about-feature">
+          <span class="about-feature-title">${esc(group.title)}</span>
+          <ul>${group.items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
+        </div>`,
+      )
+      .join('')}</div>
   </section>
   <section class="adv-section card about-update-card">
     <div class="about-update-row">
@@ -2386,23 +2438,34 @@ function renderAboutPage(): string {
       <button type="button" class="btn primary about-update-btn" data-action="check-app-update" ${state.appUpdateBusy ? 'disabled' : ''}>${state.appUpdateBusy ? '正在处理…' : '检查新版本'}</button>
     </div>
   </section>
-  <section class="adv-section card"><h3 class="adv-section-title">使用要点</h3>
+  <section class="adv-section card">
+    <h3 class="adv-section-title">使用要点</h3>
     <ul class="about-list">
       <li><b>第一次使用：</b>在「资源下载」页安装需要的识别库（电台与播客 / 音乐歌词 / NPC 对白 / 警频播报，各自独立，可只装需要的），装完后在游戏里把对应频道关掉再打开，或重启游戏。</li>
       <li><b>调整外观：</b>「字体与同步」改每个区域的字体、字间距、显示语言与时间微调；「配色与字号」改颜色、不透明度与字号；「警频与警情」改警频模式与警情卡外观。</li>
-      <li><b>摆放位置：</b>「位置预览」里拖动各区域，拖右边 / 下边改大小；空格切换选区，方向键微调。</li>
+      <li><b>摆放位置：</b>「位置预览」里拖动各区域，拖右边 / 下边改大小；空格切换选区，方向键微调，靠近边缘或中线会自动吸附。</li>
       <li><b>快捷键：</b>默认 Ctrl+Shift+U 打开本设置、Ctrl+Shift+Y 切换全部字幕、Ctrl+Shift+1–4 分别开关四个频道；游戏窗口在前台时生效。</li>
-      <li><b>保存：</b>改完后点右下角「保存设置」，显示样式与快捷键立即生效；更换数据库语言或资源目录后需要重启游戏。</li>
+      <li><b>保存：</b>改完后点右下角「保存设置」，显示样式和快捷键立即生效；更换数据库语言或资源目录后需要重启游戏。</li>
     </ul>
+    <div class="about-shortcuts">
+      <div class="about-shortcut"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>U</kbd><span>打开设置窗口</span></div>
+      <div class="about-shortcut"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Y</kbd><span>显示 / 隐藏全部字幕</span></div>
+      <div class="about-shortcut"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>1</kbd><span>电台与播客</span></div>
+      <div class="about-shortcut"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>2</kbd><span>音乐歌词</span></div>
+      <div class="about-shortcut"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>3</kbd><span>NPC 对白</span></div>
+      <div class="about-shortcut"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>4</kbd><span>警频播报与警情卡</span></div>
+    </div>
   </section>
-  <section class="adv-section card"><h3 class="adv-section-title">更新与反馈</h3>
+  <section class="adv-section card">
+    <h3 class="adv-section-title">更新与反馈</h3>
     <ul class="about-list">
       <li><b>下载与更新：</b>github.com/mpegavi/hearclear-mods（Releases 页提供程序安装包与字幕库更新）。</li>
       <li><b>问题反馈：</b>在项目页面反馈时请附上：HearClear 版本（本页可见）、Windows 版本、涉及的频道，以及 hearclear.log 最后约 20 行。</li>
       <li><b>故障排查：</b>按快捷键没反应先看 Mod 目录里有没有 hearclear.log；频道显示「已加载」却没有字幕，检查频道开关与默认显示，并先确认游戏使用窗口化或无边框窗口模式。</li>
     </ul>
   </section>
-  <section class="adv-section card"><h3 class="adv-section-title">许可与致谢</h3>
+  <section class="adv-section card">
+    <h3 class="adv-section-title">许可与致谢</h3>
     <ul class="about-list">
       <li><b>程序：</b>采用 GPL-3.0-only 许可，详见随附 LICENSE。</li>
       <li><b>字体：</b>随包的 Source Han Sans SC、Roboto Condensed 采用 SIL Open Font License 1.1，许可文本见 HearClear-fonts/OFL-*.txt。</li>

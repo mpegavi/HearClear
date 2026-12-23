@@ -34,13 +34,27 @@ HearClear 是面向 **GTA VI** 的 Windows 实时字幕 Mod。它会随游戏一
 - 在设置程序的「位置预览」页可以预览并拖动、缩放各个字幕区域，也能选用 `hud-layout.json` 布局文件。
 - 字幕以透明覆盖层绘制，不会抢走游戏焦点。
 
+## 界面截图
+
+设置程序是重写后的新界面（Tauri 2，全部页面读写同一份 `hearclear.json`）：
+
+| 位置预览 | 配色与字号 |
+| --- | --- |
+| ![位置预览](docs/images/launcher/06-preview.png) | ![配色与字号](docs/images/launcher/04-appearance.png) |
+| **通用** | **资源下载** |
+| ![通用](docs/images/launcher/01-general.png) | ![资源下载](docs/images/launcher/07-resources.png) |
+| **频道状态** | **字体与同步** |
+| ![频道状态](docs/images/launcher/02-channels.png) | ![字体与同步](docs/images/launcher/03-font.png) |
+| **警频与警情** | **关于** |
+| ![警频与警情](docs/images/launcher/05-police.png) | ![关于](docs/images/launcher/08-about.png) |
+
 ## 发布包说明
 
 每次发布有两类东西：一个是**程序安装包**，直接下载解压即可；另一类是**字幕库和更新包**，由设置程序在线下载安装。
 
 ### 程序安装包
 
-`HearClear-vX.Y.Z-windows-x64.zip`（约 32 MB），在 [Releases](https://github.com/mpegavi/hearclear-mods/releases/latest) 下载。里面包含：
+`HearClear-vX.Y.Z-windows-x64.zip`（约 62 MB），在 [Releases](https://github.com/mpegavi/hearclear-mods/releases/latest) 下载。里面包含：
 
 | 文件 | 作用 |
 | --- | --- |

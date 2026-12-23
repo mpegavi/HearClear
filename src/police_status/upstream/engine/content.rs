@@ -381,6 +381,9 @@ fn draw_ticker(
     } else {
         0.0
     };
+    // 走马灯会把文字往左推，裁剪范围必须收在文字自己的矩形里：否则文字会滑到
+    // 左边的小图标（嫌犯头像、地点图标）上面，把图标盖住。
+    let clip = clip.map(|area| area.clipped(&rect));
     elements.push(Element::Text(TextRun {
         rect,
         text: shown,
@@ -1425,5 +1428,68 @@ impl Engine {
         }
         let _ = (cursor, placed);
         self.layout_settled = !self.layout_animating();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::police_status::upstream::scene::Metrics;
+
+    struct FakeMetrics;
+
+    impl Metrics for FakeMetrics {
+        fn advance(&self, text: &str, size: f32, _weight: Weight) -> f32 {
+            text.chars()
+                .map(|ch| if ch.is_ascii() { size * 0.55 } else { size })
+                .sum()
+        }
+
+        fn line_height(&self, size: f32, _weight: Weight) -> f32 {
+            (size * 1.32).round().max(1.0)
+        }
+    }
+
+    /// 走马灯文字只能在自己的矩形里滚动，不能滑到左边的小图标上。
+    #[test]
+    fn ticker_text_is_clipped_to_its_own_rect() {
+        let mut tickers = BTreeMap::new();
+        let mut elements: Vec<Element> = Vec::new();
+        let rect = Rect::new(40.0, 0.0, 100.0, 20.0);
+        // 调用方给了一个很宽的裁剪范围（整列），走马灯照样不能越过文字矩形。
+        let wide = Rect::new(0.0, 0.0, 300.0, 100.0);
+        draw_ticker(
+            &mut tickers,
+            true,
+            &mut elements,
+            "person-line",
+            "很长很长很长很长很长很长很长很长很长很长的描述文字",
+            rect,
+            14.0,
+            Weight::Medium,
+            Color::rgba(1.0, 1.0, 1.0, 1.0),
+            false,
+            28.0,
+            &FakeMetrics,
+            0.0,
+            false,
+            true,
+            Some(wide),
+        );
+        let run = elements
+            .iter()
+            .find_map(|element| match element {
+                Element::Text(run) => Some(run.clone()),
+                _ => None,
+            })
+            .expect("ticker must draw a text run");
+        let clip = run.clip.expect("ticker text must be clipped");
+        assert!(
+            clip.x >= rect.x - 0.01,
+            "走马灯不能越过文字左边界（小图标会被盖住）：clip {:?} rect {:?}",
+            clip,
+            rect
+        );
+        assert!((clip.w - rect.w).abs() < 0.01, "裁剪宽度应等于文字宽度");
     }
 }

@@ -6212,8 +6212,11 @@ impl CardLayout {
             if timed {
                 // 预留宽度用契约常量（覆盖所有可能出现的桶文字），不随当前文字
                 // 变——按当前文字预留会让每次跳桶都把整行宽度抖一下。
-                let reserved = (f64::from(age_size) * AGE_COLUMN_EM).round() as i32;
-                minimum.max(reserved).min((content_width / 3).max(1))
+                // 时间文字画在 [text_right + gap, right]，可用宽度是 age_column - gap，
+                // 所以预留要把 gap 也加进去；上限放到内容区一半，窄卡也不至于把
+                // 时间桶压到 5 em 以下被截断。
+                let reserved = (f64::from(age_size) * AGE_COLUMN_EM).round() as i32 + gap;
+                minimum.max(reserved).min((content_width / 2).max(1))
             } else {
                 0
             }
@@ -6258,7 +6261,7 @@ impl CardLayout {
                 0
             } else {
                 (surface.text_width(&text, label_size, true) + line_gap)
-                    .min((content_width / 3).max(1))
+                    .min((content_width / 2).max(1))
             };
             labels.push(text);
             label_columns.push(column);
@@ -6291,7 +6294,7 @@ impl CardLayout {
                 if block.people.len() == 2 && block.layout == display_model::Layout::PeopleGrid {
                     let column_gap = gap;
                     let column_width = (content_width - column_gap) / 2;
-                    if column_width >= (font * 6).max(80) {
+                    if column_width >= (font * 5).max(80) {
                         let left = &block.people[0];
                         let right = &block.people[1];
                         let measure_person = |surface: &mut Surface,
@@ -6336,8 +6339,8 @@ impl CardLayout {
                                         &left.label,
                                         None,
                                         column_width,
-                                        [label_size, age_size],
-                                        true,
+                                        [font, age_size],
+                                        false,
                                         0,
                                     )),
                                     Some(CardText::measure(
@@ -6345,8 +6348,8 @@ impl CardLayout {
                                         &right.label,
                                         None,
                                         column_width,
-                                        [label_size, age_size],
-                                        true,
+                                        [font, age_size],
+                                        false,
                                         0,
                                     )),
                                 ),
@@ -6402,8 +6405,8 @@ impl CardLayout {
                                 &person.label,
                                 None,
                                 content_width,
-                                [label_size, age_size],
-                                true,
+                                [font, age_size],
+                                false,
                                 0,
                             )),
                         });
@@ -6433,18 +6436,20 @@ impl CardLayout {
             }
             let narrow = !labels[index].is_empty();
             let label_column = label_columns[index];
+            // 有段名的块：正文整块都缩进到段名列之后（首行与折行续行对齐），
+            // 折行宽度也按这个宽度算。
+            let block_width = if narrow {
+                (content_width - label_column).max(1)
+            } else {
+                content_width
+            };
             let mut first = true;
             for line in &block.lines {
-                let first_width = if first && narrow {
-                    (content_width - label_column).max(1)
-                } else {
-                    content_width
-                };
                 for (part, text) in CardText::measure_spans(
                     surface,
                     &line.spans,
                     line.time.as_ref(),
-                    first_width,
+                    block_width,
                     [font, age_size],
                     age_column(font * 6),
                 )
@@ -7062,11 +7067,8 @@ fn draw_card_dim(
             out_rows.push((row.identity, text, top));
         }
         drawn_rects.push((top, end));
-        let offset = if row.label {
-            layout.label_columns[row.block]
-        } else {
-            0
-        };
+        // 整个块都缩进到段名列之后（不只是带段名的那一行），折行续行才和首行对齐。
+        let offset = layout.label_columns[row.block];
         if row.label {
             // 段名画在缩进列里：基线跟着正文首行走，高度给足，别把下半截切掉。
             let label_top = top + (style.font_size - layout.label_size).max(0) * 88 / 100;
@@ -7142,11 +7144,17 @@ fn draw_card_dim(
         if *y >= limit {
             continue;
         }
+        // 幽灵行（被删掉的旧事实）也要按实测行高给足高度，不能拿字号当行高，
+        // 否则淡出时文字下半截会被裁掉一截。
+        let encoded = encode(text);
+        let ghost_height = surface
+            .measure(&encoded, (right - padding).max(1), style.font_size, false, LEFT | SINGLE)
+            .max(1);
         // 布局变化后旧 y 可能已经压在新行上：那一行现在是有效文字，幽灵
         // 不能被画到它上面去（否则会出现叠字/残影）。
         if drawn_rects
             .iter()
-            .any(|(top, end)| *y < *end && *top < (*y + style.font_size).min(limit))
+            .any(|(top, end)| *y < *end && *top < (*y + ghost_height).min(limit))
         {
             continue;
         }
@@ -7158,8 +7166,8 @@ fn draw_card_dim(
             age.as_secs_f32() / CARD_EXIT_FADE.as_secs_f32(),
         ));
         surface.text(
-            &encode(text),
-            [padding, *y, right, (*y + style.font_size).min(limit)],
+            &encoded,
+            [padding, *y, right, (*y + ghost_height).min(limit)],
             style.font_size,
             false,
             LEFT | SINGLE,
