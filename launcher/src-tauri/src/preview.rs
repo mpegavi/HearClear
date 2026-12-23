@@ -27,6 +27,10 @@ struct Request {
     height: i32,
     /// 留出透明底（前端自己铺背景图/网格）：不清底色、回传直通 alpha。
     transparent: bool,
+    /// 当前选中的模块键：画在最上层（重叠时选中项的文字不被别的模块盖住）。
+    selected: Option<String>,
+    /// 拖动中：请求按节流方式重排，且前端用较低分辨率换更快的同步帧。
+    dragging: bool,
     reply: Sender<Result<Frame, String>>,
 }
 
@@ -62,6 +66,7 @@ fn spawn_worker(directory: PathBuf) -> Sender<Request> {
 }
 
 /// 请求渲染一帧。`width`/`height` 是画布位图的像素尺寸（16:9）。
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     directory: &Path,
     settings: Settings,
@@ -69,6 +74,8 @@ pub fn render(
     width: i32,
     height: i32,
     transparent: bool,
+    selected: Option<String>,
+    dragging: bool,
 ) -> Result<Frame, String> {
     let sender = worker(directory)?;
     let (reply, receiver) = mpsc::channel();
@@ -79,6 +86,8 @@ pub fn render(
             width,
             height,
             transparent,
+            selected,
+            dragging,
             reply,
         })
         .map_err(|_| "预览渲染线程已退出。".to_owned())?;
@@ -99,8 +108,9 @@ fn render_frame(
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
 
-    let width = request.width.clamp(160, 1920);
-    let height = request.height.clamp(90, 1080);
+    // 预览帧按画布的设备像素渲染（高分屏不再放大发糊），上限放到 4K。
+    let width = request.width.clamp(160, 3840);
+    let height = request.height.clamp(90, 2160);
     let settings = &request.settings;
     let layout = request.layout.as_ref();
     let lyrics_mode = settings.subtitle_styles.lyrics_mode(layout);
@@ -151,6 +161,13 @@ fn render_frame(
             .min(f64::from(height) / 1080.0) as f32;
         let mut lines = serde_json::Map::new();
 
+        if request.dragging {
+            painter.begin_drag();
+        } else {
+            painter.end_drag();
+        }
+        let mut prepared: Vec<(Module, [i32; 4], HudPanel)> =
+            Vec::with_capacity(Module::ALL.len());
         for module in Module::ALL {
             let device = HudPanel::place(module, [1920, 1080], settings, layout);
             let [x, y, w, h] = device.bounds;
@@ -168,15 +185,30 @@ fn render_frame(
                     None => serde_json::Value::Null,
                 },
             );
-            painter.draw(
-                dc,
-                module,
-                [left, top, box_width, box_height],
-                panel,
-                settings,
-                layout,
-                preview_scale,
-            );
+            prepared.push((module, [left, top, box_width, box_height], panel));
+        }
+        // 选中的模块最后画（最上层）：模块重叠时选它就能看到自己的内容。
+        let mut order: Vec<Module> = Module::ALL.to_vec();
+        if let Some(selected) = request
+            .selected
+            .as_deref()
+            .and_then(|key| Module::ALL.into_iter().find(|module| module_key(*module) == key))
+        {
+            order.retain(|module| *module != selected);
+            order.push(selected);
+        }
+        for module in order {
+            if let Some((_, rect, panel)) = prepared.iter().find(|(item, _, _)| *item == module) {
+                painter.draw(
+                    dc,
+                    module,
+                    *rect,
+                    *panel,
+                    settings,
+                    layout,
+                    preview_scale,
+                );
+            }
         }
 
         // 先把像素拷出来再释放位图（DeleteObject 之后 bits 就失效了）。

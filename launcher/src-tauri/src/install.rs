@@ -10,8 +10,8 @@ use hearclear::full_package::{self, BundlePart, RemoteArchive, ZipEntry};
 use hearclear::release_catalog::{Fetcher, Source};
 use hearclear::{
     database_version::{
-        installed_details, installed_version, managed_path, same_content, DatabaseVersion,
-        BUNDLED_VERSION,
+        installed_database_root, installed_details, installed_version, managed_path, same_content,
+        DatabaseVersion, BUNDLED_VERSION,
     },
     radio::{Channel, Radio},
     resource_prepare, Result,
@@ -108,11 +108,16 @@ pub fn fetch(
         status(format!("正在读取完整包 {} 的资源目录…", tag));
         progress(0, 0);
         let mut source = BundleSource::new(pack, parts, download.revision.as_deref(), cache)?;
-        let needed = source.disk_need();
+        let mut needed = source.disk_need();
+        // 新库校验通过之前旧的已装库不会删，装包过程中新旧两份同时占盘；
+        // 可用空间要连旧库一起算，否则会拖到解压一半才磁盘写满。
+        if let Ok(Some(existing)) = installed_database_root(root, pack.channel()) {
+            needed = needed.saturating_add(directory_bytes(&existing));
+        }
         let free = free_bytes(root).unwrap_or(u64::MAX);
         if free < needed {
             return Err(format!(
-                "磁盘空间不足：从完整包 {} 安装{}需要约 {}，当前可用 {}。请清理后重试。",
+                "磁盘空间不足：从完整包 {} 安装{}需要约 {}（含安装期间保留的已装库），当前可用 {}。请清理磁盘后重试。",
                 tag,
                 pack.label(),
                 size_text(needed),
@@ -821,6 +826,28 @@ fn write_stamp(path: &Path, stamp: &Path, item: &Download) -> Result<()> {
 }
 
 /// 目标卷的可用空间。查不到就按"空间充足"处理（安装前还有一次实际写入校验）。
+/// 统计目录下所有文件的总字节数（用于把「旧库保留到新库校验通过」算进磁盘需求）。
+fn directory_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
 fn free_bytes(path: &Path) -> Result<u64> {
     Ok(fs2::available_space(path).unwrap_or(u64::MAX))
 }

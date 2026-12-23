@@ -848,6 +848,8 @@ async fn preview_frame(
     width: i32,
     height: i32,
     transparent: bool,
+    selected: Option<String>,
+    dragging: bool,
 ) -> Result<tauri::ipc::Response, String> {
     let parsed = parse_settings(settings)?;
     let directory = data_dir();
@@ -856,7 +858,9 @@ async fn preview_frame(
         .then(|| parsed.load_hud_layout(&directory).ok().flatten())
         .flatten();
     let frame = tauri::async_runtime::spawn_blocking(move || {
-        preview::render(&directory, parsed, layout, width, height, transparent)
+        preview::render(
+            &directory, parsed, layout, width, height, transparent, selected, dragging,
+        )
     })
     .await
     .map_err(|error| error.to_string())??;

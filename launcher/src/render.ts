@@ -1427,6 +1427,7 @@ function lpSetModulePx(module: string, [x, y, width, height]: [number, number, n
   m.height = m.pxHeight / 1080
   m.readoutY = m.topAligned ? m.pxY : m.pxY + m.pxHeight
   lpUpdateDom()
+  requestDragPreviewFrame()
 }
 
 /// 旧程序 `hud_layout::footprint` 的移植：1920×1080 上的名义尺寸。
@@ -1532,6 +1533,12 @@ function lpStartDrag(event: PointerEvent, stage: HTMLElement, module: string, ge
         const wrap = lpWrapAfterDrag(module, nominal[0], startScale, startWrap, dx / fit)
         setPath(state.settings, `${block}.wrap_width`, wrap)
         deletePath(state.settings, `${block}.size`)
+        // 换行宽度改了框宽，立刻让框和画布跟着变（后端在松手时再精确重算）。
+        const width = Math.min(
+          viewW - origin[0],
+          Math.max(1, nominal[0] * wrap * startScale * fit),
+        )
+        lpSetModulePx(module, [origin[0], origin[1], width, origin[3]])
       }
       return
     }
@@ -1690,7 +1697,13 @@ export function leavePreviewFullscreen(): void {
 
 const PREVIEW_FRAME_WIDTH = 1024
 const PREVIEW_FRAME_HEIGHT = 576
+/// 静止帧按画布的设备像素渲染（高分屏不发糊，上限 4K）；拖动中用低一档分辨率
+/// 换 20~25fps 的同步帧，松手后再补一张高清帧。
+const PREVIEW_FRAME_MAX_WIDTH = 3840
+const PREVIEW_DRAG_WIDTH = 1400
+const PREVIEW_DRAG_INTERVAL = 45
 let previewFrameTimer: number | undefined
+let previewDragTimer: number | undefined
 let previewFrameSeq = 0
 
 function windowsPreview(): boolean {
@@ -1698,34 +1711,57 @@ function windowsPreview(): boolean {
 }
 
 /// 当前画布在屏幕上的像素尺寸（CSS 宽 × devicePixelRatio），用来决定渲染分辨率。
-function previewFrameSize(): [number, number] {
+function previewFrameSize(maxWidth = PREVIEW_FRAME_MAX_WIDTH): [number, number] {
   const stage = document.getElementById('lp-stage')
   const rect = stage?.getBoundingClientRect()
   const cssWidth = rect && rect.width > 0 ? rect.width : PREVIEW_FRAME_WIDTH
-  const dpr = window.devicePixelRatio || 1
-  let width = Math.round(Math.min(1920, Math.max(960, cssWidth * dpr)))
-  width = Math.round(width / 16) * 16
+  const dpr = Math.max(window.devicePixelRatio || 1, 1)
+  let width = Math.round(Math.min(maxWidth, Math.max(960, Math.ceil(cssWidth * dpr))))
+  width = Math.max(16, Math.round(width / 16) * 16)
   return [width, Math.round((width * 9) / 16)]
 }
 
 /// 安排一次真实渲染帧（切进页面、拖动松手、重置、缩放之后调用，50ms 去抖）。
 function schedulePreviewFrame(delay = 50): void {
   if (!windowsPreview() || state.page !== 'preview') return
+  if (previewDragTimer !== undefined) {
+    window.clearTimeout(previewDragTimer)
+    previewDragTimer = undefined
+  }
   if (previewFrameTimer !== undefined) window.clearTimeout(previewFrameTimer)
   previewFrameTimer = window.setTimeout(() => {
     previewFrameTimer = undefined
-    void loadPreviewFrame()
+    void loadPreviewFrame(false)
   }, delay)
 }
 
-async function loadPreviewFrame(): Promise<void> {
+/// 拖动中的同步帧：节流（不是去抖），让画布上的文字跟着框一起动，而不是松手才动。
+function requestDragPreviewFrame(): void {
+  if (!windowsPreview() || state.page !== 'preview') return
+  if (previewDragTimer !== undefined) return
+  previewDragTimer = window.setTimeout(() => {
+    previewDragTimer = undefined
+    void loadPreviewFrame(true)
+  }, PREVIEW_DRAG_INTERVAL)
+}
+
+async function loadPreviewFrame(dragging = false): Promise<void> {
   if (!windowsPreview() || state.page !== 'preview' || !state.preview) return
   const seq = ++previewFrameSeq
   try {
-    const [frameWidth, frameHeight] = previewFrameSize()
+    const [frameWidth, frameHeight] = previewFrameSize(
+      dragging ? PREVIEW_DRAG_WIDTH : PREVIEW_FRAME_MAX_WIDTH,
+    )
     // 有背景图时让 DIB 留透明底，画布叠在背景图上；否则沿用不透明深色底。
     const transparent = !!previewBackdrop
-    const buffer = await previewFrame(state.settings, frameWidth, frameHeight, transparent)
+    const buffer = await previewFrame(
+      state.settings,
+      frameWidth,
+      frameHeight,
+      transparent,
+      state.selectedModule,
+      dragging,
+    )
     if (seq !== previewFrameSeq) return
     const view = new DataView(buffer)
     const headerLength = view.getUint32(0, true)
@@ -1772,6 +1808,8 @@ function paintPreviewCanvas(): void {
   if (canvas.height !== image.height) canvas.height = image.height
   const context = canvas.getContext('2d')
   if (!context) return
+  context.imageSmoothingEnabled = true
+  context.imageSmoothingQuality = 'high'
   context.putImageData(new ImageData(image.pixels as Uint8ClampedArray<ArrayBuffer>, image.width, image.height), 0, 0)
   document.getElementById('lp-stage')?.classList.add('has-image')
 }
@@ -2232,7 +2270,12 @@ function renderResourcesPage(): string {
         <button type="button" class="btn primary" data-action="install-selected" ${count > 0 ? '' : 'disabled'}>下载并安装所选</button>
       </div>`
 
-  return header + table + footer
+  const errors = state.installErrors.length
+    ? `<section class="adv-section card res-error-card" role="alert"><h3 class="adv-section-title">上次安装的错误</h3><ul class="res-error-list">${state.installErrors
+        .map((error) => `<li>${esc(error)}</li>`)
+        .join('')}</ul></section>`
+    : ''
+  return header + table + errors + footer
 }
 
 function renderAboutPage(): string {

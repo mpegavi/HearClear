@@ -2073,13 +2073,17 @@ mark {
   position: relative;
 }
 
+/* 读数放到画布下方（不再浮在画面上）：不会遮住底部的字幕 / 歌词区域 */
 .lp-readout-dock {
-  position: absolute;
-  right: 22px;
-  bottom: 20px;
-  z-index: 5;
-  max-width: calc(100% - 44px);
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 4px 0;
   pointer-events: none;
+}
+
+.lp-readout-dock .lp-readout {
+  border-radius: 999px;
 }
 
 .lp-readout {
@@ -2435,4 +2439,58 @@ html.lp-fullscreen .lp-wrap {
 
 .channel-live-note:empty {
   display: none;
+}
+
+
+/* 资源下载：上次安装的错误清单（常驻，不会像顶部提示那样被忽略） */
+.res-error-card {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
+
+.res-error-list {
+  margin: 0;
+  padding: 0 18px 14px 34px;
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.res-error-list li {
+  margin-bottom: 6px;
+}
+
+.res-error-list li:last-child {
+  margin-bottom: 0;
+}
+
+/* 位置预览：把读数放到画布下方后，收紧一点上下留白，把高度还给画布 */
+.settings-scroll.is-preview {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.settings-scroll.is-preview .lp-card {
+  padding-top: 6px;
+}
+
+.lp-bar {
+  padding-bottom: 5px;
+}
+
+.lp-modules {
+  padding-bottom: 5px;
+}
+
+.lp-card .lp-wrap {
+  padding-bottom: 4px;
+}
+
+.lp-readout-dock {
+  padding-top: 4px;
+}
+
+.lp-readout {
+  padding: 4px 11px;
 }

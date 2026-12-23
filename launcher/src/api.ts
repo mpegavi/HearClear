@@ -213,4 +213,6 @@ export const previewFrame = (
   width: number,
   height: number,
   transparent: boolean,
-) => invoke<ArrayBuffer>('preview_frame', { settings, width, height, transparent })
+  selected: string,
+  dragging: boolean,
+) => invoke<ArrayBuffer>('preview_frame', { settings, width, height, transparent, selected, dragging })
