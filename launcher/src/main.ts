@@ -6,8 +6,10 @@ import {
   refreshChannelLive,
   refreshResourceStatus,
   renderShell,
+  resetPreviewCache,
   setNotice,
   setSaving,
+  syncResourceScope,
   wireShell,
 } from './render'
 import { state } from './state'
@@ -18,6 +20,7 @@ async function main(): Promise<void> {
   state.settings = boot.settings
   state.saved = structuredClone(boot.settings)
   state.defaults = boot.defaults
+  state.resourceScope = `${String(boot.settings.resource_dir ?? '')}|${String(boot.settings.language ?? '')}`
 
   document.getElementById('app')!.innerHTML = renderShell()
   wireShell(handleSave, handleDiscard)
@@ -86,6 +89,9 @@ async function handleSave(): Promise<void> {
 
 function handleDiscard(): void {
   state.settings = structuredClone(state.saved)
+  // 位置预览的几何是拖动时在前端改过的，放弃修改后要重新向后端算一遍。
+  resetPreviewCache()
+  syncResourceScope()
   setNotice('已放弃修改', false)
   drawCurrentPage()
 }

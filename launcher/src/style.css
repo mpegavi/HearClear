@@ -2571,3 +2571,65 @@ html.lp-fullscreen .lp-wrap {
   width: 1.9%;
   height: 3.4%;
 }
+
+/* 读数固定宽度：拖动时数字长短变化不会让头部换行、把画布挤小 */
+.lp-bar .lp-readout {
+  flex: 0 0 auto;
+  width: 396px;
+  max-width: 42%;
+}
+
+/* 关于页：程序更新卡片（按钮更显眼） */
+.about-update-card {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--accent) 10%, transparent), transparent 55%),
+    var(--panel);
+  padding: 6px 0 4px;
+}
+
+.about-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 4px 18px 10px;
+  flex-wrap: wrap;
+}
+
+.about-update-info {
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.about-update-card .adv-section-title {
+  padding: 8px 0 6px;
+}
+
+.about-update-lead {
+  margin: 0 0 4px;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.about-update-lead b {
+  color: var(--fg);
+}
+
+.about-update-status {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.about-update-btn {
+  flex: none;
+  min-width: 136px;
+  height: 38px;
+  padding: 0 18px;
+  font-size: 13.5px;
+  font-weight: 700;
+}

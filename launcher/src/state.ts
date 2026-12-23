@@ -23,6 +23,8 @@ export interface State {
   resources: ResourceStatus | null
   /// 频道页「资源 / 游戏内状态」（来自 Rust 的 channel_live，约 650ms 刷新一次）。
   channelLive: ChannelLive | null
+  /// 当前「资源目录|数据库语言」组合：变了就要丢掉识别库状态 / 更新结果重新查。
+  resourceScope: string
   resourcesBusy: boolean
   /// 最近一次“检查更新”的结果（识别库目录 + 语言包索引 + 已装状态）。
   updates: UpdateCheck | null
@@ -45,6 +47,8 @@ export interface State {
   previewBusy: boolean
   /// 位置预览里当前选中的模块（blocks 的键名）。
   selectedModule: string
+  /// 位置预览是否处于全屏（全屏时按钮变成「退出全屏」）。
+  previewFullscreen: boolean
   /// Windows 上由 PreviewPainter 渲染的预览帧（RGBA）与各模块可显示行数。
   previewImage: { width: number; height: number; pixels: Uint8ClampedArray } | null
   previewLines: Record<string, number | null> | null
@@ -68,6 +72,7 @@ export const state: State = {
   capturing: null,
   resources: null,
   channelLive: null,
+  resourceScope: '',
   resourcesBusy: false,
   updates: null,
   updatesBusy: false,
@@ -84,6 +89,7 @@ export const state: State = {
   preview: null,
   previewBusy: false,
   selectedModule: 'dialogue',
+  previewFullscreen: false,
   previewImage: null,
   previewLines: null,
   appUpdateBusy: false,

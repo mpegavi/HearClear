@@ -251,17 +251,6 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
 
   content.addEventListener('change', (event) => {
     const target = event.target as HTMLElement
-    if (target.id === 'lp-bg-file') {
-      const input = target as HTMLInputElement
-      const file = input.files?.[0]
-      input.value = ''
-      if (!file || !file.type.startsWith('image/')) return
-      if (previewBackdrop) URL.revokeObjectURL(previewBackdrop)
-      previewBackdrop = URL.createObjectURL(file)
-      drawCurrentPage()
-      schedulePreviewFrame(10)
-      return
-    }
     if (target.matches('[data-select]')) {
       toggleSelection(target.dataset.select!, (target as HTMLInputElement).checked)
       return
@@ -321,6 +310,10 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
       void runAppUpdate()
       return
     }
+    if (target.closest('[data-action="install-selected"]')) {
+      void startInstall()
+      return
+    }
     const browse = target.closest<HTMLElement>('[data-browse-path]')
     if (browse) {
       const kind = browse.dataset.browsePath as 'file' | 'directory'
@@ -333,10 +326,6 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
           commit()
         })
         .catch((error) => setNotice(typeof error === 'string' ? error : String(error), true))
-      return
-    }
-    if (target.closest('[data-action="install-selected"]')) {
-      void startInstall()
       return
     }
     if (target.closest('[data-action="install-free-space"]')) {
@@ -359,18 +348,6 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
     }
     if (target.closest('[data-action="toggle-fullscreen"]')) {
       void togglePreviewFullscreen()
-      return
-    }
-    if (target.closest('[data-action="pick-backdrop"]')) {
-      document.getElementById('lp-bg-file')?.click()
-      return
-    }
-    if (target.closest('[data-action="clear-backdrop"]')) {
-      if (previewBackdrop) URL.revokeObjectURL(previewBackdrop)
-      previewBackdrop = null
-      state.previewImage = null
-      drawCurrentPage()
-      schedulePreviewFrame(10)
       return
     }
     if (target.closest('[data-action="reset-preview"]')) {
@@ -420,7 +397,7 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
   // 搜索快捷键：/ 或 Ctrl/⌘+K 聚焦搜索，Esc 清空。
   window.addEventListener('keydown', (event) => {
     if (state.capturing) return
-    if (previewFullscreen && event.key === 'Escape') {
+    if (state.previewFullscreen && event.key === 'Escape') {
       event.preventDefault()
       void togglePreviewFullscreen(false)
       return
@@ -522,7 +499,21 @@ function applyInputChange(target: HTMLElement): void {
   commit()
 }
 
+/// 资源目录或数据库语言变了：识别库状态、可更新目录、频道状态都要重新查。
+/// 以前只改了配置不回查，切到频道/资源页会看到旧目录的结果。
+export function syncResourceScope(): void {
+  const scope = `${String(getPath(state.settings, 'resource_dir') ?? '')}|${String(getPath(state.settings, 'language') ?? '')}`
+  if (scope === state.resourceScope) return
+  state.resourceScope = scope
+  state.resources = null
+  state.updates = null
+  state.updatesError = null
+  state.channelLive = null
+  state.selectedResources = []
+}
+
 function commit(): void {
+  syncResourceScope()
   drawCurrentPage()
 }
 
@@ -1054,8 +1045,6 @@ const LP_CURSOR: Record<LpGesture, string> = {
 let lpDragging = false
 let previewError = false
 let resourceError = false
-/// 预览背景图（本地选的截图，blob URL；只在本会话内有效，不写配置）。
-let previewBackdrop: string | null = null
 
 const previewModule = (key: string) => state.preview?.modules[key]
 
@@ -1676,19 +1665,20 @@ export function fitPreviewStage(): void {
   requestAnimationFrame(apply)
 }
 
-let previewFullscreen = false
-
 /// 全屏预览：窗口切到全屏并隐藏标题栏/导航/底栏，画布铺满整屏（Esc 退出）。
+///
+/// 按钮文案跟着状态变（全屏 ↔ 退出全屏），再点一次即可退出。
 export async function togglePreviewFullscreen(force?: boolean): Promise<void> {
-  const next = force ?? !previewFullscreen
+  const next = force ?? !state.previewFullscreen
   try {
     const { getCurrentWindow } = await import('@tauri-apps/api/window')
     await getCurrentWindow().setFullscreen(next)
   } catch {
     // 非 Tauri 环境（例如无头浏览器预览）：只用 CSS 全屏
   }
-  previewFullscreen = next
+  state.previewFullscreen = next
   document.documentElement.classList.toggle('lp-fullscreen', next)
+  if (state.page === 'preview') drawCurrentPage()
   fitPreviewStage()
   window.setTimeout(() => fitPreviewStage(), 120)
   window.setTimeout(() => fitPreviewStage(), 300)
@@ -1696,7 +1686,7 @@ export async function togglePreviewFullscreen(force?: boolean): Promise<void> {
 }
 
 export function leavePreviewFullscreen(): void {
-  if (previewFullscreen) void togglePreviewFullscreen(false)
+  if (state.previewFullscreen) void togglePreviewFullscreen(false)
 }
 
 const PREVIEW_FRAME_WIDTH = 1024
@@ -1754,13 +1744,10 @@ async function loadPreviewFrame(dragging = false): Promise<void> {
   try {
     // 拖动帧与静止帧同分辨率：位图尺寸不变，浏览器不会重新缩放。
     const [frameWidth, frameHeight] = previewFrameSize(PREVIEW_FRAME_MAX_WIDTH)
-    // 有背景图时让 DIB 留透明底，画布叠在背景图上；否则沿用不透明深色底。
-    const transparent = !!previewBackdrop
     const buffer = await previewFrame(
       state.settings,
       frameWidth,
       frameHeight,
-      transparent,
       state.selectedModule,
       dragging,
     )
@@ -1773,20 +1760,6 @@ async function loadPreviewFrame(dragging = false): Promise<void> {
       lines: Record<string, number | null>
     }
     const pixels = new Uint8ClampedArray(buffer, 4 + headerLength)
-    if (transparent) {
-      // 兜底：若系统 AlphaBlend 没有写回目标 alpha（整帧全透明），退回不透明显示，
-      // 免得预览只剩几何框；否则透明像素自然露出下面的背景图。
-      let visible = false
-      for (let index = 3; index < pixels.length; index += 4) {
-        if (pixels[index] !== 0) {
-          visible = true
-          break
-        }
-      }
-      if (!visible) {
-        for (let index = 3; index < pixels.length; index += 4) pixels[index] = 255
-      }
-    }
     state.previewImage = {
       width: header.width,
       height: header.height,
@@ -2171,7 +2144,6 @@ function renderPreviewPage(): string {
     return `<section class="adv-section card"><h3 class="adv-section-title">位置预览</h3>
       <p class="section-desc">${previewError ? '无法计算各区域位置（配置格式可能有问题）。' : '正在按当前配置计算各区域位置…'}</p></section>`
   }
-  const backdrop = previewBackdrop
   return `<section class="adv-section card lp-card">
     <div class="lp-bar" title="拖动移动 · 拖右边/下边改大小 · 空格切换选区 · 方向键微调（Shift ×10）">
       <span class="lp-title">位置预览</span>
@@ -2186,21 +2158,18 @@ function renderPreviewPage(): string {
       <span class="grow"></span>
       <span class="lp-mode" id="lp-mode">${esc(lpLyricsLabel())}</span>
       <span class="lp-readout" id="lp-readout">${lpReadoutHtml()}</span>
-      <button type="button" class="btn sm ghost lp-btn" data-action="pick-backdrop" title="选一张游戏截图作为预览背景（仅本会话）">${backdrop ? '换背景' : '背景图'}</button>
-      ${backdrop ? '<button type="button" class="btn sm ghost lp-btn" data-action="clear-backdrop" title="恢复默认深色背景">清除背景</button>' : ''}
       <button type="button" class="btn sm ghost lp-btn" data-action="reset-preview" title="把各区域的位置与大小恢复默认">${ICON_RESET}<span>重置</span></button>
-      <button type="button" class="btn sm ghost lp-btn" data-action="toggle-fullscreen" title="全屏预览（Esc 退出）"><span>全屏</span></button>
+      <button type="button" class="btn sm ghost lp-btn" data-action="toggle-fullscreen" title="${
+        state.previewFullscreen ? '退出全屏预览（Esc）' : '全屏预览（Esc 退出）'
+      }"><span>${state.previewFullscreen ? '退出全屏' : '全屏'}</span></button>
     </div>
     <div class="lp-wrap">
       <div class="lp-stage-wrap">
-        <div class="lp-stage${windowsPreview() ? ' is-native' : ''}${backdrop ? ' has-backdrop' : ''}" id="lp-stage" tabindex="0" role="application" aria-label="字幕位置预览">${
-          backdrop ? `<img class="lp-backdrop" src="${esc(backdrop)}" alt="" draggable="false">` : ''
-        }${
+        <div class="lp-stage${windowsPreview() ? ' is-native' : ''}" id="lp-stage" tabindex="0" role="application" aria-label="字幕位置预览">${
           windowsPreview() ? '<canvas class="lp-canvas" id="lp-canvas" aria-hidden="true"></canvas>' : ''
         }<div class="lp-overlay" id="lp-overlay">${lpStageHtml()}</div></div>
       </div>
     </div>
-    <input type="file" id="lp-bg-file" accept="image/*" hidden>
   </section>`
 }
 
@@ -2295,17 +2264,23 @@ function renderAboutPage(): string {
       <div class="about-body">
         <p>它把游戏里的电台与播客、音乐歌词、NPC 对白和警频播报实时识别成字幕，直接叠加在游戏画面上；警频播报可以同时上屏多条，也可以另附一张实时更新的警情卡（追捕 / 区域警戒 / 目标特征 / 载具）。</p>
         <p>所有识别都在本机完成，音频不会上传。字幕库装好以后，断网也能正常使用。</p>
-        <p>字幕库在「资源下载」页安装与更新；程序本身有新版本时，可以在本页检查并更新。</p>
+        <p>字幕库在「资源下载」页安装与更新；设置程序本身有新版本时，用下方「程序更新」里的「检查新版本」下载并自动安装。</p>
       </div>
-      <div class="about-update">
-        <button type="button" class="btn sm" data-action="check-app-update" ${state.appUpdateBusy ? 'disabled' : ''}>${state.appUpdateBusy ? '处理中…' : '检查新版本'}</button>
-        <span class="about-update-status${state.appUpdateText && !state.appUpdateBusy ? '' : ''}" id="about-update-status">${esc(state.appUpdateText || `当前版本 v${boot?.version ?? ''}`)}</span>
+    </div>
+  </section>
+  <section class="adv-section card about-update-card">
+    <div class="about-update-row">
+      <div class="about-update-info">
+        <h3 class="adv-section-title">程序更新</h3>
+        <p class="about-update-lead">当前版本 <b>v${esc(boot?.version ?? '')}</b> · 从公开更新源检查新版，下载并校验大小与摘要后自动替换，设置与识别库都会保留。</p>
+        <p class="about-update-status" id="about-update-status">${esc(state.appUpdateText || '尚未检查更新')}</p>
         ${
           state.appUpdateBusy && state.appUpdateTotal > 0
             ? `<div class="about-update-progress"><div style="width:${Math.min(100, (state.appUpdateDone / state.appUpdateTotal) * 100).toFixed(1)}%"></div></div>`
             : ''
         }
       </div>
+      <button type="button" class="btn primary about-update-btn" data-action="check-app-update" ${state.appUpdateBusy ? 'disabled' : ''}>${state.appUpdateBusy ? '正在处理…' : '检查新版本'}</button>
     </div>
   </section>
   <section class="adv-section card"><h3 class="adv-section-title">使用要点</h3>

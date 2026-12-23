@@ -25,8 +25,6 @@ struct Request {
     layout: Option<HudLayout>,
     width: i32,
     height: i32,
-    /// 留出透明底（前端自己铺背景图/网格）：不清底色、回传直通 alpha。
-    transparent: bool,
     /// 当前选中的模块键：画在最上层（重叠时选中项的文字不被别的模块盖住）。
     selected: Option<String>,
     /// 拖动中：请求按节流方式重排，且前端用较低分辨率换更快的同步帧。
@@ -73,7 +71,6 @@ pub fn render(
     layout: Option<HudLayout>,
     width: i32,
     height: i32,
-    transparent: bool,
     selected: Option<String>,
     dragging: bool,
 ) -> Result<Frame, String> {
@@ -85,7 +82,6 @@ pub fn render(
             layout,
             width,
             height,
-            transparent,
             selected,
             dragging,
             reply,
@@ -142,18 +138,13 @@ fn render_frame(
         }
         let previous = SelectObject(dc, bitmap);
 
-        // 透明底：清零成透明黑，让画上去的 HUD 自行带 alpha（前端再铺背景）；
-        // 否则整块填成不透明底色（#1b2127，BGRA）。
+        // 整块填成不透明底色（#1b2127，BGRA）。
         let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize);
-        if request.transparent {
-            pixels.fill(0);
-        } else {
-            for px in pixels.chunks_exact_mut(4) {
-                px[0] = 0x27;
-                px[1] = 0x21;
-                px[2] = 0x1b;
-                px[3] = 0xff;
-            }
+        for px in pixels.chunks_exact_mut(4) {
+            px[0] = 0x27;
+            px[1] = 0x21;
+            px[2] = 0x1b;
+            px[3] = 0xff;
         }
 
         let scale = f64::from(width) / 1920.0;
@@ -217,27 +208,9 @@ fn render_frame(
         DeleteObject(bitmap);
         DeleteDC(dc);
 
-        if request.transparent {
-            // DIB 里是预乘 BGRA：还原成直通 RGBA（ImageData 口径）。全透明像素留 0。
-            for px in rgba.chunks_exact_mut(4) {
-                let alpha = px[3];
-                if alpha == 0 {
-                    px.fill(0);
-                } else if alpha < 255 {
-                    let straight = |c: u8| {
-                        ((u32::from(c) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8
-                    };
-                    px[0] = straight(px[0]);
-                    px[1] = straight(px[1]);
-                    px[2] = straight(px[2]);
-                }
-                px.swap(0, 2);
-            }
-        } else {
-            // BGRA → RGBA（保留不透明底色，alpha 恒为 255）。
-            for px in rgba.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
+        // BGRA → RGBA（保留不透明底色，alpha 恒为 255）。
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
         }
         Ok(Frame {
             width,
