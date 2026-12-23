@@ -7212,7 +7212,7 @@ struct PreviewFrame {
 ///
 /// 位置不在键里：位置只决定「画到画布的哪里」，与这一帧画什么无关。
 /// 键里带了位置的话，每拖动一下都要重排一次文字，拖动直接卡住。
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PreviewKey {
     /// 预览画布尺寸（画布像素）。
     size: [i32; 2],
