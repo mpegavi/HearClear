@@ -2633,3 +2633,31 @@ html.lp-fullscreen .lp-wrap {
   font-size: 13.5px;
   font-weight: 700;
 }
+
+/* 位置预览：拖动时的对齐参考线 */
+.lp-guides {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.lp-guide {
+  position: absolute;
+  background: rgba(155, 213, 180, 0.85);
+  box-shadow: 0 0 6px rgba(155, 213, 180, 0.45);
+}
+
+.lp-guide.is-v {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  transform: translateX(-0.5px);
+}
+
+.lp-guide.is-h {
+  left: 0;
+  right: 0;
+  height: 1px;
+  transform: translateY(-0.5px);
+}

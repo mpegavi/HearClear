@@ -1278,6 +1278,71 @@ function lpCanvasRect(key: string): [number, number, number, number] | null {
   ]
 }
 
+/// 拖动时的对齐参考线（画布比例 0..1）：靠齐到画布边/中线或别的模块的边/中线。
+let lpGuides: { v: number[]; h: number[] } = { v: [], h: [] }
+
+function lpUpdateGuides(): void {
+  const layer = document.getElementById('lp-guides')
+  if (!layer) return
+  const lines = [
+    ...lpGuides.v.map((x) => `<span class="lp-guide is-v" style="left:${(x * 100).toFixed(3)}%"></span>`),
+    ...lpGuides.h.map((y) => `<span class="lp-guide is-h" style="top:${(y * 100).toFixed(3)}%"></span>`),
+  ]
+  layer.innerHTML = lines.join('')
+}
+
+function lpClearGuides(): void {
+  if (lpGuides.v.length || lpGuides.h.length) {
+    lpGuides = { v: [], h: [] }
+    lpUpdateGuides()
+  }
+}
+
+/// 移动时的磁吸：把正在拖的框的左边/中线/右边对到画布或其他模块的边/中线上。
+function lpSnapMove(
+  module: string,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  viewW: number,
+  viewH: number,
+): { x: number; y: number; v: number[]; h: number[] } {
+  const threshold = 8
+  const vertical = [0, viewW / 2, viewW]
+  const horizontal = [0, viewH / 2, viewH]
+  for (const key of LP_ORDER) {
+    if (key === module) continue
+    const other = previewModule(key)
+    if (!other) continue
+    vertical.push(other.pxX, other.pxX + other.pxWidth / 2, other.pxX + other.pxWidth)
+    horizontal.push(other.pxY, other.pxY + other.pxHeight / 2, other.pxY + other.pxHeight)
+  }
+  const best = (anchors: number[], lines: number[]): { delta: number; line: number | null } => {
+    let result: { delta: number; line: number | null } = { delta: 0, line: null }
+    for (const anchor of anchors) {
+      for (const line of lines) {
+        const delta = line - anchor
+        if (Math.abs(delta) <= threshold && (result.line === null || Math.abs(delta) < Math.abs(result.delta))) {
+          result = { delta, line }
+        }
+      }
+    }
+    return result
+  }
+  const sx = best([x, x + width / 2, x + width], vertical)
+  const sy = best([y, y + height / 2, y + height], horizontal)
+  const guides = { v: [] as number[], h: [] as number[] }
+  if (sx.line !== null) guides.v.push(sx.line / viewW)
+  if (sy.line !== null) guides.h.push(sy.line / viewH)
+  return {
+    x: Math.min(Math.max(x + sx.delta, 0), Math.max(0, viewW - width)),
+    y: Math.min(Math.max(y + sy.delta, 0), Math.max(0, viewH - height)),
+    v: guides.v,
+    h: guides.h,
+  }
+}
+
 /// 命中测试：先看选中模块的右/下边（缩放手势），再按绘制顺序倒着找模块框。
 function lpTarget(x: number, y: number): { module: string; gesture: LpGesture } | null {
   const selected = state.selectedModule
@@ -1366,13 +1431,13 @@ function lpStageHtml(): string {
     .map((key) => {
       const m = previewModule(key)
       if (!m) return ''
-      return `<div class="lp-box${key === selected ? ' is-selected' : ''}" data-lp-box="${key}" style="${lpBoxStyle(m)}">${lpSampleHtml(key)}</div>`
+      return `<div class="lp-box${key === selected ? ' is-selected' : ''}" data-lp-box="${key}" title="${esc(LP_LABELS[key] ?? key)}" style="${lpBoxStyle(m)}">${lpSampleHtml(key)}</div>`
     })
     .join('')
   const grips = lpGripStyles(selected)
     .map((style, index) => `<span class="lp-grip" data-lp-grip="${index}" style="${style}"></span>`)
     .join('')
-  return boxes + grips
+  return `<div class="lp-guides" id="lp-guides" aria-hidden="true"></div>` + boxes + grips
 }
 
 /// 拖动过程中只更新几何相关的样式（不重建 DOM，也不重画整块画布）。
@@ -1483,6 +1548,7 @@ function lpStartDrag(event: PointerEvent, stage: HTMLElement, module: string, ge
     put(`${block}.size`, saved.size)
     put(`${block}.scale`, saved.scale)
     put(`${block}.wrap_width`, saved.wrap)
+    lpClearGuides()
     lpSetModulePx(module, origin)
   }
 
@@ -1497,8 +1563,15 @@ function lpStartDrag(event: PointerEvent, stage: HTMLElement, module: string, ge
     const dy = ((cy - startY) * viewH) / LP_H
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) return
     if (gesture === 'move') {
-      const nx = Math.min(Math.max(origin[0] + dx, 0), Math.max(0, viewW - origin[2]))
-      const ny = Math.min(Math.max(origin[1] + dy, 0), Math.max(0, viewH - origin[3]))
+      const rawX = Math.min(Math.max(origin[0] + dx, 0), Math.max(0, viewW - origin[2]))
+      const rawY = Math.min(Math.max(origin[1] + dy, 0), Math.max(0, viewH - origin[3]))
+      const snapped = lpSnapMove(module, origin[2], origin[3], rawX, rawY, viewW, viewH)
+      const nx = Math.round(snapped.x)
+      const ny = Math.round(snapped.y)
+      lpGuides = { v: snapped.v, h: snapped.h }
+      lpUpdateGuides()
+      const current = previewModule(module)
+      if (current && current.pxX === nx && current.pxY === ny) return
       setPath(state.settings, `${block}.position`, { x: nx / 1920, y: ny / 1080 })
       lpSetModulePx(module, [nx, ny, origin[2], origin[3]])
       return
@@ -1561,19 +1634,39 @@ function lpStartDrag(event: PointerEvent, stage: HTMLElement, module: string, ge
       }
     })
   }
-  const onUp = (ev: PointerEvent) => {
+  const stop = () => {
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerup', onUp)
     window.removeEventListener('pointercancel', onUp)
+    window.removeEventListener('keydown', onKey, true)
+    window.removeEventListener('blur', onBlur)
     if (frame) cancelAnimationFrame(frame)
     frame = 0
-    applyAt(ev)
+    lpClearGuides()
     lpDragging = false
+  }
+  const onUp = (ev: PointerEvent) => {
+    applyAt(ev)
+    stop()
+    if (moved) void commitPreview()
+  }
+  const onKey = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Escape') return
+    ev.preventDefault()
+    ev.stopPropagation()
+    stop()
+    if (moved) restoreSaved()
+  }
+  // 拖到窗口外面丢焦点时也要结束拖动，不然鼠标松开后还在跟着走。
+  const onBlur = () => {
+    stop()
     if (moved) void commitPreview()
   }
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
   window.addEventListener('pointercancel', onUp)
+  window.addEventListener('keydown', onKey, true)
+  window.addEventListener('blur', onBlur)
 }
 
 // ---------------------------------------------------------------- 资源与预览数据
@@ -1694,7 +1787,7 @@ const PREVIEW_FRAME_HEIGHT = 576
 /// 静止帧与拖动中的同步帧用同一分辨率（按画布设备像素，最高 4K）：
 /// 拖动时如果换一档分辨率，画布位图会被重新缩放，字会先糊一下再变清楚。
 const PREVIEW_FRAME_MAX_WIDTH = 3840
-const PREVIEW_DRAG_INTERVAL = 90
+const PREVIEW_DRAG_INTERVAL = 60
 let previewFrameTimer: number | undefined
 let previewDragTimer: number | undefined
 let previewFrameSeq = 0
@@ -1732,10 +1825,13 @@ function schedulePreviewFrame(delay = 50): void {
 function requestDragPreviewFrame(): void {
   if (!windowsPreview() || state.page !== 'preview') return
   if (previewDragTimer !== undefined) return
+  // 高分屏下整帧数据更大，刷新间隔放宽一点换流畅度。
+  const stageWidth = document.getElementById('lp-stage')?.clientWidth ?? 1000
+  const heavy = stageWidth * Math.max(window.devicePixelRatio || 1, 1) > 1700
   previewDragTimer = window.setTimeout(() => {
     previewDragTimer = undefined
     void loadPreviewFrame(true)
-  }, PREVIEW_DRAG_INTERVAL)
+  }, heavy ? 100 : PREVIEW_DRAG_INTERVAL)
 }
 
 async function loadPreviewFrame(dragging = false): Promise<void> {
