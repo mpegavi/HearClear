@@ -106,8 +106,8 @@ fn render_frame(
     let lyrics_mode = settings.subtitle_styles.lyrics_mode(layout);
 
     unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        if dc.is_null() {
+        let dc = CreateCompatibleDC(0);
+        if dc == 0 {
             return Err("无法创建预览画布。".to_owned());
         }
         let mut info: BITMAPINFO = std::mem::zeroed();
@@ -125,8 +125,8 @@ fn render_frame(
             biClrImportant: 0,
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if bitmap.is_null() || bits.is_null() {
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, 0, 0);
+        if bitmap == 0 || bits.is_null() {
             DeleteDC(dc);
             return Err("无法创建预览位图。".to_owned());
         }

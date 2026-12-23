@@ -826,17 +826,17 @@ fn pick_path(app: tauri::AppHandle, kind: String) -> Result<Option<String>, Stri
 }
 
 #[cfg(windows)]
-fn window_owner(app: &tauri::AppHandle) -> *mut core::ffi::c_void {
+fn window_owner(app: &tauri::AppHandle) -> isize {
     use tauri::Manager;
     app.get_webview_window("main")
         .and_then(|window| window.hwnd().ok())
-        .map(|hwnd| hwnd.0)
-        .unwrap_or(std::ptr::null_mut())
+        .map(|hwnd| hwnd.0 as isize)
+        .unwrap_or(0)
 }
 
 #[cfg(not(windows))]
-fn window_owner(_app: &tauri::AppHandle) -> *mut core::ffi::c_void {
-    std::ptr::null_mut()
+fn window_owner(_app: &tauri::AppHandle) -> isize {
+    0
 }
 
 /// 真实 HUD 预览的一帧：JSON 头（宽、高、各模块可显示行数）+ 随后紧跟 RGBA 像素。

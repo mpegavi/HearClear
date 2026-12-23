@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 /// `kind`：`file`（选界面布局 JSON）或 `directory`（选资源目录）。
 /// `owner` 是父窗口句柄（Windows 下为 HWND；其它平台忽略）。
-pub fn pick(kind: &str, owner: *mut std::ffi::c_void) -> Result<Option<PathBuf>, String> {
+pub fn pick(kind: &str, owner: isize) -> Result<Option<PathBuf>, String> {
     #[cfg(windows)]
     {
         match kind {
@@ -25,7 +25,7 @@ pub fn pick(kind: &str, owner: *mut std::ffi::c_void) -> Result<Option<PathBuf>,
 }
 
 #[cfg(windows)]
-fn select_file(owner: *mut std::ffi::c_void) -> Result<Option<PathBuf>, String> {
+fn select_file(owner: isize) -> Result<Option<PathBuf>, String> {
     use std::{ffi::OsString, mem::{size_of, zeroed}, os::windows::ffi::OsStringExt};
     use windows_sys::{
         core::w,
@@ -58,7 +58,7 @@ fn select_file(owner: *mut std::ffi::c_void) -> Result<Option<PathBuf>, String> 
 }
 
 #[cfg(windows)]
-fn select_directory(owner: *mut std::ffi::c_void) -> Result<Option<PathBuf>, String> {
+fn select_directory(owner: isize) -> Result<Option<PathBuf>, String> {
     use std::{ffi::{c_void, OsString}, mem::zeroed, os::windows::ffi::OsStringExt};
     use windows_sys::{
         core::w,
