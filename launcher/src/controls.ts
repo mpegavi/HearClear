@@ -1,0 +1,362 @@
+// 设置项元数据：每个字段的路径（hearclear.json 里的位置）、标题、说明与控件形态。
+// 界面只按这份描述生成行；校验与落盘在 Rust 侧（hearclear 库的 Settings）。
+
+export interface FieldOpts {
+  value: string
+  label: string
+}
+
+export type Control = 'toggle' | 'segmented' | 'select' | 'text' | 'number' | 'hotkey'
+
+export interface Synthetic {
+  read: (s: Record<string, unknown>) => unknown
+  write: (s: Record<string, unknown>, value: unknown) => void
+}
+
+export interface Field {
+  /// hearclear.json 里的路径，例如 subtitle_styles.blocks.dialogue.letter_spacing。
+  path: string
+  label: string
+  desc?: string
+  control: Control
+  options?: FieldOpts[]
+  /// 空值对应 Rust 的 None（JSON null）。
+  nullable?: boolean
+  min?: number
+  max?: number
+  unit?: string
+  placeholder?: string
+  wide?: boolean
+  mono?: boolean
+  disabled?: (s: Record<string, unknown>) => boolean
+  hint?: (s: Record<string, unknown>) => string
+  /// 行标题旁的小标签（例如「需重启游戏」）。
+  badge?: string
+  /// 一个开关同时改多个字段时（例如 fit_text 作用于五个区域）用它读写。
+  synthetic?: Synthetic
+  /// 文本字段旁的「浏览…」按钮：选文件（布局 JSON）或选目录（资源目录）。
+  browse?: 'file' | 'directory'
+}
+
+export interface Section {
+  title: string
+  /// 分组标题下的一行说明。
+  desc?: string
+  fields: Field[]
+}
+
+export interface TabDef {
+  id: string
+  label: string
+  title: string
+  desc?: string
+  /// 页面右侧「使用说明」卡片里的几条提示。
+  tips?: string[]
+  sections?: Section[]
+}
+
+const displayOptions: FieldOpts[] = [
+  { value: 'translation', label: '中文优先' },
+  { value: 'source', label: '仅显示原文' },
+  { value: 'bilingual', label: '中英双语' },
+]
+
+const channelDisplayOptions: FieldOpts[] = [
+  { value: '', label: '跟随全局' },
+  ...displayOptions,
+]
+
+const NONE = (path: string) => (s: Record<string, unknown>) => {
+  let cur: unknown = s
+  for (const part of path.split('.')) {
+    if (cur == null || typeof cur !== 'object') return ''
+    cur = (cur as Record<string, unknown>)[part]
+  }
+  return typeof cur === 'string' ? cur : ''
+}
+
+export const tabs: TabDef[] = [
+  {
+    id: 'general',
+    label: '通用',
+    title: '通用',
+    desc: '字幕默认显示与语言、资源目录、界面布局与全局快捷键。',
+    tips: [
+      '改完点右下角「保存设置」才会写入 hearclear.json；「放弃修改」回到上次保存的状态。',
+      '快捷键点键帽后直接按组合键录制（Ctrl、Shift 或 Alt 加字母/数字/F1–F24）；Backspace 清除，Esc 取消。',
+      '更换数据库语言或资源目录后需要重启游戏才会生效。',
+    ],
+    sections: [
+      {
+        title: '字幕显示与语言',
+        fields: [
+          { path: 'show_subtitles', label: '默认显示字幕', desc: '进入游戏时的初始总开关；游戏里可用快捷键临时隐藏全部字幕', control: 'toggle' },
+          {
+            path: 'display',
+            label: '显示方式',
+            desc: '各频道的「显示语言」没单独指定时都跟随这里：中文优先＝有翻译显示中文、没有则显示原文；仅显示原文＝不显示翻译；中英双语＝原文与译文同时显示',
+            control: 'segmented',
+            options: displayOptions,
+          },
+          {
+            path: 'language',
+            label: '数据库语言',
+            desc: '字幕库与语言包使用的语言（简体中文 / 繁體中文）；更换后需要重启游戏',
+            control: 'segmented',
+            options: [
+              { value: 'zh-Hans', label: '简体中文' },
+              { value: 'zh-Hant', label: '繁體中文' },
+            ],
+          },
+        ],
+      },
+      {
+        title: '资源与布局',
+        fields: [
+          { path: 'resource_dir', label: '资源目录', desc: '字幕库与识别索引所在目录，默认是程序目录下的 GameSub；可填相对路径或绝对路径', control: 'text', wide: true, placeholder: 'GameSub', badge: '需重启游戏', browse: 'directory' },
+          { path: 'use_custom_layout', label: '使用导入的界面布局', desc: '按 hud-layout.json 摆放各字幕区域的位置与大小（不启用时用默认位置）；在「位置预览」里拖过的位置与缩放优先于布局文件', control: 'toggle' },
+          {
+            path: 'hud_layout_file',
+            label: '界面布局文件',
+            desc: '留空则自动查找：程序目录下的 hud-layout.json，其次是资源目录下的 ui/hud-layout.json',
+            control: 'text',
+            nullable: true,
+            wide: true,
+            placeholder: '留空自动查找',
+            browse: 'file',
+          },
+        ],
+      },
+      {
+        title: '全局快捷键',
+        fields: [
+          { path: 'settings_hotkey', label: '打开设置窗口', desc: '全局快捷键，默认 Ctrl+Shift+U；游戏窗口在前台时生效。点击键帽后按组合键录制（Ctrl／Shift／Alt ＋ 字母、数字或 F1–F24），Backspace 清除，Esc 取消', control: 'hotkey' },
+          { path: 'toggle_hotkey', label: '显示／隐藏全部字幕', desc: '全局快捷键，默认 Ctrl+Shift+Y；录制方式同上', control: 'hotkey' },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'channels',
+    label: '频道状态',
+    title: '频道状态',
+    desc: '四个频道的默认开关与切换快捷键，以及其它显示选项。',
+    tips: [
+      '「默认」开关是进入游戏时的初始显示状态，游戏里用快捷键单独切换。',
+      '频道快捷键不要和全局快捷键重复；重复时游戏里只有其中一个生效。',
+      '字幕只对已安装对应识别库的频道生效，识别库可以在「资源下载」页安装与更新。',
+    ],
+    sections: [
+      {
+        title: '其它显示选项',
+        fields: [
+          { path: 'steady_lyrics', label: '减少歌词动态效果', desc: '关闭歌词的滚动、扫亮等动画，只保留静态高亮', control: 'toggle' },
+          { path: 'media_stereo_filter', label: '左右声道差异过大时隐藏', desc: '左右声道差超过 8 dB 时隐藏电台、播客与歌词字幕；识别照常进行，只是不再显示这些音频', control: 'toggle' },
+          {
+            path: 'npc_mode',
+            label: 'NPC 对白模式',
+            desc: '补全＝没识别到时按对话目录补全下一句（显示更连贯）；精确＝只显示有音频依据的句子（可能漏句，但不会凭空多出一句）',
+            control: 'segmented',
+            options: [
+              { value: 'completion', label: '补全' },
+              { value: 'precision', label: '精确' },
+            ],
+          },
+          {
+            path: 'npc_completion_startup',
+            label: '补全模式：额外首句探测（实验）',
+            desc: '在对话开头多尝试识别一次首句；只在「补全」模式下生效，切到「精确」时灰显但保留设置',
+            control: 'toggle',
+            disabled: (s) => s.npc_mode !== 'completion',
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'font',
+    label: '字体与同步',
+    title: '字体与同步',
+    desc: '每个区域的字体、字间距、显示语言与同步偏移，以及歌词历史与音乐符号。',
+    tips: [
+      '字体候选来自本机系统字体与随包字体（HearClear-fonts）；配置里写着、但列表里没有的字体也会保留。',
+      '字间距范围 −2 到 12 像素，同步偏移范围 −5000 到 5000 毫秒。',
+      '输入框里的灰字是默认值：留空表示跟随默认。',
+    ],
+  },
+  {
+    id: 'appearance',
+    label: '配色与字号',
+    title: '配色与字号',
+    desc: '每个区域的「标题／标签」与「正文」颜色、不透明度和字号；留空跟随默认（灰色斜体是默认值）。',
+    tips: [
+      '「标题／标签」就是旧版的「段名」：频道前缀、说话人标签、卡片分组标题与图标；「正文」是字幕、数值与描述。',
+      '点色块取色，也可以直接填六位十六进制色值（如 #FF8800）；清空 = 用默认色；灰色斜体数字是默认值（留空即跟随）。',
+      '颜色的默认值、字号输入框的灰色占位数字都由 hearclear 库按当前外观算出（「动态状态卡」有另一套默认色）。',
+      '字号以 1920×1080 画面为基准，范围 8–80 像素。',
+      '「放不下时自动缩字」作用于全部五个区域，关掉后字号严格按设定值换行。',
+    ],
+  },
+  {
+    id: 'police',
+    label: '警频与警情',
+    title: '警频与警情',
+    desc: '警频模式、警情与警频外观、播报条数与警情卡宽度。',
+    tips: [
+      '「动态状态卡」下警频固定最多 3 行，「警频显示条数」「多条时最多保留」与「警情卡宽度」会灰显并保留旧值。',
+      '警情卡宽度只作用于静态常驻文字卡（260–420 像素）。',
+      '「语音播报＋警情卡」会同时显示警频播报与实时警情卡。',
+    ],
+    sections: [
+      {
+        title: '显示内容',
+        fields: [
+          {
+            path: 'subtitle_styles.police_display',
+            label: '警频模式',
+            desc: '只播报＝仅显示警频文字；播报＋卡＝同时显示实时警情卡；只显示卡＝隐藏警频文字',
+            control: 'segmented',
+            options: [
+              { value: 'radio-only', label: '只显示语音播报' },
+              { value: 'radio-and-card', label: '语音播报＋警情卡' },
+              { value: 'card-only', label: '只显示警情卡' },
+            ],
+          },
+          {
+            path: 'subtitle_styles.police_card_style',
+            label: '警情与警频外观',
+            desc: '常驻文字卡（静态）＝经典样式，警频条数与卡片宽度可调；动态状态卡＝新版样式，警频固定最多 3 行，显示条数与卡片宽度不可调',
+            control: 'segmented',
+            options: [
+              { value: 'persistent', label: '常驻文字卡（静态）' },
+              { value: 'upstream', label: '动态状态卡' },
+            ],
+          },
+        ],
+      },
+      {
+        title: '警频对话',
+        fields: [
+          {
+            path: 'subtitle_styles.police_feed',
+            label: '警频显示条数',
+            desc: '单条＝只显示最新一条通报；多条＝多条从底部滑入并保留最近几条（见下方「多条时最多保留」）',
+            control: 'segmented',
+            options: [
+              { value: 'latest', label: '单条（最新通报）' },
+              { value: 'recent', label: '多条（从底部滑入）' },
+            ],
+            disabled: (s) => policeIsUpstream(s),
+          },
+          {
+            path: 'subtitle_styles.police_recent_lines',
+            label: '多条时最多保留',
+            desc: '范围 1–10 条，留空跟随默认（6 条）；只作用于「多条」模式',
+            control: 'number',
+            nullable: true,
+            min: 1,
+            max: 10,
+            unit: '条',
+            placeholder: '6',
+            disabled: (s) => policeIsUpstream(s),
+            hint: (s) => (policeIsUpstream(s) ? '动态状态卡下警频固定 3 行，此项不可调（保留原值）' : ''),
+          },
+        ],
+      },
+      {
+        title: '警情卡',
+        fields: [
+          {
+            path: 'subtitle_styles.police_card_width',
+            label: '警情卡宽度',
+            desc: '范围 260–420 像素，留空跟随默认（320）；只作用于静态常驻文字卡',
+            control: 'number',
+            nullable: true,
+            min: 260,
+            max: 420,
+            unit: 'px',
+            placeholder: '320',
+            disabled: (s) => policeIsUpstream(s),
+            hint: (s) => (policeIsUpstream(s) ? '动态状态卡下宽度随内容自适应，此项不可调（保留原值）' : ''),
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'preview',
+    label: '位置预览',
+    title: '位置预览',
+    desc: '拖动各字幕区域调整位置与大小；真实 HUD 画面在 Windows 上渲染。',
+    tips: [
+      '拖动字幕移动。拖右边或下边改变宽高，右下角可一起调；空格切换选中的区域，方向键微调（按住 Shift 每次 10 像素）。',
+      '几何由 hearclear 库的 HudPanel::place 算出，和游戏内摆放一致；改动写回各区域 position / size。打开布局文件时角上是缩放（50%–200%），对白 / 路人的右边是换行宽度（5% 一档）。',
+      '真实 HUD 画面在 Windows 上复用 PreviewPainter 渲染成位图；本机只显示几何框，读数里的「可显示 N 行」同样需要 Windows 预览。',
+    ],
+  },
+  {
+    id: 'resources',
+    label: '资源下载',
+    title: '资源下载',
+    desc: '四个频道的识别库与字幕语言包：勾选一行即可安装或更新这一行需要的内容。',
+    tips: [
+      '识别库状态按资源目录实际检查（version / revision 取自已安装的库）。',
+      '字幕语言包只换字幕文字，需要对应识别库匹配（音频修订一致），否则会提示先更新识别库。',
+      '警频播报更新时，如果上游有和当前警频库匹配的增量补丁会自动用补丁，否则下载完整库（无需手动选择）。',
+    ],
+  },
+  {
+    id: 'about',
+    label: '关于',
+    title: '关于',
+    desc: '版本、功能说明、更新与反馈、许可与致谢。',
+    tips: [
+      '版本号来自主程序（Cargo.toml）；内置语音库版本来自 hearclear 库。',
+      '界面字体使用随包的 Source Han Sans SC 与 Roboto Condensed（OFL 1.1）。',
+    ],
+  },
+]
+
+export function policeIsUpstream(s: Record<string, unknown>): boolean {
+  return NONE('subtitle_styles.police_card_style')(s) === 'upstream'
+}
+
+/// 字体与同步页的 5 行（Module::ALL 顺序）：模块名、blocks 键名、对应的频道键名。
+export const FONT_ROWS: { label: string; block: string; channel?: string; channelLabel: string }[] = [
+  { label: '电台与播客', block: 'dialogue', channel: 'radio', channelLabel: '电台与播客' },
+  { label: '音乐歌词', block: 'lyrics', channel: 'music', channelLabel: '音乐歌词' },
+  { label: 'NPC 对白', block: 'npc', channel: 'npc', channelLabel: 'NPC 对白' },
+  { label: '警频播报', block: 'policeRadio', channel: 'police', channelLabel: '警频播报' },
+  { label: '警情卡', block: 'policeStatus', channelLabel: '' },
+]
+
+export const globalDisplayLabel = (s: Record<string, unknown>): string => {
+  const value = NONE('display')(s)
+  return displayOptions.find((opt) => opt.value === value)?.label ?? '中文优先'
+}
+
+export const channelDisplayField = (channel: string, globalLabel: string): Field => ({
+  path: `subtitle_styles.${channel}.display`,
+  label: '显示语言',
+  control: 'select',
+  options: [{ value: '', label: `跟随全局（${globalLabel}）` }, ...displayOptions],
+  nullable: true,
+})
+
+/// 频道状态页的四行（顺序与 `Channel::ALL` 一致）。
+export const CHANNEL_ROWS: { label: string; channel: string; index: number; hotkeyDefault: string; desc: string }[] = [
+  { label: '电台与播客', channel: 'radio', index: 0, hotkeyDefault: 'Ctrl+Shift+1', desc: '电台主持、新闻、广告和播客对白' },
+  { label: '音乐歌词', channel: 'music', index: 1, hotkeyDefault: 'Ctrl+Shift+2', desc: '车载音乐与剧情歌曲的同步歌词' },
+  { label: 'NPC 对白', channel: 'npc', index: 2, hotkeyDefault: 'Ctrl+Shift+3', desc: '路人、剧情人物和电话对白' },
+  { label: '警频播报', channel: 'police', index: 3, hotkeyDefault: 'Ctrl+Shift+4', desc: '警用频道通话与说话人标签' },
+]
+
+export const APPEARANCE_ROWS: { label: string; block: string; role: string; group: 'subtitle' | 'police' }[] = [
+  { label: '电台与播客', block: 'dialogue', role: '频道前缀与对白', group: 'subtitle' },
+  { label: '音乐歌词', block: 'lyrics', role: '歌词与歌名信息', group: 'subtitle' },
+  { label: 'NPC 对白', block: 'npc', role: '说话人标签与对白', group: 'subtitle' },
+  { label: '警频播报', block: 'policeRadio', role: '说话人标签与播报', group: 'police' },
+  { label: '警情卡', block: 'policeStatus', role: '卡片分组标题与正文', group: 'police' },
+]
+
+export { NONE }

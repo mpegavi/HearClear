@@ -1499,10 +1499,10 @@ fn install_npc(
     let tracks = format!("{root}track-postings.index.json");
     // 官方展开版 NPC 包（如 2026.12.7）只有哈希分组的紧凑索引，没有逐录音
     // 索引；安装时一次性转置生成，运行期才不会在主线程整库扫描。
-    if !ready.join(&tracks).is_file() && ready.join(format!("{root}postings.index.json")).is_file()
-    {
+    let compact_index = ready.join(format!("{root}npc.postings.index.json"));
+    if !ready.join(&tracks).is_file() && compact_index.is_file() {
         resource_prepare::build_track_postings_from_compact(
-            &ready.join(format!("{root}npc.postings.index.json")),
+            &compact_index,
             &ready.join(&tracks),
             cancel,
             status,

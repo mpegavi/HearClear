@@ -32,12 +32,32 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.release_tag || github.ref }}
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+
+      - name: Build settings UI assets
+        working-directory: launcher
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build HearClear DLL
         shell: pwsh
         run: |
           rustup target add x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Build settings launcher
+        shell: pwsh
+        run: cargo build --locked --release --manifest-path launcher/src-tauri/Cargo.toml --features custom-protocol --target x86_64-pc-windows-msvc
 
       - name: Verify library tests
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
@@ -49,6 +69,11 @@ jobs:
         shell: pwsh
         run: cargo test --locked --release --bin hearclear-setup --target x86_64-pc-windows-msvc -- --test-threads=1 --nocapture
 
+      - name: Verify settings launcher tests
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
+        shell: pwsh
+        run: cargo test --locked --release --manifest-path launcher/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc -- --test-threads=1
+
       - name: Verify radio resource installation
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.compile_only }}
         shell: pwsh
@@ -56,7 +81,7 @@ jobs:
           $release = 'target/x86_64-pc-windows-msvc/release'
           $testMods = Join-Path $env:RUNNER_TEMP 'hearclear-test-mods'
           $installLog = Join-Path $env:RUNNER_TEMP 'hearclear-install-errors.log'
-          $install = Start-Process -FilePath "$release/hearclear-setup.exe" -ArgumentList @('--download-radio', ('"{0}"' -f $testMods)) -Wait -PassThru -RedirectStandardError $installLog
+          $install = Start-Process -FilePath "$release/hearclear-launcher.exe" -ArgumentList @('--download-radio', ('"{0}"' -f $testMods)) -Wait -PassThru -RedirectStandardError $installLog
           if ($install.ExitCode -ne 0) {
             Get-Content $installLog
             throw "HearClear setup exited with code $($install.ExitCode)"
@@ -70,7 +95,7 @@ jobs:
           New-Item -ItemType Directory -Path $package | Out-Null
           $release = 'target/x86_64-pc-windows-msvc/release'
           Copy-Item -Path "$release/hearclear.dll" -Destination (Join-Path $package 'HearClear.dll')
-          Copy-Item -Path "$release/hearclear-setup.exe" -Destination (Join-Path $package 'HearClear-Setup.exe')
+          Copy-Item -Path "$release/hearclear-launcher.exe" -Destination (Join-Path $package 'HearClear-Setup.exe')
           Copy-Item -Path 'hearclear.example.json', 'hud-layout.example.json', 'README.md', 'LICENSE', 'THIRD_PARTY.md' -Destination $package
           Copy-Item -Path 'licenses', 'HearClear-fonts' -Destination $package -Recurse
 
