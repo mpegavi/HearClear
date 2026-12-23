@@ -186,10 +186,15 @@ export interface InstallItem {
   channel: string
 }
 
-export const installSelected = (settings: Record<string, unknown>, items: InstallItem[]) =>
+export const installSelected = (
+  settings: Record<string, unknown>,
+  items: InstallItem[],
+  freeOld = false,
+) =>
   invoke<{ status: string; messages?: string[]; errors?: string[] }>('install_selected', {
     settings,
     items,
+    freeOld,
   })
 
 export const cancelInstall = () => invoke<void>('cancel_install')

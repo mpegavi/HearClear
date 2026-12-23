@@ -339,6 +339,10 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
       void startInstall()
       return
     }
+    if (target.closest('[data-action="install-free-space"]')) {
+      void startInstall(true)
+      return
+    }
     if (target.closest('[data-action="cancel-install"]')) {
       void cancelInstall()
       return
@@ -2063,7 +2067,7 @@ function installItems(): InstallItem[] {
   return items
 }
 
-export async function startInstall(): Promise<void> {
+export async function startInstall(freeOld = false): Promise<void> {
   const items = installItems()
   if (!items.length || state.installing) return
   state.installing = true
@@ -2074,7 +2078,7 @@ export async function startInstall(): Promise<void> {
   state.installErrors = []
   drawCurrentPage()
   try {
-    const result = (await installSelected(state.settings, items)) ?? {}
+    const result = (await installSelected(state.settings, items, freeOld)) ?? {}
     const errors = result.errors ?? []
     state.installErrors = errors
     if (errors.length) {
@@ -2171,24 +2175,23 @@ function renderPreviewPage(): string {
   }
   const backdrop = previewBackdrop
   return `<section class="adv-section card lp-card">
-    <div class="lp-bar">
+    <div class="lp-bar" title="拖动移动 · 拖右边/下边改大小 · 空格切换选区 · 方向键微调（Shift ×10）">
       <span class="lp-title">位置预览</span>
-      <span class="lp-hint">拖动移动，拖右边/下边改宽高 · <kbd>空格</kbd> 选区 · <kbd>方向键</kbd> 微调（<kbd>Shift</kbd> ×10）</span>
-      <span class="grow"></span>
-      <button type="button" class="btn sm ghost lp-btn" data-action="pick-backdrop" title="选一张游戏截图作为预览背景（仅本会话）">${backdrop ? '换背景' : '背景图'}</button>
-      ${backdrop ? '<button type="button" class="btn sm ghost lp-btn" data-action="clear-backdrop" title="恢复默认深色背景">清除背景</button>' : ''}
-      <button type="button" class="btn sm ghost lp-btn" data-action="reset-preview">${ICON_RESET}<span>重置位置与大小</span></button>
-      <button type="button" class="btn sm ghost lp-btn" data-action="toggle-fullscreen" title="全屏预览（Esc 退出）"><span>全屏</span></button>
-    </div>
-    <div class="lp-modules" role="group" aria-label="显示模块">
-      ${LP_ORDER.map(
-        (key) =>
-          `<button type="button" class="lp-mod-btn${key === state.selectedModule ? ' is-selected' : ''}" data-lp-select="${key}" aria-pressed="${
-            key === state.selectedModule
-          }">${esc(LP_LABELS[key] ?? key)}</button>`,
-      ).join('')}
+      <span class="lp-modules" role="group" aria-label="显示模块">
+        ${LP_ORDER.map(
+          (key) =>
+            `<button type="button" class="lp-mod-btn${key === state.selectedModule ? ' is-selected' : ''}" data-lp-select="${key}" aria-pressed="${
+              key === state.selectedModule
+            }">${esc(LP_LABELS[key] ?? key)}</button>`,
+        ).join('')}
+      </span>
       <span class="grow"></span>
       <span class="lp-mode" id="lp-mode">${esc(lpLyricsLabel())}</span>
+      <span class="lp-readout" id="lp-readout">${lpReadoutHtml()}</span>
+      <button type="button" class="btn sm ghost lp-btn" data-action="pick-backdrop" title="选一张游戏截图作为预览背景（仅本会话）">${backdrop ? '换背景' : '背景图'}</button>
+      ${backdrop ? '<button type="button" class="btn sm ghost lp-btn" data-action="clear-backdrop" title="恢复默认深色背景">清除背景</button>' : ''}
+      <button type="button" class="btn sm ghost lp-btn" data-action="reset-preview" title="把各区域的位置与大小恢复默认">${ICON_RESET}<span>重置</span></button>
+      <button type="button" class="btn sm ghost lp-btn" data-action="toggle-fullscreen" title="全屏预览（Esc 退出）"><span>全屏</span></button>
     </div>
     <div class="lp-wrap">
       <div class="lp-stage-wrap">
@@ -2198,7 +2201,6 @@ function renderPreviewPage(): string {
           windowsPreview() ? '<canvas class="lp-canvas" id="lp-canvas" aria-hidden="true"></canvas>' : ''
         }<div class="lp-overlay" id="lp-overlay">${lpStageHtml()}</div></div>
       </div>
-      <div class="lp-readout-dock"><span class="lp-readout" id="lp-readout">${lpReadoutHtml()}</span></div>
     </div>
     <input type="file" id="lp-bg-file" accept="image/*" hidden>
   </section>`
@@ -2270,10 +2272,15 @@ function renderResourcesPage(): string {
         <button type="button" class="btn primary" data-action="install-selected" ${count > 0 ? '' : 'disabled'}>下载并安装所选</button>
       </div>`
 
+  const lowOnSpace = state.installErrors.some((error) => error.includes('磁盘空间不足'))
   const errors = state.installErrors.length
     ? `<section class="adv-section card res-error-card" role="alert"><h3 class="adv-section-title">上次安装的错误</h3><ul class="res-error-list">${state.installErrors
         .map((error) => `<li>${esc(error)}</li>`)
-        .join('')}</ul></section>`
+        .join('')}</ul>${
+        lowOnSpace
+          ? `<div class="res-error-actions"><button type="button" class="btn sm" data-action="install-free-space">删除旧版本识别库并重试</button><span class="res-error-hint">会先删掉该频道已装的旧库腾出空间；新库没装好之前该频道不可用。</span></div>`
+          : ''
+      }</section>`
     : ''
   return header + table + errors + footer
 }

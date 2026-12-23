@@ -1129,6 +1129,38 @@ pub fn stage_app_update(
     Ok(written)
 }
 
+/// 删除某个频道已装的旧版本目录，为新版本腾出空间。
+///
+/// 只在用户明确同意（磁盘不够、又不想手动清理）时调用：删完旧库后该频道
+/// 暂时没有可用的识别库，直到新版本装好。
+fn free_channel_space(root: &Path, channel: Channel) -> std::result::Result<u64, String> {
+    let parent = hearclear::database_version::managed_path(root, channel);
+    let entries = match fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // 只清版本目录和上次中断留下的暂存目录，其它文件不动。
+        let version_dir = name.parse::<DatabaseVersion>().is_ok();
+        let stage_dir = name.starts_with(".hearclear-stage-");
+        if !version_dir && !stage_dir {
+            continue;
+        }
+        if version_dir {
+            freed = freed.saturating_add(directory_bytes(&path));
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+    Ok(freed)
+}
+
 fn prune_older(root: &Path, channel: Channel, installed: DatabaseVersion) -> Result<()> {
     let parent = hearclear::database_version::managed_path(root, channel);
     let entries = match fs::read_dir(&parent) {
@@ -2330,6 +2362,7 @@ pub fn upgrade_info(upgrade: &net::Upgrade, root: &Path) -> serde_json::Value {
 pub fn install_selected(
     settings: Value,
     items: &[Value],
+    free_old: bool,
     status: &dyn Fn(&str, &str),
     progress: &dyn Fn(&str, u64, u64),
     cancel: &AtomicBool,
@@ -2340,6 +2373,33 @@ pub fn install_selected(
         .map_err(|error| format!("配置格式有误：{error}"))?;
     let root = parsed.resource_root(&directory);
     let locale = parsed.language.clone();
+
+    // 磁盘不够时用户可以明确同意「删掉旧版本再装」：先腾空间，后面的下载与
+    // 解包才有地方放（警频完整包解压后约 7.4 GB，旧库也占 6.9 GB）。
+    if free_old {
+        for item in items {
+            if item.get("kind").and_then(|value| value.as_str()) != Some("library") {
+                continue;
+            }
+            let Some(channel) = item
+                .get("channel")
+                .and_then(|value| value.as_str())
+                .and_then(channel_of)
+            else {
+                continue;
+            };
+            let label = pack_of(channel).label().to_owned();
+            let freed = free_channel_space(&root, channel)?;
+            status(
+                &label,
+                &format!(
+                    "已删除{}的旧版本，腾出约 {}。",
+                    label,
+                    size_text(freed)
+                ),
+            );
+        }
+    }
 
     let mut fetcher = crate::net::Curl;
     let catalog = hearclear::release_catalog::Catalog::check(&mut fetcher, Some(&directory));

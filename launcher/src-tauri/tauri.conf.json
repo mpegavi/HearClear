@@ -15,10 +15,10 @@
         "label": "main",
         "title": "HearClear 设置",
         "decorations": false,
-        "width": 1280,
-        "height": 820,
-        "minWidth": 960,
-        "minHeight": 620,
+        "width": 1400,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 660,
         "backgroundColor": "#0c0b0a"
       }
     ],

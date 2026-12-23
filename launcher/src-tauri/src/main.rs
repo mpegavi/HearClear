@@ -703,6 +703,7 @@ async fn install_selected(
     state: tauri::State<'_, CancelFlag>,
     settings: Value,
     items: Vec<Value>,
+    free_old: Option<bool>,
 ) -> Result<Value, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -719,6 +720,7 @@ async fn install_selected(
         install::install_selected(
             settings,
             &items,
+            free_old.unwrap_or(false),
             &move |label: &str, text: &str| {
                 let _ = status_handle.emit("install-status", json!({ "label": label, "text": text }));
             },
@@ -1021,6 +1023,7 @@ fn main() {
         let result = install::install_selected(
             settings,
             &items,
+            false,
             &|label: &str, text: &str| println!("[{label}] {text}"),
             &|label: &str, done: u64, total: u64| {
                 if total > 0 {

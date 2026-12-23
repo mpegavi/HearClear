@@ -2494,3 +2494,66 @@ html.lp-fullscreen .lp-wrap {
 .lp-readout {
   padding: 4px 11px;
 }
+
+.res-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 0 18px 14px;
+}
+
+.res-error-hint {
+  color: var(--fg-subtle);
+  font-size: 12px;
+}
+
+
+/* 位置预览：读数与模式提示并到模块条一行，把整行高度让给画布 */
+.lp-modules {
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.lp-modules .lp-readout {
+  flex: 0 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.lp-modules .lp-mode {
+  flex: 0 1 auto;
+}
+
+.lp-sample {
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* 位置预览：头部合并成一行（标题 + 模块 + 读数 + 操作），把高度全部留给画布 */
+.lp-bar {
+  flex-wrap: wrap;
+  row-gap: 6px;
+  padding: 0 14px 6px;
+}
+
+.lp-bar .lp-modules {
+  flex: none;
+  padding: 0;
+  overflow: visible;
+}
+
+.lp-bar .lp-readout {
+  flex: 0 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.lp-bar .lp-mode {
+  flex: 0 1 auto;
+  min-width: 0;
+}
