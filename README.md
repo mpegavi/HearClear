@@ -252,15 +252,29 @@ HearClear 有两条识别路径，它们不是二选一：音频指纹一直开�
 
 设置程序是重写后的新界面（Tauri 2，全部页面读写同一份 `hearclear.json`）：
 
+### 简体中文界面
+
 | 位置预览 | 配色与字号 |
 | --- | --- |
-| ![位置预览](docs/images/launcher/06-preview.png) | ![配色与字号](docs/images/launcher/04-appearance.png) |
-| **通用** | **资源下载** |
-| ![通用](docs/images/launcher/01-general.png) | ![资源下载](docs/images/launcher/07-resources.png) |
+| ![位置预览](docs/images/launcher/zh-Hans/06-preview.png) | ![配色与字号](docs/images/launcher/zh-Hans/04-appearance.png) |
+| **通用（语言设置）** | **资源下载** |
+| ![通用](docs/images/launcher/zh-Hans/01-general.png) | ![资源下载](docs/images/launcher/zh-Hans/07-resources.png) |
 | **频道状态** | **字体与同步** |
-| ![频道状态](docs/images/launcher/02-channels.png) | ![字体与同步](docs/images/launcher/03-font.png) |
-| **警频与警情** | **关于** |
-| ![警频与警情](docs/images/launcher/05-police.png) | ![关于](docs/images/launcher/08-about.png) |
+| ![频道状态](docs/images/launcher/zh-Hans/02-channels.png) | ![字体与同步](docs/images/launcher/zh-Hans/03-font.png) |
+| **警频与警情** | **关于（含 ViceHook 管理）** |
+| ![警频与警情](docs/images/launcher/zh-Hans/05-police.png) | ![关于](docs/images/launcher/zh-Hans/08-about.png) |
+
+### English interface（界面语言选 English）
+
+| Layout preview | Colors & sizes |
+| --- | --- |
+| ![Layout preview](docs/images/launcher/en/06-preview.png) | ![Colors & sizes](docs/images/launcher/en/04-appearance.png) |
+| **General (language settings)** | **Resources** |
+| ![General](docs/images/launcher/en/01-general.png) | ![Resources](docs/images/launcher/en/07-resources.png) |
+| **Channels** | **Fonts & timing** |
+| ![Channels](docs/images/launcher/en/02-channels.png) | ![Fonts & timing](docs/images/launcher/en/03-font.png) |
+| **Police & card** | **About (ViceHook)** |
+| ![Police & card](docs/images/launcher/en/05-police.png) | ![About](docs/images/launcher/en/08-about.png) |
 
 ## 发布包说明
 
