@@ -39,9 +39,11 @@ It is a plain DLL in a `mods` folder, so DelusionFix, LARP or any other loader t
 
 It does not guess with a model. Fingerprints are computed offline from the real recordings of the game: resampled to 11 kHz, a 512-point FFT every 256 samples, peaks picked out of the speech band with an adaptive threshold, and the frequency and time difference of two neighbouring peaks packed into a 32-bit landmark. A recognition library is those landmarks — a `fp(h, n, t)` table with a hash index — so every fingerprint points at a known recording and a known audio id.
 
-Audio captured in game goes through the same steps and is looked up in that index. Candidates are compared with the timeline aligned across several phases; the same stretch of audio is only analysed once and the phases share one set of candidates. A candidate has to clear two checks before it is used: several windows agreeing on the same audio id, and that id being seen again in a neighbouring window. Candidates that fail are dropped — the line shows up a moment late rather than showing up wrong. The same audio id arriving in adjacent windows is counted once, so a sentence does not appear twice.
+Audio captured in game goes through the same steps and is looked up in that index. Candidates are compared with the timeline aligned across several phases; the same stretch of audio is only analysed once and the phases share one set of candidates. A candidate has to clear two checks before it is used: several windows agreeing on the same audio id, and that id being seen again in a neighbouring window. Candidates that fail are dropped — the line shows up a moment late rather than showing up wrong. The same audio id arriving in adjacent windows is counted once, so a sentence does not appear twice. The two checks cover each other: a stray hash collision rarely survives to the screen, while real speech that keeps matching across windows is locked quickly.
 
-The four channels search their own libraries, so they do not step on each other; police radio additionally runs four phases and a sequence check so one call does not get split into several sentences. NPC dialogue defaults to completion: when the audio does not carry enough evidence, the next line is inferred from the conversation catalogue, and such lines are marked as predictions instead of being mixed into confirmed dialogue. Switch it to precise mode to show only lines that the audio supports. When the left and right channels differ by more than 8 dB — usually the game switching sources — radio and lyric subtitles are hidden first so they are not triggered by accident.
+The four channels search their own libraries, so they do not step on each other; police radio additionally runs four phases and a sequence check so one call does not get split into several sentences. NPC dialogue defaults to completion: when the audio does not carry enough evidence, the next line is inferred from the conversation catalogue, and such lines are marked as predictions instead of being mixed into confirmed dialogue. Switch it to precise mode to show only lines that the audio supports. When the left and right channels differ by more than 8 dB — usually the game switching sources — radio and lyric subtitles are hidden first so they are not triggered by accident, and they come back only after several balanced measurements spanning at least 1.5 seconds, so one odd window never makes them flicker.
+
+Timing follows the audio too. A dialogue line stays up for whichever is longer: the time it takes to read, or the line's own spoken length from the subtitle catalogue, so a slow speaker does not lose a line halfway through. Fast lines do not pile up — the newest takes the screen and the one before it moves into the reading history. When real audio confirms a predicted NPC line, the text on screen is swapped in place at once, without waiting for the next switch and without a second copy in the history; predicted lines are never treated as something that was said.
 
 ### How it looks
 
@@ -105,9 +107,11 @@ HearClear 是个跟着游戏一起起来的 Windows Mod：它在后台听游戏�
 
 它不靠模型去猜，而是给游戏里的真实录音离线算指纹：统一重采样到 11 kHz，512 点 FFT、每 256 个采样点取一帧频谱，在人声频段用自适应阈值挑出谱峰，把相邻两个峰的频率差和时间差压成一个 32 位地标指纹。识别库就是这些指纹（一张 `fp(h, n, t)` 表加哈希索引），指纹对应哪一段录音、属于哪个 audio_id 都是确定的。
 
-游戏里采到的音频走同一条路算出指纹，再去库里查候选。比较按时间对齐做多相位匹配，同一段音频只算一次，几个相位复用同一批候选。候选要过两道关才算数：多个窗口指向同一个 audio_id（一致性），以及这个 audio_id 在邻近窗口里被反复看到（重复见证）。过不了关的候选直接丢掉——宁可这句晚点出现，也不给一句错的。同一个 audio_id 在相邻窗口重复命中会去重，不会同一句话刷两遍。
+游戏里采到的音频走同一条路算出指纹，再去库里查候选。比较按时间对齐做多相位匹配，同一段音频只算一次，几个相位复用同一批候选。候选要过两道关才算数：多个窗口指向同一个 audio_id（一致性），以及这个 audio_id 在邻近窗口里被反复看到（重复见证）。过不了关的候选直接丢掉——宁可这句晚点出现，也不给一句错的。同一个 audio_id 在相邻窗口重复命中会去重，不会同一句话刷两遍。两道关互相补位：偶然撞上的哈希很难走到屏幕上，真实说出的话只要连续几个窗口都对上，很快就能锁定。
 
-四个频道各查各的库，互不串台；警频另外做四相位和序列确认，避免把一句通报拆成几句。NPC 对白默认「补全」：音频依据不够时按对话目录推测下一句，这类句子会被标成预测，不混进已确认的对白；想要严格就切「精确」，只显示有音频依据的句子。左右声道差超过 8 dB（多半是游戏在切音源）时，电台和歌词字幕先隐藏，免得被误触发。
+四个频道各查各的库，互不串台；警频另外做四相位和序列确认，避免把一句通报拆成几句。NPC 对白默认「补全」：音频依据不够时按对话目录推测下一句，这类句子会被标成预测，不混进已确认的对白；想要严格就切「精确」，只显示有音频依据的句子。左右声道差超过 8 dB（多半是游戏在切音源）时，电台和歌词字幕先隐藏，免得被误触发；要等至少 1.5 秒里多次测量都恢复平衡才重新露出，单个窗口的偶然偏移不会让字幕闪一下。
+
+时间同样按音频来定。对话句在屏幕上停留的时长取「读完它需要的时间」和「这句语音本身的长度（字幕目录里的 cue 结束时间）」里更长的那个，说得慢的人不会让句子说到一半就消失；快句接连到来时不会堆叠，屏幕留给最新的一句，前一句退进阅读历史。NPC 的预测句被真实音频确认后，屏幕上的文字当场原地换成确认的版本，不用等下一个换句间隔，历史里也不会多出重复的一条；预测句本身从来不会当成说过的话留下来。
 
 ### 表现形式
 

@@ -40,6 +40,52 @@ impl StableCaption {
         self.history.clone()
     }
 
+    /// 当前句在屏幕上停留的时长。
+    ///
+    /// 警频共用 `police_feed::reading_seconds`：单行「最新」和多行播报条用同一个
+    /// 下限，才不会对同一条播报给出不同的停留时间。
+    /// 对话把句尾绑在这句自己的语音上（上游的 `valid_until = cue end`），再以朗读
+    /// 估计的时间兜底：说得慢的句子不会因为字少就中途消失，字多语快的句子也读得完。
+    fn hold(caption: &Caption, channel: Channel) -> f64 {
+        if channel == Channel::Police {
+            crate::police_feed::reading_seconds(caption)
+        } else {
+            let read = reading_time(&caption.cue).as_secs_f64();
+            let voice = (caption.cue.end - caption.cue.start).max(0.0);
+            read.max(voice).min(60.0)
+        }
+    }
+
+    /// 换句的最小间隔：防止快句连环到达时上一条还没看清就被顶掉。
+    /// 警频旧下限 1.8 s 等于每句固定压 1.8 s 才换屏，叠加识别延迟就是「慢一拍」，
+    /// 所以按 hold 取 0.8~1.2 s。
+    fn minimum(caption: &Caption, hold: f64, channel: Channel) -> f64 {
+        if channel == Channel::Police {
+            (hold * 0.5).clamp(0.8, 1.2)
+        } else {
+            (reading_time(&caption.cue).as_secs_f64() * 0.45).clamp(0.85, 1.45)
+        }
+    }
+
+    /// 把 `caption` 顶上当前句：记下换句间隔与新的到期时间，旧句按频道规则进历史。
+    fn replace(&mut self, caption: Caption, now: f64, channel: Channel) {
+        let hold = Self::hold(&caption, channel);
+        self.replace_after = now + Self::minimum(&caption, hold, channel);
+        // 新句替换当前句时把旧句推进历史（最近的在前，最多 8 句）。
+        // 警频保持原来的单行语义，不进历史；预测出来的补全句也不进，
+        // 它不是真正说过的话。
+        if channel != Channel::Police && now < self.hide_after {
+            if let Some(previous) = self.shown.take() {
+                if !previous.predicted {
+                    self.history.insert(0, previous);
+                    self.history.truncate(MAX_HISTORY);
+                }
+            }
+        }
+        self.hide_after = now + hold;
+        self.shown = Some(caption);
+    }
+
     pub fn present(
         &mut self,
         next: Option<Caption>,
@@ -51,6 +97,29 @@ impl StableCaption {
             if self.shown.as_ref() == Some(&next) {
                 self.waiting = None;
                 self.hide_after = self.hide_after.max(now + 0.45);
+            } else if self.shown.as_ref().is_some_and(|shown| {
+                Self::same_line(shown, &next) && (shown.predicted || !next.predicted)
+            }) {
+                // 同一句的文字更新（补全被声学确认、译文补齐）：原地换字，不等换句
+                // 间隔，也不把旧的那一版推进历史。上层每拍都会重新报同一句，
+                // 走等待队列只会让屏幕停在旧文字上最多一个换句间隔。
+                self.waiting = None;
+                self.hide_after = self.hide_after.max(now + Self::hold(&next, channel));
+                self.shown = Some(next);
+            } else if self.shown.as_ref().is_some_and(|shown| shown.predicted) && !next.predicted {
+                // 预测上屏后被真实声学结果纠正：立刻换上确认过的句子，不等最小
+                // 间隔；旧的预测句不留在屏幕上，也不进历史。
+                self.waiting = None;
+                self.replace(next, now, channel);
+            } else if self
+                .waiting
+                .as_ref()
+                .is_some_and(|(waiting, _)| Self::same_line(waiting, &next))
+            {
+                // 排队中的同一句更新了文字：保留它第一次被看到的时间。
+                if let Some((waiting, _)) = self.waiting.as_mut() {
+                    *waiting = next;
+                }
             } else {
                 self.waiting = Some((next, now));
             }
@@ -67,41 +136,7 @@ impl StableCaption {
         }
         if now >= self.replace_after {
             if let Some((caption, _)) = self.waiting.take() {
-                let read = reading_time(&caption.cue).as_secs_f64();
-                // One hold length per channel, no second private formula.
-                //
-                // Police shares `police_feed::reading_seconds`, the same floor the
-                // multi-line feed uses, so the single "latest" line and the feed
-                // can never disagree on how long a broadcast stays up.
-                //
-                // Dialogue binds its tail to the utterance itself: a line spoken
-                // slowly must not vanish mid-sentence just because its text is
-                // short. This is upstream's `valid_until = cue end`, floored by
-                // the reading estimate so a fast, text-heavy line still has time.
-                let hold = if channel == Channel::Police {
-                    crate::police_feed::reading_seconds(&caption)
-                } else {
-                    let voice = (caption.cue.end - caption.cue.start).max(0.0);
-                    read.max(voice).min(60.0)
-                };
-                let minimum = if channel == Channel::Police {
-                    // 换屏最小间隔 1.2~1.8 → 0.8~1.2：警频 hold ≥4 s，旧下限 1.8 s 等于
-                    // 每句固定压 1.8 s 才换屏，叠加识别本身的延迟就是「慢一拍」。
-                    (hold * 0.5).clamp(0.8, 1.2)
-                } else {
-                    (read * 0.45).clamp(0.85, 1.45)
-                };
-                self.replace_after = now + minimum;
-                // 新句替换当前句时把旧句推进历史（最近的在前，最多 8 句）。
-                // 警频保持原来的单行语义，不进历史。
-                if channel != Channel::Police && now < self.hide_after {
-                    if let Some(previous) = self.shown.take() {
-                        self.history.insert(0, previous);
-                        self.history.truncate(MAX_HISTORY);
-                    }
-                }
-                self.hide_after = now + hold;
-                self.shown = Some(caption);
+                self.replace(caption, now, channel);
             }
         }
         if now >= self.hide_after {
@@ -119,6 +154,13 @@ impl StableCaption {
             }
         }
         self.shown.clone()
+    }
+
+    /// 是否同一条录音里的同一句：`audio_id` 相同，且起句时间落在同一句上。
+    fn same_line(shown: &Caption, next: &Caption) -> bool {
+        shown.audio_id == next.audio_id
+            && shown.podcast == next.podcast
+            && (shown.cue.start - next.cue.start).abs() <= 0.05
     }
 }
 
@@ -441,6 +483,132 @@ mod tests {
         assert_eq!(
             stage.present(None, feed + 0.1, Channel::Police, Clear),
             None
+        );
+    }
+
+    fn line(audio: &str, start: f64, original: &str, translation: &str, predicted: bool) -> Caption {
+        Caption {
+            audio_id: audio.into(),
+            cue: Cue {
+                start,
+                end: start + 2.0,
+                source: original.into(),
+                translation: translation.into(),
+                speaker: String::new(),
+            },
+            podcast: false,
+            predicted,
+        }
+    }
+
+    #[test]
+    fn a_same_line_update_swaps_the_text_in_place_without_waiting_or_history() {
+        let mut stage = StableCaption::default();
+        let predicted = line("track", 1.0, "先猜的", "", true);
+        let confirmed = line("track", 1.0, "先猜的", "后补的译文", false);
+        assert_eq!(
+            stage.present(Some(predicted.clone()), 0.0, Channel::Npc, Clear),
+            Some(predicted)
+        );
+        // 0.3 s 就来了确认后的同一句：不等最小换句间隔（1.08 s），直接换字。
+        assert_eq!(
+            stage.present(Some(confirmed.clone()), 0.3, Channel::Npc, Clear),
+            Some(confirmed.clone())
+        );
+        assert!(stage.history().is_empty(), "同一句的更新不能多出一行历史");
+        // 已经确认的句子不会被同一条的预测版本降级回去。
+        assert_eq!(
+            stage.present(
+                Some(line("track", 1.0, "先猜的", "后补的译文", true)),
+                0.4,
+                Channel::Npc,
+                Clear
+            ),
+            Some(confirmed.clone())
+        );
+        let hold = StableCaption::hold(&confirmed, Channel::Npc);
+        assert_eq!(
+            stage.present(None, 0.3 + hold - 0.1, Channel::Npc, Clear),
+            Some(confirmed.clone())
+        );
+        assert_eq!(
+            stage.present(None, 0.3 + hold + 0.1, Channel::Npc, Clear),
+            None
+        );
+        assert!(stage.history().is_empty());
+    }
+
+    #[test]
+    fn a_confirmed_line_replaces_a_wrong_prediction_at_once() {
+        let mut stage = StableCaption::default();
+        let predicted = line("guess", 1.0, "猜错了", "", true);
+        let confirmed = line("real", 5.0, "真的说了这句", "", false);
+        assert_eq!(
+            stage.present(Some(predicted.clone()), 0.0, Channel::Npc, Clear),
+            Some(predicted)
+        );
+        // 真实声学结果在 0.2 s 就到了：立刻换掉预测，不等换句间隔。
+        assert_eq!(
+            stage.present(Some(confirmed.clone()), 0.2, Channel::Npc, Clear),
+            Some(confirmed.clone())
+        );
+        assert!(stage.history().is_empty(), "预测句不是说过的话，不进历史");
+        let hold = StableCaption::hold(&confirmed, Channel::Npc);
+        assert_eq!(
+            stage.present(None, 0.2 + hold - 0.1, Channel::Npc, Clear),
+            Some(confirmed.clone())
+        );
+        assert_eq!(
+            stage.present(None, 0.2 + hold + 0.1, Channel::Npc, Clear),
+            None
+        );
+    }
+
+    #[test]
+    fn a_predicted_line_never_lands_in_history() {
+        let mut stage = StableCaption::default();
+        let old = caption("old");
+        let predicted = line("guess", 1.0, "猜的下一句", "", true);
+        let confirmed = line("real", 8.0, "下一句真的台词", "", false);
+        assert_eq!(
+            stage.present(Some(old.clone()), 0.0, Channel::Npc, Clear),
+            Some(old.clone())
+        );
+        assert_eq!(
+            stage.present(Some(predicted), 1.2, Channel::Npc, Clear),
+            Some(line("guess", 1.0, "猜的下一句", "", true))
+        );
+        assert_eq!(stage.history(), vec![old.clone()]);
+        assert_eq!(
+            stage.present(Some(confirmed.clone()), 2.0, Channel::Npc, Clear),
+            Some(confirmed)
+        );
+        // 被换下来的预测句不留在历史里，历史里仍然只有真正说过的 old。
+        assert_eq!(stage.history(), vec![old]);
+    }
+
+    #[test]
+    fn a_queued_line_keeps_its_place_when_its_text_is_corrected() {
+        let mut stage = StableCaption::default();
+        let first = caption("first");
+        assert_eq!(
+            stage.present(Some(first.clone()), 0.0, Channel::Npc, Clear),
+            Some(first.clone())
+        );
+        let old = line("second", 0.0, "旧的", "", false);
+        let corrected = line("second", 0.0, "旧的", "更正", false);
+        assert_eq!(
+            stage.present(Some(old), 0.2, Channel::Npc, Clear),
+            Some(first.clone())
+        );
+        assert_eq!(
+            stage.present(Some(corrected.clone()), 0.4, Channel::Npc, Clear),
+            Some(first)
+        );
+        // 第一句的最小间隔 1.08 s 到点后，换上的是更正后的文字，没有被重排到 1.6 s。
+        assert_eq!(
+            stage.present(None, 1.1, Channel::Npc, Clear),
+            Some(corrected)
         );
     }
 }
