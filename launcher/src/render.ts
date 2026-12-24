@@ -287,7 +287,10 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
     }
     const seg = target.closest<HTMLElement>('[data-seg-path]')
     if (seg && !seg.hasAttribute('disabled')) {
-      setPath(state.settings, seg.dataset.segPath!, seg.dataset.segValue === '' ? null : seg.dataset.segValue)
+      const path = seg.dataset.segPath!
+      const raw = seg.dataset.segValue === '' ? null : seg.dataset.segValue
+      const previous = getPath(state.settings, path)
+      setPath(state.settings, path, typeof previous === 'number' && raw !== null ? Number(raw) : raw)
       commit()
       return
     }

@@ -184,6 +184,18 @@ export const tabs: TabDef[] = [
             control: 'toggle',
             disabled: (s) => s.npc_mode !== 'completion',
           },
+          {
+            path: 'npc_nearby_lines',
+            label: '附近其他说话人（次行）',
+            desc: '同时显示几名附近正在说话的人，按离玩家由近到远排列；次行用稍淡的样式并带阴影，当前句缺省时最近的次行会提为主行。需要安装 ViceHook 并打开「读取游戏状态」',
+            control: 'segmented',
+            options: [
+              { value: '0', label: '不显示' },
+              { value: '1', label: '1 人' },
+              { value: '2', label: '2 人' },
+              { value: '3', label: '3 人' },
+            ],
+          },
           { path: 'game_data', label: '读取游戏状态（ViceHook，实验）', desc: '安装 ViceHook 后读取游戏内的通缉星级等状态，让警情卡与字幕时机更准；未安装或游戏版本不支持时自动忽略。ViceHook 可在「关于」页安装与更新（只装核心组件，不含菜单）', control: 'toggle' },
         ],
       },

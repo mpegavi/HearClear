@@ -186,6 +186,8 @@ struct LiveControls {
     npc_mode: AtomicU8,
     /// 补全模式下的额外首句探测（实验开关，默认关）。
     npc_completion_startup: AtomicBool,
+    /// NPC 次行同时显示附近其他说话人的条数（0 关闭）。
+    npc_nearby_lines: AtomicU8,
     /// 字幕历史停顿后是否保留（`CaptionHistory::Keep`）。
     keep_caption_history: AtomicBool,
     /// Set when the DLL is being torn down so every loop can leave promptly.
@@ -203,6 +205,7 @@ impl LiveControls {
             media_stereo_filter: AtomicBool::new(settings.media_stereo_filter),
             npc_mode: AtomicU8::new(npc_mode_code(settings.npc_mode)),
             npc_completion_startup: AtomicBool::new(settings.npc_completion_startup),
+            npc_nearby_lines: AtomicU8::new(settings.npc_nearby_lines),
             keep_caption_history: AtomicBool::new(
                 settings.subtitle_styles.caption_history.keeps_history(),
             ),
@@ -229,6 +232,8 @@ impl LiveControls {
             .store(npc_mode_code(settings.npc_mode), Ordering::Relaxed);
         self.npc_completion_startup
             .store(settings.npc_completion_startup, Ordering::Relaxed);
+        self.npc_nearby_lines
+            .store(settings.npc_nearby_lines, Ordering::Relaxed);
         self.keep_caption_history.store(
             settings.subtitle_styles.caption_history.keeps_history(),
             Ordering::Relaxed,
@@ -1118,7 +1123,7 @@ fn match_audio(
         } = timing.display(clock_now, offset, observed);
         let recognized =
             recognized.or_else(|| broadcast.as_ref().map(|entry| entry.caption.clone()));
-        let current = if channel == Channel::Music {
+        let mut current = if channel == Channel::Music {
             None
         } else {
             let history_mode = if controls.keep_caption_history.load(Ordering::Relaxed) {
@@ -1178,7 +1183,8 @@ fn match_audio(
             let mut secondary = Vec::new();
             if channel == Channel::Npc {
                 let snapshot = game_audio::snapshot();
-                let extras = stream.game_extra_captions(&snapshot, current.as_ref());
+                let limit = controls.npc_nearby_lines.load(Ordering::Relaxed);
+                let extras = stream.game_extra_captions(&snapshot, current.as_ref(), limit);
                 let same = |left: &Caption, right: &Caption| {
                     left.audio_id == right.audio_id
                         && (left.cue.start - right.cue.start).abs() <= 0.05
@@ -1190,7 +1196,13 @@ fn match_audio(
                         secondary.push(caption);
                     }
                 }
-                secondary.truncate(2);
+                secondary.truncate(usize::from(limit));
+                // 当前句缺省时，把最近的次行提成主行：满亮显示，不会因为
+                // 主说话人恰好不在探针里而整条对话只有次行那么淡。
+                if current.is_none() && !secondary.is_empty() {
+                    current = Some(secondary.remove(0));
+                    stats.had_caption = true;
+                }
             }
             hud.captions[slot] = current;
             hud.companions[slot] = companions;

@@ -146,6 +146,10 @@ struct CaptionWindow {
     companions: Vec<Caption>,
     /// 附近其他正在说话的人（次行，比历史亮、带阴影）。
     secondary: Vec<Caption>,
+    /// 对话每句第一次出现的时刻（identity → 时刻）：新句淡入，同句更新不重播。
+    dialogue_since: Vec<(u64, Instant)>,
+    /// 纯淡出尾帧：输入消失后保留上一帧内容和面板，淡出结束再隐藏。
+    dialogue_exit: Option<DialogueExit>,
     police_broadcasts: Vec<FeedEntry>,
     broadcast_slide: Option<BroadcastSlide>,
     /// 警频切句的分层过渡：退场锁旧句，到点原子换新句。
@@ -231,6 +235,15 @@ struct CaptionWindow {
     gpu_rebuild_requested: bool,
     /// 待写入日志的渲染状态说明（回退 GDI 时由 `Window::run` 落盘）。
     render_note: Option<String>,
+}
+
+#[derive(Clone)]
+struct DialogueExit {
+    started: Instant,
+    caption: Option<Caption>,
+    secondary: Vec<Caption>,
+    companions: Vec<Caption>,
+    panel: HudPanel,
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +353,8 @@ impl CaptionWindow {
             caption: None,
             companions: Vec::new(),
             secondary: Vec::new(),
+            dialogue_since: Vec::new(),
+            dialogue_exit: None,
             police_broadcasts: Vec::new(),
             broadcast_slide: None,
             radio_switch: None,
@@ -521,6 +536,11 @@ impl CaptionWindow {
             || self.panel_motion.is_some()
             || self.panel_collapse.is_some()
             || self.card_exit_started.is_some()
+            || self.dialogue_exit.is_some()
+            || self
+                .dialogue_since
+                .iter()
+                .any(|(_, started)| started.elapsed() < DIALOGUE_FADE_IN)
     }
 
     fn render(
@@ -650,6 +670,7 @@ impl CaptionWindow {
         RenderOutcome::Failed
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn caption(
         &mut self,
         caption: Option<Caption>,
@@ -660,11 +681,14 @@ impl CaptionWindow {
         display: Display,
         modified: bool,
         kind: Module,
+        animate: bool,
+        now: Instant,
     ) {
         let was_upstream = self.upstream_caption_mode;
         if was_upstream {
             self.leave_upstream_captions();
         }
+        let incoming = caption.is_some() || !companions.is_empty() || !secondary.is_empty();
         let changed = self.caption != caption
             || self.companions != companions
             || self.secondary != secondary
@@ -676,15 +700,143 @@ impl CaptionWindow {
         self.panel_motion = None;
         self.panel_collapse = None;
         self.last_shown.clear();
-        let panel =
-            panel.filter(|_| caption.is_some() || !companions.is_empty() || !secondary.is_empty());
-        // 绘制阶段沿用测量时的字幕带高度：`render_content` 会把增高后的 fitted 面板
-        // 交给绘制闭包，若拿它当 band.height 会让行数/副行在测量与绘制间来回跳。
+        let panel = panel.filter(|_| incoming);
+        // 警频单条播报有自己的切句/展开动效，这里只给对话类做淡入淡出。
+        let dialogue = kind != Module::PoliceRadio;
+
+        // 输入刚消失：保留上一帧内容和面板做 120ms 淡出；关闭动效时直接收。
+        if !incoming && dialogue && animate && self.dialogue_exit.is_none() {
+            if let Some(last_panel) = self.panel {
+                if self.caption.is_some()
+                    || !self.secondary.is_empty()
+                    || !self.companions.is_empty()
+                {
+                    self.dialogue_exit = Some(DialogueExit {
+                        started: now,
+                        caption: self.caption.clone(),
+                        secondary: self.secondary.clone(),
+                        companions: self.companions.clone(),
+                        panel: last_panel,
+                    });
+                }
+            }
+        }
+        if !incoming {
+            let fade = self.dialogue_exit.as_ref().and_then(|exit| {
+                let elapsed = now.saturating_duration_since(exit.started);
+                (dialogue && animate && elapsed < DIALOGUE_FADE_OUT).then(|| {
+                    let level = ui_motion::fade_out(
+                        elapsed.as_secs_f32() / DIALOGUE_FADE_OUT.as_secs_f32(),
+                    );
+                    (exit.clone(), ui_motion::alpha(level))
+                })
+            });
+            if let Some((exit, scale)) = fade {
+                let draw_panel = exit.panel;
+                self.render_content(
+                    Some(exit.panel),
+                    font_family,
+                    true,
+                    |surface, style| {
+                        if kind == Module::PoliceRadio {
+                            return exit.caption.as_ref().map_or(0, |caption| {
+                                let edge = caption_edge(style.font_size);
+                                BroadcastRow::measure(surface, caption, display, style).height()
+                                    + edge
+                                    + style.top_inset.unwrap_or(edge).max(3)
+                            });
+                        }
+                        let blocks = dialogue_blocks(
+                            surface,
+                            style,
+                            exit.caption.as_ref(),
+                            &exit.secondary,
+                            &exit.companions,
+                            display,
+                            kind,
+                            &DialogueFade::none(),
+                        );
+                        if blocks.is_empty() {
+                            return 0;
+                        }
+                        let edge = caption_edge(style.font_size);
+                        let rows: i32 = blocks.iter().map(|(rows, _, _)| rows.height()).sum();
+                        let gaps = edge * (blocks.len() as i32 - 1);
+                        rows + gaps + edge + style.top_inset.unwrap_or(edge).max(3)
+                    },
+                    |surface, _style| {
+                        let style = draw_panel;
+                        if kind == Module::PoliceRadio {
+                            if let Some(caption) = exit.caption.as_ref() {
+                                draw_caption(surface, style, caption, display, kind);
+                            }
+                            return;
+                        }
+                        let blocks = dialogue_blocks(
+                            surface,
+                            style,
+                            exit.caption.as_ref(),
+                            &exit.secondary,
+                            &exit.companions,
+                            display,
+                            kind,
+                            &DialogueFade::none(),
+                        );
+                        draw_dialogue_stack(surface, style, &blocks, scale);
+                    },
+                );
+                return;
+            }
+            // 淡出完成（或本来就没有上一帧内容）：清干净再隐藏。
+            let had_exit = self.dialogue_exit.take().is_some();
+            let had_content =
+                self.caption.is_some() || !self.secondary.is_empty() || !self.companions.is_empty();
+            self.caption = None;
+            self.secondary.clear();
+            self.companions.clear();
+            self.dialogue_since.clear();
+            if had_exit || had_content || self.visible {
+                self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
+            }
+            return;
+        }
+        self.dialogue_exit = None;
+
+        // 每句第一次出现时登记时刻；同句原地更新（预测纠正、重复命中）沿用旧时刻，
+        // 不会重新淡入，所以快句连发也不会一帧闪一下。
+        let mut since = self.dialogue_since.clone();
+        if !animate || !dialogue {
+            since.clear();
+        } else {
+            let mut live: Vec<u64> = Vec::new();
+            for entry in caption
+                .iter()
+                .chain(secondary.iter())
+                .chain(companions.iter())
+            {
+                let key = dialogue_key(entry);
+                live.push(key);
+                if !since.iter().any(|(known, _)| *known == key) {
+                    since.push((key, now));
+                }
+            }
+            since.retain(|(key, _)| live.contains(key));
+        }
+        let fade = DialogueFade {
+            since: &since,
+            now,
+            animate: animate && dialogue,
+        };
+        let animating = animate
+            && dialogue
+            && since
+                .iter()
+                .any(|(_, started)| now.saturating_duration_since(*started) < DIALOGUE_FADE_IN);
         let draw_panel = panel;
         self.render_content(
             panel,
             font_family,
-            changed || modified,
+            changed || modified || animating,
             |surface, style| {
                 if kind == Module::PoliceRadio {
                     return caption.as_ref().map_or(0, |caption| {
@@ -702,12 +854,13 @@ impl CaptionWindow {
                     &companions,
                     display,
                     kind,
+                    &fade,
                 );
                 if blocks.is_empty() {
                     return 0;
                 }
                 let edge = caption_edge(style.font_size);
-                let rows: i32 = blocks.iter().map(|(rows, _)| rows.height()).sum();
+                let rows: i32 = blocks.iter().map(|(rows, _, _)| rows.height()).sum();
                 let gaps = edge * (blocks.len() as i32 - 1);
                 rows + gaps + edge + style.top_inset.unwrap_or(edge).max(3)
             },
@@ -727,8 +880,9 @@ impl CaptionWindow {
                     &companions,
                     display,
                     kind,
+                    &fade,
                 );
-                draw_dialogue_stack(surface, style, &blocks);
+                draw_dialogue_stack(surface, style, &blocks, 255);
             },
         );
         if changed {
@@ -736,6 +890,7 @@ impl CaptionWindow {
             self.companions = companions;
             self.secondary = secondary;
         }
+        self.dialogue_since = since;
     }
 
     fn broadcasts(
@@ -2483,11 +2638,11 @@ impl Window {
     ) {
         let mut recoverable = false;
         let mut fatal = false;
-        for window in self
-            .windows
-            .iter_mut()
-            .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
-        {
+        for window in self.windows.iter_mut().chain([
+            &mut self.police_card,
+            &mut self.lyrics_window,
+            &mut self.toast,
+        ]) {
             match window.surface.as_ref().and_then(Surface::gpu_fault) {
                 Some(DeviceFault::Fatal) => fatal = true,
                 Some(DeviceFault::Recoverable) => recoverable = true,
@@ -2498,11 +2653,11 @@ impl Window {
             }
         }
         if fatal {
-            for window in self
-                .windows
-                .iter_mut()
-                .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
-            {
+            for window in self.windows.iter_mut().chain([
+                &mut self.police_card,
+                &mut self.lyrics_window,
+                &mut self.toast,
+            ]) {
                 window.fallback_to_gdi("device or present error");
             }
             return;
@@ -2517,11 +2672,11 @@ impl Window {
         match limiter.decide(now_ns) {
             RebuildDecision::Backoff => {}
             RebuildDecision::Exhausted => {
-                for window in self
-                    .windows
-                    .iter_mut()
-                    .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
-                {
+                for window in self.windows.iter_mut().chain([
+                    &mut self.police_card,
+                    &mut self.lyrics_window,
+                    &mut self.toast,
+                ]) {
                     window.fallback_to_gdi("GPU device lost; rebuild budget exhausted");
                 }
             }
@@ -2536,11 +2691,11 @@ impl Window {
                 match gpu::GpuDevice::new() {
                     Ok(device) => {
                         limiter.record_success();
-                        for window in self
-                            .windows
-                            .iter_mut()
-                            .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
-                        {
+                        for window in self.windows.iter_mut().chain([
+                            &mut self.police_card,
+                            &mut self.lyrics_window,
+                            &mut self.toast,
+                        ]) {
                             window.reset_gpu_surface();
                             window.gpu = Some(device.clone());
                         }
@@ -2558,11 +2713,11 @@ impl Window {
                             &format!("HearClear GPU device rebuild failed: {error}"),
                         );
                         if limiter.decide(now_ns) == RebuildDecision::Exhausted {
-                            for window in self
-                                .windows
-                                .iter_mut()
-                                .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
-                            {
+                            for window in self.windows.iter_mut().chain([
+                                &mut self.police_card,
+                                &mut self.lyrics_window,
+                                &mut self.toast,
+                            ]) {
                                 window.fallback_to_gdi("GPU device rebuild failed");
                             }
                         }
@@ -2625,11 +2780,11 @@ impl Window {
                 }
             }
             // 窗口运行时回退到 GDI（设备丢失等）时把说明写进日志。
-            for window in self
-                .windows
-                .iter_mut()
-                .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
-            {
+            for window in self.windows.iter_mut().chain([
+                &mut self.police_card,
+                &mut self.lyrics_window,
+                &mut self.toast,
+            ]) {
                 if let Some(note) = window.render_note.take() {
                     record(log, &note);
                 }
@@ -2700,21 +2855,21 @@ impl Window {
                     record(log, "HearClear game window replaced; overlay repainting");
                 }
                 last_game_window = game_window;
-                for window in self
-                    .windows
-                    .iter_mut()
-                    .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
-                {
+                for window in self.windows.iter_mut().chain([
+                    &mut self.police_card,
+                    &mut self.lyrics_window,
+                    &mut self.toast,
+                ]) {
                     window.invalidate_paint();
                 }
             }
             // 覆盖层窗口句柄失效（被外部销毁）：重建窗口与交换链/视觉树，
             // 重建失败按现有逻辑退 GDI。
-            for window in self
-                .windows
-                .iter_mut()
-                .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
-            {
+            for window in self.windows.iter_mut().chain([
+                &mut self.police_card,
+                &mut self.lyrics_window,
+                &mut self.toast,
+            ]) {
                 if !window.window_valid() && !window.recreate_window() {
                     window.fallback_to_gdi("overlay window handle lost");
                 }
@@ -2732,6 +2887,7 @@ impl Window {
                     &settings,
                     all_subtitles_name(&settings),
                     if enabled { "开" } else { "关" },
+                    settings.toggle_hotkey.as_ref().map(ToString::to_string),
                 );
                 toast_until = Some(now + Duration::from_millis(1200));
                 toast_dirty = true;
@@ -2760,8 +2916,17 @@ impl Window {
                         controls.enable_channel(channel);
                     }
                     let name = channel_display_name(channel, &settings);
-                    let state = if visible_channels.enabled(channel) { "开" } else { "关" };
-                    toast_text = toast_line(&settings, name, state);
+                    let state = if visible_channels.enabled(channel) {
+                        "开"
+                    } else {
+                        "关"
+                    };
+                    toast_text = toast_line(
+                        &settings,
+                        name,
+                        state,
+                        channel_hotkeys[index].as_ref().map(ToString::to_string),
+                    );
                     toast_until = Some(now + Duration::from_millis(1200));
                     toast_dirty = true;
                 }
@@ -3025,6 +3190,8 @@ impl Window {
                         displays[index],
                         modified,
                         module,
+                        animate,
+                        now,
                     );
                 }
             }
@@ -3057,7 +3224,12 @@ impl Window {
             if toast_until.is_some_and(|until| now < until) {
                 let panel = toast_panel(&settings, toast_text.chars().count());
                 let text = encode(&toast_text);
-                let family = settings.subtitle_styles.blocks.dialogue.font_family().to_owned();
+                let family = settings
+                    .subtitle_styles
+                    .blocks
+                    .dialogue
+                    .font_family()
+                    .to_owned();
                 self.toast.render_content(
                     Some(panel),
                     &family,
@@ -3202,8 +3374,8 @@ fn all_subtitles_name(settings: &Settings) -> &'static str {
     }
 }
 
-fn toast_line(settings: &Settings, name: &str, state: &str) -> String {
-    match crate::caption_layout::LabelLocale::from_language(&settings.language) {
+fn toast_line(settings: &Settings, name: &str, state: &str, hotkey: Option<String>) -> String {
+    let line = match crate::caption_layout::LabelLocale::from_language(&settings.language) {
         crate::caption_layout::LabelLocale::En => {
             let state = match state {
                 "开" => "on",
@@ -3214,6 +3386,10 @@ fn toast_line(settings: &Settings, name: &str, state: &str) -> String {
         }
         crate::caption_layout::LabelLocale::ZhHant => format!("{name}：{state}"),
         _ => format!("{name}：{state}"),
+    };
+    match hotkey {
+        Some(key) => format!("{line}  {key}"),
+        None => line,
     }
 }
 
@@ -3416,6 +3592,52 @@ enum DialogueTier {
     History,
 }
 
+/// 对话淡入参数：`since` 是每句第一次出现的时刻；关闭动效时全部返回 255。
+struct DialogueFade<'a> {
+    since: &'a [(u64, Instant)],
+    now: Instant,
+    animate: bool,
+}
+
+impl DialogueFade<'_> {
+    fn none() -> Self {
+        Self {
+            since: &[],
+            now: Instant::now(),
+            animate: false,
+        }
+    }
+
+    fn alpha(&self, caption: &Caption) -> u8 {
+        if !self.animate {
+            return 255;
+        }
+        let key = dialogue_key(caption);
+        self.since
+            .iter()
+            .find(|(known, _)| *known == key)
+            .map_or(255, |(_, started)| {
+                let elapsed = self.now.saturating_duration_since(*started);
+                ui_motion::alpha(ui_motion::fade_in(
+                    elapsed.as_secs_f32() / DIALOGUE_FADE_IN.as_secs_f32(),
+                ))
+            })
+    }
+}
+
+/// 一句字幕的显示身份：同一句原地更新（预测纠正、重复命中）key 不变。
+fn dialogue_key(caption: &Caption) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    caption.audio_id.hash(&mut hasher);
+    caption.cue.start.to_bits().hash(&mut hasher);
+    caption.cue.source.hash(&mut hasher);
+    caption.cue.translation.hash(&mut hasher);
+    caption.cue.speaker.hash(&mut hasher);
+    caption.predicted.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn dialogue_blocks(
     surface: &mut Surface,
     style: HudPanel,
@@ -3424,51 +3646,66 @@ fn dialogue_blocks(
     companions: &[Caption],
     display: Display,
     kind: Module,
-) -> Vec<(DialogueRows, DialogueTier)> {
+    fade: &DialogueFade<'_>,
+) -> Vec<(DialogueRows, DialogueTier, u8)> {
     let edge = panel_edge(&style);
     let band_height = style.bounds[3].max(1);
     let available = (band_height - edge - panel_top_inset(&style)).max(1);
     // 先按从下到上（当前句 → 次行 → 历史旧句）量体，再决定能放几块。
     let current = caption
-        .map(|caption| DialogueRows::measure(surface, caption, display, kind, style))
-        .filter(|rows| rows.height() > 0);
-    let secondary_rows: Vec<DialogueRows> = secondary
+        .map(|caption| {
+            (
+                DialogueRows::measure(surface, caption, display, kind, style),
+                fade.alpha(caption),
+            )
+        })
+        .filter(|(rows, _)| rows.height() > 0);
+    let secondary_rows: Vec<(DialogueRows, u8)> = secondary
         .iter()
         .map(|caption| {
             let mut rows = DialogueRows::measure(surface, caption, display, kind, style);
             // NPC 样式默认没有阴影；次行要可读，单独打开。
             rows.shadow = true;
-            rows
+            (rows, fade.alpha(caption))
         })
-        .filter(|rows| rows.height() > 0)
+        .filter(|(rows, _)| rows.height() > 0)
         .collect();
-    let history: Vec<DialogueRows> = companions
+    let history: Vec<(DialogueRows, u8)> = companions
         .iter()
-        .map(|companion| DialogueRows::measure(surface, companion, display, kind, style))
-        .filter(|rows| rows.height() > 0)
+        .map(|companion| {
+            (
+                DialogueRows::measure(surface, companion, display, kind, style),
+                fade.alpha(companion),
+            )
+        })
+        .filter(|(rows, _)| rows.height() > 0)
         .collect();
     let fitted_heights: Vec<i32> = secondary_rows
         .iter()
         .chain(history.iter())
-        .map(DialogueRows::height)
+        .map(|(rows, _)| rows.height())
         .collect();
     let count = caption_layout::dialogue_blocks_that_fit(
-        current.as_ref().map(DialogueRows::height),
+        current.as_ref().map(|(rows, _)| rows.height()),
         &fitted_heights,
         edge,
         available,
     );
     let mut stack =
         Vec::with_capacity(secondary_rows.len() + history.len() + usize::from(current.is_some()));
-    if let Some(rows) = current {
-        stack.push((rows, DialogueTier::Current));
+    if let Some((rows, alpha)) = current {
+        stack.push((rows, DialogueTier::Current, alpha));
     }
     stack.extend(
         secondary_rows
             .into_iter()
-            .map(|rows| (rows, DialogueTier::Secondary)),
+            .map(|(rows, alpha)| (rows, DialogueTier::Secondary, alpha)),
     );
-    stack.extend(history.into_iter().map(|rows| (rows, DialogueTier::History)));
+    stack.extend(
+        history
+            .into_iter()
+            .map(|(rows, alpha)| (rows, DialogueTier::History, alpha)),
+    );
     stack.truncate(count);
     stack.reverse();
     stack
@@ -3510,32 +3747,37 @@ fn draw_caption(
 /// 从上到下画一叠字幕块：历史旧句用较低的不透明度，当前句保持原亮度。
 /// 次行（附近其他正在说话的人）的不透明度：比历史 75% 亮，又比当前句略淡。
 const SECONDARY_ALPHA: u8 = 224;
+/// 新句淡入与整句消失淡出的时长（系统关闭动画/设置关闭动效时不用）。
+const DIALOGUE_FADE_IN: Duration = Duration::from_millis(140);
+const DIALOGUE_FADE_OUT: Duration = Duration::from_millis(120);
 
 fn draw_dialogue_stack(
     surface: &mut Surface,
     style: HudPanel,
-    blocks: &[(DialogueRows, DialogueTier)],
+    blocks: &[(DialogueRows, DialogueTier, u8)],
+    scale: u8,
 ) {
     if blocks.is_empty() {
         return;
     }
     let edge = panel_edge(&style);
     let height = surface.size()[1];
-    let content: i32 = blocks.iter().map(|(rows, _)| rows.height()).sum::<i32>()
+    let content: i32 = blocks.iter().map(|(rows, _, _)| rows.height()).sum::<i32>()
         + edge * (blocks.len() as i32 - 1);
     let mut cursor = style
         .top_inset
         .unwrap_or_else(|| (height - content - edge).max(edge))
         .max(panel_top_min(&style));
     let history_alpha = caption_layout::history_alpha();
-    for (rows, tier) in blocks {
+    for (rows, tier, fade) in blocks {
         let next = cursor + rows.height();
         let bottom = next.min(height);
-        let alpha = match tier {
+        let base = match tier {
             DialogueTier::Current => 255,
             DialogueTier::Secondary => SECONDARY_ALPHA,
             DialogueTier::History => history_alpha,
         };
+        let alpha = ((base as u32 * *fade as u32 * scale as u32) / (255 * 255)) as u8;
         rows.draw(surface, cursor, bottom, style, alpha);
         cursor = next + edge;
     }
@@ -7415,7 +7657,13 @@ fn draw_card_dim(
         // 否则淡出时文字下半截会被裁掉一截。
         let encoded = encode(text);
         let ghost_height = surface
-            .measure(&encoded, (right - padding).max(1), style.font_size, false, LEFT | SINGLE)
+            .measure(
+                &encoded,
+                (right - padding).max(1),
+                style.font_size,
+                false,
+                LEFT | SINGLE,
+            )
             .max(1);
         // 布局变化后旧 y 可能已经压在新行上：那一行现在是有效文字，幽灵
         // 不能被画到它上面去（否则会出现叠字/残影）。
@@ -8030,13 +8278,13 @@ fn draw_preview_dialogue_stack(
     let current_visible = usize::from(current_rows.height() > 0);
     let visible_history = history_rows.len();
     let history_shown = shown.saturating_sub(current_visible).min(visible_history);
-    let mut blocks: Vec<(DialogueRows, DialogueTier)> = Vec::new();
+    let mut blocks: Vec<(DialogueRows, DialogueTier, u8)> = Vec::new();
     // 由近到远取放得下的历史句，倒过来排成「上面最旧、下面最新」，当前句垫底。
     for rows in history_rows.into_iter().take(history_shown).rev() {
-        blocks.push((rows, DialogueTier::History));
+        blocks.push((rows, DialogueTier::History, 255));
     }
-    blocks.push((current_rows, DialogueTier::Current));
-    draw_dialogue_stack(surface, panel, &blocks);
+    blocks.push((current_rows, DialogueTier::Current, 255));
+    draw_dialogue_stack(surface, panel, &blocks, 255);
     // 上限兜底：历史块数受 `MAX_HISTORY` 约束，单块主文本 ≤ 2 行、原文副行 ≤ 1 行，
     // 所以整摞最多也就这么多行（实际还要受字幕带高度约束）。
     drawn_lines.min(caption_layout::preview_limits::dialogue_stack_lines())

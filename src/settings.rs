@@ -214,6 +214,11 @@ pub const MAX_UPSTREAM_CAPTION_LINES: usize = 3;
 pub const MIN_POLICE_RECENT_LINES: u8 = 1;
 pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
 pub const MAX_POLICE_RECENT_LINES: u8 = 10;
+pub const MAX_NPC_NEARBY_LINES: u8 = 3;
+
+fn default_npc_nearby_lines() -> u8 {
+    2
+}
 pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 45;
 pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
 /// 警情卡正文字号的百分比。卡片的所有尺寸都从字号派生，所以一个比例就够。
@@ -682,6 +687,9 @@ pub struct Settings {
     /// 首句探测策略，这个开关对它是空操作。
     #[serde(default)]
     pub npc_completion_startup: bool,
+    /// NPC 次行同时显示附近其他说话人的条数（0 关闭，最多 3）。
+    #[serde(default = "default_npc_nearby_lines")]
+    pub npc_nearby_lines: u8,
     /// 安装 ViceHook 时是否读取游戏状态（通缉星级等）。实验开关，默认关闭；
     /// 只在检测到可用的 ViceHook 时生效，没有或读不到时自动退回纯音频识别。
     #[serde(default)]
@@ -711,6 +719,7 @@ impl Default for Settings {
             media_stereo_filter: true,
             npc_mode: NpcMode::default(),
             npc_completion_startup: false,
+            npc_nearby_lines: default_npc_nearby_lines(),
             game_data: false,
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
@@ -756,6 +765,7 @@ impl Settings {
         if let Some(lines) = self.subtitle_styles.police_recent_lines.as_mut() {
             *lines = (*lines).clamp(MIN_POLICE_RECENT_LINES, MAX_POLICE_RECENT_LINES);
         }
+        self.npc_nearby_lines = self.npc_nearby_lines.min(MAX_NPC_NEARBY_LINES);
         if self.bottom_margin.is_finite() {
             self.bottom_margin = self
                 .bottom_margin
@@ -959,6 +969,9 @@ impl Settings {
                 "警频多条模式请输入 {MIN_POLICE_RECENT_LINES} 到 {MAX_POLICE_RECENT_LINES} 条。"
             )
             .into());
+        }
+        if self.npc_nearby_lines > MAX_NPC_NEARBY_LINES {
+            return Err(format!("NPC 次行数量请选择 0 到 {MAX_NPC_NEARBY_LINES} 人。").into());
         }
         if !POLICE_IDLE_SECONDS_RANGE.contains(&self.subtitle_styles.police_idle_seconds()) {
             return Err("警情卡兼容保留值（旧翻页时长）请输入 10 到 90 秒。".into());
@@ -1483,6 +1496,26 @@ mod tests {
             Settings::read(&file).is_err(),
             "unknown mode must be rejected"
         );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn npc_nearby_lines_defaults_to_two_and_clamps_old_configs() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("gamesub-nearby-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("hearclear.json");
+        fs::write(&file, "{}")?;
+        assert_eq!(Settings::read(&file)?.npc_nearby_lines, 2);
+        for value in 0..=MAX_NPC_NEARBY_LINES {
+            fs::write(&file, format!(r#"{{"npc_nearby_lines":{value}}}"#))?;
+            assert_eq!(Settings::read(&file)?.npc_nearby_lines, value);
+        }
+        fs::write(&file, r#"{"npc_nearby_lines":9}"#)?;
+        assert_eq!(Settings::read(&file)?.npc_nearby_lines, MAX_NPC_NEARBY_LINES);
+        let mut broken = Settings::default();
+        broken.npc_nearby_lines = MAX_NPC_NEARBY_LINES + 1;
+        assert!(broken.save(&file).is_err(), "saving an out-of-range value must fail");
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

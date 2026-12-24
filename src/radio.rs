@@ -93,6 +93,10 @@ type FxHashSet<K> = HashSet<K, FxBuild>;
 
 const MUSIC_MATCH_COAST: f64 = 5.0;
 const MUSIC_SILENCE_HOLD: f64 = 1.5;
+/// 没有 ViceHook 探针时，关电台/切台只剩「音频变静」这一个信号。持续
+/// 约 200ms 就清掉电台当前句，比等整段 track_memory 快得多；更短的
+/// 断流（< 200ms）仍保留上屏句，避免抖动。
+const RADIO_SILENCE_CLEAR: f64 = 0.20;
 /// How far a fresh lock may pull a speech caption's clock back.
 ///
 /// A late recognition can place the clock slightly behind what is already
@@ -4150,7 +4154,16 @@ impl Radio {
                 {
                     self.reset(ResetReason::SilenceHold);
                 }
-            } else if matches!(self.channel, Channel::Radio | Channel::Npc) {
+            } else if self.channel == Channel::Radio {
+                self.continuing = false;
+                // A predicted reply is only held while sound continues.
+                self.bridge = None;
+                if time - since >= RADIO_SILENCE_CLEAR {
+                    // 没有探针时的切台/静音即时清场：短暂断流仍保留上屏
+                    // 句（不闪），持续 200ms 就清掉当前句和匹配状态。
+                    self.clear_media_now();
+                }
+            } else if self.channel == Channel::Npc {
                 // 音频短暂断流/欠速时保留已经上屏的那句（上游
                 // `GameSubController.cpp:414-419` 的 `keepConfirmedText()`）。
                 // 不能立刻 `shown = None`：抖动一下字幕就闪掉、恢复后重出。
@@ -4161,9 +4174,7 @@ impl Radio {
                 // A predicted reply is only held while sound continues. Silence
                 // ends it; the window is spent and cannot be predicted again.
                 self.bridge = None;
-                if self.channel == Channel::Npc {
-                    self.conversation.quiet(time);
-                }
+                self.conversation.quiet(time);
                 let memory = search_anchor(false, self.library.config.track_memory);
                 if self
                     .locked
@@ -4845,8 +4856,9 @@ impl Radio {
         &self,
         snapshot: &crate::game_identity::GameAudioSnapshot,
         current: Option<&Caption>,
+        limit: u8,
     ) -> Vec<Caption> {
-        if self.channel != Channel::Npc || !snapshot.fresh() {
+        if limit == 0 || self.channel != Channel::Npc || !snapshot.fresh() {
             return Vec::new();
         }
         let identity = self.library.game_identity();
@@ -4885,7 +4897,7 @@ impl Radio {
             found.push((speech.distance, caption));
         }
         found.sort_by(|left, right| left.0.total_cmp(&right.0));
-        found.truncate(2);
+        found.truncate(usize::from(limit));
         found.into_iter().map(|(_, caption)| caption).collect()
     }
 
@@ -15867,8 +15879,9 @@ impl Stream {
         &self,
         snapshot: &crate::game_identity::GameAudioSnapshot,
         current: Option<&Caption>,
+        limit: u8,
     ) -> Vec<Caption> {
-        self.radio.game_extra_captions(snapshot, current)
+        self.radio.game_extra_captions(snapshot, current, limit)
     }
 
     /// Push contiguous mono PCM. `end` is the time of the sample after the packet.
