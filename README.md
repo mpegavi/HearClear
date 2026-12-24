@@ -1,10 +1,82 @@
+<div align="center">
+
 # HearClear
 
-HearClear 是面向 **GTA VI** 的 Windows 实时字幕 Mod。它会随游戏一起启动，监听本机音频，把正在播放的电台、歌词、NPC 对白和警用频道通话识别成字幕，直接叠加在游戏画面上；警用频道还会同时整理出一张实时更新的警情卡。
+**Making the voices of GTA VI understandable — one language at a time.**
 
-它不绑定某一个启动器：只要你的 GTA VI 环境里有一个会加载 `mods` 文件夹的 Mod 加载器（例如 DelusionFix／LARP 自带的 `mods` 加载器，或其他兼容的加载器）就能使用。
+**面向 GTA VI 的实时字幕 Mod：本地识别，一句一句地翻译。**
 
-所有识别都在本机完成，音频不会上传。字幕库装好以后，断网也能正常使用。
+Audio-driven, real-time subtitles for in-game conversations, music and police broadcasts, with a live police status card.
+本机识别游戏对白、音乐与警频广播，实时叠加在画面上，并附带一张实时更新的警情卡。
+
+[English](#english) · [简体中文](#简体中文)
+
+[Download HearClear](https://github.com/mpegavi/hearclear-mods/releases/latest) · [Subtitle & recognition packs](https://github.com/mpegavi/hearclear-mods/releases) · [Report an issue](https://github.com/mpegavi/HearClear/issues)
+
+[![stars](https://img.shields.io/github/stars/mpegavi/HearClear?style=flat&label=stars&color=ffd166)](https://github.com/mpegavi/HearClear)
+[![license](https://img.shields.io/github/license/mpegavi/HearClear?style=flat&label=license&color=orange)](LICENSE)
+[![release](https://img.shields.io/github/v/release/mpegavi/hearclear-mods?style=flat&label=release&color=0078D4)](https://github.com/mpegavi/hearclear-mods/releases/latest)
+[![platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows&logoColor=white)](https://github.com/mpegavi/HearClear)
+[![language](https://img.shields.io/badge/language-Rust-dea584?logo=rust&logoColor=white)](https://github.com/mpegavi/HearClear)
+
+</div>
+
+---
+
+## English
+
+HearClear is a Windows x64 mod for **GTA VI**. It starts with the game, listens to local audio, and turns whatever is playing — radio hosts, podcasts, in-game songs, street chatter, police radio — into subtitles drawn straight onto the screen.
+
+- **Fully local.** Speech recognition runs on your own machine; no audio is ever uploaded. Once the recognition packs are installed, it keeps working offline.
+- **Four independent channels**: radio & podcasts, music lyrics (including story songs), NPC dialogue, and police radio — each can be switched, styled and updated on its own.
+- **A live police status card.** Police radio calls are distilled into a continuously updated board: location, vehicles, suspects, appearance, threats and incoming units.
+- **A new settings app.** Every page reads and writes the same `hearclear.json`; the position preview shows the real HUD rendering, and subtitles can be dragged, resized and aligned in place.
+- **Loader agnostic.** It is a plain DLL in a `mods` folder — DelusionFix, LARP or any compatible loader works.
+
+### Install
+
+1. 64-bit Windows 11 (build 20348 or newer), the game running **windowed or borderless**, and a loader that reads a `mods` folder.
+2. Download the latest `HearClear-vX.Y.Z-windows-x64.zip` (about 62 MB) from [Releases](https://github.com/mpegavi/hearclear-mods/releases/latest) and extract it.
+3. **Close the game**, then copy `HearClear.dll`, `HearClear-Setup.exe` and the `HearClear-fonts` folder into the `mods` directory your loader reads (for example `Larp\mods\` or `Larp\bin\mods\`). All three belong together.
+4. Run `HearClear-Setup.exe`, open the **Resources** page and install the recognition packs you want. The police pack is large (about 1.9 GB, roughly 7 GB once extracted) and takes a while.
+5. Start the game. Tune the radio in a vehicle and subtitles appear as soon as somebody talks.
+
+### Hotkeys
+
+| Key | Action |
+| --- | --- |
+| `Ctrl + Shift + U` | Open the settings app |
+| `Ctrl + Shift + Y` | Show / hide all subtitles |
+| `Ctrl + Shift + 1` | Radio & podcasts |
+| `Ctrl + Shift + 2` | Music lyrics |
+| `Ctrl + Shift + 3` | NPC dialogue |
+| `Ctrl + Shift + 4` | Police radio and status card |
+
+Hotkeys only fire while the game window is in the foreground, and can be changed in the settings app.
+
+### Updating
+
+- **The app itself**: open the settings app, go to **About**, and press *Check for updates*. The download is verified by size and SHA-256, then replaces the running program.
+- **Recognition and subtitle packs**: the **Resources** page checks the public update source on every visit and lists what is installed, what can be updated and how large each download is. Subtitle language packs only replace text; recognition packs are independent of each other.
+
+### Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Hotkeys do nothing | Look for `hearclear.log` next to the DLL — no log means the loader never read that folder. |
+| Channel says "installed · not loaded yet" | Toggle that channel off and on in game, or restart the game. |
+| Channel loaded but no subtitles | Check the channel switch, the "show subtitles by default" option, and that the game runs windowed or borderless. |
+| Resource download fails | Retry the same pack — verified parts are reused. The police pack needs plenty of free disk space. |
+
+### Documentation
+
+- [Settings reference (Chinese)](docs/settings.md)
+- [Release notes](docs/releases/)
+- [License (GPL-3.0)](LICENSE) · [Third-party notices](THIRD_PARTY.md)
+
+---
+
+## 简体中文
 
 ## 能做什么
 
@@ -92,7 +164,7 @@ HearClear 是面向 **GTA VI** 的 Windows 实时字幕 Mod。它会随游戏一
 
    三个项目必须放在同一个目录里。HearClear 会以自己所在的目录作为根目录保存设置、日志和字幕库，所以设置程序也要和 `HearClear.dll` 放在一起。
 4. 双击 `HearClear-Setup.exe`，切到 **「资源下载」** 页。打开后会自动检查最新版本（也可以点 **「检查更新」** 重新查）；勾选需要的字幕库，点 **「下载并安装所选」**，在确认框里核对安装顺序和目录。
-5. 等下载、校验和安装完成（警频播报识别库解包和建索引会比较久，建议预留 12 GB 空间）。装完后启动游戏，进入车辆并打开电台，有对白或歌词时字幕就会出现在画面上。
+5. 等下载、校验和安装完成。警频播报识别库要从完整包解出约 7 GB 并建立索引，耗时较久，**建议预留 15 GB 空间**；装完后启动游戏，进入车辆并打开电台，有对白或歌词时字幕就会出现在画面上。
 
 首次运行后，Mod 目录（例如 `Larp\mods`）大致如下：
 
@@ -132,9 +204,9 @@ Larp\mods\
 - **字体与同步**：每个区域的字体和字间距，四个频道各自的显示语言和时间微调（−5000 至 5000 毫秒），以及歌词样式。
 - **配色与字号**：每个区域的颜色、不透明度和字号（含警频播报与警情卡的小字），以及「放不下时自动缩字」开关。
 - **警频与警情**：警频显示模式（仅播报／播报＋警情卡／仅警情卡）、警情卡外观（常驻文字卡／动态状态卡）、播报条数、警情卡宽度（260–420 像素）；卡片宽度只作用于常驻文字卡。
-- **位置预览**：拖动或缩放各字幕区域，也可一键「重置位置与大小」。
-- **资源下载**：按三层资源关系组织「① 识别库（四个频道各自独立）」「② 警频播报增量补丁（只升级警频识别库）」「③ 字幕语言包（只换字幕文字，需要的识别库会一起安装）」；每行左侧勾选，右侧显示已安装版本、可更新版本、下载大小和安装状态；字幕语言包标出当前语言并按频道分组列出可更新/需先更新库/未安装/已是最新；已安装的音乐库缺剧情歌曲时会标注「不含剧情歌曲」并提示能否通过更新识别库补齐。
-- **关于**：版本信息、内置语音库版本、功能说明、许可与检查新版本。
+- **位置预览**：Windows 上用真实的 HUD 渲染器画出字幕、歌词、警情卡的实际样子；拖动即可移动、拖边改大小，靠近边缘或中线会自动吸附并显示参考线，空格切换选区、方向键微调，可一键「重置位置与大小」，也可全屏预览。
+- **资源下载**：一张表列出四个频道，每行左边是识别库（音频指纹）、右边是当前语言的字幕文字；勾选一行即安装这一行需要的内容，进度、下载大小与安装状态都在同一屏里；警频播报的增量补丁在需要时自动使用（不用手动选择）。
+- **关于**：版本信息、内置语音库版本、功能分组说明、快捷键一览、许可与致谢，以及「检查新版本」——自动下载、校验并替换程序本体。
 
 修改后点 **「保存设置」**，显示样式和快捷键会在游戏内立即生效。更换数据库语言或资源目录后需要重启游戏。
 
@@ -212,6 +284,17 @@ cargo test --locked
 ```
 
 构建产物是 `target/release/hearclear.dll` 和 `target/release/hearclear-setup.exe`。音频采集、覆盖层和插件入口等 Windows 专用代码只在 Windows 上编译。
+
+新的设置程序（Tauri 2 + TypeScript）在 `launcher/` 目录里，需要 Node ≥ 20：
+
+```bash
+cd launcher
+npm install
+npm run build
+cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+```
+
+产物是 `launcher/src-tauri/target/release/hearclear-launcher.exe`，发布时复制成 `HearClear-Setup.exe`。
 
 ## 许可与致谢
 
