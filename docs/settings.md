@@ -308,9 +308,11 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 
 | 作用 | 默认值 | 代码位置 |
 |---|---|---|
-| 左右声道失衡时隐藏电台、播客与歌词 | 左右差超过 8 dB；3 秒窗口内多次平衡测量跨满 1.5 秒才恢复 | `src/media_balance.rs`（`LIMIT_DB`、`RECOVERY_SECONDS`、`RECOVERY_WINDOW_SECONDS`） |
+| 左右声道失衡时隐藏电台、播客与歌词 | 连续 2 个窗口左右差超过 8 dB 才隐藏；3 秒窗口内多次平衡测量跨满 1.5 秒才恢复 | `src/media_balance.rs`（`LIMIT_DB`、`HIDE_CONFIRMATIONS`、`RECOVERY_SECONDS`、`RECOVERY_WINDOW_SECONDS`） |
 | 多路视图冲突时取更响的一路 | 票数不少于对方且电平高 ≥ 6 dB | `src/radio.rs`（`VIEW_LEVEL_GAP_DB`） |
 | 电台/音乐新锁一条录音的最低电平 | −52 dBFS（已在跟的录音不受限，照常续跟） | `src/radio.rs`（`MEDIA_LOCK_FLOOR_DB`） |
 | NPC 音量门 | 起始 −42 dBFS；续跟 −48 dBFS | `src/radio.rs`（`npc_audible`） |
 | 静音门 | −65 dBFS | `src/radio.rs`（`EngineConfig::silence_db` 默认值） |
 | 对话句停留时长 / 换句最小间隔 | 朗读估计 2.4–7.0 秒；换句最小 0.85–1.45 秒，警频 0.8–1.2 秒 | `src/caption_timing.rs`（`reading_time`、`StableCaption::hold`、`minimum`） |
+
+`hearclear.log` 每 12 秒给每个频道写一行 `diagnostics:` 记录电平，可用来对照上面的阈值：`peak=xx.x dBFS` 是该时段单包峰值，`level=平均/最低/最高 dBFS` 是该时段高于静音门（−65 dBFS）的音频包 RMS 电平（全时段都在静音门以下时写 `level=none`）；`hearclear-status.json` 里的 `telemetry.level_db` 是最近一个音频包的 RMS 实时值。

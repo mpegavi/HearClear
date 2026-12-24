@@ -1,8 +1,9 @@
 //! 电台、播客和歌词的左右声道差。
 //!
-//! 只在已经对上的指纹峰附近比左右能量，不看整段混音。绝对差大于 8 dB 就先藏起字幕和歌词，
-//! 锁定和播放进度还留着。恢复要靠最近 3 秒里多次重新测到不超过 8 dB，而且这些测量跨度至少
-//! 1.5 秒。缺一次测量不会把已经藏住的放出来，也不会把还没藏的藏起来。
+//! 只在已经对上的指纹峰附近比左右能量，不看整段混音。绝对差大于 8 dB 要连续两个窗口都测到
+//! 才藏起字幕和歌词，锁定和播放进度还留着。恢复要靠最近 3 秒里多次重新测到不超过 8 dB，
+//! 而且这些测量跨度至少 1.5 秒。缺一次测量不会把已经藏住的放出来，也不会把还没藏的藏起来，
+//! 并会清零还没凑满的连续失衡计数。
 
 use crate::fingerprint::{Analyzer, HOP};
 use std::collections::{HashMap, HashSet};
@@ -10,6 +11,9 @@ use std::collections::{HashMap, HashSet};
 pub const LIMIT_DB: f64 = 8.0;
 pub const RECOVERY_SECONDS: f64 = 1.5;
 pub const RECOVERY_WINDOW_SECONDS: f64 = 3.0;
+/// 连续多少个窗口测到失衡才隐藏。单个窗口的偶然偏移（内容本身很宽、混音里某一路
+/// 临时占优）不让字幕闪一下；正常切音源时多等一个窗口而已。
+pub const HIDE_CONFIRMATIONS: usize = 2;
 
 /// 恰好 8 dB 仍算平衡。浮点增益可能比整数阈值高出不到百万分之一分贝。
 pub fn imbalance(difference: f64) -> bool {
@@ -22,6 +26,8 @@ pub struct MediaStereoGate {
     origin: Option<f64>,
     last_capture: Option<f64>,
     balanced: Vec<f64>,
+    /// 还没藏住时连续测到失衡的次数。
+    imbalanced: usize,
     blocked: bool,
 }
 
@@ -64,10 +70,17 @@ impl MediaStereoGate {
         self.last_capture = Some(end);
         match difference {
             Some(difference) if imbalance(difference) => {
-                self.blocked = true;
                 self.balanced.clear();
+                if !self.blocked {
+                    self.imbalanced += 1;
+                    if self.imbalanced >= HIDE_CONFIRMATIONS {
+                        self.blocked = true;
+                        self.imbalanced = 0;
+                    }
+                }
             }
             Some(difference) if difference.is_finite() && self.blocked => {
+                self.imbalanced = 0;
                 self.balanced.push(end);
                 // 缺测不计入次数，光等时间也不算。次数和跨度都要够。
                 let support = (self.balanced.len().saturating_sub(1)) as f64 * interval;
@@ -78,7 +91,10 @@ impl MediaStereoGate {
                     self.balanced.clear();
                 }
             }
-            _ => {}
+            _ => {
+                // 平衡或测不出来的窗口都会打断「连续失衡」，下次要重新凑满。
+                self.imbalanced = 0;
+            }
         }
         self.blocked
     }
@@ -172,45 +188,64 @@ mod tests {
     fn eight_decibels_stays_visible_and_anything_past_it_hides() {
         let mut gate = MediaStereoGate::default();
         assert!(!gate.update(Some(1), Some(0.0), 1.0, Some(8.0), 0.5, 0.65));
-        assert!(gate.update(Some(1), Some(0.0), 1.5, Some(8.01), 0.5, 0.65));
+        // 单个窗口失衡先不藏；连续两个窗口都测到才藏。
+        assert!(!gate.update(Some(1), Some(0.0), 1.5, Some(8.01), 0.5, 0.65));
+        assert!(gate.update(Some(1), Some(0.0), 2.0, Some(8.01), 0.5, 0.65));
         // 测不出峰，不能把已经藏住的放出来。
-        assert!(gate.update(Some(1), Some(0.0), 2.0, None, 0.5, 0.65));
+        assert!(gate.update(Some(1), Some(0.0), 2.5, None, 0.5, 0.65));
+    }
+
+    #[test]
+    fn a_single_imbalanced_window_does_not_hide_and_a_balanced_one_resets_it() {
+        let mut gate = MediaStereoGate::default();
+        assert!(!gate.update(Some(1), Some(0.0), 1.0, Some(12.0), 0.5, 0.65));
+        // 中间夹一个平衡窗口，前面的失衡不能接着算。
+        assert!(!gate.update(Some(1), Some(0.0), 1.5, Some(1.0), 0.5, 0.65));
+        assert!(!gate.update(Some(1), Some(0.0), 2.0, Some(12.0), 0.5, 0.65));
+        assert!(!gate.update(Some(1), Some(0.0), 2.5, None, 0.5, 0.65));
+        assert!(!gate.update(Some(1), Some(0.0), 3.0, Some(12.0), 0.5, 0.65));
+        assert!(gate.update(Some(1), Some(0.0), 3.5, Some(12.0), 0.5, 0.65));
     }
 
     #[test]
     fn recovery_needs_repeated_balance_across_one_and_a_half_seconds() {
         let mut gate = MediaStereoGate::default();
-        assert!(gate.update(Some(7), Some(3.0), 10.0, Some(10.0), 0.5, 0.65));
-        for end in [10.5, 11.0, 11.5] {
+        assert!(!gate.update(Some(7), Some(3.0), 10.0, Some(10.0), 0.5, 0.65));
+        assert!(gate.update(Some(7), Some(3.0), 10.5, Some(10.0), 0.5, 0.65));
+        for end in [11.0, 11.5, 12.0] {
             assert!(gate.update(Some(7), Some(3.0), end, Some(1.0), 0.5, 0.65));
         }
         // 四次平衡：间隔 0.5 秒，跨度 1.5 秒，这时才重新显示。
-        assert!(!gate.update(Some(7), Some(3.0), 12.0, Some(1.0), 0.5, 0.65));
+        assert!(!gate.update(Some(7), Some(3.0), 12.5, Some(1.0), 0.5, 0.65));
     }
 
     #[test]
     fn a_new_imbalance_or_a_new_recording_drops_the_recovery() {
         let mut gate = MediaStereoGate::default();
-        gate.update(Some(1), Some(0.0), 1.0, Some(10.0), 0.5, 0.65);
-        gate.update(Some(1), Some(0.0), 1.5, Some(1.0), 0.5, 0.65);
-        assert!(gate.update(Some(1), Some(0.0), 2.0, Some(12.0), 0.5, 0.65));
-        // 换录音先解除隐藏，这一窗自己若仍然偏侧就马上再藏。
-        assert!(!gate.update(Some(2), Some(0.0), 2.5, Some(1.0), 0.5, 0.65));
-        assert!(gate.update(Some(2), Some(0.0), 3.0, Some(10.0), 0.5, 0.65));
+        assert!(!gate.update(Some(1), Some(0.0), 1.0, Some(10.0), 0.5, 0.65));
+        assert!(gate.update(Some(1), Some(0.0), 1.5, Some(10.0), 0.5, 0.65));
+        // 一次平衡开始累计恢复，再来一次失衡就把恢复作废、继续隐藏。
+        assert!(gate.update(Some(1), Some(0.0), 2.0, Some(1.0), 0.5, 0.65));
+        assert!(gate.update(Some(1), Some(0.0), 2.5, Some(12.0), 0.5, 0.65));
+        // 换录音先解除隐藏；新录音这一窗偏侧只算待确认，下一窗还偏才再藏。
+        assert!(!gate.update(Some(2), Some(0.0), 3.0, Some(1.0), 0.5, 0.65));
+        assert!(!gate.update(Some(2), Some(0.0), 3.5, Some(10.0), 0.5, 0.65));
+        assert!(gate.update(Some(2), Some(0.0), 4.0, Some(10.0), 0.5, 0.65));
     }
 
     #[test]
     fn a_timestamp_that_does_not_advance_is_not_a_new_observation() {
         let mut gate = MediaStereoGate::default();
-        assert!(gate.update(Some(1), Some(0.0), 2.0, Some(10.0), 0.5, 0.65));
+        assert!(!gate.update(Some(1), Some(0.0), 2.0, Some(10.0), 0.5, 0.65));
+        assert!(gate.update(Some(1), Some(0.0), 2.5, Some(10.0), 0.5, 0.65));
         // 时间回退或原地不动：既不解锁，也不把平衡样本记进去。
         assert!(gate.update(Some(1), Some(0.0), 1.5, Some(1.0), 0.5, 0.65));
-        assert!(gate.update(Some(1), Some(0.0), 2.0, Some(1.0), 0.5, 0.65));
-        // 真正往前走了才开始累计。
-        for end in [2.5, 3.0, 3.5, 4.0] {
-            gate.update(Some(1), Some(0.0), end, Some(1.0), 0.5, 0.65);
+        assert!(gate.update(Some(1), Some(0.0), 2.5, Some(1.0), 0.5, 0.65));
+        // 真正往前走了才开始累计：3.0、3.5、4.0、4.5 四次平衡，跨度 1.5 秒才放出来。
+        for end in [3.0, 3.5, 4.0] {
+            assert!(gate.update(Some(1), Some(0.0), end, Some(1.0), 0.5, 0.65));
         }
-        assert!(!gate.blocked());
+        assert!(!gate.update(Some(1), Some(0.0), 4.5, Some(1.0), 0.5, 0.65));
     }
 
     #[test]

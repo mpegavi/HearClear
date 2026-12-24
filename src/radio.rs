@@ -18157,7 +18157,10 @@ mod audio_segment {
         });
         let interval = radio.library.config.interval;
         let jump = radio.library.config.jump;
-        // 先压成单边：-20 dB 明显超过 8 dB 门限。
+        // 先压成单边：-20 dB 明显超过 8 dB 门限，连续两个窗口都失衡才藏。
+        radio
+            .media_gate
+            .update(Some(track), Some(-window), -0.25, Some(-20.0), interval, jump);
         radio
             .media_gate
             .update(Some(track), Some(-window), 0.0, Some(-20.0), interval, jump);
@@ -18186,6 +18189,9 @@ mod audio_segment {
 
         // 只有单声道可用是缺测：不能拿同一份 mid 当左右两路，解除隐藏。
         radio.media_gate.reset();
+        radio
+            .media_gate
+            .update(Some(track), Some(-window), -0.25, Some(-20.0), interval, jump);
         radio
             .media_gate
             .update(Some(track), Some(-window), 0.0, Some(-20.0), interval, jump);

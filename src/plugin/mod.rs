@@ -1302,9 +1302,18 @@ impl SubtitleTiming {
     }
 }
 
+/// `diagnostics:` 行里只统计高于这个电平（dBFS）的音频包，和 `EngineConfig::silence_db`
+/// 的默认静音门一致；静音包不计入，免得最低值永远被静音拉到下限。
+const AUDIBLE_LOG_FLOOR_DB: f32 = -65.0;
+
 struct AudioStats {
     frames: usize,
     peak: f32,
+    /// 高于静音门的音频包 RMS 电平：平均 / 最低 / 最高（dBFS），用于对照识别门的阈值。
+    level_sum: f64,
+    level_count: usize,
+    level_min: f32,
+    level_max: f32,
     gaps: u32,
     late: u32,
     previous_queries: u64,
@@ -1316,6 +1325,10 @@ impl AudioStats {
         Self {
             frames: 0,
             peak: 0.0,
+            level_sum: 0.0,
+            level_count: 0,
+            level_min: f32::INFINITY,
+            level_max: f32::NEG_INFINITY,
             gaps: 0,
             late: 0,
             previous_queries: queries,
@@ -1328,14 +1341,34 @@ impl AudioStats {
         self.peak = samples
             .iter()
             .fold(self.peak, |peak, &sample| peak.max(sample.abs()));
+        if !samples.is_empty() {
+            let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+            let db = 10.0 * power.max(1e-10).log10();
+            if db > AUDIBLE_LOG_FLOOR_DB {
+                self.level_sum += f64::from(db);
+                self.level_count += 1;
+                self.level_min = self.level_min.min(db);
+                self.level_max = self.level_max.max(db);
+            }
+        }
     }
 
     fn report(&mut self, log: &Path, channel: Channel, queries: u64, detail: &str) {
         let peak_db = 20.0 * self.peak.max(1e-8).log10();
+        let level = if self.level_count > 0 {
+            format!(
+                "{:.1}/{:.1}/{:.1} dBFS",
+                self.level_sum / self.level_count as f64,
+                self.level_min,
+                self.level_max
+            )
+        } else {
+            "none".to_string()
+        };
         record(
             log,
             &format!(
-                "{} diagnostics: frames={} peak={peak_db:.1} dBFS gaps={} late={} queries={} caption={}{detail}",
+                "{} diagnostics: frames={} peak={peak_db:.1} dBFS level={level} gaps={} late={} queries={} caption={}{detail}",
                 channel.id(),
                 self.frames,
                 self.gaps,

@@ -127,17 +127,24 @@ pub fn dialogue_label(npc: bool, podcast: bool) -> &'static str {
 
 /// 对话字幕的前缀标签：NPC 句带了说话人时直接用说话人的名字（「杰克：」），
 /// 名字空着就退回频道通用标签（「路人：」）。名字太长会挤掉正文，最多留 16 个字。
-pub fn dialogue_prefix(npc: bool, podcast: bool, speaker: &str) -> String {
+/// 预测出来的补全句在冒号前加「（推测）」，和确认过的句子分开。
+pub fn dialogue_prefix(npc: bool, podcast: bool, speaker: &str, predicted: bool) -> String {
     let speaker = speaker.trim().trim_end_matches([':', '：']).trim();
-    if npc && !speaker.is_empty() {
+    let mut body = if npc && !speaker.is_empty() {
         let mut name: String = speaker.chars().take(16).collect();
         if speaker.chars().count() > 16 {
             name.push('…');
         }
-        format!("{name}：")
+        name
     } else {
-        dialogue_label(npc, podcast).to_string()
+        dialogue_label(npc, podcast)
+            .trim_end_matches([':', '：'])
+            .to_string()
+    };
+    if predicted {
+        body.push_str("（推测）");
     }
+    format!("{body}：")
 }
 
 /// 上游 `captionVisible`：字幕带至少能放下一个 12px 行（`band.height >= 6 + 12*lineRatio`）。
@@ -525,17 +532,25 @@ mod tests {
 
     #[test]
     fn a_named_npc_speaker_replaces_the_generic_prefix() {
-        assert_eq!(dialogue_prefix(true, false, ""), "路人：");
-        assert_eq!(dialogue_prefix(true, false, "  "), "路人：");
-        assert_eq!(dialogue_prefix(true, false, " 杰克 "), "杰克：");
-        assert_eq!(dialogue_prefix(true, false, "播报员:"), "播报员：");
+        assert_eq!(dialogue_prefix(true, false, "", false), "路人：");
+        assert_eq!(dialogue_prefix(true, false, "  ", false), "路人：");
+        assert_eq!(dialogue_prefix(true, false, " 杰克 ", false), "杰克：");
+        assert_eq!(dialogue_prefix(true, false, "播报员:", false), "播报员：");
         // 电台和播客保持频道标签，不拿说话人字段顶替。
-        assert_eq!(dialogue_prefix(false, true, "杰克"), "播客：");
-        assert_eq!(dialogue_prefix(false, false, "杰克"), "电台：");
+        assert_eq!(dialogue_prefix(false, true, "杰克", false), "播客：");
+        assert_eq!(dialogue_prefix(false, false, "杰克", false), "电台：");
         let long = "很长的说话人名字很长的说话人名字很长的";
-        let label = dialogue_prefix(true, false, long);
+        let label = dialogue_prefix(true, false, long, false);
         assert!(label.contains('…'), "{label}");
         assert_eq!(label.chars().count(), 18, "16 个字加省略号和冒号");
+    }
+
+    #[test]
+    fn a_predicted_line_says_so_in_its_prefix() {
+        assert_eq!(dialogue_prefix(true, false, "", true), "路人（推测）：");
+        assert_eq!(dialogue_prefix(true, false, "杰克", true), "杰克（推测）：");
+        // 预测句确认后再调用（predicted = false）就恢复普通前缀。
+        assert_eq!(dialogue_prefix(true, false, "杰克", false), "杰克：");
     }
 
     #[test]

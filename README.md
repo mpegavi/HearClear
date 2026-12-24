@@ -41,7 +41,7 @@ It does not guess with a model. Fingerprints are computed offline from the real 
 
 Audio captured in game goes through the same steps and is looked up in that index. Candidates are compared with the timeline aligned across several phases; the same stretch of audio is only analysed once and the phases share one set of candidates. A candidate has to clear two checks before it is used: several windows agreeing on the same audio id, and that id being seen again in a neighbouring window. Candidates that fail are dropped — the line shows up a moment late rather than showing up wrong. The same audio id arriving in adjacent windows is counted once, so a sentence does not appear twice. The two checks cover each other: a stray hash collision rarely survives to the screen, while real speech that keeps matching across windows is locked quickly.
 
-The four channels search their own libraries, so they do not step on each other; police radio additionally runs four phases and a sequence check so one call does not get split into several sentences. NPC dialogue defaults to completion: when the audio does not carry enough evidence, the next line is inferred from the conversation catalogue, and such lines are marked as predictions instead of being mixed into confirmed dialogue. Switch it to precise mode to show only lines that the audio supports. When the left and right channels differ by more than 8 dB — usually the game switching sources — radio and lyric subtitles are hidden first so they are not triggered by accident, and they come back only after several balanced measurements spanning at least 1.5 seconds, so one odd window never makes them flicker. Level is used to separate overlapping sources too: when two audio views claim different recordings with near-equal votes, the view that is at least 6 dB louder is taken; radio and music also have to be audible above a low floor before they can lock a new recording, so quiet background bleed cannot start a line on its own.
+The four channels search their own libraries, so they do not step on each other; police radio additionally runs four phases and a sequence check so one call does not get split into several sentences. NPC dialogue defaults to completion: when the audio does not carry enough evidence, the next line is inferred from the conversation catalogue, and such lines show a 「（推测）」 marker in their prefix instead of being mixed into confirmed dialogue; once the audio confirms them, the marker goes away and the text is swapped in place. Switch it to precise mode to show only lines that the audio supports. When the left and right channels differ by more than 8 dB — usually the game switching sources — radio and lyric subtitles are hidden once two windows in a row measure it, so they are not triggered by accident, and they come back only after several balanced measurements spanning at least 1.5 seconds, so one odd window never makes them flicker. Level is used to separate overlapping sources too: when two audio views claim different recordings with near-equal votes, the view that is at least 6 dB louder is taken; radio and music also have to be audible above a low floor before they can lock a new recording, so quiet background bleed cannot start a line on its own.
 
 Timing follows the audio too. A dialogue line stays up for whichever is longer: the time it takes to read, or the line's own spoken length from the subtitle catalogue, so a slow speaker does not lose a line halfway through. Fast lines do not pile up — the newest takes the screen and the one before it moves into the reading history. When real audio confirms a predicted NPC line, the text on screen is swapped in place at once, without waiting for the next switch and without a second copy in the history; predicted lines are never treated as something that was said.
 
@@ -49,7 +49,7 @@ These limits are fixed in the code and are not settings; only the stereo filter 
 
 | Limit | Default |
 | --- | --- |
-| Stereo imbalance hides radio and lyrics | more than 8 dB; comes back after balanced measurements spanning 1.5 s within a 3 s window |
+| Stereo imbalance hides radio and lyrics | more than 8 dB for two consecutive windows; comes back after balanced measurements spanning 1.5 s within a 3 s window |
 | Two views claim different recordings | the one at least 6 dB louder wins, provided it has no fewer votes |
 | Radio and music: lowest level to lock a new recording | −52 dBFS (a recording already being followed keeps coasting) |
 | NPC voice gate | −42 dBFS to start, −48 dBFS while continuing |
@@ -120,7 +120,7 @@ HearClear 是个跟着游戏一起起来的 Windows Mod：它在后台听游戏�
 
 游戏里采到的音频走同一条路算出指纹，再去库里查候选。比较按时间对齐做多相位匹配，同一段音频只算一次，几个相位复用同一批候选。候选要过两道关才算数：多个窗口指向同一个 audio_id（一致性），以及这个 audio_id 在邻近窗口里被反复看到（重复见证）。过不了关的候选直接丢掉——宁可这句晚点出现，也不给一句错的。同一个 audio_id 在相邻窗口重复命中会去重，不会同一句话刷两遍。两道关互相补位：偶然撞上的哈希很难走到屏幕上，真实说出的话只要连续几个窗口都对上，很快就能锁定。
 
-四个频道各查各的库，互不串台；警频另外做四相位和序列确认，避免把一句通报拆成几句。NPC 对白默认「补全」：音频依据不够时按对话目录推测下一句，这类句子会被标成预测，不混进已确认的对白；想要严格就切「精确」，只显示有音频依据的句子。左右声道差超过 8 dB（多半是游戏在切音源）时，电台和歌词字幕先隐藏，免得被误触发；要等至少 1.5 秒里多次测量都恢复平衡才重新露出，单个窗口的偶然偏移不会让字幕闪一下。几路视图各认出不同录音、票数又咬得很紧时，电平高出 6 dB 以上的那一路才算数；电台和音乐还要音量高过一条很低的下限才允许新锁一条录音，背景里几乎听不见的漏音不能自己起一行字幕。
+四个频道各查各的库，互不串台；警频另外做四相位和序列确认，避免把一句通报拆成几句。NPC 对白默认「补全」：音频依据不够时按对话目录推测下一句，这类句子会在前缀里标「（推测）」，不混进已确认的对白，被音频确认后标记消失、文字原地替换。想要严格就切「精确」，只显示有音频依据的句子。左右声道连续两个窗口都差超过 8 dB（多半是游戏在切音源）时，电台和歌词字幕才隐藏，免得被误触发；要等至少 1.5 秒里多次测量都恢复平衡才重新露出，单个窗口的偶然偏移不会让字幕闪一下。几路视图各认出不同录音、票数又咬得很紧时，电平高出 6 dB 以上的那一路才算数；电台和音乐还要音量高过一条很低的下限才允许新锁一条录音，背景里几乎听不见的漏音不能自己起一行字幕。
 
 时间同样按音频来定。对话句在屏幕上停留的时长取「读完它需要的时间」和「这句语音本身的长度（字幕目录里的 cue 结束时间）」里更长的那个，说得慢的人不会让句子说到一半就消失；快句接连到来时不会堆叠，屏幕留给最新的一句，前一句退进阅读历史。NPC 的预测句被真实音频确认后，屏幕上的文字当场原地换成确认的版本，不用等下一个换句间隔，历史里也不会多出重复的一条；预测句本身从来不会当成说过的话留下来。
 
@@ -128,7 +128,7 @@ HearClear 是个跟着游戏一起起来的 Windows Mod：它在后台听游戏�
 
 | 阈值 | 默认值 |
 | --- | --- |
-| 左右声道失衡隐藏电台与歌词 | 超过 8 dB；3 秒窗口内多次平衡测量跨满 1.5 秒才恢复 |
+| 左右声道失衡隐藏电台与歌词 | 连续 2 个窗口超过 8 dB 才隐藏；3 秒窗口内多次平衡测量跨满 1.5 秒才恢复 |
 | 两路视图认出不同录音时的取舍 | 票数不比对方少、电平高出 6 dB 以上的那一路胜出 |
 | 电台与音乐新锁一条录音的最低电平 | −52 dBFS（已在跟的录音照常续跟） |
 | NPC 音量门 | 起始 −42 dBFS，续跟 −48 dBFS |
