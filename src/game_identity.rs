@@ -90,6 +90,8 @@ pub struct GameSpeech {
     pub container: u32,
     pub wave: u32,
     pub elapsed: f64,
+    /// 这条语音是否属于警频 scanner（没有 scanner 锚点时按参考实现全部接受）。
+    pub police: bool,
 }
 
 /// 游戏音频探针读到的电台/音乐播放状态。

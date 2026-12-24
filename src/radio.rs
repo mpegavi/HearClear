@@ -4857,6 +4857,9 @@ impl Radio {
                     if !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
                         continue;
                     }
+                    if self.channel == Channel::Police && !speech.police {
+                        continue;
+                    }
                     let Some(track) = identity.speech_track(speech.container, speech.wave) else {
                         continue;
                     };

@@ -34,6 +34,8 @@ const PAT_SPEECH_SOUND: &str =
     "48 8D 05 ? ? ? ? 48 8D 8E 26 01 00 00 48 89 06 C7 86 08 01 00 00 FF FF FF FF";
 const PAT_ACTIVE_SPEECH_POOL: &str =
     "48 8B 05 ? ? ? ? 83 78 0C 00 0F 84 ? ? ? ? C5 FA 10 35";
+const PAT_CANCEL_ALL_POLICE_REPORTS_HASH: &str =
+    "48 B9 50 F0 06 4B 90 4E 8F 89 48 89 08 EB CD";
 
 static SNAPSHOT: OnceLock<Mutex<GameAudioSnapshot>> = OnceLock::new();
 
@@ -60,6 +62,8 @@ struct Anchors {
     g_sound_slot_stride: Option<usize>,
     vt_speech_sound: Option<usize>,
     g_active_speech_pool_slot: Option<usize>,
+    fn_get_player_radio_entity: Option<usize>,
+    g_police_scanner: Option<usize>,
     has_radio: bool,
     has_speech: bool,
 }
@@ -151,6 +155,7 @@ fn resolve_anchors(api: MemoryApi) -> Anchors {
 
     if let Some(addr) = raws(PAT_IS_RADIO_RETUNING_INNER) {
         anchors.g_radio_manager_slot = resolve_rip(&mem, addr + 4, 3, 7);
+        anchors.fn_get_player_radio_entity = resolve_rip(&mem, addr + 11, 1, 5);
     }
     if anchors.g_radio_manager_slot.is_none() {
         if let Some(addr) = raws(PAT_GET_PLAYER_RADIO_IDX_INNER) {
@@ -172,6 +177,13 @@ fn resolve_anchors(api: MemoryApi) -> Anchors {
     };
     anchors.vt_speech_sound = rip_target(PAT_SPEECH_SOUND);
     anchors.g_active_speech_pool_slot = rip_target(PAT_ACTIVE_SPEECH_POOL);
+    if let Some(addr) = raws(PAT_CANCEL_ALL_POLICE_REPORTS_HASH) {
+        if addr >= api.game_base.saturating_add(0x15) {
+            if let Some(inner) = resolve_rip(&mem, addr - 0x15, 1, 5) {
+                anchors.g_police_scanner = resolve_rip(&mem, inner, 3, 7);
+            }
+        }
+    }
     // 两份电台特征里至少一个、以及时钟，才算电台探针就绪。
     let _ = raws(PAT_AUDIO_IS_MUSIC_PLAYING_HASH);
     anchors.has_radio = anchors.g_radio_manager_slot.is_some()
@@ -191,6 +203,8 @@ fn anchor_count(anchors: &Anchors) -> (usize, usize) {
         anchors.g_sound_slot_stride,
         anchors.vt_speech_sound,
         anchors.g_active_speech_pool_slot,
+        anchors.fn_get_player_radio_entity,
+        anchors.g_police_scanner,
     ];
     (
         values.iter().filter(|value| value.is_some()).count(),
@@ -299,12 +313,29 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
     let handle = mem.u64(player + 0x1C8)?;
     let sound = speech_sound(mem, anchors, player);
     let request = sound.as_ref().map_or(0, |sound| sound.wave);
+    // 与参考实现一致：活动池里属于警频 scanner 的槽位才按 dispatch 布局取 wave；
+    // 没有 scanner 锚点时按参考实现接受池里所有条目。
+    let owner = mem.ptr(active + 0x1A8).unwrap_or(0);
+    let police = match anchors.g_police_scanner {
+        Some(scanner) => owner
+            .checked_sub(scanner)
+            .is_some_and(|offset| matches!(offset, 0x248 | 0x55C0)),
+        None => true,
+    };
     let [voice0, voice1, npc_wave, context, take] = mem.copy::<[u32; 5]>(player + 0xA30)?;
     let dispatch_wave = mem.u32(player + 0xA38).unwrap_or(0);
-    let mut wave = if valid_wave(npc_wave) { npc_wave } else { 0 };
-    if wave == 0 && valid_wave(dispatch_wave) {
-        wave = dispatch_wave;
-    }
+    let (primary_wave, secondary_wave) = if police {
+        (dispatch_wave, npc_wave)
+    } else {
+        (npc_wave, dispatch_wave)
+    };
+    let mut wave = if valid_wave(primary_wave) {
+        primary_wave
+    } else if valid_wave(secondary_wave) {
+        secondary_wave
+    } else {
+        0
+    };
     if wave == 0 && valid_wave(request) {
         wave = request;
     }
@@ -328,6 +359,7 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
         container,
         wave,
         elapsed: f64::from(elapsed) / 1000.0,
+        police,
     })
 }
 
@@ -427,7 +459,21 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> Option<GameRadioState> {
     if mgr < GAME_FLOOR {
         return None;
     }
-    let ent = mem.ptr(mgr + 0x0F90)?;
+    // 参考实现优先走 lock-free 的 GetPlayerRadioEntity；没有该锚点时退回
+    // mgr+0x0F90 的指针槽位。
+    let ent = match anchors.fn_get_player_radio_entity {
+        Some(function) => {
+            let accessor: unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void =
+                unsafe { std::mem::transmute(function) };
+            let value = unsafe { accessor(mgr as *mut std::ffi::c_void) } as usize;
+            if value >= GAME_FLOOR {
+                value
+            } else {
+                mem.ptr(mgr + 0x0F90).unwrap_or(0)
+            }
+        }
+        None => mem.ptr(mgr + 0x0F90).unwrap_or(0),
+    };
     if ent < GAME_FLOOR || !mem.readable(ent, 0x3E0) {
         return None;
     }
