@@ -1,6 +1,7 @@
 // 设置项元数据：每个字段的路径（hearclear.json 里的位置）、标题、说明与控件形态。
 // 界面只按这份描述生成行；校验与落盘在 Rust 侧（hearclear 库的 Settings）。
 import { SUBTITLE_LANGUAGES, languageNote, uiLanguageFromSettings } from './languages'
+import { setPath } from './paths'
 
 export interface FieldOpts {
   value: string
@@ -214,16 +215,25 @@ export const tabs: TabDef[] = [
           },
           {
             path: 'npc_nearby_lines',
-            label: '附近其他说话人（次行）',
-            desc: '同时显示几名附近正在说话的人，按离玩家由近到远排列；次行用稍淡的样式并带阴影，当前句缺省时最近的次行会提为主行。需要安装 ViceHook 并打开「读取游戏状态」',
-            control: 'segmented',
+            label: '显示附近其他对话',
+            desc: '装好 ViceHook 并打开「读取游戏状态」后，在主行上面用分隔线隔开显示附近其他对话组（每组只显示最新一句，按离玩家由近到远，最多 3 组）；同一场对话的人按句序接在主对话里。实际显示条数还受区域高度和「最多显示条数」限制',
+            control: 'toggle',
             disabled: (s) => s.game_data !== true,
-            options: [
-              { value: '0', label: '不显示' },
-              { value: '1', label: '1 人' },
-              { value: '2', label: '2 人' },
-              { value: '3', label: '3 人' },
-            ],
+            synthetic: {
+              // 配置里仍存条数：0＝关闭，打开＝默认 2（只作旧配置兼容，实际条数由条数设置和空间决定）。
+              read: (s) => Number(s.npc_nearby_lines ?? 2) > 0,
+              write: (s, value) => setPath(s, 'npc_nearby_lines', value ? 2 : 0),
+            },
+          },
+          {
+            path: 'npc_max_lines',
+            label: '最多显示条数',
+            desc: 'NPC 字幕最多显示几行（含主行、其他对话组和历史句），范围 1–6，默认 2；放不下时先丢最远的其他对话组，再丢最旧的历史句，实际还受 NPC 区域高度限制',
+            control: 'number',
+            min: 1,
+            max: 6,
+            unit: '条',
+            placeholder: '2',
           },
           { path: 'game_data', label: '读取游戏状态（ViceHook，实验）', desc: '安装 ViceHook 后读取游戏内的通缉星级等状态，让警情卡与字幕时机更准；未安装或游戏版本不支持时自动忽略。ViceHook 可在「关于」页安装与更新（只装核心组件，不含菜单）', control: 'toggle' },
         ],

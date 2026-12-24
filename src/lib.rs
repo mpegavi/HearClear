@@ -48,6 +48,8 @@ mod track_postings;
 pub mod ui_motion;
 pub mod upgrade;
 mod wanted;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod npc_speakers;
 
 pub mod database_version;
 pub mod full_package;

@@ -142,13 +142,24 @@ fn module_path(module: HMODULE) -> Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide[..size])))
 }
 
+/// NPC 每行字幕的说话人编号（和 captions / companions / secondary 一一对应；
+/// `None`／0 表示没有探针身份，显示原来的「路人：」）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CaptionNumbers {
+    pub current: Option<u8>,
+    pub secondary: Vec<Option<u8>>,
+    pub companions: Vec<Option<u8>>,
+}
+
 #[derive(Clone, Default)]
 struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
     /// 聊天式历史旧句，最近的在前（`[0]` 紧挨当前句上方），每通道最多 8 句。
     companions: [Vec<Caption>; Channel::ALL.len()],
-    /// 附近其他正在说话的人（per-ped，次行显示，比历史更亮）。
+    /// 附近其他对话组（每组最新一句，按距离由近到远；次行显示）。
     secondary: [Vec<Caption>; Channel::ALL.len()],
+    /// 每行对应的说话人编号。
+    numbers: [CaptionNumbers; Channel::ALL.len()],
     police: Option<DisplayCard>,
     #[cfg(any(windows, test))]
     police_upstream: Option<crate::police_status::upstream::UpstreamStatus>,
@@ -188,6 +199,8 @@ struct LiveControls {
     npc_completion_startup: AtomicBool,
     /// NPC 次行同时显示附近其他说话人的条数（0 关闭）。
     npc_nearby_lines: AtomicU8,
+    /// NPC 字幕最多显示几行（含主行、其他对话组与历史句）。
+    npc_max_lines: AtomicU8,
     /// 字幕历史停顿后是否保留（`CaptionHistory::Keep`）。
     keep_caption_history: AtomicBool,
     /// Set when the DLL is being torn down so every loop can leave promptly.
@@ -206,6 +219,7 @@ impl LiveControls {
             npc_mode: AtomicU8::new(npc_mode_code(settings.npc_mode)),
             npc_completion_startup: AtomicBool::new(settings.npc_completion_startup),
             npc_nearby_lines: AtomicU8::new(settings.npc_nearby_lines),
+            npc_max_lines: AtomicU8::new(settings.npc_max_lines),
             keep_caption_history: AtomicBool::new(
                 settings.subtitle_styles.caption_history.keeps_history(),
             ),
@@ -234,6 +248,8 @@ impl LiveControls {
             .store(settings.npc_completion_startup, Ordering::Relaxed);
         self.npc_nearby_lines
             .store(settings.npc_nearby_lines, Ordering::Relaxed);
+        self.npc_max_lines
+            .store(settings.npc_max_lines, Ordering::Relaxed);
         self.keep_caption_history.store(
             settings.subtitle_styles.caption_history.keeps_history(),
             Ordering::Relaxed,
@@ -868,6 +884,7 @@ fn match_audio(
     // 这样「采集跟不上」和「识别跟不上」在日志里能分开看。
     let mut dropped_reported = 0u64;
     let mut stable = StableCaption::default();
+    let mut npc_speakers = crate::npc_speakers::NpcSpeakerNumbers::default();
     let mut timing = SubtitleTiming::default();
     // 打开流时已经按当前配置设过一遍，所以这里先记下生效值；只有热更新真的
     // 改了模式或首句开关时才重新写头，不每拍打印。
@@ -1153,10 +1170,11 @@ fn match_audio(
         let now = Instant::now();
         let mut upstream = None;
         let mut upstream_sampled = false;
+        let mut wanted_cleared = false;
         let card = if channel == Channel::Police && now >= card_at {
             card_at = now + Duration::from_millis(100);
             Some({
-                stream.set_wanted_stars(crate::wanted::player_stars());
+                wanted_cleared = stream.set_wanted_stars(crate::wanted::player_stars());
                 // 方案 V2 §5.2 / D17：字幕不再参与事实的寿命推导。警频在屏上多久、
                 // 重播几遍都只影响字幕本身，卡片只跟随事实自己的生命周期。
                 upstream = stream.police_upstream(audio_now);
@@ -1179,34 +1197,118 @@ fn match_audio(
                 police_feed::observe(&mut hud.police_broadcasts, broadcast, now);
                 police_feed::observe(&mut hud.police_broadcasts, partner, now);
             }
-            let companions = stable.history();
+            let mut companions = stable.history();
             let mut secondary = Vec::new();
+            let mut numbers = CaptionNumbers::default();
             if channel == Channel::Npc {
                 let snapshot = game_audio::snapshot();
-                let limit = controls.npc_nearby_lines.load(Ordering::Relaxed);
-                let extras = stream.game_extra_captions(&snapshot, current.as_ref(), limit);
+                let nearby_on = controls.npc_nearby_lines.load(Ordering::Relaxed) > 0;
+                let max_lines = usize::from(
+                    controls
+                        .npc_max_lines
+                        .load(Ordering::Relaxed)
+                        .clamp(1, 6),
+                );
                 let same = |left: &Caption, right: &Caption| {
                     left.audio_id == right.audio_id
                         && (left.cue.start - right.cue.start).abs() <= 0.05
                 };
-                for caption in extras {
-                    if !companions.iter().any(|line| same(line, &caption))
-                        && !secondary.iter().any(|line: &Caption| same(line, &caption))
-                    {
-                        secondary.push(caption);
-                    }
-                }
-                secondary.truncate(usize::from(limit));
-                // 当前句缺省时，把最近的次行提成主行：满亮显示，不会因为
-                // 主说话人恰好不在探针里而整条对话只有次行那么淡。
-                if current.is_none() && !secondary.is_empty() {
-                    current = Some(secondary.remove(0));
+                // 探针给的附近其他正在说话的人（按距离由近到远）。
+                let mut extras = if nearby_on {
+                    stream.game_extra_captions(&snapshot, current.as_ref(), 8)
+                } else {
+                    Vec::new()
+                };
+                extras.retain(|extra| !companions.iter().any(|line| same(line, &extra.caption)));
+                let mut current_meta =
+                    current.as_ref().and_then(|c| stream.speech_meta(&snapshot, &c.audio_id));
+                // 当前句缺省：最近的候选提成主行（满亮），不再只剩次行那么淡。
+                if current.is_none() && !extras.is_empty() {
+                    let nearest = extras.remove(0);
+                    current_meta = Some((nearest.speaker, nearest.distance));
+                    current = Some(nearest.caption);
                     stats.had_caption = true;
                 }
+                let topic_of = |caption: &Caption| stream.conversation_topic(&caption.audio_id);
+                let current_topic = current.as_ref().and_then(topic_of);
+
+                // 当前句的说话人编号。
+                let mut current_number = None;
+                if let (Some((speaker, _)), Some(caption)) = (current_meta, current.as_ref()) {
+                    let number = npc_speakers.number_for(speaker, now);
+                    if number > 0 {
+                        npc_speakers.remember_line(&caption.audio_id, number);
+                        current_number = Some(number);
+                    }
+                }
+
+                // 其他对话组：同 topic 的是主对话的接话（不进其他组，等它成为主行），
+                // 其余按 topic（没有目录时按说话人）分组，每组只留最新一句。
+                struct Group {
+                    key: u64,
+                    line: crate::radio::NearbyCaption,
+                }
+                let mut groups: Vec<Group> = Vec::new();
+                for extra in extras {
+                    let topic = topic_of(&extra.caption);
+                    if let (Some(main), Some(own)) = (current_topic, topic) {
+                        if main == own {
+                            continue;
+                        }
+                    }
+                    let key = match topic {
+                        Some(topic) => u64::from(topic),
+                        None => 0x1_0000_0000 | u64::from(extra.speaker),
+                    };
+                    match groups.iter_mut().find(|group| group.key == key) {
+                        Some(group) => {
+                            let newer = extra.caption.cue.start > group.line.caption.cue.start + 1e-6
+                                || ((extra.caption.cue.start - group.line.caption.cue.start).abs()
+                                    <= 1e-6
+                                    && extra.distance < group.line.distance);
+                            if newer {
+                                group.line = extra;
+                            }
+                        }
+                        None => groups.push(Group { key, line: extra }),
+                    }
+                }
+                groups.sort_by(|a, b| a.line.distance.total_cmp(&b.line.distance));
+                // 主对话之外最多 3 组；总数还受「最多显示条数」限制（预留主行 1 条）。
+                let budget = max_lines.saturating_sub(usize::from(current.is_some()));
+                groups.truncate(3.min(budget));
+                for group in &groups {
+                    let number = npc_speakers.number_for(group.line.speaker, now);
+                    if number > 0 {
+                        npc_speakers.remember_line(&group.line.caption.audio_id, number);
+                        numbers.secondary.push(Some(number));
+                    } else {
+                        numbers.secondary.push(None);
+                    }
+                    secondary.push(group.line.caption.clone());
+                }
+
+                // 主对话历史：只留同一场对话的历史句（目录不可用/无 topic 时全留）。
+                if let Some(main_topic) = current_topic {
+                    companions.retain(|line| topic_of(line).is_none_or(|own| own == main_topic));
+                }
+                // 历史句没有实时说话人：按当时记下的编号复用。
+                let left = max_lines
+                    .saturating_sub(usize::from(current.is_some()))
+                    .saturating_sub(secondary.len());
+                if companions.len() > left {
+                    companions.truncate(left);
+                }
+                numbers.companions = companions
+                    .iter()
+                    .map(|line| npc_speakers.line_number(&line.audio_id))
+                    .collect();
+                numbers.current = current_number;
             }
             hud.captions[slot] = current;
             hud.companions[slot] = companions;
             hud.secondary[slot] = secondary;
+            hud.numbers[slot] = numbers;
             if channel == Channel::Music {
                 hud.lyrics = lyrics;
             }
@@ -1217,6 +1319,19 @@ fn match_audio(
             if let Some(card) = card {
                 hud.police = card;
             }
+            if channel == Channel::Police && wanted_cleared {
+                // 消星（ViceHook 读到通缉等级归零）：警情卡和警频字幕一起退场，
+                // 不让上一轮追捕的卡片和播报挂到静默超时。
+                stable = StableCaption::default();
+                hud.captions[slot] = None;
+                hud.companions[slot].clear();
+                hud.police_broadcasts.reset();
+                hud.police_upstream = None;
+                hud.police = None;
+            }
+        }
+        if channel == Channel::Police && wanted_cleared {
+            record(log, "police pursuit cleared: wanted stars reached 0");
         }
         if now >= report_at {
             let mut detail = stream.take_diagnostics();

@@ -1,6 +1,6 @@
 use super::{
     alpha::{InlineLine, PresentStatus, Surface, LEFT, MIDDLE, RIGHT, SINGLE, WRAP},
-    gpu, lyrics_view, record, Display, Hud, LiveControls, Settings,
+    gpu, lyrics_view, record, CaptionNumbers, Display, Hud, LiveControls, Settings,
 };
 use crate::{
     caption_layout,
@@ -144,8 +144,10 @@ struct CaptionWindow {
     caption: Option<Caption>,
     /// 聊天式历史旧句，最近的在前（`[0]` 紧挨当前句上方）。
     companions: Vec<Caption>,
-    /// 附近其他正在说话的人（次行，比历史亮、带阴影）。
+    /// 附近其他对话组（每组最新一句，次行显示）。
     secondary: Vec<Caption>,
+    /// 每行对应的说话人编号（显示成「路人¹：」）。
+    numbers: CaptionNumbers,
     /// 对话每句第一次出现的时刻（identity → 时刻）：新句淡入，同句更新不重播。
     dialogue_since: Vec<(u64, Instant)>,
     /// 纯淡出尾帧：输入消失后保留上一帧内容和面板，淡出结束再隐藏。
@@ -243,6 +245,7 @@ struct DialogueExit {
     caption: Option<Caption>,
     secondary: Vec<Caption>,
     companions: Vec<Caption>,
+    numbers: CaptionNumbers,
     panel: HudPanel,
 }
 
@@ -353,6 +356,7 @@ impl CaptionWindow {
             caption: None,
             companions: Vec::new(),
             secondary: Vec::new(),
+            numbers: CaptionNumbers::default(),
             dialogue_since: Vec::new(),
             dialogue_exit: None,
             police_broadcasts: Vec::new(),
@@ -676,6 +680,7 @@ impl CaptionWindow {
         caption: Option<Caption>,
         secondary: Vec<Caption>,
         companions: Vec<Caption>,
+        numbers: CaptionNumbers,
         panel: Option<HudPanel>,
         font_family: &str,
         display: Display,
@@ -692,6 +697,7 @@ impl CaptionWindow {
         let changed = self.caption != caption
             || self.companions != companions
             || self.secondary != secondary
+            || self.numbers != numbers
             || !self.police_broadcasts.is_empty()
             || was_upstream;
         self.police_broadcasts.clear();
@@ -716,6 +722,7 @@ impl CaptionWindow {
                         caption: self.caption.clone(),
                         secondary: self.secondary.clone(),
                         companions: self.companions.clone(),
+                        numbers: self.numbers.clone(),
                         panel: last_panel,
                     });
                 }
@@ -752,6 +759,7 @@ impl CaptionWindow {
                             exit.caption.as_ref(),
                             &exit.secondary,
                             &exit.companions,
+                            &exit.numbers,
                             display,
                             kind,
                             &DialogueFade::none(),
@@ -760,9 +768,9 @@ impl CaptionWindow {
                             return 0;
                         }
                         let edge = caption_edge(style.font_size);
-                        let rows: i32 = blocks.iter().map(|(rows, _, _)| rows.height()).sum();
-                        let gaps = edge * (blocks.len() as i32 - 1);
-                        rows + gaps + edge + style.top_inset.unwrap_or(edge).max(3)
+                        dialogue_stack_height(&blocks, edge)
+                            + edge
+                            + style.top_inset.unwrap_or(edge).max(3)
                     },
                     |surface, _style| {
                         let style = draw_panel;
@@ -778,6 +786,7 @@ impl CaptionWindow {
                             exit.caption.as_ref(),
                             &exit.secondary,
                             &exit.companions,
+                            &exit.numbers,
                             display,
                             kind,
                             &DialogueFade::none(),
@@ -794,6 +803,7 @@ impl CaptionWindow {
             self.caption = None;
             self.secondary.clear();
             self.companions.clear();
+            self.numbers = CaptionNumbers::default();
             self.dialogue_since.clear();
             if had_exit || had_content || self.visible {
                 self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
@@ -852,6 +862,7 @@ impl CaptionWindow {
                     caption.as_ref(),
                     &secondary,
                     &companions,
+                    &numbers,
                     display,
                     kind,
                     &fade,
@@ -860,9 +871,9 @@ impl CaptionWindow {
                     return 0;
                 }
                 let edge = caption_edge(style.font_size);
-                let rows: i32 = blocks.iter().map(|(rows, _, _)| rows.height()).sum();
-                let gaps = edge * (blocks.len() as i32 - 1);
-                rows + gaps + edge + style.top_inset.unwrap_or(edge).max(3)
+                dialogue_stack_height(&blocks, edge)
+                    + edge
+                    + style.top_inset.unwrap_or(edge).max(3)
             },
             |surface, style| {
                 let style = draw_panel.unwrap_or(style);
@@ -878,6 +889,7 @@ impl CaptionWindow {
                     caption.as_ref(),
                     &secondary,
                     &companions,
+                    &numbers,
                     display,
                     kind,
                     &fade,
@@ -889,6 +901,7 @@ impl CaptionWindow {
             self.caption = caption;
             self.companions = companions;
             self.secondary = secondary;
+            self.numbers = numbers;
         }
         self.dialogue_since = since;
     }
@@ -3185,6 +3198,7 @@ impl Window {
                         hud.captions[index].take(),
                         std::mem::take(&mut hud.secondary[index]),
                         std::mem::take(&mut hud.companions[index]),
+                        std::mem::take(&mut hud.numbers[index]),
                         panel,
                         family,
                         displays[index],
@@ -3651,6 +3665,7 @@ fn dialogue_blocks(
     caption: Option<&Caption>,
     secondary: &[Caption],
     companions: &[Caption],
+    numbers: &CaptionNumbers,
     display: Display,
     kind: Module,
     fade: &DialogueFade<'_>,
@@ -3658,30 +3673,58 @@ fn dialogue_blocks(
     let edge = panel_edge(&style);
     let band_height = style.bounds[3].max(1);
     let available = (band_height - edge - panel_top_inset(&style)).max(1);
-    // 先按从下到上（当前句 → 次行 → 历史旧句）量体，再决定能放几块。
+    // 其他对话组和主对话之间要画一条分隔线，先给它留出高度。
+    let available_blocks = if secondary.is_empty() {
+        available
+    } else {
+        (available - DIVIDER_HEIGHT).max(1)
+    };
     let current = caption
         .map(|caption| {
             (
-                DialogueRows::measure(surface, caption, display, kind, style),
+                DialogueRows::measure(
+                    surface,
+                    caption,
+                    display,
+                    kind,
+                    style,
+                    numbers.current,
+                ),
                 fade.alpha(caption),
             )
         })
         .filter(|(rows, _)| rows.height() > 0);
     let secondary_rows: Vec<(DialogueRows, u8)> = secondary
         .iter()
-        .map(|caption| {
-            let mut rows = DialogueRows::measure(surface, caption, display, kind, style);
-            // NPC 样式默认没有阴影；次行要可读，单独打开。
-            rows.shadow = true;
-            (rows, fade.alpha(caption))
+        .enumerate()
+        .map(|(index, caption)| {
+            (
+                DialogueRows::measure(
+                    surface,
+                    caption,
+                    display,
+                    kind,
+                    style,
+                    numbers.secondary.get(index).copied().flatten(),
+                ),
+                fade.alpha(caption),
+            )
         })
         .filter(|(rows, _)| rows.height() > 0)
         .collect();
     let history: Vec<(DialogueRows, u8)> = companions
         .iter()
-        .map(|companion| {
+        .enumerate()
+        .map(|(index, companion)| {
             (
-                DialogueRows::measure(surface, companion, display, kind, style),
+                DialogueRows::measure(
+                    surface,
+                    companion,
+                    display,
+                    kind,
+                    style,
+                    numbers.companions.get(index).copied().flatten(),
+                ),
                 fade.alpha(companion),
             )
         })
@@ -3692,30 +3735,62 @@ fn dialogue_blocks(
         .chain(history.iter())
         .map(|(rows, _)| rows.height())
         .collect();
+    // 放不下时的优先级：当前句 → 其他对话组（近的在前）→ 主对话历史；
+    // fitted_heights 的顺序正是这个优先级。
     let count = caption_layout::dialogue_blocks_that_fit(
         current.as_ref().map(|(rows, _)| rows.height()),
         &fitted_heights,
         edge,
-        available,
+        available_blocks,
     );
-    let mut stack =
-        Vec::with_capacity(secondary_rows.len() + history.len() + usize::from(current.is_some()));
-    if let Some((rows, alpha)) = current {
-        stack.push((rows, DialogueTier::Current, alpha));
+    let mut remaining = count;
+    let take_current = remaining > 0 && current.is_some();
+    if take_current {
+        remaining -= 1;
     }
-    stack.extend(
-        secondary_rows
-            .into_iter()
-            .map(|(rows, alpha)| (rows, DialogueTier::Secondary, alpha)),
-    );
-    stack.extend(
-        history
-            .into_iter()
-            .map(|(rows, alpha)| (rows, DialogueTier::History, alpha)),
-    );
-    stack.truncate(count);
-    stack.reverse();
-    stack
+    let take_secondary = secondary_rows.len().min(remaining);
+    remaining -= take_secondary;
+    let take_history = history.len().min(remaining);
+    // 绘制顺序（从上到下）：其他对话组（远的在上）→ 分隔线 → 主对话历史（旧的在上）→ 当前句。
+    let mut ordered = Vec::with_capacity(count);
+    for (rows, alpha) in secondary_rows.into_iter().take(take_secondary).rev() {
+        ordered.push((rows, DialogueTier::Secondary, alpha));
+    }
+    for (rows, alpha) in history.into_iter().take(take_history).rev() {
+        ordered.push((rows, DialogueTier::History, alpha));
+    }
+    if take_current {
+        if let Some((rows, alpha)) = current {
+            ordered.push((rows, DialogueTier::Current, alpha));
+        }
+    }
+    ordered
+}
+
+/// 别的对话组和主对话之间那条分隔线的高度。
+const DIVIDER_HEIGHT: i32 = 18;
+
+/// 一叠字幕块有没有「其他对话组 → 主对话」的分隔线。
+fn blocks_have_divider(blocks: &[(DialogueRows, DialogueTier, u8)]) -> bool {
+    let mut saw_other = false;
+    for (_, tier, _) in blocks {
+        if *tier == DialogueTier::Secondary {
+            saw_other = true;
+        } else if saw_other {
+            return true;
+        }
+    }
+    false
+}
+
+/// 一叠字幕块的总高度（行高之和 + 块间距 + 可能的分隔线）。
+fn dialogue_stack_height(blocks: &[(DialogueRows, DialogueTier, u8)], edge: i32) -> i32 {
+    if blocks.is_empty() {
+        return 0;
+    }
+    let rows: i32 = blocks.iter().map(|(rows, _, _)| rows.height()).sum();
+    let gaps = edge * (blocks.len() as i32 - 1);
+    rows + gaps + if blocks_have_divider(blocks) { DIVIDER_HEIGHT } else { 0 }
 }
 
 fn caption_text(caption: &Caption, display: Display) -> (Vec<u16>, Vec<u16>) {
@@ -3745,18 +3820,53 @@ fn draw_caption(
         let (top, bottom) = position(row.height());
         row.draw(surface, top, bottom, style, true);
     } else {
-        let rows = DialogueRows::measure(surface, caption, display, kind, style);
+        let rows = DialogueRows::measure(surface, caption, display, kind, style, None);
         let (top, bottom) = position(rows.height());
         rows.draw(surface, top, bottom, style, 255);
     }
 }
 
 /// 从上到下画一叠字幕块：历史旧句用较低的不透明度，当前句保持原亮度。
-/// 次行（附近其他正在说话的人）的不透明度：比历史 75% 亮，又比当前句略淡。
-const SECONDARY_ALPHA: u8 = 224;
-/// 新句淡入与整句消失淡出的时长（系统关闭动画/设置关闭动效时不用）。
-const DIALOGUE_FADE_IN: Duration = Duration::from_millis(140);
-const DIALOGUE_FADE_OUT: Duration = Duration::from_millis(120);
+/// 其他对话组（次行）的不透明度：比历史 75% 亮，又比当前句略淡。
+const SECONDARY_ALPHA: u8 = 236;
+
+/// 分隔线上的小字：「另一场对话」（跟随字幕标签语言）。
+fn other_conversation_label(locale: caption_layout::LabelLocale) -> &'static str {
+    use caption_layout::LabelLocale::{En, Ko, Ru, ZhHans, ZhHant};
+    match locale {
+        ZhHans => "另一场对话",
+        ZhHant => "另一場對話",
+        Ko => "다른 대화",
+        Ru => "Другой разговор",
+        En => "Other conversation",
+    }
+}
+
+/// 画「其他对话组」和主对话之间的分隔线：左边小字 + 右边一条细线。
+fn draw_conversation_divider(surface: &mut Surface, style: HudPanel, top: i32, bottom: i32) {
+    if bottom <= top {
+        return;
+    }
+    let width = surface.size()[0];
+    let edge = panel_edge(&style);
+    let size = (style.font_size * 11 / 20).clamp(10, 16);
+    let label = encode(other_conversation_label(style.label_locale));
+    let text_width = surface.text_width(&label, size, false);
+    let text_right = (edge + text_width + 2).min((width - edge).max(edge));
+    let mid = (top + bottom) / 2;
+    surface.text(
+        &label,
+        [edge, top, text_right, bottom],
+        size,
+        false,
+        LEFT | SINGLE | MIDDLE,
+        style.paint.body.bgra(WHITE, 150),
+    );
+    let line_left = (text_right + 8).min(width - edge);
+    if line_left < width - edge {
+        surface.fill_rect([line_left, mid, width - edge, mid + 1], [150, 158, 168], 46);
+    }
+}
 
 fn draw_dialogue_stack(
     surface: &mut Surface,
@@ -3769,14 +3879,26 @@ fn draw_dialogue_stack(
     }
     let edge = panel_edge(&style);
     let height = surface.size()[1];
-    let content: i32 = blocks.iter().map(|(rows, _, _)| rows.height()).sum::<i32>()
-        + edge * (blocks.len() as i32 - 1);
+    let content = dialogue_stack_height(blocks, edge);
     let mut cursor = style
         .top_inset
         .unwrap_or_else(|| (height - content - edge).max(edge))
         .max(panel_top_min(&style));
     let history_alpha = caption_layout::history_alpha();
+    let mut saw_other = false;
+    let mut divider_drawn = false;
     for (rows, tier, fade) in blocks {
+        // 从「其他对话组」切到主对话之前画分隔线。
+        if !divider_drawn && saw_other && *tier != DialogueTier::Secondary {
+            let top = cursor.min(height);
+            let bottom = (cursor + DIVIDER_HEIGHT).min(height);
+            draw_conversation_divider(surface, style, top, bottom);
+            cursor += DIVIDER_HEIGHT;
+            divider_drawn = true;
+        }
+        if *tier == DialogueTier::Secondary {
+            saw_other = true;
+        }
         let next = cursor + rows.height();
         let bottom = next.min(height);
         let base = match tier {
@@ -3788,6 +3910,20 @@ fn draw_dialogue_stack(
         rows.draw(surface, cursor, bottom, style, alpha);
         cursor = next + edge;
     }
+}
+
+/// 新句淡入与整句消失淡出的时长（系统关闭动画/设置关闭动效时不用）。
+const DIALOGUE_FADE_IN: Duration = Duration::from_millis(140);
+const DIALOGUE_FADE_OUT: Duration = Duration::from_millis(120);
+
+/// 字幕文字的阴影档位。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptionShadow {
+    /// 16 层柔光 + 描边（上游电台/播客）。
+    Full,
+    /// 16 层柔光但整体压到八成：路人白字在亮背景上要靠它才看得清，
+    /// 亮度又不能像电台那样抢眼。
+    Light,
 }
 
 struct DialogueRows {
@@ -3805,8 +3941,9 @@ struct DialogueRows {
     original_height: i32,
     /// 主行与副行之间的间隔（上游 `Column.spacing`：npc 3px，其余 2px）。
     original_gap: i32,
-    /// 只有非 NPC 才有 16 层柔光阴影（上游 `shadowTaps` 对 npc 返回空数组）。
-    shadow: bool,
+    /// 这一行的阴影档位。路人用轻一档的柔光（白字在亮背景上要看得清），
+    /// 其它区域沿用上游的 16 层柔光。
+    shadow: CaptionShadow,
 }
 
 impl DialogueRows {
@@ -3816,13 +3953,20 @@ impl DialogueRows {
         display: Display,
         kind: Module,
         style: HudPanel,
+        number: Option<u8>,
     ) -> Self {
         let selection =
             caption_layout::select(display, &caption.cue.source, &caption.cue.translation);
         let primary = encode(&selection.primary);
         let original = encode(&selection.secondary);
         let accent = kind.default_inks()[0];
-        let shadow = kind != Module::Npc;
+        // 上游 NPC 没有柔光阴影，只有描边；路人白字落在亮背景上会糊成一片，
+        // 所以这里给路人一档压低的柔光：可读性优先，观感仍接近上游。
+        let shadow = if kind == Module::Npc {
+            CaptionShadow::Light
+        } else {
+            CaptionShadow::Full
+        };
         let preferred = style.font_size;
         let edge = panel_edge(&style);
         let width = (surface.size()[0] - 2 * edge).max(1);
@@ -3877,6 +4021,7 @@ impl DialogueRows {
                 &caption.cue.speaker,
                 caption.predicted,
                 style.label_locale,
+                number,
             ))
         };
         // 上游 `lineRatio = FontMetrics.height / 100`：用当前字体 100px 单行行高量出。
@@ -4033,19 +4178,27 @@ impl DialogueRows {
         self.body_lines + i32::from(self.original_height > 0)
     }
 
-    fn draw(&self, surface: &mut Surface, top: i32, bottom: i32, style: HudPanel, alpha: u8) {
+    fn draw(
+        &self,
+        surface: &mut Surface,
+        top: i32,
+        bottom: i32,
+        style: HudPanel,
+        alpha: u8,
+    ) {
         if self.body_height <= 0 && self.original_height <= 0 {
             return;
         }
         let font = self.font_size;
         let edge = panel_edge(&style);
+        let left = edge;
         let right = surface.size()[0] - edge;
         let body_end = (top + self.body_height).min(bottom);
         let body = style.paint.body;
         // 整块统一乘一个不透明度：当前句 alpha=255 保持原值，历史旧句更低以区分新旧。
         let dim = |opacity: u8| ((u16::from(opacity) * u16::from(alpha) + 127) / 255) as u8;
         if let Some(first) = &self.first {
-            let [prefix, line, _trail, rest] = first.left_bounds([edge, top, right, body_end]);
+            let [prefix, line, _trail, rest] = first.left_bounds([left, top, right, body_end]);
             draw_dialogue_text(
                 surface,
                 self.shadow,
@@ -4081,7 +4234,7 @@ impl DialogueRows {
                 surface,
                 self.shadow,
                 &self.label,
-                [edge, top, right, body_end],
+                [left, top, right, body_end],
                 self.prefix_size,
                 false,
                 LEFT | WRAP,
@@ -4091,7 +4244,7 @@ impl DialogueRows {
                 surface,
                 self.shadow,
                 &self.primary,
-                [edge, top, right, body_end],
+                [left, top, right, body_end],
                 font,
                 false,
                 LEFT | WRAP,
@@ -4107,7 +4260,7 @@ impl DialogueRows {
                     self.shadow,
                     &self.original,
                     [
-                        edge,
+                        left,
                         original_top,
                         right,
                         bottom.min(original_top + self.original_height),
@@ -4181,7 +4334,7 @@ fn dialogue_line_ends(
 #[allow(clippy::too_many_arguments)]
 fn draw_dialogue_text(
     surface: &mut Surface,
-    shadow: bool,
+    shadow: CaptionShadow,
     text: &[u16],
     bounds: [i32; 4],
     size: i32,
@@ -4192,30 +4345,33 @@ fn draw_dialogue_text(
     if text.is_empty() || color[3] == 0 {
         return;
     }
-    if shadow {
-        let base = caption_layout::shadow_taps_pixels();
-        let taps: Vec<(i32, i32, u8)> = base
-            .iter()
-            .map(|&(dx, dy, opacity)| {
-                (
-                    dx,
-                    dy,
-                    ((u32::from(opacity) * u32::from(color[3]) + 127) / 255) as u8,
-                )
-            })
-            .collect();
-        surface.shadowed_outline_text(
-            text,
-            bounds,
-            size,
-            bold,
-            flags,
-            color,
-            &taps,
-            caption_layout::SHADOW_INK,
-        );
-    } else {
-        surface.text(text, bounds, size, bold, flags, color);
+    match shadow {
+        CaptionShadow::Full | CaptionShadow::Light => {
+            let base = caption_layout::shadow_taps_pixels();
+            // 轻一档：同样的 16 层采样，整体不透明度压到八成。
+            let scale = if shadow == CaptionShadow::Light { 205 } else { 255 };
+            let taps: Vec<(i32, i32, u8)> = base
+                .iter()
+                .map(|&(dx, dy, opacity)| {
+                    let scaled = (u32::from(opacity) * scale + 127) / 255;
+                    (
+                        dx,
+                        dy,
+                        ((scaled * u32::from(color[3]) + 127) / 255) as u8,
+                    )
+                })
+                .collect();
+            surface.shadowed_outline_text(
+                text,
+                bounds,
+                size,
+                bold,
+                flags,
+                color,
+                &taps,
+                caption_layout::SHADOW_INK,
+            );
+        }
     }
 }
 
@@ -4385,18 +4541,11 @@ impl BroadcastRow {
     ) -> Self {
         let (primary, original) = caption_text(caption, display);
         let (speaker, accent) = police_label_in(&caption.cue.speaker, style.label_locale);
+        // 说话人标签不带冒号：角色色本身已经把它和正文分开。
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
         } else {
-            let separator = if matches!(
-                style.label_locale,
-                caption_layout::LabelLocale::ZhHans | caption_layout::LabelLocale::ZhHant
-            ) {
-                "："
-            } else {
-                ": "
-            };
-            encode(&format!("{speaker}{separator}"))
+            encode(&speaker.to_owned())
         };
         let sizes = [style.font_size, style.prefix_size, style.secondary_size];
         Self::parts(surface, [primary, original, label], accent, sizes, true)
@@ -4593,7 +4742,7 @@ impl BroadcastRow {
             top,
             bottom,
             style,
-            if latest { 255 } else { 205 },
+            if latest { 255 } else { 160 },
             RadioFrame::full(),
         );
     }
@@ -4689,7 +4838,7 @@ impl BroadcastRow {
                     original_size,
                     false,
                     LEFT | WRAP,
-                    body.bgra(ORIGINAL, body_opacity.min(215)),
+                    body.bgra(ORIGINAL, body_opacity.min(150)),
                 );
             });
         });
@@ -8257,11 +8406,11 @@ fn draw_preview_dialogue_stack(
 ) -> i32 {
     let edge = panel_edge(&panel);
     let available = (panel.bounds[3] - edge - panel_top_inset(&panel)).max(1);
-    let current_rows = DialogueRows::measure(surface, current, display, kind, panel);
+    let current_rows = DialogueRows::measure(surface, current, display, kind, panel, None);
     // 历史旧句按游戏的口径过滤：量不出高度（整条不可见）的句子不画，也不占块位。
     let history_rows: Vec<DialogueRows> = history
         .iter()
-        .map(|caption| DialogueRows::measure(surface, caption, display, kind, panel))
+        .map(|caption| DialogueRows::measure(surface, caption, display, kind, panel, None))
         .filter(|rows| rows.height() > 0)
         .collect();
     let heights: Vec<i32> = history_rows.iter().map(|rows| rows.height()).collect();

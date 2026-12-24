@@ -373,6 +373,7 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
         elapsed: f64::from(elapsed) / 1000.0,
         police,
         distance: 0.0,
+        speaker: 0,
     })
 }
 
@@ -429,6 +430,7 @@ fn read_ped_speeches(
             if let Some(mut speech) = read_speech(mem, anchors, active) {
                 speech.police = false;
                 speech.distance = ped.distance;
+                speech.speaker = ped.speaker;
                 out.push(speech);
                 if out.len() >= 8 {
                     return out;

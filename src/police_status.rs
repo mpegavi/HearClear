@@ -2373,6 +2373,17 @@ impl Status {
     /// **`idle_seconds` 故意不清**：那是用户设置（警情卡翻页时长），不是情报。
     /// 清掉会悄悄把翻页节奏重置回默认值。
     pub fn forget(&mut self) {
+        self.clear_state("capture_reset");
+    }
+
+    /// 消星（ViceHook 读到通缉等级归零）：整轮追捕结束，卡片事实、重放窗口
+    /// 和去重记录都清掉，下一轮追捕从头开始。
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub fn clear_pursuit(&mut self) {
+        self.clear_state("wanted_cleared");
+    }
+
+    fn clear_state(&mut self, reason: &str) {
         self.invalidate_display();
         let cleared = self.facts.fields.len();
         let round = self.facts.logical_round_id();
@@ -2392,9 +2403,9 @@ impl Status {
                 serde_json::json!({
                     "channel": "police",
                     "action": "reset",
-                    "reason": "capture_reset",
+                    "reason": reason,
                     "incident_id": round,
-                    "display_epoch": "capture_reset",
+                    "display_epoch": reason,
                     "facts_cleared": cleared,
                     "caption_cleared": true,
                     "audio_time": null,
@@ -6612,6 +6623,39 @@ mod tests {
         // 星级归零就不再上色（边框回到面板本色）。
         status.set_wanted_stars(Some(0));
         assert_eq!(status.card(14.0).unwrap().stars, None);
+    }
+
+
+    #[test]
+    fn clearing_the_pursuit_empties_the_card() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.set_wanted_stars(Some(2));
+        assert!(status.card(12.0).is_some());
+        assert!(status.upstream_status(12.0).is_some());
+        // 消星：静态卡与动态卡的来源都清空。
+        status.clear_pursuit();
+        status.set_wanted_stars(Some(0));
+        assert!(status.card(12.0).is_none());
+        assert!(status.upstream_status(12.0).is_none());
+        // 下一轮追捕的新播报可以正常再开一张卡（去重窗口和边界已清）。
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":1}},
+                {"target":"location","values":{"role":"last_seen","place":"北岸"}}
+            ])),
+            20.0,
+            20.0,
+        );
+        let card = status.card(20.5).expect("新一轮警情可以重新开卡");
+        assert!(!card.fields.is_empty());
     }
 
     #[test]

@@ -247,6 +247,14 @@ pub struct Cue {
     pub speaker: String,
 }
 
+/// 附近其他正在说话的人：字幕 + 说话人身份/距离（供编号与分组）。
+#[derive(Clone, Debug)]
+pub struct NearbyCaption {
+    pub caption: Caption,
+    pub speaker: u32,
+    pub distance: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Caption {
     pub audio_id: String,
@@ -357,6 +365,8 @@ pub(crate) enum ResetReason {
     CaptureReset,
     /// 流初始化时的首个声学段。
     Init,
+    /// 通缉星级归零（消星）：清掉警频当前段与警情事实，下一轮追捕从头开始。
+    WantedCleared,
 }
 
 impl ResetReason {
@@ -367,6 +377,7 @@ impl ResetReason {
             ResetReason::FormatChange => "format_change",
             ResetReason::CaptureReset => "capture_reset",
             ResetReason::Init => "init",
+            ResetReason::WantedCleared => "wanted_cleared",
         }
     }
 }
@@ -379,6 +390,7 @@ struct ResetCounts {
     format_change: u64,
     capture_reset: u64,
     init: u64,
+    wanted_cleared: u64,
 }
 
 impl ResetCounts {
@@ -389,6 +401,7 @@ impl ResetCounts {
             ResetReason::FormatChange => self.format_change += 1,
             ResetReason::CaptureReset => self.capture_reset += 1,
             ResetReason::Init => self.init += 1,
+            ResetReason::WantedCleared => self.wanted_cleared += 1,
         }
     }
 
@@ -399,11 +412,31 @@ impl ResetCounts {
             format_change: self.format_change.saturating_sub(earlier.format_change),
             capture_reset: self.capture_reset.saturating_sub(earlier.capture_reset),
             init: self.init.saturating_sub(earlier.init),
+            wanted_cleared: self.wanted_cleared.saturating_sub(earlier.wanted_cleared),
         }
     }
 
     fn total(&self) -> u64 {
-        self.quiet + self.silence_hold + self.format_change + self.capture_reset + self.init
+        self.quiet
+            + self.silence_hold
+            + self.format_change
+            + self.capture_reset
+            + self.init
+            + self.wanted_cleared
+    }
+}
+
+/// 通缉星级是否刚从「有星」掉到 0（消星）。`None`（读不到）不改变记忆，
+/// 免得一次读失败把下一次归零漏掉。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn wanted_clear_edge(active: &mut bool, stars: Option<u8>) -> bool {
+    match stars {
+        Some(0) => std::mem::take(active),
+        Some(level) if (1..=6).contains(&level) => {
+            *active = true;
+            false
+        }
+        _ => false,
     }
 }
 
@@ -3531,6 +3564,7 @@ impl Radio {
             focus_buffer: Vec::new(),
             query_buffers: Vec::new(),
             raw_hits: Vec::new(),
+            wanted_active: false,
         };
         stream.apply_rate(rate);
         Ok(stream)
@@ -4857,7 +4891,7 @@ impl Radio {
         snapshot: &crate::game_identity::GameAudioSnapshot,
         current: Option<&Caption>,
         limit: u8,
-    ) -> Vec<Caption> {
+    ) -> Vec<NearbyCaption> {
         if limit == 0 || self.channel != Channel::Npc || !snapshot.fresh() {
             return Vec::new();
         }
@@ -4866,7 +4900,7 @@ impl Radio {
             left.audio_id == right.audio_id
                 && (left.cue.start - right.cue.start).abs() <= 0.05
         };
-        let mut found: Vec<(f32, Caption)> = Vec::new();
+        let mut found: Vec<NearbyCaption> = Vec::new();
         for speech in &snapshot.speeches {
             if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
                 continue;
@@ -4890,15 +4924,19 @@ impl Radio {
                 predicted: false,
             };
             if current.is_some_and(|shown| same(shown, &caption))
-                || found.iter().any(|(_, line)| same(line, &caption))
+                || found.iter().any(|line| same(&line.caption, &caption))
             {
                 continue;
             }
-            found.push((speech.distance, caption));
+            found.push(NearbyCaption {
+                caption,
+                speaker: speech.speaker,
+                distance: speech.distance,
+            });
         }
-        found.sort_by(|left, right| left.0.total_cmp(&right.0));
+        found.sort_by(|left, right| left.distance.total_cmp(&right.distance));
         found.truncate(usize::from(limit));
-        found.into_iter().map(|(_, caption)| caption).collect()
+        found
     }
 
     /// 把探针的一帧结果映射成本频道的一条已确认匹配；身份对不上返回 `None`。
@@ -13281,7 +13319,9 @@ impl Radio {
     /// 真实采集段变化（格式变化、断流重开）：无条件开新段，并清全局共享
     /// 特征缓存，避免不同采集格式的旧特征继续命中。
     fn reset_capture(&mut self, reason: ResetReason) {
-        self.reset_segment(reason, true);
+        // 消星只结束本频道的警频段；别的频道共享的指纹缓存和音频都还有效。
+        let clear_shared_cache = reason != ResetReason::WantedCleared;
+        self.reset_segment(reason, clear_shared_cache);
     }
 
     fn reset_segment(&mut self, reason: ResetReason, clear_shared_cache: bool) {
@@ -13422,6 +13462,25 @@ fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wanted_clear_fires_only_when_stars_drop_from_positive_to_zero() {
+        let mut active = false;
+        // 没有悬赏时的普通警频：0 星不是「消星」。
+        assert!(!wanted_clear_edge(&mut active, Some(0)));
+        // 升到有星，再到换星，都不是消星。
+        assert!(!wanted_clear_edge(&mut active, Some(2)));
+        assert!(!wanted_clear_edge(&mut active, Some(4)));
+        // 中途读不到（None）不清记忆，下一次归零仍然算消星。
+        assert!(!wanted_clear_edge(&mut active, None));
+        assert!(wanted_clear_edge(&mut active, Some(0)));
+        // 只触发一次。
+        assert!(!wanted_clear_edge(&mut active, Some(0)));
+        // 无效读数不改变状态。
+        assert!(!wanted_clear_edge(&mut active, Some(9)));
+        assert!(!wanted_clear_edge(&mut active, Some(1)));
+        assert!(wanted_clear_edge(&mut active, Some(0)));
+    }
+
     fn lyric(start: f64, end: f64, text: &str) -> Cue {
         Cue {
             start,
@@ -15720,6 +15779,10 @@ pub struct Stream {
     query_buffers: Vec<Vec<f32>>,
     /// Reused per-view session nominations for one push.
     raw_hits: Vec<SessionHit>,
+    /// ViceHook 上一次读到的通缉状态：是否还在 1–6 星。用来只在「消星」
+    /// 那一下清场，平时没有悬赏时的普通警频不受影响。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    wanted_active: bool,
 }
 
 /// A focused mission tick may follow the last ordinary window and previous
@@ -15874,14 +15937,52 @@ impl Stream {
         };
     }
 
-    /// 附近其他说话人的次行字幕（当前只有 NPC 频道会返回）。
+    /// 附近其他说话人的次行字幕（当前只有 NPC 频道会返回），带说话人身份与距离。
     pub fn game_extra_captions(
         &self,
         snapshot: &crate::game_identity::GameAudioSnapshot,
         current: Option<&Caption>,
         limit: u8,
-    ) -> Vec<Caption> {
+    ) -> Vec<NearbyCaption> {
         self.radio.game_extra_captions(snapshot, current, limit)
+    }
+
+    /// 探针里这条 audio_id 对应的说话人身份与距离（主行用；指纹命中的句子没有）。
+    pub fn speech_meta(
+        &self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+        audio_id: &str,
+    ) -> Option<(u32, f32)> {
+        if !snapshot.fresh() {
+            return None;
+        }
+        let identity = self.radio.library.game_identity();
+        for speech in &snapshot.speeches {
+            let Some(track) = identity.speech_track(speech.container, speech.wave) else {
+                continue;
+            };
+            if self
+                .radio
+                .library
+                .tracks
+                .get(&track)
+                .is_some_and(|entry| entry.id == audio_id)
+            {
+                return Some((speech.speaker, speech.distance));
+            }
+        }
+        None
+    }
+
+    /// 这条录音属于对话目录里的哪一场对话（topic）；目录里没有就是 None。
+    pub fn conversation_topic(&self, audio_id: &str) -> Option<u32> {
+        let library = &self.radio.library;
+        let catalog = library.conversation.as_ref()?;
+        let track = library.game_identity().audio_id(audio_id)?;
+        catalog
+            .placements_for(track)
+            .first()
+            .map(|placement| placement.topic as u32)
     }
 
     /// Push contiguous mono PCM. `end` is the time of the sample after the packet.
@@ -16357,11 +16458,45 @@ impl Stream {
         self.radio.police.as_mut()?.status.upstream_status(now)
     }
 
+    /// 记录 ViceHook 读到的通缉星级（每 100 ms 一次）。返回这一拍是不是
+    /// 刚「消星」：从 1–6 星掉到 0 星。
     #[cfg(windows)]
-    pub(crate) fn set_wanted_stars(&mut self, stars: Option<u8>) {
+    pub(crate) fn set_wanted_stars(&mut self, stars: Option<u8>) -> bool {
+        let cleared = wanted_clear_edge(&mut self.wanted_active, stars);
+        if cleared && self.radio.channel == Channel::Police {
+            self.clear_police_now();
+        }
         if let Some(police) = &mut self.radio.police {
             police.status.set_wanted_stars(stars);
         }
+        cleared
+    }
+
+    /// 消星：清掉警频当前正在显示、已缓冲的旧段落和警情事实，让静态警情卡、
+    /// 动态状态卡、警频字幕和播报一起退场；只清本频道的段，不碰共享指纹缓存。
+    #[cfg(windows)]
+    fn clear_police_now(&mut self) {
+        for view in &mut self.views {
+            view.clear();
+        }
+        self.until_query = self.warmup;
+        self.regular_queries = 0;
+        self.media_due = None;
+        self.last_normal_end = None;
+        self.last_focus_end = None;
+        self.focus_buffer.clear();
+        for buffer in &mut self.query_buffers {
+            buffer.clear();
+        }
+        self.raw_hits.clear();
+        self.streams.clear();
+        self.session_hits.clear();
+        self.radio.reset(ResetReason::WantedCleared);
+        self.radio.quiet_since = None;
+        if let Some(police) = &mut self.radio.police {
+            police.status.clear_pursuit();
+        }
+        self.radio.mark_facts_cleared();
     }
 
     /// 标记离线回放（基准测试）：不按墙钟触发实时过载降频，保证同一输入
@@ -16685,12 +16820,13 @@ impl Stream {
                     })
                     .unwrap_or_else(|| "none".into());
                 text.push_str(&format!(
-                    " | reset quiet {} hold {} fmt {} cap {} init {} epoch {} last {}",
+                    " | reset quiet {} hold {} fmt {} cap {} init {} wanted {} epoch {} last {}",
                     delta.quiet,
                     delta.silence_hold,
                     delta.format_change,
                     delta.capture_reset,
                     delta.init,
+                    delta.wanted_cleared,
                     self.radio.acoustic_epoch,
                     last
                 ));

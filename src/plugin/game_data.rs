@@ -72,6 +72,17 @@ pub(crate) struct NearbyPed {
     pub a: u64,
     pub b: u64,
     pub distance: f32,
+    /// ped 句柄折成的稳定身份：同一局里不变，用来给路人编号。
+    pub speaker: u32,
+}
+
+/// 把 ped 句柄（两个 u64）折成一个非零的 u32 身份。
+fn speaker_key(a: u64, b: u64) -> u32 {
+    let folded = (a as u32)
+        ^ ((a >> 32) as u32)
+        ^ (b as u32).rotate_left(13)
+        ^ ((b >> 32) as u32).rotate_left(7);
+    if folded == 0 { 1 } else { folded }
 }
 
 #[derive(Default)]
@@ -209,7 +220,12 @@ fn collect_nearby_peds(api: &Api) -> Option<Vec<NearbyPed>> {
             // 坐标取不到时放到最后，但仍比“忽略”好，保留在兜底顺序里。
             _ => f32::MAX,
         };
-        peds.push(NearbyPed { a, b, distance });
+        peds.push(NearbyPed {
+            a,
+            b,
+            distance,
+            speaker: speaker_key(a, b),
+        });
     }
     peds.sort_by(|left, right| left.distance.total_cmp(&right.distance));
     peds.truncate(8);

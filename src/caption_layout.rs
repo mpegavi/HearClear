@@ -196,6 +196,22 @@ fn dialogue_label_in(npc: bool, podcast: bool, locale: LabelLocale) -> &'static 
     }
 }
 
+/// 说话人编号转成上标数字（1–9）；超出范围不加。
+fn superscript_digit(number: u8) -> Option<char> {
+    Some(match number {
+        1 => '\u{00b9}',
+        2 => '\u{00b2}',
+        3 => '\u{00b3}',
+        4 => '\u{2074}',
+        5 => '\u{2075}',
+        6 => '\u{2076}',
+        7 => '\u{2077}',
+        8 => '\u{2078}',
+        9 => '\u{2079}',
+        _ => return None,
+    })
+}
+
 /// 对话字幕的前缀标签：NPC 句带了说话人时直接用说话人的名字（「杰克：」），
 /// 名字空着就退回频道通用标签（「路人：」）。名字太长会挤掉正文，最多留 16 个字。
 /// 预测出来的补全句在冒号前加「（推测）」，和确认过的句子分开。
@@ -205,6 +221,7 @@ pub fn dialogue_prefix(
     speaker: &str,
     predicted: bool,
     locale: LabelLocale,
+    number: Option<u8>,
 ) -> String {
     let speaker = speaker.trim().trim_end_matches([':', '：']).trim();
     let default_label = dialogue_label_in(npc, podcast, locale);
@@ -221,6 +238,12 @@ pub fn dialogue_prefix(
             .trim()
             .to_string()
     };
+    // 路人（没有说话人名字）右上角加说话人编号：上标数字宽度一致，正文整列对齐。
+    if npc && speaker.is_empty() {
+        if let Some(digit) = number.and_then(superscript_digit) {
+            body.push(digit);
+        }
+    }
     if predicted {
         body.push_str(match locale {
             LabelLocale::ZhHans => "（推测）",
@@ -623,34 +646,55 @@ mod tests {
 
     #[test]
     fn a_named_npc_speaker_replaces_the_generic_prefix() {
-        assert_eq!(dialogue_prefix(true, false, "", false, LabelLocale::ZhHans), "路人：");
-        assert_eq!(dialogue_prefix(true, false, "  ", false, LabelLocale::ZhHans), "路人：");
-        assert_eq!(dialogue_prefix(true, false, " 杰克 ", false, LabelLocale::ZhHans), "杰克：");
-        assert_eq!(dialogue_prefix(true, false, "播报员:", false, LabelLocale::ZhHans), "播报员：");
+        assert_eq!(dialogue_prefix(true, false, "", false, LabelLocale::ZhHans, None), "路人：");
+        // 说话人编号做成上标贴在「路人」右上角；有名字的人直接用名字，不加编号。
+        assert_eq!(
+            dialogue_prefix(true, false, "", false, LabelLocale::ZhHans, Some(1)),
+            "路人\u{00b9}："
+        );
+        assert_eq!(
+            dialogue_prefix(true, false, "", false, LabelLocale::En, Some(2)),
+            "Pedestrian\u{00b2}: "
+        );
+        assert_eq!(
+            dialogue_prefix(true, false, "杰克", false, LabelLocale::ZhHans, Some(1)),
+            "杰克："
+        );
+        assert_eq!(
+            dialogue_prefix(true, false, "", false, LabelLocale::ZhHans, Some(0)),
+            "路人："
+        );
+        assert_eq!(
+            dialogue_prefix(false, false, "", false, LabelLocale::ZhHans, Some(1)),
+            "电台："
+        );
+        assert_eq!(dialogue_prefix(true, false, "  ", false, LabelLocale::ZhHans, None), "路人：");
+        assert_eq!(dialogue_prefix(true, false, " 杰克 ", false, LabelLocale::ZhHans, None), "杰克：");
+        assert_eq!(dialogue_prefix(true, false, "播报员:", false, LabelLocale::ZhHans, None), "播报员：");
         // 电台和播客保持频道标签，不拿说话人字段顶替。
-        assert_eq!(dialogue_prefix(false, true, "杰克", false, LabelLocale::ZhHans), "播客：");
-        assert_eq!(dialogue_prefix(false, false, "杰克", false, LabelLocale::ZhHans), "电台：");
+        assert_eq!(dialogue_prefix(false, true, "杰克", false, LabelLocale::ZhHans, None), "播客：");
+        assert_eq!(dialogue_prefix(false, false, "杰克", false, LabelLocale::ZhHans, None), "电台：");
         let long = "很长的说话人名字很长的说话人名字很长的";
-        let label = dialogue_prefix(true, false, long, false, LabelLocale::ZhHans);
+        let label = dialogue_prefix(true, false, long, false, LabelLocale::ZhHans, None);
         assert!(label.contains('…'), "{label}");
         assert_eq!(label.chars().count(), 18, "16 个字加省略号和冒号");
     }
 
     #[test]
     fn a_predicted_line_says_so_in_its_prefix() {
-        assert_eq!(dialogue_prefix(true, false, "", true, LabelLocale::ZhHans), "路人（推测）：");
-        assert_eq!(dialogue_prefix(true, false, "杰克", true, LabelLocale::ZhHans), "杰克（推测）：");
+        assert_eq!(dialogue_prefix(true, false, "", true, LabelLocale::ZhHans, None), "路人（推测）：");
+        assert_eq!(dialogue_prefix(true, false, "杰克", true, LabelLocale::ZhHans, None), "杰克（推测）：");
         // 预测句确认后再调用（predicted = false）就恢复普通前缀。
-        assert_eq!(dialogue_prefix(true, false, "杰克", false, LabelLocale::ZhHans), "杰克：");
+        assert_eq!(dialogue_prefix(true, false, "杰克", false, LabelLocale::ZhHans, None), "杰克：");
     }
 
     #[test]
     fn labels_follow_the_subtitle_language() {
-        assert_eq!(dialogue_prefix(true, false, "", false, LabelLocale::Ko), "행인: ");
-        assert_eq!(dialogue_prefix(false, true, "", false, LabelLocale::Ko), "팟캐스트: ");
-        assert_eq!(dialogue_prefix(false, false, "", true, LabelLocale::En), "Radio (predicted): ");
-        assert_eq!(dialogue_prefix(false, false, "", true, LabelLocale::Ru), "Радио (прогноз): ");
-        assert_eq!(dialogue_prefix(true, false, "", true, LabelLocale::ZhHant), "路人（推測）：");
+        assert_eq!(dialogue_prefix(true, false, "", false, LabelLocale::Ko, None), "행인: ");
+        assert_eq!(dialogue_prefix(false, true, "", false, LabelLocale::Ko, None), "팟캐스트: ");
+        assert_eq!(dialogue_prefix(false, false, "", true, LabelLocale::En, None), "Radio (predicted): ");
+        assert_eq!(dialogue_prefix(false, false, "", true, LabelLocale::Ru, None), "Радио (прогноз): ");
+        assert_eq!(dialogue_prefix(true, false, "", true, LabelLocale::ZhHant, None), "路人（推測）：");
         assert_eq!(LabelLocale::from_language("ko"), LabelLocale::Ko);
         assert_eq!(LabelLocale::from_language("zh-Hant"), LabelLocale::ZhHant);
         assert_eq!(LabelLocale::from_language("ru"), LabelLocale::Ru);

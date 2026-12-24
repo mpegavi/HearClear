@@ -94,6 +94,9 @@ pub struct GameSpeech {
     pub police: bool,
     /// 距离玩家多远（米）；活动语音池兜底时为 0，per-ped 时用于优先显示附近的人。
     pub distance: f32,
+    /// 说话人身份（per-ped 时由 ped 句柄折叠而来；活动语音池兜底时 0＝未知）。
+    /// 只用来给同一场景里的不同路人编号，不参与识别。
+    pub speaker: u32,
 }
 
 /// 游戏音频探针读到的电台/音乐播放状态。

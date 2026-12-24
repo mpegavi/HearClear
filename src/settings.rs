@@ -215,6 +215,12 @@ pub const MIN_POLICE_RECENT_LINES: u8 = 1;
 pub const DEFAULT_POLICE_RECENT_LINES: u8 = 6;
 pub const MAX_POLICE_RECENT_LINES: u8 = 10;
 pub const MAX_NPC_NEARBY_LINES: u8 = 3;
+pub const MIN_NPC_MAX_LINES: u8 = 1;
+pub const MAX_NPC_MAX_LINES: u8 = 6;
+
+fn default_npc_max_lines() -> u8 {
+    2
+}
 
 fn default_npc_nearby_lines() -> u8 {
     2
@@ -690,6 +696,9 @@ pub struct Settings {
     /// NPC 次行同时显示附近其他说话人的条数（0 关闭，最多 3）。
     #[serde(default = "default_npc_nearby_lines")]
     pub npc_nearby_lines: u8,
+    /// NPC 字幕最多显示几行（主行 + 其他对话组 + 历史句），默认 2。
+    #[serde(default = "default_npc_max_lines")]
+    pub npc_max_lines: u8,
     /// 安装 ViceHook 时是否读取游戏状态（通缉星级等）。实验开关，默认关闭；
     /// 只在检测到可用的 ViceHook 时生效，没有或读不到时自动退回纯音频识别。
     #[serde(default)]
@@ -720,6 +729,7 @@ impl Default for Settings {
             npc_mode: NpcMode::default(),
             npc_completion_startup: false,
             npc_nearby_lines: default_npc_nearby_lines(),
+            npc_max_lines: default_npc_max_lines(),
             game_data: false,
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
@@ -766,6 +776,9 @@ impl Settings {
             *lines = (*lines).clamp(MIN_POLICE_RECENT_LINES, MAX_POLICE_RECENT_LINES);
         }
         self.npc_nearby_lines = self.npc_nearby_lines.min(MAX_NPC_NEARBY_LINES);
+        self.npc_max_lines = self
+            .npc_max_lines
+            .clamp(MIN_NPC_MAX_LINES, MAX_NPC_MAX_LINES);
         if self.bottom_margin.is_finite() {
             self.bottom_margin = self
                 .bottom_margin
@@ -967,6 +980,12 @@ impl Settings {
         {
             return Err(format!(
                 "警频多条模式请输入 {MIN_POLICE_RECENT_LINES} 到 {MAX_POLICE_RECENT_LINES} 条。"
+            )
+            .into());
+        }
+        if !(MIN_NPC_MAX_LINES..=MAX_NPC_MAX_LINES).contains(&self.npc_max_lines) {
+            return Err(format!(
+                "NPC 字幕最多显示条数请选择 {MIN_NPC_MAX_LINES} 到 {MAX_NPC_MAX_LINES} 条。"
             )
             .into());
         }
