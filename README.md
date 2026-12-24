@@ -35,15 +35,23 @@ Radio and podcasts, music lyrics, street dialogue and police radio are four sepa
 
 It is a plain DLL in a `mods` folder, so DelusionFix, LARP or any other loader that reads that folder works. The settings app is a separate program, `HearClear-Setup.exe`.
 
-### What it does
+### How the matching works
 
-Whatever the game is playing, it puts a caption on it: radio hosts and podcasts, the song in your car, people talking on the street, police radio. Recognition runs on your own machine against fingerprint libraries built from the game's own audio, so a line only shows up once it has been confirmed. That means a caption can lag by a moment instead of flickering or changing halfway through, and audio that is not in the library produces nothing rather than a guess. Radio, music, street dialogue and police radio are matched separately, so a song under a broadcast does not turn the radio line into lyrics.
+It does not guess with a model. Fingerprints are computed offline from the real recordings of the game: resampled to 11 kHz, a 512-point FFT every 256 samples, peaks picked out of the speech band with an adaptive threshold, and the frequency and time difference of two neighbouring peaks packed into a 32-bit landmark. A recognition library is those landmarks — a `fp(h, n, t)` table with a hash index — so every fingerprint points at a known recording and a known audio id.
 
-Lyrics can scroll or sit on a single line, with the current line picked out and the neighbouring lines dimmed. Radio history stays on screen while people talk quickly, so you can read back instead of replaying. Street dialogue is grouped by speaker.
+Audio captured in game goes through the same steps and is looked up in that index. Candidates are compared with the timeline aligned across several phases; the same stretch of audio is only analysed once and the phases share one set of candidates. A candidate has to clear two checks before it is used: several windows agreeing on the same audio id, and that id being seen again in a neighbouring window. Candidates that fail are dropped — the line shows up a moment late rather than showing up wrong. The same audio id arriving in adjacent windows is counted once, so a sentence does not appear twice.
+
+The four channels search their own libraries, so they do not step on each other; police radio additionally runs four phases and a sequence check so one call does not get split into several sentences. NPC dialogue defaults to completion: when the audio does not carry enough evidence, the next line is inferred from the conversation catalogue, and such lines are marked as predictions instead of being mixed into confirmed dialogue. Switch it to precise mode to show only lines that the audio supports. When the left and right channels differ by more than 8 dB — usually the game switching sources — radio and lyric subtitles are hidden first so they are not triggered by accident.
+
+### How it looks
+
+Lyrics can scroll or stay on a single line, with the current line picked out and the neighbours dimmed. Radio history stays on screen while people talk quickly, so you can read back instead of replaying. Street dialogue is grouped by speaker.
 
 The police card follows the radio: every call updates the board with the location, the vehicle, who was described and how they looked, and which units are on the way. The same person reported twice is merged, and details that have gone stale are rewritten as "last known vehicle" so they are not read as current.
 
 You decide how it looks. Fonts, sizes, colours, opacity, letter spacing and which language to show (Chinese first, original only, or both) are set per region. The position preview lets you drag each region where you want it, snapping to edges and centres, and it shows the real in-game rendering while you do it.
+
+### Updates
 
 Updates come from the settings app: new recognition libraries, new subtitle text and new builds of the program, each download checked against its size and SHA-256 before it is unpacked. The police library also comes as a small patch. Once everything is installed the mod keeps working with the network unplugged.
 
@@ -70,11 +78,6 @@ Captions are drawn on a transparent overlay, so the game keeps the keyboard, and
 
 Hotkeys only fire while the game window is in the foreground, and can be changed in the settings app.
 
-### Updating
-
-- **The app itself**: open the settings app, go to **About**, and press *Check for updates*. The download is verified by size and SHA-256, then replaces the running program.
-- **Recognition and subtitle packs**: the **Resources** page checks the public update source on every visit and lists what is installed, what can be updated and how large each download is. Subtitle language packs only replace text; recognition packs are independent of each other.
-
 ### Troubleshooting
 
 | Symptom | What to check |
@@ -94,15 +97,27 @@ Hotkeys only fire while the game window is in the foreground, and can be changed
 
 ## 简体中文
 
-### 它到底做了什么
+### 它是什么
 
-游戏里放什么，它就显示什么：电台和播客在说什么、车里的歌，路人说话，警频里的通话。识别跑在本机，用的是从游戏真实音频做出来的指纹库，所以一句话要确认过才写上屏幕。宁可晚一点，也很少看到字幕乱跳或者说到一半被换掉；库里没有的声音就不显示，而不是给你一句猜的。电台、音乐、路人、警频各走各的匹配，背景放着歌也不会把电台那句唱成歌词。
+HearClear 是个跟着游戏一起起来的 Windows Mod：它在后台听游戏自己放的声音，把电台和播客、车里的歌、路人的对话、警频里的通话变成画面上的字幕。识别跑在这台机器上，音频不会上传；识别库装好以后，拔网线照样能用。
 
-歌词可以滚动，也可以只留一行，当前行亮一点、前后两句淡一点。电台说得快的时候会把上一句留在屏幕上，回头看不用重播。路人对话按说话人分开。
+### 识别是怎么做的
+
+它不靠模型去猜，而是给游戏里的真实录音离线算指纹：统一重采样到 11 kHz，512 点 FFT、每 256 个采样点取一帧频谱，在人声频段用自适应阈值挑出谱峰，把相邻两个峰的频率差和时间差压成一个 32 位地标指纹。识别库就是这些指纹（一张 `fp(h, n, t)` 表加哈希索引），指纹对应哪一段录音、属于哪个 audio_id 都是确定的。
+
+游戏里采到的音频走同一条路算出指纹，再去库里查候选。比较按时间对齐做多相位匹配，同一段音频只算一次，几个相位复用同一批候选。候选要过两道关才算数：多个窗口指向同一个 audio_id（一致性），以及这个 audio_id 在邻近窗口里被反复看到（重复见证）。过不了关的候选直接丢掉——宁可这句晚点出现，也不给一句错的。同一个 audio_id 在相邻窗口重复命中会去重，不会同一句话刷两遍。
+
+四个频道各查各的库，互不串台；警频另外做四相位和序列确认，避免把一句通报拆成几句。NPC 对白默认「补全」：音频依据不够时按对话目录推测下一句，这类句子会被标成预测，不混进已确认的对白；想要严格就切「精确」，只显示有音频依据的句子。左右声道差超过 8 dB（多半是游戏在切音源）时，电台和歌词字幕先隐藏，免得被误触发。
+
+### 表现形式
+
+歌词可以滚动也可以只留一行，当前行亮一点、前后两句淡一点。电台说得快的时候会把上一句留在屏幕上，回头看不用重播。路人对话按说话人分开。
 
 警情卡跟着警频走：每通报一次，右边的信息板就更新一次——地点、车辆、涉案人员长什么样、警力怎么调度。同一个人被说过两次只留一条，过期信息会改写成「最后已知载具」，不会被当成现在的情况。
 
 样式由你定。字体、字号、颜色、透明度、字距、显示哪种语言（中文优先／只原文／中英双语）都能按区域分开设置。位置预览里可以把每个区域直接拖到想要的地方，靠近边缘或中线会自动对齐，而且看到的就是游戏里的实际渲染效果。
+
+### 更新
 
 更新在设置程序里一键完成：识别库、字幕文字、程序本体都能在线更新，下载后按大小和 sha256 校验再安装；警频播报还有小体积的补丁。装好之后拔网线照常用。
 
