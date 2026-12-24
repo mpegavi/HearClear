@@ -23,15 +23,31 @@ Audio-driven, real-time subtitles for in-game conversations, music and police br
 
 ---
 
+Subtitles appear live in the game, styled and placed by you, with one-click online updates for the recognition packs, the subtitle text and the program itself.
+
+字幕在游戏里实时出现，样式和位置随你调；识别库、字幕文字和程序本体都能一键在线更新。
+
 ## English
 
-HearClear is a Windows x64 mod for **GTA VI**. It starts with the game, listens to local audio, and turns whatever is playing — radio hosts, podcasts, in-game songs, street chatter, police radio — into subtitles drawn straight onto the screen.
+HearClear is a Windows x64 mod for **GTA VI**. It starts with the game, listens to the audio the game plays and puts subtitles on the screen for the radio, the songs in your car, people talking nearby and the police radio. Recognition stays on your machine, so nothing is uploaded, and it keeps working once the packs are installed and the network is gone.
 
-- **Fully local.** Speech recognition runs on your own machine; no audio is ever uploaded. Once the recognition packs are installed, it keeps working offline.
-- **Four independent channels**: radio & podcasts, music lyrics (including story songs), NPC dialogue, and police radio — each can be switched, styled and updated on its own.
-- **A live police status card.** Police radio calls are distilled into a continuously updated board: location, vehicles, suspects, appearance, threats and incoming units.
-- **A new settings app.** Every page reads and writes the same `hearclear.json`; the position preview shows the real HUD rendering, and subtitles can be dragged, resized and aligned in place.
-- **Loader agnostic.** It is a plain DLL in a `mods` folder — DelusionFix, LARP or any compatible loader works.
+Radio and podcasts, music lyrics, street dialogue and police radio are four separate channels: each one has its own switch, its own styling and its own downloads. Next to the police radio there is a status card that keeps itself up to date.
+
+It is a plain DLL in a `mods` folder, so DelusionFix, LARP or any other loader that reads that folder works. The settings app is a separate program, `HearClear-Setup.exe`.
+
+### What it does
+
+Whatever the game is playing, it puts a caption on it: radio hosts and podcasts, the song in your car, people talking on the street, police radio. Recognition runs on your own machine against fingerprint libraries built from the game's own audio, so a line only shows up once it has been confirmed. That means a caption can lag by a moment instead of flickering or changing halfway through, and audio that is not in the library produces nothing rather than a guess. Radio, music, street dialogue and police radio are matched separately, so a song under a broadcast does not turn the radio line into lyrics.
+
+Lyrics can scroll or sit on a single line, with the current line picked out and the neighbouring lines dimmed. Radio history stays on screen while people talk quickly, so you can read back instead of replaying. Street dialogue is grouped by speaker.
+
+The police card follows the radio: every call updates the board with the location, the vehicle, who was described and how they looked, and which units are on the way. The same person reported twice is merged, and details that have gone stale are rewritten as "last known vehicle" so they are not read as current.
+
+You decide how it looks. Fonts, sizes, colours, opacity, letter spacing and which language to show (Chinese first, original only, or both) are set per region. The position preview lets you drag each region where you want it, snapping to edges and centres, and it shows the real in-game rendering while you do it.
+
+Updates come from the settings app: new recognition libraries, new subtitle text and new builds of the program, each download checked against its size and SHA-256 before it is unpacked. The police library also comes as a small patch. Once everything is installed the mod keeps working with the network unplugged.
+
+Captions are drawn on a transparent overlay, so the game keeps the keyboard, and every channel has its own shortcut to mute it in one keystroke.
 
 ### Install
 
@@ -77,6 +93,20 @@ Hotkeys only fire while the game window is in the foreground, and can be changed
 ---
 
 ## 简体中文
+
+### 它到底做了什么
+
+游戏里放什么，它就显示什么：电台和播客在说什么、车里的歌，路人说话，警频里的通话。识别跑在本机，用的是从游戏真实音频做出来的指纹库，所以一句话要确认过才写上屏幕。宁可晚一点，也很少看到字幕乱跳或者说到一半被换掉；库里没有的声音就不显示，而不是给你一句猜的。电台、音乐、路人、警频各走各的匹配，背景放着歌也不会把电台那句唱成歌词。
+
+歌词可以滚动，也可以只留一行，当前行亮一点、前后两句淡一点。电台说得快的时候会把上一句留在屏幕上，回头看不用重播。路人对话按说话人分开。
+
+警情卡跟着警频走：每通报一次，右边的信息板就更新一次——地点、车辆、涉案人员长什么样、警力怎么调度。同一个人被说过两次只留一条，过期信息会改写成「最后已知载具」，不会被当成现在的情况。
+
+样式由你定。字体、字号、颜色、透明度、字距、显示哪种语言（中文优先／只原文／中英双语）都能按区域分开设置。位置预览里可以把每个区域直接拖到想要的地方，靠近边缘或中线会自动对齐，而且看到的就是游戏里的实际渲染效果。
+
+更新在设置程序里一键完成：识别库、字幕文字、程序本体都能在线更新，下载后按大小和 sha256 校验再安装；警频播报还有小体积的补丁。装好之后拔网线照常用。
+
+字幕画在透明层上，不抢键盘；每个频道都有快捷键，一键静音。
 
 ## 能做什么
 
