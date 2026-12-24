@@ -111,6 +111,8 @@ pub struct GameAudioSnapshot {
     pub updated: Option<std::time::Instant>,
     pub speeches: Vec<GameSpeech>,
     pub radio: Option<GameRadioState>,
+    /// 探针确认电台/音乐当前没有在播放（关电台、切台重调中或静音）。
+    pub radio_off: bool,
 }
 
 impl GameAudioSnapshot {

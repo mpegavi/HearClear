@@ -4817,6 +4817,78 @@ impl Radio {
             && matches!(self.channel, Channel::Radio | Channel::Music)
     }
 
+    /// 切台/静音：立刻收起电台或音乐的当前字幕/歌词，不等 cue 结束。
+    fn clear_media_now(&mut self) {
+        if self.channel == Channel::Music {
+            self.locked = None;
+            self.cached = None;
+            self.shown = None;
+            self.continuing = false;
+            self.pending = None;
+            self.identity = None;
+            self.last_caption_position = None;
+            self.last_music_position = None;
+        } else if self.channel == Channel::Radio {
+            self.locked = None;
+            self.cached = None;
+            self.shown = None;
+            self.continuing = false;
+            self.pending = None;
+            self.identity = None;
+            self.last_caption_position = None;
+        }
+    }
+
+    /// 附近其他正在说话的 NPC（per-ped 探针给出的主行以外的语音），
+    /// 用来在字幕区作为淡一点的次行显示；最多 2 条，按距离从近到远。
+    fn game_extra_captions(
+        &self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+        current: Option<&Caption>,
+    ) -> Vec<Caption> {
+        if self.channel != Channel::Npc || !snapshot.fresh() {
+            return Vec::new();
+        }
+        let identity = self.library.game_identity();
+        let same = |left: &Caption, right: &Caption| {
+            left.audio_id == right.audio_id
+                && (left.cue.start - right.cue.start).abs() <= 0.05
+        };
+        let mut found: Vec<(f32, Caption)> = Vec::new();
+        for speech in &snapshot.speeches {
+            if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+                continue;
+            }
+            let Some(track) = identity.speech_track(speech.container, speech.wave) else {
+                continue;
+            };
+            let Some(entry) = self.library.tracks.get(&track) else {
+                continue;
+            };
+            let Ok(cues) = self.library.cues(track) else {
+                continue;
+            };
+            let Some(cue) = speech_cue(&cues, speech.elapsed, speech.elapsed, 0.95) else {
+                continue;
+            };
+            let caption = Caption {
+                audio_id: entry.id.clone(),
+                cue: cue.clone(),
+                podcast: false,
+                predicted: false,
+            };
+            if current.is_some_and(|shown| same(shown, &caption))
+                || found.iter().any(|(_, line)| same(line, &caption))
+            {
+                continue;
+            }
+            found.push((speech.distance, caption));
+        }
+        found.sort_by(|left, right| left.0.total_cmp(&right.0));
+        found.truncate(2);
+        found.into_iter().map(|(_, caption)| caption).collect()
+    }
+
     /// 把探针的一帧结果映射成本频道的一条已确认匹配；身份对不上返回 `None`。
     fn game_identity_match(
         &self,
@@ -15774,11 +15846,29 @@ impl Stream {
         snapshot: &crate::game_identity::GameAudioSnapshot,
         time: f64,
     ) {
+        if matches!(self.radio.channel, Channel::Radio | Channel::Music)
+            && snapshot.fresh()
+            && snapshot.radio_off
+        {
+            // 探针确认切台/静音/关电台：立即清场，不留到 cue 结束。
+            self.radio.identity = None;
+            self.radio.clear_media_now();
+            return;
+        }
         self.radio.identity = if snapshot.fresh() {
             self.radio.game_identity_match(snapshot, time)
         } else {
             None
         };
+    }
+
+    /// 附近其他说话人的次行字幕（当前只有 NPC 频道会返回）。
+    pub fn game_extra_captions(
+        &self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+        current: Option<&Caption>,
+    ) -> Vec<Caption> {
+        self.radio.game_extra_captions(snapshot, current)
     }
 
     /// Push contiguous mono PCM. `end` is the time of the sample after the packet.

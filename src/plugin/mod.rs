@@ -1170,8 +1170,27 @@ fn match_audio(
                 police_feed::observe(&mut hud.police_broadcasts, broadcast, now);
                 police_feed::observe(&mut hud.police_broadcasts, partner, now);
             }
+            let mut companions = stable.history();
+            if channel == Channel::Npc {
+                let snapshot = game_audio::snapshot();
+                let extras = stream.game_extra_captions(&snapshot, current.as_ref());
+                if !extras.is_empty() {
+                    let same = |left: &Caption, right: &Caption| {
+                        left.audio_id == right.audio_id
+                            && (left.cue.start - right.cue.start).abs() <= 0.05
+                    };
+                    let mut merged: Vec<Caption> = extras;
+                    for caption in companions {
+                        if !merged.iter().any(|line| same(line, &caption)) {
+                            merged.push(caption);
+                        }
+                    }
+                    merged.truncate(crate::caption_timing::MAX_HISTORY);
+                    companions = merged;
+                }
+            }
             hud.captions[slot] = current;
-            hud.companions[slot] = stable.history();
+            hud.companions[slot] = companions;
             if channel == Channel::Music {
                 hud.lyrics = lyrics;
             }

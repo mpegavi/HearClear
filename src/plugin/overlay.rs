@@ -2357,6 +2357,8 @@ pub struct Window {
     windows: Vec<CaptionWindow>,
     police_card: CaptionWindow,
     lyrics_window: CaptionWindow,
+    /// 快捷键切换频道时左上角的短暂提示。
+    toast: CaptionWindow,
     lyrics: lyrics_view::View,
     /// 启动时的渲染后端说明，在 `run()` 开头写入日志。
     render_note: Option<String>,
@@ -2406,10 +2408,12 @@ impl Window {
         // 歌词窗口启用 GPU 持久后台位图：逐字进度变化时只重画变化的行带，
         // 静态行（上一句、下一句、曲名歌手）零成本。
         lyrics_window.retained_gpu = true;
+        let toast = CaptionWindow::create(module, gpu_device.clone())?;
         Ok(Self {
             windows,
             police_card,
             lyrics_window,
+            toast,
             lyrics: lyrics_view::View::default(),
             render_note: render_note.take(),
         })
@@ -2420,6 +2424,7 @@ impl Window {
         self.windows.iter().any(|window| window.gpu.is_some())
             || self.police_card.gpu.is_some()
             || self.lyrics_window.gpu.is_some()
+            || self.toast.gpu.is_some()
     }
 
     /// 是否有时间驱动的动画在跑（歌词滑入、警频切句、面板展开收起、卡片退场）。
@@ -2460,7 +2465,7 @@ impl Window {
         for window in self
             .windows
             .iter_mut()
-            .chain([&mut self.police_card, &mut self.lyrics_window])
+            .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
         {
             match window.surface.as_ref().and_then(Surface::gpu_fault) {
                 Some(DeviceFault::Fatal) => fatal = true,
@@ -2475,7 +2480,7 @@ impl Window {
             for window in self
                 .windows
                 .iter_mut()
-                .chain([&mut self.police_card, &mut self.lyrics_window])
+                .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
             {
                 window.fallback_to_gdi("device or present error");
             }
@@ -2494,7 +2499,7 @@ impl Window {
                 for window in self
                     .windows
                     .iter_mut()
-                    .chain([&mut self.police_card, &mut self.lyrics_window])
+                    .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
                 {
                     window.fallback_to_gdi("GPU device lost; rebuild budget exhausted");
                 }
@@ -2513,7 +2518,7 @@ impl Window {
                         for window in self
                             .windows
                             .iter_mut()
-                            .chain([&mut self.police_card, &mut self.lyrics_window])
+                            .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
                         {
                             window.reset_gpu_surface();
                             window.gpu = Some(device.clone());
@@ -2535,7 +2540,7 @@ impl Window {
                             for window in self
                                 .windows
                                 .iter_mut()
-                                .chain([&mut self.police_card, &mut self.lyrics_window])
+                                .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
                             {
                                 window.fallback_to_gdi("GPU device rebuild failed");
                             }
@@ -2574,6 +2579,9 @@ impl Window {
         let mut toggle_key = KeyPress::default();
         let mut setup_key = KeyPress::default();
         let mut channel_keys = Channel::ALL.map(|_| KeyPress::default());
+        let mut toast_text = String::new();
+        let mut toast_until: Option<Instant> = None;
+        let mut toast_dirty = false;
         let mut pacer = FramePacer::new();
         let mut governor = QualityGovernor::new();
         // 设备重建的退避与次数上限（纯逻辑在 `present_policy` 里）。
@@ -2599,7 +2607,7 @@ impl Window {
             for window in self
                 .windows
                 .iter_mut()
-                .chain([&mut self.police_card, &mut self.lyrics_window])
+                .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
             {
                 if let Some(note) = window.render_note.take() {
                     record(log, &note);
@@ -2674,7 +2682,7 @@ impl Window {
                 for window in self
                     .windows
                     .iter_mut()
-                    .chain([&mut self.police_card, &mut self.lyrics_window])
+                    .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
                 {
                     window.invalidate_paint();
                 }
@@ -2684,7 +2692,7 @@ impl Window {
             for window in self
                 .windows
                 .iter_mut()
-                .chain([&mut self.police_card, &mut self.lyrics_window])
+                .chain([&mut self.police_card, &mut self.lyrics_window, &mut self.toast])
             {
                 if !window.window_valid() && !window.recreate_window() {
                     window.fallback_to_gdi("overlay window handle lost");
@@ -2699,6 +2707,13 @@ impl Window {
             let active = foreground.is_some() && !key(VK_LWIN) && !key(VK_RWIN);
             if toggle_key.pressed(settings.toggle_hotkey, key, modifiers, active) {
                 enabled = !enabled;
+                toast_text = toast_line(
+                    &settings,
+                    all_subtitles_name(&settings),
+                    if enabled { "开" } else { "关" },
+                );
+                toast_until = Some(now + Duration::from_millis(1200));
+                toast_dirty = true;
                 record(
                     log,
                     &format!(
@@ -2723,6 +2738,11 @@ impl Window {
                         // A channel disabled by default may still be opened for this session.
                         controls.enable_channel(channel);
                     }
+                    let name = channel_display_name(channel, &settings);
+                    let state = if visible_channels.enabled(channel) { "开" } else { "关" };
+                    toast_text = toast_line(&settings, name, state);
+                    toast_until = Some(now + Duration::from_millis(1200));
+                    toast_dirty = true;
                 }
             }
 
@@ -3009,14 +3029,46 @@ impl Window {
                     view.draw(surface, style, displays[index], lyrics_mode, now, animate)
                 },
             );
+            // 快捷键提示：左上角短暂显示当前频道开/关，1.2 秒后自动收起。
+            if toast_until.is_some_and(|until| now < until) {
+                let panel = toast_panel(&settings, toast_text.chars().count());
+                let text = encode(&toast_text);
+                let family = settings.subtitle_styles.blocks.dialogue.font_family().to_owned();
+                self.toast.render_content(
+                    Some(panel),
+                    &family,
+                    toast_dirty,
+                    |_, style| style.bounds[3],
+                    |surface, style| {
+                        let [l, t, r, b] = style.bounds;
+                        surface.fill_rect([l, t, r, b], [22, 27, 35], 222);
+                        surface.text(
+                            &text,
+                            [l + 14, t, r - 14, b],
+                            style.font_size,
+                            false,
+                            LEFT | SINGLE | MIDDLE,
+                            [255, 255, 255, 240],
+                        );
+                    },
+                );
+                toast_dirty = false;
+            } else if toast_until.is_some() {
+                self.toast
+                    .render_content(None, "", true, |_, _| 0, |_, _| {});
+                toast_until = None;
+                toast_dirty = false;
+            }
             // 设备丢失：可恢复的先重建共享设备，致命的退回 GDI。
             self.handle_gpu_faults(Instant::now(), log, &mut rebuild_limiter, rebuild_clock);
             let any_presented = self.windows.iter().any(|window| window.frame_presented)
                 || self.police_card.frame_presented
-                || self.lyrics_window.frame_presented;
+                || self.lyrics_window.frame_presented
+                || self.toast.frame_presented;
             let any_deferred = self.windows.iter().any(|window| window.frame_deferred)
                 || self.police_card.frame_deferred
-                || self.lyrics_window.frame_deferred;
+                || self.lyrics_window.frame_deferred
+                || self.toast.frame_deferred;
             if refresh {
                 if let Some(report) = &mut report {
                     let display = HudStatus {
@@ -3098,6 +3150,63 @@ impl Window {
             }
         }
     }
+}
+
+fn channel_display_name(channel: Channel, settings: &Settings) -> &'static str {
+    use crate::caption_layout::LabelLocale::{En, Ko, Ru, ZhHans, ZhHant};
+    let locale = crate::caption_layout::LabelLocale::from_language(&settings.language);
+    match (locale, channel) {
+        (ZhHans, Channel::Radio) => "电台与播客",
+        (ZhHans, Channel::Music) => "音乐歌词",
+        (ZhHans, Channel::Npc) => "NPC 对白",
+        (ZhHans, Channel::Police) => "警频播报",
+        (ZhHant, Channel::Radio) => "電台與播客",
+        (ZhHant, Channel::Music) => "音樂歌詞",
+        (ZhHant, Channel::Npc) => "NPC 對白",
+        (ZhHant, Channel::Police) => "警頻播報",
+        (En | Ko | Ru, Channel::Radio) => "Radio",
+        (En | Ko | Ru, Channel::Music) => "Music",
+        (En | Ko | Ru, Channel::Npc) => "NPC",
+        (En | Ko | Ru, Channel::Police) => "Police",
+    }
+}
+
+fn all_subtitles_name(settings: &Settings) -> &'static str {
+    match crate::caption_layout::LabelLocale::from_language(&settings.language) {
+        crate::caption_layout::LabelLocale::En => "All subtitles",
+        _ => "全部字幕",
+    }
+}
+
+fn toast_line(settings: &Settings, name: &str, state: &str) -> String {
+    match crate::caption_layout::LabelLocale::from_language(&settings.language) {
+        crate::caption_layout::LabelLocale::En => {
+            let state = match state {
+                "开" => "on",
+                "关" => "off",
+                other => other,
+            };
+            format!("{name}: {state}")
+        }
+        crate::caption_layout::LabelLocale::ZhHant => format!("{name}：{state}"),
+        _ => format!("{name}：{state}"),
+    }
+}
+
+fn toast_panel(settings: &Settings, chars: usize) -> HudPanel {
+    let width = ((chars as i32 + 6) * 19).clamp(180, 640);
+    let mut panel = HudPanel::place(Module::Dialogue, [width, 48], settings, None);
+    panel.bounds = [20, 20, width, 48];
+    panel.font_size = 18;
+    panel.prefix_size = 18;
+    panel.secondary_size = 14;
+    panel.letter_spacing = 0;
+    panel.fit_text = false;
+    panel.top_inset = Some(0);
+    panel.paint.prefix.opacity = 0;
+    panel.paint.body.color = Some([255, 255, 255]);
+    panel.paint.body.opacity = 100;
+    panel
 }
 
 fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {

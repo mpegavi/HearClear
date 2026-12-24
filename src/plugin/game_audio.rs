@@ -704,6 +704,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         }
         if anchors.has_radio {
             snapshot.radio = read_radio(&mem, &anchors);
+            snapshot.radio_off = snapshot.radio.is_none();
         }
         if last_logged.elapsed() >= Duration::from_secs(2) {
             if let Some(radio) = &snapshot.radio {
