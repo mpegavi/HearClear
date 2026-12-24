@@ -1377,6 +1377,31 @@ fn view_silent(samples: &[f32], tail_samples: usize, block: usize, db: f64) -> b
     })
 }
 
+/// 这一路尾部一小段的电平（dBFS），和 `view_silent` 同一口径：均方能量取对数。
+fn view_level_db(samples: &[f32], tail_samples: usize) -> f64 {
+    let tail = &samples[samples.len().saturating_sub(tail_samples.max(1))..];
+    if tail.is_empty() {
+        return -100.0;
+    }
+    let power = tail
+        .iter()
+        .map(|&sample| f64::from(sample).powi(2))
+        .sum::<f64>()
+        / tail.len() as f64;
+    10.0 * power.max(1e-10).log10()
+}
+
+/// 电台和音乐新建锁定所需的最低电平（dBFS）。
+///
+/// 这两个频道没有 NPC 那样的音量门；比这还轻的窗只用来维持已经在跟的录音，
+/// 不用来新锁一条，免得背景里漏进来的一点声音也被当成正在听的节目。
+/// 阈值远低于正常对白和音乐的响度，只是把「几乎听不见」的那一档挡在门外。
+const MEDIA_LOCK_FLOOR_DB: f64 = -52.0;
+
+/// 两路视图冲突时，电平领先多少 dB 才算「这一路更响」。
+/// 普通的左右声道差异通常不到 3 dB，6 dB 已经是一倍以上的幅度差。
+const VIEW_LEVEL_GAP_DB: f64 = 6.0;
+
 fn every_view_silent(views: &[&[f32]], tail_samples: usize, block: usize, db: f64) -> bool {
     views
         .iter()
@@ -4261,6 +4286,9 @@ impl Radio {
             self.diag.npc_predicted_corrected += 1;
             self.bridge_shown = false;
         }
+        // 每路视图各量一次尾部电平：多路冲突时用来判断哪一路更像当前真正在放的声源，
+        // 也用来挡住几乎听不见的窗新锁一条。
+        let level_tail = ((0.25 * f64::from(rate)).round() as usize).max(1);
         let primary = ViewHit::from_view(
             input_index,
             matched,
@@ -4268,7 +4296,8 @@ impl Radio {
             std::mem::take(&mut self.media_pairs),
             self.media_queried,
             input_index != 0,
-        );
+        )
+        .with_level(view_level_db(views[input_index], level_tail));
         // 广播类（音乐、电台）只查 mid；NPC 与警频才逐声道各查一遍。
         // 上游 protocol 2 保留原生多声道、对对话/警频逐视图查询；这里用同一套
         // 逻辑处理任意路数，立体声时就是原来的「mid + 左 + 右」。
@@ -4308,7 +4337,8 @@ impl Radio {
                         std::mem::take(&mut self.media_pairs),
                         self.media_queried,
                         true,
-                    );
+                    )
+                    .with_level(view_level_db(views[index], level_tail));
                     hits.push(hit);
                     hinted = true;
                 }
@@ -4326,7 +4356,8 @@ impl Radio {
                         std::mem::take(&mut self.media_pairs),
                         self.media_queried,
                         true,
-                    );
+                    )
+                    .with_level(view_level_db(views[index], level_tail));
                     // P2：混音这一路没认出、但某一独立声道认出了——把那个干净声道喂给
                     // discovery，让后续窗口直接在干净声道里跟踪，而不是继续在混着音乐/
                     // 环境声的混音里找（这正是「叠加场景里漏识别」的根源）。
@@ -4508,6 +4539,20 @@ impl Radio {
             self.speech_coast()
         } else {
             config.coast
+        };
+        // 电台和音乐没有 NPC 那样的音量门：低于 `MEDIA_LOCK_FLOOR_DB` 的窗只用来
+        // 维持已经在跟的录音，不用来新锁。正常听得见的节目远比这个响，挡掉的只是
+        // 几乎听不见的那一档背景声/尾音。
+        let following = self
+            .locked
+            .is_some_and(|old| time - old.observed_at <= coast);
+        let matched = if matches!(self.channel, Channel::Radio | Channel::Music)
+            && !following
+            && view_level_db(views[chosen_view], level_tail) < MEDIA_LOCK_FLOOR_DB
+        {
+            None
+        } else {
+            matched
         };
         if let Some(mut matched) = matched {
             if let Some(old) = self.locked {
@@ -7439,6 +7484,9 @@ struct ViewHit {
     single: bool,
     /// 给出这个命中的视图下标（mid=0，原始声道 1..）。
     view: usize,
+    /// 这一路尾部窗口的电平（dBFS）。两路各认出一条不同录音时，更响的那一路
+    /// 更像当前真正在放的那个声源。
+    level_db: f64,
 }
 
 impl ViewHit {
@@ -7457,7 +7505,13 @@ impl ViewHit {
             queried,
             single,
             view,
+            level_db: 0.0,
         }
+    }
+
+    fn with_level(mut self, level_db: f64) -> Self {
+        self.level_db = level_db;
+        self
     }
 
     #[cfg(test)]
@@ -7495,9 +7549,13 @@ fn resolve_views(views: &[ViewHit], track_error: f64, margin: f64) -> Option<Vie
                 if view_key > current_key {
                     true
                 } else if view_key == current_key {
-                    views_conflict(&[current.matched, view.matched], track_error)
-                        && view.single
-                        && !current.single
+                    let conflicts = views_conflict(&[current.matched, view.matched], track_error);
+                    // 同票数冲突时：单声道优先；都是单声道（或都不是）时看电平，
+                    // 更响的一路更像当前真正在放的那个声源。
+                    conflicts
+                        && (view.single && !current.single
+                            || view.single == current.single
+                                && view.level_db - current.level_db >= VIEW_LEVEL_GAP_DB)
                 } else {
                     false
                 }
@@ -7513,7 +7571,8 @@ fn resolve_views(views: &[ViewHit], track_error: f64, margin: f64) -> Option<Vie
     // 上游（fingerprint.py evidence()）在多视图冲突时直接 ambiguous、can_lock=False。
     // 我们之前改成「谁票高听谁」，会把「混音里是别的东西、一侧才是警频」救回来，但也
     // 会在两路都强、只是互不相同时锁错。折中：冲突时要求领先方达到 margin 的票数优势，
-    // 或有一路已被波形库确认——这才算「明显更强」；否则宁可这一窗不锁，交给下一窗。
+    // 或有一路已被波形库确认，或者票数不比对方少而电平明显更响（≥ 6 dB）——这才算
+    // 「明显更强」；否则宁可这一窗不锁，交给下一窗。
     // 冲突的竞争者可能不止一条：只看「第一条」会让结果依赖视图顺序，
     // 所以取最强的那一条（波形确认优先，其次票数）来判优势。
     let rival = views
@@ -7527,7 +7586,9 @@ fn resolve_views(views: &[ViewHit], track_error: f64, margin: f64) -> Option<Vie
     if let Some(rival) = rival {
         let vote_dominant = best.votes as f64 >= margin * rival.votes.max(1) as f64;
         let wave_dominant = best.waveform() && !rival.waveform();
-        if !vote_dominant && !wave_dominant {
+        let level_dominant = best.votes >= rival.votes
+            && best.level_db - rival.level_db >= VIEW_LEVEL_GAP_DB;
+        if !vote_dominant && !wave_dominant && !level_dominant {
             return None;
         }
     }
@@ -14884,6 +14945,62 @@ mod tests {
         )
         .expect("waveform wins");
         assert_eq!(by_wave.matched.unwrap().track, 2);
+    }
+
+    #[test]
+    fn a_clearly_louder_view_breaks_a_toss_up() {
+        let left = Match {
+            track: 1,
+            position: 1.0,
+            observed_at: 4.0,
+            waveform: false,
+            alternate: false,
+            continuation: false,
+        };
+        let right = Match { track: 2, ..left };
+        let quiet = ViewHit::new(Some(left), 10, vec![], 0, true).with_level(-34.0);
+        let loud = ViewHit::new(Some(right), 10, vec![], 0, true).with_level(-22.0);
+        // 票数一样、两路都是单声道：明显更响的那一路（≥ 6 dB）收它，和视图顺序无关。
+        for pair in [[quiet.clone(), loud.clone()], [loud.clone(), quiet.clone()]] {
+            let chosen = resolve_views(&pair, 0.24, 1.55).expect("louder view wins");
+            assert_eq!(chosen.matched.unwrap().track, 2);
+        }
+        // 响度差不到 6 dB 还是一场平局。
+        let close = ViewHit::new(Some(right), 10, vec![], 0, true).with_level(-30.0);
+        assert!(resolve_views(&[quiet.clone(), close], 0.24, 1.55).is_none());
+        // 票数略多（没到 margin）但明显更响：也收它。
+        let louder_few = resolve_views(
+            &[
+                ViewHit::new(Some(left), 10, vec![], 0, true).with_level(-34.0),
+                ViewHit::new(Some(right), 12, vec![], 0, true).with_level(-24.0),
+            ],
+            0.24,
+            1.55,
+        )
+        .expect("moderate lead plus much louder level wins");
+        assert_eq!(louder_few.matched.unwrap().track, 2);
+        // 票数更少的一路即使更响，也不能只靠电平压过票数更多的那一路。
+        assert!(resolve_views(
+            &[
+                ViewHit::new(Some(left), 14, vec![], 0, true).with_level(-34.0),
+                ViewHit::new(Some(right), 10, vec![], 0, true).with_level(-20.0),
+            ],
+            0.24,
+            1.55,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn view_level_reads_the_tail_in_decibels() {
+        let loud = vec![0.5f32; 1000];
+        assert!((view_level_db(&loud, 500) - (-6.0206)).abs() < 0.01);
+        let silence = vec![0.0f32; 1000];
+        assert!(view_level_db(&silence, 500) <= -99.0);
+        // 只看尾部：前面再响也不算。
+        let mut tail_quiet = vec![0.0f32; 1000];
+        tail_quiet[..500].fill(0.5);
+        assert!(view_level_db(&tail_quiet, 500) <= -99.0);
     }
 
     #[test]

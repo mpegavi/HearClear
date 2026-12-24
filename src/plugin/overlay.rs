@@ -3456,9 +3456,10 @@ impl DialogueRows {
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
         } else {
-            encode(caption_layout::dialogue_label(
+            encode(&caption_layout::dialogue_prefix(
                 kind == Module::Npc,
                 caption.podcast,
+                &caption.cue.speaker,
             ))
         };
         // 上游 `lineRatio = FontMetrics.height / 100`：用当前字体 100px 单行行高量出。
