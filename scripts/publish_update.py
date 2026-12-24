@@ -43,19 +43,44 @@ def call(method, url, token, payload=None, raw=None, content_type="application/j
         return error.code, {"error": error.read().decode(errors="replace")}
 
 
+MAIN_REPO = "https://github.com/mpegavi/HearClear"
+MAIN_RAW = "https://raw.githubusercontent.com/mpegavi/HearClear/main"
+
+
 def render_public_readme(text: str) -> str:
-    """把仓库 README 改成公开镜像版：保留镜像说明，相对链接指向安装包内文件。"""
+    """把仓库 README 改成公开镜像版：图片和文档链接指向主仓库，头部保持完整。"""
+    import re
+
     text = text.replace("[docs/settings.md](docs/settings.md)", "`docs/settings.md`")
     text = text.replace("[THIRD_PARTY.md](THIRD_PARTY.md)", "安装包内附带的 THIRD_PARTY.md")
     text = text.replace("[GPL-3.0](LICENSE)", "GPL-3.0 许可（全文见安装包内附带的 LICENSE）")
+    text = text.replace("](LICENSE)", f"]({MAIN_REPO}/blob/main/LICENSE)")
+    text = text.replace("](THIRD_PARTY.md)", f"]({MAIN_REPO}/blob/main/THIRD_PARTY.md)")
+
+    def rewrite(match: "re.Match[str]") -> str:
+        bang, label, target = match.group(1), match.group(2), match.group(3)
+        if target.startswith(("http://", "https://", "#", "mailto:")):
+            return match.group(0)
+        if target.startswith("docs/images/"):
+            return f"{bang}[{label}]({MAIN_RAW}/{target})"
+        if target.startswith("docs/") or target in ("LICENSE", "THIRD_PARTY.md"):
+            return f"{bang}[{label}]({MAIN_REPO}/blob/main/{target})"
+        return match.group(0)
+
+    text = re.sub(r"(!?)\[([^\]]*)\]\(([^)]+)\)", rewrite, text)
     banner = (
         "> 这里是 HearClear 的公开下载与更新页：安装包见 "
         "[Releases](https://github.com/mpegavi/hearclear-mods/releases/latest)，"
-        "程序内的自动更新也从这里获取新版本。"
+        "程序内的自动更新也从这里获取新版本。完整说明与反馈见 "
+        f"[主仓库]({MAIN_REPO})。"
     )
-    parts = text.split("\n\n", 3)
-    if len(parts) == 4 and banner not in text:
-        text = "\n\n".join(parts[:3] + [banner, parts[3]])
+    if banner not in text:
+        marker = "\n---\n"
+        index = text.find(marker)
+        if index >= 0:
+            text = text[: index + len(marker)] + "\n" + banner + "\n" + text[index + len(marker) :]
+        else:
+            text = banner + "\n\n" + text
     return text
 
 
