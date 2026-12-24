@@ -317,3 +317,37 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 对话句停留时长 / 换句最小间隔 | 朗读估计 2.4–7.0 秒；换句最小 0.85–1.45 秒，警频 0.8–1.2 秒 | `src/caption_timing.rs`（`reading_time`、`StableCaption::hold`、`minimum`） |
 
 `hearclear.log` 每 12 秒给每个频道写一行 `diagnostics:` 记录电平，可用来对照上面的阈值：`peak=xx.x dBFS` 是该时段单包峰值，`level=平均/最低/最高 dBFS` 是该时段高于静音门（−65 dBFS）的音频包 RMS 电平（全时段都在静音门以下时写 `level=none`）；`hearclear-status.json` 里的 `telemetry.level_db` 是最近一个音频包的 RMS 实时值。
+
+## 十三、游戏数据（ViceHook，可选）
+
+`game_data` 是实验开关，默认关闭；打开后 HearClear 通过第三方脚本钩子 ViceHook 只读地读取游戏状态。它不影响原有音频指纹识别，对不上或没有 ViceHook 时自动回退。
+
+### 前置条件
+
+- 游戏版本 1.0.2.1（Xbox Series 构建，ViceHook 当前支持的版本），离线故事模式。
+- ViceHook 0.12 或更高（需要 `memRead` / `patternFind` / `getGameImage` 导出；脚本线程读取通缉星级需要 `scriptRegister` 等基础导出）。
+- 建议在设置程序「关于」页的「游戏数据（ViceHook）」卡片点击「安装 / 更新 ViceHook」：先退出游戏；设置程序从官方仓库 `0x000NULL/vicehook` 的 Releases 取最新 `ViceHook-<版本>-windows-x64.zip` 和旁边的 `.sha256`，校验 SHA-256，解压后无窗口运行官方 `install.ps1 -ModsFolder <mods 目录> -Menu None -NoPrompt`，只装核心组件，不装 ViceMenu / Kerosene。已安装版本从 `ViceHook-installed.json` 或 `hearclear-vicehook.json` 读取，已是最新时不重复下载。
+
+### 打开开关后做什么
+
+- **音频身份探针**（`src/plugin/game_audio.rs`，每 250 ms 只读轮询）：
+  - 电台/音乐：从电台管理器读当前槽位的 entry hash、stream id、时长和播放位置。
+  - NPC / 警频：读活动语音池里正在播放的语音音效的 container、wave 和已播毫秒。
+  - 只通过 `patternFind` + `memRead` 读内存，不注入、不改内存、不调用游戏函数。
+- **身份映射**（`src/game_identity.rs`）：从字幕库 `tracks.info` 与 `audio_id`（`audio_<bank>_<wave>`）建 `stream / container / wave / voice hash / game_recording` 索引；冲突身份不指定。
+- **识别**：身份命中的窗口直接作为已确认匹配进入原有 `Radio`/`StableCaption` 显示链路，按真实播放位置换句，跳过这一窗的 FFT、谱峰/哈希、倒排表查询、多视图复查和多窗口一致等待；对不上、锚点缺失或探针超过 1.5 秒没更新时自动走指纹。
+- **通缉星级**：在游戏脚本线程用 `PLAYER_PED_ID` + `GET_PLAYER_WANTED_LEVEL` 读取，写入 `wanted::player_stars()` 供警情卡使用（`GET_PLAYER_WANTED_LEVEL` 不在 `game_data` 里调）。
+
+### 怎么确认生效
+
+看 Mod 目录的 `hearclear.log`：
+
+- 正常：`game data: ViceHook 0.31.0 detected (game Xbox Series 1.0.2.1); wanted stars script registered, audio probe started`，以及 `game probe: anchors 6/6 (radio=true, speech=true)`。
+- 有声音时（每 2 秒最多一条）：`game probe: radio entry=0x… stream=0x… pos=…s/…s` 或 `game probe: speech container=0x… wave=0x… elapsed=…s (N active)`。
+- 未生效：`game data: ViceHook.dll not loaded`（没装或没被加载器加载）、`memory exports unavailable`（ViceHook 太旧）、`game probe: no usable anchors`（游戏版本不是 1.0.2.1 或锚点变了）——这些情况都会自动退回音频指纹，不影响字幕。
+
+### 备注
+
+- 关掉 `game_data` 后探针立即停止发布结果并把通缉星级清成未知；热更新设置即可，不必重启游戏（但安装/更新 ViceHook 本身需要先退出游戏）。
+- 不想用了可以关开关；要卸载 ViceHook 请用它自己的 `install.bat -Uninstall`（设置程序只负责安装与更新，不替你删它）。
+- 这是只读加速与补充路径：没有安装 ViceHook 的用户不需要做任何事，原有指纹识别照常工作。

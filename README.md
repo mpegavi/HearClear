@@ -58,6 +58,18 @@ These limits are fixed in the code and are not settings; only the stereo filter 
 
 The settings app can also download and install [ViceHook](https://github.com/0x000NULL/vicehook), a third-party script hook, from its official releases after checking the SHA-256, and update it later. With ViceHook installed and the experimental 「读取游戏状态（ViceHook）」 switch on, HearClear reads the game's audio playback identity (radio/music slots and active speech sounds) to lock a line directly and skip fingerprint queries, and reads the in-game wanted level for the police card; when no identity matches, or without ViceHook, it falls back to the audio fingerprints.
 
+### Game data (optional: ViceHook)
+
+HearClear works on its own with the audio fingerprints. Optionally it can also read what the game is playing when [ViceHook](https://github.com/0x000NULL/vicehook) is installed and the experimental **「读取游戏状态（ViceHook）」** switch is on (Channels → other display options). The switch is off by default.
+
+What it reads: the audio playback identity — the radio / music slot (entry hash, stream id, duration and play position) and active speech sounds (container, wave, elapsed milliseconds) — plus the in-game wanted level. The probe is read-only: it locates known patterns with `patternFind` and reads memory with `memRead`, never injects code, changes memory or calls game functions. It relies on anchors for game build 1.0.2.1 (the build ViceHook supports) and on ViceHook 0.12 or newer for the memory exports.
+
+What changes when it is on: when the game identity maps to a matching subtitle track, that window is treated as a confirmed match — the line locks directly at the real playback position and the fingerprint work for that window (FFT, landmark hashing, index lookups, multi-view checks and the multi-window wait) is skipped. That is why it recognises without similarity guessing and uses less CPU and less latency. The wanted level lets the police card close promptly when the stars go away. When the identity is not in the library, the anchors are missing, the probe stops or ViceHook is absent, the channel falls back to the normal fingerprint path without a visible change.
+
+How to install and update: open the settings app → **About** → **游戏数据（ViceHook）** → **安装 / 更新 ViceHook** (close the game first). The app downloads the latest `ViceHook-<version>-windows-x64.zip` from the official release page, checks the `.sha256` beside it, unpacks it and runs the official `install.ps1` with `-Menu None -NoPrompt`, so only the core components are installed and no menu is added. It installs next to `HearClear.dll` (and other loaders ViceHook detects) and remembers the version; a newer release is detected on the next click, and an up-to-date one is not downloaded again.
+
+How to check that it works: enable `game_data` in the settings app, start the game and look at `hearclear.log`. A working setup logs `game data: ViceHook <version> detected (game ...); wanted stars script registered, audio probe started` and `game probe: anchors <n>/<total> (radio=true, speech=true)`, then `game probe: radio entry=...` and `game probe: speech container=...` lines when sounds play. If you see `ViceHook.dll not loaded`, `memory exports unavailable` or `no usable anchors`, the probe falls back to fingerprints (and the log says why). You can also turn the switch off again at any time; ViceHook itself can be removed with its own `install.bat -Uninstall`.
+
 ### How it looks
 
 Lyrics can scroll or stay on a single line, with the current line picked out and the neighbours dimmed. Radio history stays on screen while people talk quickly, so you can read back instead of replaying. Street dialogue uses the speaker's name from the subtitle catalogue as its prefix, falling back to a generic label when the catalogue has no name.
@@ -101,6 +113,7 @@ Hotkeys only fire while the game window is in the foreground, and can be changed
 | Channel says "installed · not loaded yet" | Toggle that channel off and on in game, or restart the game. |
 | Channel loaded but no subtitles | Check the channel switch, the "show subtitles by default" option, and that the game runs windowed or borderless. |
 | Resource download fails | Retry the same pack — verified parts are reused. The police pack needs plenty of free disk space. |
+| ViceHook switch is on but nothing changed | Check `hearclear.log` for `game data:` / `game probe:` lines: install or update ViceHook from About (game closed), confirm the game is build 1.0.2.1 and ViceHook 0.12+, and that `game probe: anchors` has no missing radio/speech anchors. Without them HearClear falls back to fingerprints on purpose. |
 
 ### Documentation
 
@@ -138,6 +151,18 @@ HearClear 是个跟着游戏一起起来的 Windows Mod：它在后台听游戏�
 | 单句停留 / 换句最小间隔 | 朗读估计 2.4–7.0 秒；换句最小间隔 0.85–1.45 秒（警频 0.8–1.2 秒） |
 
 设置程序还可以从官方发布页下载并安装第三方脚本钩子 [ViceHook](https://github.com/0x000NULL/vicehook)，安装前校验 SHA-256，之后也能在线更新。装了 ViceHook 并在「频道状态」打开实验开关「读取游戏状态（ViceHook）」后，HearClear 会读取游戏音频的播放身份（电台/音乐槽位与正在播放的语音音效），直接锁定并跳过指纹查询，同时读取游戏里的通缉星级供警情卡使用；身份对不上或没有 ViceHook 时照常回退到音频指纹。
+
+### 游戏数据（可选：ViceHook）
+
+HearClear 原本只靠音频指纹就能工作。装好 [ViceHook](https://github.com/0x000NULL/vicehook) 并在「频道状态 → 其它显示选项」打开实验开关 **读取游戏状态（ViceHook）** 后，它会额外读取游戏当前在放什么。这个开关默认关闭。
+
+它读什么：音频播放身份——电台/音乐槽位（entry hash、stream id、时长和播放位置）与正在播放的语音音效（container、wave、已播毫秒）——以及游戏里的通缉星级。探针是只读的：用 `patternFind` 找已知代码特征、用 `memRead` 读内存，不注入代码、不改内存、也不调用游戏函数；依赖游戏 1.0.2.1（ViceHook 当前支持的版本）的锚点，以及 ViceHook 0.12 以上的内存接口。
+
+打开后有什么不同：游戏身份能对应到字幕库里的录音时，这一窗直接当作已确认命中——按真实播放位置锁定并换句，跳过这一窗的指纹计算（FFT、谱峰/哈希、倒排表查询、多视图复查和多窗口一致等待），所以不会把相近台词认错，CPU 和延迟也更低。通缉星级还会让警情卡在消星后及时收起。身份没收录、锚点缺失、探针停滞或没有 ViceHook 时，频道自动回退到普通指纹流程，界面上看不出中断。
+
+怎么安装和更新：打开设置程序 → **关于** → **游戏数据（ViceHook）** → **安装 / 更新 ViceHook**（先退出游戏）。设置程序从官方发布页下载最新的 `ViceHook-<版本>-windows-x64.zip`，按旁边的 `.sha256` 校验，解压后无窗口运行官方 `install.ps1`（`-Menu None -NoPrompt`），只装核心组件，不装菜单；文件放进 `HearClear.dll` 所在目录（以及 ViceHook 识别到的其它加载器目录），并记下版本。下次点击会检查新版本，已经是最新就不会重复下载。
+
+怎么确认生效：在设置里打开 `game_data` 后启动游戏，看 `hearclear.log`：正常会看到 `game data: ViceHook <版本> detected (game ...); wanted stars script registered, audio probe started` 和 `game probe: anchors <n>/<total> (radio=true, speech=true)`，有声音时还会出现 `game probe: radio entry=...`、`game probe: speech container=...`。如果看到 `ViceHook.dll not loaded`、`memory exports unavailable` 或 `no usable anchors`，说明探针没起来或锚点对不上，已自动退回指纹（日志里会写原因）。开关可以随时关掉；ViceHook 本身可以用它自带的 `install.bat -Uninstall` 卸载。
 
 ### 表现形式
 
@@ -332,6 +357,7 @@ Larp\mods\
 | 频道显示「已加载」但没有字幕 | 检查频道开关和「默认显示字幕」；确认游戏处于窗口化或无边框窗口模式；先用有人说话的电台测试。没收录的声音不会出字幕。 |
 | 有电台对白但没有歌词 | 电台与播客和音乐歌词是两个独立的识别库，在「频道状态」分别看一下是否已加载；只有收录的歌曲才会显示歌词。 |
 | 资源下载失败 | 重新勾选同一个包继续下载，已校验过的部分会复用；同时检查磁盘剩余空间，警频播报识别库需要额外解压空间。 |
+| 打开 ViceHook 开关后没有变化 | 看 `hearclear.log` 里的 `game data:` / `game probe:` 行：先在关于页安装或更新 ViceHook（先退出游戏），确认游戏是 1.0.2.1、ViceHook 0.12 以上，并且 `game probe: anchors` 里电台/语音锚点没有缺失；缺失时 HearClear 会按设计退回指纹识别。 |
 | 字幕语言包有频道没有更新 | 该频道的字幕包暂时没有适配当前识别库的版本，安装器会跳过它并保留已有字幕，其余频道正常更新。先确认对应识别库已安装并更新到最新（勾选字幕语言包时会自动带上），之后点「检查更新」再试即可。 |
 | 音乐歌词显示「不含剧情歌曲」 | 剧情歌曲的识别数据在音乐识别库（`mission-lyrics.json`）里，不在字幕语言包里。若状态区提示有新版音乐识别库，先勾选「音乐歌词」更新识别库，再用字幕语言包补齐歌词文字；若提示现有数据库包不含剧情识别数据，只能等待发布带剧情数据的识别库，单独更新字幕语言包不会生效。 |
 | 「检查新版本」失败 | 确认网络能访问公开更新源（`raw.githubusercontent.com` 或其镜像）；稍后重试，或按上面「手动更新」下载替换。 |
