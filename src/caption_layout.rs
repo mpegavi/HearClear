@@ -658,7 +658,7 @@ mod tests {
         );
         assert_eq!(
             dialogue_prefix(true, false, "杰克", false, LabelLocale::ZhHans, Some(1)),
-            "杰克："
+            "杰克\u{00b9}："
         );
         assert_eq!(
             dialogue_prefix(true, false, "", false, LabelLocale::ZhHans, Some(0)),
