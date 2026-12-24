@@ -3461,6 +3461,7 @@ impl DialogueRows {
                 caption.podcast,
                 &caption.cue.speaker,
                 caption.predicted,
+                style.label_locale,
             ))
         };
         // 上游 `lineRatio = FontMetrics.height / 100`：用当前字体 100px 单行行高量出。

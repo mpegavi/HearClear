@@ -14,6 +14,7 @@ import {
   wireShell,
 } from './render'
 import { state } from './state'
+import { startI18n } from './i18n'
 
 async function main(): Promise<void> {
   const boot = await bootstrap()
@@ -23,6 +24,7 @@ async function main(): Promise<void> {
   state.defaults = boot.defaults
   state.resourceScope = `${String(boot.settings.resource_dir ?? '')}|${String(boot.settings.language ?? '')}`
 
+  startI18n(boot.settings)
   document.getElementById('app')!.innerHTML = renderShell()
   wireShell(handleSave, handleDiscard)
   wireWindowControls()

@@ -1,5 +1,6 @@
 // 设置项元数据：每个字段的路径（hearclear.json 里的位置）、标题、说明与控件形态。
 // 界面只按这份描述生成行；校验与落盘在 Rust 侧（hearclear 库的 Settings）。
+import { SUBTITLE_LANGUAGES, languageNote, uiLanguageFromSettings } from './languages'
 
 export interface FieldOpts {
   value: string
@@ -88,6 +89,30 @@ export const tabs: TabDef[] = [
     ],
     sections: [
       {
+        title: '语言',
+        fields: [
+          {
+            path: 'ui_language',
+            label: '界面语言',
+            desc: '选择设置程序使用的语言；选「跟随系统」时，中文系统显示中文，其它系统显示 English。数据库语言（字幕用）在下方单独选择',
+            control: 'select',
+            options: [
+              { value: 'auto', label: '跟随系统' },
+              { value: 'zh-Hans', label: '简体中文' },
+              { value: 'en', label: 'English' },
+            ],
+          },
+          {
+            path: 'language',
+            label: '数据库语言',
+            desc: '上方「显示方式」决定每行字幕显示译文、原文还是两者；这里选择译文来自哪套上游语言包，更换后需要重启游戏',
+            control: 'select',
+            options: SUBTITLE_LANGUAGES.map((lang) => ({ value: lang.id, label: lang.nativeName })),
+            hint: (s) => languageNote(String(s.language ?? 'zh-Hans'), uiLanguageFromSettings(s)),
+          },
+        ],
+      },
+      {
         title: '字幕显示与语言',
         fields: [
           { path: 'show_subtitles', label: '默认显示字幕', desc: '进入游戏时的初始总开关；游戏里可用快捷键临时隐藏全部字幕', control: 'toggle' },
@@ -97,16 +122,6 @@ export const tabs: TabDef[] = [
             desc: '各频道的「显示语言」没单独指定时都跟随这里：中文优先＝有翻译显示中文、没有则显示原文；仅显示原文＝不显示翻译；中英双语＝原文与译文同时显示',
             control: 'segmented',
             options: displayOptions,
-          },
-          {
-            path: 'language',
-            label: '数据库语言',
-            desc: '字幕库与语言包使用的语言（简体中文 / 繁體中文）；更换后需要重启游戏',
-            control: 'segmented',
-            options: [
-              { value: 'zh-Hans', label: '简体中文' },
-              { value: 'zh-Hant', label: '繁體中文' },
-            ],
           },
         ],
       },

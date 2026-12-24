@@ -13,6 +13,8 @@ import {
   tabs,
 } from './controls'
 import { cancelInstall, channelLive, checkAppUpdate, checkUpdates, installSelected, installViceHook, launchAppUpdate, pickPath, previewFrame, previewLayout, resourceStatus, saveSettings, vicehookStatus, type InstallItem } from './api'
+import { languageLabel } from './languages'
+import { applyUiLanguageFromSettings } from './i18n'
 import { deletePath, getPath, sameJson, setPath } from './paths'
 import { isDirty, isModified, redrawPage, resetPaths, setRedraw, state } from './state'
 
@@ -501,6 +503,7 @@ function applyInputChange(target: HTMLElement): void {
   }
   setPath(state.settings, path, value)
   if (path === 'resource_dir') state.resources = null
+  if (path === 'ui_language') applyUiLanguageFromSettings(state.settings)
   commit()
 }
 
@@ -1924,9 +1927,7 @@ function compareVersions(a: string, b: string): number {
 
 function resourceLanguageLabel(): string {
   const language = String(getPath(state.settings, 'language') ?? 'zh-Hans')
-  if (language === 'zh-Hans') return '简体中文'
-  if (language === 'zh-Hant') return '繁體中文'
-  return language
+  return languageLabel(language)
 }
 
 interface PackRow {

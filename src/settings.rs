@@ -649,11 +649,19 @@ impl SubtitleStyles {
     }
 }
 
+fn default_ui_language() -> String {
+    "auto".to_owned()
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub resource_dir: PathBuf,
+    /// 字幕数据库语言（上游语言包的 locale，如 zh-Hans / zh-Hant / ko / ru）。
     pub language: String,
+    /// 设置程序界面语言：`auto`（跟随系统）、`zh-Hans` 或 `en`。
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
     pub display: Display,
     pub text_size: i32,
     pub bottom_margin: f64,
@@ -692,6 +700,7 @@ impl Default for Settings {
         Self {
             resource_dir: PathBuf::from("GameSub"),
             language: "zh-Hans".into(),
+            ui_language: default_ui_language(),
             display: Display::Translation,
             text_size: 30,
             bottom_margin: 0.15,
@@ -855,8 +864,11 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<()> {
-        if !matches!(self.language.as_str(), "zh-Hans" | "zh-Hant") {
-            return Err("数据库语言请选简体中文或繁体中文。".into());
+        if !crate::library::valid_locale(&self.language) {
+            return Err("数据库语言格式无效。".into());
+        }
+        if !matches!(self.ui_language.as_str(), "auto" | "zh-Hans" | "en") {
+            return Err("界面语言请选跟随系统、简体中文或 English。".into());
         }
         if !FONT_SIZE_RANGE.contains(&self.text_size) {
             return Err(

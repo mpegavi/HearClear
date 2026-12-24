@@ -28,7 +28,8 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 |---|---|---|---|
 | 默认显示字幕 | `show_subtitles` | 开/关 | 启动后默认显示字幕 |
 | 显示方式 | `display` | `translation` / `source` / `bilingual` | 全局默认语言（「字体与同步」可按频道覆盖） |
-| 数据库语言 | `language` | `zh-Hans` / `zh-Hant` | 装哪套字幕库（改动需重启游戏） |
+| 界面语言 | `ui_language` | `auto` / `zh-Hans` / `en` | 设置程序界面语言；`auto` 跟随系统（中文系统中文，其它系统英文），默认 `auto` |
+| 数据库语言 | `language` | 任意合法 locale，常用 `zh-Hans` / `zh-Hant` / `ko` / `ru` | 字幕库与字幕语言包使用的语言（改动需重启游戏）；上游 `v1.3.0` 覆盖：简繁四频道、`ko` 电台/NPC/警频、`ru` 仅电台部分；缺少译文的频道显示原文 |
 | 资源目录 | `resource_dir` | 路径 | 资源与 `hearclear.json` 所在（改动需重启游戏） |
 | 使用导入的界面布局 | `use_custom_layout` | 开/关 | 按 `hud-layout.json` 摆放区域 |
 | 布局文件 | `hud_layout_file` | 路径 | 留空则自动查找 `hud-layout.json` |
