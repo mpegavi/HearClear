@@ -2,12 +2,12 @@
 
 # HearClear
 
-**Making the voices of GTA VI understandable — one language at a time.**
+**Radio, songs, street talk and police radio — captioned live, recognised on your own machine.**
 
-**面向 GTA VI 的实时字幕 Mod：本地识别，一句一句地翻译。**
+**电台、歌声、路人说话、警频通话——本机识别，实时上屏。**
 
-Audio-driven, real-time subtitles for in-game conversations, music and police broadcasts, with a live police status card.
-本机识别游戏对白、音乐与警频广播，实时叠加在画面上，并附带一张实时更新的警情卡。
+Subtitles for everything the game plays, plus a police status card that keeps itself up to date.
+游戏里放什么就显示什么，另外还有一张自己会维护的警情卡。
 
 [English](#english) · [简体中文](#简体中文)
 
