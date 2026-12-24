@@ -7587,21 +7587,33 @@ fn draw_card_dim(
             dim,
         )
     };
-    let (separator_rgb, separator_alpha) = if card.heading.tone == Tone::Search {
-        (display_model::SEPARATOR_SEARCH_RGB, 90)
+    // 标题下的细线：左端用语气色，向右渐隐。
+    let separator_rgb = if card.heading.tone == Tone::Search {
+        display_model::SEPARATOR_SEARCH_RGB
     } else {
-        (display_model::SEPARATOR_RGB, 55)
+        display_model::SEPARATOR_RGB
     };
-    // §8.1：背景 #121214、62% 不透明（158/255），圆角 4px。
-    let background = scale_alpha(
-        style
-            .paint
-            .prefix
-            .police_ink(display_model::BACKGROUND_RGB, 158),
-        dim,
-    );
-    let radius = (style.font_size * 4 / 15).max(2);
-    rounded_fill(surface, [0, 0, width, bottom], background, radius);
+    let separator_alpha = 90;
+    // 直角透明卡：不画底，只在四角画 L 形框标；左上角随语气色。
+    let mark_rgb: [u8; 3] = match card.heading.tone {
+        Tone::Visual | Tone::Responding | Tone::ThreatConfirmed => [74, 138, 255],
+        Tone::Search | Tone::ThreatPossible => [106, 191, 240],
+        Tone::Historical | Tone::Ended => [212, 180, 143],
+        _ => [176, 164, 154],
+    };
+    let mark = scale_alpha([mark_rgb[0], mark_rgb[1], mark_rgb[2], 230], dim);
+    let quiet = scale_alpha([200, 205, 210, 120], dim);
+    let arm = (style.font_size / 2).clamp(8, 16).min((width / 8).max(4));
+    let thick = (style.font_size / 14).clamp(1, 2);
+    let b = bottom.max(thick);
+    surface.fill([0, 0, arm, thick], mark);
+    surface.fill([0, 0, thick, arm], mark);
+    surface.fill([width - arm, 0, width, thick], quiet);
+    surface.fill([width - thick, 0, width, arm], quiet);
+    surface.fill([0, b - thick, arm, b], quiet);
+    surface.fill([0, b - arm, thick, b], quiet);
+    surface.fill([width - arm, b - thick, width, b], quiet);
+    surface.fill([width - thick, b - arm, width, b], quiet);
 
     let title_end = (padding + layout.heading_height).min(bottom);
     let mut title_top = padding;
