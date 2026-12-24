@@ -308,6 +308,10 @@ pub fn start(log: &Path, module: HMODULE) {
 fn attach(log: &Path, module: HMODULE) {
     let hook_name = wide("ViceHook.dll");
     let deadline = Instant::now() + Duration::from_secs(15);
+    crate::game_data_state::set(
+        crate::game_data_state::Probe::Waiting,
+        "waiting for ViceHook.dll to be loaded",
+    );
     let hook = loop {
         let found = unsafe { GetModuleHandleW(hook_name.as_ptr()) };
         if found != 0 {
@@ -319,6 +323,10 @@ fn attach(log: &Path, module: HMODULE) {
         thread::sleep(Duration::from_millis(200));
     };
     let Some(hook) = hook else {
+        crate::game_data_state::set(
+            crate::game_data_state::Probe::NotLoaded,
+            "ViceHook.dll was not loaded within 15 s (the file may sit in the folder while the mod loader never loaded it)",
+        );
         super::record(
             log,
             "game data: ViceHook.dll not loaded; wanted stars stay unavailable",
@@ -326,26 +334,50 @@ fn attach(log: &Path, module: HMODULE) {
         return;
     };
     let Some(register) = (unsafe { export::<ScriptRegister>(hook, "scriptRegister") }) else {
+        crate::game_data_state::set(
+            crate::game_data_state::Probe::Incompatible,
+            "missing export: scriptRegister (version too old or trimmed)",
+        );
         super::record(log, "game data: ViceHook found but scriptRegister is missing");
         return;
     };
     let Some(wait) = (unsafe { export::<ScriptWait>(hook, "scriptWait") }) else {
+        crate::game_data_state::set(
+            crate::game_data_state::Probe::Incompatible,
+            "missing export: scriptWait (version too old or trimmed)",
+        );
         super::record(log, "game data: ViceHook found but scriptWait is missing");
         return;
     };
     let Some(native_init) = (unsafe { export::<NativeInit>(hook, "nativeInit") }) else {
+        crate::game_data_state::set(
+            crate::game_data_state::Probe::Incompatible,
+            "missing export: nativeInit (version too old or trimmed)",
+        );
         super::record(log, "game data: ViceHook found but nativeInit is missing");
         return;
     };
     let Some(native_push) = (unsafe { export::<NativePush64>(hook, "nativePush64") }) else {
+        crate::game_data_state::set(
+            crate::game_data_state::Probe::Incompatible,
+            "missing export: nativePush64 (version too old or trimmed)",
+        );
         super::record(log, "game data: ViceHook found but nativePush64 is missing");
         return;
     };
     let Some(native_call) = (unsafe { export::<NativeCall>(hook, "nativeCall") }) else {
+        crate::game_data_state::set(
+            crate::game_data_state::Probe::Incompatible,
+            "missing export: nativeCall (version too old or trimmed)",
+        );
         super::record(log, "game data: ViceHook found but nativeCall is missing");
         return;
     };
     let Some(native_exists) = (unsafe { export::<NativeExists>(hook, "nativeExists") }) else {
+        crate::game_data_state::set(
+            crate::game_data_state::Probe::Incompatible,
+            "missing export: nativeExists (version too old or trimmed)",
+        );
         super::record(log, "game data: ViceHook found but nativeExists is missing");
         return;
     };
@@ -384,6 +416,18 @@ fn attach(log: &Path, module: HMODULE) {
     } else {
         "memory exports unavailable (ViceHook 0.12+ needed for the audio probe)"
     };
+    let switch = if crate::wanted::game_data_enabled() {
+        "game_data switch on (game data will be used)"
+    } else {
+        "game_data switch off (game data will not be used)"
+    };
+    crate::game_data_state::set(
+        crate::game_data_state::Probe::Attached,
+        format!(
+            "ViceHook {}; game build {build}; {probe}; {switch}",
+            describe_version(hook_version)
+        ),
+    );
     super::record(
         log,
         &format!(

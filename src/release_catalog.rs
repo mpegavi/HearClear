@@ -1443,4 +1443,46 @@ mod tests {
         );
         assert!(version_from_date("2026-12").is_none());
     }
+    #[test]
+    fn a_newer_bundle_with_the_same_police_revision_is_already_current() {
+        // 上游完整包 v2.2.6.1（2026-12-24）里的警频库，和 v2.2.5.9 完整包是同修订。
+        let bundle = Download {
+            version: "2026.12.24".parse().unwrap(),
+            filename: "v2.2.6.1-police.bundle".into(),
+            digest: String::new(),
+            size: Some(1),
+            url: "u".into(),
+            published: Some("2026-12-24".into()),
+            revision: Some("c9c53ff4".into()),
+            source: Source::Bundle {
+                tag: "v2.2.6.1".into(),
+                parts: Vec::new(),
+            },
+        };
+        // 从 v2.2.5.9 完整包装过同一修订：新完整版只换了程序日期，不算更新。
+        assert!(is_current(
+            &bundle,
+            Some("2026.12.16".parse().unwrap()),
+            Some("c9c53ff4")
+        ));
+        // 独立包 2026.12.7 的旧警频库（ee174074）是另一份内容，必须提示更新。
+        assert!(!is_current(
+            &bundle,
+            Some("2026.12.7".parse().unwrap()),
+            Some("ee174074")
+        ));
+        // 同一天发布但修订不同，仍要更新。
+        assert!(!is_current(
+            &bundle,
+            Some("2026.12.24".parse().unwrap()),
+            Some("old")
+        ));
+        // 已经装上比候选完整包更新的警频库，不降级。
+        assert!(is_current(
+            &bundle,
+            Some("2027.1.1".parse().unwrap()),
+            Some("older")
+        ));
+    }
+
 }

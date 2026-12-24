@@ -3279,12 +3279,16 @@ impl Window {
                         },
                     };
                     let viewport = foreground.map(|[_, _, w, h]| [w, h]).or(report.viewport);
+                    // 游戏内探针的结果也写进状态文件：设置程序据此显示
+                    // 「上次在游戏里真的连上了没有」，而不只是看文件在不在。
+                    let game_data = crate::game_data_state::snapshot();
                     let previous = (
                         report.channels,
                         report.details.clone(),
                         report.loaded.clone(),
                         report.hud,
                         report.viewport,
+                        report.game_data.clone(),
                     );
                     let updated = (
                         hud.status,
@@ -3292,6 +3296,7 @@ impl Window {
                         hud.loaded.clone(),
                         Some(display),
                         viewport,
+                        game_data,
                     );
                     if previous != updated {
                         report.channels = updated.0;
@@ -3299,12 +3304,14 @@ impl Window {
                         report.loaded = updated.2;
                         report.hud = updated.3;
                         report.viewport = updated.4;
+                        report.game_data = updated.5;
                         if let Err(error) = report.write(directory) {
                             report.channels = previous.0;
                             report.details = previous.1;
                             report.loaded = previous.2;
                             report.hud = previous.3;
                             report.viewport = previous.4;
+                            report.game_data = previous.5;
                             record(
                                 log,
                                 &format!("HearClear status could not be saved: {error}"),

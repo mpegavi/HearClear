@@ -508,6 +508,9 @@ function applyInputChange(target: HTMLElement): void {
   if (path === 'resource_dir') state.resources = null
   if (path === 'ui_language') applyUiLanguageFromSettings(state.settings)
   commit()
+  // 打开「读取游戏状态」时马上检查 ViceHook：文件在不在、导出齐不齐、
+  // 上一次游戏里的验证有没有通过，不让用户等到进了游戏才发现没生效。
+  if (path === 'game_data' && value === true) void verifyGameDataEnable()
 }
 
 /// 资源目录或数据库语言变了：识别库状态、可更新目录、频道状态都要重新查。
@@ -771,6 +774,7 @@ function renderChannelsPage(): string {
           ${rows.join('')}
         </div>
         <p class="channel-live-note" id="channels-live-note">${esc(note)}</p>
+        ${gameDataRuntimeLine() ? `<p class="channel-live-note" id="channels-game-data-note">${esc(gameDataRuntimeLine())}</p>` : ''}
       </section>`
     : ''
   return table + renderSections(tabs.find((t) => t.id === 'channels')!) || noMatch()
@@ -1928,6 +1932,19 @@ function compareVersions(a: string, b: string): number {
   return 0
 }
 
+/// 和 Rust 端 `database_version::same_content` 同一套判断：版本号更大算新；
+/// 两边都有修订号时以修订号为准（完整版可能只升了程序版本，识别库没变）。
+function samePackContent(
+  installedVersion: string,
+  installedRevision: string | null,
+  offeredVersion: string,
+  offeredRevision: string | null,
+): boolean {
+  if (compareVersions(installedVersion, offeredVersion) > 0) return true
+  if (installedRevision && offeredRevision) return installedRevision === offeredRevision
+  return compareVersions(installedVersion, offeredVersion) >= 0
+}
+
 function resourceLanguageLabel(): string {
   const language = String(getPath(state.settings, 'language') ?? 'zh-Hans')
   return languageLabel(language)
@@ -1956,13 +1973,32 @@ function packRows(): PackRow[] {
     const pkg = packages[row.channel]
     const installedVersion = info?.installed ? info.version ?? null : null
     const availableVersion = pkg?.version ?? null
+    const installedRevision = info?.installed ? info.revision ?? null : null
+    const availableRevision = pkg?.revision ?? null
+    // 完整包里识别库的修订号没变、只是完整版日期变了时，不算有更新；
+    // 否则每次上游发新完整版都会一直挂着「可更新」。
+    const sameContent =
+      pkg?.upToDate ??
+      (installedVersion && availableVersion
+        ? samePackContent(installedVersion, installedRevision, availableVersion, availableRevision)
+        : false)
     let badge: PackRow['badge'] = 'muted'
     let badgeText = '暂无可用包'
     let detail = installedVersion ? `已安装 ${installedVersion}` : '未安装'
     if (installedVersion && availableVersion) {
-      if (compareVersions(installedVersion, availableVersion) >= 0) {
+      if (sameContent) {
         badge = 'ok'
         badgeText = '已是最新'
+        if (
+          installedRevision &&
+          availableRevision &&
+          installedRevision === availableRevision &&
+          compareVersions(installedVersion, availableVersion) < 0
+        ) {
+          detail = `已安装 ${installedVersion} · 修订 ${installedRevision}（与 ${availableVersion} 内容一致）`
+        } else {
+          detail = `已安装 ${installedVersion}`
+        }
       } else {
         badge = 'avail'
         badgeText = '可更新'
@@ -2493,6 +2529,8 @@ function renderAboutPage(): string {
             : '未安装 · 可选组件'
         }。安装后可以在「频道状态」打开「读取游戏状态（ViceHook，实验）」；没有安装时 HearClear 照常用音频指纹识别。</p>
         <p class="about-update-lead">只从官方仓库 <b>0x000NULL/vicehook</b> 下载，按发布页的 SHA-256 校验后调用官方安装器，只装核心组件（不含菜单）；需要先关闭游戏。安装与更新都会自动识别本机加载器（LARP / VODKA / VIctory 等）。</p>
+        <p class="about-update-lead">${esc(vicehookExportLine())}</p>
+        <p class="about-update-lead">${esc(gameDataRuntimeLine())}</p>
         <p class="about-update-status" id="about-vicehook-status">${esc(state.vicehookText || (state.vicehook ? (state.vicehook.installed ? '已安装' : '尚未安装') : '尚未检测'))}</p>
         ${
           state.vicehookBusy && state.vicehookTotal > 0
@@ -2725,6 +2763,72 @@ export function setSaving(saving: boolean): void {
   state.saving = saving
   const tab = tabs.find((t) => t.id === state.page) ?? tabs[0]
   updateChrome(tab)
+}
+
+/// 文件本身的接口检查：不启动游戏，直接看 DLL 导出表是否齐全。
+function vicehookExportLine(): string {
+  const status = state.vicehook
+  if (!status) return ''
+  if (!status.installed) return ''
+  if (status.exports_ok) {
+    return `导出检查：齐全（${status.export_count ?? 0} 个导出）`
+  }
+  const missing = (status.missing ?? []).join('、')
+  return `导出检查：不通过${missing ? ` —— 缺少 ${missing}` : ''}（需要 ViceHook 0.12 或更高，请更新）`
+}
+
+/// 在「频道状态」页打开「读取游戏状态」时立刻检查一次：文件在不在、导出齐不齐、
+/// 上一次游戏里有没有验证通过；不等到进游戏才知道。
+async function verifyGameDataEnable(): Promise<void> {
+  try {
+    const status = await vicehookStatus()
+    state.vicehook = status
+    if (!status.installed) {
+      setNotice('已打开，但没有找到 ViceHook.dll —— 装好并让 Mod 加载器加载它之后，游戏数据才会生效；可在「关于」页安装。', true)
+      return
+    }
+    if (!status.exports_ok) {
+      const missing = (status.missing ?? []).join('、')
+      setNotice(`已打开，但 ViceHook 不兼容：缺少 ${missing} —— 版本太旧或被裁剪，请到「关于」页更新。`, true)
+      return
+    }
+    const runtime = status.runtime
+    if (runtime && (runtime.state === 'not_loaded' || runtime.state === 'incompatible')) {
+      setNotice(`已打开，但上一次游戏里的验证没有通过：${gameDataRuntimeLine()}`, true)
+      return
+    }
+    if (runtime?.state === 'attached') {
+      setNotice(`已打开。${gameDataRuntimeLine()}`)
+      return
+    }
+    setNotice('已打开。ViceHook 文件与导出检查通过；启动一次游戏后，这里会显示游戏内的验证结果。')
+  } catch (error) {
+    setNotice(errorText(error), true)
+  }
+}
+
+/// 游戏内探针（ViceHook）的实际验证结果：文件在不在，和游戏里有没有真的
+/// 加载上，是两件事。状态由游戏里的 DLL 写进 `hearclear-status.json`。
+function gameDataRuntimeLine(): string {
+  const runtime = state.vicehook?.runtime ?? state.channelLive?.game_data
+  if (!runtime) {
+    return state.vicehook?.installed
+      ? '游戏内验证：还没有记录 —— 启动一次游戏就能确认 ViceHook 是否真的被加载。'
+      : ''
+  }
+  const phrases: Record<string, string> = {
+    disabled: '未启用（设置里没打开「读取游戏状态」）',
+    waiting: '正在等待 ViceHook.dll 被加载',
+    not_loaded: '未加载 —— 游戏进程里没有 ViceHook.dll，检查 Mod 加载器是否加载了 mods 目录',
+    incompatible: '不兼容 —— ViceHook 缺少需要的导出函数，版本太老',
+    attached: '已连接 —— 游戏数据探针可用',
+  }
+  const phrase = phrases[runtime.state] ?? runtime.label
+  const when = runtime.at ? new Date(runtime.at * 1000).toLocaleString() : ''
+  const parts = [`游戏内验证：${phrase}`]
+  if (runtime.detail) parts.push(runtime.detail)
+  if (when) parts.push(when)
+  return parts.join(' · ')
 }
 
 export { redrawPage }

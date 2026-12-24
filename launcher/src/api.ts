@@ -55,6 +55,8 @@ export interface ChannelLive {
   running: boolean
   note: string
   channels: Record<string, ChannelLiveEntry>
+  /** 游戏内探针（ViceHook）的实际验证结果。 */
+  game_data?: GameDataRuntime | null
 }
 
 export const channelLive = (settings: Record<string, unknown>) =>
@@ -122,6 +124,8 @@ export interface UpdatePackage {
   published: string | null
   revision: string | null
   source: { kind: string; tag?: string }
+  /** 后端按「版本号 + 修订号」判断的内容是否已经一致（和安装用的是同一套逻辑）。 */
+  upToDate?: boolean
 }
 
 export interface UpdateUpgrade {
@@ -221,11 +225,27 @@ export const previewFrame = (
   dragging: boolean,
 ) => invoke<ArrayBuffer>('preview_frame', { settings, width, height, selected, dragging })
 
+/// 游戏里上一次跑出来的探针结果（`hearclear-status.json` 里的 `game_data`）。
+export interface GameDataRuntime {
+  state: 'disabled' | 'waiting' | 'not_loaded' | 'incompatible' | 'attached'
+  label: string
+  detail: string
+  at: number
+}
+
 export interface ViceHookStatus {
   installed: boolean
   version: string | null
   directory: string
   dll: string
+  /** 文件里的导出函数是否齐全（不启动游戏就能查）。 */
+  exports_ok?: boolean
+  /** 缺少的导出函数名。 */
+  missing?: string[]
+  /** 文件里一共找到多少个导出函数。 */
+  export_count?: number
+  /** 游戏内的实际验证结果；没跑过游戏就是 null。 */
+  runtime?: GameDataRuntime | null
 }
 
 /// 可选组件 ViceHook 的本地安装状态。

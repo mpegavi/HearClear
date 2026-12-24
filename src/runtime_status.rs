@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     },
 };
 
-const STATUS_FILE: &str = "hearclear-status.json";
+use crate::game_data_state::STATUS_FILE;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ChannelStatus {
@@ -181,6 +181,9 @@ pub struct Report {
     pub loaded: [String; 4],
     #[serde(default)]
     pub hud: Option<HudStatus>,
+    /// 游戏内探针（ViceHook）的实际验证结果：模块有没有加载、导出齐不齐。
+    #[serde(default)]
+    pub game_data: Option<crate::game_data_state::GameDataState>,
     #[serde(default)]
     pub viewport: Option<[i32; 2]>,
 }
@@ -196,6 +199,7 @@ impl Report {
             details: Default::default(),
             loaded: Default::default(),
             hud: None,
+            game_data: None,
             viewport: None,
         })
     }
@@ -231,6 +235,7 @@ impl Report {
         (process_start(read.pid) == Some(read.process_start)).then_some(read)
     }
 }
+
 
 fn process_start(pid: u32) -> Option<u64> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };

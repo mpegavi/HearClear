@@ -33,6 +33,118 @@ pub struct Status {
     pub version: Option<String>,
     pub directory: String,
     pub dll: String,
+    /// 文件里的导出函数是否齐全（不启动游戏就能查）。
+    pub exports_ok: bool,
+    /// 缺少的导出函数名。
+    pub missing: Vec<String>,
+    /// 文件里一共找到多少个导出函数。
+    pub export_count: usize,
+}
+
+/// 打开「读取游戏状态」时游戏里会用到的导出函数。
+///
+/// 脚本回调（通缉星级）只需要前两个；音频探针还要内存读写那几个，
+/// 那是 ViceHook 0.12 才有的。
+pub const REQUIRED_EXPORTS: [&str; 9] = [
+    "scriptRegister",
+    "scriptWait",
+    "nativeInit",
+    "nativePush64",
+    "nativeCall",
+    "nativeExists",
+    "memRead",
+    "patternFind",
+    "getGameImage",
+];
+
+/// 读 PE 的导出表，列出 DLL 导出的函数名。
+///
+/// 只用来看 ViceHook.dll 提供了哪些接口：文件在目录里不代表它就是我们需要的
+/// 那一版，导出表能立刻分辨出「太旧 / 被裁剪」。
+fn exported_functions(bytes: &[u8]) -> Option<Vec<String>> {
+    let u16_at = |offset: usize| -> Option<u16> {
+        bytes
+            .get(offset..offset + 2)
+            .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        bytes
+            .get(offset..offset + 4)
+            .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    };
+    if bytes.get(0..2) != Some(b"MZ") {
+        return None;
+    }
+    let header = u32_at(0x3c)? as usize;
+    if bytes.get(header..header + 4) != Some(b"PE\0\0") {
+        return None;
+    }
+    let sections = u16_at(header + 6)? as usize;
+    let optional_size = u16_at(header + 20)? as usize;
+    let optional = header + 24;
+    let magic = u16_at(optional)?;
+    let directories = optional + match magic {
+        0x10b => 96,
+        0x20b => 112,
+        _ => return None,
+    };
+    let export_rva = u32_at(directories)?;
+    if export_rva == 0 {
+        return Some(Vec::new());
+    }
+    let table = optional + optional_size;
+    // RVA → 文件偏移：先在节表里找它落在哪一节。
+    let to_offset = |rva: u32| -> Option<usize> {
+        for index in 0..sections {
+            let section = table + index * 40;
+            let virtual_address = u32_at(section + 12)?;
+            let virtual_size = u32_at(section + 8)?;
+            let raw_size = u32_at(section + 16)?;
+            let raw_pointer = u32_at(section + 20)?;
+            let span = virtual_size.max(raw_size);
+            if rva >= virtual_address && rva < virtual_address.saturating_add(span) {
+                return Some((raw_pointer + (rva - virtual_address)) as usize);
+            }
+        }
+        None
+    };
+    let directory = to_offset(export_rva)?;
+    let names_rva = u32_at(directory + 32)?;
+    let count = u32_at(directory + 24)? as usize;
+    let names = to_offset(names_rva)?;
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let entry = names + index * 4;
+        let name_rva = u32_at(entry)?;
+        let start = to_offset(name_rva)?;
+        let end = bytes[start..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .map(|length| start + length)
+            .unwrap_or(bytes.len());
+        out.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+    }
+    Some(out)
+}
+
+/// 文件里的导出是否够用；读不出导出表时按「不完整」处理。
+fn export_check(path: &Path) -> (bool, Vec<String>, usize) {
+    let Ok(bytes) = fs::read(path) else {
+        return (false, REQUIRED_EXPORTS.iter().map(|name| (*name).to_owned()).collect(), 0);
+    };
+    let Some(exports) = exported_functions(&bytes) else {
+        return (
+            false,
+            REQUIRED_EXPORTS.iter().map(|name| (*name).to_owned()).collect(),
+            0,
+        );
+    };
+    let missing: Vec<String> = REQUIRED_EXPORTS
+        .iter()
+        .filter(|name| !exports.iter().any(|found| found == *name))
+        .map(|name| (*name).to_owned())
+        .collect();
+    (missing.is_empty(), missing, exports.len())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +182,11 @@ pub fn installed_version(directory: &Path) -> Option<String> {
 pub fn status(directory: &Path) -> Status {
     let dll = directory.join(DLL_NAME);
     let installed = dll.is_file();
+    let (exports_ok, missing, export_count) = if installed {
+        export_check(&dll)
+    } else {
+        (false, Vec::new(), 0)
+    };
     Status {
         installed,
         version: if installed {
@@ -79,6 +196,9 @@ pub fn status(directory: &Path) -> Status {
         },
         directory: directory.to_string_lossy().into_owned(),
         dll: dll.to_string_lossy().into_owned(),
+        exports_ok,
+        missing,
+        export_count,
     }
 }
 
@@ -483,4 +603,71 @@ mod tests {
         assert!(RELEASES_ATOM.starts_with("https://github.com/0x000NULL/vicehook/"));
         assert!(DOWNLOAD_BASE.starts_with("https://github.com/0x000NULL/vicehook/releases/download"));
     }
+    /// 构造一个最小的 PE32+ 映像：DOS 头 + PE 头 + 一节 + 导出表。
+    fn fake_pe(exports: &[&str]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x1000];
+        let put16 = |bytes: &mut Vec<u8>, at: usize, value: u16| {
+            bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |bytes: &mut Vec<u8>, at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        bytes[0..2].copy_from_slice(b"MZ");
+        let header = 0x80usize;
+        put32(&mut bytes, 0x3c, header as u32);
+        bytes[header..header + 4].copy_from_slice(b"PE\0\0");
+        put16(&mut bytes, header + 6, 1);
+        put16(&mut bytes, header + 20, 0xf0);
+        let optional = header + 24;
+        put16(&mut bytes, optional, 0x20b);
+        let directories = optional + 112;
+        put32(&mut bytes, directories, 0x1000);
+        put32(&mut bytes, directories + 4, 0x100);
+        let table = optional + 0xf0;
+        bytes[table..table + 5].copy_from_slice(b".text");
+        put32(&mut bytes, table + 8, 0x1000);
+        put32(&mut bytes, table + 12, 0x1000);
+        put32(&mut bytes, table + 16, 0x1000);
+        put32(&mut bytes, table + 20, 0x400);
+        let directory = 0x400usize;
+        put32(&mut bytes, directory + 24, exports.len() as u32);
+        put32(&mut bytes, directory + 32, 0x1100);
+        let names = 0x1100usize - 0x1000 + 0x400;
+        let strings = 0x1200usize - 0x1000 + 0x400;
+        let mut cursor = strings;
+        for (index, name) in exports.iter().enumerate() {
+            put32(&mut bytes, names + index * 4, (cursor - 0x400 + 0x1000) as u32);
+            bytes[cursor..cursor + name.len()].copy_from_slice(name.as_bytes());
+            cursor += name.len() + 1;
+        }
+        bytes
+    }
+
+    #[test]
+    fn export_table_lists_the_functions_vicehook_ships() {
+        let bytes = fake_pe(&["scriptRegister", "memRead", "getHookVersion"]);
+        let found = exported_functions(&bytes).expect("解析导出表");
+        assert_eq!(found, ["scriptRegister", "memRead", "getHookVersion"]);
+    }
+
+    #[test]
+    fn export_check_reports_missing_functions() {
+        let dir = std::env::temp_dir().join(format!("hc-vicehook-exports-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ViceHook.dll");
+        fs::write(&path, fake_pe(&["scriptRegister", "memRead"])).unwrap();
+        let (ok, missing, count) = export_check(&path);
+        assert!(!ok);
+        assert_eq!(count, 2);
+        assert!(missing.iter().any(|name| name == "patternFind"));
+        assert!(!missing.iter().any(|name| name == "memRead"));
+        fs::write(&path, b"not a pe").unwrap();
+        let (ok, missing, count) = export_check(&path);
+        assert!(!ok);
+        assert_eq!(count, 0);
+        assert_eq!(missing.len(), REQUIRED_EXPORTS.len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

@@ -51,6 +51,7 @@ mod wanted;
 
 pub mod database_version;
 pub mod full_package;
+pub mod game_data_state;
 pub mod game_identity;
 pub mod hotkey;
 pub mod hud_layout;

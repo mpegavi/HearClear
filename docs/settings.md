@@ -342,7 +342,16 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 
 ### 怎么确认生效
 
-看 Mod 目录的 `hearclear.log`：
+**打开开关的当下**就会先查一遍：设置程序读取 mods 目录里 `ViceHook.dll` 的 PE 导出表（不启动游戏），确认需要的 9 个导出（`scriptRegister`、`scriptWait`、`nativeInit`、`nativePush64`、`nativeCall`、`nativeExists`、`memRead`、`patternFind`、`getGameImage`）是否齐全，再结合上一次游戏里留下的验证结果，把结论显示在页脚提示条里（文件没装、导出不全、上次游戏没加载、或检查通过待进游戏验证）。「关于」页的 ViceHook 卡片也会单独显示一行 **导出检查**。
+
+设置程序「关于」页的「游戏数据（ViceHook）」卡片里还有一行 **游戏内验证**：这是游戏里的 DLL 上报的真实结果（写在 `hearclear-status.json` 的 `game_data` 字段里），和「文件在不在目录里」是两件事：
+
+- `已连接 —— 游戏数据探针可用`：模块已被加载、导出齐全、版本对得上，后面会跟着 `ViceHook 0.31.0; game build …` 这样的技术细节。
+- `未加载 —— 游戏进程里没有 ViceHook.dll`：文件装了，但 Mod 加载器没有加载它；换用会加载 `mods` 目录的加载器，或确认 ViceHook 与 `HearClear.dll` 在同一个目录。
+- `不兼容 —— ViceHook 缺少需要的导出函数`：版本太旧（需要 0.12+），更新一次即可。
+- `正在等待 ViceHook.dll 被加载` / `还没有记录`：这一局还没出结果，或还没启动过游戏；关掉游戏以后这里仍会保留上一次的结果和时间。
+
+也可以看 Mod 目录的 `hearclear.log`：
 
 - 正常：`game data: ViceHook 0.31.0 detected (game Xbox Series 1.0.2.1); wanted stars script registered, audio probe started`，以及 `game probe: anchors 6/6 (radio=true, speech=true)`。
 - 有声音时（每 2 秒最多一条）：`game probe: radio entry=0x… stream=0x… pos=…s/…s` 或 `game probe: speech container=0x… wave=0x… elapsed=…s (N active)`。

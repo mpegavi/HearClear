@@ -168,7 +168,16 @@ fn the_live_catalog_offers_the_updated_police_pack_from_the_full_package() {
     assert!(!catalog.offline, "status: {:?}", catalog.status);
     let bundle = catalog.bundle.as_ref().expect("完整包");
     assert_eq!(bundle.tag, tag);
-    assert_eq!(bundle.published.as_deref(), Some("2026-12-16"));
+    // 上游会继续发新的完整版（v2.2.5.9 之后是 v2.2.6.1），只要求不早于
+    // 最早带独立警频库的那个版本，具体哪天由上游决定。
+    assert!(
+        bundle
+            .published
+            .as_deref()
+            .is_some_and(|date| date >= "2026-12-16"),
+        "完整包发布日 {:?}",
+        bundle.published
+    );
     for pack in [Pack::Radio, Pack::Music, Pack::Npc] {
         let download = catalog.get(pack).expect("独立数据库包");
         assert_eq!(download.version.to_string(), "2026.12.7");
@@ -176,7 +185,14 @@ fn the_live_catalog_offers_the_updated_police_pack_from_the_full_package() {
     }
     let police = catalog.get(Pack::Police).expect("警频包");
     assert!(matches!(police.source, Source::Bundle { .. }));
-    assert_eq!(police.published.as_deref(), Some("2026-12-16"));
+    assert!(
+        police
+            .published
+            .as_deref()
+            .is_some_and(|date| date >= "2026-12-16"),
+        "警频完整包发布日 {:?}",
+        police.published
+    );
     assert_eq!(
         police.revision.as_deref(),
         Some("c9c53ff4116304484ac0b9423e689e4d6f33e620f801a46ae5db6e66f5bf2d25")

@@ -270,6 +270,12 @@ fn check_updates_impl(settings: Value) -> Result<Value, String> {
     let mut fetcher = net::Curl;
 
     let catalog = Catalog::check(&mut fetcher, Some(&directory));
+    let details: [Option<hearclear::database_version::InstalledDetails>; 4] =
+        std::array::from_fn(|index| {
+            installed_details(&root, Channel::ALL[index])
+                .ok()
+                .flatten()
+        });
     let mut packages = Map::new();
     for pack in Pack::ALL {
         let key = channel_key(pack.channel());
@@ -278,6 +284,15 @@ fn check_updates_impl(settings: Value) -> Result<Value, String> {
                 Source::Independent => json!({ "kind": "independent" }),
                 Source::Bundle { tag, .. } => json!({ "kind": "bundle", "tag": tag }),
             };
+            // 和安装时用同一个判断（版本号 + 修订号）：完整包只升了程序版本、
+            // 识别库内容没变时，界面不该一直挂着「可更新」。
+            let current = details[pack.channel() as usize].as_ref().is_some_and(|found| {
+                hearclear::release_catalog::is_current(
+                    item,
+                    Some(found.version),
+                    found.revision.as_deref(),
+                )
+            });
             packages.insert(
                 key.to_owned(),
                 json!({
@@ -287,6 +302,7 @@ fn check_updates_impl(settings: Value) -> Result<Value, String> {
                     "published": item.published,
                     "revision": item.revision,
                     "source": source,
+                    "upToDate": current,
                 }),
             );
         }
@@ -295,10 +311,10 @@ fn check_updates_impl(settings: Value) -> Result<Value, String> {
     let mut installed = Map::new();
     for channel in Channel::ALL {
         let entry = match installed_details(&root, channel) {
-            Ok(Some(details)) => json!({
+            Ok(Some(found)) => json!({
                 "installed": true,
-                "version": details.version.to_string(),
-                "revision": details.revision,
+                "version": found.version.to_string(),
+                "revision": found.revision,
             }),
             Ok(None) => json!({ "installed": false }),
             Err(error) => json!({ "installed": false, "error": error.to_string() }),
@@ -560,7 +576,12 @@ fn channel_live_json(directory: &Path, settings: &Settings) -> Value {
         }
         (false, default_note.to_owned())
     };
-    json!({ "running": running, "note": note, "channels": channels })
+    json!({
+        "running": running,
+        "note": note,
+        "channels": channels,
+        "game_data": runtime_game_data(directory),
+    })
 }
 
 #[tauri::command]
@@ -825,8 +846,31 @@ fn current_exe_dir() -> Result<PathBuf, String> {
 /// 可选组件 ViceHook 的本地状态（是否已安装、版本、位置）。
 #[tauri::command]
 fn vicehook_status() -> Result<Value, String> {
-    let status = vicehook::status(&data_dir());
-    serde_json::to_value(status).map_err(|error| error.to_string())
+    let directory = data_dir();
+    let status = vicehook::status(&directory);
+    let mut value = serde_json::to_value(status).map_err(|error| error.to_string())?;
+    value["runtime"] = runtime_game_data(&directory);
+    Ok(value)
+}
+
+/// 游戏里上一次跑出来的探针结果：模块有没有被加载、导出齐不齐。
+///
+/// 设置程序只看得到文件在不在目录里；真正决定游戏数据能不能用的是游戏进程
+/// 里有没有加载它。这份结果由游戏里的 DLL 写进 `hearclear-status.json`。
+fn runtime_game_data(directory: &Path) -> Value {
+    use hearclear::game_data_state;
+    // 游戏在跑的时候它写这一局的结果，关掉游戏以后文件里留的还是上一次，
+    // 两种情况都能在界面上看到「上次有没有真的加载上」。
+    let path = directory.join(game_data_state::STATUS_FILE);
+    match game_data_state::last_game_data(&path) {
+        Some(state) => json!({
+            "state": state.state,
+            "label": state.state.label(),
+            "detail": state.detail,
+            "at": state.at,
+        }),
+        None => Value::Null,
+    }
 }
 
 /// 下载、校验并安装/更新 ViceHook；状态与下载进度通过事件回传。
