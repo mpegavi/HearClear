@@ -6,8 +6,8 @@
 
 **电台、歌声、路人说话、警频通话——本机识别，实时上屏。**
 
-Subtitles for everything the game plays, plus a police status card that keeps itself up to date.
-游戏里放什么就显示什么，另外还有一张自己会维护的警情卡。
+GTA6 / GTA VI real-time subtitle mod with Chinese, Traditional Chinese, Korean and Russian support. Subtitles for everything the game plays, plus a police status card that keeps itself up to date.
+GTA6（GTA VI）实时字幕 Mod：支持简体中文、繁體中文、한국어、Русский 字幕；游戏里放什么就显示什么，另外还有一张自己会维护的警情卡。
 
 [English](#english) · [简体中文](#简体中文)
 
@@ -29,7 +29,7 @@ Subtitles appear live in the game, styled and placed by you, with one-click onli
 
 ## English
 
-HearClear is a Windows x64 mod for **GTA VI**. It starts with the game, listens to the audio the game plays and puts subtitles on the screen for the radio, the songs in your car, people talking nearby and the police radio. Recognition stays on your machine, so nothing is uploaded, and it keeps working once the packs are installed and the network is gone.
+HearClear is a Windows x64 subtitle mod for **GTA6 / GTA VI**. It starts with the game, listens to the audio the game plays and puts subtitles on the screen for the radio, the songs in your car, people talking nearby and the police radio. Subtitle text is available in Simplified Chinese, Traditional Chinese, Korean and Russian where upstream language packs cover the channel, with English and Chinese settings UI. Recognition stays on your machine, so nothing is uploaded, and it keeps working once the packs are installed and the network is gone.
 
 Radio and podcasts, music lyrics, street dialogue and police radio are four separate channels: each one has its own switch, its own styling and its own downloads. Next to the police radio there is a status card that keeps itself up to date.
 
@@ -148,7 +148,7 @@ Hotkeys only fire while the game window is in the foreground, and can be changed
 
 ### 它是什么
 
-HearClear 是个跟着游戏一起起来的 Windows Mod：它在后台听游戏自己放的声音，把电台和播客、车里的歌、路人的对话、警频里的通话变成画面上的字幕。识别跑在这台机器上，音频不会上传；识别库装好以后，拔网线照样能用。
+HearClear 是个跟着游戏一起起来的 GTA6（GTA VI）中文字幕 Mod：它在后台听游戏自己放的声音，把电台和播客、车里的歌、路人的对话、警频里的通话变成画面上的字幕。字幕语言可选简体中文、繁體中文、한국어、Русский（按上游语言包覆盖的频道），设置界面支持简体中文和 English。识别跑在这台机器上，音频不会上传；识别库装好以后，拔网线照样能用。
 
 ### 两种识别方式
 
