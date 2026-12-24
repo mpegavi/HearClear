@@ -4541,11 +4541,18 @@ impl BroadcastRow {
     ) -> Self {
         let (primary, original) = caption_text(caption, display);
         let (speaker, accent) = police_label_in(&caption.cue.speaker, style.label_locale);
-        // 说话人标签不带冒号：角色色本身已经把它和正文分开。
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
         } else {
-            encode(&speaker.to_owned())
+            let separator = if matches!(
+                style.label_locale,
+                caption_layout::LabelLocale::ZhHans | caption_layout::LabelLocale::ZhHant
+            ) {
+                "："
+            } else {
+                ": "
+            };
+            encode(&format!("{speaker}{separator}"))
         };
         let sizes = [style.font_size, style.prefix_size, style.secondary_size];
         Self::parts(surface, [primary, original, label], accent, sizes, true)
@@ -4742,7 +4749,7 @@ impl BroadcastRow {
             top,
             bottom,
             style,
-            if latest { 255 } else { 160 },
+            if latest { 255 } else { 205 },
             RadioFrame::full(),
         );
     }
@@ -4838,7 +4845,7 @@ impl BroadcastRow {
                     original_size,
                     false,
                     LEFT | WRAP,
-                    body.bgra(ORIGINAL, body_opacity.min(150)),
+                    body.bgra(ORIGINAL, body_opacity.min(215)),
                 );
             });
         });
@@ -7594,7 +7601,12 @@ fn draw_card_dim(
         display_model::SEPARATOR_RGB
     };
     let separator_alpha = 90;
-    // 直角透明卡：不画底，只在四角画 L 形框标；左上角随语气色。
+    // 直角细框淡黑底 + 四角框标（左上角随语气色）。
+    let background = scale_alpha(
+        style.paint.prefix.police_ink(display_model::BACKGROUND_RGB, 150),
+        dim,
+    );
+    surface.fill([0, 0, width, bottom], background);
     let mark_rgb: [u8; 3] = match card.heading.tone {
         Tone::Visual | Tone::Responding | Tone::ThreatConfirmed => [74, 138, 255],
         Tone::Search | Tone::ThreatPossible => [106, 191, 240],
@@ -7617,6 +7629,20 @@ fn draw_card_dim(
 
     let title_end = (padding + layout.heading_height).min(bottom);
     let mut title_top = padding;
+    // 标题跟随语气色（追捕暖橙 / 警戒琥珀 / 历史灰蓝 / 结束灰）。
+    let heading_rgb = |tone: Tone| match tone {
+        Tone::Visual | Tone::Responding => [255, 155, 100],
+        Tone::Search | Tone::ThreatPossible => [240, 191, 106],
+        Tone::Historical | Tone::Ended => [190, 204, 220],
+        Tone::ThreatConfirmed => [255, 139, 133],
+        other => display_model::tone_rgb(other),
+    };
+    let heading_ink = |tone: Tone| {
+        scale_alpha(
+            style.paint.body.police_ink(heading_rgb(tone), 255),
+            dim,
+        )
+    };
     for part in &layout.heading {
         let end = (title_top + part.height).min(title_end);
         part.draw(
@@ -7624,7 +7650,7 @@ fn draw_card_dim(
             [padding, title_top, right, end],
             [layout.title_size, style.secondary_size],
             true,
-            &ink,
+            &heading_ink,
             layout.gap,
             motion,
         );

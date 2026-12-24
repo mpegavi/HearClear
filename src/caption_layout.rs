@@ -239,7 +239,7 @@ pub fn dialogue_prefix(
             .to_string()
     };
     // 路人（没有说话人名字）右上角加说话人编号：上标数字宽度一致，正文整列对齐。
-    if npc && speaker.is_empty() {
+    if npc {
         if let Some(digit) = number.and_then(superscript_digit) {
             body.push(digit);
         }
