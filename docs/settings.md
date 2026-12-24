@@ -301,3 +301,16 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 六个页面的分组框顶线分别是 51 / 54 / 56 / 58 | 统一 54（内容也就统一到 54） |
 | 「频道状态」第一列复选框宽 124 压住第二列快捷键框 9 px | 列宽改 110，四列重排到 34 / 149 / 288 / 396 |
 | 资源下载的「警频播报增量补丁」行紧贴「资源安装目录」（差 4 px） | 整页改为三层布局（识别库 → 增量补丁 → 字幕语言包），见 §八 与上方版面表 |
+
+## 十二、固定阈值（不提供设置项）
+
+下面这些数固定写在代码里，设置程序和 `hearclear.json` 都没有对应项；「通用」页只有 `media_stereo_filter` 一个开关控制是否启用立体声隐藏。默认值按游戏正常音量取，需要调整时改对应常量并重新编译。
+
+| 作用 | 默认值 | 代码位置 |
+|---|---|---|
+| 左右声道失衡时隐藏电台、播客与歌词 | 左右差超过 8 dB；3 秒窗口内多次平衡测量跨满 1.5 秒才恢复 | `src/media_balance.rs`（`LIMIT_DB`、`RECOVERY_SECONDS`、`RECOVERY_WINDOW_SECONDS`） |
+| 多路视图冲突时取更响的一路 | 票数不少于对方且电平高 ≥ 6 dB | `src/radio.rs`（`VIEW_LEVEL_GAP_DB`） |
+| 电台/音乐新锁一条录音的最低电平 | −52 dBFS（已在跟的录音不受限，照常续跟） | `src/radio.rs`（`MEDIA_LOCK_FLOOR_DB`） |
+| NPC 音量门 | 起始 −42 dBFS；续跟 −48 dBFS | `src/radio.rs`（`npc_audible`） |
+| 静音门 | −65 dBFS | `src/radio.rs`（`EngineConfig::silence_db` 默认值） |
+| 对话句停留时长 / 换句最小间隔 | 朗读估计 2.4–7.0 秒；换句最小 0.85–1.45 秒，警频 0.8–1.2 秒 | `src/caption_timing.rs`（`reading_time`、`StableCaption::hold`、`minimum`） |

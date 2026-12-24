@@ -45,6 +45,17 @@ The four channels search their own libraries, so they do not step on each other;
 
 Timing follows the audio too. A dialogue line stays up for whichever is longer: the time it takes to read, or the line's own spoken length from the subtitle catalogue, so a slow speaker does not lose a line halfway through. Fast lines do not pile up — the newest takes the screen and the one before it moves into the reading history. When real audio confirms a predicted NPC line, the text on screen is swapped in place at once, without waiting for the next switch and without a second copy in the history; predicted lines are never treated as something that was said.
 
+These limits are fixed in the code and are not settings; only the stereo filter has a switch (General → "hide when left and right differ"). They are tuned for normal in-game volume:
+
+| Limit | Default |
+| --- | --- |
+| Stereo imbalance hides radio and lyrics | more than 8 dB; comes back after balanced measurements spanning 1.5 s within a 3 s window |
+| Two views claim different recordings | the one at least 6 dB louder wins, provided it has no fewer votes |
+| Radio and music: lowest level to lock a new recording | −52 dBFS (a recording already being followed keeps coasting) |
+| NPC voice gate | −42 dBFS to start, −48 dBFS while continuing |
+| Silence gate | −65 dBFS |
+| Line hold and minimum gap between switches | reading time 2.4–7.0 s; minimum switch gap 0.85–1.45 s (police 0.8–1.2 s) |
+
 ### How it looks
 
 Lyrics can scroll or stay on a single line, with the current line picked out and the neighbours dimmed. Radio history stays on screen while people talk quickly, so you can read back instead of replaying. Street dialogue uses the speaker's name from the subtitle catalogue as its prefix, falling back to a generic label when the catalogue has no name.
@@ -112,6 +123,17 @@ HearClear 是个跟着游戏一起起来的 Windows Mod：它在后台听游戏�
 四个频道各查各的库，互不串台；警频另外做四相位和序列确认，避免把一句通报拆成几句。NPC 对白默认「补全」：音频依据不够时按对话目录推测下一句，这类句子会被标成预测，不混进已确认的对白；想要严格就切「精确」，只显示有音频依据的句子。左右声道差超过 8 dB（多半是游戏在切音源）时，电台和歌词字幕先隐藏，免得被误触发；要等至少 1.5 秒里多次测量都恢复平衡才重新露出，单个窗口的偶然偏移不会让字幕闪一下。几路视图各认出不同录音、票数又咬得很紧时，电平高出 6 dB 以上的那一路才算数；电台和音乐还要音量高过一条很低的下限才允许新锁一条录音，背景里几乎听不见的漏音不能自己起一行字幕。
 
 时间同样按音频来定。对话句在屏幕上停留的时长取「读完它需要的时间」和「这句语音本身的长度（字幕目录里的 cue 结束时间）」里更长的那个，说得慢的人不会让句子说到一半就消失；快句接连到来时不会堆叠，屏幕留给最新的一句，前一句退进阅读历史。NPC 的预测句被真实音频确认后，屏幕上的文字当场原地换成确认的版本，不用等下一个换句间隔，历史里也不会多出重复的一条；预测句本身从来不会当成说过的话留下来。
+
+这些阈值固定写在代码里，不是设置项；只有立体声过滤有开关（通用 → 左右声道差异过大时隐藏）。默认值按游戏正常音量取：
+
+| 阈值 | 默认值 |
+| --- | --- |
+| 左右声道失衡隐藏电台与歌词 | 超过 8 dB；3 秒窗口内多次平衡测量跨满 1.5 秒才恢复 |
+| 两路视图认出不同录音时的取舍 | 票数不比对方少、电平高出 6 dB 以上的那一路胜出 |
+| 电台与音乐新锁一条录音的最低电平 | −52 dBFS（已在跟的录音照常续跟） |
+| NPC 音量门 | 起始 −42 dBFS，续跟 −48 dBFS |
+| 静音门 | −65 dBFS |
+| 单句停留 / 换句最小间隔 | 朗读估计 2.4–7.0 秒；换句最小间隔 0.85–1.45 秒（警频 0.8–1.2 秒） |
 
 ### 表现形式
 
