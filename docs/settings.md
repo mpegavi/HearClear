@@ -342,7 +342,9 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 
 ### 怎么确认生效
 
-**打开开关的当下**就会先查一遍：设置程序读取 mods 目录里 `ViceHook.dll` 的 PE 导出表（不启动游戏），确认需要的 9 个导出（`scriptRegister`、`scriptWait`、`nativeInit`、`nativePush64`、`nativeCall`、`nativeExists`、`memRead`、`patternFind`、`getGameImage`）是否齐全，再结合上一次游戏里留下的验证结果，把结论显示在页脚提示条里（文件没装、导出不全、上次游戏没加载、或检查通过待进游戏验证）。「关于」页的 ViceHook 卡片也会单独显示一行 **导出检查**。
+「频道状态」页的频道表格上方和「关于」页的 ViceHook 卡片里有一行 **当前识别方式**：`声音识别（音频指纹）`、`游戏数据（ViceHook）优先，对不上时回退声音识别`，以及没装/未加载/不兼容时的回退说明。
+
+「读取游戏状态（ViceHook，实验）」开关下面直接有一行状态（文件/导出检查 + 游戏内验证）；没装 ViceHook 或导出不全时，「读取游戏状态」和「附近其他说话人（次行）」会灰显（已经打开的开关仍可关掉；「附近其他说话人」在「读取游戏状态」关闭时也会灰显）。**打开开关的当下**也会先查一遍：设置程序读取 mods 目录里 `ViceHook.dll` 的 PE 导出表（不启动游戏），确认需要的 9 个导出（`scriptRegister`、`scriptWait`、`nativeInit`、`nativePush64`、`nativeCall`、`nativeExists`、`memRead`、`patternFind`、`getGameImage`）是否齐全，再结合上一次游戏里留下的验证结果，把结论显示在页脚提示条里（文件没装、导出不全、上次游戏没加载、或检查通过待进游戏验证）。「关于」页的 ViceHook 卡片也会单独显示一行 **导出检查**。
 
 设置程序「关于」页的「游戏数据（ViceHook）」卡片里还有一行 **游戏内验证**：这是游戏里的 DLL 上报的真实结果（写在 `hearclear-status.json` 的 `game_data` 字段里），和「文件在不在目录里」是两件事：
 

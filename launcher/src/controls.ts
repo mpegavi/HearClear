@@ -189,6 +189,7 @@ export const tabs: TabDef[] = [
             label: '附近其他说话人（次行）',
             desc: '同时显示几名附近正在说话的人，按离玩家由近到远排列；次行用稍淡的样式并带阴影，当前句缺省时最近的次行会提为主行。需要安装 ViceHook 并打开「读取游戏状态」',
             control: 'segmented',
+            disabled: (s) => s.game_data !== true,
             options: [
               { value: '0', label: '不显示' },
               { value: '1', label: '1 人' },

@@ -18,6 +18,18 @@ let queued = false
 
 /// 一些动态拼接的界面片段（版本号、状态行等）按短语替换；较长的放前面。
 const FRAGMENTS: [string, string][] = [
+  ['当前识别方式：', 'Recognition method: '],
+  ['游戏数据（ViceHook）优先，对不上时回退声音识别', 'game data (ViceHook) first, falling back to audio recognition'],
+  ['游戏数据（ViceHook）优先；进一次游戏后确认是否生效', 'game data (ViceHook) first; start the game once to confirm it works'],
+  ['声音识别（音频指纹）', 'audio recognition (audio fingerprints)'],
+  ['声音识别（ViceHook 在游戏里没有加载）', 'audio recognition (ViceHook was not loaded in game)'],
+  ['声音识别（ViceHook 版本不兼容，需要更新）', 'audio recognition (ViceHook version is incompatible; update it)'],
+  ['声音识别（还没安装 ViceHook）', 'audio recognition (ViceHook is not installed)'],
+  ['ViceHook：未安装（可在「关于」页安装）', 'ViceHook: not installed (install it from the About page)'],
+  ['：导出齐全（', ': exports OK ('],
+  [' 个导出）', ' exports)'],
+  ['：缺少导出 ', ': missing exports '],
+  ['（版本太旧或被裁剪，请到「关于」页更新）', ' (version too old or trimmed; update it from the About page)'],
   ['已打开，但没有找到 ViceHook.dll —— 装好并让 Mod 加载器加载它之后，游戏数据才会生效；可在「关于」页安装。', 'Enabled, but ViceHook.dll was not found — game data works only after it is installed and loaded by your mod loader; install it from the About page.'],
   ['已打开，但 ViceHook 不兼容：缺少 ', 'Enabled, but ViceHook is incompatible: missing '],
   [' —— 版本太旧或被裁剪，请到「关于」页更新。', ' — version too old or trimmed; update it from the About page.'],

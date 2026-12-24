@@ -175,7 +175,10 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
     if (search) search.value = ''
     drawCurrentPage()
     if (retryUpdates) void runUpdateCheck()
-    if (state.page === 'channels') void refreshChannelLive()
+    if (state.page === 'channels') {
+      void refreshChannelLive()
+      void refreshViceHookStatus()
+    }
     if (state.page === 'about') void refreshViceHookStatus()
   })
 
@@ -644,10 +647,24 @@ function fieldModified(field: Field): boolean {
     : isModified([field.path])
 }
 
+/// 依赖 ViceHook 的设置项：没装（或文件里的导出不全）时灰显，装了才让改。
+const VICEHOOK_FIELDS = new Set(['game_data', 'npc_nearby_lines'])
+
+function vicehookUsable(): boolean {
+  const status = state.vicehook
+  return Boolean(status && status.installed && status.exports_ok)
+}
+
 function rowHtml(field: Field): string {
   const value = fieldValue(field)
   const modified = fieldModified(field)
-  const disabled = field.disabled?.(state.settings) ?? false
+  // ViceHook 还没检测完（或检测失败）时先不灰，免得页面闪一下；检测结果出来后
+  // 没有安装或导出不全就把这几个开关置灰。已经打开的「读取游戏状态」始终允许关掉。
+  const vicehookLocked =
+    VICEHOOK_FIELDS.has(field.path) && state.vicehook !== null && !vicehookUsable()
+  const canTurnOff = field.path === 'game_data' && getPath(state.settings, 'game_data') === true
+  const disabled =
+    (field.disabled?.(state.settings) ?? false) || (vicehookLocked && !canTurnOff)
   const hint = field.hint?.(state.settings)
   const conflict = field.control === 'hotkey' ? hotkeyConflict(field.path) : null
   const id = safeId(field.path)
@@ -659,6 +676,7 @@ function rowHtml(field: Field): string {
       </div>
       ${field.desc ? `<p class="setting-desc">${markText(field.desc)}</p>` : ''}
       ${hint ? `<p class="setting-desc">${markText(hint)}</p>` : ''}
+      ${field.path === 'game_data' ? `<p class="setting-desc" id="game-data-status">${esc(gameDataInlineStatus())}</p>` : ''}
       ${conflict ? `<p class="setting-desc kb-warn">与「${esc(hotkeyLabel(conflict))}」重复，保存前请改掉其中一个。</p>` : ''}
     </div>
     <div class="setting-control-cell${field.wide ? ' wide' : ''}">
@@ -723,6 +741,14 @@ function patchChannelLive(): void {
   }
   const note = document.getElementById('channels-live-note')
   if (note) note.textContent = live.note
+  patchGameDataStatus()
+  patchRecognitionMode()
+}
+
+/// 只更新「当前识别方式」那一行。
+function patchRecognitionMode(): void {
+  const element = document.getElementById('recognition-mode')
+  if (element) element.textContent = `当前识别方式：${recognitionModeText()}`
 }
 
 /// 拉取一次频道状态（进入频道页与定时轮询时调用）。
@@ -769,12 +795,12 @@ function renderChannelsPage(): string {
   const table = rows.length
     ? `<section class="adv-section card"><h3 class="adv-section-title">频道、默认显示与切换快捷键</h3>
         <p class="section-desc">默认显示＝进入游戏时的初始显示状态；游戏里可用对应的切换快捷键临时开关该频道。快捷键留空表示不绑定，且不要与全局快捷键重复。</p>
+        <p class="channel-live-note" id="recognition-mode">${esc(`当前识别方式：${recognitionModeText()}`)}</p>
         <div class="mod-table">
           <div class="channel-head"><span>频道</span><span>默认显示</span><span>切换快捷键</span><span>资源 / 游戏内状态</span></div>
           ${rows.join('')}
         </div>
         <p class="channel-live-note" id="channels-live-note">${esc(note)}</p>
-        ${gameDataRuntimeLine() ? `<p class="channel-live-note" id="channels-game-data-note">${esc(gameDataRuntimeLine())}</p>` : ''}
       </section>`
     : ''
   return table + renderSections(tabs.find((t) => t.id === 'channels')!) || noMatch()
@@ -2251,7 +2277,7 @@ export async function refreshViceHookStatus(): Promise<void> {
   try {
     const status = await vicehookStatus()
     state.vicehook = status
-    if (state.page === 'about') drawCurrentPage()
+    if (state.page === 'about' || state.page === 'channels') drawCurrentPage()
   } catch {
     // 检测失败（例如开发预览没有后端）不打扰界面，状态按未检测显示。
   }
@@ -2529,6 +2555,7 @@ function renderAboutPage(): string {
             : '未安装 · 可选组件'
         }。安装后可以在「频道状态」打开「读取游戏状态（ViceHook，实验）」；没有安装时 HearClear 照常用音频指纹识别。</p>
         <p class="about-update-lead">只从官方仓库 <b>0x000NULL/vicehook</b> 下载，按发布页的 SHA-256 校验后调用官方安装器，只装核心组件（不含菜单）；需要先关闭游戏。安装与更新都会自动识别本机加载器（LARP / VODKA / VIctory 等）。</p>
+        <p class="about-update-lead">${esc(`当前识别方式：${recognitionModeText()}`)}</p>
         <p class="about-update-lead">${esc(vicehookExportLine())}</p>
         <p class="about-update-lead">${esc(gameDataRuntimeLine())}</p>
         <p class="about-update-status" id="about-vicehook-status">${esc(state.vicehookText || (state.vicehook ? (state.vicehook.installed ? '已安装' : '尚未安装') : '尚未检测'))}</p>
@@ -2783,6 +2810,7 @@ async function verifyGameDataEnable(): Promise<void> {
   try {
     const status = await vicehookStatus()
     state.vicehook = status
+    patchGameDataStatus()
     if (!status.installed) {
       setNotice('已打开，但没有找到 ViceHook.dll —— 装好并让 Mod 加载器加载它之后，游戏数据才会生效；可在「关于」页安装。', true)
       return
@@ -2805,6 +2833,52 @@ async function verifyGameDataEnable(): Promise<void> {
   } catch (error) {
     setNotice(errorText(error), true)
   }
+}
+
+/// 频道页 / 关于页上的一句「当前识别方式」：用大白话说明当前走的是哪条路。
+function recognitionModeText(): string {
+  const enabled = getPath(state.settings, 'game_data') === true
+  if (!enabled) return '声音识别（音频指纹）'
+  const status = state.vicehook
+  if (status && !status.installed) return '声音识别（还没安装 ViceHook）'
+  if (status && status.installed && !status.exports_ok) {
+    return '声音识别（ViceHook 版本不兼容，需要更新）'
+  }
+  const runtime = status?.runtime ?? state.channelLive?.game_data
+  if (runtime?.state === 'not_loaded') return '声音识别（ViceHook 在游戏里没有加载）'
+  if (runtime?.state === 'incompatible') return '声音识别（ViceHook 版本不兼容，需要更新）'
+  if (runtime?.state === 'attached') return '游戏数据（ViceHook）优先，对不上时回退声音识别'
+  return '游戏数据（ViceHook）优先；进一次游戏后确认是否生效'
+}
+
+/// 「读取游戏状态」开关旁边那行：文件、导出检查（能立刻查）加游戏内验证结果。
+function gameDataInlineStatus(): string {
+  const status = state.vicehook
+  if (!status && !state.channelLive?.game_data) return ''
+  const parts: string[] = []
+  if (status) {
+    if (!status.installed) {
+      parts.push('ViceHook：未安装（可在「关于」页安装）')
+    } else {
+      const version = status.version ? ` v${status.version}` : ''
+      if (status.exports_ok) {
+        parts.push(`ViceHook${version}：导出齐全（${status.export_count ?? 0} 个导出）`)
+      } else {
+        const missing = (status.missing ?? []).join('、')
+        parts.push(`ViceHook${version}：缺少导出 ${missing}（版本太旧或被裁剪，请到「关于」页更新）`)
+      }
+    }
+  }
+  const runtime = gameDataRuntimeLine()
+  if (runtime) parts.push(runtime)
+  return parts.join(' · ')
+}
+
+/// 只更新开关旁边那行，不整页重绘（频道页每 650ms 轮询一次）。
+function patchGameDataStatus(): void {
+  const element = document.getElementById('game-data-status')
+  if (element) element.textContent = gameDataInlineStatus()
+  patchRecognitionMode()
 }
 
 /// 游戏内探针（ViceHook）的实际验证结果：文件在不在，和游戏里有没有真的
