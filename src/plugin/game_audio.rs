@@ -36,6 +36,10 @@ const PAT_ACTIVE_SPEECH_POOL: &str =
     "48 8B 05 ? ? ? ? 83 78 0C 00 0F 84 ? ? ? ? C5 FA 10 35";
 const PAT_CANCEL_ALL_POLICE_REPORTS_HASH: &str =
     "48 B9 50 F0 06 4B 90 4E 8F 89 48 89 08 EB CD";
+const PAT_RESOLVE_PED_HANDLE: &str =
+    "56 48 83 EC 20 E8 ? ? ? ? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA 59 16 82 94 48 89 F1";
+const PAT_GET_LAST_PLAYED_SPEECH_INNER: &str =
+    "56 48 83 EC 20 31 F6 48 85 C9 74 27 8B 89 ? ? ? ? E8 ? ? ? ? 48 85 C0 74 17 8B 80 ? ? ? ?";
 
 static SNAPSHOT: OnceLock<Mutex<GameAudioSnapshot>> = OnceLock::new();
 
@@ -64,6 +68,8 @@ struct Anchors {
     g_active_speech_pool_slot: Option<usize>,
     fn_get_player_radio_entity: Option<usize>,
     g_police_scanner: Option<usize>,
+    fn_resolve_ped_handle: Option<usize>,
+    fn_get_speech_audio_entity: Option<usize>,
     has_radio: bool,
     has_speech: bool,
 }
@@ -184,6 +190,10 @@ fn resolve_anchors(api: MemoryApi) -> Anchors {
             }
         }
     }
+    anchors.fn_resolve_ped_handle = raws(PAT_RESOLVE_PED_HANDLE);
+    if let Some(addr) = raws(PAT_GET_LAST_PLAYED_SPEECH_INNER) {
+        anchors.fn_get_speech_audio_entity = resolve_rip(&mem, addr + 0x12, 1, 5);
+    }
     // 两份电台特征里至少一个、以及时钟，才算电台探针就绪。
     let _ = raws(PAT_AUDIO_IS_MUSIC_PLAYING_HASH);
     anchors.has_radio = anchors.g_radio_manager_slot.is_some()
@@ -205,6 +215,8 @@ fn anchor_count(anchors: &Anchors) -> (usize, usize) {
         anchors.g_active_speech_pool_slot,
         anchors.fn_get_player_radio_entity,
         anchors.g_police_scanner,
+        anchors.fn_resolve_ped_handle,
+        anchors.fn_get_speech_audio_entity,
     ];
     (
         values.iter().filter(|value| value.is_some()).count(),
@@ -360,10 +372,87 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
         wave,
         elapsed: f64::from(elapsed) / 1000.0,
         police,
+        distance: 0.0,
     })
 }
 
+/// per-ped 路径：从附近 ped 的语音实体里读活动语音（与参考实现一致）。
+fn read_ped_speeches(
+    mem: &Mem,
+    anchors: &Anchors,
+    peds: &[super::game_data::NearbyPed],
+) -> Vec<GameSpeech> {
+    let mut out = Vec::new();
+    let (Some(resolve_addr), Some(get_speech_addr)) = (
+        anchors.fn_resolve_ped_handle,
+        anchors.fn_get_speech_audio_entity,
+    ) else {
+        return out;
+    };
+    let resolve: unsafe extern "C" fn(*const [u64; 2]) -> *mut std::ffi::c_void =
+        unsafe { std::mem::transmute(resolve_addr) };
+    let get_speech: unsafe extern "C" fn(u32) -> *mut std::ffi::c_void =
+        unsafe { std::mem::transmute(get_speech_addr) };
+    for ped in peds {
+        let handle = [ped.a, ped.b];
+        let cped = unsafe { resolve(handle.as_ptr() as *const [u64; 2]) } as usize;
+        if cped < GAME_FLOOR || !mem.readable(cped, 0xA0) {
+            continue;
+        }
+        let Some(audio_id) = mem.u32(cped + 0x9C) else {
+            continue;
+        };
+        let speech = unsafe { get_speech(audio_id) } as usize;
+        if speech < GAME_FLOOR || !mem.readable(speech, 0x60) {
+            continue;
+        }
+        // 参考实现 `running(speech)`：flags & 6 == 2 才是在播。
+        if !mem
+            .u32(speech + 0x58)
+            .is_some_and(|flags| flags & 6 == 2)
+        {
+            continue;
+        }
+        let count = mem.u16(speech + 0x18).unwrap_or(0) as usize;
+        let array = mem.ptr(speech + 0x10).unwrap_or(0);
+        if count == 0
+            || count > 16
+            || array < GAME_FLOOR
+            || !mem.readable(array, count * 8)
+        {
+            continue;
+        }
+        for index in 0..count {
+            let Some(active) = mem.ptr(array + index * 8) else {
+                continue;
+            };
+            if let Some(mut speech) = read_speech(mem, anchors, active) {
+                speech.police = false;
+                speech.distance = ped.distance;
+                out.push(speech);
+                if out.len() >= 8 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn read_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
+    // per-ped 路径可用时只看附近 ped 的语音（远处/背景的人天然被挡掉）；
+    // 原生不可用或锚点缺失时退回活动语音池，保持原来的兜底行为。
+    let (nearby_ready, nearby) = super::game_data::nearby_peds();
+    if nearby_ready
+        && anchors.fn_resolve_ped_handle.is_some()
+        && anchors.fn_get_speech_audio_entity.is_some()
+    {
+        return read_ped_speeches(mem, anchors, &nearby);
+    }
+    read_pool_speeches(mem, anchors)
+}
+
+fn read_pool_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
     let mut out = Vec::new();
     let Some(slot) = anchors.g_active_speech_pool_slot else {
         return out;

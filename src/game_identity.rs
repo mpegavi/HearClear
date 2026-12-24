@@ -92,6 +92,8 @@ pub struct GameSpeech {
     pub elapsed: f64,
     /// 这条语音是否属于警频 scanner（没有 scanner 锚点时按参考实现全部接受）。
     pub police: bool,
+    /// 距离玩家多远（米）；活动语音池兜底时为 0，per-ped 时用于优先显示附近的人。
+    pub distance: f32,
 }
 
 /// 游戏音频探针读到的电台/音乐播放状态。

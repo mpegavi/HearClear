@@ -4852,7 +4852,9 @@ impl Radio {
                 make(track, position)
             }
             Channel::Npc | Channel::Police => {
-                let mut best: Option<(i64, f64)> = None;
+                // 同时有多条语音时：NPC 优先离玩家近的说话人（per-ped 距离），
+                // 距离相同时再取已播时间更长的；警频仍按已播时间取最新。
+                let mut best: Option<(i64, f64, f32)> = None;
                 for speech in &snapshot.speeches {
                     if !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
                         continue;
@@ -4866,11 +4868,23 @@ impl Radio {
                     if make(track, 0.0).is_none() {
                         continue;
                     }
-                    if best.is_none_or(|(_, elapsed)| speech.elapsed > elapsed) {
-                        best = Some((track, speech.elapsed));
+                    let better = match best {
+                        None => true,
+                        Some((_, elapsed, distance)) => {
+                            if self.channel == Channel::Npc {
+                                speech.distance < distance - 1e-3
+                                    || ((speech.distance - distance).abs() <= 1e-3
+                                        && speech.elapsed > elapsed)
+                            } else {
+                                speech.elapsed > elapsed
+                            }
+                        }
+                    };
+                    if better {
+                        best = Some((track, speech.elapsed, speech.distance));
                     }
                 }
-                let (track, elapsed) = best?;
+                let (track, elapsed, _) = best?;
                 make(track, elapsed)
             }
         }

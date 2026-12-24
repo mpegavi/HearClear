@@ -8,7 +8,7 @@
 use std::{
     ffi::c_void,
     path::Path,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -22,6 +22,10 @@ use windows_sys::Win32::{
 const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 /// `PLAYER::GET_PLAYER_WANTED_LEVEL`：参数是 ped 实体句柄，返回 0..=6。
 const GET_PLAYER_WANTED_LEVEL: u64 = 0xF674_0262_543A_CD06;
+/// `PED::GET_PED_NEARBY_PEDS`：把附近 ped 写进第二个指针参数指向的脚本数组。
+const GET_PED_NEARBY_PEDS: u64 = 0x8173_B594_DC07_0A03;
+/// `ENTITY::GET_ENTITY_COORDS`：参数是实体和 `alive`，返回 Vector3。
+const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 
 type ScriptMain = unsafe extern "system" fn();
 type ScriptRegister = unsafe extern "system" fn(HMODULE, Option<ScriptMain>);
@@ -61,6 +65,156 @@ struct Api {
 }
 
 static API: OnceLock<Api> = OnceLock::new();
+
+/// 脚本线程解析出的附近 ped 列表（按距离从近到远）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NearbyPed {
+    pub a: u64,
+    pub b: u64,
+    pub distance: f32,
+}
+
+#[derive(Default)]
+struct NearbyState {
+    /// 这一轮脚本线程是否成功调用了 GET_PED_NEARBY_PEDS；false 时探针退回活动语音池。
+    ready: bool,
+    peds: Vec<NearbyPed>,
+}
+
+static NEARBY: OnceLock<Mutex<NearbyState>> = OnceLock::new();
+
+/// 探针线程读取脚本线程最近一次记录的附近 ped；第二个值表示 per-ped 路径是否可用。
+pub(crate) fn nearby_peds() -> (bool, Vec<NearbyPed>) {
+    let slot = NEARBY.get_or_init(|| Mutex::new(NearbyState::default()));
+    match slot.lock() {
+        Ok(guard) => (guard.ready, guard.peds.clone()),
+        Err(_) => (false, Vec::new()),
+    }
+}
+
+fn publish_nearby(ready: bool, peds: Vec<NearbyPed>) {
+    let slot = NEARBY.get_or_init(|| Mutex::new(NearbyState::default()));
+    if let Ok(mut guard) = slot.lock() {
+        guard.ready = ready;
+        guard.peds = peds;
+    }
+}
+
+fn read_game_bytes(addr: usize, out: &mut [u8]) -> bool {
+    let Some(api) = MEMORY.get() else {
+        return false;
+    };
+    addr >= 0x1_0000_0000
+        && !out.is_empty()
+        && unsafe {
+            (api.mem_read)(addr as *const c_void, out.as_mut_ptr().cast(), out.len())
+        } != 0
+}
+
+fn read_game_u64(addr: usize) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    read_game_bytes(addr, &mut bytes).then(|| u64::from_le_bytes(bytes))
+}
+
+fn read_game_vec3(addr: usize) -> Option<[f32; 3]> {
+    let mut bytes = [0u8; 12];
+    if !read_game_bytes(addr, &mut bytes) {
+        return None;
+    }
+    Some([
+        f32::from_le_bytes(bytes[0..4].try_into().ok()?),
+        f32::from_le_bytes(bytes[4..8].try_into().ok()?),
+        f32::from_le_bytes(bytes[8..12].try_into().ok()?),
+    ])
+}
+
+unsafe fn invoke_native(api: &Api, hash: u64, cells: &[u64]) -> *const u64 {
+    unsafe { (api.native_init)(hash) };
+    for &cell in cells {
+        unsafe { (api.native_push)(cell) };
+    }
+    unsafe { (api.native_call)() }
+}
+
+fn entity_coords(api: &Api, ped: (u64, u64)) -> Option<[f32; 3]> {
+    if unsafe { (api.native_exists)(GET_ENTITY_COORDS) } == 0 {
+        return None;
+    }
+    let result = unsafe { invoke_native(api, GET_ENTITY_COORDS, &[ped.0, ped.1, 1]) };
+    if result.is_null() {
+        return None;
+    }
+    read_game_vec3(result as usize)
+}
+
+/// 在脚本线程上取玩家附近的路人（按距离排序，最多 8 个）。
+///
+/// 和参考实现一致地用 `GET_PED_NEARBY_PEDS` 取附近的 ped 句柄，再用
+/// `GET_ENTITY_COORDS` 算距离；原生不可用或没有玩家时返回 `None`，
+/// 探针会退回活动语音池。
+fn collect_nearby_peds(api: &Api) -> Option<Vec<NearbyPed>> {
+    if unsafe { (api.native_exists)(PLAYER_PED_ID) } == 0
+        || unsafe { (api.native_exists)(GET_PED_NEARBY_PEDS) } == 0
+    {
+        return None;
+    }
+    let ped_ptr = unsafe { invoke_native(api, PLAYER_PED_ID, &[]) };
+    if ped_ptr.is_null() {
+        return None;
+    }
+    let (player_a, player_b) = unsafe { (*ped_ptr, *ped_ptr.add(1)) };
+    if player_a == 0 && player_b == 0 {
+        return None;
+    }
+    let mut result = [0u64; 6];
+    unsafe {
+        invoke_native(
+            api,
+            GET_PED_NEARBY_PEDS,
+            &[
+                player_a,
+                player_b,
+                result.as_mut_ptr() as u64,
+                u64::MAX, // -1: ignore
+            ],
+        );
+    }
+    let array = result[0] as usize;
+    if array < 0x1_0000_0000 {
+        return None;
+    }
+    let count = read_game_u64(array + 0x10).unwrap_or(0).min(16) as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let player_pos = entity_coords(api, (player_a, player_b));
+    let mut peds = Vec::with_capacity(count);
+    for index in 0..count {
+        let base = array + 0x28 + index * 16;
+        let (Some(a), Some(b)) = (read_game_u64(base), read_game_u64(base + 8)) else {
+            continue;
+        };
+        if (a == 0 && b == 0) || (a == player_a && b == player_b) {
+            continue;
+        }
+        let distance = match (player_pos, entity_coords(api, (a, b))) {
+            (Some(player), Some(pos)) => {
+                let (dx, dy, dz) = (
+                    f64::from(pos[0]) - f64::from(player[0]),
+                    f64::from(pos[1]) - f64::from(player[1]),
+                    f64::from(pos[2]) - f64::from(player[2]),
+                );
+                (dx * dx + dy * dy + dz * dz).sqrt() as f32
+            }
+            // 坐标取不到时放到最后，但仍比“忽略”好，保留在兜底顺序里。
+            _ => f32::MAX,
+        };
+        peds.push(NearbyPed { a, b, distance });
+    }
+    peds.sort_by(|left, right| left.distance.total_cmp(&right.distance));
+    peds.truncate(8);
+    Some(peds)
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -109,8 +263,13 @@ unsafe extern "system" fn script_main() {
         if crate::wanted::game_data_enabled() {
             let stars = unsafe { read_wanted(api) };
             crate::wanted::set_player_stars(stars);
+            match collect_nearby_peds(api) {
+                Some(peds) => publish_nearby(true, peds),
+                None => publish_nearby(false, Vec::new()),
+            }
         } else {
             crate::wanted::set_player_stars(None);
+            publish_nearby(false, Vec::new());
         }
         // 250 ms 一次足够：星级变化是秒级事件，不必每帧调 native。
         unsafe { (api.wait)(250) };
