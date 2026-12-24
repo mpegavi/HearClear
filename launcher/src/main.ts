@@ -14,7 +14,7 @@ import {
   wireShell,
 } from './render'
 import { state } from './state'
-import { startI18n } from './i18n'
+import { errorText, startI18n } from './i18n'
 
 async function main(): Promise<void> {
   const boot = await bootstrap()
@@ -93,7 +93,7 @@ async function handleSave(): Promise<void> {
     await refreshResourceStatus()
     setNotice('已保存', false)
   } catch (error) {
-    setNotice(typeof error === 'string' ? error : String(error), true)
+    setNotice(errorText(error), true)
   } finally {
     setSaving(false)
     drawCurrentPage()

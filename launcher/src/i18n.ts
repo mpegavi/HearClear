@@ -37,7 +37,73 @@ const FRAGMENTS: [string, string][] = [
   ['留空即跟随默认', 'Empty follows default'],
   ['当前版本', 'Current version'],
   ['跟随系统', 'Follow system'],
+  ['正在下载', 'Downloading'],
+  ['正在展开', 'Extracting'],
+  ['已取消', 'Cancelled'],
+  ['下载失败', 'Download failed'],
+  ['校验失败', 'Verification failed'],
+  ['配置格式有误', 'Invalid configuration'],
+  ['无法创建目录', 'Cannot create folder'],
+  ['无法创建下载目录', 'Cannot create download folder'],
+  ['无法创建临时目录', 'Cannot create temp folder'],
+  ['磁盘空间不足', 'Not enough disk space'],
+  ['安装完成', 'Installation complete'],
+  ['正在安装', 'Installing'],
+  ['发布源连不上', 'Update source unreachable'],
 ]
+
+export function translateErrorText(text: string): string {
+  if (current !== 'en') return text
+  let out = translateString(text)
+  const rules: [RegExp, string][] = [
+    [/^配置格式有误：/, 'Invalid settings format: '],
+    [/^无法创建目录：/, 'Cannot create folder: '],
+    [/^下载失败：\n?/, 'Download failed\n'],
+    [/^校验失败：期望 ([^，]+)，实际 ([^，]+)，已丢弃。$/, 'Verification failed: expected $1, got $2; file discarded.'],
+    [/^已取消。?$/, 'Cancelled.'],
+    [/^更新源都连不上：/, 'Cannot reach any update source: '],
+    [/^检查 ViceHook 最新版本失败：/, 'Failed to check the latest ViceHook version: '],
+    [/^读取 ViceHook 校验值失败：/, 'Failed to read the ViceHook checksum: '],
+    [/^ViceHook ([^ ]+) 的校验文件内容读不懂。$/, 'Cannot read the checksum file for ViceHook $1.'],
+    [/^ViceHook 校验失败：期望 ([^，]+)，实际 ([^，]+)，已丢弃下载文件。$/, 'ViceHook checksum failed: expected $1, got $2; download discarded.'],
+    [/^ViceHook 安装器失败（退出码 ([^）]+)）。/, 'ViceHook installer failed (exit code $1).'],
+    [/^ViceHook 安装器已结束，但 mods 目录里没有找到 ViceHook\.dll。/, 'The ViceHook installer finished but ViceHook.dll was not found in the mods folder.'],
+    [/^ViceHook 是 Windows 组件，只能在 Windows 上安装。$/, 'ViceHook is a Windows component and can only be installed on Windows.'],
+    [/^下载 ViceHook 失败（curl 退出码 ([^）]+)）。$/, 'Failed to download ViceHook (curl exit code $1).'],
+    [/^无法运行 ViceHook 安装器：/, 'Cannot run the ViceHook installer: '],
+    [/^ViceHook 安装器超时，已终止。$/, 'The ViceHook installer timed out and was stopped.'],
+    [/^ViceHook 安装包里没有 install\.ps1，无法安装。$/, 'The ViceHook package has no install.ps1.'],
+    [/^请勾选要安装或更新的频道$/, 'Tick the channels you want to install or update.'],
+    [/^请先关闭游戏$/, 'Close the game first.'],
+    [/^无法获取所选目录的本地路径。$/, 'Cannot read the local path of the selected folder.'],
+    [/^文件选择窗口只在 Windows 上可用，请直接填写路径。$/, 'The file picker is only available on Windows; type the path directly.'],
+    [/^无法打开文件选择窗口（/, 'Cannot open the file picker ('],
+    [/^无法初始化目录选择窗口（/, 'Cannot open the folder picker ('],
+    [/^真实 HUD 预览只在 Windows 上可用。$/, 'The real HUD preview is only available on Windows.'],
+    [/^无法创建预览画布。$/, 'Cannot create the preview canvas.'],
+    [/^无法创建预览位图。$/, 'Cannot create the preview bitmap.'],
+    [/^预览渲染失败。$/, 'Preview rendering failed.'],
+    [/^预览渲染线程已退出。$/, 'The preview render thread has exited.'],
+    [/^HearClear: 发布源没有提供可校验的电台库。$/, 'HearClear: the update source has no verifiable radio library.'],
+    [/^更新源都连不上：/, 'Cannot reach any update source: '],
+    [/^无法初始化更新源/, 'Cannot read the update source'],
+  ]
+  for (const [pattern, replacement] of rules) out = out.replace(pattern, replacement)
+  return out
+}
+
+/// 把后端返回的错误或 JS 异常转成当前界面语言的文字。
+export function errorText(error: unknown): string {
+  const raw =
+    typeof error === 'string'
+      ? error
+      : error instanceof Error
+        ? error.message
+        : error && typeof error === 'object' && 'message' in error
+          ? String((error as { message: unknown }).message)
+          : String(error)
+  return translateErrorText(raw)
+}
 
 export function currentUiLanguage(): UiLanguage {
   return current

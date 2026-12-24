@@ -3969,11 +3969,19 @@ impl BroadcastRow {
         style: HudPanel,
     ) -> Self {
         let (primary, original) = caption_text(caption, display);
-        let (speaker, accent) = police_label(&caption.cue.speaker);
+        let (speaker, accent) = police_label_in(&caption.cue.speaker, style.label_locale);
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
         } else {
-            encode(&format!("{speaker}："))
+            let separator = if matches!(
+                style.label_locale,
+                caption_layout::LabelLocale::ZhHans | caption_layout::LabelLocale::ZhHant
+            ) {
+                "："
+            } else {
+                ": "
+            };
+            encode(&format!("{speaker}{separator}"))
         };
         let sizes = [style.font_size, style.prefix_size, style.secondary_size];
         Self::parts(surface, [primary, original, label], accent, sizes, true)
@@ -4285,6 +4293,76 @@ fn police_label(speaker: &str) -> (&str, [u8; 3]) {
         SpeakerKind::Channel => ("警用频道", AMBER),
         SpeakerKind::Other => (speaker.trim(), AMBER),
     }
+}
+
+/// 警频标签按字幕语言显示（未知语言退回简体）。
+fn police_label_in(speaker: &str, locale: caption_layout::LabelLocale) -> (String, [u8; 3]) {
+    use crate::police_status::{speaker_kind, SpeakerKind};
+    use caption_layout::LabelLocale::{En, Ko, Ru, ZhHans, ZhHant};
+    let (label, color) = match speaker_kind(speaker) {
+        SpeakerKind::Dispatch => (
+            match locale {
+                ZhHans => "调度中心",
+                ZhHant => "調度中心",
+                Ko => "관제 센터",
+                Ru => "Диспетчер",
+                En => "Dispatch",
+            },
+            AMBER,
+        ),
+        SpeakerKind::AirSupport => (
+            match locale {
+                ZhHans => "空中支援",
+                ZhHant => "空中支援",
+                Ko => "항공 지원",
+                Ru => "Авиаподдержка",
+                En => "Air support",
+            },
+            [222, 209, 140],
+        ),
+        SpeakerKind::AirUnit => (
+            match locale {
+                ZhHans => "空中单位",
+                ZhHant => "空中單位",
+                Ko => "항공기",
+                Ru => "Воздушное судно",
+                En => "Air unit",
+            },
+            [196, 206, 150],
+        ),
+        SpeakerKind::Ground => (
+            match locale {
+                ZhHans => "地面警员",
+                ZhHant => "地面警員",
+                Ko => "지상 경관",
+                Ru => "Наземный офицер",
+                En => "Ground officer",
+            },
+            [241, 188, 142],
+        ),
+        SpeakerKind::Military => (
+            match locale {
+                ZhHans => "军方",
+                ZhHant => "軍方",
+                Ko => "군",
+                Ru => "Военные",
+                En => "Military",
+            },
+            [155, 196, 175],
+        ),
+        SpeakerKind::Channel => (
+            match locale {
+                ZhHans => "警用频道",
+                ZhHant => "警用頻道",
+                Ko => "경찰 채널",
+                Ru => "Полицейский канал",
+                En => "Police channel",
+            },
+            AMBER,
+        ),
+        SpeakerKind::Other => (speaker.trim(), AMBER),
+    };
+    (label.to_owned(), color)
 }
 
 /// 方案 §07.3 的时间桶（刚刚 / N 秒前 / N分M秒前 / N 分钟前 / N 小时前）。

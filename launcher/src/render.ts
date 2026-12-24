@@ -14,7 +14,7 @@ import {
 } from './controls'
 import { cancelInstall, channelLive, checkAppUpdate, checkUpdates, installSelected, installViceHook, launchAppUpdate, pickPath, previewFrame, previewLayout, resourceStatus, saveSettings, vicehookStatus, type InstallItem } from './api'
 import { languageLabel } from './languages'
-import { applyUiLanguageFromSettings } from './i18n'
+import { applyUiLanguageFromSettings, errorText } from './i18n'
 import { deletePath, getPath, sameJson, setPath } from './paths'
 import { isDirty, isModified, redrawPage, resetPaths, setRedraw, state } from './state'
 
@@ -332,7 +332,7 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
           if (path === 'hud_layout_file') state.preview = null
           commit()
         })
-        .catch((error) => setNotice(typeof error === 'string' ? error : String(error), true))
+        .catch((error) => setNotice(errorText(error), true))
       return
     }
     if (target.closest('[data-action="install-free-space"]')) {
@@ -2167,7 +2167,7 @@ export async function startInstall(freeOld = false): Promise<void> {
       setNotice((result.messages ?? []).join('\n') || '安装完成。', false)
     }
   } catch (error) {
-    state.installErrors = [typeof error === 'string' ? error : String(error)]
+    state.installErrors = [errorText(error)]
     setNotice(state.installErrors.join('\n'), true)
   } finally {
     state.installing = false
@@ -2200,7 +2200,7 @@ export async function runAppUpdate(): Promise<void> {
     if (state.page === 'about') drawCurrentPage()
     await launchAppUpdate()
   } catch (error) {
-    state.appUpdateText = typeof error === 'string' ? error : String(error)
+    state.appUpdateText = errorText(error)
     state.appUpdateBusy = false
     drawCurrentPage()
   }
@@ -2235,7 +2235,7 @@ export async function runViceHookInstall(): Promise<void> {
         : '安装完成，但没有检测到 ViceHook.dll。'
     }
   } catch (error) {
-    state.vicehookText = typeof error === 'string' ? error : String(error)
+    state.vicehookText = errorText(error)
   } finally {
     state.vicehookBusy = false
     if (state.page === 'about') drawCurrentPage()
@@ -2255,7 +2255,7 @@ export async function runUpdateCheck(): Promise<void> {
     state.updatesAt = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     reconcileSelection()
   } catch (error) {
-    state.updatesError = typeof error === 'string' ? error : String(error)
+    state.updatesError = errorText(error)
   } finally {
     state.updatesBusy = false
     if (state.page === 'resources') drawCurrentPage()
