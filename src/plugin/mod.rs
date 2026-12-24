@@ -147,6 +147,8 @@ struct Hud {
     captions: [Option<Caption>; Channel::ALL.len()],
     /// 聊天式历史旧句，最近的在前（`[0]` 紧挨当前句上方），每通道最多 8 句。
     companions: [Vec<Caption>; Channel::ALL.len()],
+    /// 附近其他正在说话的人（per-ped，次行显示，比历史更亮）。
+    secondary: [Vec<Caption>; Channel::ALL.len()],
     police: Option<DisplayCard>,
     #[cfg(any(windows, test))]
     police_upstream: Option<crate::police_status::upstream::UpstreamStatus>,
@@ -412,6 +414,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
                             hud.detail[channel as usize] = "通道线程崩溃（内部错误）".into();
                             hud.captions[channel as usize] = None;
                             hud.companions[channel as usize].clear();
+                            hud.secondary[channel as usize].clear();
                         }
                         record(
                             &panic_log,
@@ -522,6 +525,7 @@ impl ChannelWorker<'_> {
             if status != ChannelStatus::Ready {
                 hud.captions[self.channel as usize] = None;
                 hud.companions[self.channel as usize].clear();
+                hud.secondary[self.channel as usize].clear();
                 if self.channel == Channel::Police {
                     hud.police = None;
                     #[cfg(any(windows, test))]
@@ -1170,27 +1174,27 @@ fn match_audio(
                 police_feed::observe(&mut hud.police_broadcasts, broadcast, now);
                 police_feed::observe(&mut hud.police_broadcasts, partner, now);
             }
-            let mut companions = stable.history();
+            let companions = stable.history();
+            let mut secondary = Vec::new();
             if channel == Channel::Npc {
                 let snapshot = game_audio::snapshot();
                 let extras = stream.game_extra_captions(&snapshot, current.as_ref());
-                if !extras.is_empty() {
-                    let same = |left: &Caption, right: &Caption| {
-                        left.audio_id == right.audio_id
-                            && (left.cue.start - right.cue.start).abs() <= 0.05
-                    };
-                    let mut merged: Vec<Caption> = extras;
-                    for caption in companions {
-                        if !merged.iter().any(|line| same(line, &caption)) {
-                            merged.push(caption);
-                        }
+                let same = |left: &Caption, right: &Caption| {
+                    left.audio_id == right.audio_id
+                        && (left.cue.start - right.cue.start).abs() <= 0.05
+                };
+                for caption in extras {
+                    if !companions.iter().any(|line| same(line, &caption))
+                        && !secondary.iter().any(|line: &Caption| same(line, &caption))
+                    {
+                        secondary.push(caption);
                     }
-                    merged.truncate(crate::caption_timing::MAX_HISTORY);
-                    companions = merged;
                 }
+                secondary.truncate(2);
             }
             hud.captions[slot] = current;
             hud.companions[slot] = companions;
+            hud.secondary[slot] = secondary;
             if channel == Channel::Music {
                 hud.lyrics = lyrics;
             }

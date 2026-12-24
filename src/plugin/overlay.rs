@@ -144,6 +144,8 @@ struct CaptionWindow {
     caption: Option<Caption>,
     /// 聊天式历史旧句，最近的在前（`[0]` 紧挨当前句上方）。
     companions: Vec<Caption>,
+    /// 附近其他正在说话的人（次行，比历史亮、带阴影）。
+    secondary: Vec<Caption>,
     police_broadcasts: Vec<FeedEntry>,
     broadcast_slide: Option<BroadcastSlide>,
     /// 警频切句的分层过渡：退场锁旧句，到点原子换新句。
@@ -337,6 +339,7 @@ impl CaptionWindow {
             surface: None,
             caption: None,
             companions: Vec::new(),
+            secondary: Vec::new(),
             police_broadcasts: Vec::new(),
             broadcast_slide: None,
             radio_switch: None,
@@ -650,6 +653,7 @@ impl CaptionWindow {
     fn caption(
         &mut self,
         caption: Option<Caption>,
+        secondary: Vec<Caption>,
         companions: Vec<Caption>,
         panel: Option<HudPanel>,
         font_family: &str,
@@ -663,6 +667,7 @@ impl CaptionWindow {
         }
         let changed = self.caption != caption
             || self.companions != companions
+            || self.secondary != secondary
             || !self.police_broadcasts.is_empty()
             || was_upstream;
         self.police_broadcasts.clear();
@@ -671,7 +676,8 @@ impl CaptionWindow {
         self.panel_motion = None;
         self.panel_collapse = None;
         self.last_shown.clear();
-        let panel = panel.filter(|_| caption.is_some() || !companions.is_empty());
+        let panel =
+            panel.filter(|_| caption.is_some() || !companions.is_empty() || !secondary.is_empty());
         // 绘制阶段沿用测量时的字幕带高度：`render_content` 会把增高后的 fitted 面板
         // 交给绘制闭包，若拿它当 band.height 会让行数/副行在测量与绘制间来回跳。
         let draw_panel = panel;
@@ -688,8 +694,15 @@ impl CaptionWindow {
                             + style.top_inset.unwrap_or(edge).max(3)
                     });
                 }
-                let blocks =
-                    dialogue_blocks(surface, style, caption.as_ref(), &companions, display, kind);
+                let blocks = dialogue_blocks(
+                    surface,
+                    style,
+                    caption.as_ref(),
+                    &secondary,
+                    &companions,
+                    display,
+                    kind,
+                );
                 if blocks.is_empty() {
                     return 0;
                 }
@@ -706,14 +719,22 @@ impl CaptionWindow {
                     }
                     return;
                 }
-                let blocks =
-                    dialogue_blocks(surface, style, caption.as_ref(), &companions, display, kind);
+                let blocks = dialogue_blocks(
+                    surface,
+                    style,
+                    caption.as_ref(),
+                    &secondary,
+                    &companions,
+                    display,
+                    kind,
+                );
                 draw_dialogue_stack(surface, style, &blocks);
             },
         );
         if changed {
             self.caption = caption;
             self.companions = companions;
+            self.secondary = secondary;
         }
     }
 
@@ -2758,6 +2779,7 @@ impl Window {
                         hud.captions[index] = None;
                     }
                     hud.companions[index].retain(|caption| !lyric_duplicate(lyrics, caption));
+                    hud.secondary[index].retain(|caption| !lyric_duplicate(lyrics, caption));
                 }
             }
             let lyrics_mode = settings.subtitle_styles.lyrics_mode(layout.as_ref());
@@ -2771,6 +2793,7 @@ impl Window {
             {
                 hud.captions[Channel::Npc as usize] = None;
                 hud.companions[Channel::Npc as usize].clear();
+                hud.secondary[Channel::Npc as usize].clear();
             }
             let police_mode = settings.subtitle_styles.police_display;
             let recent = settings.subtitle_styles.police_feed == PoliceFeedMode::Recent;
@@ -2995,6 +3018,7 @@ impl Window {
                 } else {
                     window.caption(
                         hud.captions[index].take(),
+                        std::mem::take(&mut hud.secondary[index]),
                         std::mem::take(&mut hud.companions[index]),
                         panel,
                         family,
@@ -3384,40 +3408,67 @@ fn caption_line_ratio(surface: &mut Surface) -> f32 {
 /// 可用高度与 `DialogueRows::measure` 同口径（`band_height - edge - max(top_inset, 3)`），
 /// 这样选中的块不会把面板撑高、画到字幕带外。
 /// 返回从上到下的绘制顺序，以及每块是否为历史旧句。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogueTier {
+    Current,
+    /// 附近其他正在说话的人：比历史亮，并加阴影提高亮背景下的可读性。
+    Secondary,
+    History,
+}
+
 fn dialogue_blocks(
     surface: &mut Surface,
     style: HudPanel,
     caption: Option<&Caption>,
+    secondary: &[Caption],
     companions: &[Caption],
     display: Display,
     kind: Module,
-) -> Vec<(DialogueRows, bool)> {
+) -> Vec<(DialogueRows, DialogueTier)> {
     let edge = panel_edge(&style);
     let band_height = style.bounds[3].max(1);
     let available = (band_height - edge - panel_top_inset(&style)).max(1);
-    // 先按从下到上（当前句 → 最近的旧句 → 更早的旧句）量体，再决定能放几块。
-    // 保留模式停顿后当前句为 None、只剩历史旧句时走同一套规则（可测的计数在
-    // `caption_layout::dialogue_blocks_that_fit`）；此时历史块仍按旧句 75% 亮度画。
+    // 先按从下到上（当前句 → 次行 → 历史旧句）量体，再决定能放几块。
     let current = caption
         .map(|caption| DialogueRows::measure(surface, caption, display, kind, style))
         .filter(|rows| rows.height() > 0);
+    let secondary_rows: Vec<DialogueRows> = secondary
+        .iter()
+        .map(|caption| {
+            let mut rows = DialogueRows::measure(surface, caption, display, kind, style);
+            // NPC 样式默认没有阴影；次行要可读，单独打开。
+            rows.shadow = true;
+            rows
+        })
+        .filter(|rows| rows.height() > 0)
+        .collect();
     let history: Vec<DialogueRows> = companions
         .iter()
         .map(|companion| DialogueRows::measure(surface, companion, display, kind, style))
         .filter(|rows| rows.height() > 0)
         .collect();
-    let history_heights: Vec<i32> = history.iter().map(DialogueRows::height).collect();
+    let fitted_heights: Vec<i32> = secondary_rows
+        .iter()
+        .chain(history.iter())
+        .map(DialogueRows::height)
+        .collect();
     let count = caption_layout::dialogue_blocks_that_fit(
         current.as_ref().map(DialogueRows::height),
-        &history_heights,
+        &fitted_heights,
         edge,
         available,
     );
-    let mut stack = Vec::with_capacity(history.len() + usize::from(current.is_some()));
+    let mut stack =
+        Vec::with_capacity(secondary_rows.len() + history.len() + usize::from(current.is_some()));
     if let Some(rows) = current {
-        stack.push((rows, false));
+        stack.push((rows, DialogueTier::Current));
     }
-    stack.extend(history.into_iter().map(|rows| (rows, true)));
+    stack.extend(
+        secondary_rows
+            .into_iter()
+            .map(|rows| (rows, DialogueTier::Secondary)),
+    );
+    stack.extend(history.into_iter().map(|rows| (rows, DialogueTier::History)));
     stack.truncate(count);
     stack.reverse();
     stack
@@ -3457,7 +3508,14 @@ fn draw_caption(
 }
 
 /// 从上到下画一叠字幕块：历史旧句用较低的不透明度，当前句保持原亮度。
-fn draw_dialogue_stack(surface: &mut Surface, style: HudPanel, blocks: &[(DialogueRows, bool)]) {
+/// 次行（附近其他正在说话的人）的不透明度：比历史 75% 亮，又比当前句略淡。
+const SECONDARY_ALPHA: u8 = 224;
+
+fn draw_dialogue_stack(
+    surface: &mut Surface,
+    style: HudPanel,
+    blocks: &[(DialogueRows, DialogueTier)],
+) {
     if blocks.is_empty() {
         return;
     }
@@ -3470,16 +3528,15 @@ fn draw_dialogue_stack(surface: &mut Surface, style: HudPanel, blocks: &[(Dialog
         .unwrap_or_else(|| (height - content - edge).max(edge))
         .max(panel_top_min(&style));
     let history_alpha = caption_layout::history_alpha();
-    for (rows, history) in blocks {
+    for (rows, tier) in blocks {
         let next = cursor + rows.height();
         let bottom = next.min(height);
-        rows.draw(
-            surface,
-            cursor,
-            bottom,
-            style,
-            if *history { history_alpha } else { 255 },
-        );
+        let alpha = match tier {
+            DialogueTier::Current => 255,
+            DialogueTier::Secondary => SECONDARY_ALPHA,
+            DialogueTier::History => history_alpha,
+        };
+        rows.draw(surface, cursor, bottom, style, alpha);
         cursor = next + edge;
     }
 }
@@ -7973,12 +8030,12 @@ fn draw_preview_dialogue_stack(
     let current_visible = usize::from(current_rows.height() > 0);
     let visible_history = history_rows.len();
     let history_shown = shown.saturating_sub(current_visible).min(visible_history);
-    let mut blocks: Vec<(DialogueRows, bool)> = Vec::new();
+    let mut blocks: Vec<(DialogueRows, DialogueTier)> = Vec::new();
     // 由近到远取放得下的历史句，倒过来排成「上面最旧、下面最新」，当前句垫底。
     for rows in history_rows.into_iter().take(history_shown).rev() {
-        blocks.push((rows, true));
+        blocks.push((rows, DialogueTier::History));
     }
-    blocks.push((current_rows, false));
+    blocks.push((current_rows, DialogueTier::Current));
     draw_dialogue_stack(surface, panel, &blocks);
     // 上限兜底：历史块数受 `MAX_HISTORY` 约束，单块主文本 ≤ 2 行、原文副行 ≤ 1 行，
     // 所以整摞最多也就这么多行（实际还要受字幕带高度约束）。
