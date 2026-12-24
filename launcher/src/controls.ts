@@ -89,7 +89,7 @@ export const tabs: TabDef[] = [
     ],
     sections: [
       {
-        title: '语言',
+        title: '界面与字幕语言',
         fields: [
           {
             path: 'ui_language',
@@ -105,7 +105,7 @@ export const tabs: TabDef[] = [
           {
             path: 'language',
             label: '数据库语言',
-            desc: '上方「显示方式」决定每行字幕显示译文、原文还是两者；这里选择译文来自哪套上游语言包，更换后需要重启游戏',
+            desc: '这里选择译文来自哪套上游语言包（简体中文／繁體中文／한국어／Русский）；上方的「字幕显示方式」决定显示译文、原文还是两者，更换后需要重启游戏',
             control: 'select',
             options: SUBTITLE_LANGUAGES.map((lang) => ({ value: lang.id, label: lang.nativeName })),
             hint: (s) => languageNote(String(s.language ?? 'zh-Hans'), uiLanguageFromSettings(s)),
@@ -113,13 +113,13 @@ export const tabs: TabDef[] = [
         ],
       },
       {
-        title: '字幕显示与语言',
+        title: '字幕显示',
         fields: [
           { path: 'show_subtitles', label: '默认显示字幕', desc: '进入游戏时的初始总开关；游戏里可用快捷键临时隐藏全部字幕', control: 'toggle' },
           {
             path: 'display',
-            label: '显示方式',
-            desc: '各频道的「显示语言」没单独指定时都跟随这里：中文优先＝有翻译显示中文、没有则显示原文；仅显示原文＝不显示翻译；中英双语＝原文与译文同时显示',
+            label: '字幕显示方式',
+            desc: '各频道没有单独指定时都跟随这里：中文优先＝显示「数据库语言」里的译文，没有译文就显示原文；仅显示原文＝不显示译文；中英双语＝原文与译文同时显示',
             control: 'segmented',
             options: displayOptions,
           },
@@ -193,7 +193,7 @@ export const tabs: TabDef[] = [
     id: 'font',
     label: '字体与同步',
     title: '字体与同步',
-    desc: '每个区域的字体、字间距、显示语言与同步偏移，以及歌词历史与音乐符号。',
+    desc: '每个区域的字体、字间距、字幕显示方式与同步偏移，以及歌词历史与音乐符号。',
     tips: [
       '字体候选来自本机系统字体与随包字体（HearClear-fonts）；配置里写着、但列表里没有的字体也会保留。',
       '字间距范围 −2 到 12 像素，同步偏移范围 −5000 到 5000 毫秒。',
@@ -353,7 +353,7 @@ export const globalDisplayLabel = (s: Record<string, unknown>): string => {
 
 export const channelDisplayField = (channel: string, globalLabel: string): Field => ({
   path: `subtitle_styles.${channel}.display`,
-  label: '显示语言',
+  label: '字幕显示方式',
   control: 'select',
   options: [{ value: '', label: `跟随全局（${globalLabel}）` }, ...displayOptions],
   nullable: true,
