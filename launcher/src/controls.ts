@@ -37,6 +37,8 @@ export interface Field {
   synthetic?: Synthetic
   /// 文本字段旁的「浏览…」按钮：选文件（布局 JSON）或选目录（资源目录）。
   browse?: 'file' | 'directory'
+  /// 选项跟着其它设置变化时（例如字幕显示方式跟着数据库语言）用这个。
+  optionsFor?: (s: Record<string, unknown>) => FieldOpts[]
 }
 
 export interface Section {
@@ -56,16 +58,36 @@ export interface TabDef {
   sections?: Section[]
 }
 
-const displayOptions: FieldOpts[] = [
-  { value: 'translation', label: '中文优先' },
-  { value: 'source', label: '仅显示原文' },
-  { value: 'bilingual', label: '中英双语' },
-]
+/// 「字幕显示方式」的选项跟着「数据库语言」变：选了韩语就不该再写“中文优先”。
+function languageShortName(language: string): string {
+  switch (language) {
+    case 'zh-Hant':
+      return '繁体中文'
+    case 'ko':
+      return '韩语'
+    case 'ru':
+      return '俄语'
+    default:
+      return '中文'
+  }
+}
 
-const channelDisplayOptions: FieldOpts[] = [
-  { value: '', label: '跟随全局' },
-  ...displayOptions,
-]
+export function displayOptionsFor(language: string): FieldOpts[] {
+  const name = languageShortName(language)
+  return [
+    { value: 'translation', label: `${name}优先` },
+    { value: 'source', label: '仅显示原文' },
+    { value: 'bilingual', label: `双语（${name} + 原文）` },
+  ]
+}
+
+const displayLanguage = (s: Record<string, unknown>): string => String(s.language ?? 'zh-Hans')
+
+/// 全局「字幕显示方式」下面的说明，同样按数据库语言换词。
+function displayModeHint(s: Record<string, unknown>): string {
+  const name = languageShortName(displayLanguage(s))
+  return `各频道没有单独指定时都跟随这里：${name}优先＝显示「数据库语言」里的译文，没有译文就显示原文；仅显示原文＝不显示译文；双语（${name} + 原文）＝原文与译文同时显示`
+}
 
 const NONE = (path: string) => (s: Record<string, unknown>) => {
   let cur: unknown = s
@@ -119,9 +141,10 @@ export const tabs: TabDef[] = [
           {
             path: 'display',
             label: '字幕显示方式',
-            desc: '各频道没有单独指定时都跟随这里：中文优先＝显示「数据库语言」里的译文，没有译文就显示原文；仅显示原文＝不显示译文；中英双语＝原文与译文同时显示',
+            desc: '决定字幕显示译文、原文还是两者；选项跟着「数据库语言」变化',
+            hint: displayModeHint,
             control: 'segmented',
-            options: displayOptions,
+            optionsFor: (s) => displayOptionsFor(displayLanguage(s)),
           },
         ],
       },
@@ -139,6 +162,11 @@ export const tabs: TabDef[] = [
             wide: true,
             placeholder: '留空自动查找',
             browse: 'file',
+            disabled: (s) => s.use_custom_layout === false,
+            hint: (s) =>
+              s.use_custom_layout === false
+                ? '没有启用「使用导入的界面布局」时不会读取布局文件（保留原值）'
+                : '',
           },
         ],
       },
@@ -275,7 +303,13 @@ export const tabs: TabDef[] = [
               { value: 'latest', label: '单条（最新通报）' },
               { value: 'recent', label: '多条（从底部滑入）' },
             ],
-            disabled: (s) => policeIsUpstream(s),
+            disabled: (s) => policeIsUpstream(s) || !policeShowsRadio(s),
+            hint: (s) =>
+              policeIsUpstream(s)
+                ? ''
+                : !policeShowsRadio(s)
+                  ? '警频模式为「只显示警情卡」时没有警频文字播报，此项不可调（保留原值）'
+                  : '',
           },
           {
             path: 'subtitle_styles.police_recent_lines',
@@ -287,8 +321,14 @@ export const tabs: TabDef[] = [
             max: 10,
             unit: '条',
             placeholder: '6',
-            disabled: (s) => policeIsUpstream(s),
-            hint: (s) => (policeIsUpstream(s) ? '动态状态卡下警频固定 3 行，此项不可调（保留原值）' : ''),
+            disabled: (s) =>
+              policeIsUpstream(s) || !policeShowsRadio(s) || policeFeedIsSingle(s),
+            hint: (s) => {
+              if (policeIsUpstream(s)) return '动态状态卡下警频固定 3 行，此项不可调（保留原值）'
+              if (!policeShowsRadio(s)) return '警频模式为「只显示警情卡」时没有警频文字播报，此项不可调（保留原值）'
+              if (policeFeedIsSingle(s)) return '警频显示条数为「单条」时此项不可调（保留原值）'
+              return ''
+            },
           },
         ],
       },
@@ -305,8 +345,12 @@ export const tabs: TabDef[] = [
             max: 420,
             unit: 'px',
             placeholder: '320',
-            disabled: (s) => policeIsUpstream(s),
-            hint: (s) => (policeIsUpstream(s) ? '动态状态卡下宽度随内容自适应，此项不可调（保留原值）' : ''),
+            disabled: (s) => policeIsUpstream(s) || !policeShowsCard(s),
+            hint: (s) => {
+              if (policeIsUpstream(s)) return '动态状态卡下宽度随内容自适应，此项不可调（保留原值）'
+              if (!policeShowsCard(s)) return '警频模式为「只显示语音播报」时没有警情卡，此项不可调（保留原值）'
+              return ''
+            },
           },
         ],
       },
@@ -350,6 +394,26 @@ export function policeIsUpstream(s: Record<string, unknown>): boolean {
   return NONE('subtitle_styles.police_card_style')(s) === 'upstream'
 }
 
+/// 警频模式：默认「语音播报＋警情卡」。
+function policeDisplay(s: Record<string, unknown>): string {
+  return NONE('subtitle_styles.police_display')(s) || 'radio-and-card'
+}
+
+/// 有没有警频文字播报（「只显示警情卡」时没有）。
+function policeShowsRadio(s: Record<string, unknown>): boolean {
+  return policeDisplay(s) !== 'card-only'
+}
+
+/// 有没有警情卡（「只显示语音播报」时没有）。
+function policeShowsCard(s: Record<string, unknown>): boolean {
+  return policeDisplay(s) !== 'radio-only'
+}
+
+/// 警频显示条数是单条还是多条（默认多条）。
+function policeFeedIsSingle(s: Record<string, unknown>): boolean {
+  return NONE('subtitle_styles.police_feed')(s) === 'latest'
+}
+
 /// 字体与同步页的 5 行（Module::ALL 顺序）：模块名、blocks 键名、对应的频道键名。
 export const FONT_ROWS: { label: string; block: string; channel?: string; channelLabel: string }[] = [
   { label: '电台与播客', block: 'dialogue', channel: 'radio', channelLabel: '电台与播客' },
@@ -361,16 +425,20 @@ export const FONT_ROWS: { label: string; block: string; channel?: string; channe
 
 export const globalDisplayLabel = (s: Record<string, unknown>): string => {
   const value = NONE('display')(s)
-  return displayOptions.find((opt) => opt.value === value)?.label ?? '中文优先'
+  const options = displayOptionsFor(displayLanguage(s))
+  return options.find((opt) => opt.value === value)?.label ?? options[0].label
 }
 
-export const channelDisplayField = (channel: string, globalLabel: string): Field => ({
-  path: `subtitle_styles.${channel}.display`,
-  label: '字幕显示方式',
-  control: 'select',
-  options: [{ value: '', label: `跟随全局（${globalLabel}）` }, ...displayOptions],
-  nullable: true,
-})
+export const channelDisplayField = (channel: string, s: Record<string, unknown>): Field => {
+  const options = displayOptionsFor(displayLanguage(s))
+  return {
+    path: `subtitle_styles.${channel}.display`,
+    label: '字幕显示方式',
+    control: 'select',
+    options: [{ value: '', label: `跟随全局（${globalDisplayLabel(s)}）` }, ...options],
+    nullable: true,
+  }
+}
 
 /// 频道状态页的四行（顺序与 `Channel::ALL` 一致）。
 export const CHANNEL_ROWS: { label: string; channel: string; index: number; hotkeyDefault: string; desc: string }[] = [

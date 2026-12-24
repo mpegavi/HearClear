@@ -18,6 +18,15 @@ let queued = false
 
 /// 一些动态拼接的界面片段（版本号、状态行等）按短语替换；较长的放前面。
 const FRAGMENTS: [string, string][] = [
+  ['繁体中文优先', 'Traditional Chinese first'],
+  ['韩语优先', 'Korean first'],
+  ['俄语优先', 'Russian first'],
+  ['中文优先', 'Chinese first'],
+  ['双语（繁体中文 + 原文）', 'Bilingual (Traditional Chinese + original)'],
+  ['双语（韩语 + 原文）', 'Bilingual (Korean + original)'],
+  ['双语（俄语 + 原文）', 'Bilingual (Russian + original)'],
+  ['双语（中文 + 原文）', 'Bilingual (Chinese + original)'],
+  ['跟随全局（', 'Follow global ('],
   ['当前识别方式：', 'Recognition method: '],
   ['游戏数据（ViceHook）优先，对不上时回退声音识别', 'game data (ViceHook) first, falling back to audio recognition'],
   ['游戏数据（ViceHook）优先；进一次游戏后确认是否生效', 'game data (ViceHook) first; start the game once to confirm it works'],

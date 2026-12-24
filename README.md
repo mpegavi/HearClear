@@ -97,7 +97,7 @@ Lyrics can scroll or stay on a single line, with the current line picked out and
 
 The police card follows the radio: every call updates the board with the location, the vehicle, who was described and how they looked, and which units are on the way. The same person reported twice is merged, and details that have gone stale are rewritten as "last known vehicle" so they are not read as current.
 
-You decide how it looks. Fonts, sizes, colours, opacity, letter spacing and which language to show (Chinese first, original only, or both) are set per region. The position preview lets you drag each region where you want it, snapping to edges and centres, and it shows the real in-game rendering while you do it.
+You decide how it looks. Fonts, sizes, colours, opacity, letter spacing and which language to show (translation first, original only, or both — the choices follow the subtitle language) are set per region. The position preview lets you drag each region where you want it, snapping to edges and centres, and it shows the real in-game rendering while you do it.
 
 ### Updates
 
@@ -210,7 +210,7 @@ HearClear 有两条识别路径，它们不是二选一：音频指纹一直开�
 
 警情卡跟着警频走：每通报一次，右边的信息板就更新一次——地点、车辆、涉案人员长什么样、警力怎么调度。同一个人被说过两次只留一条，过期信息会改写成「最后已知载具」，不会被当成现在的情况。
 
-样式由你定。字体、字号、颜色、透明度、字距、显示哪种语言（中文优先／只原文／中英双语）都能按区域分开设置。位置预览里可以把每个区域直接拖到想要的地方，靠近边缘或中线会自动对齐，而且看到的就是游戏里的实际渲染效果。
+样式由你定。字体、字号、颜色、透明度、字距、显示哪种语言（译文优先／仅显示原文／双语，选项跟着「数据库语言」变化）都能按区域分开设置。位置预览里可以把每个区域直接拖到想要的地方，靠近边缘或中线会自动对齐，而且看到的就是游戏里的实际渲染效果。
 
 设置程序界面支持简体中文和 English（也可以跟随系统）；字幕语言可以选上游语言包：简体中文和繁體中文覆盖四个频道，한국어 覆盖电台、NPC 对白和警频，Русский 目前只有电台的部分译文；没有译文的频道会显示原文。界面语言在「通用 → 语言」里选，字幕语言在同一区域选择，旁边会标出各频道的覆盖情况。
 
@@ -244,7 +244,7 @@ HearClear 有两条识别路径，它们不是二选一：音频指纹一直开�
 ### 显示与操作
 
 - 四个频道可以单独开关、设置快捷键和默认显示状态。
-- 字幕可按区域分别设置字体、字号、颜色、不透明度、字间距、字幕显示方式（中文优先／仅显示原文／中英双语）和时间偏移。
+- 字幕可按区域分别设置字体、字号、颜色、不透明度、字间距、字幕显示方式（译文优先／仅显示原文／双语，选项跟着「数据库语言」变化）和时间偏移。
 - 在设置程序的「位置预览」页可以预览并拖动、缩放各个字幕区域，也能选用 `hud-layout.json` 布局文件。
 - 字幕以透明覆盖层绘制，不会抢走游戏焦点。
 
@@ -355,9 +355,9 @@ Larp\mods\
 
 双击 `HearClear-Setup.exe`，或者在游戏内按 `Ctrl + Shift + U` 打开。设置分为八个页面：
 
-- **通用**：界面语言（跟随系统／简体中文／English）、数据库语言（简体中文、繁體中文、한국어、Русский，选择时会提示各频道覆盖情况）、默认显示开关、字幕显示方式（中文优先／仅显示原文／中英双语）、资源目录、界面布局与全局快捷键。
+- **通用**：界面语言（跟随系统／简体中文／English）、数据库语言（简体中文、繁體中文、한국어、Русский，选择时会提示各频道覆盖情况）、默认显示开关、字幕显示方式（译文优先／仅显示原文／双语，选项跟着「数据库语言」变化）、资源目录、界面布局与全局快捷键。
 - **频道状态**：四个频道各自的开关、快捷键，以及资源状态和游戏内状态（未安装、已安装 · 待加载、已加载、加载失败、显示中）。
-- **字体与同步**：每个区域的字体和字间距，四个频道各自的字幕显示方式（中文优先／仅显示原文／中英双语）和时间微调（−5000 至 5000 毫秒），以及歌词样式。
+- **字体与同步**：每个区域的字体和字间距，四个频道各自的字幕显示方式（译文优先／仅显示原文／双语）和时间微调（−5000 至 5000 毫秒），以及歌词样式。
 - **配色与字号**：每个区域的颜色、不透明度和字号（含警频播报与警情卡的小字），以及「放不下时自动缩字」开关。
 - **警频与警情**：警频显示模式（仅播报／播报＋警情卡／仅警情卡）、警情卡外观（常驻文字卡／动态状态卡）、播报条数、警情卡宽度（260–420 像素）；卡片宽度只作用于常驻文字卡。
 - **位置预览**：Windows 上用真实的 HUD 渲染器画出字幕、歌词、警情卡的实际样子；拖动即可移动、拖边改大小，靠近边缘或中线会自动吸附并显示参考线，空格切换选区、方向键微调，可一键「重置位置与大小」，也可全屏预览。

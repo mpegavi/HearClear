@@ -5,7 +5,6 @@ import {
   CHANNEL_ROWS,
   FONT_ROWS,
   channelDisplayField,
-  globalDisplayLabel,
   policeIsUpstream,
   type Field,
   type FieldOpts,
@@ -595,7 +594,8 @@ function controlHtml(field: Field, value: unknown, disabled: boolean, id: string
       return `<label class="switch"><input id="${id}" type="checkbox" data-path="${path}" data-kind="bool" ${value ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span class="switch-track"></span></label>`
     case 'segmented': {
       const current = String(value ?? '')
-      return `<div class="segmented" id="${id}" role="radiogroup">${(field.options ?? [])
+      const options = field.optionsFor?.(state.settings) ?? field.options ?? []
+      return `<div class="segmented" id="${id}" role="radiogroup">${options
         .map(
           (opt) =>
             `<button type="button" role="radio" class="seg-btn" data-seg-path="${path}" data-seg-value="${esc(opt.value)}" aria-checked="${current === opt.value}" ${disabled ? 'disabled' : ''}>${esc(opt.label)}</button>`,
@@ -604,7 +604,7 @@ function controlHtml(field: Field, value: unknown, disabled: boolean, id: string
     }
     case 'select': {
       const current = value == null ? '' : String(value)
-      const opts = (field.options ?? [])
+      const opts = (field.optionsFor?.(state.settings) ?? field.options ?? [])
         .map((opt) => `<option value="${esc(opt.value)}" ${current === opt.value ? 'selected' : ''}>${esc(opt.label)}</option>`)
         .join('')
       return `<div class="select-wrap"><select id="${id}" class="select-native" data-path="${path}" data-kind="select" data-nullable="${field.nullable ? 1 : 0}" ${disabled ? 'disabled' : ''}>${opts}</select>${ICON_CHEVRON}</div>`
@@ -883,7 +883,7 @@ function renderFontPage(): string {
       unit: 'px',
       placeholder: '0',
     }
-    const display = row.channel ? channelDisplayField(row.channel, globalDisplayLabel(state.settings)) : undefined
+    const display = row.channel ? channelDisplayField(row.channel, state.settings) : undefined
     const offset: Field | undefined = row.channel
       ? {
           path: `subtitle_styles.${row.channel}.offset_ms`,
@@ -2478,7 +2478,7 @@ function renderAboutPage(): string {
       title: '识别与字幕',
       items: [
         '电台与播客、音乐歌词（含剧情歌曲）、NPC 对白、警频播报四个独立频道，各装各的。',
-        '每个频道可单独选显示语言：中文优先 / 仅显示原文 / 中英双语。',
+        '每个频道可单独选字幕显示方式，选项跟着「数据库语言」变化。',
         '警频播报可以同时上屏多条，并配一张实时更新的警情卡（常驻文字卡 / 动态状态卡两种外观）。',
       ],
     },
