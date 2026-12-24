@@ -12,7 +12,7 @@ import {
   type TabDef,
   tabs,
 } from './controls'
-import { cancelInstall, channelLive, checkAppUpdate, checkUpdates, installSelected, launchAppUpdate, pickPath, previewFrame, previewLayout, resourceStatus, saveSettings, type InstallItem } from './api'
+import { cancelInstall, channelLive, checkAppUpdate, checkUpdates, installSelected, installViceHook, launchAppUpdate, pickPath, previewFrame, previewLayout, resourceStatus, saveSettings, vicehookStatus, type InstallItem } from './api'
 import { deletePath, getPath, sameJson, setPath } from './paths'
 import { isDirty, isModified, redrawPage, resetPaths, setRedraw, state } from './state'
 
@@ -174,6 +174,7 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
     drawCurrentPage()
     if (retryUpdates) void runUpdateCheck()
     if (state.page === 'channels') void refreshChannelLive()
+    if (state.page === 'about') void refreshViceHookStatus()
   })
 
   const search = el<HTMLInputElement>('search')
@@ -308,6 +309,10 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
     }
     if (target.closest('[data-action="check-app-update"]')) {
       void runAppUpdate()
+      return
+    }
+    if (target.closest('[data-action="install-vicehook"]')) {
+      void runViceHookInstall()
       return
     }
     if (target.closest('[data-action="install-selected"]')) {
@@ -2200,6 +2205,42 @@ export async function runAppUpdate(): Promise<void> {
   }
 }
 
+/// 关于页：读取 ViceHook 的本地安装状态（未安装 / 版本 / 位置）。
+export async function refreshViceHookStatus(): Promise<void> {
+  if (state.vicehookBusy) return
+  try {
+    const status = await vicehookStatus()
+    state.vicehook = status
+    if (state.page === 'about') drawCurrentPage()
+  } catch {
+    // 检测失败（例如开发预览没有后端）不打扰界面，状态按未检测显示。
+  }
+}
+
+/// 关于页：下载、校验并安装/更新 ViceHook（官方仓库，Windows）。
+export async function runViceHookInstall(): Promise<void> {
+  if (state.vicehookBusy) return
+  state.vicehookBusy = true
+  state.vicehookText = '正在检查 ViceHook 最新版本…'
+  state.vicehookDone = 0
+  state.vicehookTotal = 0
+  if (state.page === 'about') drawCurrentPage()
+  try {
+    const status = await installViceHook()
+    state.vicehook = status
+    if (!state.vicehookText) {
+      state.vicehookText = status.installed
+        ? `ViceHook 已就绪${status.version ? `（v${status.version}）` : ''}。在「频道状态」打开「读取游戏状态（ViceHook）」后生效。`
+        : '安装完成，但没有检测到 ViceHook.dll。'
+    }
+  } catch (error) {
+    state.vicehookText = typeof error === 'string' ? error : String(error)
+  } finally {
+    state.vicehookBusy = false
+    if (state.page === 'about') drawCurrentPage()
+  }
+}
+
 export async function runUpdateCheck(): Promise<void> {
   if (state.updatesBusy) return
   state.updatesBusy = true
@@ -2436,6 +2477,26 @@ function renderAboutPage(): string {
         }
       </div>
       <button type="button" class="btn primary about-update-btn" data-action="check-app-update" ${state.appUpdateBusy ? 'disabled' : ''}>${state.appUpdateBusy ? '正在处理…' : '检查新版本'}</button>
+    </div>
+  </section>
+  <section class="adv-section card about-update-card">
+    <div class="about-update-row">
+      <div class="about-update-info">
+        <h3 class="adv-section-title">游戏数据（ViceHook）</h3>
+        <p class="about-update-lead">${
+          state.vicehook?.installed
+            ? `已安装${state.vicehook.version ? ` <b>v${esc(state.vicehook.version)}</b>` : '（版本未知）'} · ${esc(state.vicehook.directory)}`
+            : '未安装 · 可选组件'
+        }。安装后可以在「频道状态」打开「读取游戏状态（ViceHook，实验）」；没有安装时 HearClear 照常用音频指纹识别。</p>
+        <p class="about-update-lead">只从官方仓库 <b>0x000NULL/vicehook</b> 下载，按发布页的 SHA-256 校验后调用官方安装器，只装核心组件（不含菜单）；需要先关闭游戏。安装与更新都会自动识别本机加载器（LARP / VODKA / VIctory 等）。</p>
+        <p class="about-update-status" id="about-vicehook-status">${esc(state.vicehookText || (state.vicehook ? (state.vicehook.installed ? '已安装' : '尚未安装') : '尚未检测'))}</p>
+        ${
+          state.vicehookBusy && state.vicehookTotal > 0
+            ? `<div class="about-update-progress"><div style="width:${Math.min(100, (state.vicehookDone / state.vicehookTotal) * 100).toFixed(1)}%"></div></div>`
+            : ''
+        }
+      </div>
+      <button type="button" class="btn primary about-update-btn" data-action="install-vicehook" ${state.vicehookBusy ? 'disabled' : ''}>${state.vicehookBusy ? '正在处理…' : state.vicehook?.installed ? '更新 ViceHook' : '安装 ViceHook'}</button>
     </div>
   </section>
   <section class="adv-section card">

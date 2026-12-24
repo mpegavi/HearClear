@@ -62,6 +62,10 @@ pub struct Library {
     /// Raw `tracks.id` per row; for unified packs this is `variant:source`,
     /// the string upstream's stream index catalog stores.
     stream_identities: HashMap<i64, String>,
+    /// 游戏音频身份（stream / wave / container / voice hash）到 track 行号的索引，
+    /// 供游戏数据探针按身份直接找到字幕。
+    #[allow(dead_code)]
+    game_identity: crate::game_identity::GameIdentityIndex,
 }
 
 enum References {
@@ -895,6 +899,13 @@ impl Library {
         } else {
             None
         };
+        let mut identity_rows = Vec::new();
+        if let Ok(mut rows) = database.prepare("SELECT n, id, info FROM tracks") {
+            while rows.step().unwrap_or(false) {
+                identity_rows.push((rows.integer(0), rows.text(1), rows.text(2)));
+            }
+        }
+        let game_identity = crate::game_identity::GameIdentityIndex::build(identity_rows);
         Ok(Self {
             database,
             subtitles,
@@ -919,7 +930,14 @@ impl Library {
             variant_representative,
             variant_groups,
             reference_identities,
+            game_identity,
         })
+    }
+
+    /// 从字幕库元数据建好的游戏音频身份索引。
+    #[allow(dead_code)]
+    pub fn game_identity(&self) -> &crate::game_identity::GameIdentityIndex {
+        &self.game_identity
     }
 
     pub fn mission_lyrics_path(&self) -> Option<&Path> {

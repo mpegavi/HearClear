@@ -11,6 +11,7 @@ mod dialogs;
 mod install;
 mod net;
 mod preview;
+mod vicehook;
 
 use std::{
     collections::BTreeMap,
@@ -821,6 +822,41 @@ fn current_exe_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "找不到程序所在目录。".to_owned())
 }
 
+/// 可选组件 ViceHook 的本地状态（是否已安装、版本、位置）。
+#[tauri::command]
+fn vicehook_status() -> Result<Value, String> {
+    let status = vicehook::status(&data_dir());
+    serde_json::to_value(status).map_err(|error| error.to_string())
+}
+
+/// 下载、校验并安装/更新 ViceHook；状态与下载进度通过事件回传。
+///
+/// 只在 Windows 上可用：安装器会用官方脚本把 `ViceHook.dll` 放进与 `HearClear.dll`
+/// 相同的 mods 目录（以及本机其它已识别的加载器目录），只装核心组件，不装菜单。
+#[tauri::command]
+async fn install_vicehook(app: tauri::AppHandle) -> Result<Value, String> {
+    let directory = data_dir();
+    let status_handle = app.clone();
+    let progress_handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let cancel = AtomicBool::new(false);
+        vicehook::install(
+            &directory,
+            &cancel,
+            &move |text: String| {
+                let _ = status_handle.emit("vicehook-status", json!({ "text": text }));
+            },
+            &move |done: u64, total: u64| {
+                let _ = progress_handle
+                    .emit("vicehook-progress", json!({ "done": done, "total": total }));
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    result.and_then(|status| serde_json::to_value(status).map_err(|error| error.to_string()))
+}
+
 /// 原生文件/目录选择窗口：`kind` 为 `file`（界面布局 JSON）或 `directory`（资源目录）。
 #[tauri::command]
 fn pick_path(app: tauri::AppHandle, kind: String) -> Result<Option<String>, String> {
@@ -1051,6 +1087,8 @@ fn main() {
             cancel_install,
             check_app_update,
             launch_app_update,
+            vicehook_status,
+            install_vicehook,
             pick_path,
             channel_live,
             preview_frame

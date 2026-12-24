@@ -5,6 +5,7 @@ import {
   drawCurrentPage,
   refreshChannelLive,
   refreshResourceStatus,
+  refreshViceHookStatus,
   renderShell,
   resetPreviewCache,
   setNotice,
@@ -46,7 +47,17 @@ async function main(): Promise<void> {
     state.appUpdateTotal = event.payload.total
     if (state.page === 'about') drawCurrentPage()
   })
+  await listen<{ text: string }>('vicehook-status', (event) => {
+    state.vicehookText = event.payload.text
+    if (state.page === 'about') drawCurrentPage()
+  })
+  await listen<{ done: number; total: number }>('vicehook-progress', (event) => {
+    state.vicehookDone = event.payload.done
+    state.vicehookTotal = event.payload.total
+    if (state.page === 'about') drawCurrentPage()
+  })
   await refreshResourceStatus()
+  void refreshViceHookStatus()
   if (boot.loadError) setNotice(boot.loadError, true)
   drawCurrentPage()
   // 频道页的「游戏内状态」跟着游戏里的快捷键刷新：停留在频道页时约 650ms 轮询一次。

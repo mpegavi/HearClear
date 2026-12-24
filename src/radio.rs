@@ -460,6 +460,9 @@ pub struct Radio {
     reference_source: &'static str,
     analyzer: Analyzer,
     pending: Option<(Match, u32)>,
+    /// 游戏数据探针（ViceHook）这一拍给出的身份命中；有它时跳过指纹查询，
+    /// 没有时照常走音频指纹。
+    identity: Option<Match>,
     locked: Option<Match>,
     cached: Option<Playable>,
     channel: Channel,
@@ -3361,6 +3364,7 @@ impl Radio {
             reference_source,
             analyzer: Analyzer::new(),
             pending: None,
+            identity: None,
             locked: None,
             cached: None,
             channel,
@@ -4208,6 +4212,11 @@ impl Radio {
         self.quiet_since = None;
         self.attempted_windows += 1;
         let mut samples = shared_resample(input, rate, config.rate);
+        // 游戏数据探针（ViceHook）给的身份命中：直接当作已确认的匹配，
+        // 这一窗不再查指纹；探针没结果或对不上时这里是 None。
+        let identity_hit = self
+            .identity
+            .filter(|hit| (time - hit.observed_at).abs() <= 2.0);
         // L03: this window's identity for every nomination pushed below.
         // N02: set it before any probe/early return and collect stream
         // nominations for every valid view once here, so a probe hint or an
@@ -4222,7 +4231,10 @@ impl Radio {
             || self.locked.is_some_and(|locked| {
                 (0.0..=config.coast + 0.6).contains(&(time - locked.observed_at))
             });
-        if self.channel == Channel::Npc && !npc_audible(&samples, config.rate, continuing) {
+        if self.channel == Channel::Npc
+            && identity_hit.is_none()
+            && !npc_audible(&samples, config.rate, continuing)
+        {
             self.diag.npc_reject_volume += 1;
             if self.locked.is_none() {
                 self.pending = None;
@@ -4255,7 +4267,9 @@ impl Radio {
                 }
             }
         }
-        let matched = if self.channel == Channel::Music {
+        let matched = if let Some(hit) = identity_hit {
+            Some(hit)
+        } else if self.channel == Channel::Music {
             let tail = (1.5 * f64::from(config.rate)).round() as usize;
             let quick = if samples.len() > tail {
                 self.probe(&samples[samples.len() - tail..], time)?.found()
@@ -4302,6 +4316,7 @@ impl Radio {
         // 上游 protocol 2 保留原生多声道、对对话/警频逐视图查询；这里用同一套
         // 逻辑处理任意路数，立体声时就是原来的「mid + 左 + 右」。
         let has_side = probes_side_views(self.channel)
+            && identity_hit.is_none()
             && views.len() > 1
             && views[1..].iter().any(|view| channels_differ(view, input));
         let mut chosen_view = input_index;
@@ -4548,6 +4563,7 @@ impl Radio {
             .is_some_and(|old| time - old.observed_at <= coast);
         let matched = if matches!(self.channel, Channel::Radio | Channel::Music)
             && !following
+            && identity_hit.is_none()
             && view_level_db(views[chosen_view], level_tail) < MEDIA_LOCK_FLOOR_DB
         {
             None
@@ -4799,6 +4815,62 @@ impl Radio {
         self.media_filter
             && self.media_gate.blocked()
             && matches!(self.channel, Channel::Radio | Channel::Music)
+    }
+
+    /// 把探针的一帧结果映射成本频道的一条已确认匹配；身份对不上返回 `None`。
+    fn game_identity_match(
+        &self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+        time: f64,
+    ) -> Option<Match> {
+        let identity = self.library.game_identity();
+        let make = |track: i64, position: f64| {
+            self.library.tracks.contains_key(&track).then(|| Match {
+                track,
+                position: position.max(0.0),
+                observed_at: time,
+                waveform: true,
+                alternate: false,
+                continuation: false,
+            })
+        };
+        match self.channel {
+            Channel::Radio | Channel::Music => {
+                let state = snapshot.radio.as_ref()?;
+                if !(state.position.is_finite() && state.position >= 0.0) {
+                    return None;
+                }
+                let track = identity
+                    .lookup_any_u32(state.entry_hash)
+                    .or_else(|| identity.lookup_any_u32(state.stream_hash))
+                    .or_else(|| identity.lookup_any_u32(state.stream_hash & 0x1fff_ffff))?;
+                let position = if state.duration > 0.0 && state.position > state.duration {
+                    state.duration
+                } else {
+                    state.position
+                };
+                make(track, position)
+            }
+            Channel::Npc | Channel::Police => {
+                let mut best: Option<(i64, f64)> = None;
+                for speech in &snapshot.speeches {
+                    if !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+                        continue;
+                    }
+                    let Some(track) = identity.speech_track(speech.container, speech.wave) else {
+                        continue;
+                    };
+                    if make(track, 0.0).is_none() {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, elapsed)| speech.elapsed > elapsed) {
+                        best = Some((track, speech.elapsed));
+                    }
+                }
+                let (track, elapsed) = best?;
+                make(track, elapsed)
+            }
+        }
     }
 
     /// Publish the reference rows of a freshly locked media line as a hint for
@@ -15676,6 +15748,20 @@ impl Stream {
             self.retry,
             self.interval,
         )
+    }
+
+    /// 把游戏数据探针（ViceHook）的一帧结果接到识别上：身份对得上时，下一窗
+    /// 直接当作已确认命中、跳过指纹查询；探针失效或对不上时清空，照常走指纹。
+    pub fn apply_game_audio(
+        &mut self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+        time: f64,
+    ) {
+        self.radio.identity = if snapshot.fresh() {
+            self.radio.game_identity_match(snapshot, time)
+        } else {
+            None
+        };
     }
 
     /// Push contiguous mono PCM. `end` is the time of the sample after the packet.

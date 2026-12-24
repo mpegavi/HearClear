@@ -169,6 +169,7 @@ export const tabs: TabDef[] = [
             control: 'toggle',
             disabled: (s) => s.npc_mode !== 'completion',
           },
+          { path: 'game_data', label: '读取游戏状态（ViceHook，实验）', desc: '安装 ViceHook 后读取游戏内的通缉星级等状态，让警情卡与字幕时机更准；未安装或游戏版本不支持时自动忽略。ViceHook 可在「关于」页安装与更新（只装核心组件，不含菜单）', control: 'toggle' },
         ],
       },
     ],

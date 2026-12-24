@@ -674,6 +674,10 @@ pub struct Settings {
     /// 首句探测策略，这个开关对它是空操作。
     #[serde(default)]
     pub npc_completion_startup: bool,
+    /// 安装 ViceHook 时是否读取游戏状态（通缉星级等）。实验开关，默认关闭；
+    /// 只在检测到可用的 ViceHook 时生效，没有或读不到时自动退回纯音频识别。
+    #[serde(default)]
+    pub game_data: bool,
     pub settings_hotkey: Option<Hotkey>,
     pub toggle_hotkey: Option<Hotkey>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -698,6 +702,7 @@ impl Default for Settings {
             media_stereo_filter: true,
             npc_mode: NpcMode::default(),
             npc_completion_startup: false,
+            game_data: false,
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
             channel_hotkeys: None,

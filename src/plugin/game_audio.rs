@@ -1,0 +1,617 @@
+//! 可选的游戏音频身份探针（只读）。
+//!
+//! 通过 ViceHook 的 `patternFind` / `memRead` 在游戏 1.0.2.1 的映像里定位电台管理器、
+//! 时钟、声音池和活动语音池，轮询当前电台/音乐槽位与语音音效的身份（entry hash、
+//! stream id、wave / container）和播放位置，写进全局快照，由各频道在下一包音频前取用。
+//! 不注入、不改内存、不调用游戏函数；锚点对不上或接口缺失时只记日志，频道照常走指纹。
+
+use std::{
+    ffi::{c_void, CString},
+    path::Path,
+    sync::{Mutex, OnceLock},
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::game_identity::{GameAudioSnapshot, GameRadioState, GameSpeech};
+
+use super::game_data::MemoryApi;
+
+const GAME_FLOOR: usize = 0x1_0000_0000;
+const MAX_RADIO_SECONDS: f64 = 3.0 * 60.0 * 60.0;
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+const PAT_IS_RADIO_RETUNING_INNER: &str =
+    "48 83 EC 28 48 8B 0D ? ? ? ? E8 ? ? ? ? 48 85 C0 74 0C 83 B8 ? ? ? ? 03";
+const PAT_GET_PLAYER_RADIO_IDX_INNER: &str =
+    "48 83 EC 28 48 8B 0D ? ? ? ? E8 ? ? ? ? 48 85 C0 74 13 48 8B 0D ? ? ? ?";
+const PAT_AUDIO_IS_MUSIC_PLAYING_HASH: &str =
+    "48 B9 C5 03 A0 7B C1 05 11 B0 48 89 08 EB C2";
+const PAT_RADIO_CLOCK_MGR: &str = "B8 60 16 00 00 48 03 05 ? ? ? ? C3";
+const PAT_SOUND_POOL_BUCKETS: &str =
+    "4C 8B 0D ? ? ? ? 4D 85 C9 74 D3 41 F6 C0 10 75 2B 4C 69 C2 D0 8A 00 00";
+const PAT_SPEECH_SOUND: &str =
+    "48 8D 05 ? ? ? ? 48 8D 8E 26 01 00 00 48 89 06 C7 86 08 01 00 00 FF FF FF FF";
+const PAT_ACTIVE_SPEECH_POOL: &str =
+    "48 8B 05 ? ? ? ? 83 78 0C 00 0F 84 ? ? ? ? C5 FA 10 35";
+
+static SNAPSHOT: OnceLock<Mutex<GameAudioSnapshot>> = OnceLock::new();
+
+/// 最近一次探针结果；探针没启动或没更新时 `fresh()` 为假，频道会退回指纹。
+pub(super) fn snapshot() -> GameAudioSnapshot {
+    SNAPSHOT
+        .get()
+        .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()))
+        .unwrap_or_default()
+}
+
+fn publish(next: GameAudioSnapshot) {
+    let slot = SNAPSHOT.get_or_init(|| Mutex::new(GameAudioSnapshot::default()));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = next;
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+struct Anchors {
+    g_radio_manager_slot: Option<usize>,
+    g_radio_clock_mgr_slot: Option<usize>,
+    g_sound_pool_buckets_slot: Option<usize>,
+    g_sound_slot_stride: Option<usize>,
+    vt_speech_sound: Option<usize>,
+    g_active_speech_pool_slot: Option<usize>,
+    has_radio: bool,
+    has_speech: bool,
+}
+
+struct Mem {
+    api: MemoryApi,
+}
+
+impl Mem {
+    fn read(&self, addr: usize, out: &mut [u8]) -> bool {
+        addr >= GAME_FLOOR
+            && !out.is_empty()
+            && unsafe {
+                (self.api.mem_read)(
+                    addr as *const c_void,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                )
+            } != 0
+    }
+
+    fn copy<T: Copy>(&self, addr: usize) -> Option<T> {
+        let mut value = std::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: `bytes` covers exactly one `T`; `read` either fills all of it or
+        // the value is never assumed initialized.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), std::mem::size_of::<T>())
+        };
+        if !self.read(addr, bytes) {
+            return None;
+        }
+        Some(unsafe { value.assume_init() })
+    }
+
+    fn readable(&self, addr: usize, len: usize) -> bool {
+        if len == 0 || len > 0x40_0000 {
+            return false;
+        }
+        let mut probe = vec![0u8; len];
+        self.read(addr, &mut probe)
+    }
+
+    fn ptr(&self, addr: usize) -> Option<usize> {
+        self.copy::<usize>(addr)
+    }
+
+    fn u8(&self, addr: usize) -> Option<u8> {
+        self.copy::<u8>(addr)
+    }
+
+    fn u16(&self, addr: usize) -> Option<u16> {
+        self.copy::<u16>(addr)
+    }
+
+    fn u32(&self, addr: usize) -> Option<u32> {
+        self.copy::<u32>(addr)
+    }
+
+    fn u64(&self, addr: usize) -> Option<u64> {
+        self.copy::<u64>(addr)
+    }
+
+    fn i32(&self, addr: usize) -> Option<i32> {
+        self.copy::<i32>(addr)
+    }
+
+    fn f64(&self, addr: usize) -> Option<f64> {
+        self.copy::<f64>(addr)
+    }
+}
+
+fn pattern_address(api: &MemoryApi, pattern: &str) -> Option<usize> {
+    let c = CString::new(pattern).ok()?;
+    let mut count = 0i32;
+    let address = unsafe { (api.pattern_find)(c.as_ptr(), &mut count) } as usize;
+    (address != 0 && count == 1).then_some(address)
+}
+
+fn resolve_rip(mem: &Mem, instr: usize, disp_offset: usize, instr_len: usize) -> Option<usize> {
+    let displacement = mem.i32(instr.checked_add(disp_offset)?)?;
+    let next = instr.checked_add(instr_len)? as isize;
+    next.checked_add(displacement as isize).map(|value| value as usize)
+}
+
+fn resolve_anchors(api: MemoryApi) -> Anchors {
+    let mem = Mem { api };
+    let mut anchors = Anchors::default();
+    let raws = |pattern: &str| pattern_address(&api, pattern);
+
+    if let Some(addr) = raws(PAT_IS_RADIO_RETUNING_INNER) {
+        anchors.g_radio_manager_slot = resolve_rip(&mem, addr + 4, 3, 7);
+    }
+    if anchors.g_radio_manager_slot.is_none() {
+        if let Some(addr) = raws(PAT_GET_PLAYER_RADIO_IDX_INNER) {
+            anchors.g_radio_manager_slot = resolve_rip(&mem, addr + 4, 3, 7);
+        }
+    }
+    if let Some(addr) = raws(PAT_RADIO_CLOCK_MGR) {
+        anchors.g_radio_clock_mgr_slot = resolve_rip(&mem, addr + 5, 3, 7);
+    }
+    if let Some(addr) = raws(PAT_SOUND_POOL_BUCKETS) {
+        anchors.g_sound_pool_buckets_slot = resolve_rip(&mem, addr, 3, 7);
+        anchors.g_sound_slot_stride = resolve_rip(&mem, addr + 0x2D, 3, 7);
+    }
+    let rip_target = |pattern: &str| {
+        let addr = pattern_address(&api, pattern)?;
+        let target = resolve_rip(&mem, addr, 3, 7)?;
+        let end = api.game_base.checked_add(api.image_size)?;
+        (target >= api.game_base && target < end).then_some(target)
+    };
+    anchors.vt_speech_sound = rip_target(PAT_SPEECH_SOUND);
+    anchors.g_active_speech_pool_slot = rip_target(PAT_ACTIVE_SPEECH_POOL);
+    // 两份电台特征里至少一个、以及时钟，才算电台探针就绪。
+    let _ = raws(PAT_AUDIO_IS_MUSIC_PLAYING_HASH);
+    anchors.has_radio = anchors.g_radio_manager_slot.is_some()
+        && anchors.g_radio_clock_mgr_slot.is_some();
+    anchors.has_speech = anchors.vt_speech_sound.is_some()
+        && anchors.g_active_speech_pool_slot.is_some()
+        && anchors.g_sound_pool_buckets_slot.is_some()
+        && anchors.g_sound_slot_stride.is_some();
+    anchors
+}
+
+fn anchor_count(anchors: &Anchors) -> (usize, usize) {
+    let values = [
+        anchors.g_radio_manager_slot,
+        anchors.g_radio_clock_mgr_slot,
+        anchors.g_sound_pool_buckets_slot,
+        anchors.g_sound_slot_stride,
+        anchors.vt_speech_sound,
+        anchors.g_active_speech_pool_slot,
+    ];
+    (
+        values.iter().filter(|value| value.is_some()).count(),
+        values.len(),
+    )
+}
+
+fn valid_wave(wave: u32) -> bool {
+    wave != 0 && wave != u32::MAX
+}
+
+// ---- 语音音效（NPC / 警频） ----------------------------------------------
+
+const BUCKET_BYTES: usize = 0x8AD0;
+const GENERATIONS: usize = 0x6208;
+const LIVE_GENERATIONS: usize = 0x7608;
+const SOUND_SLOTS: usize = (LIVE_GENERATIONS - GENERATIONS) / 4;
+const REQUEST_SLOTS: usize = (GENERATIONS - 0x60A0) / 2;
+
+struct SpeechSound {
+    wave: u32,
+    container: u32,
+    elapsed_ms: u32,
+}
+
+fn resolve_speech_handle(mem: &Mem, anchors: &Anchors, handle: u64) -> Option<SpeechSound> {
+    let generation = handle as u32;
+    let slot = (handle >> 32) as usize & 0x7FF;
+    let bucket_id = (handle >> 48) as usize & 0xF;
+    let high = handle & (1 << 52) != 0;
+    if generation == 0 || slot >= SOUND_SLOTS || bucket_id == 0xF {
+        return None;
+    }
+    let stride_addr = anchors.g_sound_slot_stride?;
+    let [stride, request_stride, count] = mem.copy::<[u32; 3]>(stride_addr)?;
+    let buckets = mem.ptr(anchors.g_sound_pool_buckets_slot?)?;
+    if buckets < GAME_FLOOR || bucket_id >= count as usize || stride < 0x130 {
+        return None;
+    }
+    let bucket = buckets.checked_add(bucket_id.checked_mul(BUCKET_BYTES)?)?;
+    if !mem.readable(bucket, BUCKET_BYTES) {
+        return None;
+    }
+    let capacity = mem.u16(bucket + 0x8AA8)? as usize;
+    if slot >= capacity || capacity > SOUND_SLOTS {
+        return None;
+    }
+    let table = if high { LIVE_GENERATIONS } else { GENERATIONS };
+    let generation_addr = bucket + table + slot * 4;
+    if mem.u32(generation_addr)? != generation {
+        return None;
+    }
+    let base = mem.ptr(bucket + 0x8AB8)?;
+    let address = base.checked_add(slot.checked_mul(stride as usize)?)?;
+    if base < GAME_FLOOR
+        || !mem.readable(address, 0x130)
+        || mem.ptr(address) != anchors.vt_speech_sound
+        || mem.u8(address + 0xFE)? & 3 != 2
+    {
+        return None;
+    }
+    let request = mem.u16(address + 0x128)? as usize;
+    let request_count = mem.u16(bucket + 0x8AAE)? as usize;
+    let requests = mem.ptr(bucket + 0x8AC0)?;
+    let (wave, container) = if requests >= GAME_FLOOR
+        && request < request_count
+        && request_count <= REQUEST_SLOTS
+        && request_stride >= 12
+    {
+        let payload = requests.checked_add(request.checked_mul(request_stride as usize)?)?;
+        let [wave, _, container] = mem.copy::<[u32; 3]>(payload)?;
+        (wave, container)
+    } else {
+        (0, 0)
+    };
+    let [elapsed_ms, _duration_ms] = mem.copy::<[u32; 2]>(address + 0x114)?;
+    (mem.u32(generation_addr)? == generation).then_some(SpeechSound {
+        wave,
+        container,
+        elapsed_ms,
+    })
+}
+
+fn speech_sound(mem: &Mem, anchors: &Anchors, player: usize) -> Option<SpeechSound> {
+    [0x1C8usize, 0x08, 0x10].into_iter().find_map(|offset| {
+        let handle = mem.u64(player.checked_add(offset)?)?;
+        resolve_speech_handle(mem, anchors, handle)
+    })
+}
+
+fn speech_playing(mem: &Mem, active: usize) -> bool {
+    mem.u8(active + 0x2AC).is_some_and(|bits| bits & 2 != 0)
+        && mem.u32(active + 0x214) == Some(5)
+}
+
+/// 一条活动语音槽位：与参考实现相同的字段；`wave` 优先取播放器上的值，
+/// 缺失时退回音效请求里的 wave，另用 `player+0xA38` 的布局兜底警频用语。
+fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech> {
+    if !mem.readable(active, 0x2B0) || !speech_playing(mem, active) {
+        return None;
+    }
+    let player = mem.ptr(active + 0x1C8)?;
+    if !mem.readable(player, 0xA44) {
+        return None;
+    }
+    let handle = mem.u64(player + 0x1C8)?;
+    let sound = speech_sound(mem, anchors, player);
+    let request = sound.as_ref().map_or(0, |sound| sound.wave);
+    let [voice0, voice1, npc_wave, context, take] = mem.copy::<[u32; 5]>(player + 0xA30)?;
+    let dispatch_wave = mem.u32(player + 0xA38).unwrap_or(0);
+    let mut wave = if valid_wave(npc_wave) { npc_wave } else { 0 };
+    if wave == 0 && valid_wave(dispatch_wave) {
+        wave = dispatch_wave;
+    }
+    if wave == 0 && valid_wave(request) {
+        wave = request;
+    }
+    if valid_wave(wave) && valid_wave(request) && (wave ^ request) & 0x1FFF_FFFF != 0 {
+        return None;
+    }
+    if wave == 0 && (!valid_wave(context) || take == 0) {
+        return None;
+    }
+    if mem.ptr(active + 0x1C8) != Some(player) || mem.u64(player + 0x1C8) != Some(handle) {
+        return None;
+    }
+    let _ = (voice0, voice1);
+    let sound = sound?;
+    let elapsed = sound.elapsed_ms;
+    if elapsed == u32::MAX {
+        return None;
+    }
+    let container = sound.container;
+    (wave != 0).then_some(GameSpeech {
+        container,
+        wave,
+        elapsed: f64::from(elapsed) / 1000.0,
+    })
+}
+
+fn read_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
+    let mut out = Vec::new();
+    let Some(slot) = anchors.g_active_speech_pool_slot else {
+        return out;
+    };
+    let Some(pool) = mem.ptr(slot) else {
+        return out;
+    };
+    if pool < GAME_FLOOR || !mem.readable(pool, 0x34) {
+        return out;
+    }
+    let Some([stride, capacity, used]) = mem.copy::<[u32; 3]>(pool + 8) else {
+        return out;
+    };
+    let Some(flags) = mem.ptr(pool + 0x28) else {
+        return out;
+    };
+    let Some(mask) = mem.u32(pool + 0x30) else {
+        return out;
+    };
+    let Some(data) = mem.ptr(pool) else {
+        return out;
+    };
+    if stride != 0x2C0
+        || used == 0
+        || used > capacity
+        || capacity > 64
+        || mask == 0
+        || !mem.readable(flags, capacity as usize * 4)
+        || !mem.readable(data, capacity as usize * stride as usize)
+    {
+        return out;
+    }
+    for index in 0..capacity as usize {
+        let flag = mem.u32(flags + index * 4).unwrap_or(0);
+        if flag & mask != mask {
+            continue;
+        }
+        let active = data + index * stride as usize;
+        if let Some(speech) = read_speech(mem, anchors, active) {
+            out.push(speech);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+// ---- 电台 / 音乐 ----------------------------------------------------------
+
+struct RadioSlot {
+    sp: usize,
+    state: u32,
+    play_time: Option<f64>,
+    duration: f64,
+    stream318: usize,
+}
+
+fn read_slot_play_time(mem: &Mem, anchors: &Anchors, sp: usize) -> Option<f64> {
+    let start_time = mem.f64(sp + 0x80)?;
+    if !start_time.is_finite() || start_time < 0.0 {
+        return None;
+    }
+    let clock_mgr_base = mem.ptr(anchors.g_radio_clock_mgr_slot?)?;
+    if clock_mgr_base < GAME_FLOOR {
+        return None;
+    }
+    let clock_ref = mem.ptr(sp + 0x78)?;
+    if clock_ref < GAME_FLOOR {
+        return None;
+    }
+    let clock_id = mem.u16(clock_ref + 0x08)?;
+    if clock_id == 0xFFFF || clock_id > 0xCC {
+        return None;
+    }
+    let entry = clock_mgr_base
+        .checked_add(0x1660)?
+        .checked_add(usize::from(clock_id) * 0x468)?;
+    if mem.u8(entry + 0x3490)? == 0 {
+        return None;
+    }
+    let now = mem.f64(entry + 0x3030)?;
+    if !now.is_finite() {
+        return None;
+    }
+    let offset = mem.f64(sp + 0x88).unwrap_or(0.0);
+    let offset = if offset.is_finite() { offset } else { 0.0 };
+    Some(((now - start_time) + offset).max(0.0))
+}
+
+fn read_radio(mem: &Mem, anchors: &Anchors) -> Option<GameRadioState> {
+    let mgr = mem.ptr(anchors.g_radio_manager_slot?)?;
+    if mgr < GAME_FLOOR {
+        return None;
+    }
+    let ent = mem.ptr(mgr + 0x0F90)?;
+    if ent < GAME_FLOOR || !mem.readable(ent, 0x3E0) {
+        return None;
+    }
+    let powered_on = mem.u8(ent + 0x3D7)? != 0;
+    let radio_state = mem.u32(ent + 0x38C)?;
+    if !powered_on || radio_state == 0 || radio_state == 3 {
+        return None;
+    }
+    let station = mem.ptr(ent + 0x01C0)?;
+    if station < GAME_FLOOR || !mem.readable(station, 0x3B0) {
+        return None;
+    }
+    let play_b = mem.f64(station + 0x398).unwrap_or(0.0);
+    let mut best: Option<(i32, RadioSlot)> = None;
+    for index in 0..4usize {
+        let sp = mem.ptr(station + 0x020 + index * 8).unwrap_or(0);
+        if sp < GAME_FLOOR || !mem.readable(sp, 0x360) {
+            continue;
+        }
+        let state = mem.u32(sp + 0x94).unwrap_or(0);
+        let t80 = mem.f64(sp + 0x80).unwrap_or(0.0);
+        let duration_stream = mem.f64(sp + 0x350).unwrap_or(0.0);
+        let stream318 = mem.ptr(sp + 0x318).unwrap_or(0);
+        let duration = if duration_stream > 1.0 && duration_stream < MAX_RADIO_SECONDS {
+            duration_stream
+        } else {
+            0.0
+        };
+        let play_time = read_slot_play_time(mem, anchors, sp);
+        let matches_play_b = play_b > 0.0 && t80 > 0.0 && (t80 - play_b).abs() < 0.05;
+        let in_bounds = play_time.is_some_and(|pt| duration > 1.0 && pt >= 0.0 && pt <= duration + 1.0);
+        let mut score = 0i32;
+        if matches_play_b && state == 2 {
+            score += 1000;
+        } else if matches_play_b {
+            score += 400;
+        }
+        if state == 2 && in_bounds {
+            score += 200;
+        } else if state == 2 {
+            score += 50;
+        }
+        if stream318 >= GAME_FLOOR && in_bounds {
+            score += 100;
+        }
+        if duration > 1.0 {
+            score += 10;
+        }
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((
+                score,
+                RadioSlot {
+                    sp,
+                    state,
+                    play_time: play_time.filter(|t| (0.0..MAX_RADIO_SECONDS).contains(t)),
+                    duration,
+                    stream318,
+                },
+            ));
+        }
+    }
+    let (_, slot) = best?;
+    if slot.state != 2 {
+        return None;
+    }
+    let play_time = slot.play_time?;
+    let entry_ptr = mem.ptr(slot.sp + 0x2F8).unwrap_or(0);
+    let entry_hash = if entry_ptr >= GAME_FLOOR {
+        mem.u32(entry_ptr + 8).unwrap_or(0)
+    } else {
+        0
+    };
+    let stream_hash = if slot.stream318 >= GAME_FLOOR {
+        mem.ptr(slot.stream318 + 0x48)
+            .and_then(|p| (p >= GAME_FLOOR).then_some(p))
+            .and_then(|p| mem.ptr(p + 0xC0))
+            .and_then(|p| (p >= GAME_FLOOR).then_some(p))
+            .and_then(|p| mem.u32(p + 4))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if entry_hash == 0 && stream_hash == 0 {
+        return None;
+    }
+    Some(GameRadioState {
+        entry_hash,
+        stream_hash,
+        position: play_time.max(0.0),
+        duration: slot.duration,
+    })
+}
+
+// ---- 轮询线程 -------------------------------------------------------------
+
+pub(super) fn start(log: &Path) {
+    let Some(api) = super::game_data::memory_api() else {
+        return;
+    };
+    let log = log.to_path_buf();
+    let _ = thread::Builder::new()
+        .name("HearClear game probe".into())
+        .spawn(move || run(log, api));
+}
+
+fn run(log: std::path::PathBuf, api: MemoryApi) {
+    let anchors = resolve_anchors(api);
+    let (resolved, total) = anchor_count(&anchors);
+    super::record(
+        &log,
+        &format!(
+            "game probe: anchors {resolved}/{total} (radio={}, speech={})",
+            anchors.has_radio, anchors.has_speech
+        ),
+    );
+    if !anchors.has_radio && !anchors.has_speech {
+        super::record(
+            &log,
+            "game probe: no usable anchors for this game build; falling back to audio fingerprints",
+        );
+        return;
+    }
+    let mem = Mem { api };
+    let mut last_radio = (0u32, 0u32);
+    let mut last_speech = (0u32, 0u32);
+    let mut last_logged = Instant::now() - Duration::from_secs(10);
+    loop {
+        if !crate::wanted::game_data_enabled() {
+            publish(GameAudioSnapshot::default());
+            thread::sleep(POLL_INTERVAL);
+            continue;
+        }
+        let mut snapshot = GameAudioSnapshot {
+            updated: Some(Instant::now()),
+            ..GameAudioSnapshot::default()
+        };
+        if anchors.has_speech {
+            snapshot.speeches = read_speeches(&mem, &anchors);
+        }
+        if anchors.has_radio {
+            snapshot.radio = read_radio(&mem, &anchors);
+        }
+        if last_logged.elapsed() >= Duration::from_secs(2) {
+            if let Some(radio) = &snapshot.radio {
+                let key = (radio.entry_hash, radio.stream_hash);
+                if key != last_radio {
+                    last_radio = key;
+                    last_logged = Instant::now();
+                    super::record(
+                        &log,
+                        &format!(
+                            "game probe: radio entry=0x{:08X} stream=0x{:08X} pos={:.2}s/{:.2}s",
+                            radio.entry_hash, radio.stream_hash, radio.position, radio.duration
+                        ),
+                    );
+                }
+            } else {
+                last_radio = (0, 0);
+            }
+            if let Some(speech) = snapshot
+                .speeches
+                .iter()
+                .max_by(|left, right| left.elapsed.total_cmp(&right.elapsed))
+            {
+                let key = (speech.container, speech.wave);
+                if key != last_speech {
+                    last_speech = key;
+                    last_logged = Instant::now();
+                    super::record(
+                        &log,
+                        &format!(
+                            "game probe: speech container=0x{:08X} wave=0x{:08X} elapsed={:.2}s ({} active)",
+                            speech.container,
+                            speech.wave,
+                            speech.elapsed,
+                            snapshot.speeches.len()
+                        ),
+                    );
+                }
+            } else {
+                last_speech = (0, 0);
+            }
+        }
+        publish(snapshot);
+        thread::sleep(POLL_INTERVAL);
+    }
+}

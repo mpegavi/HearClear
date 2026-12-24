@@ -1,4 +1,4 @@
-import type { Bootstrap, ChannelLive, PreviewLayout, ResourceStatus, UpdateCheck } from './api'
+import type { Bootstrap, ChannelLive, PreviewLayout, ResourceStatus, UpdateCheck, ViceHookStatus } from './api'
 import { deletePath, getPath, sameJson, setPath } from './paths'
 
 export interface Notice {
@@ -57,6 +57,12 @@ export interface State {
   appUpdateText: string
   appUpdateDone: number
   appUpdateTotal: number
+  /// 可选组件 ViceHook（关于页）：本地状态、状态文字、下载进度与是否正在处理。
+  vicehook: ViceHookStatus | null
+  vicehookBusy: boolean
+  vicehookText: string
+  vicehookDone: number
+  vicehookTotal: number
   saving: boolean
   notice: Notice | null
 }
@@ -96,6 +102,11 @@ export const state: State = {
   appUpdateText: '',
   appUpdateDone: 0,
   appUpdateTotal: 0,
+  vicehook: null,
+  vicehookBusy: false,
+  vicehookText: '',
+  vicehookDone: 0,
+  vicehookTotal: 0,
   saving: false,
   notice: null,
 }

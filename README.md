@@ -56,6 +56,8 @@ These limits are fixed in the code and are not settings; only the stereo filter 
 | Silence gate | −65 dBFS |
 | Line hold and minimum gap between switches | reading time 2.4–7.0 s; minimum switch gap 0.85–1.45 s (police 0.8–1.2 s) |
 
+The settings app can also download and install [ViceHook](https://github.com/0x000NULL/vicehook), a third-party script hook, from its official releases after checking the SHA-256, and update it later. With ViceHook installed and the experimental 「读取游戏状态（ViceHook）」 switch on, HearClear reads the game's audio playback identity (radio/music slots and active speech sounds) to lock a line directly and skip fingerprint queries, and reads the in-game wanted level for the police card; when no identity matches, or without ViceHook, it falls back to the audio fingerprints.
+
 ### How it looks
 
 Lyrics can scroll or stay on a single line, with the current line picked out and the neighbours dimmed. Radio history stays on screen while people talk quickly, so you can read back instead of replaying. Street dialogue uses the speaker's name from the subtitle catalogue as its prefix, falling back to a generic label when the catalogue has no name.
@@ -134,6 +136,8 @@ HearClear 是个跟着游戏一起起来的 Windows Mod：它在后台听游戏�
 | NPC 音量门 | 起始 −42 dBFS，续跟 −48 dBFS |
 | 静音门 | −65 dBFS |
 | 单句停留 / 换句最小间隔 | 朗读估计 2.4–7.0 秒；换句最小间隔 0.85–1.45 秒（警频 0.8–1.2 秒） |
+
+设置程序还可以从官方发布页下载并安装第三方脚本钩子 [ViceHook](https://github.com/0x000NULL/vicehook)，安装前校验 SHA-256，之后也能在线更新。装了 ViceHook 并在「频道状态」打开实验开关「读取游戏状态（ViceHook）」后，HearClear 会读取游戏音频的播放身份（电台/音乐槽位与正在播放的语音音效），直接锁定并跳过指纹查询，同时读取游戏里的通缉星级供警情卡使用；身份对不上或没有 ViceHook 时照常回退到音频指纹。
 
 ### 表现形式
 

@@ -1,0 +1,486 @@
+//! 可选的游戏数据前置：ViceHook 的安装与更新。
+//!
+//! HearClear 本身不附带也不依赖 ViceHook；这里只在用户主动点击安装时，从官方仓库
+//! `0x000NULL/vicehook` 下载最新版 zip、按发布页旁边的 `.sha256` 校验，解压后调用它自带的
+//! `install.ps1`（`-Menu None -NoPrompt`，只装核心组件，不装菜单）把文件放进 mods 目录。
+//! 装在和 `HearClear.dll` 同一个目录里；检测到已有安装时会记录版本，方便之后比较更新。
+
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::net::Fetcher;
+
+pub const REPO: &str = "0x000NULL/vicehook";
+const RELEASES_ATOM: &str = "https://github.com/0x000NULL/vicehook/releases.atom";
+const DOWNLOAD_BASE: &str = "https://github.com/0x000NULL/vicehook/releases/download";
+const DLL_NAME: &str = "ViceHook.dll";
+/// 我们写入安装记录的元数据；官方安装器写的 `ViceHook-installed.json` 也会读。
+const META_NAME: &str = "hearclear-vicehook.json";
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(240);
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Status {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub directory: String,
+    pub dll: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub version: String,
+}
+
+fn normalize_version(text: &str) -> Option<String> {
+    let version = text.trim().trim_start_matches(['v', 'V']);
+    (!version.is_empty() && version.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+'))
+        .then(|| version.to_owned())
+}
+
+/// 已安装版本：优先读我们写的元数据，其次读 ViceHook 安装器写的 `ViceHook-installed.json`。
+pub fn installed_version(directory: &Path) -> Option<String> {
+    for name in [META_NAME, "ViceHook-installed.json"] {
+        let Ok(text) = fs::read_to_string(directory.join(name)) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(version) = value
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .and_then(normalize_version)
+        {
+            return Some(version);
+        }
+    }
+    None
+}
+
+pub fn status(directory: &Path) -> Status {
+    let dll = directory.join(DLL_NAME);
+    let installed = dll.is_file();
+    Status {
+        installed,
+        version: if installed {
+            installed_version(directory)
+        } else {
+            None
+        },
+        directory: directory.to_string_lossy().into_owned(),
+        dll: dll.to_string_lossy().into_owned(),
+    }
+}
+
+/// 发布页 atom 里第一条记录的 tag 就是最新版（例如 `v0.31.0`）。
+pub fn parse_latest_atom(text: &str) -> Option<Release> {
+    let entry = &text[text.find("<entry>")?..];
+    let marker = "/releases/tag/";
+    let start = entry.find(marker)? + marker.len();
+    let tag: String = entry[start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '<')
+        .collect();
+    let version = normalize_version(&tag)?;
+    Some(Release { tag, version })
+}
+
+pub fn latest() -> Result<Release, String> {
+    let mut fetcher = crate::net::Curl;
+    let text = fetcher
+        .get(RELEASES_ATOM)
+        .map_err(|error| format!("检查 ViceHook 最新版本失败：{error}"))?;
+    parse_latest_atom(&text).ok_or_else(|| "ViceHook 发布页内容读不懂，暂时无法获取最新版本。".to_owned())
+}
+
+/// `.sha256` 文件格式是 `<64 位十六进制> *文件名`，只取前面的摘要。
+pub fn parse_sha256(text: &str) -> Option<String> {
+    let hex = text.split_whitespace().next()?;
+    (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+fn sha256_of(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn download_zip(
+    release: &Release,
+    directory: &Path,
+    cancel: &AtomicBool,
+    report: &dyn Fn(String),
+    progress: &dyn Fn(u64, u64),
+) -> Result<PathBuf, String> {
+    let cache = crate::app_update::cache_dir(directory).join("vicehook");
+    fs::create_dir_all(&cache).map_err(|error| format!("无法创建下载目录：{error}"))?;
+    let name = format!("ViceHook-{}-windows-x64.zip", release.version);
+    let target = cache.join(&name);
+    let base = format!("{DOWNLOAD_BASE}/{}/{name}", release.tag);
+
+    report(format!("正在获取 ViceHook {} 的校验值…", release.version));
+    let mut fetcher = crate::net::Curl;
+    let sha_text = fetcher
+        .get(&format!("{base}.sha256"))
+        .map_err(|error| format!("读取 ViceHook 校验值失败：{error}"))?;
+    let expected = parse_sha256(&sha_text)
+        .ok_or_else(|| format!("ViceHook {} 的校验文件内容读不懂。", release.version))?;
+
+    if target.is_file() && sha256_of(&target).ok().as_deref() == Some(expected.as_str()) {
+        report("安装包已在缓存里，正在展开…".to_owned());
+        return Ok(target);
+    }
+
+    report(format!("正在下载 ViceHook {}（约 16 MB）…", release.version));
+    let mut command = crate::net::curl().map_err(|error| error.to_string())?;
+    let mut child = command
+        .args([
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "600",
+            "--output",
+        ])
+        .arg(&target)
+        .arg(&base)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("调用 curl 失败：{error}"))?;
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break Ok(exit),
+            Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&target);
+                    return Err("已取消。".to_owned());
+                }
+                let done = fs::metadata(&target).map_or(0, |meta| meta.len());
+                progress(done, 0);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err(error) => break Err(format!("等待下载进程出错：{error}")),
+        }
+    };
+    let exit = outcome?;
+    if !exit.success() {
+        let _ = fs::remove_file(&target);
+        return Err(format!("下载 ViceHook 失败（curl 退出码 {exit}）。"));
+    }
+    let actual = sha256_of(&target)?;
+    if actual != expected {
+        let _ = fs::remove_file(&target);
+        return Err(format!(
+            "ViceHook 校验失败：期望 {expected}，实际 {actual}，已丢弃下载文件。"
+        ));
+    }
+    Ok(target)
+}
+
+fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+    let file = File::open(zip).map_err(|error| format!("打不开安装包：{error}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| format!("安装包不是有效的 zip：{error}"))?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
+        let Some(relative) = entry.enclosed_name() else {
+            continue;
+        };
+        let out = dest.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&out).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut output = File::create(&out).map_err(|error| error.to_string())?;
+        std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn powershell_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
+
+/// 调用官方安装器把包装进 `directory`（以及它自动识别到的其它加载器 mods 目录）。
+///
+/// 用 `-Menu None` 只装核心组件，不改动用户已有的菜单；`-NoPrompt` 避免交互卡住。
+fn run_installer(unpacked: &Path, directory: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    let script = unpacked.join("install.ps1");
+    if !script.is_file() {
+        return Err("ViceHook 安装包里没有 install.ps1，无法安装。".to_owned());
+    }
+    let log_path = unpacked.join("install.log");
+    let log = File::create(&log_path).map_err(|error| error.to_string())?;
+    let err_log = log.try_clone().map_err(|error| error.to_string())?;
+    let mut command = Command::new(powershell_path());
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script)
+        .arg("-ModsFolder")
+        .arg(directory)
+        .arg("-Menu")
+        .arg("None")
+        .arg("-NoPrompt")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(err_log));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("无法运行 ViceHook 安装器：{error}"))?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if cancel.load(Ordering::Relaxed) || started.elapsed() > INSTALL_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(if cancel.load(Ordering::Relaxed) {
+                        "已取消。".to_owned()
+                    } else {
+                        "ViceHook 安装器超时，已终止。".to_owned()
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(error) => return Err(format!("等待 ViceHook 安装器出错：{error}")),
+        }
+    };
+    let text = fs::read_to_string(&log_path).unwrap_or_default();
+    if !status.success() {
+        let tail: Vec<&str> = text.lines().rev().take(8).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        let detail = if tail.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", tail.join("\n"))
+        };
+        return Err(format!("ViceHook 安装器失败（退出码 {status}）。{detail}"));
+    }
+    let tail: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(4)
+        .collect();
+    Ok(tail.into_iter().rev().collect::<Vec<_>>().join(" / "))
+}
+
+fn write_meta(directory: &Path, version: &str) -> Result<(), String> {
+    let meta = serde_json::json!({ "version": version, "source": REPO });
+    let bytes = serde_json::to_vec_pretty(&meta).map_err(|error| error.to_string())?;
+    fs::write(directory.join(META_NAME), bytes).map_err(|error| error.to_string())
+}
+
+/// 下载、校验并安装/更新 ViceHook。已经有最新版时不重复下载。
+pub fn install(
+    directory: &Path,
+    cancel: &AtomicBool,
+    report: &dyn Fn(String),
+    progress: &dyn Fn(u64, u64),
+) -> Result<Status, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (directory, cancel, report, progress);
+        return Err("ViceHook 是 Windows 组件，只能在 Windows 上安装。".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let current = status(directory);
+        let release = latest()?;
+        match current.version.as_deref() {
+            Some(version) if previous_at_least(version, &release.version) => {
+                report(format!(
+                    "ViceHook {} 已是最新版本（最新 {}）。",
+                    version, release.version
+                ));
+                return Ok(current);
+            }
+            Some(version) if current.installed => {
+                report(format!(
+                    "已安装 ViceHook {version}，正在更新到 {}…",
+                    release.version
+                ));
+            }
+            None if current.installed => {
+                report(format!(
+                    "检测到现有 ViceHook（版本未知），正在安装/更新到 {}…",
+                    release.version
+                ));
+            }
+            _ => report(format!("正在安装 ViceHook {}…", release.version)),
+        }
+        let zip = download_zip(&release, directory, cancel, report, progress)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消。".to_owned());
+        }
+        let unpacked = crate::app_update::cache_dir(directory)
+            .join("vicehook")
+            .join(format!("unpacked-{}", release.version));
+        let _ = fs::remove_dir_all(&unpacked);
+        fs::create_dir_all(&unpacked).map_err(|error| format!("无法创建临时目录：{error}"))?;
+        report("正在展开 ViceHook 安装包…".to_owned());
+        let result = (|| {
+            extract_zip(&zip, &unpacked)?;
+            report("正在运行 ViceHook 安装器（请先关闭游戏）…".to_owned());
+            let summary = run_installer(&unpacked, directory, cancel)?;
+            let after = status(directory);
+            if !after.installed {
+                let detail = if summary.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n安装器输出：{summary}")
+                };
+                return Err(format!(
+                    "ViceHook 安装器已结束，但 mods 目录里没有找到 {DLL_NAME}。{detail}"
+                ));
+            }
+            write_meta(directory, &release.version)?;
+            Ok(after)
+        })();
+        let _ = fs::remove_dir_all(&unpacked);
+        let after = result?;
+        progress(1, 1);
+        report(format!(
+            "ViceHook {} 已就绪：{}",
+            after.version.as_deref().unwrap_or(&release.version),
+            after.directory
+        ));
+        Ok(after)
+    }
+}
+
+/// 已有的版本是否已经不低于最新发布。版本号按数字段比较，例如 0.31.0 与 0.9.0。
+fn previous_at_least(installed: &str, latest: &str) -> bool {
+    fn parts(version: &str) -> Vec<u64> {
+        version
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| part.parse::<u64>().ok())
+            .collect()
+    }
+    let (old, new) = (parts(installed), parts(latest));
+    if old.is_empty() || new.is_empty() {
+        return false;
+    }
+    for index in 0..old.len().max(new.len()) {
+        let a = old.get(index).copied().unwrap_or(0);
+        let b = new.get(index).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_tag_is_read_from_the_first_atom_entry() {
+        let atom = r#"<?xml version="1.0"?>
+<feed>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.31.0</id>
+    <link rel="alternate" type="text/html" href="https://github.com/0x000NULL/vicehook/releases/tag/v0.31.0"/>
+    <title>ViceHook 0.31.0</title>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/0x000NULL/vicehook/releases/tag/v0.30.0"/>
+  </entry>
+</feed>"#;
+        let release = parse_latest_atom(atom).expect("release");
+        assert_eq!(release.tag, "v0.31.0");
+        assert_eq!(release.version, "0.31.0");
+        assert!(parse_latest_atom("<feed></feed>").is_none());
+    }
+
+    #[test]
+    fn sha256_sidecar_takes_the_digest() {
+        let digest = "F28C4B142B94FF1127463A40EBEED7840BB9AD4F5985AED4BB51D05098B0F367 *ViceHook-0.31.0-windows-x64.zip";
+        assert_eq!(
+            parse_sha256(digest).as_deref(),
+            Some("f28c4b142b94ff1127463a40ebeed7840bb9ad4f5985aed4bb51d05098b0f367")
+        );
+        assert!(parse_sha256("not-a-digest *file.zip").is_none());
+        assert!(parse_sha256("").is_none());
+    }
+
+    #[test]
+    fn status_reads_our_meta_or_the_installer_manifest() {
+        let dir = std::env::temp_dir().join(format!("hc-vicehook-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!status(&dir).installed);
+        fs::write(dir.join(DLL_NAME), b"dll").unwrap();
+        let empty = status(&dir);
+        assert!(empty.installed);
+        assert_eq!(empty.version, None);
+
+        fs::write(dir.join("ViceHook-installed.json"), r#"{"version":"0.30.0"}"#).unwrap();
+        assert_eq!(status(&dir).version.as_deref(), Some("0.30.0"));
+        fs::write(dir.join(META_NAME), r#"{"version":"v0.31.0"}"#).unwrap();
+        assert_eq!(status(&dir).version.as_deref(), Some("0.31.0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_comparison_is_numeric() {
+        assert!(previous_at_least("0.31.0", "0.31.0"));
+        assert!(previous_at_least("0.31.0", "0.9.0"));
+        assert!(!previous_at_least("0.9.0", "0.31.0"));
+        assert!(!previous_at_least("0.30.0", "0.31.0"));
+        assert!(!previous_at_least("unknown", "0.31.0"));
+    }
+
+    #[test]
+    fn update_urls_point_to_the_official_repository() {
+        assert!(RELEASES_ATOM.starts_with("https://github.com/0x000NULL/vicehook/"));
+        assert!(DOWNLOAD_BASE.starts_with("https://github.com/0x000NULL/vicehook/releases/download"));
+    }
+}

@@ -220,3 +220,16 @@ export const previewFrame = (
   selected: string,
   dragging: boolean,
 ) => invoke<ArrayBuffer>('preview_frame', { settings, width, height, selected, dragging })
+
+export interface ViceHookStatus {
+  installed: boolean
+  version: string | null
+  directory: string
+  dll: string
+}
+
+/// 可选组件 ViceHook 的本地安装状态。
+export const vicehookStatus = () => invoke<ViceHookStatus>('vicehook_status')
+
+/// 下载、校验并安装/更新 ViceHook（仅 Windows）。
+export const installViceHook = () => invoke<ViceHookStatus>('install_vicehook')

@@ -2,6 +2,8 @@ mod alpha;
 mod audio;
 mod font_render;
 mod frame_timing;
+mod game_audio;
+mod game_data;
 mod gpu;
 mod lyrics_view;
 mod overlay;
@@ -190,6 +192,7 @@ struct LiveControls {
 
 impl LiveControls {
     fn new(settings: &Settings) -> Self {
+        crate::wanted::set_game_data_enabled(settings.game_data);
         Self {
             enabled: AtomicU8::new(settings.channels.mask()),
             offsets: Channel::ALL
@@ -228,6 +231,7 @@ impl LiveControls {
             settings.subtitle_styles.caption_history.keeps_history(),
             Ordering::Relaxed,
         );
+        crate::wanted::set_game_data_enabled(settings.game_data);
     }
 
     fn enable_channel(&self, channel: Channel) {
@@ -285,7 +289,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     }
     let root = settings.resource_root(directory);
     let bootstrap = format!(
-        "HearClear {} build {} starting: resource_root={} language={} channels={:?} npc_mode={:?} npc_completion_startup={} media_stereo_filter={} police_idle_seconds={} capture_rate={} downmix=channel-masked mid + raw views (one physical stream)",
+        "HearClear {} build {} starting: resource_root={} language={} channels={:?} npc_mode={:?} npc_completion_startup={} media_stereo_filter={} game_data={} police_idle_seconds={} capture_rate={} downmix=channel-masked mid + raw views (one physical stream)",
         env!("CARGO_PKG_VERSION"),
         option_env!("HEARCLEAR_BUILD_SHA").unwrap_or("unknown"),
         root.display(),
@@ -294,6 +298,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         settings.npc_mode,
         settings.npc_completion_startup,
         settings.media_stereo_filter,
+        settings.game_data,
         settings.subtitle_styles.police_idle_seconds(),
         audio::RATE,
     );
@@ -328,6 +333,7 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     );
     let shared = Arc::new(Mutex::new(Hud::default()));
     let controls = Arc::new(LiveControls::new(&settings));
+    game_data::start(log, module);
     let mut overlay = overlay::Window::create(module)?;
     let pid = unsafe { GetCurrentProcessId() };
     let mut report = Report::new(pid, root.clone(), settings.language.clone());
@@ -983,6 +989,7 @@ fn match_audio(
                     let hint = media_hint.lock().ok().and_then(|slot| slot.clone());
                     stream.set_media_hint(hint);
                 }
+                stream.apply_game_audio(&game_audio::snapshot(), packet.end);
                 let match_start = Instant::now();
                 stream.push_views_layout(
                     &view_refs,
