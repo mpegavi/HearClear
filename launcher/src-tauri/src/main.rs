@@ -30,7 +30,6 @@ use hearclear::{
     subtitle_updates::{self, Status as SubtitleStatus},
     Settings, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
 };
-use crate::net::Fetcher;
 use tauri::Emitter;
 use serde_json::{json, Map, Value};
 

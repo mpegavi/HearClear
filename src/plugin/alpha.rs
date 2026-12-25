@@ -2048,6 +2048,7 @@ mod tests {
 }
 
 /// A centered line with a separately styled leading label or music glyph.
+#[derive(Clone)]
 pub struct InlineLine {
     pub first_end: usize,
     pub rest_start: usize,

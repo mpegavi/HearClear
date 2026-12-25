@@ -105,7 +105,7 @@ The heading carries the state in the game's own colour — warm orange while the
 
 The police radio underneath is styled the same way. The line being spoken right now is a block: a coloured bar on the left, the speaker's name on its own line, the text indented to the right of the bar. Older lines stay inline as "speaker: text" in grey. When the next line arrives, the line that was being spoken slides diagonally up-left into the grey inline row instead of jumping. Speaker labels take the "title / label" colour from the settings; a switch there gives each role (dispatch, air support, ground officer, military) its own colour.
 
-With game data on, every pedestrian gets a number of their own (`路人¹`) so you can tell who is talking, and other speakers nearby show up under a divider, nearest first. The settings app keeps a label in its title bar saying which recognition path is running right now — game data with an audio fallback, or audio fingerprints — and the channel page repeats it together with the probe's own result.
+With game data on, each conversation group numbers its own speakers starting from 1 (`路人¹`, `路人²`) so you can tell who is talking; the main group keeps the current line plus the previous one, and up to three other nearby conversations keep their latest two lines each, nearest first. Lines whose speaker is still talking stay bright and finished ones are dimmed; everything uses the same font size and weight. The settings app keeps a label in its title bar saying which recognition path is running right now — game data with an audio fallback, or audio fingerprints — and the channel page repeats it together with the probe's own result.
 
 You decide how it looks. Fonts, sizes, colours, opacity, letter spacing and which language to show (translation first, original only, or both — the choices follow the subtitle language) are set per region. The position preview lets you drag each region where you want it, snapping to edges and centres, and it shows the real in-game rendering while you do it.
 
@@ -227,7 +227,7 @@ HearClear 有两条识别路径，它们不是二选一：音频指纹一直开�
 
 下面的警频字幕条是同一个风格：正在播的那一条是块式（左侧一条标签色竖线、说话人独占一行、正文缩进到竖线右侧），旧行是「说话人：正文」的内联灰字；新一句进来时，刚才那条斜左上滑进旧行位置，不会硬跳。说话人标签默认用设置里的「标题/标签」颜色，也可以在设置里打开「按角色着色」，让调度中心／空中支援／地面警员／军方各用一色。
 
-打开游戏数据后，路人会带上自己的编号（`路人¹`），附近的说话人按距离从近到远排在分隔线下面。设置程序顶栏常驻一行「识别方式：…」，任何页面都能一眼看出现在走的是游戏数据还是音频指纹。
+打开游戏数据后，每个对话组各自从 1 开始编号（`路人¹`、`路人²`），方便看出每组是谁在说话；主对话保留当前句和上一句，附近其他对话最多 3 组、每组保留最近两句，按距离由近到远排在主对话上方。正在说的句子点亮、上一句压暗，所有行统一字号字重；高度不够时优先保留主对话组。设置程序顶栏常驻一行「识别方式：…」，任何页面都能一眼看出现在走的是游戏数据还是音频指纹。
 
 样式由你定。字体、字号、颜色、透明度、字距、显示哪种语言（译文优先／仅显示原文／双语，选项跟着「数据库语言」变化）都能按区域分开设置。位置预览里可以把每个区域直接拖到想要的地方，靠近边缘或中线会自动对齐，而且看到的就是游戏里的实际渲染效果。
 

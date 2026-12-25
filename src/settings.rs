@@ -223,7 +223,7 @@ fn default_npc_max_lines() -> u8 {
 }
 
 fn default_npc_nearby_lines() -> u8 {
-    2
+    3
 }
 pub const DEFAULT_POLICE_IDLE_SECONDS: u8 = 45;
 pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
@@ -1555,12 +1555,12 @@ mod tests {
     }
 
     #[test]
-    fn npc_nearby_lines_defaults_to_two_and_clamps_old_configs() -> Result<()> {
+    fn npc_nearby_lines_defaults_to_three_and_clamps_old_configs() -> Result<()> {
         let root = std::env::temp_dir().join(format!("gamesub-nearby-{}", std::process::id()));
         fs::create_dir_all(&root)?;
         let file = root.join("hearclear.json");
         fs::write(&file, "{}")?;
-        assert_eq!(Settings::read(&file)?.npc_nearby_lines, 2);
+        assert_eq!(Settings::read(&file)?.npc_nearby_lines, 3);
         for value in 0..=MAX_NPC_NEARBY_LINES {
             fs::write(&file, format!(r#"{{"npc_nearby_lines":{value}}}"#))?;
             assert_eq!(Settings::read(&file)?.npc_nearby_lines, value);
