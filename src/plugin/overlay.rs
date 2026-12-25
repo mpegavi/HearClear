@@ -76,8 +76,9 @@ const RADIO_EXIT: Duration = Duration::from_millis(80);
 const RADIO_ENTER_CROSS: Duration = Duration::from_millis(160);
 /// 切句时旧画面淡到的最低亮度：两段动画重叠，切换不黑屏。
 const RADIO_FADE_FLOOR: u8 = 89;
-/// 旧行退位时往下挪动的距离（像素）。
-const RADIO_DEMOTED_DROP: i32 = 6;
+/// 旧行退位时沿着对角线往右上归位的起点偏移（右移 / 下移像素）。
+const RADIO_DEMOTED_RIGHT: i32 = 14;
+const RADIO_DEMOTED_DROP: i32 = 8;
 const RADIO_ENTER_SAME: Duration = Duration::from_millis(140);
 /// 跨身份进入：标签从下方 6px 浮上来；正文从左侧 7px 滑入。
 const RADIO_LABEL_RISE: i32 = 6;
@@ -289,6 +290,8 @@ struct RadioSwitch {
 struct RadioFrame {
     label_opacity: u8,
     body_opacity: u8,
+    /// 标签水平偏移（像素），旧行退位时与正文一起斜着滑。
+    label_dx: i32,
     /// 标签向下偏移（像素），跨身份进入时从下方浮上来。
     label_dy: i32,
     /// 正文向右偏移（像素），切句时从左侧滑入。
@@ -302,6 +305,7 @@ impl RadioFrame {
         Self {
             label_opacity: 255,
             body_opacity: 255,
+            label_dx: 0,
             label_dy: 0,
             body_dx: 0,
             body_dy: 0,
@@ -1186,6 +1190,7 @@ impl CaptionWindow {
                         frame = RadioFrame {
                             label_opacity: if same { 255 } else { fade },
                             body_opacity: fade,
+                            label_dx: 0,
                             label_dy: 0,
                             body_dx: 0,
                             body_dy: 0,
@@ -1206,6 +1211,7 @@ impl CaptionWindow {
                         RadioFrame {
                             label_opacity: 255,
                             body_opacity: opacity,
+                            label_dx: 0,
                             label_dy: 0,
                             body_dx: -((1.0 - eased) * f64::from(RADIO_BODY_SLIDE_SAME)).round()
                                 as i32,
@@ -1215,6 +1221,7 @@ impl CaptionWindow {
                         RadioFrame {
                             label_opacity: opacity,
                             body_opacity: opacity,
+                            label_dx: 0,
                             label_dy: ((1.0 - eased) * f64::from(RADIO_LABEL_RISE)).round() as i32,
                             body_dx: -((1.0 - eased) * f64::from(RADIO_BODY_SLIDE_CROSS)).round()
                                 as i32,
@@ -1222,18 +1229,22 @@ impl CaptionWindow {
                         }
                     };
                     // 被顶下去的那条：从满亮（或退场时的亮度）淡到旧行的灰度，
-                    // 同时往下挪一点让位——不是突然跳成另一副样子。
+                    // 同时从右下方向左上方斜着滑回旧行的位置（块式缩进 → 旧行靠左）。
                     let demoted_from = if same { 255.0 } else { from };
                     let dimmed = (demoted_from
                         + (f64::from(OLD_ROW_ALPHA) - demoted_from) * eased)
                         .round()
                         .clamp(0.0, 255.0) as u8;
+                    let remain = 1.0 - eased;
+                    let dx = (remain * f64::from(RADIO_DEMOTED_RIGHT)).round() as i32;
+                    let dy = (remain * f64::from(RADIO_DEMOTED_DROP)).round() as i32;
                     demoted_frame = Some(RadioFrame {
                         label_opacity: dimmed,
                         body_opacity: dimmed,
-                        label_dy: (eased * f64::from(RADIO_DEMOTED_DROP)).round() as i32,
-                        body_dx: 0,
-                        body_dy: (eased * f64::from(RADIO_DEMOTED_DROP)).round() as i32,
+                        label_dx: dx,
+                        label_dy: dy,
+                        body_dx: dx,
+                        body_dy: dy,
                     });
                 }
             }
@@ -4973,51 +4984,67 @@ impl BroadcastRow {
         } else {
             gray_ink(OLD_ROW_BODY_RGB, body_opacity)
         };
-        // 最新一条走块式：左侧竖线只比标签文字高一点点，标签和正文都缩进到
-        // 竖线右侧，留一道小缝；旧行保持单行内联、不带竖线。
+        // 最新一条走块式：左侧竖线顶部比标签文字略低一点，底部落到第二行（正文
+        // 第一行）的中间；标签和正文都缩进到竖线右侧，留一道小缝。旧行保持
+        // 单行内联、不带竖线。
         let bar = 3.max(style.font_size / 12);
         let label_left = if latest { edge + bar + 4 } else { edge };
-        let bar_height = (style.prefix_size * 3 / 2).max(8);
-        let bar_bottom = (top + bar_height).min(bottom);
         let body_top = (top + self.label_height).min(bottom);
         let split = (body_top + self.main_height).min(bottom);
+        // 正文一行的行高（思源黑体约 1.448em），用来把竖线底部定在第一行正中。
+        let body_line = ((font as f32) * 1.448).round() as i32;
+        let bar_top = (top + (prefix_size * 2 / 10).max(1)).min(bottom);
+        let bar_bottom = (body_top + body_line / 2).min(bottom).max(bar_top);
         // 切句动效只挪绘制矩形：标签上下浮、正文左右滑，排版宽度保持不变。
         let shift = |bounds: [i32; 4], dx: i32, dy: i32| -> [i32; 4] {
             let left = (bounds[0] + dx).clamp(0, width);
             let right = (bounds[2] + dx).clamp(left, width);
             [left, bounds[1] + dy, right, bounds[3] + dy]
         };
-        if latest && bar_bottom > top {
-            surface.fill([edge, top, edge + bar, bar_bottom], prefix);
+        // 动画会把文字挪出原来的矩形：裁剪框取「原位置 ∪ 挪动后位置」，
+        // 免得滑到一半的字被裁掉。
+        let union = |a: [i32; 4], b: [i32; 4]| -> [i32; 4] {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        };
+        if latest && bar_bottom > bar_top {
+            surface.fill([edge, bar_top, edge + bar, bar_bottom], prefix);
         }
         if let Some(first) = &self.first {
             let [label, line, _trail, rest] = first.left_bounds([label_left, top, right, split]);
+            let label_rect = shift(label, frame.label_dx, frame.label_dy);
+            let line_rect = shift(line, frame.body_dx, frame.body_dy);
+            let rest_rect = shift(rest, frame.body_dx, frame.body_dy);
             // 切句动效会临时平移绘制矩形：裁在自己的列里，滑入的正文不会压到
             // 左边的说话人标签，上浮的标签也不会掉进正文行里。
-            surface.with_text_clip_rect(label, |surface| {
+            surface.with_text_clip_rect(union(label, label_rect), |surface| {
                 surface.text(
                     &self.label,
-                    shift(label, 0, frame.label_dy),
+                    label_rect,
                     prefix_size,
                     true,
                     LEFT | SINGLE | MIDDLE,
                     prefix,
                 );
             });
-            surface.with_text_clip_rect([line[0], line[1], right, line[3]], |surface| {
+            surface.with_text_clip_rect(union([line[0], line[1], right, line[3]], line_rect), |surface| {
                 surface.text(
                     &self.primary[..first.first_end],
-                    shift(line, frame.body_dx, frame.body_dy),
+                    line_rect,
                     font,
                     false,
                     LEFT | SINGLE | MIDDLE,
                     ink,
                 );
             });
-            surface.with_text_clip_rect([rest[0], rest[1], right, rest[3]], |surface| {
+            surface.with_text_clip_rect(union([rest[0], rest[1], right, rest[3]], rest_rect), |surface| {
                 surface.text(
                     &self.primary[first.rest_start..],
-                    shift(rest, frame.body_dx, frame.body_dy),
+                    rest_rect,
                     font,
                     false,
                     LEFT | WRAP,
@@ -5025,20 +5052,25 @@ impl BroadcastRow {
                 );
             });
         } else {
-            surface.with_text_clip_rect([label_left, top, right, body_top], |surface| {
-                surface.text(
-                    &self.label,
-                    shift([label_left, top, right, body_top], 0, frame.label_dy),
-                    prefix_size,
-                    true,
-                    LEFT | WRAP,
-                    prefix,
-                );
-            });
-            surface.with_text_clip_rect([label_left, body_top, right, split], |surface| {
+            let label_rect = shift([label_left, top, right, body_top], frame.label_dx, frame.label_dy);
+            surface.with_text_clip_rect(
+                union([label_left, top, right, body_top], label_rect),
+                |surface| {
+                    surface.text(
+                        &self.label,
+                        label_rect,
+                        prefix_size,
+                        true,
+                        LEFT | WRAP,
+                        prefix,
+                    );
+                },
+            );
+            let body_rect = shift([label_left, body_top, right, split], frame.body_dx, frame.body_dy);
+            surface.with_text_clip_rect(union([label_left, body_top, right, split], body_rect), |surface| {
                 surface.text(
                     &self.primary,
-                    shift([label_left, body_top, right, split], frame.body_dx, frame.body_dy),
+                    body_rect,
                     font,
                     false,
                     LEFT | WRAP,
@@ -5047,16 +5079,20 @@ impl BroadcastRow {
             });
         }
         surface.with_original(|surface| {
-            surface.with_text_clip_rect([label_left, split, right, bottom], |surface| {
-                surface.text(
-                    &self.original,
-                    shift([label_left, split, right, bottom], frame.body_dx, frame.body_dy),
-                    original_size,
-                    false,
-                    LEFT | WRAP,
-                    original_ink,
-                );
-            });
+            let original_rect = shift([label_left, split, right, bottom], frame.body_dx, frame.body_dy);
+            surface.with_text_clip_rect(
+                union([label_left, split, right, bottom], original_rect),
+                |surface| {
+                    surface.text(
+                        &self.original,
+                        original_rect,
+                        original_size,
+                        false,
+                        LEFT | WRAP,
+                        original_ink,
+                    );
+                },
+            );
         });
     }
 }
