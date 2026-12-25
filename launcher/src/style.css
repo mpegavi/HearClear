@@ -1655,7 +1655,7 @@ mark {
 }
 
 /* ------------------------------------------------------------ 资源更新页 */
-.res-top {
+.adv-section.card.res-top {
   padding-bottom: 14px;
 }
 
@@ -2601,12 +2601,23 @@ html.lp-fullscreen .lp-wrap {
   max-width: 42%;
 }
 
-/* 关于页：程序更新卡片（按钮更显眼） */
-.about-update-card {
+/* 关于页：顶部介绍卡与程序更新卡片。
+   选择器要带上 `.adv-section.card`：单个 `.about-update-card` 的特异性比
+   `.adv-section.card` 低，背景/内边距会被后者覆盖掉（黄色底就没了）。 */
+.adv-section.card.about-hero-card {
+  padding: 12px 18px 14px;
+}
+
+.adv-section.card.about-update-card {
   border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
   background:
-    linear-gradient(90deg, color-mix(in srgb, var(--accent) 10%, transparent), transparent 55%),
+    linear-gradient(90deg, rgba(249, 115, 22, 0.12), transparent 60%),
     var(--panel);
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--accent) 12%, transparent), transparent 60%),
+    var(--panel);
+  box-shadow: inset 0 0 0 1px rgba(249, 115, 22, 0.4);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, var(--border));
   padding: 6px 0 4px;
 }
 
