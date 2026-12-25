@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/icon.png" width="112" alt="HearClear icon">
+
 # HearClear
 
 **Radio, songs, street talk and police radio — captioned live, recognised on your own machine.**

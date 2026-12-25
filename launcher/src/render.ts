@@ -11,11 +11,11 @@ import {
   type TabDef,
   tabs,
 } from './controls'
-import { cancelInstall, channelLive, checkAppUpdate, checkUpdates, installSelected, installViceHook, launchAppUpdate, pickPath, previewFrame, previewLayout, resourceStatus, saveSettings, vicehookStatus, type InstallItem } from './api'
+import { cancelInstall, channelLive, checkAppUpdate, checkUpdates, installSelected, installViceHook, launchAppUpdate, pickPath, previewFrame, previewLayout, resourceStatus, saveSettings, vicehookStatus, type InstallItem, type ViceHookStatus } from './api'
 import { languageLabel } from './languages'
 import { applyUiLanguageFromSettings, errorText } from './i18n'
 import { deletePath, getPath, sameJson, setPath } from './paths'
-import { isDirty, isModified, redrawPage, resetPaths, setRedraw, state } from './state'
+import { isDirty, isModified, isUnsaved, redrawPage, resetPaths, setRedraw, state } from './state'
 
 const ICON_REVERT = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.5"/><path d="M3 3v2.5h2.5"/></svg>`
 const ICON_RESET = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.5"/><path d="M3 3v2.5h2.5"/></svg>`
@@ -115,7 +115,7 @@ export function renderShell(): string {
       </div>
     </div>
     <header class="top" data-tauri-drag-region>
-      <div class="brand"><b>HearClear</b><small>v${esc(boot?.version ?? '')} · 设置</small></div>
+      <div class="brand"><img class="brand-mark" src="/icon.png" alt=""><b>HearClear</b><small>v${esc(boot?.version ?? '')} · 设置</small></div>
       <div class="grow"></div>
       <span class="recognition-chip" id="recognition-chip" title="${esc(recognitionModeText())}">${esc(recognitionModeShort())}</span>
     </header>
@@ -481,8 +481,13 @@ function applyInputChange(target: HTMLElement): void {
     value = (input as HTMLInputElement).checked
   } else if (kind === 'number') {
     const raw = input.value.trim()
-    if (raw === '') value = nullable ? null : 0
-    else {
+    if (raw === '') {
+      // 不可留空的数字项（不透明度、NPC 条数、字间距、同步偏移）：清空时回到
+      // 灰字占位里写明的默认值，避免把不透明度清成 0、把条数清成 0 后保存报错。
+      const placeholder = input.getAttribute('placeholder')?.trim() ?? ''
+      const fallback = placeholder !== '' ? Number(placeholder) : NaN
+      value = nullable ? null : Number.isFinite(fallback) ? fallback : 0
+    } else {
       const num = Number(raw)
       if (!Number.isFinite(num)) {
         setNotice('请输入数字。', true)
@@ -642,10 +647,18 @@ function fieldValue(field: Field): unknown {
   return field.synthetic ? field.synthetic.read(state.settings) : getPath(state.settings, field.path)
 }
 
+/// 相对默认值有改动（决定是否显示「恢复默认」按钮）。
 function fieldModified(field: Field): boolean {
   return field.synthetic
     ? !sameJson(field.synthetic.read(state.settings), field.synthetic.read(state.defaults))
     : isModified([field.path])
+}
+
+/// 相对上次保存有改动（未保存）：决定橙点、「只看未保存」过滤与页签橙点。
+function fieldUnsaved(field: Field): boolean {
+  return field.synthetic
+    ? !sameJson(field.synthetic.read(state.settings), field.synthetic.read(state.saved))
+    : isUnsaved([field.path])
 }
 
 /// 依赖 ViceHook 的设置项：没装（或文件里的导出不全）时灰显，装了才让改。
@@ -658,7 +671,8 @@ function vicehookUsable(): boolean {
 
 function rowHtml(field: Field): string {
   const value = fieldValue(field)
-  const modified = fieldModified(field)
+  const modified = fieldUnsaved(field)
+  const differs = fieldModified(field)
   // ViceHook 还没检测完（或检测失败）时先不灰，免得页面闪一下；检测结果出来后
   // 没有安装或导出不全就把这几个开关置灰。已经打开的「读取游戏状态」始终允许关掉。
   const vicehookLocked =
@@ -682,7 +696,7 @@ function rowHtml(field: Field): string {
     </div>
     <div class="setting-control-cell${field.wide ? ' wide' : ''}">
       ${controlHtml(field, value, disabled, id)}
-      <button type="button" class="revert-btn" data-revert="${esc(field.path)}" title="恢复默认" aria-label="恢复默认" ${modified ? '' : 'hidden'}>${ICON_REVERT}</button>
+      <button type="button" class="revert-btn" data-revert="${esc(field.path)}" title="恢复默认" aria-label="恢复默认" ${differs ? '' : 'hidden'}>${ICON_REVERT}</button>
     </div>
   </div>`
 }
@@ -700,7 +714,7 @@ function renderSections(tab: TabDef): string {
     .map((section) => {
       const rows = section.fields
         .filter((f) => matchesSearch(f.label, f.desc ?? ''))
-        .filter((f) => !state.changedOnly || fieldModified(f))
+        .filter((f) => !state.changedOnly || fieldUnsaved(f))
         .map(rowHtml)
       if (!rows.length) return ''
       return `<section class="adv-section card"><h3 class="adv-section-title">${esc(section.title)}</h3>${
@@ -772,7 +786,9 @@ export async function refreshChannelLive(): Promise<void> {
 }
 
 function renderChannelsPage(): string {
-  const rows = CHANNEL_ROWS.filter((row) => matchesSearch(row.label, row.desc)).map((row) => {
+  const rows = CHANNEL_ROWS.filter((row) => matchesSearch(row.label, row.desc))
+    .filter((row) => !state.changedOnly || isUnsaved([`channels.${row.channel}`, `channel_hotkeys.${row.index}`]))
+    .map((row) => {
     const toggle: Field = { path: `channels.${row.channel}`, label: `${row.label} 默认显示`, control: 'toggle' }
     const hotkey: Field = {
       path: `channel_hotkeys.${row.index}`,
@@ -780,11 +796,11 @@ function renderChannelsPage(): string {
       control: 'hotkey',
     }
     const conflict = hotkeyConflict(hotkey.path)
-    const modified = !state.changedOnly || isModified([toggle.path, hotkey.path])
+    const unsaved = isUnsaved([toggle.path, hotkey.path])
     const status = channelStatusText(row.channel)
     const entry = state.channelLive?.channels[row.channel]
     const warn = entry?.resource === '加载失败' || entry?.live === '加载失败'
-    return `<div class="channel-row${isModified([toggle.path, hotkey.path]) ? ' is-modified' : ''}" data-row-key="${esc(row.label)}" ${modified ? '' : 'hidden'}>
+    return `<div class="channel-row${unsaved ? ' is-modified' : ''}" data-row-key="${esc(row.label)}">
       <div class="channel-name">
         <span class="mod-name">${markText(row.label)}</span>
         <span class="channel-desc">${markText(row.desc)}</span>
@@ -854,7 +870,7 @@ function fontExtraFields(): Field[] {
     {
       path: 'subtitle_styles.caption_history',
       label: '字幕历史',
-      desc: '停顿后是否保留前面的句子',
+      desc: '电台、NPC 对白与警频的历史句在停顿后清除还是继续保留（音乐歌词不受影响）',
       control: 'segmented',
       options: [
         { value: 'clear', label: '停顿后清除' },
@@ -878,8 +894,19 @@ function fontExtraFields(): Field[] {
   ]
 }
 
+function fontRowPaths(row: (typeof FONT_ROWS)[number]): string[] {
+  const base = `subtitle_styles.blocks.${row.block}`
+  return [
+    `${base}.font_family`,
+    `${base}.letter_spacing`,
+    ...(row.channel ? [`subtitle_styles.${row.channel}.display`, `subtitle_styles.${row.channel}.offset_ms`] : []),
+  ]
+}
+
 function renderFontPage(): string {
-  const rows = FONT_ROWS.filter((row) => matchesSearch(row.label, '')).map((row) => {
+  const rows = FONT_ROWS.filter((row) => matchesSearch(row.label, ''))
+    .filter((row) => !state.changedOnly || isUnsaved(fontRowPaths(row)))
+    .map((row) => {
     const font = fontOptionsField(row.block)
     const spacing: Field = {
       path: `subtitle_styles.blocks.${row.block}.letter_spacing`,
@@ -906,7 +933,7 @@ function renderFontPage(): string {
       if (!field) return `<span class="fg-cell muted">${placeholder}</span>`
       return `<div class="mod-cell" title="${esc(field.label)}">${controlHtml(field, getPath(state.settings, field.path), false, safeId(field.path))}</div>`
     }
-    return `<div class="font-row${isModified([font.path, spacing.path, ...(display ? [display.path] : []), ...(offset ? [offset.path] : [])]) ? ' is-modified' : ''}" data-row-key="${esc(row.label)}">
+    return `<div class="font-row${isUnsaved(fontRowPaths(row)) ? ' is-modified' : ''}" data-row-key="${esc(row.label)}">
       <span class="mod-name">${markText(row.label)}</span>
       ${cell(font, '—')}
       ${cell(spacing, '—')}
@@ -916,7 +943,7 @@ function renderFontPage(): string {
   })
   const extras = fontExtraFields()
     .filter((f) => matchesSearch(f.label, f.desc ?? ''))
-    .filter((f) => !state.changedOnly || fieldModified(f))
+    .filter((f) => !state.changedOnly || fieldUnsaved(f))
     .map(rowHtml)
     .join('')
 
@@ -993,6 +1020,7 @@ function renderAppearancePage(): string {
   const sheet = (rows: typeof APPEARANCE_ROWS): string => {
     const body = rows
       .filter((row) => matchesSearch(row.label, row.role))
+      .filter((row) => !state.changedOnly || isUnsaved(appearancePaths(row.block)))
       .map((row) => {
         const base = `subtitle_styles.blocks.${row.block}`
         const inks = inkSet?.[row.block] ?? { prefix: '#FFFFFF', body: '#FFFFFF' }
@@ -1009,7 +1037,7 @@ function renderAppearancePage(): string {
             `<label><span class="extra-label">卡片标题字号<small>留空＝按正文自动排版</small></span>${numberCell(`${base}.heading_text_size`, 8, 80, true, panel ? String(panel.headingSize) : '')}<span class="unit">px</span></label>`,
           )
         }
-        const modified = isModified(appearancePaths(row.block))
+        const modified = isUnsaved(appearancePaths(row.block))
         return `<div class="mod-row${modified ? ' is-modified' : ''}" data-row-key="${esc(row.label)}">
           <div class="mod-label">
             <span class="mod-name">${markText(row.label)}</span>
@@ -1044,7 +1072,7 @@ function renderAppearancePage(): string {
   const policeSheet = sheet(APPEARANCE_ROWS.filter((row) => row.group === 'police'))
   const extras = appearanceExtraFields()
     .filter((f) => matchesSearch(f.label, f.desc ?? ''))
-    .filter((f) => !state.changedOnly || fieldModified(f))
+    .filter((f) => !state.changedOnly || fieldUnsaved(f))
     .map(rowHtml)
     .join('')
 
@@ -2279,13 +2307,43 @@ export async function runAppUpdate(): Promise<void> {
 }
 
 /// 关于页：读取 ViceHook 的本地安装状态（未安装 / 版本 / 位置）。
+/// 只比较界面真正会显示的字段（忽略每次轮询都会变的时间戳 `at`）。
+function viceHookSignature(status: ViceHookStatus | null): string {
+  if (!status) return ''
+  const runtime = status.runtime
+  return JSON.stringify([
+    status.installed,
+    status.version ?? '',
+    status.directory,
+    status.dll,
+    status.exports_ok ?? false,
+    status.export_count ?? 0,
+    status.missing ?? [],
+    runtime?.state ?? '',
+    runtime?.detail ?? '',
+    runtime?.label ?? '',
+  ])
+}
+
 export async function refreshViceHookStatus(): Promise<void> {
   if (state.vicehookBusy) return
   try {
+    const before = state.vicehook
     const status = await vicehookStatus()
     state.vicehook = status
-    if (state.page === 'about' || state.page === 'channels') drawCurrentPage()
-    patchRecognitionMode()
+    const changed = viceHookSignature(before) !== viceHookSignature(status)
+    if (changed) {
+      if (state.page === 'about') {
+        drawCurrentPage()
+      } else if (state.page === 'channels') {
+        // 仅当「能不能用 ViceHook」变了才需要整页重绘（游戏开关的灰显状态跟着变）；
+        // 其余情况只更新那一行状态文字，避免 650ms 轮询把整页焦点/下拉框打断。
+        const locked = (s: ViceHookStatus | null) => s !== null && !(s.installed && Boolean(s.exports_ok))
+        if (locked(before) !== locked(status)) drawCurrentPage()
+        else patchGameDataStatus()
+      }
+      patchRecognitionMode()
+    }
   } catch {
     // 检测失败（例如开发预览没有后端）不打扰界面，状态按未检测显示。
   }
@@ -2516,9 +2574,12 @@ function renderAboutPage(): string {
     },
   ]
   return `<section class="adv-section card about-hero-card">
-    <div class="about-name">
-      <b>HearClear</b>
-      <span class="about-version">版本 ${esc(boot?.version ?? '')} · 数据库语言 ${esc(language)}</span>
+    <div class="about-head">
+      <img class="about-logo" src="/icon.png" alt="">
+      <div class="about-name">
+        <b>HearClear</b>
+        <span class="about-version">版本 ${esc(boot?.version ?? '')} · 数据库语言 ${esc(language)}</span>
+      </div>
     </div>
     <div class="about-tags">${tags.map((tag) => `<span class="about-tag">${esc(tag)}</span>`).join('')}</div>
     <div class="about-body">
@@ -2671,12 +2732,13 @@ export function drawCurrentPage(options: { keepFocus?: boolean } = {}): void {
 
 function renderInspector(tab: TabDef): string {
   const changed = changedCount(tab)
+  const differs = changedCount(tab, 'default')
   return `<div class="inspector-card">
-      <span class="stat-label">本页已修改</span>
+      <span class="stat-label">本页未保存改动</span>
       <div class="stat-value"><b>${changed}</b><span>项</span></div>
       <div class="inspector-actions">
-        <button type="button" class="btn sm ghost" id="changed-filter" aria-pressed="${state.changedOnly}">只看已修改 <b>(${changed})</b></button>
-        <button type="button" class="btn sm ghost" id="reset-page-btn" ${changed ? '' : 'disabled'}>恢复本页默认</button>
+        <button type="button" class="btn sm ghost" id="changed-filter" aria-pressed="${state.changedOnly}">只看未保存 <b>(${changed})</b></button>
+        <button type="button" class="btn sm ghost" id="reset-page-btn" ${differs ? '' : 'disabled'}>恢复本页默认</button>
       </div>
     </div>
     ${
@@ -2690,13 +2752,17 @@ function renderInspector(tab: TabDef): string {
 `
 }
 
-function changedCount(tab: TabDef): number {
+/// 统计本页符合 mode 的行数：unsaved＝相对上次保存有改动（橙点/页签）；
+/// default＝相对默认值有改动（「恢复本页默认」是否可用）。
+function changedCount(tab: TabDef, mode: 'unsaved' | 'default' = 'unsaved'): number {
+  const rowCheck = mode === 'unsaved' ? isUnsaved : isModified
+  const fieldCheck = mode === 'unsaved' ? fieldUnsaved : fieldModified
   let count = 0
   if (tab.sections) {
-    for (const section of tab.sections) for (const field of section.fields) if (fieldModified(field)) count++
+    for (const section of tab.sections) for (const field of section.fields) if (fieldCheck(field)) count++
   }
   if (tab.id === 'channels') {
-    for (const row of CHANNEL_ROWS) if (isModified([`channels.${row.channel}`, `channel_hotkeys.${row.index}`])) count++
+    for (const row of CHANNEL_ROWS) if (rowCheck([`channels.${row.channel}`, `channel_hotkeys.${row.index}`])) count++
   }
   if (tab.id === 'font') {
     for (const row of FONT_ROWS) {
@@ -2705,16 +2771,16 @@ function changedCount(tab: TabDef): number {
         `subtitle_styles.blocks.${row.block}.letter_spacing`,
         ...(row.channel ? [`subtitle_styles.${row.channel}.display`, `subtitle_styles.${row.channel}.offset_ms`] : []),
       ]
-      if (isModified(paths)) count++
+      if (rowCheck(paths)) count++
     }
-    for (const field of fontExtraFields()) if (fieldModified(field)) count++
+    for (const field of fontExtraFields()) if (fieldCheck(field)) count++
   }
   if (tab.id === 'appearance') {
-    for (const row of APPEARANCE_ROWS) if (isModified(appearancePaths(row.block))) count++
-    for (const field of appearanceExtraFields()) if (fieldModified(field)) count++
+    for (const row of APPEARANCE_ROWS) if (rowCheck(appearancePaths(row.block))) count++
+    for (const field of appearanceExtraFields()) if (fieldCheck(field)) count++
   }
   if (tab.id === 'preview') {
-    for (const row of APPEARANCE_ROWS) if (isModified(previewPaths(row.block))) count++
+    for (const row of APPEARANCE_ROWS) if (rowCheck(previewPaths(row.block))) count++
   }
   return count
 }

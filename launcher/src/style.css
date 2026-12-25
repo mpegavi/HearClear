@@ -190,8 +190,16 @@ select {
 
 .brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
+}
+
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: block;
+  flex: none;
 }
 
 .brand b {
@@ -1557,12 +1565,26 @@ mark {
   padding: 4px 18px 12px;
 }
 
+.about-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.about-logo {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  display: block;
+  flex: none;
+}
+
 .about-name {
   display: flex;
   align-items: baseline;
   gap: 14px;
   flex-wrap: wrap;
-  margin-bottom: 12px;
 }
 
 .about-name b {

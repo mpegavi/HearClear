@@ -118,10 +118,18 @@ export function isDirty(): boolean {
 /// 缺失字段与 null 在 Rust 侧都是 None，比较前统一成 null。
 const normalized = (value: unknown): unknown => (value === undefined ? null : value)
 
-/// 某一行是否与默认值不同（行上的强调色小圆点与「恢复默认」按钮据此显示）。
+/// 某一行是否与默认值不同（「恢复默认」按钮与「恢复本页默认」按钮据此显示）。
 export function isModified(paths: string[]): boolean {
   return paths.some(
     (path) => !sameJson(normalized(getPath(state.settings, path)), normalized(getPath(state.defaults, path))),
+  )
+}
+
+/// 某一行相对「上次保存」是否有改动（未保存）：行上的橙色小圆点、页签橙点、
+/// 「只看未保存」过滤与「本页未保存改动」计数据此显示，保存或放弃修改后消失。
+export function isUnsaved(paths: string[]): boolean {
+  return paths.some(
+    (path) => !sameJson(normalized(getPath(state.settings, path)), normalized(getPath(state.saved, path))),
   )
 }
 

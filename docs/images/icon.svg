@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>HearClear</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#221d19"/>
+      <stop offset="1" stop-color="#12100e"/>
+    </linearGradient>
+    <linearGradient id="ember" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fb923c"/>
+      <stop offset="1" stop-color="#f97316"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#tile)"/>
+  <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="#ffffff" stroke-opacity=".10" stroke-width="4"/>
+  <!-- HUD corner brackets -->
+  <g fill="none" stroke="url(#ember)" stroke-width="28" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M112 204 V138 A26 26 0 0 1 138 112 H204"/>
+    <path d="M308 112 H374 A26 26 0 0 1 400 138 V204"/>
+    <path d="M112 300 V366 A26 26 0 0 0 138 392 H204"/>
+    <path d="M308 392 H374 A26 26 0 0 0 400 366 V300"/>
+  </g>
+  <!-- waveform -->
+  <g fill="#f4ede3">
+    <rect x="151" y="216" width="38" height="72" rx="19"/>
+    <rect x="208" y="168" width="38" height="168" rx="19"/>
+    <rect x="265" y="202" width="38" height="100" rx="19"/>
+    <rect x="322" y="185" width="38" height="134" rx="19"/>
+  </g>
+  <!-- caption underline -->
+  <rect x="181" y="420" width="150" height="26" rx="13" fill="url(#ember)"/>
+</svg>

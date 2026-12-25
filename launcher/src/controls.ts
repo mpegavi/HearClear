@@ -128,7 +128,7 @@ export const tabs: TabDef[] = [
           {
             path: 'language',
             label: '数据库语言',
-            desc: '这里选择译文来自哪套上游语言包（简体中文／繁體中文／한국어／Русский）；上方的「字幕显示方式」决定显示译文、原文还是两者，更换后需要重启游戏',
+            desc: '这里选择译文来自哪套上游语言包（简体中文／繁體中文／한국어／Русский）；「字幕显示方式」决定显示译文、原文还是两者，更换后需要重启游戏',
             control: 'select',
             options: SUBTITLE_LANGUAGES.map((lang) => ({ value: lang.id, label: lang.nativeName })),
             hint: (s) => languageNote(String(s.language ?? 'zh-Hans'), uiLanguageFromSettings(s)),
@@ -184,7 +184,7 @@ export const tabs: TabDef[] = [
     id: 'channels',
     label: '频道状态',
     title: '频道状态',
-    desc: '四个频道的默认开关与切换快捷键，以及其它显示选项。',
+    desc: '四个频道的默认开关与切换快捷键，以及字幕行为、NPC 对白与游戏数据选项。',
     tips: [
       '「默认」开关是进入游戏时的初始显示状态，游戏里用快捷键单独切换。',
       '频道快捷键不要和全局快捷键重复；重复时游戏里只有其中一个生效。',
@@ -192,10 +192,15 @@ export const tabs: TabDef[] = [
     ],
     sections: [
       {
-        title: '其它显示选项',
+        title: '字幕行为',
         fields: [
           { path: 'steady_lyrics', label: '减少歌词动态效果', desc: '关闭歌词的滚动、扫亮等动画，只保留静态高亮', control: 'toggle' },
           { path: 'media_stereo_filter', label: '左右声道差异过大时隐藏', desc: '左右声道差超过 8 dB 时隐藏电台、播客与歌词字幕；识别照常进行，只是不再显示这些音频', control: 'toggle' },
+        ],
+      },
+      {
+        title: 'NPC 对白',
+        fields: [
           {
             path: 'npc_mode',
             label: 'NPC 对白模式',
@@ -235,6 +240,11 @@ export const tabs: TabDef[] = [
             unit: '条',
             placeholder: '2',
           },
+        ],
+      },
+      {
+        title: '游戏数据',
+        fields: [
           { path: 'game_data', label: '读取游戏状态（ViceHook，实验）', desc: '安装 ViceHook 后读取游戏内的通缉星级等状态，让警情卡与字幕时机更准；未安装或游戏版本不支持时自动忽略。ViceHook 可在「关于」页安装与更新（只装核心组件，不含菜单）', control: 'toggle' },
         ],
       },
@@ -248,7 +258,7 @@ export const tabs: TabDef[] = [
     tips: [
       '字体候选来自本机系统字体与随包字体（HearClear-fonts）；配置里写着、但列表里没有的字体也会保留。',
       '字间距范围 −2 到 12 像素，同步偏移范围 −5000 到 5000 毫秒。',
-      '输入框里的灰字是默认值：留空表示跟随默认。',
+      '输入框里的灰字是默认值：可留空的项（字体、颜色、字号、条数）留空即跟随默认；同步偏移留空按 0 算。',
     ],
   },
   {
@@ -270,7 +280,7 @@ export const tabs: TabDef[] = [
     title: '警频与警情',
     desc: '警频模式、警情与警频外观、播报条数与警情卡宽度。',
     tips: [
-      '「动态状态卡」下警频固定最多 3 行，「警频显示条数」「多条时最多保留」与「警情卡宽度」会灰显并保留旧值。',
+      '「动态状态卡」下警频固定最多 3 行，「警频显示条数」「多条时最多保留」「标签按角色着色」与「警情卡宽度」会灰显并保留旧值。',
       '警情卡宽度只作用于静态常驻文字卡（260–420 像素）。',
       '「语音播报＋警情卡」会同时显示警频播报与实时警情卡。',
     ],
@@ -340,11 +350,6 @@ export const tabs: TabDef[] = [
               return ''
             },
           },
-        ],
-      },
-      {
-        title: '警情卡',
-        fields: [
           {
             path: 'subtitle_styles.police_role_colors',
             label: '说话人标签按角色着色',
@@ -357,6 +362,11 @@ export const tabs: TabDef[] = [
               return ''
             },
           },
+        ],
+      },
+      {
+        title: '警情卡',
+        fields: [
           {
             path: 'subtitle_styles.police_card_width',
             label: '警情卡宽度',
