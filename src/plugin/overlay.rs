@@ -6719,6 +6719,33 @@ mod police_card_text_tests {
         Ok(())
     }
 
+    /// 「更新于」跟整卡最近一次有效通报走，不跟标题信号自己的时间走。
+    #[test]
+    fn the_updated_at_label_follows_the_last_report() -> Result<()> {
+        use crate::police_status::display_model::{DisplayTime, TimeKind};
+        let mut card = card_with_event_line();
+        // 标题对应 100 秒的信号（模型里是 LastObservation），但 105 秒又来了
+        // 一次有效通报；「更新于」应显示 107 - 105 = 2 秒 → 刚刚。
+        card.heading.time = Some(DisplayTime {
+            reference_at: 100.0,
+            kind: TimeKind::LastObservation,
+            bucket_text: "20秒前".to_string(),
+        });
+        card.last_effective_report_at = Some(105.0);
+        card.built_at = 107.0;
+        let mut surface = Surface::new(360, 220)?;
+        let panel = HudPanel::place(
+            Module::PoliceStatus,
+            [1920, 1080],
+            &Settings::default(),
+            None,
+        );
+        let layout = CardLayout::measure(&mut surface, panel, &card);
+        let age = String::from_utf16_lossy(&layout.heading[0].age);
+        assert_eq!(age, "更新于 刚刚");
+        Ok(())
+    }
+
     /// 放不下的情报分到后几页，每一条都能轮到；第一页仍是原来的优先级取舍。
     #[test]
     fn folded_facts_rotate_across_pages() -> Result<()> {
@@ -7175,14 +7202,29 @@ impl CardLayout {
                 }
                 None => (spans, Vec::new()),
             };
-            // 右上角时间改成「更新于 X 秒前」。
-            let heading_time = card.heading.time.clone().map(|mut time| {
+            // 右上角时间改成「更新于 X 秒前」，取整卡最近一次有效通报时间
+            // （`last_effective_report_at`），而不是标题那条信号自己的时间：
+            // 后来补充的载具/外貌也算一次更新。没有整卡时间时退回标题时间。
+            let heading_time = card.heading.time.as_ref().map(|time| {
+                let mut time = time.clone();
+                if let Some(at) = card.last_effective_report_at {
+                    if at.is_finite() && card.built_at.is_finite() {
+                        time.reference_at = at;
+                        time.kind = display_model::TimeKind::LastReport;
+                        time.bucket_text = crate::police_status::lifecycle::format_age(
+                            (card.built_at - at).max(0.0),
+                        );
+                    }
+                }
                 time.bucket_text = format!("更新于 {}", time.bucket_text);
                 time
             });
-            let heading_age = if heading_time.is_some() {
+            // 预留宽度取「更新于 59 秒前」与当前桶文字里更宽的那个，长桶
+            //（如「1分20秒前」）不会被截断，同时仍尽量保持稳定。
+            let heading_age = if let Some(time) = &heading_time {
                 let sample = encode("更新于 59 秒前");
-                (surface.text_width(&sample, age_size, false) + gap)
+                let actual = surface.text_width(&encode(&time.bucket_text), age_size, false);
+                (surface.text_width(&sample, age_size, false).max(actual) + gap)
                     .min((content_width / 2).max(1))
             } else {
                 0

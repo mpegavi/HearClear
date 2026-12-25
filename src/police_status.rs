@@ -39,6 +39,10 @@ use std::{
 };
 
 const CARD_LIFE: f64 = 18.0;
+/// 卡头标题的最短驻留时长（音频秒）：连续播报让标题在两个状态之间来回跳时，
+/// 先停在旧标题上，过这么久再换，免得一闪一闪。
+#[cfg(any(windows, test))]
+const HEADING_MIN_DWELL_SEC: f64 = 1.8;
 #[cfg(test)]
 const FOLLOWUP_LIFE: f64 = 5.0;
 /// How long an officer-down alert holds the notice slot.
@@ -1514,6 +1518,9 @@ pub struct Status {
     /// 「真的变了」的边沿，而不是每 100ms 重复一次。
     #[cfg(any(windows, test))]
     lifecycle_states: std::sync::Mutex<BTreeMap<String, LifecycleState>>,
+    /// 卡头标题的最短驻留（防抖）：连续播报让标题来回跳时，先停在旧标题上。
+    #[cfg(any(windows, test))]
+    heading_hold: Option<HeadingHold>,
 }
 
 /// 一次警情的生命周期。
@@ -1530,6 +1537,17 @@ enum Incident {
     Active,
     /// 本轮已结束，保留结束摘要，直到下一轮的第一条事实到来。
     Ended,
+}
+
+/// 卡头标题防抖用的驻留状态（只看显示，不进事实修订指纹）。
+#[cfg(any(windows, test))]
+#[derive(Clone)]
+struct HeadingHold {
+    text: String,
+    tone: display_model::Tone,
+    headline_at: Option<f64>,
+    next_change_at: Option<f64>,
+    since: f64,
 }
 
 #[derive(Clone, Default)]
@@ -2385,6 +2403,10 @@ impl Status {
 
     fn clear_state(&mut self, reason: &str) {
         self.invalidate_display();
+        #[cfg(any(windows, test))]
+        {
+            self.heading_hold = None;
+        }
         let cleared = self.facts.fields.len();
         let round = self.facts.logical_round_id();
         self.recent.clear();
@@ -2430,6 +2452,10 @@ impl Status {
             return false;
         }
         self.invalidate_display();
+        #[cfg(any(windows, test))]
+        {
+            self.heading_hold = None;
+        }
         let cleared = self.facts.fields.len();
         let round_id = self.facts.round_id;
         self.pursuit_boundary = Some(stamp);
@@ -2838,6 +2864,10 @@ impl Status {
 
     /// 上游 `PoliceState.__init__(after=...)`：清空整轮警情与识别历史。
     fn idle_reset(&mut self, deadline: f64) {
+        #[cfg(any(windows, test))]
+        {
+            self.heading_hold = None;
+        }
         let cleared = self.facts.fields.len();
         let round = self.facts.logical_round_id();
         let round_id = self.facts.round_id;
@@ -2961,7 +2991,7 @@ impl Status {
                 }
             }
         }
-        let card = self.facts.display_card(now);
+        let card = self.facts.display_card(now, &mut self.heading_hold);
         let next_change_at = card.as_ref().and_then(|card| card.next_temporal_change_at);
         if now.is_finite() {
             let mut cached = self
@@ -3100,6 +3130,66 @@ impl Status {
         // 卡上只显示真正读出来的情报，以及上一轮留下的结束摘要。
         self.facts.card(now, self.idle_timeout(), hold)
     }
+}
+
+/// 标题的主状态：去掉「 · 副标题」后的那一段，用来区分「换了状态」和「同一状态改措辞」。
+#[cfg(any(windows, test))]
+fn heading_family(text: &str) -> &str {
+    text.split(" · ").next().unwrap_or(text).trim()
+}
+
+/// 标题防抖：新标题和当前标题不同时，当前标题至少显示 `HEADING_MIN_DWELL_SEC`
+/// 才换；到点前先沿用旧标题，并把「到点」作为下一次重绘的时刻交回去。
+///
+/// 结束摘要和兜底标题不参与防抖——它们是真实的状态结束，等一秒半反而像卡住了。
+/// 历史化标题（`上次通报：…`）也立即换，免得老化被推迟。
+#[cfg(any(windows, test))]
+fn settle_heading(
+    hold: &mut Option<HeadingHold>,
+    fresh: composer::Heading,
+    now: f64,
+) -> (composer::Heading, Option<f64>) {
+    if fresh.neutral || fresh.tone == display_model::Tone::Ended {
+        *hold = None;
+        return (fresh, None);
+    }
+    if let Some(previous) = hold.as_ref() {
+        if previous.text == fresh.text {
+            // 同一标题：刷新它自己的时间/下一变化，首次出现时刻保持不变。
+            if let Some(previous) = hold.as_mut() {
+                previous.tone = fresh.tone;
+                previous.headline_at = fresh.headline_at;
+                previous.next_change_at = fresh.next_change_at;
+            }
+            return (fresh, None);
+        }
+        // 同一主状态下的措辞/阶段变化（「失去目视 · 请求搜寻」→「失去目视 · 已下令搜寻」、
+        // 「区域警戒 · 目标特征未知」→「区域警戒」）立即生效；只有真换了状态才驻留。
+        let same_family = heading_family(&previous.text) == heading_family(&fresh.text);
+        if !same_family
+            && fresh.tone != display_model::Tone::Historical
+            && now < previous.since + HEADING_MIN_DWELL_SEC
+        {
+            let until = previous.since + HEADING_MIN_DWELL_SEC;
+            let held = composer::Heading {
+                text: previous.text.clone(),
+                tone: previous.tone,
+                last_report_at: fresh.last_report_at,
+                headline_at: previous.headline_at,
+                next_change_at: previous.next_change_at,
+                neutral: false,
+            };
+            return (held, Some(until));
+        }
+    }
+    *hold = Some(HeadingHold {
+        text: fresh.text.clone(),
+        tone: fresh.tone,
+        headline_at: fresh.headline_at,
+        next_change_at: fresh.next_change_at,
+        since: now,
+    });
+    (fresh, None)
 }
 
 impl Intelligence {
@@ -3352,8 +3442,13 @@ impl Intelligence {
     /// `DisplayCard`。渲染端只消费 `DisplayCard`。
     #[cfg(any(windows, test))]
     #[allow(dead_code)]
-    pub(crate) fn display_card(&self, now: f64) -> Option<display_model::DisplayCard> {
+    pub(crate) fn display_card(
+        &self,
+        now: f64,
+        heading_hold: &mut Option<HeadingHold>,
+    ) -> Option<display_model::DisplayCard> {
         if let Some((label, time)) = self.terminal {
+            *heading_hold = None;
             let heading = composer::Heading {
                 text: label.to_owned(),
                 tone: display_model::Tone::Ended,
@@ -3369,6 +3464,7 @@ impl Intelligence {
         }
         let views = self.fact_views(now);
         if views.is_empty() {
+            *heading_hold = None;
             // 只剩重大事件、事件也已过期：整张卡转成「重大事件 · 已归档」，
             // 停留几秒再淡出，不再毫无预兆地直接消失。
             if let Some((text, observed_at)) = self.archived_event(now) {
@@ -3401,8 +3497,40 @@ impl Intelligence {
         }
         let traits = traits_known(&self.fields, now);
         let context = self.status_context(now);
-        let heading = composer::heading(&context, traits, self.updated);
+        let mut heading = composer::heading(&context, traits, self.updated);
+        // 只剩重大事件时，卡头直接写「重大事件」而不是兜底的「警情动态」；
+        // 30 秒后自然过渡到「重大事件 · 已归档」。
+        if heading.neutral
+            && !views.is_empty()
+            && views.iter().all(|view| view.kind == CardFieldKind::Event)
+        {
+            let tone = views
+                .iter()
+                .map(composer::event_tone)
+                .max_by_key(|tone| match tone {
+                    display_model::Tone::ThreatConfirmed => 3,
+                    display_model::Tone::ThreatPossible => 2,
+                    display_model::Tone::Historical => 0,
+                    _ => 1,
+                })
+                .unwrap_or(display_model::Tone::Reported);
+            heading = composer::Heading {
+                text: "重大事件".to_owned(),
+                tone,
+                last_report_at: heading.last_report_at,
+                headline_at: heading.headline_at,
+                next_change_at: heading.next_change_at,
+                neutral: false,
+            };
+        }
+        let (heading, hold_until) = settle_heading(heading_hold, heading, now);
         let mut card = composer::compose(&views, &heading, &self.incident_epoch(), now);
+        if let Some(until) = hold_until {
+            card.next_temporal_change_at = Some(
+                card.next_temporal_change_at
+                    .map_or(until, |at| at.min(until)),
+            );
+        }
         // 重大事件 30 秒过期收起后不再占一块，改成标题下的「此前 · …」一行小字。
         // 只有当前没有在显示的 Event 行时才补，免得同一件事出现两次。
         if views.iter().all(|view| view.kind != CardFieldKind::Event) {
@@ -3413,6 +3541,7 @@ impl Intelligence {
         // 空标题卡兜底：没有任何阶段/目视信号，只有兜底标题「警情动态」，
         // 正文又全被生命周期或渲染规则挡掉时，不显示一张只有四个字的卡。
         if heading.neutral && card.blocks.is_empty() {
+            *heading_hold = None;
             return None;
         }
         card.fact_revision = self.fact_revision();
@@ -11607,7 +11736,7 @@ mod tests {
             json!([{"target":"majorEvent","values":{"kind":"officer_down","label":"警员倒地"}}]),
             105.0,
         );
-        assert_eq!(text, "标题：警情动态 [5秒前]\n[事件]\n  警员倒地\n");
+        assert_eq!(text, "标题：重大事件 [5秒前]\n[事件]\n  警员倒地\n");
     }
 
     /// 单一提醒来源：重大事件在整张卡上只出现一次。
@@ -11699,6 +11828,46 @@ mod tests {
         assert!(
             status.display_card(139.5).is_none(),
             "30+9 秒之后归档卡应收起"
+        );
+    }
+
+    /// 标题最短驻留：新状态来得太快时先停在旧标题上，到点再换。
+    #[test]
+    fn a_new_heading_waits_for_the_current_one_to_dwell() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"visual","values":{"state":"visual","subjectId":"first"}},
+                {"target":"wantedPhase","values":{"state":"pursuit"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let title = |card: &display_model::DisplayCard| -> String {
+            card.heading
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect()
+        };
+        let first = status.display_card(100.2).expect("first card");
+        assert_eq!(title(&first), "目视追捕");
+        // 0.4 秒后换了更热的状态：标题先不跳，等到 102.0（100.2 + 1.8）。
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"heat"}}
+            ])),
+            100.6,
+            100.6,
+        );
+        let held = status.display_card(101.0).expect("held card");
+        assert_eq!(title(&held), "目视追捕", "新标题来得太快时应先驻留");
+        assert_eq!(held.next_temporal_change_at, Some(102.0));
+        let settled = status.display_card(102.1).expect("settled card");
+        assert!(
+            title(&settled).starts_with("区域警戒"),
+            "{}",
+            title(&settled)
         );
     }
 

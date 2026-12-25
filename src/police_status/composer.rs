@@ -2108,7 +2108,7 @@ fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
 }
 
 /// 重大事件的语气：只有警员伤亡这类确认事件才用最重的红，一般通报不抢标题。
-fn event_tone(view: &FactView) -> Tone {
+pub(crate) fn event_tone(view: &FactView) -> Tone {
     if dimmed(view) {
         return Tone::Historical;
     }
@@ -2337,6 +2337,15 @@ pub(crate) fn compose(
         change_candidates.push(at);
     }
     if let Some(at) = heading.next_change_at {
+        change_candidates.push(at);
+    }
+    // 卡面右上角「更新于」显示的是整卡最近一次有效通报（`last_effective_report_at`），
+    // 它自己的时间桶跳动也要预约重绘，别让年龄停在旧桶上。
+    if let Some(at) = heading
+        .last_report_at
+        .filter(|at| *at <= now)
+        .and_then(|at| lifecycle::next_bucket_change(at, now))
+    {
         change_candidates.push(at);
     }
     // 标题片段没有 fact_refs：修订号取标题文字 + 语气的语义指纹，标题真正改字
@@ -2770,9 +2779,10 @@ mod tests {
             100.0,
             &[("mode", 100.0), ("model", 100.0), ("color", 120.0)],
         );
+        // 卡头没有最近通报时间，避免「更新于」的时间桶重绘盖过组件时钟。
         let card = compose(
             &[view],
-            &heading_text("警情动态", None, Some(120.0)),
+            &heading_text("警情动态", None, None),
             "incident-test",
             131.0,
         );
@@ -2794,6 +2804,20 @@ mod tests {
         // 标题显示 100 秒的「25秒前」，下一档 30 秒在 130；后来的 150 秒
         // 通报与标题无关。
         assert_eq!(card.next_temporal_change_at, Some(130.0));
+    }
+
+    /// 卡面「更新于」按整卡最近一次有效通报走：它的时间桶也要预约重绘。
+    #[test]
+    fn the_last_report_age_bucket_is_a_temporal_change_candidate() {
+        let card = compose(
+            &[],
+            &heading_text("目视追捕", Some(100.0), Some(150.0)),
+            "incident-test",
+            150.0,
+        );
+        // 标题自己的桶在 160 秒（50 秒 → 60 秒）；「更新于」按 150 秒的最近
+        // 通报算，5 秒一档，下一档在 155 秒，要更早。
+        assert_eq!(card.next_temporal_change_at, Some(155.0));
     }
 
     /// C04：标题自己的新鲜/历史边界也进入下一次变化的候选。
