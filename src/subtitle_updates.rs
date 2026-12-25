@@ -35,6 +35,9 @@ pub const DEFAULT_INDEX: &str =
 /// the upload date shown next to the subtitle language pack.
 pub const TRANSLATION_FEED: &str =
     "https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases.atom";
+/// 翻译仓库每个 release 里的索引资产地址前缀（`<base>/<tag>/index.json`）。
+pub const TRANSLATION_DOWNLOADS: &str =
+    "https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/download";
 
 const API: u64 = 1;
 const MAX_INDEX: usize = 8 * 1024 * 1024;
@@ -134,6 +137,49 @@ impl Index {
                 && row.resource_id == resource_id
         })
     }
+}
+
+/// 读取字幕语言包索引。
+///
+/// 先走 `releases/latest/download/index.json`；上游可能先建 release/tag、稍后
+/// 才上传资产（此时 latest 的 index.json 是 404），失败时按发布页 atom 的 tag
+/// 从新到旧取各 release 的 `index.json`，跳过空 release 回退到上一个可用版本。
+pub fn fetch_index(
+    fetcher: &mut impl crate::release_catalog::Fetcher,
+) -> Result<Index> {
+    let mut problems = Vec::new();
+    let feed = match fetcher.get(TRANSLATION_FEED) {
+        Ok(text) => crate::release_feed::parse_feed(&text),
+        Err(error) => {
+            problems.push(format!("发布页：{error}"));
+            Vec::new()
+        }
+    };
+    let latest_published = feed.first().and_then(|release| release.published.clone());
+    match fetcher.get(DEFAULT_INDEX) {
+        Ok(text) => match Index::parse(&text) {
+            Ok(mut index) => {
+                index.published = latest_published;
+                return Ok(index);
+            }
+            Err(error) => problems.push(format!("最新索引：{error}")),
+        },
+        Err(error) => problems.push(format!("最新索引：{error}")),
+    }
+    for release in feed.iter().take(8) {
+        let url = format!("{TRANSLATION_DOWNLOADS}/{}/index.json", release.tag);
+        match fetcher.get(&url) {
+            Ok(text) => match Index::parse(&text) {
+                Ok(mut index) => {
+                    index.published = release.published.clone();
+                    return Ok(index);
+                }
+                Err(error) => problems.push(format!("{}：{error}", release.tag)),
+            },
+            Err(error) => problems.push(format!("{}：{error}", release.tag)),
+        }
+    }
+    Err(format!("字幕语言包索引读取失败：{}", problems.join("；")).into())
 }
 
 #[derive(Deserialize)]
@@ -1733,6 +1779,36 @@ mod tests {
             index.row("zh-Hans", "music").unwrap().baseline.to_revision,
             3
         );
+    }
+
+    #[test]
+    fn a_release_without_index_falls_back_to_the_previous_index() {
+        struct Pages(std::collections::HashMap<String, String>);
+        impl crate::release_catalog::Fetcher for Pages {
+            fn get(&mut self, url: &str) -> Result<String> {
+                self.0
+                    .get(url)
+                    .cloned()
+                    .ok_or_else(|| format!("no page for {url}").into())
+            }
+        }
+        let mut pages = std::collections::HashMap::new();
+        pages.insert(
+            TRANSLATION_FEED.to_string(),
+            r#"<feed>
+  <entry><updated>2026-12-20T05:00:00Z</updated><link href="https://github.com/owner/repo/releases/tag/v2026.12.20"/></entry>
+  <entry><updated>2026-12-07T05:00:00Z</updated><link href="https://github.com/owner/repo/releases/tag/v2026.12.07"/></entry>
+</feed>"#
+                .to_string(),
+        );
+        pages.insert(
+            format!("{TRANSLATION_DOWNLOADS}/v2026.12.07/index.json"),
+            sample_index_json(&[json_row()]),
+        );
+        let mut fetcher = Pages(pages);
+        let index = fetch_index(&mut fetcher).expect("fallback index");
+        assert_eq!(index.published.as_deref(), Some("2026-12-07"));
+        assert_eq!(index.row("zh-Hans", "music").unwrap().resource_revision, 3);
     }
 
     #[test]

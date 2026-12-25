@@ -270,41 +270,63 @@ impl Catalog {
         if releases.is_empty() {
             return Err("发布页没有条目。".into());
         }
-        let Some(database) = releases
+        let mut databases: Vec<(DatabaseVersion, &release_feed::FeedRelease)> = releases
             .iter()
             .filter(|release| release.tag.starts_with(TAG_PREFIX))
-            .max_by_key(|release| version_of(&release.tag))
-        else {
-            return Err("发布页里没有数据库发行版。".into());
-        };
-        let raw = database
-            .tag
-            .strip_prefix(TAG_PREFIX)
-            .unwrap_or_default()
-            .to_string();
-        let version: DatabaseVersion = raw.parse()?;
+            .filter_map(|release| Some((version_of(&release.tag)?, release)))
+            .collect();
+        // 上游可能先建 release/tag、稍后才上传附件；从新到旧找第一个真正带有
+        // 可验证附件的数据库版本，别卡在一个空 release 上。
+        databases.sort_by(|left, right| right.0.cmp(&left.0));
         let mut asset_cache: std::collections::HashMap<String, Vec<FeedAsset>> =
             std::collections::HashMap::new();
-        let assets = assets_of_cached(fetcher, &database.tag, &mut asset_cache)?;
-        let filenames: Vec<String> = Pack::ALL.map(|pack| pack.filename(&raw)).to_vec();
-        let picked = release_feed::pick_packages(database, &assets, &filenames);
-        let mut packages: [Option<Download>; 4] = [None, None, None, None];
-        for (index, item) in picked.iter().enumerate() {
-            let Some(item) = item else {
-                continue;
+        let mut chosen: Option<(DatabaseVersion, [Option<Download>; 4])> = None;
+        let mut asset_problem: Option<String> = None;
+        for (version, database) in databases {
+            let raw = database
+                .tag
+                .strip_prefix(TAG_PREFIX)
+                .unwrap_or_default()
+                .to_string();
+            let assets = match assets_of_cached(fetcher, &database.tag, &mut asset_cache) {
+                Ok(assets) => assets,
+                Err(error) => {
+                    asset_problem = Some(error.to_string());
+                    continue;
+                }
             };
-            packages[index] = Some(Download {
-                version,
-                filename: item.filename.clone(),
-                digest: item.digest.clone(),
-                size: item.size,
-                url: format!("{DOWNLOADS}/{}/{}", database.tag, item.filename),
-                published: database.published.clone(),
-                revision: (version == BUNDLED_VERSION)
-                    .then(|| Pack::ALL[index].bundled_revision().to_owned()),
-                source: Source::Independent,
-            });
+            let filenames: Vec<String> = Pack::ALL.map(|pack| pack.filename(&raw)).to_vec();
+            let picked = release_feed::pick_packages(database, &assets, &filenames);
+            let mut packages: [Option<Download>; 4] = [None, None, None, None];
+            for (index, item) in picked.iter().enumerate() {
+                let Some(item) = item else {
+                    continue;
+                };
+                packages[index] = Some(Download {
+                    version,
+                    filename: item.filename.clone(),
+                    digest: item.digest.clone(),
+                    size: item.size,
+                    url: format!("{DOWNLOADS}/{}/{}", database.tag, item.filename),
+                    published: database.published.clone(),
+                    revision: (version == BUNDLED_VERSION)
+                        .then(|| Pack::ALL[index].bundled_revision().to_owned()),
+                    source: Source::Independent,
+                });
+            }
+            if packages.iter().any(Option::is_some) {
+                chosen = Some((version, packages));
+                break;
+            }
         }
+        let (version, mut packages) = match chosen {
+            Some(found) => found,
+            None => {
+                return Err(asset_problem
+                    .unwrap_or_else(|| "发布页里没有带校验值的数据库附件。".to_owned())
+                    .into())
+            }
+        };
         // 增量包挂在应用发行版下（`v2.2.5.2` 这种 tag），和数据库整包不是
         // 一批，所以按发布页从新到旧找第一个带 `*-Upgrade.zip` 的发行版。
         let mut upgrade: Option<Upgrade> = None;
@@ -1036,6 +1058,32 @@ mod tests {
             assert_eq!(download.published.as_deref(), Some("2026-12-07"));
         }
         assert!(page.asked.iter().all(|url| !url.contains("api.github.com")));
+    }
+
+    #[test]
+    fn a_database_release_without_assets_falls_back_to_the_previous_one() {
+        let mut page = pages();
+        let empty = r#"<entry>
+    <updated>2026-12-20T05:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/owner/repo/releases/tag/localizationplus-db-2026.12.20"/>
+    <content type="html">&lt;p&gt;四库&lt;/p&gt;</content>
+  </entry>
+  "#;
+        let feed = FEED_PAGE.replacen("<entry>", &format!("{empty}<entry>"), 1);
+        page.pages.insert(FEED.to_string(), feed);
+        page.pages.insert(
+            format!("{ASSETS}/localizationplus-db-2026.12.20"),
+            String::new(),
+        );
+        let catalog = Catalog::check(&mut page, None);
+        assert!(!catalog.offline, "status: {:?}", catalog.status);
+        assert_eq!(catalog.newest.to_string(), "2026.12.7");
+        for pack in Pack::ALL {
+            assert_eq!(
+                catalog.get(pack).expect("回退到上一版的四个库").version.to_string(),
+                "2026.12.7"
+            );
+        }
     }
 
     #[test]

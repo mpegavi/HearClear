@@ -27,7 +27,7 @@ use hearclear::{
     hud_layout::{HudPanel, Module},
     radio::Channel,
     release_catalog::{Catalog, Pack, Source},
-    subtitle_updates::{self, Index as SubtitleIndex, Status as SubtitleStatus},
+    subtitle_updates::{self, Status as SubtitleStatus},
     Settings, AUTO_FONT_FAMILY, DEFAULT_FONT_FAMILY,
 };
 use crate::net::Fetcher;
@@ -364,20 +364,10 @@ fn check_updates_impl(settings: Value) -> Result<Value, String> {
 
 /// 字幕语言包索引与当前语言的检查结果。
 fn subtitle_check(fetcher: &mut net::Curl, root: &Path, locale: &str) -> Value {
-    let text = match fetcher.get(subtitle_updates::DEFAULT_INDEX) {
-        Ok(text) => text,
-        Err(error) => return json!({ "error": error.to_string() }),
-    };
-    let mut index = match SubtitleIndex::parse(&text) {
+    let index = match subtitle_updates::fetch_index(fetcher) {
         Ok(index) => index,
         Err(error) => return json!({ "error": error.to_string() }),
     };
-    if let Ok(feed) = fetcher.get(subtitle_updates::TRANSLATION_FEED) {
-        index.published = hearclear::release_feed::parse_feed(&feed)
-            .into_iter()
-            .next()
-            .and_then(|release| release.published);
-    }
     let label = index
         .locales
         .get(locale)

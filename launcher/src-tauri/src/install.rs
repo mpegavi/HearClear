@@ -2341,18 +2341,16 @@ pub fn install_selected(
     }
 
     if want_subtitles {
-        let index = match crate::net::Curl.get(hearclear::subtitle_updates::DEFAULT_INDEX) {
-            Ok(text) => hearclear::subtitle_updates::Index::parse(&text)
-                .map_err(|error| format!("字幕语言包索引读不懂：{error}"))?,
-            Err(error) => {
-                failed.push(format!("字幕语言包：{error}"));
-                hearclear::subtitle_updates::Index::parse("{}").map_err(|_| String::new())?
+        let mut fetcher = crate::net::Curl;
+        match hearclear::subtitle_updates::fetch_index(&mut fetcher) {
+            Ok(index) => {
+                let status = move |message: String| status("字幕语言包", &message);
+                let progress = move |read: u64, total: u64| progress("字幕语言包", read, total);
+                match install_subtitle_updates(&index, &root, &locale, &cache, &[], cancel, &status, &progress) {
+                    Ok(messages) => done.extend(messages),
+                    Err(error) => failed.push(format!("字幕语言包：{error}")),
+                }
             }
-        };
-        let status = move |message: String| status("字幕语言包", &message);
-        let progress = move |read: u64, total: u64| progress("字幕语言包", read, total);
-        match install_subtitle_updates(&index, &root, &locale, &cache, &[], cancel, &status, &progress) {
-            Ok(messages) => done.extend(messages),
             Err(error) => failed.push(format!("字幕语言包：{error}")),
         }
     }
