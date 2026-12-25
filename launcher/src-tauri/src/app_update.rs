@@ -23,8 +23,42 @@ pub const MANIFESTS: &[&str] = &[
     "https://raw.gitmirror.com/mpegavi/hearclear-mods/main/version.json",
 ];
 
+/// 公开更新源的发布页 atom：不经过 raw 的 5 分钟 CDN 缓存，用来及时发现新 tag。
+pub const RELEASES_ATOM: &str = "https://github.com/mpegavi/hearclear-mods/releases.atom";
+/// 每个镜像 release 都附有一份该版本的 `version.json` 资产，按 tag 直接取。
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/mpegavi/hearclear-mods/releases/download";
+
 /// 当前程序版本（与主 crate 的 `Cargo.toml` 一致，由 `build.rs` 带进来）。
 pub const CURRENT: &str = env!("HEARCLEAR_VERSION");
+
+/// 读取更新源发布页 atom 里最新的合法版本 tag（`vX.Y.Z` → `vX.Y.Z` / `X.Y.Z`）。
+pub fn parse_atom_release(text: &str) -> Option<(String, String)> {
+    use hearclear::database_version::DatabaseVersion;
+    let marker = "/releases/tag/";
+    let mut best: Option<(DatabaseVersion, String, String)> = None;
+    let mut rest = text;
+    while let Some(entry_start) = rest.find("<entry>") {
+        let entry = &rest[entry_start..];
+        let next = entry.find("</entry>").map_or(entry.len(), |end| end + "</entry>".len());
+        let entry = &entry[..next];
+        rest = &rest[entry_start + next..];
+        let Some(start) = entry.find(marker).map(|at| at + marker.len()) else {
+            continue;
+        };
+        let tag: String = entry[start..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '<')
+            .collect();
+        let version = tag.trim_start_matches('v').to_owned();
+        let Ok(parsed) = version.parse::<DatabaseVersion>() else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(current, _, _)| parsed > *current) {
+            best = Some((parsed, tag, version));
+        }
+    }
+    best.map(|(_, tag, version)| (tag, version))
+}
 
 /// 有更新的版本就返回清单；已经是最新返回 `Ok(None)`。
 ///
@@ -42,15 +76,46 @@ pub fn check() -> Result<Option<Manifest>, String> {
             Err(error) => problems.push(format!("{url}：{error}")),
         }
     }
+    // raw 等源有约 5 分钟缓存；再用不缓存更新源发布页 atom 找最新 tag，
+    // 如果比清单里的新，就按 tag 取该 release 附带的 version.json 资产。
+    let mut stale_hint: Option<String> = None;
+    if let Ok(atom) = crate::net::Curl.get(RELEASES_ATOM) {
+        if let Some((tag, version)) = parse_atom_release(&atom) {
+            let known_newest = release_feed::newest(&manifests).map(|manifest| manifest.version);
+            let atom_is_newer = known_newest
+                .as_deref()
+                .is_none_or(|known| release_feed::is_newer(known, &version));
+            if atom_is_newer && release_feed::is_newer(CURRENT, &version) {
+                let url = format!("{RELEASE_DOWNLOAD_BASE}/{tag}/version.json");
+                match crate::net::Curl.get(&url) {
+                    Ok(text) => {
+                        if let Some(manifest) = release_feed::parse_manifest(&text) {
+                            manifests.push(manifest);
+                        } else {
+                            problems.push(format!("{url}：内容读不懂"));
+                        }
+                    }
+                    Err(error) => {
+                        problems.push(format!("{url}：{error}"));
+                        stale_hint = Some(format!(
+                            "更新源已经发布 v{version}，但该版本的更新清单还没准备好，请稍后再试。"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     // 镜像可能有缓存，取各家里版本号最大的那个，别被旧缓存骗了。
     match release_feed::newest(&manifests) {
         Some(manifest) if release_feed::is_newer(CURRENT, &manifest.version) => Ok(Some(manifest)),
-        Some(_) => Ok(None),
-        None => Err(format!(
-            "更新源都连不上：\n{}\n可以用浏览器打开 {} 手动下载。",
-            problems.join("\n"),
-            MANIFESTS[0]
-        )),
+        Some(_) if stale_hint.is_none() => Ok(None),
+        _ => Err(stale_hint.unwrap_or_else(|| {
+            format!(
+                "更新源都连不上：\n{}\n可以用浏览器打开 {} 手动下载。",
+                problems.join("\n"),
+                MANIFESTS[0]
+            )
+        })),
     }
 }
 
@@ -212,6 +277,20 @@ mod tests {
         for url in MANIFESTS {
             assert!(url.starts_with("https://"), "{url}");
         }
+    }
+
+    #[test]
+    fn atom_release_picks_the_newest_valid_tag() {
+        let atom = r#"<feed>
+  <entry><link href="https://github.com/mpegavi/hearclear-mods/releases/tag/v3.4.12"/></entry>
+  <entry><link href="https://github.com/mpegavi/hearclear-mods/releases/tag/v3.4.14"/></entry>
+  <entry><link href="https://github.com/mpegavi/hearclear-mods/releases/tag/v3.4.13"/></entry>
+  <entry><link href="https://github.com/mpegavi/hearclear-mods/releases/tag/not-a-version"/></entry>
+</feed>"#;
+        let (tag, version) = parse_atom_release(atom).expect("release");
+        assert_eq!(tag, "v3.4.14");
+        assert_eq!(version, "3.4.14");
+        assert!(parse_atom_release("<feed></feed>").is_none());
     }
 
     #[test]

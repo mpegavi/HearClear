@@ -204,12 +204,25 @@ def main() -> int:
         "size": len(data),
         "sha256": digest,
     }
+    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode()
+    # 每个 release 另附一份该版本的 version.json 资产：releases.atom 不缓存，程序
+    # 发现新 tag 后可直接按 tag 取这份清单，不必等 main 上 raw 文件的 CDN 缓存过期。
+    if "version.json" not in names:
+        status, asset = call(
+            "POST",
+            f"{UPLOADS}/repos/{args.repo}/releases/{release_id}/assets?name=version.json",
+            token,
+            raw=manifest_bytes,
+            content_type="application/json",
+        )
+        if status not in (200, 201):
+            print(f"上传版本清单失败：{status} {asset}")
+            return 1
+        print("已上传该版本的 version.json 资产")
     status, current = call("GET", f"{API}/repos/{args.repo}/contents/version.json", token)
     payload = {
         "message": f"Update version.json to {version}",
-        "content": base64.b64encode(
-            (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode()
-        ).decode(),
+        "content": base64.b64encode(manifest_bytes).decode(),
     }
     if status == 200:
         payload["sha"] = current["sha"]
