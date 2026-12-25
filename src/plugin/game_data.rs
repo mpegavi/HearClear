@@ -407,6 +407,22 @@ fn attach(log: &Path, module: HMODULE) {
     if API.set(api).is_err() {
         return;
     }
+    // ViceHook 在自己的线程里等兼容层把游戏映像映射进来，再扫 natives；这段
+    // 时间里 getGameImage 可能还是空的、getGameBuildName 也还是空。等它把
+    // 映像和版本认出来再继续，否则会记下「game build 未知」，探针也会在
+    // ViceHook 还没准备好时就去解析锚点。
+    if let Some(get_image) = unsafe { export::<GetGameImage>(hook, "getGameImage") } {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut size = 0usize;
+            let base = unsafe { get_image(&mut size) } as usize;
+            let named = game_build_name(hook) != "未知";
+            if (base != 0 && size != 0 && named) || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
     let hook_version = (unsafe { export::<GetHookVersion>(hook, "getHookVersion") })
         .map(|version| unsafe { version() })
         .unwrap_or(0);

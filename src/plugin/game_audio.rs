@@ -141,11 +141,149 @@ impl Mem {
     }
 }
 
+/// 解析一行 IDA 风格特征码（`48 8B 05 ? ? ? ? C3`，`?` / `??` 为通配）。
+fn parse_pattern(pattern: &str) -> Option<Vec<Option<u8>>> {
+    let mut out = Vec::new();
+    for token in pattern.split_whitespace() {
+        if token == "?" || token == "??" {
+            out.push(None);
+        } else {
+            out.push(Some(u8::from_str_radix(token, 16).ok()?));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn read_mem(api: &MemoryApi, addr: usize, out: &mut [u8]) -> bool {
+    !out.is_empty()
+        && addr >= GAME_FLOOR
+        && unsafe {
+            (api.mem_read)(
+                addr as *const c_void,
+                out.as_mut_ptr().cast(),
+                out.len(),
+            )
+        } != 0
+}
+
+/// 从内存里的 PE 头找 `.text` 段（可执行代码段）的起点与虚拟大小。
+fn text_range(api: &MemoryApi) -> Option<(usize, usize)> {
+    let base = api.game_base;
+    let mut dos = [0u8; 0x40];
+    if !read_mem(api, base, &mut dos) {
+        return None;
+    }
+    let pe = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?) as usize;
+    let mut nt = [0u8; 0x18];
+    if !read_mem(api, base.checked_add(pe)?, &mut nt) {
+        return None;
+    }
+    let sections = (u16::from_le_bytes(nt[6..8].try_into().ok()?) as usize).min(64);
+    let optional = u16::from_le_bytes(nt[20..22].try_into().ok()?) as usize;
+    let table = base.checked_add(pe)?.checked_add(24 + optional)?;
+    let mut headers = vec![0u8; sections * 40];
+    if !read_mem(api, table, &mut headers) {
+        return None;
+    }
+    for index in 0..sections {
+        let header = &headers[index * 40..index * 40 + 40];
+        let virtual_size = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+        let virtual_address = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;
+        let characteristics = u32::from_le_bytes(header[36..40].try_into().ok()?);
+        if header.starts_with(b".text") && characteristics & 0x2000_0000 != 0 && virtual_size > 0 {
+            return Some((base.checked_add(virtual_address)?, virtual_size));
+        }
+    }
+    None
+}
+
+/// 自己用 `memRead` 扫 `.text`：和 LeonidaSub 的 `find_pattern` 一样取第一个匹配。
+///
+/// 不走 ViceHook 的 `patternFind`，是因为它要求「恰好唯一匹配」才给地址，
+/// 且它和 ViceHook 的初始化存在时序关系；自己读段再扫一遍最稳。
+fn scan_text(api: &MemoryApi, pattern: &str) -> Option<(usize, usize)> {
+    let pat = parse_pattern(pattern)?;
+    let (start, length) = text_range(api)?;
+    let width = pat.len();
+    let anchor_index = pat.iter().position(|byte| byte.is_some())?;
+    let anchor = pat[anchor_index]?;
+    const CHUNK: usize = 8 << 20;
+    let mut buffer = vec![0u8; CHUNK + width];
+    let mut first = None;
+    let mut count = 0usize;
+    let mut offset = 0usize;
+    while offset + width <= length {
+        let take = CHUNK.min(length - offset);
+        // 多读 width-1 字节，跨块边界的匹配也能看到完整特征码。
+        let read_len = (take + width - 1).min(length - offset);
+        if !read_mem(api, start + offset, &mut buffer[..read_len]) {
+            return first.map(|addr| (addr, count));
+        }
+        let haystack = &buffer[..read_len];
+        let mut base = 0usize;
+        loop {
+            let mut from = base + anchor_index;
+            let mut found = None;
+            while from + (width - anchor_index) <= haystack.len() {
+                let Some(step) = haystack[from..].iter().position(|&byte| byte == anchor) else {
+                    break;
+                };
+                let index = from + step;
+                let Some(candidate) = index.checked_sub(anchor_index) else {
+                    from = index + 1;
+                    continue;
+                };
+                if candidate + width > read_len {
+                    break;
+                }
+                let matches = pat.iter().enumerate().all(|(k, want)| {
+                    want.is_none_or(|value| haystack[candidate + k] == value)
+                });
+                if matches {
+                    found = Some(candidate);
+                    break;
+                }
+                from = index + 1;
+            }
+            let Some(candidate) = found else {
+                break;
+            };
+            // 落在下一块里的匹配留给下一块，避免重复计数。
+            if candidate >= take {
+                break;
+            }
+            if first.is_none() {
+                first = Some(start + offset + candidate);
+            }
+            count += 1;
+            base = candidate + 1;
+        }
+        offset += take;
+    }
+    first.map(|addr| (addr, count))
+}
+
 fn pattern_address(api: &MemoryApi, pattern: &str) -> Option<usize> {
-    let c = CString::new(pattern).ok()?;
-    let mut count = 0i32;
-    let address = unsafe { (api.pattern_find)(c.as_ptr(), &mut count) } as usize;
-    (address != 0 && count == 1).then_some(address)
+    // 先走 ViceHook 的 patternFind（要求恰好唯一匹配）；拿不到就用自己扫 .text
+    // 的结果（取第一个匹配，和 LeonidaSub 一致），不把探针绑死在它的行为上。
+    if let Ok(c) = CString::new(pattern) {
+        let mut count = 0i32;
+        let address = unsafe { (api.pattern_find)(c.as_ptr(), &mut count) } as usize;
+        if address != 0 && count == 1 {
+            return Some(address);
+        }
+    }
+    let (address, count) = scan_text(api, pattern)?;
+    crate::trace::debug(
+        "game.pattern",
+        serde_json::json!({
+            "channel": "police",
+            "pattern": &pattern[..pattern.len().min(48)],
+            "matches": count,
+            "rva": address.saturating_sub(api.game_base),
+        }),
+    );
+    Some(address)
 }
 
 fn resolve_rip(mem: &Mem, instr: usize, disp_offset: usize, instr_len: usize) -> Option<usize> {
