@@ -244,6 +244,100 @@ fn sha256_of(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// 下载一次 zip。返回 (错误信息, 是否 TLS/证书类失败)。
+///
+/// stderr 落到临时文件里：curl 的 TLS 报错全在 stderr，不收下来就只剩一个
+/// 退出码，用户既看不懂也不知道该查什么。
+fn download_once(
+    url: &str,
+    target: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64, u64),
+    ignore_revocation: bool,
+) -> Result<(), (String, bool)> {
+    let err_path = target.with_extension("curl-error.log");
+    let err_file = match File::create(&err_path) {
+        Ok(file) => file,
+        Err(error) => {
+            return Err((
+                format!("无法创建下载日志文件：{error}"),
+                false,
+            ))
+        }
+    };
+    let mut command = if ignore_revocation {
+        crate::net::curl_ignore_revocation()
+    } else {
+        crate::net::curl()
+    }
+    .map_err(|error| (error.to_string(), false))?;
+    let mut child = command
+        .args([
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "600",
+            "--output",
+        ])
+        .arg(target)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err_file))
+        .spawn()
+        .map_err(|error| (format!("调用 curl 失败：{error}"), false))?;
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break Ok(exit),
+            Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&target);
+                    let _ = fs::remove_file(&err_path);
+                    return Err(("已取消。".to_owned(), false));
+                }
+                let done = fs::metadata(&target).map_or(0, |meta| meta.len());
+                progress(done, 0);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err(error) => break Err(format!("等待下载进程出错：{error}")),
+        }
+    };
+    let exit = match outcome {
+        Ok(exit) => exit,
+        Err(message) => {
+            let _ = fs::remove_file(&target);
+            let _ = fs::remove_file(&err_path);
+            return Err((message, false));
+        }
+    };
+    let stderr = fs::read(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&err_path);
+    if !exit.success() {
+        let _ = fs::remove_file(&target);
+        let code = exit.code();
+        if let Some(hint) = crate::net::ssl_error_hint(code, &stderr) {
+            return Err((hint, true));
+        }
+        let tail: String = String::from_utf8_lossy(&stderr)
+            .trim()
+            .chars()
+            .take(180)
+            .collect();
+        let detail = if tail.is_empty() {
+            String::new()
+        } else {
+            format!("\n{tail}")
+        };
+        return Err((
+            format!("下载 ViceHook 失败（curl 退出码 {exit}）。{detail}"),
+            false,
+        ));
+    }
+    Ok(())
+}
+
 fn download_zip(
     release: &Release,
     directory: &Path,
@@ -271,43 +365,20 @@ fn download_zip(
     }
 
     report(format!("正在下载 ViceHook {}（约 16 MB）…", release.version));
-    let mut command = crate::net::curl().map_err(|error| error.to_string())?;
-    let mut child = command
-        .args([
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "600",
-            "--output",
-        ])
-        .arg(&target)
-        .arg(&base)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("调用 curl 失败：{error}"))?;
-    let outcome = loop {
-        match child.try_wait() {
-            Ok(Some(exit)) => break Ok(exit),
-            Ok(None) => {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_file(&target);
-                    return Err("已取消。".to_owned());
-                }
-                let done = fs::metadata(&target).map_or(0, |meta| meta.len());
-                progress(done, 0);
-                std::thread::sleep(Duration::from_millis(300));
+    // 先按常规方式下载；如果是 TLS/证书类失败，再用「不检查证书吊销」重试一次
+    // （Windows 的 Schannel 常因吊销检查走不通而误报证书有问题）。
+    match download_once(&base, &target, cancel, progress, false) {
+        Ok(()) => {}
+        Err((message, ssl)) => {
+            if !ssl {
+                return Err(message);
             }
-            Err(error) => break Err(format!("等待下载进程出错：{error}")),
+            report("下载遇到 TLS/证书问题，正在用「不检查证书吊销」重试…".to_owned());
+            match download_once(&base, &target, cancel, progress, true) {
+                Ok(()) => {}
+                Err((retry_message, _)) => return Err(retry_message),
+            }
         }
-    };
-    let exit = outcome?;
-    if !exit.success() {
-        let _ = fs::remove_file(&target);
-        return Err(format!("下载 ViceHook 失败（curl 退出码 {exit}）。"));
     }
     let actual = sha256_of(&target)?;
     if actual != expected {
@@ -341,6 +412,11 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// PowerShell 单引号字符串：内部的单引号要写成两个。
+fn ps_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 fn powershell_path() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(|root| {
@@ -364,6 +440,18 @@ fn run_installer(unpacked: &Path, directory: &Path, cancel: &AtomicBool) -> Resu
     let log_path = unpacked.join("install.log");
     let log = File::create(&log_path).map_err(|error| error.to_string())?;
     let err_log = log.try_clone().map_err(|error| error.to_string())?;
+    // 官方安装器自己也要联网取东西。Windows PowerShell 5.1 默认的 TLS 版本
+    // 可能与现在的站点不兼容（"Could not create SSL/TLS secure channel"），
+    // 所以调用前先把协议强制到 TLS 1.2。
+    let command_line = format!(
+        "[Net.ServicePointManager]::SecurityProtocol = \
+         [Net.ServicePointManager]::SecurityProtocol -bor \
+         [Net.SecurityProtocolType]::Tls12; \
+         & {} -ModsFolder {} -Menu None -NoPrompt; \
+         if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} elseif (-not $?) {{ exit 1 }}",
+        ps_quote(&script.to_string_lossy()),
+        ps_quote(&directory.to_string_lossy()),
+    );
     let mut command = Command::new(powershell_path());
     command
         .args([
@@ -371,14 +459,9 @@ fn run_installer(unpacked: &Path, directory: &Path, cancel: &AtomicBool) -> Resu
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-File",
+            "-Command",
         ])
-        .arg(&script)
-        .arg("-ModsFolder")
-        .arg(directory)
-        .arg("-Menu")
-        .arg("None")
-        .arg("-NoPrompt")
+        .arg(&command_line)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(err_log));
