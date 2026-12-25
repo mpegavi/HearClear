@@ -191,6 +191,9 @@ struct CaptionWindow {
     card_rotate_since: Option<Instant>,
     /// 刚提交的页数变了：下一帧要再画一次，把页码点和轮换倒计时补上。
     card_pages_pending: bool,
+    /// 上一次画出来的底部动态提示（轮换倒计时 / 收起倒计时）的秒数：
+    /// 秒数变了就强制重画，倒计时才会一秒一跳。
+    card_footer_key: (Option<u32>, Option<u32>),
     /// 卡片输入消失后，退出淡出动画的起始时刻。
     card_exit_started: Option<Instant>,
     /// 这一版卡片到货的时刻。用来判断"卡片说的下一次时间变化"是不是已经到了
@@ -388,6 +391,7 @@ impl CaptionWindow {
             card_pages: 1,
             card_rotate_since: None,
             card_pages_pending: false,
+            card_footer_key: (None, None),
             card_exit_started: None,
             card_arrived: None,
             card_temporal_fired: None,
@@ -1560,6 +1564,7 @@ impl CaptionWindow {
         self.card_page = 0;
         self.card_rotate_since = None;
         self.card_pages_pending = false;
+        self.card_footer_key = (None, None);
         self.last_rows.clear();
         self.ghost_rows.clear();
         self.line_since.clear();
@@ -1875,6 +1880,7 @@ impl CaptionWindow {
                 self.card_page = 0;
                 self.card_rotate_since = None;
                 self.card_pages_pending = false;
+                self.card_footer_key = (None, None);
                 self.card_height = None;
                 self.card_target = None;
                 self.card_size_from = None;
@@ -1988,6 +1994,12 @@ impl CaptionWindow {
             rotate_in,
             collapse_in,
         };
+        // 倒计时一秒一跳：模型没变，但底部数字变了，也要强制画一次。
+        let footer_key = (footer_info.rotate_in, footer_info.collapse_in);
+        if self.card_footer_key != footer_key {
+            self.card_footer_key = footer_key;
+            reasons.visible_changed = true;
+        }
         let elapsed = if card.is_some() && panel.is_some() {
             let since = *self.card_since.get_or_insert(now);
             now.saturating_duration_since(since)
@@ -2224,6 +2236,7 @@ impl CaptionWindow {
                 self.card_page = 0;
                 self.card_rotate_since = None;
                 self.card_pages_pending = false;
+                self.card_footer_key = (None, None);
                 self.card_height = None;
                 self.card_target = None;
                 self.card_size_from = None;
@@ -4469,7 +4482,18 @@ fn broadcast_stack_height(
     let top = style.top_inset.unwrap_or(gap).max(3);
     let lines: i32 = rows
         .iter()
-        .map(|caption| BroadcastRow::measure(surface, caption, display, style).height())
+        .enumerate()
+        .map(|(index, caption)| {
+            // 最新一条按块式（标签独占一行）量，否则多行时窗口会少算一行，
+            // 最旧的那条可能被裁掉。
+            if index == 0 {
+                let block = BroadcastRow::measure_block(surface, caption, display, style);
+                if block.height() > 0 {
+                    return block.height();
+                }
+            }
+            BroadcastRow::measure(surface, caption, display, style).height()
+        })
         .sum();
     lines + gap * (rows.len() as i32 - 1).max(0) + top + gap
 }
