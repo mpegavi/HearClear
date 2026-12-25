@@ -4770,7 +4770,13 @@ impl BroadcastRow {
         let scale = |value: u8, factor: u8| ((u32::from(value) * u32::from(factor)) / 255) as u8;
         let label_opacity = scale(opacity, frame.label_opacity);
         let body_opacity = scale(opacity, frame.body_opacity);
+        // 说话人标签用设置里的「标题/标签」颜色，正文用正文颜色；
+        // 左侧再画一条同色细竖线，整行文字让开一点。
         let prefix = style.paint.prefix.bgra(self.accent, label_opacity);
+        let bar = 2.max(style.font_size / 16);
+        let indent = bar + (style.font_size / 6).max(4);
+        let bar_rect = [edge, (top + 2).min(bottom), edge + bar, (bottom - 2).max(top + 2)];
+        let label_left = edge + indent;
         let body = style.paint.body;
         let ink = body.bgra(WHITE, body_opacity);
         let body_top = (top + self.label_height).min(bottom);
@@ -4781,8 +4787,9 @@ impl BroadcastRow {
             let right = (bounds[2] + dx).clamp(left, width);
             [left, bounds[1] + dy, right, bounds[3] + dy]
         };
+        surface.fill(bar_rect, prefix);
         if let Some(first) = &self.first {
-            let [label, line, _trail, rest] = first.left_bounds([edge, top, right, split]);
+            let [label, line, _trail, rest] = first.left_bounds([label_left, top, right, split]);
             // 切句动效会临时平移绘制矩形：裁在自己的列里，滑入的正文不会压到
             // 左边的说话人标签，上浮的标签也不会掉进正文行里。
             surface.with_text_clip_rect(label, |surface| {
@@ -4816,17 +4823,17 @@ impl BroadcastRow {
                 );
             });
         } else {
-            surface.with_text_clip_rect([edge, top, right, body_top], |surface| {
+            surface.with_text_clip_rect([label_left, top, right, body_top], |surface| {
                 surface.text(
                     &self.label,
-                    shift([edge, top, right, body_top], 0, frame.label_dy),
+                    shift([label_left, top, right, body_top], 0, frame.label_dy),
                     prefix_size,
                     true,
                     LEFT | WRAP,
                     prefix,
                 );
             });
-            surface.with_text_clip_rect([edge, body_top, right, split], |surface| {
+            surface.with_text_clip_rect([label_left, body_top, right, split], |surface| {
                 surface.text(
                     &self.primary,
                     shift([edge, body_top, right, split], frame.body_dx, 0),
@@ -4838,7 +4845,7 @@ impl BroadcastRow {
             });
         }
         surface.with_original(|surface| {
-            surface.with_text_clip_rect([edge, split, right, bottom], |surface| {
+            surface.with_text_clip_rect([label_left, split, right, bottom], |surface| {
                 surface.text(
                     &self.original,
                     shift([edge, split, right, bottom], frame.body_dx, 0),
