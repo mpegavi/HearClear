@@ -1275,29 +1275,6 @@ fn match_audio(
                     .map(u64::from)
                     .unwrap_or(crate::npc_speakers::MAIN_GROUP);
 
-                // 当前句的组内编号。语音结束后探针快照里就没有这个说话人了，
-                // 但字幕还会停留几秒；这时沿用这条录音在本组记住的编号，不能在句
-                // 中从「路人¹：」掉回「路人：」。
-                let mut current_number = None;
-                if let Some(caption) = current.as_ref() {
-                    let number = match current_meta {
-                        Some((speaker, _)) => {
-                            let number = npc_speakers.number_for(main_group, speaker, now);
-                            if number > 0 {
-                                npc_speakers.remember_line(main_group, &caption.audio_id, number);
-                            }
-                            number
-                        }
-                        None => npc_speakers
-                            .line_number_in(main_group, &caption.audio_id)
-                            .or_else(|| npc_speakers.line_number(&caption.audio_id))
-                            .unwrap_or(0),
-                    };
-                    if number > 0 {
-                        current_number = Some(number);
-                    }
-                }
-
                 // 这一拍还在说话的其他对话候选（与主对话同 topic 的接话跳过，
                 // 等它成为主行），交给分组状态保留每组最近两句。
                 let mut active_others: Vec<(u64, crate::radio::NearbyCaption)> = Vec::new();
@@ -1328,6 +1305,64 @@ fn match_audio(
                     npc_groups.forget(u64::from(main_topic));
                 }
 
+                // 主对话组内编号：当前句和同组同时说话的另一个人按「谁先开口」
+                // 排序编号（cue.start 早的先拿 1，后开口的 2）；语音结束后探针
+                // 快照里没有这个说话人时，沿用这条录音在本组记住的编号。
+                let main_extra = same_topic_extras.into_iter().next();
+                let current_number;
+                let extra_number;
+                {
+                    let mut entries: Vec<(f64, u8, u32)> = Vec::new();
+                    if let Some(caption) = current.as_ref() {
+                        entries.push((
+                            caption.cue.start,
+                            0,
+                            current_meta.map(|(speaker, _)| speaker).unwrap_or(0),
+                        ));
+                    }
+                    if let Some(extra) = main_extra.as_ref() {
+                        entries.push((extra.caption.cue.start, 1, extra.speaker));
+                    }
+                    entries.sort_by(|left, right| left.0.total_cmp(&right.0));
+                    let mut current_assigned = None;
+                    let mut extra_assigned = None;
+                    for (_, slot, speaker) in entries {
+                        let caption = if slot == 0 {
+                            current.as_ref()
+                        } else {
+                            main_extra.as_ref().map(|extra| &extra.caption)
+                        };
+                        let Some(caption) = caption else {
+                            continue;
+                        };
+                        let number = if speaker != 0 {
+                            let assigned = npc_speakers.number_for(main_group, speaker, now);
+                            if assigned > 0 {
+                                npc_speakers.remember_line(
+                                    main_group,
+                                    &caption.audio_id,
+                                    assigned,
+                                );
+                            }
+                            (assigned > 0).then_some(assigned)
+                        } else {
+                            None
+                        }
+                        .or_else(|| {
+                            npc_speakers
+                                .line_number_in(main_group, &caption.audio_id)
+                                .or_else(|| npc_speakers.line_number(&caption.audio_id))
+                        });
+                        if slot == 0 {
+                            current_assigned = number;
+                        } else {
+                            extra_assigned = number;
+                        }
+                    }
+                    current_number = current_assigned;
+                    extra_number = extra_assigned;
+                }
+
                 // 主对话组最多两句：当前句 + 第二句。优先放同一场对话里此刻还
                 // 在说话的另一个人（和当前句一起点亮）；没有的话才放同一场对话的
                 // 上一句（已经说完就压暗）。
@@ -1335,24 +1370,8 @@ fn match_audio(
                     companions.retain(|line| topic_of(line).is_none_or(|own| own == main_topic));
                 }
                 let mut main_second: Option<(Caption, Option<u8>, bool)> = None;
-                if let Some(extra) = same_topic_extras.first() {
-                    let mut number = 0u8;
-                    if extra.speaker != 0 {
-                        let assigned = npc_speakers.number_for(main_group, extra.speaker, now);
-                        if assigned > 0 {
-                            npc_speakers.remember_line(
-                                main_group,
-                                &extra.caption.audio_id,
-                                assigned,
-                            );
-                            number = assigned;
-                        }
-                    }
-                    main_second = Some((
-                        extra.caption.clone(),
-                        (number > 0).then_some(number),
-                        true,
-                    ));
+                if let Some(extra) = main_extra {
+                    main_second = Some((extra.caption, extra_number, true));
                 } else if let Some(line) = companions.first() {
                     let number = npc_speakers
                         .line_number_in(main_group, &line.audio_id)
