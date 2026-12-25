@@ -4773,9 +4773,9 @@ impl BroadcastRow {
         // 说话人标签用设置里的「标题/标签」颜色，正文用正文颜色；
         // 左侧再画一条同色细竖线，整行文字让开一点。
         let prefix = style.paint.prefix.bgra(self.accent, label_opacity);
-        let bar = 2.max(style.font_size / 16);
-        let indent = bar + (style.font_size / 6).max(4);
-        let bar_rect = [edge, (top + 2).min(bottom), edge + bar, (bottom - 2).max(top + 2)];
+        let bar = 3.max(style.font_size / 12);
+        let indent = bar + 4;
+        let bar_rect = [edge, top, edge + bar, bottom];
         let label_left = edge + indent;
         let body = style.paint.body;
         let ink = body.bgra(WHITE, body_opacity);
