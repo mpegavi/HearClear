@@ -917,6 +917,30 @@ select {
 .mod-row:last-child {
   border-bottom: 0;
 }
+/* 最小窗口（1024）下把配色表的色块/色值框和列距收紧，保证七位色值能完整显示。 */
+@media (max-width: 1120px) {
+  .mod-head,
+  .mod-row {
+    grid-template-columns: 78px repeat(3, minmax(0, 1fr)) repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .color-cell {
+    gap: 4px;
+  }
+
+  .swatch-picker {
+    width: 24px;
+    height: 24px;
+    flex: none;
+  }
+
+  .input.hex {
+    width: 64px;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+}
 
 .mod-name {
   font-size: 14px;
@@ -960,7 +984,7 @@ select {
 .font-head,
 .font-row {
   display: grid;
-  grid-template-columns: 92px minmax(0, 1.7fr) 78px minmax(0, 1.1fr) 92px;
+  grid-template-columns: 92px minmax(0, 1.5fr) 78px minmax(0, 1.3fr) 92px;
   gap: 8px;
   align-items: center;
 }
