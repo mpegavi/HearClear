@@ -109,15 +109,54 @@ fn settings_path(directory: &Path) -> PathBuf {
     directory.join(SETTINGS_FILE)
 }
 
-/// 把已经开着的设置窗口调到前台（标题来自 tauri.conf.json / index.html）。
+/// 把已经开着的设置窗口调到前台：优先按锁文件里的 PID 找它的窗口，
+/// 找不到（例如旧版本还没写 PID）再按标题找。
 #[cfg(windows)]
-fn activate_existing_window() {
+fn activate_existing_window(pid: Option<u32>) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        BringWindowToTop, EnumWindows, FindWindowW, GetWindowTextLengthW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        SW_RESTORE, SW_SHOW,
     };
-    for title in ["HearClear 设置", "HearClear Settings", "HearClear"] {
-        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+    struct Search {
+        pid: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn find_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let search = &mut *(lparam as *mut Search);
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        if owner == search.pid
+            && unsafe { IsWindowVisible(hwnd) } != 0
+            && unsafe { GetWindowTextLengthW(hwnd) } > 0
+        {
+            search.found = hwnd;
+            return 0;
+        }
+        1
+    }
+    for attempt in 0..15 {
+        let mut hwnd = 0;
+        if let Some(pid) = pid.filter(|pid| *pid != 0) {
+            let mut search = Search { pid, found: 0 };
+            unsafe {
+                EnumWindows(
+                    Some(find_window),
+                    &mut search as *mut Search as LPARAM,
+                );
+            }
+            hwnd = search.found;
+        }
+        if hwnd == 0 {
+            for title in ["HearClear 设置", "HearClear Settings", "HearClear"] {
+                let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+                hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+                if hwnd != 0 {
+                    break;
+                }
+            }
+        }
         if hwnd != 0 {
             unsafe {
                 if IsIconic(hwnd) != 0 {
@@ -125,15 +164,20 @@ fn activate_existing_window() {
                 } else {
                     ShowWindow(hwnd, SW_SHOW);
                 }
+                BringWindowToTop(hwnd);
                 SetForegroundWindow(hwnd);
             }
             return;
+        }
+        // 第一次启动可能还在建窗口；稍等一下再找一次。
+        if attempt < 14 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 }
 
 #[cfg(not(windows))]
-fn activate_existing_window() {}
+fn activate_existing_window(_pid: Option<u32>) {}
 
 /// 单实例锁：同一个用户会话里只允许开一个设置窗口。
 ///
@@ -141,20 +185,29 @@ fn activate_existing_window() {}
 /// 把已有窗口调到前台并退出，不再开第二个窗口。返回值必须一直持有到程序结束。
 fn acquire_single_instance() -> Option<std::fs::File> {
     use fs2::FileExt;
+    use std::io::Write;
     let path = std::env::temp_dir().join("HearClear-Setup.lock");
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .open(&path)
         .ok()?;
     match file.try_lock_exclusive() {
-        Ok(()) => Some(file),
+        Ok(()) => {
+            // 记下当前进程 PID，第二次启动按 PID 找到这个进程的窗口调到前台。
+            let _ = file.set_len(0);
+            let _ = write!(file, "{}", std::process::id());
+            Some(file)
+        }
         Err(error)
             if error.kind() == std::io::ErrorKind::WouldBlock
-                || error.raw_os_error() == Some(33) =>
+                || matches!(error.raw_os_error(), Some(32 | 33)) =>
         {
-            activate_existing_window();
+            let pid = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            activate_existing_window(pid);
             None
         }
         // 锁文件本身出问题时不阻止程序启动（宁可多开也不能打不开设置）。

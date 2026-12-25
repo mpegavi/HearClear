@@ -37,7 +37,7 @@ Radio and podcasts, music lyrics, street dialogue and police radio are four sepa
 
 It is a plain DLL in a `mods` folder, so DelusionFix, LARP or any other loader that reads that folder works. The settings app is a separate program, `HearClear-Setup.exe`.
 
-The settings app is available in Simplified Chinese and English (or follows the system language), and the subtitle language can be chosen from the upstream packs: Simplified and Traditional Chinese for all four channels, Korean for radio, NPC dialogue and police radio, and Russian for radio where translated; channels without a translation show the original text.
+Only one settings window runs at a time: launching it again brings the existing window to the front instead of opening another. The settings app is available in Simplified Chinese and English (or follows the system language), and the subtitle language can be chosen from the upstream packs: Simplified and Traditional Chinese for all four channels, Korean for radio, NPC dialogue and police radio, and Russian for radio where translated; channels without a translation show the original text.
 
 ### Two ways it recognises what is playing
 
@@ -231,7 +231,7 @@ HearClear 有两条识别路径，它们不是二选一：音频指纹一直开�
 
 样式由你定。字体、字号、颜色、透明度、字距、显示哪种语言（译文优先／仅显示原文／双语，选项跟着「数据库语言」变化）都能按区域分开设置。位置预览里可以把每个区域直接拖到想要的地方，靠近边缘或中线会自动对齐，而且看到的就是游戏里的实际渲染效果。
 
-设置程序界面支持简体中文和 English（也可以跟随系统）；字幕语言可以选上游语言包：简体中文和繁體中文覆盖四个频道，한국어 覆盖电台、NPC 对白和警频，Русский 目前只有电台的部分译文；没有译文的频道会显示原文。界面语言在「通用 → 语言」里选，字幕语言在同一区域选择，旁边会标出各频道的覆盖情况。
+设置程序同一时间只允许开一个窗口：再次打开会把已开的窗口调到前面，不会多开。设置程序界面支持简体中文和 English（也可以跟随系统）；字幕语言可以选上游语言包：简体中文和繁體中文覆盖四个频道，한국어 覆盖电台、NPC 对白和警频，Русский 目前只有电台的部分译文；没有译文的频道会显示原文。界面语言在「通用 → 语言」里选，字幕语言在同一区域选择，旁边会标出各频道的覆盖情况。
 
 ### 更新
 
