@@ -135,7 +135,7 @@ const en: Record<string, string> = {
   '跟随位置（自动）': 'Follow position (auto)',
   'QQ 式滚动歌词': 'QQ-style scrolling lyrics',
   '单行歌词': 'Single-line lyrics',
-  '跟随位置＝歌词区域在画面底部一带时自动用单行，其余用滚动；也可以固定为 QQ 式滚动歌词或单行歌词': 'Follow position = single line when the lyrics region is near the bottom of the screen, otherwise scrolling; you can also force QQ-style scrolling or single line.',
+  '不手动指定时按歌词方位自动决定（顶部/底部或紧凑布局用单行，其余用滚动）；这里可以固定为 QQ 式滚动歌词或单行歌词，点行尾的恢复默认回到自动': 'When not set manually, the lyrics orientation decides automatically (single line at the top/bottom or in compact layouts, scrolling otherwise); you can force QQ-style scrolling or single line here, and use the row\'s reset button to return to automatic.',
   '音乐符号（歌词两端）': 'Music symbol (both ends of lyrics)',
   '歌词行两端的符号，单个字符（如 ♪ ♫ ♩ ♬ 🎵）；留空用默认 ♪': 'Character shown at both ends of lyric lines (e.g. ♪ ♫ ♩ ♬ 🎵); empty uses ♪.',
   '字幕历史': 'Caption history',

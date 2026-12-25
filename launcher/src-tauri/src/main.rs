@@ -259,6 +259,9 @@ struct Bootstrap {
     inks: Value,
     /// 五个模块在默认设置下的字号（字号输入框的占位提示）。
     panel_defaults: Value,
+    /// 当前设置下歌词实际生效的显示模式（`scroll` / `single-line`）：配置里
+    /// `lyrics_mode` 留空时，界面按它显示下拉框的当前选中项。
+    lyrics_mode: String,
     load_error: Option<String>,
 }
 
@@ -440,6 +443,14 @@ fn load_bootstrap(directory: &Path) -> Result<Bootstrap, String> {
         Err(error) => (Settings::default(), Some(format!("读取配置失败：{error}"))),
     };
     let defaults = Settings::default();
+    let layout = settings
+        .use_custom_layout
+        .then(|| settings.load_hud_layout(directory).ok().flatten())
+        .flatten();
+    let lyrics_mode = match settings.subtitle_styles.lyrics_mode(layout.as_ref()) {
+        hearclear::LyricsMode::Scroll => "scroll",
+        hearclear::LyricsMode::SingleLine => "single-line",
+    };
     Ok(Bootstrap {
         settings: settings_json(&settings)?,
         defaults: settings_json(&defaults)?,
@@ -450,6 +461,7 @@ fn load_bootstrap(directory: &Path) -> Result<Bootstrap, String> {
         fonts: font_options(directory),
         inks: json!({ "persistent": inks_json(false), "upstream": inks_json(true) }),
         panel_defaults: panel_defaults_json(),
+        lyrics_mode: lyrics_mode.to_owned(),
         load_error,
     })
 }
@@ -1175,6 +1187,8 @@ mod tests {
         // 默认字号来自 HudPanel::place
         assert!(boot.panel_defaults["dialogue"]["fontSize"].as_i64().unwrap() > 0);
         assert!(boot.panel_defaults["policeStatus"]["headingSize"].as_i64().unwrap() > 0);
+        // 歌词显示模式留空时按设置算出的实际模式（默认布局 → 滚动）
+        assert_eq!(boot.lyrics_mode, "scroll");
     }
 
     #[test]

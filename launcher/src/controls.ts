@@ -40,6 +40,8 @@ export interface Field {
   browse?: 'file' | 'directory'
   /// 选项跟着其它设置变化时（例如字幕显示方式跟着数据库语言）用这个。
   optionsFor?: (s: Record<string, unknown>) => FieldOpts[]
+  /// 配置里该字段留空（null/undefined）时，界面上显示与选中的值。
+  effective?: (s: Record<string, unknown>) => unknown
 }
 
 export interface Section {

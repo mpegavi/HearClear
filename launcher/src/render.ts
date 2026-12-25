@@ -644,7 +644,10 @@ function controlHtml(field: Field, value: unknown, disabled: boolean, id: string
 }
 
 function fieldValue(field: Field): unknown {
-  return field.synthetic ? field.synthetic.read(state.settings) : getPath(state.settings, field.path)
+  if (field.synthetic) return field.synthetic.read(state.settings)
+  const own = getPath(state.settings, field.path)
+  if (own == null && field.effective) return field.effective(state.settings)
+  return own
 }
 
 /// 相对默认值有改动（决定是否显示「恢复默认」按钮）。
@@ -858,14 +861,32 @@ function fontExtraFields(): Field[] {
     {
       path: 'subtitle_styles.lyrics_mode',
       label: '歌词显示模式',
-      desc: '跟随位置＝歌词区域在画面底部一带时自动用单行，其余用滚动；也可以固定为 QQ 式滚动歌词或单行歌词',
+      desc: '不手动指定时按歌词方位自动决定（顶部/底部或紧凑布局用单行，其余用滚动）；这里可以固定为 QQ 式滚动歌词或单行歌词，点行尾的恢复默认回到自动',
       control: 'select',
       nullable: true,
       options: [
-        { value: '', label: '跟随位置（自动）' },
         { value: 'scroll', label: 'QQ 式滚动歌词' },
         { value: 'single-line', label: '单行歌词' },
       ],
+      // 配置里留空（自动）时，按当前实际生效的模式显示选中项。
+      effective: (s) => {
+        const preview = state.preview?.lyrics?.mode
+        if (preview === 'scroll' || preview === 'single-line') return preview
+        const boot = state.boot
+        if (
+          boot &&
+          s === state.settings &&
+          sameJson(
+            getPath(s, 'subtitle_styles.lyrics_mode'),
+            getPath(boot.settings, 'subtitle_styles.lyrics_mode'),
+          ) &&
+          (boot.lyricsMode === 'scroll' || boot.lyricsMode === 'single-line')
+        ) {
+          return boot.lyricsMode
+        }
+        const position = getPath(s, 'subtitle_styles.lyrics_position')
+        return position === 'top' || position === 'bottom' ? 'single-line' : 'scroll'
+      },
     },
     {
       path: 'subtitle_styles.caption_history',
