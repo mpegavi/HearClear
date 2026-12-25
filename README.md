@@ -82,7 +82,7 @@ Game data is the optional second path. It needs [ViceHook](https://github.com/0x
 **What changes when it is on.**
 - **Recognises by identity, not similarity.** If the game says it is playing asset X, HearClear looks X up in the subtitle library and locks that line directly. Two lines that sound alike cannot be confused, and the cue timing follows the real playback position.
 - **Skips the fingerprint work when it hits.** The matching window is treated as confirmed, so no FFT, landmark hashing, index lookup, multi-view check or multi-window wait is needed for it. That is where the lower CPU use and shorter delay come from — most noticeable on the police and music channels, which have the largest libraries.
-- **Wanted level for the police card.** The card closes when the stars go away instead of waiting for an idle timeout.
+- **Wanted level for the police card.** The card closes when the stars go away instead of waiting for an idle timeout; while the stars are up it also keeps its last known details (position, vehicle, description) instead of letting them expire.
 - **Nothing else changes on screen.** Lines still go through the same caption hold times, history, styling and position previews.
 
 **When it falls back.** Unknown audio that is not in the library, a game build whose anchors do not match, a probe that stops updating, or no ViceHook at all: the same window is handled by audio fingerprints, and `hearclear.log` records why (`game data:` / `game probe:` lines). You can switch the setting off at any time without restarting; installing or updating ViceHook itself needs the game closed.
@@ -206,7 +206,7 @@ HearClear 有两条识别路径，它们不是二选一：音频指纹一直开�
 **打开后有什么变化。**
 - **按身份识别，不靠像不像。** 游戏说在放资产 X，HearClear 就直接在字幕库里找 X 并锁定那一句；听起来相近的两句不会被认混，换句时间也跟着真实播放位置走。
 - **命中的窗口跳过指纹计算。** 这一窗直接当作已确认，不用再做 FFT、地标哈希、查倒排表、多视图复查和多窗口等待；CPU 占用更低、字幕出现更快，警频和音乐这两个库最大的频道最明显。
-- **通缉星级接进警情卡。** 消星后卡片及时收起，不用再等空闲超时。
+- **通缉星级接进警情卡。** 消星后卡片及时收起，不用再等空闲超时；星级还在时，卡片会保留最后已知的信息（位置、载具、人物描述），不按 120 秒静默或事实寿命提前收起。
 - **画面上没有别的变化。** 句子照样走原来的停留时间、历史、样式和位置预览。
 
 **什么时候回退。** 库里没收录的音频、锚点对不上的游戏版本、探针超过 1.5 秒没更新，或者根本没装 ViceHook：同一个窗口照常交给音频指纹处理，`hearclear.log` 里会用 `game data:` / `game probe:` 行写明原因。开关随时可以关，不用重启游戏；安装或更新 ViceHook 本身需要先退出游戏。
