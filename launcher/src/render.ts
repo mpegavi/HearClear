@@ -117,6 +117,7 @@ export function renderShell(): string {
     <header class="top" data-tauri-drag-region>
       <div class="brand"><b>HearClear</b><small>v${esc(boot?.version ?? '')} · 设置</small></div>
       <div class="grow"></div>
+      <span class="recognition-chip" id="recognition-chip" title="${esc(recognitionModeText())}">${esc(recognitionModeShort())}</span>
     </header>
     <nav class="tabs" role="tablist" aria-label="设置分类">
       <div class="tab-track" id="tab-track">
@@ -745,10 +746,16 @@ function patchChannelLive(): void {
   patchRecognitionMode()
 }
 
-/// 只更新「当前识别方式」那一行。
+/// 只更新「当前识别方式」那一行，以及顶栏常驻的识别方式标签。
 function patchRecognitionMode(): void {
   const element = document.getElementById('recognition-mode')
   if (element) element.textContent = `当前识别方式：${recognitionModeText()}`
+  const chip = document.getElementById('recognition-chip')
+  if (chip) {
+    chip.textContent = recognitionModeShort()
+    chip.title = recognitionModeText()
+    chip.dataset.mode = recognitionModeKind()
+  }
 }
 
 /// 拉取一次频道状态（进入频道页与定时轮询时调用）。
@@ -2278,6 +2285,7 @@ export async function refreshViceHookStatus(): Promise<void> {
     const status = await vicehookStatus()
     state.vicehook = status
     if (state.page === 'about' || state.page === 'channels') drawCurrentPage()
+    patchRecognitionMode()
   } catch {
     // 检测失败（例如开发预览没有后端）不打扰界面，状态按未检测显示。
   }
@@ -2847,8 +2855,43 @@ function recognitionModeText(): string {
   const runtime = status?.runtime ?? state.channelLive?.game_data
   if (runtime?.state === 'not_loaded') return '声音识别（ViceHook 在游戏里没有加载）'
   if (runtime?.state === 'incompatible') return '声音识别（ViceHook 版本不兼容，需要更新）'
-  if (runtime?.state === 'attached') return '游戏数据（ViceHook）优先，对不上时回退声音识别'
+  if (runtime?.state === 'attached') {
+    const detail = runtime.detail ?? ''
+    if (/no usable anchors/i.test(detail)) {
+      return '声音识别（ViceHook 已加载，但音频探针没有匹配到锚点）'
+    }
+    const probe = /game probe: anchors (\d+)\/(\d+)\s*\(radio=(true|false), speech=(true|false)\)/.exec(detail)
+    if (probe) {
+      const [, got, total, radio, speech] = probe
+      if (radio === 'true' && speech === 'true') {
+        return `游戏数据（ViceHook）可用：音频探针已启动（锚点 ${got}/${total}）；对不上时回退声音识别`
+      }
+      if (radio === 'true' || speech === 'true') {
+        return `游戏数据（ViceHook）部分可用：音频探针锚点 ${got}/${total}；其余回退声音识别`
+      }
+      return `声音识别（ViceHook 已加载，但音频探针不可用：锚点 ${got}/${total}）`
+    }
+    return '游戏数据（ViceHook）优先，对不上时回退声音识别'
+  }
   return '游戏数据（ViceHook）优先；进一次游戏后确认是否生效'
+}
+
+/// 顶栏常驻标签用的分类：ok＝游戏数据可用；partial＝部分可用；fingerprint＝声音识别。
+function recognitionModeKind(): 'ok' | 'partial' | 'fingerprint' {
+  const text = recognitionModeText()
+  if (text.startsWith('游戏数据（ViceHook）可用')) return 'ok'
+  if (text.startsWith('游戏数据（ViceHook）')) return 'partial'
+  return 'fingerprint'
+}
+
+/// 顶栏常驻的一句短文案：在任何页面都能一眼看出现在用的是哪条路。
+function recognitionModeShort(): string {
+  const text = recognitionModeText()
+  if (text.startsWith('游戏数据（ViceHook）可用')) return '识别方式：游戏数据 + 声音识别回退'
+  if (text.startsWith('游戏数据（ViceHook）部分可用')) return '识别方式：游戏数据（部分）+ 声音识别'
+  if (text.startsWith('游戏数据（ViceHook）')) return '识别方式：游戏数据（待游戏内确认）'
+  if (text.startsWith('声音识别（ViceHook 已加载')) return '识别方式：声音识别（ViceHook 探针不可用）'
+  return '识别方式：声音识别（音频指纹）'
 }
 
 /// 「读取游戏状态」开关旁边那行：文件、导出检查（能立刻查）加游戏内验证结果。

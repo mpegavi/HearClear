@@ -498,7 +498,6 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
     if mem.ptr(active + 0x1C8) != Some(player) || mem.u64(player + 0x1C8) != Some(handle) {
         return None;
     }
-    let _ = (voice0, voice1);
     let sound = sound?;
     let elapsed = sound.elapsed_ms;
     if elapsed == u32::MAX {
@@ -508,6 +507,9 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
     (wave != 0).then_some(GameSpeech {
         container,
         wave,
+        voices: [voice0, voice1],
+        context,
+        take,
         elapsed: f64::from(elapsed) / 1000.0,
         police,
         distance: 0.0,

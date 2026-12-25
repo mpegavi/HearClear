@@ -65,6 +65,7 @@ async function main(): Promise<void> {
   // 频道页的「游戏内状态」跟着游戏里的快捷键刷新：停留在频道页时约 650ms 轮询一次。
   window.setInterval(() => {
     if (state.page === 'channels') void refreshChannelLive()
+    else void refreshViceHookStatus()
   }, 650)
 }
 

@@ -11,6 +11,10 @@ use std::hash::Hash;
 
 use serde_json::Value;
 
+/// 游戏里读到的 stream/wave 低 29 位才是 stream 号（高 3 位是标志位），
+/// 和字幕库元数据里的 stream_id 一样都按这个掩码对齐。
+const STREAM_MASK: u32 = 0x1fff_ffff;
+
 /// 一条身份键最多对应一条 track；出现第二条不同的 track 就把这一键标成冲突。
 fn insert_unique<K: Eq + Hash>(map: &mut HashMap<K, Option<i64>>, key: K, track: i64) {
     map.entry(key)
@@ -89,6 +93,11 @@ pub fn parse_audio_id(audio_id: &str) -> Option<(u64, u32)> {
 pub struct GameSpeech {
     pub container: u32,
     pub wave: u32,
+    /// 活动语音槽位里读到的两个声音身份哈希（NPC 字幕按「声音 + stream」定位）。
+    pub voices: [u32; 2],
+    /// 对白上下文哈希与序号（没有可用的 wave 时按「声音 + 上下文 + 序号」定位）。
+    pub context: u32,
+    pub take: u32,
     pub elapsed: f64,
     /// 这条语音是否属于警频 scanner（没有 scanner 锚点时按参考实现全部接受）。
     pub police: bool,
@@ -136,6 +145,8 @@ pub struct GameIdentityIndex {
     by_stream: HashMap<u32, Option<i64>>,
     by_container_stream: HashMap<(u32, u32), Option<i64>>,
     by_voice_hash: HashMap<u32, Option<i64>>,
+    by_voice_stream: HashMap<(u32, u32), Option<i64>>,
+    by_voice_ctx_take: HashMap<(u32, u32, u16), Option<i64>>,
     by_recording_hash: HashMap<u32, Option<i64>>,
     by_sound_hash: HashMap<u32, Option<i64>>,
     by_name: HashMap<u32, Option<i64>>,
@@ -167,6 +178,12 @@ impl GameIdentityIndex {
     fn absorb(&mut self, track: i64, value: &Value) {
         let stream_id = value.get("stream_id").and_then(as_hex_u32);
         let container = value.get("container_hash").and_then(as_hex_u32);
+        let context = value.get("context_hash").and_then(as_hex_u32);
+        let take = value
+            .get("take")
+            .and_then(Value::as_u64)
+            .and_then(|take| u16::try_from(take).ok())
+            .filter(|take| *take != 0);
         let bank = value.get("bank").and_then(as_bank_key);
         if let (Some(bank), Some(stream)) = (bank, stream_id) {
             insert_unique(&mut self.by_bank_stream, (bank, stream), track);
@@ -184,6 +201,17 @@ impl GameIdentityIndex {
             for hash in hashes {
                 if let Some(hash) = hash.as_str().and_then(parse_hex_u32) {
                     insert_unique(&mut self.by_voice_hash, hash, track);
+                    if let Some(stream) = stream_id {
+                        // 游戏里读到的 wave 带标志位，按掩码对齐库里的 stream 号。
+                        insert_unique(
+                            &mut self.by_voice_stream,
+                            (hash, stream & STREAM_MASK),
+                            track,
+                        );
+                    }
+                    if let (Some(context), Some(take)) = (context, take) {
+                        insert_unique(&mut self.by_voice_ctx_take, (hash, context, take), track);
+                    }
                 }
             }
         }
@@ -323,14 +351,63 @@ impl GameIdentityIndex {
             .or_else(|| lookup(&self.by_name, &value))
     }
 
-    /// 语音音效的身份：优先 container+bank/wave，其次单独 wave。
-    pub fn speech_track(&self, container: u32, wave: u32) -> Option<i64> {
-        if wave == 0 || wave == u32::MAX {
+    /// 语音音效的身份：优先 container+stream、声音哈希+stream（NPC 库靠这个），
+    /// 没有可用 wave 时再按「声音 + 上下文 + 序号」兜底。
+    ///
+    /// 游戏里读到的 wave 带标志位，要和库里的 stream_id 一样按 `STREAM_MASK` 对齐。
+    pub fn speech_track(
+        &self,
+        container: u32,
+        wave: u32,
+        voices: [u32; 2],
+        context: u32,
+        take: u32,
+        require_voice: bool,
+    ) -> Option<i64> {
+        let valid = |value: u32| value != 0 && value != u32::MAX;
+        if valid(wave) {
+            let stream = wave & STREAM_MASK;
+            let mut hits: Vec<i64> = Vec::new();
+            let mut push = |track: Option<i64>| {
+                if let Some(track) = track {
+                    if !hits.contains(&track) {
+                        hits.push(track);
+                    }
+                }
+            };
+            push(lookup(&self.by_container_stream, &(container, stream)));
+            for voice in voices.into_iter().filter(|voice| valid(*voice)) {
+                push(lookup(&self.by_voice_stream, &(voice, stream)));
+            }
+            if hits.len() == 1 {
+                return Some(hits[0]);
+            }
+            if hits.len() > 1 {
+                return None;
+            }
+            // 探针给了声音哈希却一条都没对上：说明不是这家人的录音，别再拿
+            // 单独 stream 去乱认（stream 号在不同 bank 之间会重复）。
+            // 只有路人库这样要求：警频的说话人字段不是身份键。
+            if require_voice && voices.into_iter().any(valid) {
+                return None;
+            }
+            return lookup(&self.by_container_stream, &(container, wave))
+                .or_else(|| lookup(&self.by_bank_wave, &(u64::from(container), wave)))
+                .or_else(|| lookup(&self.by_wave, &wave))
+                .or_else(|| lookup(&self.by_wave, &stream));
+        }
+        let take = u16::try_from(take).ok().filter(|take| *take != 0)?;
+        if !valid(context) {
             return None;
         }
-        lookup(&self.by_container_stream, &(container, wave))
-            .or_else(|| lookup(&self.by_bank_wave, &(u64::from(container), wave)))
-            .or_else(|| lookup(&self.by_wave, &wave))
+        let mut hits: Vec<i64> = voices
+            .into_iter()
+            .filter(|voice| valid(*voice))
+            .filter_map(|voice| lookup(&self.by_voice_ctx_take, &(voice, context, take)))
+            .collect();
+        hits.sort_unstable();
+        hits.dedup();
+        (hits.len() == 1).then_some(hits[0])
     }
 }
 
@@ -422,9 +499,15 @@ mod tests {
         assert_eq!(index.lookup_any_u32(0x10), Some(4));
         assert_eq!(index.lookup_any_u32(0), None);
         assert_eq!(index.lookup_any_u32(u32::MAX), None);
-        assert_eq!(index.speech_track(0x0f2ee000, 0x000194e5), Some(4));
-        assert_eq!(index.speech_track(0xdeadbeef, 0x000194e5), Some(4));
-        assert_eq!(index.speech_track(0, 0), None);
+        assert_eq!(
+            index.speech_track(0x0f2ee000, 0x000194e5, [0, 0], 0, 0, false),
+            Some(4)
+        );
+        assert_eq!(
+            index.speech_track(0xdeadbeef, 0x000194e5, [0, 0], 0, 0, false),
+            Some(4)
+        );
+        assert_eq!(index.speech_track(0, 0, [0, 0], 0, 0, false), None);
     }
 
     #[test]
@@ -435,6 +518,43 @@ mod tests {
         assert!(snapshot.fresh());
         snapshot.updated = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
         assert!(!snapshot.fresh());
+    }
+
+    /// NPC 库的真实字段形状：游戏里读到的 wave 高位带标志位，要靠
+    /// 「声音哈希 + stream（掩码后）」定位；没有 wave 时按「声音 + 上下文 + 序号」。
+    #[test]
+    fn npc_speech_matches_voice_plus_masked_stream() {
+        let info = r#"{
+            "stream_id": "008ad557",
+            "container_hash": "d373d29a",
+            "context_hash": "edf87aed",
+            "take": 2,
+            "voice_hashes": ["1464f868"],
+            "bank": "306966000"
+        }"#;
+        let index = GameIdentityIndex::build([(9, "audio_306966000_008ad557".to_owned(), info.to_owned())]);
+        // 游戏里 wave 的高 3 位是标志位；container 是音效请求里的容器号，不等于 container_hash。
+        let wave = 0x808a_d557;
+        assert_eq!(wave & STREAM_MASK, 0x008a_d557);
+        assert_eq!(
+            index.speech_track(0x1443, wave, [0x1464f868, 0], 0xedf87aed, 2, true),
+            Some(9)
+        );
+        // 没有可用 wave 时按声音 + 上下文 + 序号。
+        assert_eq!(
+            index.speech_track(0x1443, 0, [0x1464f868, 0], 0xedf87aed, 2, true),
+            Some(9)
+        );
+        // 声音对不上时，路人库不再拿单独 stream 去乱认。
+        assert_eq!(
+            index.speech_track(0x1443, wave, [0x99999999, 0], 0xedf87aed, 2, true),
+            None
+        );
+        // 警频不按声音判定，放宽成原来的 wave 兜底。
+        assert_eq!(
+            index.speech_track(0x1443, wave, [0x99999999, 0], 0xedf87aed, 2, false),
+            Some(9)
+        );
     }
 
     #[test]

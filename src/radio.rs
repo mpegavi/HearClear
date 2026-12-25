@@ -4905,7 +4905,14 @@ impl Radio {
             if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
                 continue;
             }
-            let Some(track) = identity.speech_track(speech.container, speech.wave) else {
+            let Some(track) = identity.speech_track(
+                speech.container,
+                speech.wave,
+                speech.voices,
+                speech.context,
+                speech.take,
+                true,
+            ) else {
                 continue;
             };
             let Some(entry) = self.library.tracks.get(&track) else {
@@ -4984,7 +4991,14 @@ impl Radio {
                     if self.channel == Channel::Police && !speech.police {
                         continue;
                     }
-                    let Some(track) = identity.speech_track(speech.container, speech.wave) else {
+                    let Some(track) = identity.speech_track(
+                        speech.container,
+                        speech.wave,
+                        speech.voices,
+                        speech.context,
+                        speech.take,
+                        self.channel == Channel::Npc,
+                    ) else {
                         continue;
                     };
                     if make(track, 0.0).is_none() {
@@ -15958,7 +15972,14 @@ impl Stream {
         }
         let identity = self.radio.library.game_identity();
         for speech in &snapshot.speeches {
-            let Some(track) = identity.speech_track(speech.container, speech.wave) else {
+            let Some(track) = identity.speech_track(
+                speech.container,
+                speech.wave,
+                speech.voices,
+                speech.context,
+                speech.take,
+                true,
+            ) else {
                 continue;
             };
             if self

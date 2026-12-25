@@ -210,6 +210,28 @@ select {
   flex: 1;
 }
 
+.recognition-chip {
+  align-self: center;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--fg-muted);
+  font: 500 12px/1.2 var(--font-sans);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.recognition-chip[data-mode='ok'] {
+  border-color: rgba(74, 222, 128, 0.45);
+  color: var(--ok);
+}
+
+.recognition-chip[data-mode='partial'] {
+  border-color: rgba(251, 191, 36, 0.45);
+  color: var(--warn);
+}
+
 /* -------------------------------------------------------------------- tabs */
 
 .tabs {
