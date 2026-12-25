@@ -202,25 +202,113 @@ pub fn status(directory: &Path) -> Status {
     }
 }
 
-/// 发布页 atom 里第一条记录的 tag 就是最新版（例如 `v0.31.0`）。
-pub fn parse_latest_atom(text: &str) -> Option<Release> {
-    let entry = &text[text.find("<entry>")?..];
+/// 从发布页 atom 里按顺序取出所有版本的 tag（最新在前）。
+///
+/// 上游会先建 release/tag、稍后才把 Windows 安装包传上去；只取第一条会卡在
+/// 一个还没有资产的版本上，所以这里保留全部候选，由 `select_release` 逐个
+/// 检查校验文件是否存在。
+pub fn parse_releases_atom(text: &str) -> Vec<Release> {
     let marker = "/releases/tag/";
-    let start = entry.find(marker)? + marker.len();
-    let tag: String = entry[start..]
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '<')
-        .collect();
-    let version = normalize_version(&tag)?;
-    Some(Release { tag, version })
+    let mut releases: Vec<Release> = Vec::new();
+    let mut rest = text;
+    while let Some(entry_start) = rest.find("<entry>") {
+        let entry = &rest[entry_start..];
+        let next = entry.find("</entry>").map_or(entry.len(), |end| end + "</entry>".len());
+        let entry = &entry[..next];
+        rest = &rest[entry_start + next..];
+        let Some(start) = entry.find(marker).map(|at| at + marker.len()) else {
+            continue;
+        };
+        let tag: String = entry[start..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '<')
+            .collect();
+        let Some(version) = normalize_version(&tag) else {
+            continue;
+        };
+        if releases.iter().any(|known| known.tag == tag) {
+            continue;
+        }
+        releases.push(Release { tag, version });
+        if releases.len() >= 12 {
+            break;
+        }
+    }
+    releases
 }
 
-pub fn latest() -> Result<Release, String> {
+/// 发布页 atom 里第一条记录的 tag（最新版，例如 `v0.31.0`）。
+pub fn parse_latest_atom(text: &str) -> Option<Release> {
+    parse_releases_atom(text).into_iter().next()
+}
+
+/// GitHub 对没上传的附件返回 404（curl 退出码 22 的 stderr 里会带 404）。
+fn checksum_missing(error: &str) -> bool {
+    error.contains("404") || error.to_ascii_lowercase().contains("not found")
+}
+
+/// 从候选版本里挑第一个带有校验文件（也就是已有 Windows 安装包）的版本。
+///
+/// 第一条没有附件时（上游刚打 tag、构建还没传完）继续试后面的版本；其它网络错误
+/// 仍按原样报「读取校验值失败」，不把真正的网络问题吞掉。
+fn select_release(
+    releases: &[Release],
+    mut fetch_checksum: impl FnMut(&Release) -> Result<String, String>,
+) -> Result<Option<(Release, String)>, String> {
+    for release in releases {
+        match fetch_checksum(release) {
+            Ok(text) => match parse_sha256(&text) {
+                Some(expected) => return Ok(Some((release.clone(), expected))),
+                None => {
+                    return Err(format!("ViceHook {} 的校验文件内容读不懂。", release.version))
+                }
+            },
+            Err(error) if checksum_missing(&error) => continue,
+            Err(error) => return Err(format!("读取 ViceHook 校验值失败：{error}")),
+        }
+    }
+    Ok(None)
+}
+
+/// 找最新一个真正带 Windows 安装包的 ViceHook 版本，并同时取回它的校验值。
+fn resolve_release(report: &dyn Fn(String)) -> Result<(Release, String), String> {
     let mut fetcher = crate::net::Curl;
     let text = fetcher
         .get(RELEASES_ATOM)
         .map_err(|error| format!("检查 ViceHook 最新版本失败：{error}"))?;
-    parse_latest_atom(&text).ok_or_else(|| "ViceHook 发布页内容读不懂，暂时无法获取最新版本。".to_owned())
+    let releases = parse_releases_atom(&text);
+    let Some(first) = releases.first() else {
+        return Err("ViceHook 发布页内容读不懂，暂时无法获取最新版本。".to_owned());
+    };
+    let mut skipped = 0usize;
+    let selected = select_release(&releases, |release| {
+        let url = format!("{}/{}/{}", DOWNLOAD_BASE, release.tag, checksum_name(release));
+        fetcher.get(&url).map_err(|error| error.to_string())
+    })?;
+    // 报告跳过了哪些还没有安装包的版本（例如刚打 tag、资产尚未上传）。
+    for release in releases.iter().take_while(|release| {
+        selected.as_ref().is_none_or(|(picked, _)| picked.tag != release.tag)
+    }) {
+        if skipped == 0 {
+            report(format!(
+                "ViceHook {} 还没有 Windows 安装包，改用上一个可用版本…",
+                first.version
+            ));
+        }
+        let _ = release;
+        skipped += 1;
+    }
+    match selected {
+        Some((release, expected)) => Ok((release, expected)),
+        None => Err(format!(
+            "ViceHook {} 及之前的版本都没有可下载的 Windows 安装包。",
+            first.version
+        )),
+    }
+}
+
+fn checksum_name(release: &Release) -> String {
+    format!("ViceHook-{}-windows-x64.zip.sha256", release.version)
 }
 
 /// `.sha256` 文件格式是 `<64 位十六进制> *文件名`，只取前面的摘要。
@@ -340,6 +428,7 @@ fn download_once(
 
 fn download_zip(
     release: &Release,
+    expected: &str,
     directory: &Path,
     cancel: &AtomicBool,
     report: &dyn Fn(String),
@@ -351,15 +440,7 @@ fn download_zip(
     let target = cache.join(&name);
     let base = format!("{DOWNLOAD_BASE}/{}/{name}", release.tag);
 
-    report(format!("正在获取 ViceHook {} 的校验值…", release.version));
-    let mut fetcher = crate::net::Curl;
-    let sha_text = fetcher
-        .get(&format!("{base}.sha256"))
-        .map_err(|error| format!("读取 ViceHook 校验值失败：{error}"))?;
-    let expected = parse_sha256(&sha_text)
-        .ok_or_else(|| format!("ViceHook {} 的校验文件内容读不懂。", release.version))?;
-
-    if target.is_file() && sha256_of(&target).ok().as_deref() == Some(expected.as_str()) {
+    if target.is_file() && sha256_of(&target).ok().as_deref() == Some(expected) {
         report("安装包已在缓存里，正在展开…".to_owned());
         return Ok(target);
     }
@@ -534,7 +615,7 @@ pub fn install(
     #[cfg(windows)]
     {
         let current = status(directory);
-        let release = latest()?;
+        let (release, expected) = resolve_release(report)?;
         match current.version.as_deref() {
             Some(version) if previous_at_least(version, &release.version) => {
                 report(format!(
@@ -557,7 +638,7 @@ pub fn install(
             }
             _ => report(format!("正在安装 ViceHook {}…", release.version)),
         }
-        let zip = download_zip(&release, directory, cancel, report, progress)?;
+        let zip = download_zip(&release, &expected, directory, cancel, report, progress)?;
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消。".to_owned());
         }
@@ -641,6 +722,37 @@ mod tests {
         assert_eq!(release.tag, "v0.31.0");
         assert_eq!(release.version, "0.31.0");
         assert!(parse_latest_atom("<feed></feed>").is_none());
+        let all = parse_releases_atom(atom);
+        assert_eq!(all.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v0.31.0", "v0.30.0"]);
+    }
+
+    #[test]
+    fn release_without_assets_falls_back_to_the_previous_one() {
+        let releases = parse_releases_atom(
+            r#"<feed>
+  <entry><link href="https://github.com/0x000NULL/vicehook/releases/tag/v0.34.0"/></entry>
+  <entry><link href="https://github.com/0x000NULL/vicehook/releases/tag/v0.33.2"/></entry>
+</feed>"#,
+        );
+        assert_eq!(releases.len(), 2);
+        let digest = "F28C4B142B94FF1127463A40EBEED7840BB9AD4F5985AED4BB51D05098B0F367 *ViceHook-0.33.2-windows-x64.zip";
+        let mut tried = Vec::new();
+        let picked = select_release(&releases, |release| {
+            tried.push(release.tag.clone());
+            if release.tag == "v0.34.0" {
+                Err("curl: (22) The requested URL returned error: 404".to_owned())
+            } else {
+                Ok(digest.to_owned())
+            }
+        })
+        .unwrap()
+        .expect("fallback release");
+        assert_eq!(tried, ["v0.34.0", "v0.33.2"]);
+        assert_eq!(picked.0.version, "0.33.2");
+        assert!(picked.1.starts_with("f28c4b14"));
+        // 真正的网络错误不会被当成 404 吞掉
+        let error = select_release(&releases, |_| Err("SSL certificate problem".to_owned())).unwrap_err();
+        assert!(error.starts_with("读取 ViceHook 校验值失败："));
     }
 
     #[test]
