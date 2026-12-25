@@ -2825,7 +2825,10 @@ impl Status {
         // 时钟老化一次：迟到的频道重放不能把已经过期的事实重新播种。这里在
         // 重放之后老化，效果与上游一致（本项目每次合并都会重放整个窗口，
         // 过期的事实会被重放带回来，所以老化必须落在重放之后）。
-        self.expire_details(clock);
+        // 星级还在时保留事实（和 `expire` 同一口径），只靠生命周期改写措辞。
+        if !self.wanted_stars_active() {
+            self.expire_details(clock);
+        }
     }
 
     /// 上游 `PoliceState.expire`：按音频播放时钟推进过期。
@@ -2840,8 +2843,18 @@ impl Status {
         if self.check_idle(now) {
             return true;
         }
-        self.expire_details(now);
+        if !self.wanted_stars_active() {
+            self.expire_details(now);
+        }
         false
+    }
+
+    /// ViceHook 读到通缉星级还在（1..=6）。这时整轮不清空，也不按硬寿命
+    /// 移除位置/载具/人物事实：卡片保留「最后已知」信息直到消星为止；
+    /// 各条事实的生命周期展示规则照常把它们标成历史措辞。
+    fn wanted_stars_active(&self) -> bool {
+        self.wanted_stars
+            .is_some_and(|level| (1..=6).contains(&level))
     }
 
     /// 上游 `_check_idle`：整轮警情在播放时钟上静默够久就清空。
@@ -2853,10 +2866,7 @@ impl Status {
     fn check_idle(&mut self, now: f64) -> bool {
         // ViceHook 读到星级还在（1..=6）：整轮不按静默清空，卡片保留到消星
         // 为止；消星那一下由 `Stream::set_wanted_stars` 的边沿清场处理。
-        if self
-            .wanted_stars
-            .is_some_and(|level| (1..=6).contains(&level))
-        {
+        if self.wanted_stars_active() {
             return false;
         }
         let Some(last) = self.facts.last_activity else {
@@ -6894,6 +6904,39 @@ mod tests {
         );
         assert!(idle.display_card(100.0).is_some());
         assert!(idle.display_card(131.0).is_none());
+    }
+
+    /// 有星级时连硬寿命（位置 120s / 载具 180s）也暂停移除：卡片保留
+    /// 「最后已知」信息直到消星，而不是所有行过期后变成空卡。
+    #[test]
+    fn stars_keep_facts_from_being_pruned_so_the_card_stays() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"location","values":{"role":"last_seen","place":"旧码头"}},
+                {"target":"mobility","values":{"mode":"car","model":"经典跑车","colorLabel":"红色"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.set_wanted_stars(Some(2));
+        let card = status.display_card(200.0).expect("card stays");
+        let text = snapshot(&card);
+        assert!(text.contains("旧码头"), "{text}");
+        assert!(text.contains("跑车"), "{text}");
+        // 消星清场（Stream 的边沿会调 clear_pursuit 再写 0 星）后卡片消失。
+        status.clear_pursuit();
+        status.set_wanted_stars(Some(0));
+        assert!(status.display_card(201.0).is_none());
+        // 没有星级时位置/载具照旧按硬寿命移除（120s / 180s）。
+        let mut normal = Status::default();
+        normal.apply(
+            reviewed(json!([{"target":"location","values":{"role":"last_seen","place":"南门"}}])),
+            10.0,
+            10.0,
+        );
+        assert!(normal.display_card(140.0).is_none());
     }
 
     #[test]
