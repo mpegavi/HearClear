@@ -87,6 +87,17 @@ pub fn set(state: Probe, detail: impl Into<String>) {
     AT.store(unix_now(), Ordering::Relaxed);
 }
 
+/// 只更新说明文字，保持当前状态不变。
+///
+/// 音频探针拿到锚点后会把结果（锚点几/几、是否可用）补进说明里，设置程序
+/// 和 `hearclear-status.json` 才能看出「ViceHook 连上了，但音频探针没用」。
+pub fn note(detail: impl Into<String>) {
+    if let Ok(mut slot) = DETAIL.lock() {
+        *slot = detail.into();
+    }
+    AT.store(unix_now(), Ordering::Relaxed);
+}
+
 /// 当前探针结果；这一局游戏还没记录过就是 `None`。
 pub fn snapshot() -> Option<GameDataState> {
     let code = STATE.load(Ordering::Relaxed);
@@ -159,6 +170,15 @@ mod tests {
         assert_eq!(state.detail, "ok");
         assert_eq!(state.at, 1_700_000_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_keeps_the_state_and_replaces_the_detail() {
+        set(Probe::Attached, "base");
+        note("base; game probe: anchors 3/10");
+        let state = snapshot().expect("记录过");
+        assert_eq!(state.state, Probe::Attached);
+        assert_eq!(state.detail, "base; game probe: anchors 3/10");
     }
 
     #[test]

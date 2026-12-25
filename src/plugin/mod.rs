@@ -718,6 +718,9 @@ fn record(path: &Path, message: &str) {
                 .iter()
                 .position(|byte| *byte == b'\n')
                 .map_or(tail, |index| tail + index + 1);
+            // 轮转前把整份旧日志留成 hearclear.log.old：只保留尾部 64KB 会把
+            // 会话开头写的关键诊断（例如 game data: 探针结果）裁掉。
+            let _ = std::fs::write(path.with_extension("log.old"), &bytes);
             let _ = std::fs::write(path, &bytes[start..]);
             rotated = true;
         }

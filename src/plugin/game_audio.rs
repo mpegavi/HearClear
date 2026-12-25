@@ -673,6 +673,7 @@ pub(super) fn start(log: &Path) {
 fn run(log: std::path::PathBuf, api: MemoryApi) {
     let anchors = resolve_anchors(api);
     let (resolved, total) = anchor_count(&anchors);
+    let usable = anchors.has_radio || anchors.has_speech;
     super::record(
         &log,
         &format!(
@@ -680,7 +681,33 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             anchors.has_radio, anchors.has_speech
         ),
     );
-    if !anchors.has_radio && !anchors.has_speech {
+    // 把探针结果也写进状态文件和 trace：日志会轮转，这两处不会丢。
+    crate::trace::emit(
+        "game.probe",
+        serde_json::json!({
+            "channel": "police",
+            "anchors": resolved,
+            "total": total,
+            "radio": anchors.has_radio,
+            "speech": anchors.has_speech,
+            "usable": usable,
+        }),
+    );
+    let base_detail = crate::game_data_state::snapshot()
+        .map(|state| state.detail)
+        .unwrap_or_default();
+    let probe_detail = if usable {
+        format!("game probe: anchors {resolved}/{total} (radio={}, speech={})", anchors.has_radio, anchors.has_speech)
+    } else {
+        format!("game probe: no usable anchors ({resolved}/{total}) for this game build; audio fingerprint fallback")
+    };
+    let combined = if base_detail.is_empty() {
+        probe_detail
+    } else {
+        format!("{base_detail}; {probe_detail}")
+    };
+    crate::game_data_state::note(combined);
+    if !usable {
         super::record(
             &log,
             "game probe: no usable anchors for this game build; falling back to audio fingerprints",
