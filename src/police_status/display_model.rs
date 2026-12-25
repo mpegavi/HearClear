@@ -245,6 +245,8 @@ pub struct DisplayCard {
     /// 渲染端用它把"下一次变化"换算成时长：两个时钟不直接相减，只比时长
     /// （方案 V4 §04.4）。
     pub built_at: f64,
+    /// 这张卡会在哪个音频时刻自动收起（「已归档」/结束摘要的收尾）；`None` 表示不自动收起。
+    pub collapse_at: Option<f64>,
     /// 输入事实的真实语义修订指纹（由 `Intelligence` 计算，覆盖尚未删除但
     /// 因自然老化/组件过期而暂时不显示的事实）。0 表示未提供，退回按可见
     /// 片段计算（仅测试手工构造的卡使用）。
@@ -266,6 +268,11 @@ impl DisplayCard {
             .spans
             .iter()
             .any(|span| span.id == HEADING_ARCHIVE_ONLY_ID)
+    }
+
+    /// 这张卡会不会自动收起（已归档事件 / 结束摘要）：底部显示收起倒计时。
+    pub fn is_collapsing(&self) -> bool {
+        self.collapse_at.is_some()
     }
 }
 
@@ -565,6 +572,7 @@ mod tests {
             last_effective_report_at: Some(10.0),
             next_temporal_change_at: None,
             built_at: 0.0,
+            collapse_at: None,
             fact_revision: 0,
         }
     }

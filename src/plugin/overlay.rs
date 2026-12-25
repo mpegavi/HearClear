@@ -1028,6 +1028,7 @@ impl CaptionWindow {
                                     display,
                                     None,
                                     RadioFrame::full(),
+                                    None,
                                 );
                                 drawn_heights = heights;
                                 drawn_parts = parts;
@@ -1134,6 +1135,7 @@ impl CaptionWindow {
         // 这一帧第 0 行画什么、怎么动：退场阶段画锁住的旧句，退场结束后换成新句。
         let mut shown_entries: Vec<FeedEntry> = broadcasts.clone();
         let mut frame = RadioFrame::full();
+        let mut demoted_frame: Option<RadioFrame> = None;
         if animate {
             if let Some(switch) = self.radio_switch.clone() {
                 let elapsed = now.saturating_duration_since(switch.started);
@@ -1194,6 +1196,13 @@ impl CaptionWindow {
                                 as i32,
                         }
                     };
+                    // 被顶下去的那条（下一行）同步淡入。
+                    demoted_frame = Some(RadioFrame {
+                        label_opacity: frame.label_opacity,
+                        body_opacity: frame.body_opacity,
+                        label_dy: 0,
+                        body_dx: 0,
+                    });
                 }
             }
         }
@@ -1222,7 +1231,15 @@ impl CaptionWindow {
             |surface, style| broadcast_panel_height(surface, style, rows, display),
             |surface, style| {
                 let (paged, heights, parts, _) = draw_broadcast_rows(
-                    surface, style, rows, &pages, now, display, leave_gap, frame,
+                    surface,
+                    style,
+                    rows,
+                    &pages,
+                    now,
+                    display,
+                    leave_gap,
+                    frame,
+                    demoted_frame,
                 );
                 paginated = paged;
                 drawn_heights = heights;
@@ -1952,12 +1969,10 @@ impl CaptionWindow {
         } else {
             self.card_temporal_fired = None;
         }
-        // 底部右侧的动态提示：折叠页轮换倒计时 / 已归档卡收起倒计时。
-        let archive_in = card.as_ref().and_then(|card| {
-            if !card.is_archive_only() {
-                return None;
-            }
-            let total = card.seconds_until_temporal_change()?;
+        // 底部右侧的动态提示：折叠页轮换倒计时 / 自动收起卡（已归档、结束摘要）的收起倒计时。
+        let collapse_in = card.as_ref().and_then(|card| {
+            let at = card.collapse_at?;
+            let total = (at - card.built_at).max(0.0);
             let arrived = *self.card_arrived.get_or_insert(now);
             let spent = now.saturating_duration_since(arrived).as_secs_f64();
             Some((total - spent).max(0.0).ceil() as u32)
@@ -1971,7 +1986,7 @@ impl CaptionWindow {
         };
         let footer_info = CardFooter {
             rotate_in,
-            archive_in,
+            collapse_in,
         };
         let elapsed = if card.is_some() && panel.is_some() {
             let since = *self.card_since.get_or_insert(now);
@@ -4479,6 +4494,7 @@ fn draw_broadcast_rows(
     display: Display,
     leave: Option<(usize, i32)>,
     newest: RadioFrame,
+    demoted: Option<RadioFrame>,
 ) -> (bool, Vec<i32>, Vec<(String, usize)>, i32) {
     let lines = rows.iter().zip(pages.iter().copied()).map(|(entry, page)| {
         let age = now.saturating_duration_since(entry.arrived_at).as_secs();
@@ -4488,7 +4504,7 @@ fn draw_broadcast_rows(
             age.min(u32::MAX as u64) as u32,
         )
     });
-    draw_broadcasts(surface, style, lines, display, leave, newest)
+    draw_broadcasts(surface, style, lines, display, leave, newest, demoted)
 }
 
 fn same_radio_identity(left: &Caption, right: &Caption) -> bool {
@@ -4502,6 +4518,7 @@ fn draw_broadcasts<'a>(
     display: Display,
     leave: Option<(usize, i32)>,
     newest: RadioFrame,
+    demoted: Option<RadioFrame>,
 ) -> (bool, Vec<i32>, Vec<(String, usize)>, i32) {
     let height = surface.size()[1];
     let gap = if style.preview_scale_permille == 1000 {
@@ -4575,6 +4592,10 @@ fn draw_broadcasts<'a>(
         let clip_bottom = bottom.min(height);
         let frame = if index == 0 {
             newest
+        } else if index == 1 {
+            // 被新播报顶下去的那一条：从块式变回单行内联，跟着一起淡入，
+            // 不再突然跳成另一副样子。
+            demoted.unwrap_or_else(RadioFrame::full)
         } else {
             RadioFrame::full()
         };
@@ -4593,6 +4614,8 @@ struct BroadcastRow {
     accent: [u8; 3],
     sizes: [i32; 3],
     edge: i32,
+    /// 块式排版（最新一条）：左侧带竖线，标签和正文都缩进到竖线右侧。
+    stacked: bool,
     first: Option<InlineLine>,
     label_height: i32,
     main_height: i32,
@@ -4647,7 +4670,14 @@ impl BroadcastRow {
             encode(&format!("{speaker}{separator}"))
         };
         let sizes = [style.font_size, style.prefix_size, style.secondary_size];
-        Self::parts(surface, [primary, original, label], accent, sizes, !block)
+        Self::parts(
+            surface,
+            [primary, original, label],
+            accent,
+            sizes,
+            !block,
+            block,
+        )
     }
 
     fn parts(
@@ -4656,9 +4686,17 @@ impl BroadcastRow {
         accent: [u8; 3],
         [font, prefix, secondary]: [i32; 3],
         allow_inline: bool,
+        stacked: bool,
     ) -> Self {
         let edge = caption_edge(font).min((surface.size()[0] / 8).max(0));
-        let width = (surface.size()[0] - 2 * edge).max(1);
+        // 块式排版要在左侧让出竖线和间距；测量也按缩进后的宽度折行，
+        // 否则画的时候比量的时候窄，最后一行会被裁掉。
+        let indent = if stacked {
+            3.max(font / 12) + 4
+        } else {
+            0
+        };
+        let width = (surface.size()[0] - edge - (edge + indent)).max(1);
         let prefix = prefix.min((width / 5).max(1));
         let label_width = surface.text_width(&label, prefix, true);
         let first =
@@ -4728,6 +4766,7 @@ impl BroadcastRow {
             accent,
             sizes: [font, prefix, secondary],
             edge,
+            stacked,
             first,
             label_height,
             main_height,
@@ -4770,6 +4809,7 @@ impl BroadcastRow {
                     scale(style.secondary_size, font),
                 ],
                 true,
+                false,
             );
             if current.height() <= available {
                 return vec![current];
@@ -4785,6 +4825,7 @@ impl BroadcastRow {
             [Vec::new(), Vec::new(), label.clone()],
             current.accent,
             sizes,
+            false,
             false,
         );
         let label_height = if heading.label_height * 2 > available {
@@ -4812,6 +4853,7 @@ impl BroadcastRow {
                             current.accent,
                             sizes,
                             false,
+                            false,
                         )
                     }),
             );
@@ -4824,6 +4866,7 @@ impl BroadcastRow {
                     [Vec::new(), part.text, label.clone()],
                     current.accent,
                     sizes,
+                    false,
                     false,
                 )
             }));
@@ -4865,9 +4908,9 @@ impl BroadcastRow {
         // 说话人标签用设置里的「标题/标签」颜色，正文用正文颜色；
         // 左侧再画一条同色细竖线，整行文字让开一点。
         let prefix = style.paint.prefix.bgra(self.accent, label_opacity);
-        // 最新一条（opacity 255）走块式：左侧竖线约 1.5 行高，标签和正文缩进到竖线右侧；
-        // 旧行保持单行内联、不带竖线。
-        let latest = opacity >= 255 && self.first.is_none();
+        // 最新一条走块式：左侧竖线约 1.5 行高，标签和正文都缩进到竖线右侧；
+        // 旧行保持单行内联、不带竖线。是否块式由排版决定，不再跟文字年龄挂钩。
+        let latest = self.stacked;
         let bar = 3.max(style.font_size / 12);
         let label_left = if latest { edge + bar + 4 } else { edge };
         let bar_bottom = (top + style.font_size * 22 / 10).min(bottom);
@@ -4932,7 +4975,7 @@ impl BroadcastRow {
             surface.with_text_clip_rect([label_left, body_top, right, split], |surface| {
                 surface.text(
                     &self.primary,
-                    shift([edge, body_top, right, split], frame.body_dx, 0),
+                    shift([label_left, body_top, right, split], frame.body_dx, 0),
                     font,
                     false,
                     LEFT | WRAP,
@@ -4944,7 +4987,7 @@ impl BroadcastRow {
             surface.with_text_clip_rect([label_left, split, right, bottom], |surface| {
                 surface.text(
                     &self.original,
-                    shift([edge, split, right, bottom], frame.body_dx, 0),
+                    shift([label_left, split, right, bottom], frame.body_dx, 0),
                     original_size,
                     false,
                     LEFT | WRAP,
@@ -6435,6 +6478,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            collapse_at: None,
             fact_revision: 0,
         }
     }
@@ -6483,6 +6527,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            collapse_at: None,
             fact_revision: 0,
         }
     }
@@ -6576,6 +6621,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            collapse_at: None,
             fact_revision: 0,
         };
         let mut surface = Surface::new(420, 260)?;
@@ -6663,6 +6709,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            collapse_at: None,
             fact_revision: 0,
         };
         let panel = HudPanel::place(
@@ -6833,6 +6880,7 @@ mod police_card_text_tests {
             last_effective_report_at: None,
             next_temporal_change_at: None,
             built_at: 0.0,
+            collapse_at: None,
             fact_revision: 0,
         };
         let mut surface = Surface::new(360, 220)?;
@@ -7219,12 +7267,12 @@ impl CardLayout {
                 time.bucket_text = format!("更新于 {}", time.bucket_text);
                 time
             });
-            // 预留宽度取「更新于 59 秒前」与当前桶文字里更宽的那个，长桶
-            //（如「1分20秒前」）不会被截断，同时仍尽量保持稳定。
-            let heading_age = if let Some(time) = &heading_time {
-                let sample = encode("更新于 59 秒前");
-                let actual = surface.text_width(&encode(&time.bucket_text), age_size, false);
-                (surface.text_width(&sample, age_size, false).max(actual) + gap)
+            // 预留宽度按最长的时间桶固定（「4分40秒前」是最宽的一档），
+            // 不随当前桶文字变——否则 60 秒处从「59 秒前」跳到「1分20秒前」
+            // 会把标题挤得重新折行。
+            let heading_age = if heading_time.is_some() {
+                let sample = encode("更新于 4分40秒前");
+                (surface.text_width(&sample, age_size, false) + gap)
                     .min((content_width / 2).max(1))
             } else {
                 0
@@ -7542,7 +7590,7 @@ impl CardLayout {
             title_size,
             label_size,
             footer_height,
-            reserve_footer: card.is_archive_only(),
+            reserve_footer: card.is_collapsing(),
             columns,
         }
     }
@@ -7897,6 +7945,7 @@ fn sample_display_card() -> DisplayCard {
         last_effective_report_at: Some(0.0),
         next_temporal_change_at: None,
         built_at: 0.0,
+        collapse_at: None,
         fact_revision: 0,
     }
 }
@@ -7945,13 +7994,13 @@ const CARD_APPEAR: Duration = Duration::from_millis(150);
 /// 折叠页自动轮换的间隔：放不下的情报每 6 秒翻一页。
 const CARD_ROTATE: Duration = Duration::from_secs(6);
 
-/// 卡片底部右侧的动态提示：折叠页轮换倒计时 / 已归档卡收起倒计时。
+/// 卡片底部右侧的动态提示：折叠页轮换倒计时 / 自动收起倒计时。
 #[derive(Clone, Copy, Debug, Default)]
 struct CardFooter {
     /// 距离下一页还有几秒（只有多页时有值）。
     rotate_in: Option<u32>,
-    /// 已归档卡距离收起还有几秒。
-    archive_in: Option<u32>,
+    /// 自动收起卡（「已归档」/结束摘要）距离收起还有几秒。
+    collapse_in: Option<u32>,
 }
 
 /// 退出动画的亮度系数：180ms 内从满亮平滑降到 0。
@@ -8056,7 +8105,7 @@ fn draw_card_dim(
         .flat_map(|&group| groups[group].rows.iter().copied())
         .collect();
     let remaining = groups.len().saturating_sub(pages[page].len());
-    let archive = card.is_archive_only();
+    let collapsing = card.is_collapsing();
     // 颜色只由片段语气决定（方案 §08.2），不再按中文关键词猜危险（D10）。
     let ink = |tone: Tone| {
         scale_alpha(
@@ -8150,7 +8199,7 @@ fn draw_card_dim(
             ),
         );
     }
-    let footer = if remaining > 0 || archive || footer_info.rotate_in.is_some() {
+    let footer = if remaining > 0 || collapsing || footer_info.rotate_in.is_some() {
         layout.footer_height + layout.gap
     } else {
         0
@@ -8373,8 +8422,8 @@ fn draw_card_dim(
     }
     if footer > 0 {
         let footer_bounds = [padding, limit + layout.gap, right, bottom - padding];
-        if archive {
-            // 事件已归档、只剩这一条：说清楚「没有新情报了，马上收起」。
+        if collapsing {
+            // 已归档事件 / 结束摘要：说清楚「没有新情报了，马上收起」。
             surface.text(
                 &encode("无新情报"),
                 footer_bounds,
@@ -8383,7 +8432,7 @@ fn draw_card_dim(
                 LEFT | SINGLE,
                 ink(Tone::Secondary),
             );
-            if let Some(secs) = footer_info.archive_in {
+            if let Some(secs) = footer_info.collapse_in {
                 surface.text(
                     &encode(&format!("即将收起 · {secs}s")),
                     footer_bounds,
@@ -8396,8 +8445,18 @@ fn draw_card_dim(
         } else {
             // 高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
             // N 是没显示的情报条数，不是折行后的视觉行数（方案 V4 §04.3 / E16）。
+            // 多页时前面标出当前页，免得「还有 N 条」被理解成整张卡只剩 N 条。
+            let left_text = if pages.len() > 1 {
+                format!(
+                    "第 {}/{} 页 · 还有 {remaining} 条情报",
+                    page + 1,
+                    pages.len()
+                )
+            } else {
+                format!("还有 {remaining} 条情报")
+            };
             surface.text(
-                &encode(&format!("还有 {remaining} 条情报")),
+                &encode(&left_text),
                 footer_bounds,
                 style.secondary_size,
                 false,
@@ -9172,6 +9231,7 @@ fn draw_sample(
                     display,
                     None,
                     RadioFrame::full(),
+                    None,
                 );
                 Some(lines)
             } else {

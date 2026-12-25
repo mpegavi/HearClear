@@ -2076,7 +2076,7 @@ fn tracker_block(views: &[&FactView], now: f64) -> Option<DisplayBlock> {
 /// 重大事件块：警员倒地这类短命提醒（§07.6）。
 #[allow(dead_code)]
 fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
-    let facts: Vec<&FactView> = views
+    let mut facts: Vec<&FactView> = views
         .iter()
         .copied()
         .filter(|view| view.kind == CardFieldKind::Event)
@@ -2084,6 +2084,19 @@ fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
     if facts.is_empty() {
         return None;
     }
+    // 同时有多条重大事件时，警员伤亡这类确认事件排前面，同级按时间新的在前；
+    // 事件块最多占两行，免得几条一般通报把卡面撑满。
+    let severity = |view: &FactView| match view.value("kind").unwrap_or_default() {
+        "officer_down" | "officer_killed" => 0u8,
+        "officer_injured" => 1,
+        _ => 2,
+    };
+    facts.sort_by(|left, right| {
+        severity(left)
+            .cmp(&severity(right))
+            .then_with(|| right.observed_at.total_cmp(&left.observed_at))
+    });
+    facts.truncate(EVENT_MAX_LINES);
     let lines = facts
         .iter()
         .filter_map(|view| {
@@ -2107,6 +2120,9 @@ fn event_block(views: &[&FactView], _now: f64) -> Option<DisplayBlock> {
     })
 }
 
+/// 重大事件块最多显示几条（警员伤亡优先）。
+const EVENT_MAX_LINES: usize = 2;
+
 /// 重大事件的语气：只有警员伤亡这类确认事件才用最重的红，一般通报不抢标题。
 pub(crate) fn event_tone(view: &FactView) -> Tone {
     if dimmed(view) {
@@ -2121,6 +2137,10 @@ pub(crate) fn event_tone(view: &FactView) -> Tone {
 
 /// 只剩重大事件时，事件过期后「已归档」卡再停留多久（秒）才收起。
 pub(crate) const ARCHIVE_EVENT_HOLD_SEC: f64 = 9.0;
+/// 事件过期后标题下「此前 · …」小字的寿命（秒，从事件收起那一刻算起）。
+pub(crate) const ARCHIVED_EVENT_NOTE_LIFE_SEC: f64 = 60.0;
+/// 结束摘要（「追捕已结束」/「各单位撤回」）停留多久（秒）后收起。
+pub(crate) const TERMINAL_HOLD_SEC: f64 = 10.0;
 
 /// 事件过期后收成标题下的一行小字：「此前 · …」。
 ///
@@ -2206,6 +2226,7 @@ pub(crate) fn archived_event_card(
             .hide
             .unwrap_or(30.0);
     let until = hidden_at + ARCHIVE_EVENT_HOLD_SEC;
+    card.collapse_at = Some(until);
     card.next_temporal_change_at = Some(
         card.next_temporal_change_at
             .map_or(until, |at| at.min(until)),
@@ -2398,6 +2419,7 @@ pub(crate) fn compose(
         blocks,
         last_effective_report_at: heading.last_report_at,
         built_at: now,
+        collapse_at: None,
         fact_revision: 0,
         next_temporal_change_at: change_candidates
             .into_iter()
@@ -2804,6 +2826,52 @@ mod tests {
         // 标题显示 100 秒的「25秒前」，下一档 30 秒在 130；后来的 150 秒
         // 通报与标题无关。
         assert_eq!(card.next_temporal_change_at, Some(130.0));
+    }
+
+    /// 同时有多条重大事件：警员伤亡优先、最新的在前，最多显示两条。
+    #[test]
+    fn multiple_events_are_ordered_by_severity_and_capped() {
+        let mut radio = fact_view(
+            "majorEvent",
+            CardFieldKind::Event,
+            &[("kind", "radio_report")],
+            100.0,
+            &[],
+        );
+        radio.text = "有人持械".to_owned();
+        let mut down = fact_view(
+            "majorEvent",
+            CardFieldKind::Event,
+            &[("kind", "officer_down")],
+            101.0,
+            &[],
+        );
+        down.text = "警员倒地".to_owned();
+        let mut injured = fact_view(
+            "majorEvent",
+            CardFieldKind::Event,
+            &[("kind", "officer_injured")],
+            102.0,
+            &[],
+        );
+        injured.text = "警员受伤".to_owned();
+        let card = compose(
+            &[radio, down, injured],
+            &heading_text("重大事件", Some(101.0), Some(102.0)),
+            "incident-test",
+            105.0,
+        );
+        let block = card
+            .blocks
+            .iter()
+            .find(|block| block.kind == crate::police_status::display_model::BlockKind::Event)
+            .expect("event block");
+        let texts: Vec<String> = block
+            .lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(texts, vec!["警员倒地", "警员受伤"]);
     }
 
     /// 卡面「更新于」按整卡最近一次有效通报走：它的时间桶也要预约重绘。

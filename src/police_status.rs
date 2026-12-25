@@ -3449,6 +3449,12 @@ impl Intelligence {
     ) -> Option<display_model::DisplayCard> {
         if let Some((label, time)) = self.terminal {
             *heading_hold = None;
+            // 结束摘要（「追捕已结束」/「各单位撤回」）只停留一小会儿，
+            // 底部显示「即将收起 · Ns」倒计时，然后自动淡出。
+            let until = time + composer::TERMINAL_HOLD_SEC;
+            if now >= until {
+                return None;
+            }
             let heading = composer::Heading {
                 text: label.to_owned(),
                 tone: display_model::Tone::Ended,
@@ -3458,6 +3464,11 @@ impl Intelligence {
                 neutral: false,
             };
             let mut card = composer::compose(&[], &heading, &self.incident_epoch(), now);
+            card.collapse_at = Some(until);
+            card.next_temporal_change_at = Some(
+                card.next_temporal_change_at
+                    .map_or(until, |at| at.min(until)),
+            );
             card.fact_revision = self.fact_revision();
             self.trace_display_card(&card, &heading, now);
             return Some(card);
@@ -3534,8 +3545,19 @@ impl Intelligence {
         // 重大事件 30 秒过期收起后不再占一块，改成标题下的「此前 · …」一行小字。
         // 只有当前没有在显示的 Event 行时才补，免得同一件事出现两次。
         if views.iter().all(|view| view.kind != CardFieldKind::Event) {
-            if let Some((text, _)) = self.archived_event(now) {
-                card.heading.spans.push(composer::archived_event_note(&text));
+            if let Some((text, observed_at)) = self.archived_event(now) {
+                let hidden_at = observed_at
+                    + lifecycle::rule("majorEvent", "", &BTreeMap::new())
+                        .hide
+                        .unwrap_or(30.0);
+                let until = hidden_at + composer::ARCHIVED_EVENT_NOTE_LIFE_SEC;
+                if now < until {
+                    card.heading.spans.push(composer::archived_event_note(&text));
+                    card.next_temporal_change_at = Some(
+                        card.next_temporal_change_at
+                            .map_or(until, |at| at.min(until)),
+                    );
+                }
             }
         }
         // 空标题卡兜底：没有任何阶段/目视信号，只有兜底标题「警情动态」，
@@ -11829,6 +11851,56 @@ mod tests {
             status.display_card(139.5).is_none(),
             "30+9 秒之后归档卡应收起"
         );
+    }
+
+    /// 事件过期后的「此前 · …」小字只活一分钟，到期自动消失并预约重绘。
+    #[test]
+    fn the_archived_event_note_expires_after_a_minute() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"radio_report","label":"北岸大桥发生枪击"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        status.apply(
+            reviewed(json!([
+                {"target":"appearance","values":{"subjectId":"first","attribute":"hair","description":"短发"}}
+            ])),
+            120.0,
+            120.0,
+        );
+        let note = status.display_card(185.0).expect("card with note");
+        assert!(snapshot(&note).contains("此前 · 北岸大桥发生枪击"));
+        assert_eq!(note.next_temporal_change_at, Some(190.0));
+        let gone = status.display_card(190.5).expect("card without note");
+        assert!(!snapshot(&gone).contains("此前"), "{}", snapshot(&gone));
+    }
+
+    /// 结束摘要有自己的收起寿命（停留 10 秒），不再一直挂着或靠 120 秒静默。
+    #[test]
+    fn an_ended_summary_shows_a_collapse_deadline() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([{"target":"wantedPhase","values":{"state":"pursuit"}}])),
+            100.0,
+            100.0,
+        );
+        assert!(status.end_pursuit(105.0));
+        let ended = status.display_card(106.0).expect("ended summary");
+        assert_eq!(display_card_heading(&ended), "追捕已结束");
+        assert!(ended.is_collapsing());
+        assert_eq!(ended.collapse_at, Some(115.0));
+        assert!(status.display_card(114.0).is_some());
+        assert!(status.display_card(115.5).is_none(), "结束摘要到时应收起");
+
+        let mut status = Status::default();
+        status.apply(Report::standdown("各单位撤回"), 20.0, 20.0);
+        let card = status.display_card(21.0).expect("standdown summary");
+        assert_eq!(display_card_heading(&card), "各单位撤回");
+        assert_eq!(card.collapse_at, Some(30.0));
+        assert!(status.display_card(30.5).is_none());
     }
 
     /// 标题最短驻留：新状态来得太快时先停在旧标题上，到点再换。
