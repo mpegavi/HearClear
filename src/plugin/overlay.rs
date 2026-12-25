@@ -62,12 +62,22 @@ use windows_sys::{
 const CLASS: *const u16 = w!("HearClearCaptionOverlay");
 const WHITE: [u8; 3] = Module::Dialogue.default_inks()[1];
 const ORIGINAL: [u8; 3] = [208, 212, 215];
-const AMBER: [u8; 3] = Module::PoliceRadio.default_inks()[0];
+/// 警频说话人标签的默认色（与设置页「标题/标签」的默认值一致）。
+const POLICE_LABEL_RGB: [u8; 3] = Module::PoliceRadio.default_inks()[0];
+/// 旧行（被新播报顶下去的那些）的固定亮度：明显比最新一条暗，但还要看得清。
+const OLD_ROW_ALPHA: u8 = 185;
+/// 旧行的标签与正文统一走灰色，不再按角色各自染色。
+const OLD_ROW_LABEL_RGB: [u8; 3] = [176, 180, 186];
+const OLD_ROW_BODY_RGB: [u8; 3] = [206, 208, 212];
 const POLICE_SCROLL_DURATION: Duration = Duration::from_millis(260);
 /// 警频切句：旧句退场，然后新句进入（跨身份 / 同身份两档）。
 /// 时长略放长并配缓动，避免 60ms 线性淡出看起来像突然闪一下。
 const RADIO_EXIT: Duration = Duration::from_millis(80);
 const RADIO_ENTER_CROSS: Duration = Duration::from_millis(160);
+/// 切句时旧画面淡到的最低亮度：两段动画重叠，切换不黑屏。
+const RADIO_FADE_FLOOR: u8 = 89;
+/// 旧行退位时往下挪动的距离（像素）。
+const RADIO_DEMOTED_DROP: i32 = 6;
 const RADIO_ENTER_SAME: Duration = Duration::from_millis(140);
 /// 跨身份进入：标签从下方 6px 浮上来；正文从左侧 7px 滑入。
 const RADIO_LABEL_RISE: i32 = 6;
@@ -283,6 +293,8 @@ struct RadioFrame {
     label_dy: i32,
     /// 正文向右偏移（像素），切句时从左侧滑入。
     body_dx: i32,
+    /// 正文向下偏移（像素），旧行退位时整体往下挪一点。
+    body_dy: i32,
 }
 
 impl RadioFrame {
@@ -292,6 +304,7 @@ impl RadioFrame {
             body_opacity: 255,
             label_dy: 0,
             body_dx: 0,
+            body_dy: 0,
         }
     }
 }
@@ -1166,12 +1179,16 @@ impl CaptionWindow {
                 if elapsed < exit {
                     if let Some(rows) = &switch.leaving {
                         let fraction = elapsed.as_secs_f64() / exit.as_secs_f64();
-                        let fade = ui_motion::alpha(ui_motion::fade_out(fraction as f32));
+                        // 旧画面只淡到 RADIO_FADE_FLOOR（不是全黑），新画面再从
+                        // 同一个亮度淡入：两段重叠，切换时不会黑一下。
+                        let fade = ((255.0 - f64::from(RADIO_FADE_FLOOR) * fraction) as i32)
+                            .clamp(0, 255) as u8;
                         frame = RadioFrame {
                             label_opacity: if same { 255 } else { fade },
                             body_opacity: fade,
                             label_dy: 0,
                             body_dx: 0,
+                            body_dy: 0,
                         };
                         // 退场这一小段整屏仍是旧内容，容器大小不会先跳。
                         shown_entries = rows.clone();
@@ -1182,7 +1199,9 @@ impl CaptionWindow {
                     let fraction =
                         ((elapsed - exit).as_secs_f64() / enter.as_secs_f64()).clamp(0.0, 1.0);
                     let eased = f64::from(ui_motion::ease_out_quint(fraction as f32));
-                    let opacity = ui_motion::alpha(eased as f32);
+                    let from = f64::from(RADIO_FADE_FLOOR);
+                    let opacity =
+                        (from + (255.0 - from) * eased).round().clamp(0.0, 255.0) as u8;
                     frame = if same {
                         RadioFrame {
                             label_opacity: 255,
@@ -1190,6 +1209,7 @@ impl CaptionWindow {
                             label_dy: 0,
                             body_dx: -((1.0 - eased) * f64::from(RADIO_BODY_SLIDE_SAME)).round()
                                 as i32,
+                            body_dy: 0,
                         }
                     } else {
                         RadioFrame {
@@ -1198,14 +1218,22 @@ impl CaptionWindow {
                             label_dy: ((1.0 - eased) * f64::from(RADIO_LABEL_RISE)).round() as i32,
                             body_dx: -((1.0 - eased) * f64::from(RADIO_BODY_SLIDE_CROSS)).round()
                                 as i32,
+                            body_dy: ((1.0 - eased) * f64::from(RADIO_LABEL_RISE)).round() as i32,
                         }
                     };
-                    // 被顶下去的那条（下一行）同步淡入。
+                    // 被顶下去的那条：从满亮（或退场时的亮度）淡到旧行的灰度，
+                    // 同时往下挪一点让位——不是突然跳成另一副样子。
+                    let demoted_from = if same { 255.0 } else { from };
+                    let dimmed = (demoted_from
+                        + (f64::from(OLD_ROW_ALPHA) - demoted_from) * eased)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                     demoted_frame = Some(RadioFrame {
-                        label_opacity: frame.label_opacity,
-                        body_opacity: frame.body_opacity,
-                        label_dy: 0,
+                        label_opacity: dimmed,
+                        body_opacity: dimmed,
+                        label_dy: (eased * f64::from(RADIO_DEMOTED_DROP)).round() as i32,
                         body_dx: 0,
+                        body_dy: (eased * f64::from(RADIO_DEMOTED_DROP)).round() as i32,
                     });
                 }
             }
@@ -3904,7 +3932,8 @@ fn draw_caption(
         (top, (top + content_height).min(height))
     };
     if kind == Module::PoliceRadio {
-        let row = BroadcastRow::measure(surface, caption, display, style);
+        // 与游戏一致：警频预览按「最新一条」的块式排版（竖线 + 标签独占一行）。
+        let row = BroadcastRow::measure_block(surface, caption, display, style);
         let (top, bottom) = position(row.height());
         row.draw(surface, top, bottom, style, true);
     } else {
@@ -4532,7 +4561,7 @@ fn draw_broadcast_rows(
 }
 
 fn same_radio_identity(left: &Caption, right: &Caption) -> bool {
-    police_label(&left.cue.speaker).0 == police_label(&right.cue.speaker).0
+    police_label(&left.cue.speaker) == police_label(&right.cue.speaker)
 }
 
 fn draw_broadcasts<'a>(
@@ -4570,7 +4599,7 @@ fn draw_broadcasts<'a>(
     let mut first_line = true;
     let rows: Vec<_> = broadcasts
         .into_iter()
-        .filter_map(|(caption, page, age)| {
+        .filter_map(|(caption, page, _age)| {
             let is_newest = std::mem::replace(&mut first_line, false);
             let block = if is_newest {
                 let row = BroadcastRow::measure_block(surface, caption, display, style);
@@ -4587,8 +4616,8 @@ fn draw_broadcasts<'a>(
             }
             paginated |= parts.len() > 1;
             let index = page % parts.len();
-            // 整行按「到现在的秒数」压暗，颜色不动——和警情卡同一套曲线。
-            Some((parts.swap_remove(index), row_fade(Some(age))))
+            // 最新一条满亮；旧行统一走灰色（亮度见 OLD_ROW_ALPHA）。
+            Some((parts.swap_remove(index), is_newest))
         })
         .collect();
     let count = complete_rows(rows.iter().map(|(row, _)| row.height()), available, gap);
@@ -4603,7 +4632,7 @@ fn draw_broadcasts<'a>(
     let drawn_lines: i32 = rows.iter().take(count).map(|(row, _)| row.lines).sum();
     // 最新一行贴底；旧行在它上方，随被移走行留下的空隙收拢。
     let mut bottom = bottom_edge;
-    for (index, (row, opacity)) in rows.iter().take(count).enumerate() {
+    for (index, (row, is_newest)) in rows.iter().take(count).enumerate() {
         if leave.is_some_and(|(slot, _)| slot == index) {
             bottom -= leave.map(|(_, gap_left)| gap_left).unwrap_or(0);
         }
@@ -4614,17 +4643,20 @@ fn draw_broadcasts<'a>(
         let top = bottom - full;
         let clip_top = top.max(top_edge);
         let clip_bottom = bottom.min(height);
-        let frame = if index == 0 {
-            newest
+        // 最新一条满亮、带竖线；被顶下去的那条在退位动画里从满亮淡到旧行
+        // 的灰度，其余旧行一律灰色固定亮度。
+        let (opacity, frame) = if index == 0 {
+            (255u8, newest)
         } else if index == 1 {
-            // 被新播报顶下去的那一条：从块式变回单行内联，跟着一起淡入，
-            // 不再突然跳成另一副样子。
-            demoted.unwrap_or_else(RadioFrame::full)
+            match demoted {
+                Some(frame) => (255u8, frame),
+                None => (OLD_ROW_ALPHA, RadioFrame::full()),
+            }
         } else {
-            RadioFrame::full()
+            (OLD_ROW_ALPHA, RadioFrame::full())
         };
         surface.with_vertical_text_clip([clip_top, clip_bottom], |surface| {
-            row.paint(surface, top, bottom, style, *opacity, frame);
+            row.paint(surface, top, bottom, style, opacity, frame, *is_newest);
         });
         bottom = top - gap;
     }
@@ -4635,11 +4667,8 @@ struct BroadcastRow {
     primary: Vec<u16>,
     original: Vec<u16>,
     label: Vec<u16>,
-    accent: [u8; 3],
     sizes: [i32; 3],
     edge: i32,
-    /// 块式排版（最新一条）：左侧带竖线，标签和正文都缩进到竖线右侧。
-    stacked: bool,
     first: Option<InlineLine>,
     label_height: i32,
     main_height: i32,
@@ -4677,7 +4706,7 @@ impl BroadcastRow {
         block: bool,
     ) -> Self {
         let (primary, original) = caption_text(caption, display);
-        let (speaker, accent) = police_label_in(&caption.cue.speaker, style.label_locale);
+        let speaker = police_label_in(&caption.cue.speaker, style.label_locale);
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
         } else if block {
@@ -4694,20 +4723,12 @@ impl BroadcastRow {
             encode(&format!("{speaker}{separator}"))
         };
         let sizes = [style.font_size, style.prefix_size, style.secondary_size];
-        Self::parts(
-            surface,
-            [primary, original, label],
-            accent,
-            sizes,
-            !block,
-            block,
-        )
+        Self::parts(surface, [primary, original, label], sizes, !block, block)
     }
 
     fn parts(
         surface: &mut Surface,
         [primary, original, label]: [Vec<u16>; 3],
-        accent: [u8; 3],
         [font, prefix, secondary]: [i32; 3],
         allow_inline: bool,
         stacked: bool,
@@ -4787,10 +4808,8 @@ impl BroadcastRow {
             primary,
             original,
             label,
-            accent,
             sizes: [font, prefix, secondary],
             edge,
-            stacked,
             first,
             label_height,
             main_height,
@@ -4826,7 +4845,6 @@ impl BroadcastRow {
             current = Self::parts(
                 surface,
                 [current.primary, current.original, current.label],
-                current.accent,
                 [
                     font,
                     scale(style.prefix_size, font),
@@ -4847,7 +4865,6 @@ impl BroadcastRow {
         let heading = Self::parts(
             surface,
             [Vec::new(), Vec::new(), label.clone()],
-            current.accent,
             sizes,
             false,
             false,
@@ -4874,7 +4891,6 @@ impl BroadcastRow {
                         Self::parts(
                             surface,
                             [part.text, Vec::new(), label.clone()],
-                            current.accent,
                             sizes,
                             false,
                             false,
@@ -4888,7 +4904,6 @@ impl BroadcastRow {
                 Self::parts(
                     surface,
                     [Vec::new(), part.text, label.clone()],
-                    current.accent,
                     sizes,
                     false,
                     false,
@@ -4908,8 +4923,9 @@ impl BroadcastRow {
             top,
             bottom,
             style,
-            if latest { 255 } else { 205 },
+            if latest { 255 } else { OLD_ROW_ALPHA },
             RadioFrame::full(),
+            latest,
         );
     }
 
@@ -4921,6 +4937,7 @@ impl BroadcastRow {
         style: HudPanel,
         opacity: u8,
         frame: RadioFrame,
+        latest: bool,
     ) {
         let [font, prefix_size, original_size] = self.sizes;
         let edge = self.edge;
@@ -4929,17 +4946,30 @@ impl BroadcastRow {
         let scale = |value: u8, factor: u8| ((u32::from(value) * u32::from(factor)) / 255) as u8;
         let label_opacity = scale(opacity, frame.label_opacity);
         let body_opacity = scale(opacity, frame.body_opacity);
-        // 说话人标签用设置里的「标题/标签」颜色，正文用正文颜色；
-        // 左侧再画一条同色细竖线，整行文字让开一点。
-        let prefix = style.paint.prefix.bgra(self.accent, label_opacity);
-        // 最新一条走块式：左侧竖线约 1.5 行高，标签和正文都缩进到竖线右侧；
-        // 旧行保持单行内联、不带竖线。是否块式由排版决定，不再跟文字年龄挂钩。
-        let latest = self.stacked;
+        // 说话人标签用设置里的「标题/标签」颜色（没设置就用警频默认色），
+        // 正文用设置里的正文颜色；旧行整体走灰色，不再按角色各自染色。
+        let prefix = if latest {
+            style.paint.prefix.bgra(POLICE_LABEL_RGB, label_opacity)
+        } else {
+            gray_ink(OLD_ROW_LABEL_RGB, label_opacity)
+        };
+        let body = style.paint.body;
+        let ink = if latest {
+            body.bgra(WHITE, body_opacity)
+        } else {
+            gray_ink(OLD_ROW_BODY_RGB, body_opacity)
+        };
+        let original_ink = if latest {
+            body.bgra(ORIGINAL, body_opacity.min(215))
+        } else {
+            gray_ink(OLD_ROW_BODY_RGB, body_opacity)
+        };
+        // 最新一条走块式：左侧竖线只比标签文字高一点点，标签和正文都缩进到
+        // 竖线右侧，留一道小缝；旧行保持单行内联、不带竖线。
         let bar = 3.max(style.font_size / 12);
         let label_left = if latest { edge + bar + 4 } else { edge };
-        let bar_bottom = (top + style.font_size * 22 / 10).min(bottom);
-        let body = style.paint.body;
-        let ink = body.bgra(WHITE, body_opacity);
+        let bar_height = (style.prefix_size * 3 / 2).max(8);
+        let bar_bottom = (top + bar_height).min(bottom);
         let body_top = (top + self.label_height).min(bottom);
         let split = (body_top + self.main_height).min(bottom);
         // 切句动效只挪绘制矩形：标签上下浮、正文左右滑，排版宽度保持不变。
@@ -4968,7 +4998,7 @@ impl BroadcastRow {
             surface.with_text_clip_rect([line[0], line[1], right, line[3]], |surface| {
                 surface.text(
                     &self.primary[..first.first_end],
-                    shift(line, frame.body_dx, 0),
+                    shift(line, frame.body_dx, frame.body_dy),
                     font,
                     false,
                     LEFT | SINGLE | MIDDLE,
@@ -4978,7 +5008,7 @@ impl BroadcastRow {
             surface.with_text_clip_rect([rest[0], rest[1], right, rest[3]], |surface| {
                 surface.text(
                     &self.primary[first.rest_start..],
-                    shift(rest, frame.body_dx, 0),
+                    shift(rest, frame.body_dx, frame.body_dy),
                     font,
                     false,
                     LEFT | WRAP,
@@ -4999,7 +5029,7 @@ impl BroadcastRow {
             surface.with_text_clip_rect([label_left, body_top, right, split], |surface| {
                 surface.text(
                     &self.primary,
-                    shift([label_left, body_top, right, split], frame.body_dx, 0),
+                    shift([label_left, body_top, right, split], frame.body_dx, frame.body_dy),
                     font,
                     false,
                     LEFT | WRAP,
@@ -5011,99 +5041,80 @@ impl BroadcastRow {
             surface.with_text_clip_rect([label_left, split, right, bottom], |surface| {
                 surface.text(
                     &self.original,
-                    shift([label_left, split, right, bottom], frame.body_dx, 0),
+                    shift([label_left, split, right, bottom], frame.body_dx, frame.body_dy),
                     original_size,
                     false,
                     LEFT | WRAP,
-                    body.bgra(ORIGINAL, body_opacity.min(215)),
+                    original_ink,
                 );
             });
         });
     }
 }
 
-fn police_label(speaker: &str) -> (&str, [u8; 3]) {
+fn police_label(speaker: &str) -> &str {
     use crate::police_status::{speaker_kind, SpeakerKind};
-    // 颜色沿用原来的三档。军方和空中单位是后加的两种说话人，各自用一个不和旧角色撞车的颜色。
     match speaker_kind(speaker) {
-        SpeakerKind::Dispatch => ("调度中心", AMBER),
-        SpeakerKind::AirSupport => ("空中支援", [222, 209, 140]),
-        SpeakerKind::AirUnit => ("空中单位", [196, 206, 150]),
-        SpeakerKind::Ground => ("地面警员", [241, 188, 142]),
-        SpeakerKind::Military => ("军方", [155, 196, 175]),
-        SpeakerKind::Channel => ("警用频道", AMBER),
-        SpeakerKind::Other => (speaker.trim(), AMBER),
+        SpeakerKind::Dispatch => "调度中心",
+        SpeakerKind::AirSupport => "空中支援",
+        SpeakerKind::AirUnit => "空中单位",
+        SpeakerKind::Ground => "地面警员",
+        SpeakerKind::Military => "军方",
+        SpeakerKind::Channel => "警用频道",
+        SpeakerKind::Other => speaker.trim(),
     }
 }
 
 /// 警频标签按字幕语言显示（未知语言退回简体）。
-fn police_label_in(speaker: &str, locale: caption_layout::LabelLocale) -> (String, [u8; 3]) {
+fn police_label_in(speaker: &str, locale: caption_layout::LabelLocale) -> String {
     use crate::police_status::{speaker_kind, SpeakerKind};
     use caption_layout::LabelLocale::{En, Ko, Ru, ZhHans, ZhHant};
-    let (label, color) = match speaker_kind(speaker) {
-        SpeakerKind::Dispatch => (
-            match locale {
-                ZhHans => "调度中心",
-                ZhHant => "調度中心",
-                Ko => "관제 센터",
-                Ru => "Диспетчер",
-                En => "Dispatch",
-            },
-            AMBER,
-        ),
-        SpeakerKind::AirSupport => (
-            match locale {
-                ZhHans => "空中支援",
-                ZhHant => "空中支援",
-                Ko => "항공 지원",
-                Ru => "Авиаподдержка",
-                En => "Air support",
-            },
-            [222, 209, 140],
-        ),
-        SpeakerKind::AirUnit => (
-            match locale {
-                ZhHans => "空中单位",
-                ZhHant => "空中單位",
-                Ko => "항공기",
-                Ru => "Воздушное судно",
-                En => "Air unit",
-            },
-            [196, 206, 150],
-        ),
-        SpeakerKind::Ground => (
-            match locale {
-                ZhHans => "地面警员",
-                ZhHant => "地面警員",
-                Ko => "지상 경관",
-                Ru => "Наземный офицер",
-                En => "Ground officer",
-            },
-            [241, 188, 142],
-        ),
-        SpeakerKind::Military => (
-            match locale {
-                ZhHans => "军方",
-                ZhHant => "軍方",
-                Ko => "군",
-                Ru => "Военные",
-                En => "Military",
-            },
-            [155, 196, 175],
-        ),
-        SpeakerKind::Channel => (
-            match locale {
-                ZhHans => "警用频道",
-                ZhHant => "警用頻道",
-                Ko => "경찰 채널",
-                Ru => "Полицейский канал",
-                En => "Police channel",
-            },
-            AMBER,
-        ),
-        SpeakerKind::Other => (speaker.trim(), AMBER),
-    };
-    (label.to_owned(), color)
+    match speaker_kind(speaker) {
+        SpeakerKind::Dispatch => match locale {
+            ZhHans => "调度中心",
+            ZhHant => "調度中心",
+            Ko => "관제 센터",
+            Ru => "Диспетчер",
+            En => "Dispatch",
+        },
+        SpeakerKind::AirSupport => match locale {
+            ZhHans => "空中支援",
+            ZhHant => "空中支援",
+            Ko => "공중 지원",
+            Ru => "Авиаподдержка",
+            En => "Air support",
+        },
+        SpeakerKind::AirUnit => match locale {
+            ZhHans => "空中单位",
+            ZhHant => "空中單位",
+            Ko => "공중 부대",
+            Ru => "Авиаподразделение",
+            En => "Air unit",
+        },
+        SpeakerKind::Ground => match locale {
+            ZhHans => "地面警员",
+            ZhHant => "地面警員",
+            Ko => "지상 경찰",
+            Ru => "Наземный офицер",
+            En => "Ground officer",
+        },
+        SpeakerKind::Military => match locale {
+            ZhHans => "军方",
+            ZhHant => "軍方",
+            Ko => "군",
+            Ru => "Военные",
+            En => "Military",
+        },
+        SpeakerKind::Channel => match locale {
+            ZhHans => "警用频道",
+            ZhHant => "警用頻道",
+            Ko => "경찰 채널",
+            Ru => "Полицейский канал",
+            En => "Police channel",
+        },
+        SpeakerKind::Other => speaker.trim(),
+    }
+    .to_owned()
 }
 
 /// 方案 §07.3 的时间桶（刚刚 / N 秒前 / N分M秒前 / N 分钟前 / N 小时前）。
@@ -6355,12 +6366,6 @@ mod police_card_text_tests {
 
     #[test]
     fn an_older_broadcast_row_is_dimmed_but_keeps_its_colours() {
-        assert_eq!(row_fade(Some(0)), 255);
-        assert_eq!(row_fade(Some(3)), 255);
-        assert!(row_fade(Some(20)) < 255);
-        assert!(row_fade(Some(20)) > 200);
-        assert_eq!(row_fade(Some(120)), 200);
-        assert_eq!(row_fade(Some(900)), 200);
         // 压暗只动 alpha，三个颜色通道保持原样。
         assert_eq!(scale_alpha([10, 200, 30, 255], 70), [10, 200, 30, 70]);
         assert_eq!(scale_alpha([10, 200, 30, 128], 0), [10, 200, 30, 0]);
@@ -7982,19 +7987,12 @@ fn card_height(surface: &mut Surface, style: HudPanel, card: &DisplayCard) -> i3
 ///
 /// 纯文字卡不再靠「越旧越淡」暗示紧急度：历史情报只轻微变淡，仍保证可读
 /// （需求要求历史情报保持 75%~85% 亮度），避免旧线索在余光里彻底消失。
-fn row_fade(age: Option<u32>) -> u8 {
-    const FADE_START: u32 = 3;
-    const FADE_END: u32 = 120;
-    const FLOOR: u32 = 200;
-    match age {
-        Some(age) if age > FADE_START => {
-            let span = FADE_END - FADE_START;
-            let t = (age - FADE_START).min(span);
-            let value = 255 - (255 - FLOOR) * t / span;
-            value as u8
-        }
-        _ => 255,
-    }
+// 警频旧行不再按年龄压暗：旧行统一走固定的灰色与亮度（OLD_ROW_ALPHA），
+// 最新一条满亮。年龄只用来决定行留在屏上的时间，不参与配色。
+
+/// 固定灰色（不看设置里的颜色），旧行统一用它。
+fn gray_ink(rgb: [u8; 3], alpha: u8) -> [u8; 4] {
+    [rgb[2], rgb[1], rgb[0], alpha]
 }
 
 /// 按亮度系数缩放 BGRA 的 alpha 通道，颜色保持不变。
@@ -9232,9 +9230,8 @@ fn draw_sample(
                 return Some(lines);
             }
             if settings.subtitle_styles.police_feed == PoliceFeedMode::Recent {
-                // 与游戏一致：按「多条最多保留」截取最近的若干条，最新一条贴底。
-                // 最新一条年龄 0 满亮；更早的给足年龄，让游戏里的 `row_fade`
-                // 把它们压到自己的下限，当前条因此更突出。
+                // 与游戏一致：按「多条最多保留」截取最近的若干条，最新一条贴底
+                // （块式：竖线 + 标签独占一行），更早的走灰色内联旧行。
                 // 条数再按游戏上限 `MAX_POLICE_RECENT_LINES` 兜一层底。
                 let count = usize::from(settings.subtitle_styles.recent_police_lines())
                     .min(usize::from(
