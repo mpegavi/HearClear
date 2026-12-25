@@ -65,7 +65,9 @@ const ORIGINAL: [u8; 3] = [208, 212, 215];
 /// 警频说话人标签的默认色（与设置页「标题/标签」的默认值一致）。
 const POLICE_LABEL_RGB: [u8; 3] = Module::PoliceRadio.default_inks()[0];
 /// 旧行（被新播报顶下去的那些）的固定亮度：明显比最新一条暗，但还要看得清。
-const OLD_ROW_ALPHA: u8 = 185;
+const OLD_ROW_ALPHA: u8 = 200;
+/// 竖线与说话人标签之间的空隙（像素）。
+const BAR_GAP: i32 = 7;
 /// 旧行的标签与正文统一走灰色，不再按角色各自染色。
 const OLD_ROW_LABEL_RGB: [u8; 3] = [176, 180, 186];
 const OLD_ROW_BODY_RGB: [u8; 3] = [206, 208, 212];
@@ -76,10 +78,6 @@ const RADIO_EXIT: Duration = Duration::from_millis(80);
 const RADIO_ENTER_CROSS: Duration = Duration::from_millis(160);
 /// 切句时旧画面淡到的最低亮度：两段动画重叠，切换不黑屏。
 const RADIO_FADE_FLOOR: u8 = 89;
-/// 旧行退位时从新条文字列（竖线右侧）斜左上滑回旧行位置（与竖线左缘对齐）的
-/// 起点偏移：水平等于竖线 + 小缝的缩进，垂直略往下一点。
-const RADIO_DEMOTED_RIGHT: i32 = 8;
-const RADIO_DEMOTED_DROP: i32 = 8;
 const RADIO_ENTER_SAME: Duration = Duration::from_millis(140);
 /// 跨身份进入：标签从下方 6px 浮上来；正文从左侧 7px 滑入。
 const RADIO_LABEL_RISE: i32 = 6;
@@ -282,6 +280,9 @@ struct RadioSwitch {
     /// 退场阶段整屏锁住的旧行（第 0 行是旧句，排版与容器高度都按它量）；
     /// `None` 表示面板上还没有旧内容（第一句）。
     leaving: Option<Vec<FeedEntry>>,
+    /// 切句前各行的实际高度：入场动画要按它算出每行原来在哪，
+    /// 少了这份就只剩第一帧有偏移，看起来像硬跳。
+    leaving_heights: Vec<i32>,
     /// 退场结束后接替的新句。快速连播时只把这一句换成最新的，不提交中间句。
     incoming: FeedEntry,
 }
@@ -1119,6 +1120,7 @@ impl CaptionWindow {
                             self.radio_switch = Some(RadioSwitch {
                                 started: now,
                                 leaving,
+                                leaving_heights: self.broadcast_heights.clone(),
                                 incoming: newest.clone(),
                             });
                         }
@@ -1161,6 +1163,9 @@ impl CaptionWindow {
         let mut frame = RadioFrame::full();
         let mut demoted_frame: Option<RadioFrame> = None;
         let mut enter_eased: Option<f64> = None;
+        // 入场动画要按「切句前各行的高度」算每行原来在哪；这份高度在切换时
+        // 记下来，整段动画都用它（用上一帧的高度只会让第一帧有偏移）。
+        let mut enter_heights: Vec<i32> = Vec::new();
         if animate {
             if let Some(switch) = self.radio_switch.clone() {
                 let elapsed = now.saturating_duration_since(switch.started);
@@ -1209,6 +1214,7 @@ impl CaptionWindow {
                         ((elapsed - exit).as_secs_f64() / enter.as_secs_f64()).clamp(0.0, 1.0);
                     let eased = f64::from(ui_motion::ease_out_quint(fraction as f32));
                     enter_eased = Some(eased);
+                    enter_heights = switch.leaving_heights.clone();
                     let from = f64::from(RADIO_FADE_FLOOR);
                     let opacity =
                         (from + (255.0 - from) * eased).round().clamp(0.0, 255.0) as u8;
@@ -1246,16 +1252,13 @@ impl CaptionWindow {
                     let body_dim = (body_start + (target - body_start) * eased)
                         .round()
                         .clamp(0.0, 255.0) as u8;
-                    let remain = 1.0 - eased;
-                    let dx = (remain * f64::from(RADIO_DEMOTED_RIGHT)).round() as i32;
-                    let dy = (remain * f64::from(RADIO_DEMOTED_DROP)).round() as i32;
                     demoted_frame = Some(RadioFrame {
                         label_opacity: label_dim,
                         body_opacity: body_dim,
-                        label_dx: dx,
-                        label_dy: dy,
-                        body_dx: dx,
-                        body_dy: dy,
+                        label_dx: 0,
+                        label_dy: 0,
+                        body_dx: 0,
+                        body_dy: 0,
                     });
                 }
             }
@@ -1269,9 +1272,13 @@ impl CaptionWindow {
         let mut drawn_heights = Vec::new();
         let mut drawn_parts = Vec::new();
         let rows = &shown_entries;
-        // 上一帧实际画出来的各行高度：切句入场时用来算「各行原来在哪」，
-        // 让旧行从原位滑到新位置而不是瞬移。
-        let previous_heights = self.broadcast_heights.clone();
+        // 切句入场时用「切句前各行的高度」算「各行原来在哪」，让旧行从原位
+        // 滑到新位置而不是瞬移；没有切换时用上一帧的高度即可。
+        let previous_heights = if enter_heights.is_empty() {
+            self.broadcast_heights.clone()
+        } else {
+            enter_heights.clone()
+        };
         self.render_content(
             panel.filter(|_| !broadcasts.is_empty()),
             font_family,
@@ -4714,6 +4721,13 @@ fn draw_broadcasts<'a>(
         };
         // 最新一条满亮、带竖线；被顶下去的那条在退位动画里从满亮淡到旧行
         // 的灰度，其余旧行一律灰色固定亮度。
+        // 被顶下去的那条：块式（缩进在竖线右侧）变回旧行（贴左），所以
+        // 横向也要从缩进处滑回竖线左缘，和纵向一起构成斜左上的一次换位。
+        let slide_dx = if index == 1 {
+            ((3.max(style.font_size / 12) + BAR_GAP) as f64 * enter_remain).round() as i32
+        } else {
+            0
+        };
         let (opacity, frame) = if index == 0 {
             (255u8, newest)
         } else if index == 1 {
@@ -4721,7 +4735,9 @@ fn draw_broadcasts<'a>(
                 Some(frame) => (
                     255u8,
                     RadioFrame {
+                        label_dx: frame.label_dx + slide_dx,
                         label_dy: frame.label_dy + slide_dy,
+                        body_dx: frame.body_dx + slide_dx,
                         body_dy: frame.body_dy + slide_dy,
                         ..frame
                     },
@@ -4732,7 +4748,9 @@ fn draw_broadcasts<'a>(
             (
                 OLD_ROW_ALPHA,
                 RadioFrame {
+                    label_dx: slide_dx,
                     label_dy: slide_dy,
+                    body_dx: slide_dx,
                     body_dy: slide_dy,
                     ..RadioFrame::full()
                 },
@@ -4824,7 +4842,7 @@ impl BroadcastRow {
         // 块式排版要在左侧让出竖线和间距；测量也按缩进后的宽度折行，
         // 否则画的时候比量的时候窄，最后一行会被裁掉。
         let indent = if stacked {
-            3.max(font / 12) + 4
+            3.max(font / 12) + BAR_GAP
         } else {
             0
         };
@@ -5060,7 +5078,7 @@ impl BroadcastRow {
         // 第一行）的中间；标签和正文都缩进到竖线右侧，留一道小缝。旧行保持
         // 单行内联、不带竖线。
         let bar = 3.max(style.font_size / 12);
-        let label_left = if latest { edge + bar + 4 } else { edge };
+        let label_left = if latest { edge + bar + BAR_GAP } else { edge };
         let body_top = (top + self.label_height).min(bottom);
         let split = (body_top + self.main_height).min(bottom);
         // 正文一行的行高（思源黑体约 1.448em），用来把竖线底部定在第一行正中。
