@@ -885,6 +885,9 @@ fn match_audio(
     let mut dropped_reported = 0u64;
     let mut stable = StableCaption::default();
     let mut npc_speakers = crate::npc_speakers::NpcSpeakerNumbers::default();
+    // 最近几拍探针的（是否新鲜, 语音条数, 带身份条数），写进日志便于排查编号缺失。
+    let mut npc_probe_log: Vec<(bool, usize, usize)> = Vec::new();
+    let mut npc_log_at = Instant::now() + Duration::from_secs(2);
     let mut timing = SubtitleTiming::default();
     // 打开流时已经按当前配置设过一遍，所以这里先记下生效值；只有热更新真的
     // 改了模式或首句开关时才重新写头，不每拍打印。
@@ -1203,6 +1206,19 @@ fn match_audio(
             if channel == Channel::Npc {
                 let snapshot = game_audio::snapshot();
                 let nearby_on = controls.npc_nearby_lines.load(Ordering::Relaxed) > 0;
+                // 诊断：探针有没有给出带身份的语音（编号靠它）。
+                npc_probe_log.push((
+                    snapshot.fresh(),
+                    snapshot.speeches.len(),
+                    snapshot
+                        .speeches
+                        .iter()
+                        .filter(|speech| speech.speaker != 0)
+                        .count(),
+                ));
+                if npc_probe_log.len() > 8 {
+                    npc_probe_log.remove(0);
+                }
                 let max_lines = usize::from(
                     controls
                         .npc_max_lines
@@ -1304,6 +1320,22 @@ fn match_audio(
                     .map(|line| npc_speakers.line_number(&line.audio_id))
                     .collect();
                 numbers.current = current_number;
+            }
+            if channel == Channel::Npc && now >= npc_log_at {
+                npc_log_at = now + Duration::from_secs(2);
+                let (fresh, speeches, identified) = npc_probe_log.last().copied().unwrap_or((false, 0, 0));
+                record(
+                    log,
+                    &format!(
+                        "npc probe: snapshot_fresh={} speeches={} with_speaker={} current_number={:?} groups={} history={}",
+                        fresh,
+                        speeches,
+                        identified,
+                        numbers.current,
+                        secondary.len(),
+                        companions.len()
+                    ),
+                );
             }
             hud.captions[slot] = current;
             hud.companions[slot] = companions;
