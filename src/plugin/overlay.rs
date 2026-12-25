@@ -4667,6 +4667,8 @@ struct BroadcastRow {
     primary: Vec<u16>,
     original: Vec<u16>,
     label: Vec<u16>,
+    /// 说话人角色色（只在「按角色着色」打开时用于最新一条的标签/竖线）。
+    role: [u8; 3],
     sizes: [i32; 3],
     edge: i32,
     first: Option<InlineLine>,
@@ -4706,7 +4708,7 @@ impl BroadcastRow {
         block: bool,
     ) -> Self {
         let (primary, original) = caption_text(caption, display);
-        let speaker = police_label_in(&caption.cue.speaker, style.label_locale);
+        let (speaker, role) = police_label_in(&caption.cue.speaker, style.label_locale);
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
         } else if block {
@@ -4723,7 +4725,9 @@ impl BroadcastRow {
             encode(&format!("{speaker}{separator}"))
         };
         let sizes = [style.font_size, style.prefix_size, style.secondary_size];
-        Self::parts(surface, [primary, original, label], sizes, !block, block)
+        let mut row = Self::parts(surface, [primary, original, label], sizes, !block, block);
+        row.role = role;
+        row
     }
 
     fn parts(
@@ -4808,6 +4812,7 @@ impl BroadcastRow {
             primary,
             original,
             label,
+            role: POLICE_LABEL_RGB,
             sizes: [font, prefix, secondary],
             edge,
             first,
@@ -4949,7 +4954,11 @@ impl BroadcastRow {
         // 说话人标签用设置里的「标题/标签」颜色（没设置就用警频默认色），
         // 正文用设置里的正文颜色；旧行整体走灰色，不再按角色各自染色。
         let prefix = if latest {
-            style.paint.prefix.bgra(POLICE_LABEL_RGB, label_opacity)
+            if style.police_role_colors {
+                style.paint.prefix.bgra_fixed(self.role, label_opacity)
+            } else {
+                style.paint.prefix.bgra(POLICE_LABEL_RGB, label_opacity)
+            }
         } else {
             gray_ink(OLD_ROW_LABEL_RGB, label_opacity)
         };
@@ -5066,55 +5075,75 @@ fn police_label(speaker: &str) -> &str {
 }
 
 /// 警频标签按字幕语言显示（未知语言退回简体）。
-fn police_label_in(speaker: &str, locale: caption_layout::LabelLocale) -> String {
+fn police_label_in(speaker: &str, locale: caption_layout::LabelLocale) -> (String, [u8; 3]) {
     use crate::police_status::{speaker_kind, SpeakerKind};
     use caption_layout::LabelLocale::{En, Ko, Ru, ZhHans, ZhHant};
-    match speaker_kind(speaker) {
-        SpeakerKind::Dispatch => match locale {
-            ZhHans => "调度中心",
-            ZhHant => "調度中心",
-            Ko => "관제 센터",
-            Ru => "Диспетчер",
-            En => "Dispatch",
-        },
-        SpeakerKind::AirSupport => match locale {
-            ZhHans => "空中支援",
-            ZhHant => "空中支援",
-            Ko => "공중 지원",
-            Ru => "Авиаподдержка",
-            En => "Air support",
-        },
-        SpeakerKind::AirUnit => match locale {
-            ZhHans => "空中单位",
-            ZhHant => "空中單位",
-            Ko => "공중 부대",
-            Ru => "Авиаподразделение",
-            En => "Air unit",
-        },
-        SpeakerKind::Ground => match locale {
-            ZhHans => "地面警员",
-            ZhHant => "地面警員",
-            Ko => "지상 경찰",
-            Ru => "Наземный офицер",
-            En => "Ground officer",
-        },
-        SpeakerKind::Military => match locale {
-            ZhHans => "军方",
-            ZhHant => "軍方",
-            Ko => "군",
-            Ru => "Военные",
-            En => "Military",
-        },
-        SpeakerKind::Channel => match locale {
-            ZhHans => "警用频道",
-            ZhHant => "警用頻道",
-            Ko => "경찰 채널",
-            Ru => "Полицейский канал",
-            En => "Police channel",
-        },
-        SpeakerKind::Other => speaker.trim(),
-    }
-    .to_owned()
+    // 角色色：只给「按角色着色」可选项用（调度中心/警用频道用默认标签色，
+    // 其余角色各一色）。默认关闭时全部走设置里的「标题/标签」颜色。
+    let (label, color) = match speaker_kind(speaker) {
+        SpeakerKind::Dispatch => (
+            match locale {
+                ZhHans => "调度中心",
+                ZhHant => "調度中心",
+                Ko => "관제 센터",
+                Ru => "Диспетчер",
+                En => "Dispatch",
+            },
+            POLICE_LABEL_RGB,
+        ),
+        SpeakerKind::AirSupport => (
+            match locale {
+                ZhHans => "空中支援",
+                ZhHant => "空中支援",
+                Ko => "공중 지원",
+                Ru => "Авиаподдержка",
+                En => "Air support",
+            },
+            [222, 209, 140],
+        ),
+        SpeakerKind::AirUnit => (
+            match locale {
+                ZhHans => "空中单位",
+                ZhHant => "空中單位",
+                Ko => "공중 부대",
+                Ru => "Авиаподразделение",
+                En => "Air unit",
+            },
+            [196, 206, 150],
+        ),
+        SpeakerKind::Ground => (
+            match locale {
+                ZhHans => "地面警员",
+                ZhHant => "地面警員",
+                Ko => "지상 경찰",
+                Ru => "Наземный офицер",
+                En => "Ground officer",
+            },
+            [241, 188, 142],
+        ),
+        SpeakerKind::Military => (
+            match locale {
+                ZhHans => "军方",
+                ZhHant => "軍方",
+                Ko => "군",
+                Ru => "Военные",
+                En => "Military",
+            },
+            [155, 196, 175],
+        ),
+        SpeakerKind::Channel => (
+            match locale {
+                ZhHans => "警用频道",
+                ZhHant => "警用頻道",
+                Ko => "경찰 채널",
+                Ru => "Полицейский канал",
+                En => "Police channel",
+            },
+            POLICE_LABEL_RGB,
+        ),
+        SpeakerKind::Other => (speaker.trim(), POLICE_LABEL_RGB),
+    };
+    (label.to_owned(), color)
 }
 
 /// 方案 §07.3 的时间桶（刚刚 / N 秒前 / N分M秒前 / N 分钟前 / N 小时前）。

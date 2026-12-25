@@ -345,6 +345,18 @@ impl InkStyle {
             ((u16::from(self.opacity) * u16::from(opacity) + 50) / 100) as u8,
         ]
     }
+
+    /// 用指定颜色（忽略设置里选的颜色），只沿用设置的不透明度。
+    /// 用于「按角色着色」这类覆盖默认配色的可选项。
+    pub fn bgra_fixed(self, rgb: [u8; 3], opacity: u8) -> [u8; 4] {
+        let [r, g, b] = rgb;
+        [
+            b,
+            g,
+            r,
+            ((u16::from(self.opacity) * u16::from(opacity) + 50) / 100) as u8,
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -505,6 +517,10 @@ pub struct SubtitleStyles {
     /// 警情卡宽度（1080p 基准像素，260–420，默认 360）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_card_width: Option<u16>,
+    /// 静态警频的说话人标签是否按角色着色（调度中心/空中支援/军方等各一色）。
+    /// 默认关闭：统一用设置里的「标题/标签」颜色。只作用于静态警频。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub police_role_colors: Option<bool>,
     /// 可选的报警情寿命覆盖文件（`police_lifecycle.json`），相对配置目录。
     /// 读不出来或条目非法时逐条跳过并告警，不影响启动。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -534,6 +550,7 @@ impl Default for SubtitleStyles {
             police_card_style: PoliceCardStyle::default(),
             police_feed: PoliceFeedMode::default(),
             police_recent_lines: None,
+            police_role_colors: None,
             police_idle_seconds: None,
             police_card_scale: None,
             police_card_width: None,
@@ -627,6 +644,11 @@ impl SubtitleStyles {
     /// 警情卡宽度（1080p 基准像素）。
     pub fn police_card_width(&self) -> u16 {
         self.police_card_width.unwrap_or(DEFAULT_POLICE_CARD_WIDTH)
+    }
+
+    /// 静态警频的说话人标签是否按角色着色；默认 false（统一用「标题/标签」颜色）。
+    pub fn police_role_colors(&self) -> bool {
+        self.police_role_colors.unwrap_or(false)
     }
 
     /// 可选的寿命覆盖文件名（相对配置目录），没配或者写得不安全就是 `None`。
@@ -1239,6 +1261,19 @@ mod tests {
             serde_json::json!({"police_card_style": "other"})
         )
         .is_err());
+    }
+
+    /// 静态警频的「按角色着色」默认关闭（统一用设置里的标签颜色），可往返读写。
+    #[test]
+    fn police_role_colors_default_to_off_and_roundtrip() {
+        assert!(!SubtitleStyles::default().police_role_colors());
+        let json = serde_json::to_value(SubtitleStyles::default()).unwrap();
+        assert!(json.get("police_role_colors").is_none());
+        let legacy: SubtitleStyles = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!legacy.police_role_colors());
+        let on: SubtitleStyles =
+            serde_json::from_value(serde_json::json!({"police_role_colors": true})).unwrap();
+        assert!(on.police_role_colors());
     }
 
     /// 上游 Veyra 警频的并发条数由上游字幕栈决定（主/副两条同时出现也不被

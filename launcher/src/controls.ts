@@ -346,6 +346,18 @@ export const tabs: TabDef[] = [
         title: '警情卡',
         fields: [
           {
+            path: 'subtitle_styles.police_role_colors',
+            label: '说话人标签按角色着色',
+            desc: '关闭（默认）＝所有说话人标签统一用设置里的「标题/标签」颜色；打开＝调度中心、空中支援、空中单位、地面警员、军方各用各的颜色（旧行仍为灰色）。只作用于静态警频',
+            control: 'toggle',
+            disabled: (s) => policeIsUpstream(s) || !policeShowsRadio(s),
+            hint: (s) => {
+              if (policeIsUpstream(s)) return '动态状态卡下警频配色由上游样式决定，此项不可调（保留原值）'
+              if (!policeShowsRadio(s)) return '警频模式为「只显示警情卡」时没有警频文字播报，此项不可调（保留原值）'
+              return ''
+            },
+          },
+          {
             path: 'subtitle_styles.police_card_width',
             label: '警情卡宽度',
             desc: '范围 260–420 像素，留空跟随默认（360）；只作用于静态常驻文字卡',
@@ -354,7 +366,7 @@ export const tabs: TabDef[] = [
             min: 260,
             max: 420,
             unit: 'px',
-            placeholder: '320',
+            placeholder: '360',
             disabled: (s) => policeIsUpstream(s) || !policeShowsCard(s),
             hint: (s) => {
               if (policeIsUpstream(s)) return '动态状态卡下宽度随内容自适应，此项不可调（保留原值）'

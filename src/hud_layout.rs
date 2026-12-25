@@ -96,6 +96,8 @@ pub struct PanelContent {
     pub design_band_height: i32,
     /// 字幕前缀标签使用的语言（跟随字幕数据库语言）。
     pub label_locale: crate::caption_layout::LabelLocale,
+    /// 静态警频的说话人标签是否按角色着色。
+    pub police_role_colors: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,6 +124,8 @@ pub struct HudPanel {
     pub design_band_height: i32,
     /// 字幕前缀标签使用的语言（跟随字幕数据库语言）。
     pub label_locale: crate::caption_layout::LabelLocale,
+    /// 静态警频的说话人标签是否按角色着色。
+    pub police_role_colors: bool,
     /// 位置预览的画布尺寸、画布缩放比例（f32 bits）与歌词呈现模式；游戏内为 None。
     preview_box_size: [i32; 2],
     preview_scale_bits: u32,
@@ -508,6 +512,7 @@ impl HudPanel {
             design_font_size: font_size,
             design_band_height: panel_height,
             label_locale: crate::caption_layout::LabelLocale::from_language(&settings.language),
+            police_role_colors: styles.police_role_colors(),
             preview_box_size: [0, 0],
             preview_scale_bits: 0,
             preview_lyrics_mode: None,
@@ -555,6 +560,7 @@ impl HudPanel {
             design_font_size: self.design_font_size,
             design_band_height: self.design_band_height,
             label_locale: self.label_locale,
+            police_role_colors: self.police_role_colors,
         }
     }
 
