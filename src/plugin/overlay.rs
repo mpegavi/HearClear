@@ -4466,10 +4466,19 @@ fn draw_broadcasts<'a>(
     let available = (bottom_edge - top_edge).max(0);
     let mut paginated = false;
     let mut part_counts = Vec::new();
+    let mut first_line = true;
     let rows: Vec<_> = broadcasts
         .into_iter()
         .filter_map(|(caption, page, age)| {
-            let mut parts = BroadcastRow::fit(surface, caption, display, style, available);
+            let is_newest = std::mem::replace(&mut first_line, false);
+            let block = if is_newest {
+                let row = BroadcastRow::measure_block(surface, caption, display, style);
+                (row.height() <= available && row.height() > 0).then(|| vec![row])
+            } else {
+                None
+            };
+            let mut parts =
+                block.unwrap_or_else(|| BroadcastRow::fit(surface, caption, display, style, available));
             // Recorded by audio id so a later line cannot inherit the split.
             part_counts.push((caption.audio_id.clone(), parts.len().max(1)));
             if parts.is_empty() {
@@ -4539,10 +4548,33 @@ impl BroadcastRow {
         display: Display,
         style: HudPanel,
     ) -> Self {
+        Self::measure_mode(surface, caption, display, style, false)
+    }
+
+    /// 最新一条的块式排版：说话人独占一行（不带冒号），正文在下一行；
+    /// 旧行则保持单行内联 `说话人：正文`。
+    fn measure_block(
+        surface: &mut Surface,
+        caption: &Caption,
+        display: Display,
+        style: HudPanel,
+    ) -> Self {
+        Self::measure_mode(surface, caption, display, style, true)
+    }
+
+    fn measure_mode(
+        surface: &mut Surface,
+        caption: &Caption,
+        display: Display,
+        style: HudPanel,
+        block: bool,
+    ) -> Self {
         let (primary, original) = caption_text(caption, display);
         let (speaker, accent) = police_label_in(&caption.cue.speaker, style.label_locale);
         let label = if style.paint.prefix.opacity == 0 {
             Vec::new()
+        } else if block {
+            encode(&format!("{speaker}"))
         } else {
             let separator = if matches!(
                 style.label_locale,
@@ -4555,7 +4587,7 @@ impl BroadcastRow {
             encode(&format!("{speaker}{separator}"))
         };
         let sizes = [style.font_size, style.prefix_size, style.secondary_size];
-        Self::parts(surface, [primary, original, label], accent, sizes, true)
+        Self::parts(surface, [primary, original, label], accent, sizes, !block)
     }
 
     fn parts(
@@ -4773,10 +4805,12 @@ impl BroadcastRow {
         // 说话人标签用设置里的「标题/标签」颜色，正文用正文颜色；
         // 左侧再画一条同色细竖线，整行文字让开一点。
         let prefix = style.paint.prefix.bgra(self.accent, label_opacity);
+        // 最新一条（opacity 255）走块式：左侧竖线约 1.5 行高，标签和正文缩进到竖线右侧；
+        // 旧行保持单行内联、不带竖线。
+        let latest = opacity >= 255 && self.first.is_none();
         let bar = 3.max(style.font_size / 12);
-        let indent = bar + 4;
-        let bar_rect = [edge, top, edge + bar, bottom];
-        let label_left = edge + indent;
+        let label_left = if latest { edge + bar + 4 } else { edge };
+        let bar_bottom = (top + style.font_size * 22 / 10).min(bottom);
         let body = style.paint.body;
         let ink = body.bgra(WHITE, body_opacity);
         let body_top = (top + self.label_height).min(bottom);
@@ -4787,7 +4821,9 @@ impl BroadcastRow {
             let right = (bounds[2] + dx).clamp(left, width);
             [left, bounds[1] + dy, right, bounds[3] + dy]
         };
-        surface.fill(bar_rect, prefix);
+        if latest && bar_bottom > top {
+            surface.fill([edge, top, edge + bar, bar_bottom], prefix);
+        }
         if let Some(first) = &self.first {
             let [label, line, _trail, rest] = first.left_bounds([label_left, top, right, split]);
             // 切句动效会临时平移绘制矩形：裁在自己的列里，滑入的正文不会压到
