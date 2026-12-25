@@ -160,6 +160,11 @@ struct CaptionWindow {
     numbers: CaptionNumbers,
     /// 对话每句第一次出现的时刻（identity → 时刻）：新句淡入，同句更新不重播。
     dialogue_since: Vec<(u64, Instant)>,
+    /// 对话句亮度过渡：key -> (开始时刻, 起始亮度, 目标亮度)。当前句变上一句、
+    /// 正在说变说完时从亮平滑压暗（反之平滑点亮）。
+    dialogue_tone: Vec<(u64, Instant, u8, u8)>,
+    /// 上一帧每句的目标亮度，用来判断亮度目标何时发生变化。
+    dialogue_last_tone: Vec<(u64, u8)>,
     /// 纯淡出尾帧：输入消失后保留上一帧内容和面板，淡出结束再隐藏。
     dialogue_exit: Option<DialogueExit>,
     police_broadcasts: Vec<FeedEntry>,
@@ -384,6 +389,8 @@ impl CaptionWindow {
             secondary: Vec::new(),
             numbers: CaptionNumbers::default(),
             dialogue_since: Vec::new(),
+            dialogue_tone: Vec::new(),
+            dialogue_last_tone: Vec::new(),
             dialogue_exit: None,
             police_broadcasts: Vec::new(),
             broadcast_slide: None,
@@ -574,6 +581,10 @@ impl CaptionWindow {
                 .dialogue_since
                 .iter()
                 .any(|(_, started)| started.elapsed() < DIALOGUE_FADE_IN)
+            || self
+                .dialogue_tone
+                .iter()
+                .any(|(_, started, _, _)| started.elapsed() < DIALOGUE_TONE_DURATION)
     }
 
     fn render(
@@ -834,6 +845,8 @@ impl CaptionWindow {
             self.companions.clear();
             self.numbers = CaptionNumbers::default();
             self.dialogue_since.clear();
+            self.dialogue_tone.clear();
+            self.dialogue_last_tone.clear();
             if had_exit || had_content || self.visible {
                 self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
             }
@@ -861,16 +874,78 @@ impl CaptionWindow {
             }
             since.retain(|(key, _)| live.contains(key));
         }
+        // 亮度目标变化时开始一段平滑过渡：当前句被顶成上一句、或正在说的行
+        // 变成「说完」时亮度从旧目标平滑降到新目标（反向同理）。
+        let mut targets: Vec<(u64, u8)> = Vec::new();
+        if animate && dialogue {
+            if let Some(entry) = caption.as_ref() {
+                targets.push((dialogue_key(entry), 255));
+            }
+            for (index, entry) in companions.iter().enumerate() {
+                let active = numbers.companions_active.get(index).copied().unwrap_or(false);
+                let target = if active {
+                    255
+                } else if kind == Module::Npc {
+                    DIM_ALPHA
+                } else {
+                    caption_layout::history_alpha()
+                };
+                targets.push((dialogue_key(entry), target));
+            }
+            for (index, entry) in secondary.iter().enumerate() {
+                let active = numbers.secondary_active.get(index).copied().unwrap_or(true);
+                targets.push((dialogue_key(entry), if active { 255 } else { DIM_ALPHA }));
+            }
+        }
+        let mut tones: Vec<(u64, Instant, u8, u8)> = Vec::new();
+        if animate && dialogue {
+            for (key, target) in &targets {
+                let existing = self
+                    .dialogue_tone
+                    .iter()
+                    .find(|(known, ..)| known == key)
+                    .copied();
+                let old = self
+                    .dialogue_last_tone
+                    .iter()
+                    .find(|(known, _)| known == key)
+                    .map(|(_, tone)| *tone);
+                let Some(old) = old else {
+                    continue;
+                };
+                let live = existing.filter(|(_, started, ..)| {
+                    now.saturating_duration_since(*started) < DIALOGUE_TONE_DURATION
+                });
+                if old == *target {
+                    if let Some(record) = live {
+                        tones.push(record);
+                    }
+                } else {
+                    let from = live.map_or(old, |record| blend_tone(record, now));
+                    tones.push((*key, now, from, *target));
+                }
+            }
+            self.dialogue_last_tone = targets;
+        } else {
+            self.dialogue_last_tone.clear();
+        }
+        self.dialogue_tone = tones;
+
+        let tone_since = self.dialogue_tone.clone();
         let fade = DialogueFade {
             since: &since,
+            tone_since: &tone_since,
             now,
             animate: animate && dialogue,
         };
         let animating = animate
             && dialogue
-            && since
+            && (since
                 .iter()
-                .any(|(_, started)| now.saturating_duration_since(*started) < DIALOGUE_FADE_IN);
+                .any(|(_, started)| now.saturating_duration_since(*started) < DIALOGUE_FADE_IN)
+                || self.dialogue_tone.iter().any(|(_, started, ..)| {
+                    now.saturating_duration_since(*started) < DIALOGUE_TONE_DURATION
+                }));
         let draw_panel = panel;
         self.render_content(
             panel,
@@ -3779,14 +3854,32 @@ impl DialogueTier {
 /// 对话淡入参数：`since` 是每句第一次出现的时刻；关闭动效时全部返回 255。
 struct DialogueFade<'a> {
     since: &'a [(u64, Instant)],
+    tone_since: &'a [(u64, Instant, u8, u8)],
     now: Instant,
     animate: bool,
+}
+
+/// 对话句从当前句/正在说变成上一句/说完时的亮度过渡时长。
+const DIALOGUE_TONE_DURATION: Duration = Duration::from_millis(180);
+
+fn blend_tone((_, started, from, to): (u64, Instant, u8, u8), now: Instant) -> u8 {
+    let elapsed = now.saturating_duration_since(started);
+    if elapsed >= DIALOGUE_TONE_DURATION {
+        return to;
+    }
+    let progress = ui_motion::ease_out_cubic(
+        elapsed.as_secs_f32() / DIALOGUE_TONE_DURATION.as_secs_f32(),
+    );
+    (f32::from(from) + (f32::from(to) - f32::from(from)) * progress)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 impl DialogueFade<'_> {
     fn none() -> Self {
         Self {
             since: &[],
+            tone_since: &[],
             now: Instant::now(),
             animate: false,
         }
@@ -3805,6 +3898,24 @@ impl DialogueFade<'_> {
                     elapsed.as_secs_f32() / DIALOGUE_FADE_IN.as_secs_f32(),
                 ))
             })
+    }
+
+    /// 按当前亮度过渡计算这句的基础亮度（再乘淡入系数）。
+    fn tone(&self, caption: &Caption, target: u8) -> u8 {
+        if !self.animate {
+            return target;
+        }
+        let key = dialogue_key(caption);
+        self.tone_since
+            .iter()
+            .find(|(known, ..)| *known == key)
+            .map_or(target, |record| blend_tone(*record, self.now))
+    }
+
+    fn combined(&self, caption: &Caption, target: u8) -> u8 {
+        let tone = u16::from(self.tone(caption, target));
+        let fade = u16::from(self.alpha(caption));
+        ((tone * fade + 127) / 255) as u8
     }
 }
 
@@ -3855,7 +3966,7 @@ fn dialogue_blocks(
                     style,
                     numbers.current,
                 ),
-                fade.alpha(caption),
+                fade.combined(caption, 255),
             )
         })
         .filter(|(rows, _)| rows.height() > 0);
@@ -3871,7 +3982,7 @@ fn dialogue_blocks(
     struct SecondaryRow {
         rows: DialogueRows,
         active: bool,
-        fade: u8,
+        alpha: u8,
     }
     let mut secondary_groups: Vec<Vec<SecondaryRow>> = Vec::new();
     let mut offset = 0usize;
@@ -3887,10 +3998,11 @@ fn dialogue_blocks(
                 numbers.secondary.get(index).copied().flatten(),
             );
             if rows.height() > 0 {
+                let active = numbers.secondary_active.get(index).copied().unwrap_or(true);
                 group.push(SecondaryRow {
                     rows,
-                    active: numbers.secondary_active.get(index).copied().unwrap_or(true),
-                    fade: fade.alpha(&secondary[index]),
+                    active,
+                    alpha: fade.combined(&secondary[index], if active { SECONDARY_ALPHA } else { DIM_ALPHA }),
                 });
             }
         }
@@ -3904,6 +4016,14 @@ fn dialogue_blocks(
         .iter()
         .enumerate()
         .map(|(index, companion)| {
+            let active = numbers.companions_active.get(index).copied().unwrap_or(false);
+            let target = if active {
+                255
+            } else if kind == Module::Npc {
+                DIM_ALPHA
+            } else {
+                caption_layout::history_alpha()
+            };
             (
                 DialogueRows::measure(
                     surface,
@@ -3913,8 +4033,8 @@ fn dialogue_blocks(
                     style,
                     numbers.companions.get(index).copied().flatten(),
                 ),
-                numbers.companions_active.get(index).copied().unwrap_or(false),
-                fade.alpha(companion),
+                active,
+                fade.combined(companion, target),
             )
         })
         .filter(|(rows, _, _)| rows.height() > 0)
@@ -3971,7 +4091,7 @@ fn dialogue_blocks(
             // enumerate 是在倒序前做的：index == taken - 1 才是该组最旧、
             // 也是绘制时最上面的一行，组标题跟着它。
             let header = taken > 0 && index + 1 == taken;
-            ordered.push((row.rows.clone(), tier, row.fade, header));
+            ordered.push((row.rows.clone(), tier, row.alpha, header));
         }
     }
     for (rows, active, alpha) in history.into_iter().take(take_history).rev() {
@@ -4123,7 +4243,6 @@ fn draw_dialogue_stack(
         .top_inset
         .unwrap_or_else(|| (height - content - edge).max(edge))
         .max(panel_top_min(&style));
-    let history_alpha = caption_layout::history_alpha();
     let mut saw_other = false;
     let mut divider_drawn = false;
     for (rows, tier, fade, header) in blocks {
@@ -4146,13 +4265,7 @@ fn draw_dialogue_stack(
         }
         let next = cursor + rows.height();
         let bottom = next.min(height);
-        let base = match tier {
-            DialogueTier::Current | DialogueTier::HistoryActive => 255,
-            DialogueTier::Secondary => SECONDARY_ALPHA,
-            DialogueTier::SecondaryDim | DialogueTier::HistoryDim => DIM_ALPHA,
-            DialogueTier::History => history_alpha,
-        };
-        let alpha = ((base as u32 * *fade as u32 * scale as u32) / (255 * 255)) as u8;
+        let alpha = ((*fade as u32 * scale as u32) / 255) as u8;
         rows.draw(surface, cursor, bottom, style, alpha);
         cursor = next + edge;
     }
@@ -9324,8 +9437,13 @@ fn draw_preview_dialogue_stack(
     } else {
         DialogueTier::History
     };
+    let history_alpha = if kind == Module::Npc {
+        DIM_ALPHA
+    } else {
+        caption_layout::history_alpha()
+    };
     for rows in history_rows.into_iter().take(history_shown).rev() {
-        blocks.push((rows, history_tier, 255, false));
+        blocks.push((rows, history_tier, history_alpha, false));
     }
     blocks.push((current_rows, DialogueTier::Current, 255, false));
     draw_dialogue_stack(surface, panel, &blocks, 255);

@@ -15,7 +15,7 @@ const MAX_NUMBER: u8 = 9;
 /// 一个对话组多久没有任何活动就回收整组的编号。
 const GROUP_EXPIRE: Duration = Duration::from_secs(12);
 /// 其他对话组里的旧句在没人说话后还能保留多久（压暗显示）。
-const GROUP_IDLE: Duration = Duration::from_secs(8);
+const GROUP_IDLE: Duration = Duration::from_secs(4);
 /// 每组最多保留的句子数（当前句 + 上一句）。
 pub(crate) const MAX_GROUP_LINES: usize = 2;
 /// 主对话之外最多显示几组其他对话。
@@ -177,6 +177,12 @@ pub(crate) struct NpcGroups {
 impl NpcGroups {
     pub(crate) fn reset(&mut self) {
         self.groups.clear();
+    }
+
+    /// 这个分组升成主对话（或不再算作「另一场对话」）时丢掉它保留的旧句，
+    /// 避免同一句同时出现在主对话和另一场对话里。
+    pub(crate) fn forget(&mut self, key: u64) {
+        self.groups.retain(|group| group.key != key);
     }
 
     /// 用这一拍探针里还在说话的其他对话候选刷新各组。

@@ -1322,36 +1322,10 @@ fn match_audio(
                 } else {
                     npc_groups.reset();
                 }
-
-                // 其他对话组（最多 3 组，不含当前组），每组各自从 1 开始编号；
-                // 每组最新两句，正在说的行标记点亮。
-                for group in npc_groups.display(max_other_groups) {
-                    let count = group.lines.len();
-                    // 组内按时间从旧到新编号：先说话的人拿 1；显示顺序仍是
-                    // 最新句在前（`group.lines` 原顺序）。
-                    let mut assigned: Vec<Option<u8>> = vec![None; count];
-                    for (slot, line) in group.lines.iter().enumerate().rev() {
-                        if line.speaker == 0 {
-                            continue;
-                        }
-                        let number = npc_speakers.number_for(group.key, line.speaker, now);
-                        if number > 0 {
-                            npc_speakers.remember_line(
-                                group.key,
-                                &line.caption.audio_id,
-                                number,
-                            );
-                            assigned[slot] = Some(number);
-                        }
-                    }
-                    for (index, line) in group.lines.into_iter().enumerate() {
-                        secondary.push(line.caption);
-                        numbers.secondary.push(assigned[index]);
-                        numbers.secondary_active.push(line.active);
-                    }
-                    if count > 0 {
-                        numbers.secondary_groups.push(count);
-                    }
+                // 主对话的 topic 一旦成为当前对话，旧的其他对话分组里可能还留着
+                // 同一句；直接丢掉这一组，避免同一句在两个组里各显示一次。
+                if let Some(main_topic) = current_topic {
+                    npc_groups.forget(u64::from(main_topic));
                 }
 
                 // 主对话组最多两句：当前句 + 第二句。优先放同一场对话里此刻还
@@ -1400,6 +1374,60 @@ fn match_audio(
                     .iter()
                     .map(|(_, _, active)| *active)
                     .collect();
+
+                // 其他对话组（最多 3 组，不含当前组），每组各自从 1 开始编号；
+                // 每组最新两句，正在说的行标记点亮。显示前再按字幕去重一遍：
+                // 不能让同一句同时出现在主对话和另一场对话、或两个其他组里。
+                let mut shown_lines: Vec<(String, f64)> = Vec::new();
+                if let Some(caption) = current.as_ref() {
+                    shown_lines.push((caption.audio_id.clone(), caption.cue.start));
+                }
+                if let Some((caption, _, _)) = main_second.as_ref() {
+                    shown_lines.push((caption.audio_id.clone(), caption.cue.start));
+                }
+                let already_shown = |shown: &[(String, f64)], caption: &Caption| {
+                    shown.iter().any(|(audio_id, start)| {
+                        audio_id == &caption.audio_id
+                            && (start - caption.cue.start).abs() <= 0.05
+                    })
+                };
+                for group in npc_groups.display(max_other_groups) {
+                    if group.key == main_group {
+                        continue;
+                    }
+                    let lines: Vec<_> = group
+                        .lines
+                        .into_iter()
+                        .filter(|line| !already_shown(&shown_lines, &line.caption))
+                        .collect();
+                    let count = lines.len();
+                    // 组内按时间从旧到新编号：先说话的人拿 1；显示顺序仍是
+                    // 最新句在前（`lines` 原顺序）。
+                    let mut assigned: Vec<Option<u8>> = vec![None; count];
+                    for (slot, line) in lines.iter().enumerate().rev() {
+                        if line.speaker == 0 {
+                            continue;
+                        }
+                        let number = npc_speakers.number_for(group.key, line.speaker, now);
+                        if number > 0 {
+                            npc_speakers.remember_line(
+                                group.key,
+                                &line.caption.audio_id,
+                                number,
+                            );
+                            assigned[slot] = Some(number);
+                        }
+                    }
+                    for (index, line) in lines.into_iter().enumerate() {
+                        shown_lines.push((line.caption.audio_id.clone(), line.caption.cue.start));
+                        secondary.push(line.caption);
+                        numbers.secondary.push(assigned[index]);
+                        numbers.secondary_active.push(line.active);
+                    }
+                    if count > 0 {
+                        numbers.secondary_groups.push(count);
+                    }
+                }
                 numbers.current = current_number;
             }
             if channel == Channel::Npc && now >= npc_log_at {
