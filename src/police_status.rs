@@ -2851,6 +2851,14 @@ impl Status {
     /// `idle_boundary`：比它早的报告一律拒绝，恰好落在边界上的那条属于新
     /// 的一轮。
     fn check_idle(&mut self, now: f64) -> bool {
+        // ViceHook 读到星级还在（1..=6）：整轮不按静默清空，卡片保留到消星
+        // 为止；消星那一下由 `Stream::set_wanted_stars` 的边沿清场处理。
+        if self
+            .wanted_stars
+            .is_some_and(|level| (1..=6).contains(&level))
+        {
+            return false;
+        }
         let Some(last) = self.facts.last_activity else {
             return false;
         };
@@ -6850,6 +6858,43 @@ mod tests {
         assert_eq!(status.card(14.0).unwrap().stars, None);
     }
 
+
+    /// 有 ViceHook 的星级时：只要星级还在，静态/动态卡都不按 120 秒静默清空；
+    /// 消星清场后卡片立刻消失；没有星级读数时照旧按静默清空。
+    #[test]
+    fn stars_keep_the_card_open_until_they_clear() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"wantedPhase","values":{"state":"pursuit","level":2}},
+                {"target":"appearance","values":{"subjectId":"first","attribute":"age","description":"30多岁"}}
+            ])),
+            10.0,
+            10.0,
+        );
+        status.set_wanted_stars(Some(2));
+        let card = status.display_card(200.0).expect("stars keep the card");
+        assert!(
+            snapshot(&card).contains("30多岁"),
+            "{}",
+            snapshot(&card)
+        );
+        let cleared = status.display_card(200.5).expect("still there");
+        assert!(snapshot(&cleared).contains("30多岁"));
+        // 消星：Stream 的边沿清场会调用 clear_pursuit，再写入 0 星。
+        status.clear_pursuit();
+        status.set_wanted_stars(Some(0));
+        assert!(status.display_card(201.0).is_none());
+        // 没有星级时照旧：整轮 120 秒静默清空。
+        let mut idle = Status::default();
+        idle.apply(
+            reviewed(json!([{"target":"location","values":{"place":"南门"}}])),
+            10.0,
+            10.0,
+        );
+        assert!(idle.display_card(100.0).is_some());
+        assert!(idle.display_card(131.0).is_none());
+    }
 
     #[test]
     fn clearing_the_pursuit_empties_the_card() {
