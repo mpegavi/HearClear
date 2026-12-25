@@ -37,7 +37,10 @@ use std::{
     process::Command,
     ptr::null,
     rc::Rc,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -169,6 +172,10 @@ struct CaptionWindow {
     dialogue_top: Vec<(u64, i32)>,
     /// 正在进行的位移动画：key -> (开始时刻, 起始 top, 目标 top)。
     dialogue_slide: Vec<(u64, Instant, i32, i32)>,
+    /// 因高度裁掉/被顶掉而淡出的旧块幽灵：key、内容、上一帧位置与起始亮度。
+    dialogue_ghosts: Vec<DialogueGhost>,
+    /// 上一帧实际画出的对话块，用来在块消失时生成淡出幽灵。
+    dialogue_last_blocks: Vec<DialogueSeen>,
     /// 纯淡出尾帧：输入消失后保留上一帧内容和面板，淡出结束再隐藏。
     dialogue_exit: Option<DialogueExit>,
     police_broadcasts: Vec<FeedEntry>,
@@ -397,6 +404,8 @@ impl CaptionWindow {
             dialogue_last_tone: Vec::new(),
             dialogue_top: Vec::new(),
             dialogue_slide: Vec::new(),
+            dialogue_ghosts: Vec::new(),
+            dialogue_last_blocks: Vec::new(),
             dialogue_exit: None,
             police_broadcasts: Vec::new(),
             broadcast_slide: None,
@@ -595,6 +604,7 @@ impl CaptionWindow {
                 .dialogue_slide
                 .iter()
                 .any(|(_, started, ..)| started.elapsed() < DIALOGUE_SLIDE_DURATION)
+            || !self.dialogue_ghosts.is_empty()
     }
 
     fn render(
@@ -859,6 +869,11 @@ impl CaptionWindow {
             self.dialogue_last_tone.clear();
             self.dialogue_top.clear();
             self.dialogue_slide.clear();
+            self.dialogue_ghosts.clear();
+            self.dialogue_last_blocks.clear();
+            if kind == Module::Npc {
+                reset_npc_display_stats();
+            }
             if had_exit || had_content || self.visible {
                 self.render_content(None, font_family, true, |_, _| 0, |_, _| {});
             }
@@ -961,11 +976,15 @@ impl CaptionWindow {
                 || self
                     .dialogue_slide
                     .iter()
-                    .any(|(_, started, ..)| now.saturating_duration_since(*started) < DIALOGUE_SLIDE_DURATION));
+                    .any(|(_, started, ..)| now.saturating_duration_since(*started) < DIALOGUE_SLIDE_DURATION)
+                || !self.dialogue_ghosts.is_empty());
         let draw_panel = panel;
         let pose_prev = self.dialogue_top.clone();
+        let pose_prev_blocks = self.dialogue_last_blocks.clone();
         let pose_slides = std::cell::RefCell::new(self.dialogue_slide.clone());
         let pose_new = std::cell::RefCell::new(Vec::<(u64, i32)>::new());
+        let pose_ghosts = std::cell::RefCell::new(self.dialogue_ghosts.clone());
+        let pose_blocks_new = std::cell::RefCell::new(Vec::new());
         let pose_now = now;
         let pose_animate = animate && dialogue;
         let pose_drawn = std::cell::Cell::new(false);
@@ -1025,6 +1044,8 @@ impl CaptionWindow {
                 pose_drawn.set(true);
                 let mut slides = pose_slides.borrow_mut();
                 let mut new_top = pose_new.borrow_mut();
+                let mut ghosts = pose_ghosts.borrow_mut();
+                let mut new_blocks = pose_blocks_new.borrow_mut();
                 draw_dialogue_stack(
                     surface,
                     style,
@@ -1036,6 +1057,9 @@ impl CaptionWindow {
                         prev_top: &pose_prev,
                         slides: &mut slides,
                         new_top: &mut new_top,
+                        prev_blocks: &pose_prev_blocks,
+                        ghosts: &mut ghosts,
+                        new_blocks: &mut new_blocks,
                     }),
                 );
             },
@@ -1043,6 +1067,8 @@ impl CaptionWindow {
         if pose_drawn.get() {
             self.dialogue_slide = pose_slides.into_inner();
             self.dialogue_top = pose_new.into_inner();
+            self.dialogue_ghosts = pose_ghosts.into_inner();
+            self.dialogue_last_blocks = pose_blocks_new.into_inner();
         }
         if changed {
             self.caption = caption;
@@ -3975,8 +4001,55 @@ fn dialogue_key(caption: &Caption) -> u64 {
     hasher.finish()
 }
 
-/// 一组字幕块：文字行、层级、淡入系数，以及上方是否带「另一场对话」组标题。
-type DialogueBlock = (DialogueRows, DialogueTier, u8, bool, u64);
+/// 对话块上方的小标题：其他对话组 / 主对话，并带上被高度裁掉的活跃人数。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogueHeader {
+    None,
+    Other(u8),
+    Main(u8),
+}
+
+impl DialogueHeader {
+    fn is_some(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// 一组字幕块：文字行、层级、淡入系数、上方标题、显示身份。
+type DialogueBlock = (DialogueRows, DialogueTier, u8, DialogueHeader, u64);
+
+/// 覆盖层最近一帧实际画出的 NPC 对话统计（组数、句数、因高度隐藏的活跃句数），
+/// 供诊断日志读取。
+static NPC_DISPLAY_STATS: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+/// 其他对话组各自实际显示的句数（按由近到远，最多 3 组）。
+static NPC_GROUP_SHOWN: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
+pub(crate) fn npc_display_stats() -> (u32, u32, u32, [u32; 3]) {
+    (
+        NPC_DISPLAY_STATS[0].load(Ordering::Relaxed),
+        NPC_DISPLAY_STATS[1].load(Ordering::Relaxed),
+        NPC_DISPLAY_STATS[2].load(Ordering::Relaxed),
+        [
+            NPC_GROUP_SHOWN[0].load(Ordering::Relaxed),
+            NPC_GROUP_SHOWN[1].load(Ordering::Relaxed),
+            NPC_GROUP_SHOWN[2].load(Ordering::Relaxed),
+        ],
+    )
+}
+
+pub(crate) fn reset_npc_display_stats() {
+    for stat in NPC_DISPLAY_STATS.iter().chain(NPC_GROUP_SHOWN.iter()) {
+        stat.store(0, Ordering::Relaxed);
+    }
+}
 
 fn dialogue_blocks(
     surface: &mut Surface,
@@ -4015,7 +4088,8 @@ fn dialogue_blocks(
         })
         .filter(|(rows, _, _)| rows.height() > 0);
 
-    // 其他对话组：近组在前，每组内最新句在前；没有分组信息时当成一组。
+    // 其他对话组：近组在前；组内先反过来排成最新句→最旧句，按高度取前几句时
+    // 优先保住最新/正在说的句子，绘制时再倒回开口顺序。
     let group_sizes: Vec<usize> = if secondary.is_empty() {
         Vec::new()
     } else if numbers.secondary_groups.iter().sum::<usize>() == secondary.len() {
@@ -4053,6 +4127,7 @@ fn dialogue_blocks(
             }
         }
         if !group.is_empty() {
+            group.reverse();
             secondary_groups.push(group);
         }
         offset += size;
@@ -4096,55 +4171,120 @@ fn dialogue_blocks(
             fitted_heights.push(row.rows.height() + header);
         }
     }
-    let count = caption_layout::dialogue_blocks_that_fit(
-        current.as_ref().map(|(rows, _, _)| rows.height()),
-        &fitted_heights,
-        edge,
-        available_blocks,
-    );
-    let mut remaining = count;
-    let take_current = remaining > 0 && current.is_some();
-    if take_current {
-        remaining -= 1;
-    }
-    let take_history = history.len().min(remaining);
-    remaining -= take_history;
-    let mut take_secondary = remaining;
-
-    // 从近到远取放得下的其他对话行（每组内取最新句在前）。
-    let mut taken_per_group: Vec<usize> = vec![0; secondary_groups.len()];
-    for (index, group) in secondary_groups.iter().enumerate() {
-        if take_secondary == 0 {
-            break;
+    // 主对话被高度裁掉活跃句时要补一行「当前对话 +N 人」，先按带标题的高度重算一次。
+    let mut available_for_fit = available_blocks;
+    let (take_current, take_history, taken_per_group, main_hidden) = loop {
+        let count = caption_layout::dialogue_blocks_that_fit(
+            current.as_ref().map(|(rows, _, _)| rows.height()),
+            &fitted_heights,
+            edge,
+            available_for_fit,
+        );
+        let mut remaining = count;
+        let take_current = remaining > 0 && current.is_some();
+        if take_current {
+            remaining -= 1;
         }
-        let take = group.len().min(take_secondary);
-        taken_per_group[index] = take;
-        take_secondary -= take;
+        let take_history = history.len().min(remaining);
+        remaining -= take_history;
+        let mut take_secondary = remaining;
+
+        // 从近到远取放得下的其他对话行（每组内取最新句在前）。
+        let mut taken_per_group: Vec<usize> = vec![0; secondary_groups.len()];
+        for (index, group) in secondary_groups.iter().enumerate() {
+            if take_secondary == 0 {
+                break;
+            }
+            let take = group.len().min(take_secondary);
+            taken_per_group[index] = take;
+            take_secondary -= take;
+        }
+        let hidden_after = history
+            .iter()
+            .skip(take_history)
+            .filter(|(_, active, _, _)| *active)
+            .count();
+        let main_hidden = if kind == Module::Npc {
+            hidden_after.min(255) as u8
+        } else {
+            0
+        };
+        if main_hidden > 0
+            && (take_history > 0 || take_current)
+            && available_for_fit == available_blocks
+            && available_blocks > GROUP_HEADER_HEIGHT
+        {
+            available_for_fit = available_blocks - GROUP_HEADER_HEIGHT;
+            continue;
+        }
+        break (take_current, take_history, taken_per_group, main_hidden);
+    };
+    let hidden_secondary: Vec<u8> = secondary_groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| {
+            let taken = taken_per_group.get(index).copied().unwrap_or(0);
+            group
+                .iter()
+                .skip(taken)
+                .filter(|row| row.active)
+                .count()
+                .min(255) as u8
+        })
+        .collect();
+    if kind == Module::Npc {
+        let shown_groups = taken_per_group.iter().filter(|&&taken| taken > 0).count() as u32;
+        let shown_lines = (taken_per_group.iter().sum::<usize>()
+            + take_history
+            + usize::from(take_current)) as u32;
+        let hidden_active =
+            hidden_secondary.iter().map(|&count| u32::from(count)).sum::<u32>()
+                + u32::from(main_hidden);
+        NPC_DISPLAY_STATS[0].store(shown_groups, Ordering::Relaxed);
+        NPC_DISPLAY_STATS[1].store(shown_lines, Ordering::Relaxed);
+        NPC_DISPLAY_STATS[2].store(hidden_active, Ordering::Relaxed);
+        for (slot, count) in taken_per_group.iter().take(3).enumerate() {
+            NPC_GROUP_SHOWN[slot].store(*count as u32, Ordering::Relaxed);
+        }
+        for stat in NPC_GROUP_SHOWN.iter().skip(taken_per_group.len().min(3)) {
+            stat.store(0, Ordering::Relaxed);
+        }
     }
 
     // 绘制顺序（从上到下）：远的其他对话组 → … → 近的其他对话组 → 分隔线 →
     // 主对话上一句 → 当前句。每个其他对话组第一行前带组标题。
     let mut ordered: Vec<DialogueBlock> = Vec::new();
-    for (group, &taken) in secondary_groups.iter().zip(taken_per_group.iter()).rev() {
+    for (group_index, group) in secondary_groups.iter().enumerate().rev() {
+        let taken = taken_per_group.get(group_index).copied().unwrap_or(0);
         if taken == 0 {
             continue;
         }
-        for (index, row) in group.iter().take(taken).enumerate() {
+        let start = group.len() - taken;
+        for (position, row) in group[start..].iter().rev().enumerate() {
             let tier = if row.active {
                 DialogueTier::Secondary
             } else {
                 DialogueTier::SecondaryDim
             };
             // 组内按开口顺序从旧到新排列；组标题跟着最上面（最早）的一行。
-            let header = index == 0;
+            let header = if position == 0 {
+                DialogueHeader::Other(hidden_secondary[group_index])
+            } else {
+                DialogueHeader::None
+            };
             ordered.push((row.rows.clone(), tier, row.alpha, header, row.key));
         }
     }
+    let main_header = if main_hidden > 0 && (take_history > 0 || take_current) {
+        DialogueHeader::Main(main_hidden)
+    } else {
+        DialogueHeader::None
+    };
     let mut history: Vec<_> = history.into_iter().take(take_history).collect();
     if kind != Module::Npc {
         history.reverse();
     }
-    for (rows, active, alpha, key) in history {
+    for (index, (rows, active, alpha, key)) in history.into_iter().enumerate() {
         let tier = if active {
             DialogueTier::HistoryActive
         } else if kind == Module::Npc {
@@ -4152,11 +4292,13 @@ fn dialogue_blocks(
         } else {
             DialogueTier::History
         };
-        ordered.push((rows, tier, alpha, false, key));
+        let header = if index == 0 { main_header } else { DialogueHeader::None };
+        ordered.push((rows, tier, alpha, header, key));
     }
     if take_current {
         if let Some((rows, alpha, key)) = current {
-            ordered.push((rows, DialogueTier::Current, alpha, false, key));
+            let header = if take_history == 0 { main_header } else { DialogueHeader::None };
+            ordered.push((rows, DialogueTier::Current, alpha, header, key));
         }
     }
     ordered
@@ -4191,7 +4333,7 @@ fn dialogue_stack_height(blocks: &[DialogueBlock], edge: i32) -> i32 {
     }
     let rows: i32 = blocks
         .iter()
-        .map(|(rows, _, _, header, _)| rows.height() + if *header { GROUP_HEADER_HEIGHT } else { 0 })
+        .map(|(rows, _, _, header, _)| rows.height() + if header.is_some() { GROUP_HEADER_HEIGHT } else { 0 })
         .sum();
     let gaps = edge * (blocks.len() as i32 - 1);
     rows + gaps + if blocks_have_divider(blocks) { DIVIDER_HEIGHT } else { 0 }
@@ -4244,16 +4386,50 @@ fn other_conversation_label(locale: caption_layout::LabelLocale) -> &'static str
     }
 }
 
-/// 每个其他对话组上方的小字标题。
-fn draw_group_header(surface: &mut Surface, style: HudPanel, top: i32, bottom: i32) {
+/// 主对话上方的小字标题（高度放不下时的隐藏人数提示）。
+fn current_conversation_label(locale: caption_layout::LabelLocale) -> &'static str {
+    use caption_layout::LabelLocale::{En, Ko, Ru, ZhHans, ZhHant};
+    match locale {
+        ZhHans => "当前对话",
+        ZhHant => "當前對話",
+        Ko => "현재 대화",
+        Ru => "Текущий разговор",
+        En => "This conversation",
+    }
+}
+
+fn hidden_speakers_label(count: u8, locale: caption_layout::LabelLocale) -> String {
+    use caption_layout::LabelLocale::{En, Ko, Ru, ZhHans, ZhHant};
+    match locale {
+        ZhHans | ZhHant => format!("+{count} 人"),
+        Ko => format!("+{count}명"),
+        Ru => format!("+{count} чел."),
+        En => format!("+{count} more"),
+    }
+}
+
+/// 每个其他对话组 / 主对话上方的小字标题；被高度隐藏的活跃说话人显示为 `+N 人`。
+fn draw_group_header(
+    surface: &mut Surface,
+    style: HudPanel,
+    top: i32,
+    bottom: i32,
+    header: DialogueHeader,
+) {
     if bottom <= top {
         return;
     }
+    let (label, hidden) = match header {
+        DialogueHeader::Other(hidden) => (other_conversation_label(style.label_locale), hidden),
+        DialogueHeader::Main(hidden) => (current_conversation_label(style.label_locale), hidden),
+        DialogueHeader::None => return,
+    };
     let width = surface.size()[0];
     let edge = panel_edge(&style);
     let size = (style.font_size * 11 / 20).clamp(10, 16);
-    let label = encode(other_conversation_label(style.label_locale));
-    let text_right = (edge + surface.text_width(&label, size, false) + 2).min((width - edge).max(edge));
+    let label = encode(label);
+    let label_width = surface.text_width(&label, size, false);
+    let text_right = (edge + label_width + 2).min((width - edge).max(edge));
     surface.text(
         &label,
         [edge, top, text_right, bottom],
@@ -4262,6 +4438,22 @@ fn draw_group_header(surface: &mut Surface, style: HudPanel, top: i32, bottom: i
         LEFT | SINGLE | MIDDLE,
         style.paint.body.bgra(WHITE, 150),
     );
+    if hidden > 0 {
+        let extra = encode(&hidden_speakers_label(hidden, style.label_locale));
+        let extra_left = (edge + label_width + 4).min((width - edge).max(edge));
+        let extra_right = (extra_left + surface.text_width(&extra, size, false) + 2)
+            .min((width - edge).max(edge));
+        if extra_right > extra_left {
+            surface.text(
+                &extra,
+                [extra_left, top, extra_right, bottom],
+                size,
+                false,
+                LEFT | SINGLE | MIDDLE,
+                style.paint.prefix.bgra(WHITE, 205),
+            );
+        }
+    }
 }
 
 /// 其他对话组和主对话之间的分隔线（一条细线）。
@@ -4286,7 +4478,26 @@ struct DialoguePose<'a> {
     prev_top: &'a [(u64, i32)],
     slides: &'a mut Vec<(u64, Instant, i32, i32)>,
     new_top: &'a mut Vec<(u64, i32)>,
+    prev_blocks: &'a [DialogueSeen],
+    ghosts: &'a mut Vec<DialogueGhost>,
+    new_blocks: &'a mut Vec<DialogueSeen>,
 }
+
+/// 上一帧画出的对话块：显示身份、内容、实际行顶部与最终不透明度。
+type DialogueSeen = (u64, DialogueRows, i32, u8);
+
+/// 消失中的旧对话块，在原来位置淡出。
+#[derive(Clone)]
+struct DialogueGhost {
+    key: u64,
+    rows: DialogueRows,
+    top: i32,
+    started: Instant,
+    from_alpha: u8,
+}
+
+/// 因高度裁掉/被新行顶掉而消失的块淡出时长。
+const DIALOGUE_GHOST_DURATION: Duration = Duration::from_millis(160);
 
 fn blend_slide((_, started, from, to): (u64, Instant, i32, i32), now: Instant) -> i32 {
     let elapsed = now.saturating_duration_since(started);
@@ -4312,7 +4523,7 @@ fn dialogue_block_tops(blocks: &[DialogueBlock], edge: i32, start: i32) -> Vec<i
             saw_other = true;
         }
         tops.push(cursor);
-        if *header {
+        if header.is_some() {
             cursor += GROUP_HEADER_HEIGHT;
         }
         cursor += rows.height() + edge;
@@ -4384,10 +4595,54 @@ fn draw_dialogue_stack(
     } else {
         vec![0; blocks.len()]
     };
+    // 上一帧有、这一帧没有的对话块（例如高度不够被裁掉）在旧位置淡出。
+    if let Some(pose) = pose.as_deref_mut() {
+        if pose.animate {
+            let current_keys: Vec<u64> = blocks
+                .iter()
+                .map(|block| block.4)
+                .filter(|key| *key != 0)
+                .collect();
+            pose.ghosts.retain(|ghost| !current_keys.contains(&ghost.key));
+            for (key, rows, top, alpha) in pose.prev_blocks {
+                if *key != 0
+                    && !current_keys.contains(key)
+                    && !pose.ghosts.iter().any(|ghost| ghost.key == *key)
+                {
+                    pose.ghosts.push(DialogueGhost {
+                        key: *key,
+                        rows: rows.clone(),
+                        top: *top,
+                        started: pose.now,
+                        from_alpha: *alpha,
+                    });
+                }
+            }
+            pose.ghosts.retain(|ghost| {
+                pose.now.saturating_duration_since(ghost.started) < DIALOGUE_GHOST_DURATION
+            });
+            for ghost in pose.ghosts.iter() {
+                let elapsed = pose.now.saturating_duration_since(ghost.started);
+                let level = ui_motion::fade_out(elapsed.as_secs_f32()
+                    / DIALOGUE_GHOST_DURATION.as_secs_f32());
+                let fade = u32::from(ui_motion::alpha(level));
+                let alpha = ((u32::from(ghost.from_alpha) * fade) / 255) as u8;
+                let top = ghost.top.max(0).min(height);
+                let bottom = (top + ghost.rows.height()).min(height);
+                if bottom > top {
+                    ghost.rows.draw(surface, top, bottom, style, alpha);
+                }
+            }
+        } else {
+            pose.ghosts.clear();
+        }
+    }
+
+    let mut new_blocks: Vec<DialogueSeen> = Vec::with_capacity(blocks.len());
     let mut cursor = start;
     let mut saw_other = false;
     let mut divider_drawn = false;
-    for (index, (rows, tier, fade, header, _)) in blocks.iter().enumerate() {
+    for (index, (rows, tier, fade, header, key)) in blocks.iter().enumerate() {
         // 从「其他对话组」切到主对话之前画分隔线。
         if !divider_drawn && saw_other && !tier.is_other() {
             let top = cursor.min(height);
@@ -4400,12 +4655,12 @@ fn draw_dialogue_stack(
         }
         let offset = offsets[index];
         let block_top = (tops[index] + offset).max(0);
-        if *header {
+        if header.is_some() {
             let top = block_top.min(height);
             let bottom = (top + GROUP_HEADER_HEIGHT).min(height);
-            draw_group_header(surface, style, top, bottom);
+            draw_group_header(surface, style, top, bottom, *header);
         }
-        let row_top = if *header {
+        let row_top = if header.is_some() {
             block_top + GROUP_HEADER_HEIGHT
         } else {
             block_top
@@ -4414,7 +4669,13 @@ fn draw_dialogue_stack(
         let bottom = next.min(height);
         let alpha = ((*fade as u32 * scale as u32) / 255) as u8;
         rows.draw(surface, row_top, bottom, style, alpha);
-        cursor = tops[index] + if *header { GROUP_HEADER_HEIGHT } else { 0 } + rows.height() + edge;
+        if *key != 0 {
+            new_blocks.push((*key, rows.clone(), row_top, alpha));
+        }
+        cursor = tops[index] + if header.is_some() { GROUP_HEADER_HEIGHT } else { 0 } + rows.height() + edge;
+    }
+    if let Some(pose) = pose.as_deref_mut() {
+        *pose.new_blocks = new_blocks;
     }
 }
 
@@ -9590,9 +9851,9 @@ fn draw_preview_dialogue_stack(
         caption_layout::history_alpha()
     };
     for rows in history_rows.into_iter().take(history_shown).rev() {
-        blocks.push((rows, history_tier, history_alpha, false, 0));
+        blocks.push((rows, history_tier, history_alpha, DialogueHeader::None, 0));
     }
-    blocks.push((current_rows, DialogueTier::Current, 255, false, 0));
+    blocks.push((current_rows, DialogueTier::Current, 255, DialogueHeader::None, 0));
     draw_dialogue_stack(surface, panel, &blocks, 255, None);
     // 上限兜底：历史块数受 `MAX_HISTORY` 约束，单块主文本 ≤ 2 行、原文副行 ≤ 1 行，
     // 所以整摞最多也就这么多行（实际还要受字幕带高度约束）。

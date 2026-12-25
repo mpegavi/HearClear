@@ -1221,6 +1221,7 @@ fn match_audio(
             let mut companions = stable.history();
             let mut secondary = Vec::new();
             let mut numbers = CaptionNumbers::default();
+            let mut npc_group_detail: Vec<String> = Vec::new();
             if channel == Channel::Npc {
                 let snapshot = game_audio::snapshot();
                 let max_other_groups = usize::from(
@@ -1429,6 +1430,8 @@ fn match_audio(
                         .filter(|line| !already_shown(&shown_lines, &line.caption))
                         .collect();
                     let count = lines.len();
+                    let active_count = lines.iter().filter(|line| line.active).count();
+                    npc_group_detail.push(format!("{active_count}/{count}"));
                     // 组内按时间从旧到新编号：先说话的人拿 1；显示顺序仍是
                     // 最新句在前（`lines` 原顺序）。
                     let mut assigned: Vec<Option<u8>> = vec![None; count];
@@ -1461,16 +1464,28 @@ fn match_audio(
             if channel == Channel::Npc && now >= npc_log_at {
                 npc_log_at = now + Duration::from_secs(2);
                 let (fresh, speeches, identified) = npc_probe_log.last().copied().unwrap_or((false, 0, 0));
+                let (shown_groups, shown_lines, hidden_active, group_shown) =
+                    overlay::npc_display_stats();
+                let group_shown: Vec<String> = group_shown
+                    .iter()
+                    .take(npc_group_detail.len().min(3))
+                    .map(u32::to_string)
+                    .collect();
                 record(
                     log,
                     &format!(
-                        "npc probe: snapshot_fresh={} speeches={} with_speaker={} current_number={:?} groups={} history={}",
+                        "npc probe: snapshot_fresh={} speeches={} with_speaker={} current_number={:?} groups={} history={} group_active=[{}] group_shown=[{}] shown_groups={} shown_lines={} hidden_active={}",
                         fresh,
                         speeches,
                         identified,
                         numbers.current,
                         numbers.secondary_groups.len(),
-                        companions.len()
+                        companions.len(),
+                        npc_group_detail.join(","),
+                        group_shown.join(","),
+                        shown_groups,
+                        shown_lines,
+                        hidden_active
                     ),
                 );
             }
