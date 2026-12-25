@@ -106,7 +106,7 @@ export const tabs: TabDef[] = [
     id: 'general',
     label: '通用',
     title: '通用',
-    desc: '字幕默认显示与语言、资源目录、界面布局与全局快捷键。',
+    desc: '字幕默认显示与语言、资源目录与全局快捷键。',
     tips: [
       '改完点右下角「保存设置」才会写入 hearclear.json；「放弃修改」回到上次保存的状态。',
       '快捷键点键帽后直接按组合键录制（Ctrl、Shift 或 Alt 加字母/数字/F1–F24）；Backspace 清除，Esc 取消。',
@@ -152,25 +152,9 @@ export const tabs: TabDef[] = [
         ],
       },
       {
-        title: '资源与布局',
+        title: '资源目录',
         fields: [
           { path: 'resource_dir', label: '资源目录', desc: '字幕库与识别索引所在目录，默认是程序目录下的 GameSub；可填相对路径或绝对路径', control: 'text', wide: true, placeholder: 'GameSub', badge: '需重启游戏', browse: 'directory' },
-          { path: 'use_custom_layout', label: '使用导入的界面布局', desc: '按 hud-layout.json 摆放各字幕区域的位置与大小（不启用时用默认位置）；在「位置预览」里拖过的位置与缩放优先于布局文件', control: 'toggle' },
-          {
-            path: 'hud_layout_file',
-            label: '界面布局文件',
-            desc: '留空则自动查找：程序目录下的 hud-layout.json，其次是资源目录下的 ui/hud-layout.json',
-            control: 'text',
-            nullable: true,
-            wide: true,
-            placeholder: '留空自动查找',
-            browse: 'file',
-            disabled: (s) => s.use_custom_layout === false,
-            hint: (s) =>
-              s.use_custom_layout === false
-                ? '没有启用「使用导入的界面布局」时不会读取布局文件（保留原值）'
-                : '',
-          },
         ],
       },
       {
@@ -214,13 +198,6 @@ export const tabs: TabDef[] = [
             ],
           },
           {
-            path: 'npc_completion_startup',
-            label: '补全模式：额外首句探测（实验）',
-            desc: '在对话开头多尝试识别一次首句；只在「补全」模式下生效，切到「精确」时灰显但保留设置',
-            control: 'toggle',
-            disabled: (s) => s.npc_mode !== 'completion',
-          },
-          {
             path: 'npc_nearby_lines',
             label: '显示附近其他对话',
             desc: '装好 ViceHook 并打开「读取游戏状态」后，在主行上面用分隔线隔开显示附近其他对话组（每组只显示最新一句，按离玩家由近到远，最多 3 组）；同一场对话的人按句序接在主对话里。实际显示条数还受区域高度和「最多显示条数」限制',
@@ -254,8 +231,8 @@ export const tabs: TabDef[] = [
   },
   {
     id: 'font',
-    label: '字体与同步',
-    title: '字体与同步',
+    label: '字体与字幕',
+    title: '字体与字幕',
     desc: '每个区域的字体、字间距、字幕显示方式，以及歌词历史与音乐符号。',
     tips: [
       '字体候选来自本机系统字体与随包字体（HearClear-fonts）；配置里写着、但列表里没有的字体也会保留。',
@@ -273,7 +250,6 @@ export const tabs: TabDef[] = [
       '点色块取色，也可以直接填六位十六进制色值（如 #FF8800）；清空 = 用默认色；灰色斜体数字是默认值（留空即跟随）。',
       '颜色的默认值、字号输入框的灰色占位数字都由 hearclear 库按当前外观算出（「动态状态卡」有另一套默认色）。',
       '字号以 1920×1080 画面为基准，范围 8–80 像素。',
-      '「放不下时自动缩字」作用于对白、歌词、NPC，以及静态外观下的警频与警情卡；动态状态卡与动态警频按上游规则排版。',
     ],
   },
   {
@@ -448,7 +424,7 @@ function policeFeedIsSingle(s: Record<string, unknown>): boolean {
   return NONE('subtitle_styles.police_feed')(s) === 'latest'
 }
 
-/// 字体与同步页的 5 行（Module::ALL 顺序）：模块名、blocks 键名、对应的频道键名。
+/// 字体与字幕页的 5 行（Module::ALL 顺序）：模块名、blocks 键名、对应的频道键名。
 export const FONT_ROWS: { label: string; block: string; channel?: string; channelLabel: string }[] = [
   { label: '电台与播客', block: 'dialogue', channel: 'radio', channelLabel: '电台与播客' },
   { label: '音乐歌词', block: 'lyrics', channel: 'music', channelLabel: '音乐歌词' },

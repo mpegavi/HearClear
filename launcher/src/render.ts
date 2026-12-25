@@ -584,10 +584,6 @@ function resetPage(tab: TabDef | undefined): void {
     for (const row of APPEARANCE_ROWS) {
       resetPaths(appearancePaths(row.block))
     }
-    for (const field of appearanceExtraFields()) {
-      if (field.synthetic) field.synthetic.write(state.settings, field.synthetic.read(state.defaults))
-      else resetPaths([field.path])
-    }
   }
 }
 
@@ -985,27 +981,6 @@ function appearancePaths(block: string): string[] {
   ]
 }
 
-function appearanceExtraFields(): Field[] {
-  return [
-    {
-      path: 'subtitle_styles.blocks.dialogue.fit_text',
-      label: '放不下时自动缩字',
-      desc: '关掉＝严格按字号，多了换行或分页；作用于对白、歌词、NPC 与静态外观的警频/警情卡（动态外观按上游规则排版）',
-      control: 'toggle',
-      synthetic: {
-        read: (s) => APPEARANCE_ROWS.some((row) => getPath(s, `subtitle_styles.blocks.${row.block}.fit_text`) === true),
-        write: (s, value) => {
-          for (const row of APPEARANCE_ROWS) {
-            const path = `subtitle_styles.blocks.${row.block}.fit_text`
-            if (value) setPath(s, path, true)
-            else deletePath(s, path)
-          }
-        },
-      },
-    },
-  ]
-}
-
 function colorField(path: string, defaultHex: string, label: string): string {
   const raw = getPath(state.settings, path)
   const hex = Array.isArray(raw) ? rgbToHex(raw as number[]) : ''
@@ -1085,11 +1060,6 @@ function renderAppearancePage(): string {
 
   const subtitleSheet = sheet(APPEARANCE_ROWS.filter((row) => row.group === 'subtitle'))
   const policeSheet = sheet(APPEARANCE_ROWS.filter((row) => row.group === 'police'))
-  const extras = appearanceExtraFields()
-    .filter((f) => matchesSearch(f.label, f.desc ?? ''))
-    .filter((f) => !state.changedOnly || fieldUnsaved(f))
-    .map(rowHtml)
-    .join('')
 
   const subtitleCard = subtitleSheet
     ? `<section class="adv-section card"><h3 class="adv-section-title">字幕区域（对白与歌词）</h3>
@@ -1107,10 +1077,7 @@ function renderAppearancePage(): string {
         ${policeSheet}
       </section>`
     : ''
-  const extraSection = extras
-    ? `<section class="adv-section card"><h3 class="adv-section-title">排版</h3><div class="flat-rows">${extras}</div></section>`
-    : ''
-  return subtitleCard + policeCard + extraSection || noMatch()
+  return subtitleCard + policeCard || noMatch()
 }
 
 // ---------------------------------------------------------------- 位置预览（按旧设置程序还原）
@@ -2660,7 +2627,7 @@ function renderAboutPage(): string {
     <h3 class="adv-section-title">使用要点</h3>
     <ul class="about-list">
       <li><b>第一次使用：</b>在「资源下载」页安装需要的识别库（电台与播客 / 音乐歌词 / NPC 对白 / 警频播报，各自独立，可只装需要的），装完后在游戏里把对应频道关掉再打开，或重启游戏。</li>
-      <li><b>调整外观：</b>「字体与同步」改每个区域的字体、字间距、显示语言与时间微调；「配色与字号」改颜色、不透明度与字号；「警频与警情」改警频模式与警情卡外观。</li>
+      <li><b>调整外观：</b>「字体与字幕」改每个区域的字体、字间距与显示语言；「配色与字号」改颜色、不透明度与字号；「警频与警情」改警频模式与警情卡外观。</li>
       <li><b>摆放位置：</b>「位置预览」里拖动各区域，拖右边 / 下边改大小；空格切换选区，方向键微调，靠近边缘或中线会自动吸附。</li>
       <li><b>快捷键：</b>默认 Ctrl+Shift+U 打开本设置、Ctrl+Shift+Y 切换全部字幕、Ctrl+Shift+1–4 分别开关四个频道；游戏窗口在前台时生效。</li>
       <li><b>保存：</b>改完后点右下角「保存设置」，显示样式和快捷键立即生效；更换数据库语言或资源目录后需要重启游戏。</li>
@@ -2796,7 +2763,6 @@ function changedCount(tab: TabDef, mode: 'unsaved' | 'default' = 'unsaved'): num
   }
   if (tab.id === 'appearance') {
     for (const row of APPEARANCE_ROWS) if (rowCheck(appearancePaths(row.block))) count++
-    for (const field of appearanceExtraFields()) if (fieldCheck(field)) count++
   }
   if (tab.id === 'preview') {
     for (const row of APPEARANCE_ROWS) if (rowCheck(previewPaths(row.block))) count++
