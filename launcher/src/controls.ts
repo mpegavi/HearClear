@@ -273,7 +273,7 @@ export const tabs: TabDef[] = [
       '点色块取色，也可以直接填六位十六进制色值（如 #FF8800）；清空 = 用默认色；灰色斜体数字是默认值（留空即跟随）。',
       '颜色的默认值、字号输入框的灰色占位数字都由 hearclear 库按当前外观算出（「动态状态卡」有另一套默认色）。',
       '字号以 1920×1080 画面为基准，范围 8–80 像素。',
-      '「放不下时自动缩字」作用于全部五个区域，关掉后字号严格按设定值换行。',
+      '「放不下时自动缩字」作用于对白、歌词、NPC，以及静态外观下的警频与警情卡；动态状态卡与动态警频按上游规则排版。',
     ],
   },
   {
@@ -328,7 +328,7 @@ export const tabs: TabDef[] = [
             disabled: (s) => policeIsUpstream(s) || !policeShowsRadio(s),
             hint: (s) =>
               policeIsUpstream(s)
-                ? ''
+                ? '动态状态卡下警频按上游算法并发，固定最多 3 行，此项不可调（保留原值）'
                 : !policeShowsRadio(s)
                   ? '警频模式为「只显示警情卡」时没有警频文字播报，此项不可调（保留原值）'
                   : '',
@@ -346,7 +346,7 @@ export const tabs: TabDef[] = [
             disabled: (s) =>
               policeIsUpstream(s) || !policeShowsRadio(s) || policeFeedIsSingle(s),
             hint: (s) => {
-              if (policeIsUpstream(s)) return '动态状态卡下警频固定 3 行，此项不可调（保留原值）'
+              if (policeIsUpstream(s)) return '动态状态卡下警频固定最多 3 行，此项不可调（保留原值）'
               if (!policeShowsRadio(s)) return '警频模式为「只显示警情卡」时没有警频文字播报，此项不可调（保留原值）'
               if (policeFeedIsSingle(s)) return '警频显示条数为「单条」时此项不可调（保留原值）'
               return ''

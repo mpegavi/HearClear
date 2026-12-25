@@ -155,14 +155,13 @@ fn inks_json(upstream: bool) -> Value {
     Value::Object(map)
 }
 
-/// 每个模块在 1920×1080 与默认设置下的字号（`HudPanel::place` 算出来的结果）。
+/// 每个模块在 1920×1080 与给定设置下的字号（`HudPanel::place` 算出来的结果）。
 ///
 /// 界面上字号输入框的「留空将是多少」提示用这份数据，而不是在前端写死数字。
-fn panel_defaults_json() -> Value {
-    let settings = Settings::default();
+fn panel_defaults_for(settings: &Settings) -> Value {
     let mut map = Map::new();
     for module in Module::ALL {
-        let panel = HudPanel::place(module, [1920, 1080], &settings, None);
+        let panel = HudPanel::place(module, [1920, 1080], settings, None);
         map.insert(
             module_key(module).to_owned(),
             json!({
@@ -174,6 +173,18 @@ fn panel_defaults_json() -> Value {
         );
     }
     Value::Object(map)
+}
+
+/// 原版（静态常驻文字卡）与动态状态卡外观各一套默认字号：两套的警情卡 / 警频
+/// 默认字号不同（20/18、15/18 等），界面按当前外观选对应的那一套作占位提示。
+fn panel_defaults_json() -> Value {
+    let persistent = Settings::default();
+    let mut upstream = Settings::default();
+    upstream.subtitle_styles.police_card_style = hearclear::PoliceCardStyle::Upstream;
+    json!({
+        "persistent": panel_defaults_for(&persistent),
+        "upstream": panel_defaults_for(&upstream),
+    })
 }
 
 /// 随包字体目录：数据目录及其上级目录下的 `HearClear-fonts/`。
@@ -1184,9 +1195,16 @@ mod tests {
         // 默认色来自 Module::default_inks_for，不是前端写死的
         assert_eq!(boot.inks["persistent"]["dialogue"]["prefix"], "#F38DBD");
         assert_eq!(boot.inks["upstream"]["policeRadio"]["prefix"], "#DFB691");
-        // 默认字号来自 HudPanel::place
-        assert!(boot.panel_defaults["dialogue"]["fontSize"].as_i64().unwrap() > 0);
-        assert!(boot.panel_defaults["policeStatus"]["headingSize"].as_i64().unwrap() > 0);
+        // 默认字号来自 HudPanel::place；静态与动态外观各一套
+        assert!(boot.panel_defaults["persistent"]["dialogue"]["fontSize"].as_i64().unwrap() > 0);
+        assert_eq!(boot.panel_defaults["persistent"]["policeStatus"]["fontSize"], json!(24));
+        assert_eq!(boot.panel_defaults["persistent"]["policeStatus"]["headingSize"], json!(27));
+        assert_eq!(boot.panel_defaults["upstream"]["policeStatus"]["fontSize"], json!(18));
+        assert_eq!(boot.panel_defaults["upstream"]["policeStatus"]["prefixSize"], json!(17));
+        assert_eq!(boot.panel_defaults["upstream"]["policeStatus"]["secondarySize"], json!(15));
+        assert_eq!(boot.panel_defaults["upstream"]["policeStatus"]["headingSize"], json!(20));
+        assert_eq!(boot.panel_defaults["upstream"]["policeRadio"]["fontSize"], json!(24));
+        assert_eq!(boot.panel_defaults["upstream"]["policeRadio"]["secondarySize"], json!(19));
         // 歌词显示模式留空时按设置算出的实际模式（默认布局 → 滚动）
         assert_eq!(boot.lyrics_mode, "scroll");
     }

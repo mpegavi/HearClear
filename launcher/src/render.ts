@@ -1002,7 +1002,7 @@ function appearanceExtraFields(): Field[] {
     {
       path: 'subtitle_styles.blocks.dialogue.fit_text',
       label: '放不下时自动缩字',
-      desc: '关掉＝严格按字号，多了换行或分页；作用于全部五个区域',
+      desc: '关掉＝严格按字号，多了换行或分页；作用于对白、歌词、NPC 与静态外观的警频/警情卡（动态外观按上游规则排版）',
       control: 'toggle',
       synthetic: {
         read: (s) => APPEARANCE_ROWS.some((row) => getPath(s, `subtitle_styles.blocks.${row.block}.fit_text`) === true),
@@ -1035,8 +1035,9 @@ function numberCell(path: string, min: number, max: number, nullable: boolean, p
 }
 
 function renderAppearancePage(): string {
-  const inkSet = policeIsUpstream(state.settings) ? state.boot?.inks.upstream : state.boot?.inks.persistent
-  const defaults = state.boot?.panelDefaults ?? {}
+  const upstream = policeIsUpstream(state.settings)
+  const inkSet = upstream ? state.boot?.inks.upstream : state.boot?.inks.persistent
+  const defaults = (upstream ? state.boot?.panelDefaults.upstream : state.boot?.panelDefaults.persistent) ?? {}
 
   const sheet = (rows: typeof APPEARANCE_ROWS): string => {
     const body = rows
@@ -1048,7 +1049,12 @@ function renderAppearancePage(): string {
         const panel = defaults[row.block]
         const extra: string[] = []
         if (row.block === 'policeRadio' || row.block === 'policeStatus') {
-          const sub = row.block === 'policeStatus' ? '标签与徽标' : '标签／徽标、原文行'
+          const sub =
+            row.block === 'policeStatus'
+              ? upstream
+                ? '分组标签、年龄、徽标、支援芯片'
+                : '年龄列、时间列、特征标签、页码'
+              : '原文行'
           extra.push(
             `<label><span class="extra-label">小字字号<small>${sub}</small></span>${numberCell(`${base}.secondary_text_size`, 8, 80, true, panel ? String(panel.secondarySize) : '')}<span class="unit">px</span></label>`,
           )
@@ -1105,7 +1111,11 @@ function renderAppearancePage(): string {
     : ''
   const policeCard = policeSheet
     ? `<section class="adv-section card"><h3 class="adv-section-title">警频与警情卡</h3>
-        <p class="section-desc">「标题／标签」控制说话人标签与卡片分组标题，「正文」控制播报内容与卡片正文。小字用于标签、徽标与警频原文行；卡片标题留空时按正文字号自动排版。切到「动态状态卡」外观时，默认色与默认字号会换成新版取值。</p>
+        <p class="section-desc">${
+          upstream
+            ? '「标题／标签」控制说话人标签、角色标签与卡片分组标题，「正文」控制播报内容与卡片正文。小字用于标签、徽标、支援芯片与警频原文行；卡片标题留空时按正文字号自动排版。'
+            : '「标题／标签」控制说话人标签与卡片分组标题，「正文」控制播报内容与卡片正文。小字用于警频原文行，以及卡片里的年龄列、时间列、特征标签与页码；卡片标题留空时按正文字号自动排版。'
+        }</p>
         ${policeSheet}
       </section>`
     : ''

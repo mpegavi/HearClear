@@ -23,8 +23,9 @@ export interface Bootstrap {
   fonts: string[]
   /// 五个模块的默认色：原版外观与动态状态卡外观各一套（来自 Rust 的 default_inks_for）。
   inks: { persistent: Record<string, ModuleInk>; upstream: Record<string, ModuleInk> }
-  /// 五个模块在默认设置下的字号（来自 Rust 的 HudPanel::place），字号输入框占位提示用。
-  panelDefaults: Record<string, PanelDefault>
+  /// 五个模块在默认设置下的字号（来自 Rust 的 HudPanel::place），字号输入框占位提示用；
+  /// 静态常驻文字卡与动态状态卡外观各一套。
+  panelDefaults: { persistent: Record<string, PanelDefault>; upstream: Record<string, PanelDefault> }
   /// 当前设置下歌词实际生效的显示模式（scroll / single-line）；lyrics_mode 留空时用它显示。
   lyricsMode: 'scroll' | 'single-line'
   loadError: string | null
