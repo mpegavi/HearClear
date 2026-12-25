@@ -109,6 +109,59 @@ fn settings_path(directory: &Path) -> PathBuf {
     directory.join(SETTINGS_FILE)
 }
 
+/// 把已经开着的设置窗口调到前台（标题来自 tauri.conf.json / index.html）。
+#[cfg(windows)]
+fn activate_existing_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    for title in ["HearClear 设置", "HearClear Settings", "HearClear"] {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+        if hwnd != 0 {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn activate_existing_window() {}
+
+/// 单实例锁：同一个用户会话里只允许开一个设置窗口。
+///
+/// 锁文件放在临时目录；进程正常退出或崩溃时由系统自动释放。第二次启动拿不到锁时
+/// 把已有窗口调到前台并退出，不再开第二个窗口。返回值必须一直持有到程序结束。
+fn acquire_single_instance() -> Option<std::fs::File> {
+    use fs2::FileExt;
+    let path = std::env::temp_dir().join("HearClear-Setup.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Some(file),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || error.raw_os_error() == Some(33) =>
+        {
+            activate_existing_window();
+            None
+        }
+        // 锁文件本身出问题时不阻止程序启动（宁可多开也不能打不开设置）。
+        Err(_) => Some(file),
+    }
+}
+
 /// 模块在 JSON 里的键名（与 `BlockStyles` 的 camelCase 一致）。
 fn module_key(module: Module) -> &'static str {
     match module {
@@ -1131,6 +1184,10 @@ fn main() {
         }
         return;
     }
+    // 界面已经开着时不再多开：把旧窗口调到前台后直接退出。
+    let Some(_single_instance) = acquire_single_instance() else {
+        return;
+    };
     tauri::Builder::default()
         .manage(CancelFlag::default())
         .invoke_handler(tauri::generate_handler![
