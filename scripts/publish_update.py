@@ -68,6 +68,19 @@ def render_public_readme(text: str) -> str:
         return match.group(0)
 
     text = re.sub(r"(!?)\[([^\]]*)\]\(([^)]+)\)", rewrite, text)
+
+    # HTML 图片（例如 README 顶部带 width 的图标）不会走上面的 Markdown 规则，
+    # 这里把 src="docs/images/..." 一并改写成主仓库的 raw 地址，避免镜像页裂图。
+    def rewrite_img(match: "re.Match[str]") -> str:
+        head, target, tail = match.group(1), match.group(2), match.group(3)
+        return f"{head}{MAIN_RAW}/{target}{tail}"
+
+    text = re.sub(
+        r'(<img\b[^>]*?\bsrc=")(docs/images/[^"]+)(")',
+        rewrite_img,
+        text,
+        flags=re.IGNORECASE,
+    )
     banner = (
         "> 这里是 HearClear 的公开下载与更新页：安装包见 "
         "[Releases](https://github.com/mpegavi/hearclear-mods/releases/latest)，"
