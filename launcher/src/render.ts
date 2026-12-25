@@ -482,8 +482,8 @@ function applyInputChange(target: HTMLElement): void {
   } else if (kind === 'number') {
     const raw = input.value.trim()
     if (raw === '') {
-      // 不可留空的数字项（不透明度、NPC 条数、字间距、同步偏移）：清空时回到
-      // 灰字占位里写明的默认值，避免把不透明度清成 0、把条数清成 0 后保存报错。
+      // 不可留空的数字项（不透明度、NPC 条数、字间距）：清空时回到灰字占位里写明
+      // 的默认值，避免把不透明度清成 0、把条数清成 0 后保存报错。
       const placeholder = input.getAttribute('placeholder')?.trim() ?? ''
       const fallback = placeholder !== '' ? Number(placeholder) : NaN
       value = nullable ? null : Number.isFinite(fallback) ? fallback : 0
@@ -568,7 +568,7 @@ function resetPage(tab: TabDef | undefined): void {
       resetPaths([
         `subtitle_styles.blocks.${row.block}.font_family`,
         `subtitle_styles.blocks.${row.block}.letter_spacing`,
-        ...(row.channel ? [`subtitle_styles.${row.channel}.display`, `subtitle_styles.${row.channel}.offset_ms`] : []),
+        ...(row.channel ? [`subtitle_styles.${row.channel}.display`] : []),
       ])
     }
     for (const field of fontExtraFields()) {
@@ -920,7 +920,7 @@ function fontRowPaths(row: (typeof FONT_ROWS)[number]): string[] {
   return [
     `${base}.font_family`,
     `${base}.letter_spacing`,
-    ...(row.channel ? [`subtitle_styles.${row.channel}.display`, `subtitle_styles.${row.channel}.offset_ms`] : []),
+    ...(row.channel ? [`subtitle_styles.${row.channel}.display`] : []),
   ]
 }
 
@@ -939,17 +939,6 @@ function renderFontPage(): string {
       placeholder: '0',
     }
     const display = row.channel ? channelDisplayField(row.channel, state.settings) : undefined
-    const offset: Field | undefined = row.channel
-      ? {
-          path: `subtitle_styles.${row.channel}.offset_ms`,
-          label: '偏移',
-          control: 'number',
-          min: -5000,
-          max: 5000,
-          unit: 'ms',
-          placeholder: '0',
-        }
-      : undefined
     const cell = (field: Field | undefined, placeholder: string): string => {
       if (!field) return `<span class="fg-cell muted">${placeholder}</span>`
       return `<div class="mod-cell" title="${esc(field.label)}">${controlHtml(field, getPath(state.settings, field.path), false, safeId(field.path))}</div>`
@@ -959,7 +948,6 @@ function renderFontPage(): string {
       ${cell(font, '—')}
       ${cell(spacing, '—')}
       ${cell(display, '—')}
-      ${cell(offset, '—')}
     </div>`
   })
   const extras = fontExtraFields()
@@ -970,9 +958,9 @@ function renderFontPage(): string {
 
   const table = rows.length
     ? `<section class="adv-section card"><h3 class="adv-section-title">分频道字体与语言</h3>
-        <p class="section-desc">每行一个区域。字体：自动＝中英文分别用推荐字体（随包的 Source Han Sans SC 与 Roboto Condensed）；字间距 −2 到 12 像素；显示语言：跟随全局＝用「通用」页的显示方式；同步偏移：正数让字幕提前出现、负数延后，范围 −5000 到 5000 毫秒。</p>
+        <p class="section-desc">每行一个区域。字体：自动＝中英文分别用推荐字体（随包的 Source Han Sans SC 与 Roboto Condensed）；字间距 −2 到 12 像素；显示语言：跟随全局＝用「通用」页的显示方式。</p>
         <div class="mod-table">
-          <div class="font-head"><span>频道</span><span>字体</span><span>字间距</span><span>显示语言</span><span>同步偏移</span></div>
+          <div class="font-head"><span>频道</span><span>字体</span><span>字间距</span><span>显示语言</span></div>
           ${rows.join('')}
         </div>
       </section>`
@@ -2800,7 +2788,7 @@ function changedCount(tab: TabDef, mode: 'unsaved' | 'default' = 'unsaved'): num
       const paths = [
         `subtitle_styles.blocks.${row.block}.font_family`,
         `subtitle_styles.blocks.${row.block}.letter_spacing`,
-        ...(row.channel ? [`subtitle_styles.${row.channel}.display`, `subtitle_styles.${row.channel}.offset_ms`] : []),
+        ...(row.channel ? [`subtitle_styles.${row.channel}.display`] : []),
       ]
       if (rowCheck(paths)) count++
     }

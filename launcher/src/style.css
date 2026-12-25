@@ -984,7 +984,7 @@ select {
 .font-head,
 .font-row {
   display: grid;
-  grid-template-columns: 92px minmax(0, 1.5fr) 78px minmax(0, 1.3fr) 92px;
+  grid-template-columns: 92px minmax(0, 1.7fr) 78px minmax(0, 1.3fr);
   gap: 8px;
   align-items: center;
 }
