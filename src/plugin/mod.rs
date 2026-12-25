@@ -1305,32 +1305,35 @@ fn match_audio(
                     npc_groups.forget(u64::from(main_topic));
                 }
 
-                // 主对话组内编号：当前句和同组同时说话的另一个人按「谁先开口」
-                // 排序编号（cue.start 早的先拿 1，后开口的 2）；语音结束后探针
+                // 主对话组内编号：当前句和同组同时说话的所有人按「谁先开口」排序
+                // 编号（cue.start 早的先拿 1，后开口的 2、3…）；语音结束后探针
                 // 快照里没有这个说话人时，沿用这条录音在本组记住的编号。
-                let main_extra = same_topic_extras.into_iter().next();
+                let mut same_topic_extras = same_topic_extras;
+                same_topic_extras.sort_by(|left, right| {
+                    left.caption.cue.start.total_cmp(&right.caption.cue.start)
+                });
                 let current_number;
-                let extra_number;
+                let mut extra_numbers: Vec<Option<u8>> = vec![None; same_topic_extras.len()];
                 {
-                    let mut entries: Vec<(f64, u8, u32)> = Vec::new();
+                    let mut entries: Vec<(f64, u8, usize, u32)> = Vec::new();
                     if let Some(caption) = current.as_ref() {
                         entries.push((
                             caption.cue.start,
                             0,
+                            0,
                             current_meta.map(|(speaker, _)| speaker).unwrap_or(0),
                         ));
                     }
-                    if let Some(extra) = main_extra.as_ref() {
-                        entries.push((extra.caption.cue.start, 1, extra.speaker));
+                    for (index, extra) in same_topic_extras.iter().enumerate() {
+                        entries.push((extra.caption.cue.start, 1, index, extra.speaker));
                     }
                     entries.sort_by(|left, right| left.0.total_cmp(&right.0));
                     let mut current_assigned = None;
-                    let mut extra_assigned = None;
-                    for (_, slot, speaker) in entries {
+                    for (_, slot, extra_index, speaker) in entries {
                         let caption = if slot == 0 {
                             current.as_ref()
                         } else {
-                            main_extra.as_ref().map(|extra| &extra.caption)
+                            same_topic_extras.get(extra_index).map(|extra| &extra.caption)
                         };
                         let Some(caption) = caption else {
                             continue;
@@ -1356,40 +1359,46 @@ fn match_audio(
                         if slot == 0 {
                             current_assigned = number;
                         } else {
-                            extra_assigned = number;
+                            extra_numbers[extra_index] = number;
                         }
                     }
                     current_number = current_assigned;
-                    extra_number = extra_assigned;
                 }
 
-                // 主对话组最多两句：当前句 + 第二句。优先放同一场对话里此刻还
-                // 在说话的另一个人（和当前句一起点亮）；没有的话才放同一场对话的
-                // 上一句（已经说完就压暗）。
+                // 主对话组：当前句 + 同一场对话里此刻还在说话的所有人（都点亮）；
+                // 如果此刻没有其他人在说，才保留同一场对话的上一句（压暗）。
+                // 实际显示几句由高度决定，优先当前主对话组。
                 if let Some(main_topic) = current_topic {
                     companions.retain(|line| topic_of(line).is_none_or(|own| own == main_topic));
                 }
-                let mut main_second: Option<(Caption, Option<u8>, bool)> = None;
-                if let Some(extra) = main_extra {
-                    main_second = Some((extra.caption, extra_number, true));
-                } else if let Some(line) = companions.first() {
+                let previous_main = companions.first().cloned();
+                let mut main_companions: Vec<(Caption, Option<u8>, bool)> = Vec::new();
+                if !same_topic_extras.is_empty() {
+                    for (index, extra) in same_topic_extras.into_iter().enumerate() {
+                        main_companions.push((
+                            extra.caption,
+                            extra_numbers[index],
+                            true,
+                        ));
+                    }
+                } else if let Some(line) = previous_main {
                     let number = npc_speakers
                         .line_number_in(main_group, &line.audio_id)
                         .or_else(|| npc_speakers.line_number(&line.audio_id));
                     let active = active_ids.iter().any(|(audio_id, start)| {
                         audio_id == &line.audio_id && (start - line.cue.start).abs() <= 0.05
                     });
-                    main_second = Some((line.clone(), number, active));
+                    main_companions.push((line, number, active));
                 }
-                companions = main_second
-                    .as_ref()
-                    .map(|(caption, _, _)| vec![caption.clone()])
-                    .unwrap_or_default();
-                numbers.companions = main_second
+                companions = main_companions
+                    .iter()
+                    .map(|(caption, _, _)| caption.clone())
+                    .collect();
+                numbers.companions = main_companions
                     .iter()
                     .map(|(_, number, _)| *number)
                     .collect();
-                numbers.companions_active = main_second
+                numbers.companions_active = main_companions
                     .iter()
                     .map(|(_, _, active)| *active)
                     .collect();
@@ -1401,7 +1410,7 @@ fn match_audio(
                 if let Some(caption) = current.as_ref() {
                     shown_lines.push((caption.audio_id.clone(), caption.cue.start));
                 }
-                if let Some((caption, _, _)) = main_second.as_ref() {
+                for caption in companions.iter() {
                     shown_lines.push((caption.audio_id.clone(), caption.cue.start));
                 }
                 let already_shown = |shown: &[(String, f64)], caption: &Caption| {
@@ -1410,7 +1419,7 @@ fn match_audio(
                             && (start - caption.cue.start).abs() <= 0.05
                     })
                 };
-                for group in npc_groups.display(max_other_groups) {
+                for group in npc_groups.display(max_other_groups, now) {
                     if group.key == main_group {
                         continue;
                     }
@@ -1423,7 +1432,7 @@ fn match_audio(
                     // 组内按时间从旧到新编号：先说话的人拿 1；显示顺序仍是
                     // 最新句在前（`lines` 原顺序）。
                     let mut assigned: Vec<Option<u8>> = vec![None; count];
-                    for (slot, line) in lines.iter().enumerate().rev() {
+                    for (slot, line) in lines.iter().enumerate() {
                         if line.speaker == 0 {
                             continue;
                         }

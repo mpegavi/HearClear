@@ -196,20 +196,28 @@ fn dialogue_label_in(npc: bool, podcast: bool, locale: LabelLocale) -> &'static 
     }
 }
 
-/// 说话人编号转成上标数字（1–9）；超出范围不加。
-fn superscript_digit(number: u8) -> Option<char> {
-    Some(match number {
-        1 => '\u{00b9}',
-        2 => '\u{00b2}',
-        3 => '\u{00b3}',
-        4 => '\u{2074}',
-        5 => '\u{2075}',
-        6 => '\u{2076}',
-        7 => '\u{2077}',
-        8 => '\u{2078}',
-        9 => '\u{2079}',
-        _ => return None,
-    })
+/// 说话人编号转成上标数字（1–99）；0 或超出范围不加。
+fn superscript_digits(number: u8) -> Option<String> {
+    if number == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    for digit in number.to_string().chars() {
+        out.push(match digit {
+            '0' => '\u{2070}',
+            '1' => '\u{00b9}',
+            '2' => '\u{00b2}',
+            '3' => '\u{00b3}',
+            '4' => '\u{2074}',
+            '5' => '\u{2075}',
+            '6' => '\u{2076}',
+            '7' => '\u{2077}',
+            '8' => '\u{2078}',
+            '9' => '\u{2079}',
+            _ => return None,
+        });
+    }
+    Some(out)
 }
 
 /// 对话字幕的前缀标签：NPC 句带了说话人时直接用说话人的名字（「杰克：」），
@@ -241,8 +249,8 @@ pub fn dialogue_prefix(
     // 没有说话人名字的路人（「路人：」）右上角加说话人编号：上标数字宽度一致，
     // 正文整列对齐；有名字的角色（「杰克：」）不加。
     if npc && speaker.is_empty() {
-        if let Some(digit) = number.and_then(superscript_digit) {
-            body.push(digit);
+        if let Some(digits) = number.and_then(superscript_digits) {
+            body.push_str(&digits);
         }
     }
     if predicted {
@@ -664,6 +672,10 @@ mod tests {
         assert_eq!(
             dialogue_prefix(true, false, "", false, LabelLocale::ZhHans, Some(0)),
             "路人："
+        );
+        assert_eq!(
+            dialogue_prefix(true, false, "", false, LabelLocale::ZhHans, Some(10)),
+            "路人¹⁰："
         );
         assert_eq!(
             dialogue_prefix(false, false, "", false, LabelLocale::ZhHans, Some(1)),

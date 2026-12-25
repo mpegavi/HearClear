@@ -121,7 +121,7 @@ const en: Record<string, string> = {
   '1 组': '1 group',
   '2 组': '2 groups',
   '3 组': '3 groups',
-  '装好 ViceHook 并打开「读取游戏状态」后，在主对话上方分组显示附近其他对话（按离玩家由近到远，最多 3 组，不含当前对话组）；每组保留最近两句，正在说的句子点亮。高度不够时优先显示当前对话组，再按由近到远显示；关闭＝0 组': 'With ViceHook installed and "Read game state" on, show nearby other conversations in groups above the main one (nearest first, up to 3 groups, excluding the current group); each group keeps its latest two lines and the line still being spoken stays lit. When height is short, the current group is kept first, then the nearest groups. Off = 0 groups.',
+  '装好 ViceHook 并打开「读取游戏状态」后，在主对话上方分组显示附近其他对话（按离玩家由近到远，最多 3 组，不含当前对话组）；正在说的句子点亮，刚说完的句子按朗读时间停留后压暗。每组显示几句由 NPC 区域高度决定：放不下时优先当前对话组，再按由近到远显示；关闭＝0 组': 'With ViceHook installed and "Read game state" on, show nearby other conversations in groups above the main one (nearest first, up to 3 groups, excluding the current group); lines still being spoken stay lit while lines that just finished remain for their reading time before dimming. How many lines each group shows is decided by the NPC area height: when short, the current group comes first, then the nearest groups. Off = 0 groups.',
   '最多显示条数': 'Maximum lines',
   'NPC 字幕最多显示几行（含主行、其他对话组和历史句），范围 1–6，默认 2；放不下时先丢最远的其他对话组，再丢最旧的历史句，实际还受 NPC 区域高度限制': 'How many NPC subtitle lines to show (current line, other conversations and history), 1–6, default 2; when space runs out the farthest other conversation is dropped first, then the oldest history line. Also limited by the NPC area height.',
   '不显示': 'Off',
