@@ -92,6 +92,12 @@ unsafe extern "system" fn bootstrap(parameter: *mut c_void) -> u32 {
             return 1;
         };
         let log = directory.join("hearclear.log");
+        // 任何线程 panic 都先写进日志再退：否则覆盖层线程一死，字幕和快捷键
+        // 一起消失，日志里却什么都没有，根本没法查。
+        let hook_log = log.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            record(&hook_log, &format!("HearClear panic: {info}"));
+        }));
         record(&log, "HearClear DLL attached");
         record(
             &log,

@@ -518,7 +518,12 @@ impl HudPanel {
     #[cfg(any(windows, test))]
     pub(crate) fn fit_content(&mut self, required_height: i32) {
         let previous = self.bounds[3];
-        let height = required_height.clamp(previous, self.max_height);
+        // max_height 是「可用空间」的上限，可能比当前面板还矮——例如快捷键
+        // 提示条用 [width, 48] 建面板后把高度改成 48，而 place() 算出的可用
+        // 高度只有 41。下限不能高于上限，否则 i32::clamp 会 panic，一次 panic
+        // 就会把整个覆盖层线程打死（字幕全没、快捷键也失效）。
+        let ceiling = self.max_height.max(previous);
+        let height = required_height.clamp(previous, ceiling);
         if self.top_inset.is_none() {
             self.bounds[1] -= height - previous;
         }
@@ -745,6 +750,17 @@ mod tests {
             repositioned.bounds,
             [x, native_top - 10 - height, width, height]
         );
+    }
+
+    /// 快捷键提示条（toast）用 [width, 48] 建面板后把高度改成 48；量体时
+    /// 不能因为 max_height 比 48 小而 panic——一次 panic 会把整个覆盖层线程打死。
+    #[test]
+    fn fitting_a_short_panel_never_panics() {
+        let settings = Settings::default();
+        let mut panel = HudPanel::place(Module::Dialogue, [400, 48], &settings, None);
+        panel.bounds = [20, 20, 400, 48];
+        panel.fit_content(panel.bounds[3]);
+        assert_eq!(panel.bounds[3], 48);
     }
 
     #[test]
@@ -1339,7 +1355,9 @@ pub fn wrap_after_drag(module: Module, nominal: f64, scale: f64, start: f64, dx:
 
 fn quantize_wrap(nominal: f64, scale: f64, requested: f64) -> f64 {
     let scale = scale.clamp(0.5, 2.0);
-    let max_steps = (DESIGN_WIDTH / (nominal * scale) * 20.0).floor().min(30.0);
+    // 下限 10 档（约 50% 宽）不能高于上限：nominal 很大时上限会掉到 10 以下，
+    // clamp 会 panic（布局编辑器拖动时才会遇到，同样不能打死线程）。
+    let max_steps = (DESIGN_WIDTH / (nominal * scale) * 20.0).floor().min(30.0).max(10.0);
     (requested * 20.0).round().clamp(10.0, max_steps) / 20.0
 }
 
