@@ -1051,6 +1051,8 @@ impl CaptionWindow {
                                     None,
                                     RadioFrame::full(),
                                     None,
+                                    &[],
+                                    None,
                                 );
                                 drawn_heights = heights;
                                 drawn_parts = parts;
@@ -1158,6 +1160,7 @@ impl CaptionWindow {
         let mut shown_entries: Vec<FeedEntry> = broadcasts.clone();
         let mut frame = RadioFrame::full();
         let mut demoted_frame: Option<RadioFrame> = None;
+        let mut enter_eased: Option<f64> = None;
         if animate {
             if let Some(switch) = self.radio_switch.clone() {
                 let elapsed = now.saturating_duration_since(switch.started);
@@ -1205,6 +1208,7 @@ impl CaptionWindow {
                     let fraction =
                         ((elapsed - exit).as_secs_f64() / enter.as_secs_f64()).clamp(0.0, 1.0);
                     let eased = f64::from(ui_motion::ease_out_quint(fraction as f32));
+                    enter_eased = Some(eased);
                     let from = f64::from(RADIO_FADE_FLOOR);
                     let opacity =
                         (from + (255.0 - from) * eased).round().clamp(0.0, 255.0) as u8;
@@ -1231,17 +1235,23 @@ impl CaptionWindow {
                     };
                     // 被顶下去的那条：从满亮（或退场时的亮度）淡到旧行的灰度，
                     // 同时从右下方向左上方斜着滑回旧行的位置（块式缩进 → 旧行靠左）。
-                    let demoted_from = if same { 255.0 } else { from };
-                    let dimmed = (demoted_from
-                        + (f64::from(OLD_ROW_ALPHA) - demoted_from) * eased)
+                    // 起点接住退场结束时的亮度：跨身份时两者都是 35%；同身份时
+                    // 标签保持满亮、正文从 35% 接上，不出现亮度回跳。
+                    let target = f64::from(OLD_ROW_ALPHA);
+                    let label_start = if same { 255.0 } else { from };
+                    let body_start = from;
+                    let label_dim = (label_start + (target - label_start) * eased)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let body_dim = (body_start + (target - body_start) * eased)
                         .round()
                         .clamp(0.0, 255.0) as u8;
                     let remain = 1.0 - eased;
                     let dx = (remain * f64::from(RADIO_DEMOTED_RIGHT)).round() as i32;
                     let dy = (remain * f64::from(RADIO_DEMOTED_DROP)).round() as i32;
                     demoted_frame = Some(RadioFrame {
-                        label_opacity: dimmed,
-                        body_opacity: dimmed,
+                        label_opacity: label_dim,
+                        body_opacity: body_dim,
                         label_dx: dx,
                         label_dy: dy,
                         body_dx: dx,
@@ -1259,6 +1269,9 @@ impl CaptionWindow {
         let mut drawn_heights = Vec::new();
         let mut drawn_parts = Vec::new();
         let rows = &shown_entries;
+        // 上一帧实际画出来的各行高度：切句入场时用来算「各行原来在哪」，
+        // 让旧行从原位滑到新位置而不是瞬移。
+        let previous_heights = self.broadcast_heights.clone();
         self.render_content(
             panel.filter(|_| !broadcasts.is_empty()),
             font_family,
@@ -1284,6 +1297,8 @@ impl CaptionWindow {
                     leave_gap,
                     frame,
                     demoted_frame,
+                    &previous_heights,
+                    enter_eased,
                 );
                 paginated = paged;
                 drawn_heights = heights;
@@ -4560,6 +4575,8 @@ fn draw_broadcast_rows(
     leave: Option<(usize, i32)>,
     newest: RadioFrame,
     demoted: Option<RadioFrame>,
+    previous_heights: &[i32],
+    enter: Option<f64>,
 ) -> (bool, Vec<i32>, Vec<(String, usize)>, i32) {
     let lines = rows.iter().zip(pages.iter().copied()).map(|(entry, page)| {
         let age = now.saturating_duration_since(entry.arrived_at).as_secs();
@@ -4569,13 +4586,24 @@ fn draw_broadcast_rows(
             age.min(u32::MAX as u64) as u32,
         )
     });
-    draw_broadcasts(surface, style, lines, display, leave, newest, demoted)
+    draw_broadcasts(
+        surface,
+        style,
+        lines,
+        display,
+        leave,
+        newest,
+        demoted,
+        previous_heights,
+        enter,
+    )
 }
 
 fn same_radio_identity(left: &Caption, right: &Caption) -> bool {
     police_label(&left.cue.speaker) == police_label(&right.cue.speaker)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_broadcasts<'a>(
     surface: &mut Surface,
     style: HudPanel,
@@ -4584,6 +4612,8 @@ fn draw_broadcasts<'a>(
     leave: Option<(usize, i32)>,
     newest: RadioFrame,
     demoted: Option<RadioFrame>,
+    previous_heights: &[i32],
+    enter: Option<f64>,
 ) -> (bool, Vec<i32>, Vec<(String, usize)>, i32) {
     let height = surface.size()[1];
     let gap = if style.preview_scale_permille == 1000 {
@@ -4642,6 +4672,26 @@ fn draw_broadcasts<'a>(
         count
     };
     let drawn_lines: i32 = rows.iter().take(count).map(|(row, _)| row.lines).sum();
+    // 切句入场时：新条插在最前面，原来那一行会往上挪到旧行的位置。
+    // 用上一帧各行的实际高度算出每行「原来在哪」，动画开始时先画在原位，
+    // 再滑到新位置——不在切换那一帧跳一下。
+    let (new_tops, old_tops) = match enter {
+        Some(_) if !previous_heights.is_empty() => {
+            let tops = |heights: &[i32]| -> Vec<i32> {
+                let mut tops = Vec::with_capacity(heights.len());
+                let mut bottom = bottom_edge;
+                for height in heights {
+                    let top = bottom - *height;
+                    tops.push(top);
+                    bottom = top - gap;
+                }
+                tops
+            };
+            (tops(&heights), tops(previous_heights))
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    let enter_remain = enter.map_or(0.0, |eased| 1.0 - eased);
     // 最新一行贴底；旧行在它上方，随被移走行留下的空隙收拢。
     let mut bottom = bottom_edge;
     for (index, (row, is_newest)) in rows.iter().take(count).enumerate() {
@@ -4655,17 +4705,38 @@ fn draw_broadcasts<'a>(
         let top = bottom - full;
         let clip_top = top.max(top_edge);
         let clip_bottom = bottom.min(height);
+        // 旧行从上一帧的位置滑到新位置（换行/换条时整体高度会变）。
+        let slide_dy = match (old_tops.get(index.wrapping_sub(1)), new_tops.get(index)) {
+            (Some(old), Some(new)) if index >= 1 => {
+                ((*old - *new) as f64 * enter_remain).round() as i32
+            }
+            _ => 0,
+        };
         // 最新一条满亮、带竖线；被顶下去的那条在退位动画里从满亮淡到旧行
         // 的灰度，其余旧行一律灰色固定亮度。
         let (opacity, frame) = if index == 0 {
             (255u8, newest)
         } else if index == 1 {
             match demoted {
-                Some(frame) => (255u8, frame),
+                Some(frame) => (
+                    255u8,
+                    RadioFrame {
+                        label_dy: frame.label_dy + slide_dy,
+                        body_dy: frame.body_dy + slide_dy,
+                        ..frame
+                    },
+                ),
                 None => (OLD_ROW_ALPHA, RadioFrame::full()),
             }
         } else {
-            (OLD_ROW_ALPHA, RadioFrame::full())
+            (
+                OLD_ROW_ALPHA,
+                RadioFrame {
+                    label_dy: slide_dy,
+                    body_dy: slide_dy,
+                    ..RadioFrame::full()
+                },
+            )
         };
         surface.with_vertical_text_clip([clip_top, clip_bottom], |surface| {
             row.paint(surface, top, bottom, style, opacity, frame, *is_newest);
@@ -9318,6 +9389,8 @@ fn draw_sample(
                     display,
                     None,
                     RadioFrame::full(),
+                    None,
+                    &[],
                     None,
                 );
                 Some(lines)
