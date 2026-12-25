@@ -56,6 +56,7 @@
   --accent: #f97316;
   --accent-fg: #140900;
   --ok: #4ade80;
+  --info: #60a5fa;
   --warn: #fbbf24;
   --danger: #f87171;
 }
@@ -231,8 +232,9 @@ select {
 }
 
 .recognition-chip[data-mode='ok'] {
-  border-color: rgba(74, 222, 128, 0.45);
-  color: var(--ok);
+  border-color: rgba(96, 165, 250, 0.45);
+  border-color: color-mix(in srgb, var(--info) 45%, transparent);
+  color: var(--info);
 }
 
 .recognition-chip[data-mode='partial'] {
