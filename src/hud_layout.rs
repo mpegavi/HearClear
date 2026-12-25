@@ -343,7 +343,7 @@ impl HudPanel {
                     let gap = (width * 2 / 100).max(8);
                     let room = width - (radio_x + radio_width + gap);
                     let stacked = recent_police && styles.blocks.police_radio.position.is_none();
-                    // 方案 §06.2：默认卡宽 320（1080p 基准），按窗口高度等比缩放；
+                    // 默认卡宽 360（1080p 基准），按窗口高度等比缩放；
                     // 卡片高度内容自适应，但最高 420（同样按基准换算）。
                     let card_width = (f64::from(styles.police_card_width()) * f64::from(height)
                         / DESIGN_HEIGHT)
@@ -440,7 +440,7 @@ impl HudPanel {
             panel_width = panel_width.max(upstream_status_w);
             panel_height = panel_height.max(upstream_status_h);
         } else if module == Module::PoliceStatus {
-            // 方案 §06.2：卡宽默认 320（1080p 基准），可配 260–420，按当前窗口高度
+            // 卡宽默认 360（1080p 基准），可配 260–420，按当前窗口高度
             // 等比缩放；用户在布局里固定过模块尺寸时（下面的 `block.size`）仍以用户为准。
             let card_width = (f64::from(styles.police_card_width()) * f64::from(height)
                 / DESIGN_HEIGHT)
@@ -813,13 +813,13 @@ mod tests {
     }
 
     #[test]
-    fn the_police_card_is_320_wide_at_1080p_and_follows_the_setting() {
-        // 方案 §06.2：1080p 基准 320px，1440p 等比约 427px；设置里填的数按高度缩放。
+    fn the_police_card_is_360_wide_at_1080p_and_follows_the_setting() {
+        // 1080p 基准 360px，1440p 等比 480px；设置里填的数按高度缩放。
         let settings = Settings::default();
         let card = HudPanel::place(Module::PoliceStatus, [1920, 1080], &settings, None);
-        assert_eq!(card.bounds[2], 320);
+        assert_eq!(card.bounds[2], 360);
         let card = HudPanel::place(Module::PoliceStatus, [2560, 1440], &settings, None);
-        assert_eq!(card.bounds[2], 427);
+        assert_eq!(card.bounds[2], 480);
         let mut narrow = Settings::default();
         narrow.subtitle_styles.police_card_width = Some(260);
         let card = HudPanel::place(Module::PoliceStatus, [1920, 1080], &narrow, None);

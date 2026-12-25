@@ -348,7 +348,7 @@ export const tabs: TabDef[] = [
           {
             path: 'subtitle_styles.police_card_width',
             label: '警情卡宽度',
-            desc: '范围 260–420 像素，留空跟随默认（320）；只作用于静态常驻文字卡',
+            desc: '范围 260–420 像素，留空跟随默认（360）；只作用于静态常驻文字卡',
             control: 'number',
             nullable: true,
             min: 260,

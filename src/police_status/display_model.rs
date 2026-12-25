@@ -259,6 +259,14 @@ impl DisplayCard {
         self.next_temporal_change_at
             .map(|at| (at - self.built_at).max(0.0))
     }
+
+    /// 这张卡是不是「只剩事件、事件已过期」的已归档卡：停几秒后自动收起。
+    pub fn is_archive_only(&self) -> bool {
+        self.heading
+            .spans
+            .iter()
+            .any(|span| span.id == HEADING_ARCHIVE_ONLY_ID)
+    }
 }
 
 impl DisplayCard {
@@ -278,6 +286,11 @@ impl DisplayCard {
         texts
     }
 }
+
+/// 事件过期后，标题下「此前 · …」那行小字在标题片段里的身份。
+pub const HEADING_ARCHIVED_EVENT_ID: &str = "heading/archived";
+/// 只剩事件、事件也已过期时，整张卡进入「已归档」态的标题片段身份。
+pub const HEADING_ARCHIVE_ONLY_ID: &str = "heading/archive-only";
 
 /// 背景色（方案 §08.2）：`#121214`，62% 不透明（158/255）。
 pub const BACKGROUND_RGB: [u8; 3] = [0x12, 0x12, 0x14];

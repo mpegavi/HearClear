@@ -168,7 +168,7 @@ const en: Record<string, string> = {
   '动态状态卡': 'Dynamic status card',
   '常驻文字卡（静态）＝经典样式，警频条数与卡片宽度可调；动态状态卡＝新版样式，警频固定最多 3 行，显示条数与卡片宽度不可调': 'Persistent text card = classic style, police line count and card width adjustable; Dynamic status card = new style, police radio is capped at 3 lines and line count / card width are fixed.',
   '警情卡宽度': 'Card width',
-  '范围 260–420 像素，留空跟随默认（320）；只作用于静态常驻文字卡': '260–420 px, empty follows the default (320); only applies to the static persistent card.',
+  '范围 260–420 像素，留空跟随默认（360）；只作用于静态常驻文字卡': '260–420 px, empty follows the default (360); only applies to the static persistent card.',
   '警情卡宽度只作用于静态常驻文字卡（260–420 像素）。': 'Card width only applies to the static persistent card (260–420 px).',
   '警频播放期间若无通缉，警情卡……': 'While police radio plays without a wanted level, the card…',
   '重置': 'Reset',

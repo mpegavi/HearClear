@@ -200,6 +200,7 @@ pub fn select_visible_lines(lines: &[LogicalLine], capacity: i32) -> Vec<usize> 
 /// 没显示出来的情报条数（「还有 N 条」里的 N）。
 ///
 /// N 数的是情报条数，不是折行后的视觉行数（方案 V4 §04.3 / E16）。
+#[allow(dead_code)] // 渲染端按页直接算；契约与测试仍用这条。
 pub fn remaining_count(lines: &[LogicalLine], visible: &[usize]) -> usize {
     lines.len().saturating_sub(visible.len())
 }

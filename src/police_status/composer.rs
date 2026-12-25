@@ -2119,6 +2119,100 @@ fn event_tone(view: &FactView) -> Tone {
     }
 }
 
+/// 只剩重大事件时，事件过期后「已归档」卡再停留多久（秒）才收起。
+pub(crate) const ARCHIVE_EVENT_HOLD_SEC: f64 = 9.0;
+
+/// 事件过期后收成标题下的一行小字：「此前 · …」。
+///
+/// 事件块 30 秒收起后不再占一块版面，但它的内容仍值得留在标题下提醒几秒
+/// 到整轮清空（或追捕结束）；颜色用历史灰蓝，和普通标题/正文区分开。
+pub(crate) fn archived_event_note(text: &str) -> DisplaySpan {
+    let text = format!("此前 · {text}");
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in text
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&(Tone::Historical as u8)))
+    {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    DisplaySpan {
+        id: super::display_model::HEADING_ARCHIVED_EVENT_ID.to_owned(),
+        fact_refs: Vec::new(),
+        text,
+        tone: Tone::Historical,
+        freshness: lifecycle::Freshness::Historical,
+        certainty: Certainty::Unknown,
+        semantic_revision: hash.max(1),
+        component: String::new(),
+        component_revision: 0,
+        last_changed_at: 0.0,
+    }
+}
+
+/// 只剩事件、事件也已过期：整张卡转成「重大事件 · 已归档」，停几秒再淡出。
+///
+/// 以前 Event 行到 30 秒隐藏时整张卡直接消失；这张归档卡给用户一个明确的
+/// 收尾（「事件还在，但已经不再更新」），而不是毫无预兆地闪没。
+pub(crate) fn archived_event_card(
+    text: &str,
+    observed_at: f64,
+    heading: &Heading,
+    incident_epoch: &str,
+    now: f64,
+) -> DisplayCard {
+    let mut card = compose(&[], heading, incident_epoch, now);
+    if let Some(span) = card.heading.spans.first_mut() {
+        span.id = super::display_model::HEADING_ARCHIVE_ONLY_ID.to_owned();
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in text
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&(Tone::Historical as u8)))
+    {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    card.blocks.push(DisplayBlock {
+        id: "event".to_owned(),
+        kind: BlockKind::Event,
+        label: "事件".to_owned(),
+        priority: 0,
+        layout: Layout::Rows,
+        lines: vec![DisplayLine {
+            id: "event/archived".to_owned(),
+            spans: vec![DisplaySpan {
+                id: "event/archived/s0".to_owned(),
+                fact_refs: Vec::new(),
+                text: text.to_owned(),
+                tone: Tone::Historical,
+                freshness: lifecycle::Freshness::Historical,
+                certainty: Certainty::Unknown,
+                semantic_revision: hash.max(1),
+                component: String::new(),
+                component_revision: 0,
+                last_changed_at: observed_at,
+            }],
+            time: None,
+            age: None,
+            priority: 0,
+        }],
+        people: Vec::new(),
+    });
+    let hidden_at = observed_at
+        + lifecycle::rule("majorEvent", "", &BTreeMap::new())
+            .hide
+            .unwrap_or(30.0);
+    let until = hidden_at + ARCHIVE_EVENT_HOLD_SEC;
+    card.next_temporal_change_at = Some(
+        card.next_temporal_change_at
+            .map_or(until, |at| at.min(until)),
+    );
+    card
+}
+
 /// 由事实视图组装整张卡的显示模型。
 #[allow(dead_code)]
 pub(crate) fn compose(

@@ -3369,12 +3369,47 @@ impl Intelligence {
         }
         let views = self.fact_views(now);
         if views.is_empty() {
+            // 只剩重大事件、事件也已过期：整张卡转成「重大事件 · 已归档」，
+            // 停留几秒再淡出，不再毫无预兆地直接消失。
+            if let Some((text, observed_at)) = self.archived_event(now) {
+                let hidden_at = observed_at
+                    + lifecycle::rule("majorEvent", "", &BTreeMap::new())
+                        .hide
+                        .unwrap_or(30.0);
+                if now >= hidden_at && now < hidden_at + composer::ARCHIVE_EVENT_HOLD_SEC {
+                    let heading = composer::Heading {
+                        text: "重大事件 · 已归档".to_owned(),
+                        tone: display_model::Tone::Ended,
+                        last_report_at: Some(observed_at),
+                        headline_at: Some(observed_at),
+                        next_change_at: None,
+                        neutral: false,
+                    };
+                    let mut card = composer::archived_event_card(
+                        &text,
+                        observed_at,
+                        &heading,
+                        &self.incident_epoch(),
+                        now,
+                    );
+                    card.fact_revision = self.fact_revision();
+                    self.trace_display_card(&card, &heading, now);
+                    return Some(card);
+                }
+            }
             return None;
         }
         let traits = traits_known(&self.fields, now);
         let context = self.status_context(now);
         let heading = composer::heading(&context, traits, self.updated);
         let mut card = composer::compose(&views, &heading, &self.incident_epoch(), now);
+        // 重大事件 30 秒过期收起后不再占一块，改成标题下的「此前 · …」一行小字。
+        // 只有当前没有在显示的 Event 行时才补，免得同一件事出现两次。
+        if views.iter().all(|view| view.kind != CardFieldKind::Event) {
+            if let Some((text, _)) = self.archived_event(now) {
+                card.heading.spans.push(composer::archived_event_note(&text));
+            }
+        }
         // 空标题卡兜底：没有任何阶段/目视信号，只有兜底标题「警情动态」，
         // 正文又全被生命周期或渲染规则挡掉时，不显示一张只有四个字的卡。
         if heading.neutral && card.blocks.is_empty() {
@@ -3512,6 +3547,45 @@ impl Intelligence {
                 }),
             );
         }
+    }
+
+    /// 已经过期收起的重大事件：返回（文字，首次出现时刻）。
+    ///
+    /// `majorEvent` 事实本身不按时间从仓库里删（只有整轮静默才清空），只是
+    /// 生命周期在 30 秒后把它隐藏。这里把隐藏的那条找回来，供「此前 · …」
+    /// 小字和「已归档」卡使用；有更新的就取最新的一条。
+    #[cfg(any(windows, test))]
+    fn archived_event(&self, now: f64) -> Option<(String, f64)> {
+        let mut latest: Option<(String, f64)> = None;
+        for (key, field) in &self.fields {
+            if key.target != "majorEvent" {
+                continue;
+            }
+            let freshness = lifecycle::view(
+                &key.target,
+                &key.detail,
+                &field.values,
+                field.observed_at,
+                now,
+            );
+            if freshness.state != lifecycle::Freshness::Hidden {
+                continue;
+            }
+            let Some(text) = field_text(key, &field.values) else {
+                continue;
+            };
+            let text = text.trim().to_owned();
+            if text.is_empty() {
+                continue;
+            }
+            if latest
+                .as_ref()
+                .is_none_or(|(_, at)| field.observed_at > *at)
+            {
+                latest = Some((text, field.observed_at));
+            }
+        }
+        latest
     }
 
     /// 输入事实的真实语义修订指纹：覆盖所有尚未被删除的事实（包括因自然
@@ -11559,6 +11633,73 @@ mod tests {
             "警员倒地",
             display_model::Tone::ThreatConfirmed
         ));
+    }
+
+    /// 事件 30 秒过期收起后，改成标题下的「此前 · …」一行小字，不再占事件块。
+    #[test]
+    fn an_expired_event_collapses_into_a_note_under_the_heading() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"radio_report","label":"北岸大桥发生枪击"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        status.apply(
+            reviewed(json!([{"target":"threat","values":{"label":"持械"}}])),
+            125.0,
+            125.0,
+        );
+        // 29 秒时事件仍在事件块里。
+        let before = status.display_card(129.0).expect("event still visible");
+        let before_text = snapshot(&before);
+        assert!(before_text.contains("[事件]"), "{before_text}");
+        assert!(!before_text.contains("此前"), "{before_text}");
+        // 35 秒时事件已过期：事件块收起，标题下多一行灰蓝小字。
+        let card = status.display_card(135.0).expect("display card");
+        let text = snapshot(&card);
+        assert!(text.contains("此前 · 北岸大桥发生枪击"), "{text}");
+        assert!(!text.contains("[事件]"), "{text}");
+        assert!(has_span(
+            &card,
+            "此前 · 北岸大桥发生枪击",
+            display_model::Tone::Historical
+        ));
+    }
+
+    /// 只剩事件一条时：过期后转「重大事件 · 已归档」，停 9 秒再收起。
+    #[test]
+    fn an_event_alone_goes_archived_then_disappears() {
+        let mut status = Status::default();
+        status.apply(
+            reviewed(json!([
+                {"target":"majorEvent","values":{"kind":"radio_report","label":"北岸大桥发生枪击"}}
+            ])),
+            100.0,
+            100.0,
+        );
+        let archived = status.display_card(132.0).expect("archived card");
+        assert!(archived.is_archive_only());
+        assert_eq!(archived.heading.spans[0].text, "重大事件 · 已归档");
+        assert!(archived.blocks.iter().any(|block| {
+            block.kind == display_model::BlockKind::Event
+                && block.lines.iter().any(|line| {
+                    line.spans
+                        .iter()
+                        .any(|span| span.text == "北岸大桥发生枪击")
+                })
+        }));
+        assert_eq!(
+            archived.seconds_until_temporal_change(),
+            Some(7.0),
+            "归档卡应停在 30+9 秒处收起"
+        );
+        assert!(status.display_card(138.0).is_some(), "归档停留期内应仍在");
+        assert!(
+            status.display_card(139.5).is_none(),
+            "30+9 秒之后归档卡应收起"
+        );
     }
 
     /// §7.5 / E15：目击者的话不能写成「确认持械」——来源比 `certainty` 更硬。

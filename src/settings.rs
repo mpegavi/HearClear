@@ -230,9 +230,9 @@ pub const POLICE_IDLE_SECONDS_RANGE: std::ops::RangeInclusive<u8> = 10..=90;
 /// 警情卡正文字号的百分比。卡片的所有尺寸都从字号派生，所以一个比例就够。
 pub const DEFAULT_POLICE_CARD_SCALE: u8 = 100;
 pub const POLICE_CARD_SCALE_RANGE: std::ops::RangeInclusive<u8> = 30..=250;
-/// 警情卡宽度（1080p 设计基准的像素）。方案 §06.2 默认 320，可配 260–420，
+/// 警情卡宽度（1080p 设计基准的像素）。默认 360（方案定稿由 320 加宽），可配 260–420，
 /// 同一设置下固定；一旦用户在布局里固定了模块尺寸，以用户固定值为准。
-pub const DEFAULT_POLICE_CARD_WIDTH: u16 = 320;
+pub const DEFAULT_POLICE_CARD_WIDTH: u16 = 360;
 pub const POLICE_CARD_WIDTH_RANGE: std::ops::RangeInclusive<u16> = 260..=420;
 const BOTTOM_MARGIN_RANGE: std::ops::RangeInclusive<f64> = 0.02..=0.45;
 
@@ -502,7 +502,7 @@ pub struct SubtitleStyles {
     /// 没给警情卡单独设正文字号时才生效；设了绝对字号就以它为准。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_card_scale: Option<u8>,
-    /// 警情卡宽度（1080p 基准像素，260–420，默认 320）。
+    /// 警情卡宽度（1080p 基准像素，260–420，默认 360）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub police_card_width: Option<u16>,
     /// 可选的报警情寿命覆盖文件（`police_lifecycle.json`），相对配置目录。
@@ -1422,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn the_police_card_width_defaults_to_320_and_stays_inside_its_range() -> Result<()> {
+    fn the_police_card_width_defaults_to_360_and_stays_inside_its_range() -> Result<()> {
         let root = std::env::temp_dir().join(format!("gamesub-width-{}", std::process::id()));
         fs::create_dir_all(&root)?;
         let file = root.join("hearclear.json");
@@ -1431,7 +1431,7 @@ mod tests {
             Settings::read(&file)?.subtitle_styles.police_card_width(),
             DEFAULT_POLICE_CARD_WIDTH
         );
-        assert_eq!(DEFAULT_POLICE_CARD_WIDTH, 320);
+        assert_eq!(DEFAULT_POLICE_CARD_WIDTH, 360);
         fs::write(&file, r#"{"subtitle_styles":{"police_card_width":380}}"#)?;
         assert_eq!(
             Settings::read(&file)?.subtitle_styles.police_card_width(),

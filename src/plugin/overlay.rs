@@ -18,7 +18,7 @@ use crate::{
     police_status::{
         card_review_window,
         display_model::{
-            self, BlockKind, DisplayCard, DisplayPerson, DisplaySpan, DisplayTime, Tone,
+            self, BlockKind, DisplayCard, DisplayLine, DisplayPerson, DisplaySpan, DisplayTime, Tone,
         },
         lifecycle::AGE_COLUMN_EM,
         render_policy::{self, RedrawReasons, RenderOutcome},
@@ -187,6 +187,10 @@ struct CaptionWindow {
     card_size_from: Option<(i32, Instant)>,
     card_page: usize,
     card_pages: usize,
+    /// 当前这一页从什么时候开始显示：每 6 秒轮换到下一页。
+    card_rotate_since: Option<Instant>,
+    /// 刚提交的页数变了：下一帧要再画一次，把页码点和轮换倒计时补上。
+    card_pages_pending: bool,
     /// 卡片输入消失后，退出淡出动画的起始时刻。
     card_exit_started: Option<Instant>,
     /// 这一版卡片到货的时刻。用来判断"卡片说的下一次时间变化"是不是已经到了
@@ -382,6 +386,8 @@ impl CaptionWindow {
             card_size_from: None,
             card_page: 0,
             card_pages: 1,
+            card_rotate_since: None,
+            card_pages_pending: false,
             card_exit_started: None,
             card_arrived: None,
             card_temporal_fired: None,
@@ -1535,6 +1541,8 @@ impl CaptionWindow {
         self.card_size_from = None;
         self.card_pages = 1;
         self.card_page = 0;
+        self.card_rotate_since = None;
+        self.card_pages_pending = false;
         self.last_rows.clear();
         self.ghost_rows.clear();
         self.line_since.clear();
@@ -1831,6 +1839,8 @@ impl CaptionWindow {
                                 Duration::ZERO,
                                 review_window,
                                 dim,
+                                0,
+                                CardFooter::default(),
                                 &std::collections::HashMap::new(),
                                 now,
                                 255,
@@ -1846,6 +1856,8 @@ impl CaptionWindow {
                 self.card = None;
                 self.card_pages = 1;
                 self.card_page = 0;
+                self.card_rotate_since = None;
+                self.card_pages_pending = false;
                 self.card_height = None;
                 self.card_target = None;
                 self.card_size_from = None;
@@ -1895,6 +1907,24 @@ impl CaptionWindow {
                 self.card_temporal_fired = None;
             }
         }
+        // 折叠页轮换：放不下的情报每 6 秒翻一页，不再永远看不到。
+        if std::mem::take(&mut self.card_pages_pending) {
+            reasons.visible_changed = true;
+        }
+        if reasons.content_changed || self.card_pages <= 1 {
+            if self.card_page != 0 {
+                self.card_page = 0;
+                reasons.visible_changed = true;
+            }
+            self.card_rotate_since = Some(now);
+        } else {
+            let since = *self.card_rotate_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= CARD_ROTATE {
+                self.card_page = (self.card_page + 1) % self.card_pages.max(1);
+                self.card_rotate_since = Some(now);
+                reasons.visible_changed = true;
+            }
+        }
         // 卡片自己说的"下一次时间变化"到了没有。
         //
         // 模型每 100ms 重建一次卡，正常情况下时间桶一变签名就跟着变；如果
@@ -1922,6 +1952,27 @@ impl CaptionWindow {
         } else {
             self.card_temporal_fired = None;
         }
+        // 底部右侧的动态提示：折叠页轮换倒计时 / 已归档卡收起倒计时。
+        let archive_in = card.as_ref().and_then(|card| {
+            if !card.is_archive_only() {
+                return None;
+            }
+            let total = card.seconds_until_temporal_change()?;
+            let arrived = *self.card_arrived.get_or_insert(now);
+            let spent = now.saturating_duration_since(arrived).as_secs_f64();
+            Some((total - spent).max(0.0).ceil() as u32)
+        });
+        let rotate_in = if self.card_pages > 1 {
+            let since = *self.card_rotate_since.get_or_insert(now);
+            let spent = now.saturating_duration_since(since).as_secs_f64();
+            Some((CARD_ROTATE.as_secs_f64() - spent).max(0.0).ceil() as u32)
+        } else {
+            None
+        };
+        let footer_info = CardFooter {
+            rotate_in,
+            archive_in,
+        };
         let elapsed = if card.is_some() && panel.is_some() {
             let since = *self.card_since.get_or_insert(now);
             now.saturating_duration_since(since)
@@ -2011,7 +2062,7 @@ impl CaptionWindow {
         // 被删除的事实，不能生成幽灵行（issue 07）。
         let mut folded_rows: Vec<u64> = Vec::new();
         let mut pages = self.card_pages;
-        // 不再按时间自动翻页：卡片始终显示第一页，剩下的折叠成「还有 N 条」。
+        let page = self.card_page;
         let outcome = self.render_content(
             panel.filter(|_| card.is_some()),
             font_family,
@@ -2053,6 +2104,8 @@ impl CaptionWindow {
                         card,
                         elapsed,
                         review_window,
+                        page,
+                        footer_info,
                         &motion,
                         now,
                         fade_in,
@@ -2125,9 +2178,14 @@ impl CaptionWindow {
                 self.card_size_from = pending_transition
                     .filter(|(_, start)| now.saturating_duration_since(*start) < CARD_GROW);
                 self.card = card;
+                let pages = pages.max(1);
+                if self.card_pages != pages {
+                    self.card_pages_pending = true;
+                }
                 self.card_pages = pages;
-                // 纯文字卡不分页：页号恒为第一页。
-                self.card_page = 0;
+                if self.card_page >= self.card_pages {
+                    self.card_page = 0;
+                }
             }
             render_policy::SnapshotAction::Reset => {
                 // 面板不在前台时每帧都会走到这里；按签名去重，只记一次
@@ -2149,6 +2207,8 @@ impl CaptionWindow {
                 self.card = None;
                 self.card_pages = 1;
                 self.card_page = 0;
+                self.card_rotate_since = None;
+                self.card_pages_pending = false;
                 self.card_height = None;
                 self.card_target = None;
                 self.card_size_from = None;
@@ -6659,6 +6719,120 @@ mod police_card_text_tests {
         Ok(())
     }
 
+    /// 放不下的情报分到后几页，每一条都能轮到；第一页仍是原来的优先级取舍。
+    #[test]
+    fn folded_facts_rotate_across_pages() -> Result<()> {
+        let mut surface = Surface::new(360, 220)?;
+        let panel = HudPanel::place(
+            Module::PoliceRadio,
+            [1920, 1080],
+            &Settings::default(),
+            None,
+        );
+        let card = card_with_long_facts(4);
+        let layout = CardLayout::measure(&mut surface, panel, &card);
+        let groups = layout.groups();
+        let pages = layout.pages(150, &groups);
+        assert!(pages.len() > 1, "四条情报放不下时应分成多页");
+        let mut seen: Vec<usize> = pages.iter().flatten().copied().collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            (0..groups.len()).collect::<Vec<_>>(),
+            "每一条情报都要能轮到"
+        );
+        let (rows, remaining) = layout.visible(150);
+        let mut first: Vec<usize> = pages[0]
+            .iter()
+            .flat_map(|&group| groups[group].rows.iter().copied())
+            .collect();
+        let mut shown = rows;
+        first.sort_unstable();
+        shown.sort_unstable();
+        assert_eq!(first, shown);
+        assert_eq!(remaining, groups.len() - pages[0].len());
+        Ok(())
+    }
+
+    /// 事件过期后收成标题下的「此前 · …」小字：独立一行、非粗体、小于主标题。
+    #[test]
+    fn an_archived_event_is_a_small_note_under_the_heading() -> Result<()> {
+        use crate::police_status::display_model::{
+            BlockKind, DisplayBlock, DisplayHeading, DisplayLine, DisplaySpan,
+            Layout as BlockLayout, HEADING_ARCHIVED_EVENT_ID,
+        };
+        use crate::police_status::lifecycle::Freshness;
+        let span = |id: &str, text: &str, tone: Tone| DisplaySpan {
+            id: id.to_string(),
+            fact_refs: Vec::new(),
+            text: text.to_string(),
+            tone,
+            freshness: Freshness::Historical,
+            certainty: crate::police_status::fact_view::Certainty::Confirmed,
+            semantic_revision: 0,
+            component: String::new(),
+            component_revision: 0,
+            last_changed_at: 0.0,
+        };
+        let card = DisplayCard {
+            incident_epoch: "round-1".to_string(),
+            heading: DisplayHeading {
+                spans: vec![
+                    span("heading/s0", "区域警戒 · 目标特征未知", Tone::Search),
+                    span(
+                        HEADING_ARCHIVED_EVENT_ID,
+                        "此前 · 北岸大桥发生枪击",
+                        Tone::Historical,
+                    ),
+                ],
+                tone: Tone::Search,
+                time: None,
+            },
+            blocks: vec![DisplayBlock {
+                id: "scene".to_string(),
+                kind: BlockKind::Scene,
+                label: String::new(),
+                priority: 0,
+                layout: BlockLayout::Rows,
+                lines: vec![DisplayLine {
+                    id: "scene/0".to_string(),
+                    spans: vec![span("scene/0/s0", "北岸大桥 · 东侧车道", Tone::Primary)],
+                    time: None,
+                    age: None,
+                    priority: 0,
+                }],
+                people: Vec::new(),
+            }],
+            last_effective_report_at: None,
+            next_temporal_change_at: None,
+            built_at: 0.0,
+            fact_revision: 0,
+        };
+        let mut surface = Surface::new(360, 220)?;
+        let panel = HudPanel::place(
+            Module::PoliceStatus,
+            [1920, 1080],
+            &Settings::default(),
+            None,
+        );
+        let layout = CardLayout::measure(&mut surface, panel, &card);
+        let last_index = layout.heading.len() - 1;
+        assert!(
+            layout.heading_note_start <= last_index,
+            "「此前」应有自己的一行"
+        );
+        assert_eq!(
+            String::from_utf16_lossy(&layout.heading[last_index].text),
+            "此前 · 北岸大桥发生枪击"
+        );
+        assert!(layout.heading_sizes[last_index] < layout.title_size);
+        assert_eq!(
+            layout.heading_sizes[last_index],
+            layout.heading_sizes[layout.heading_subtitle_start]
+        );
+        Ok(())
+    }
+
     #[test]
     fn long_bilingual_broadcast_keeps_both_languages_in_complete_pages() -> Result<()> {
         let mut surface = Surface::new(150, 108)?;
@@ -6885,8 +7059,16 @@ fn label_revision(label: &str) -> u64 {
 }
 
 struct CardLayout {
-    /// 卡头（标题折行时会有多行）。
+    /// 卡头（主标题 + 可选的副标题小字，各自可能折行）。
     heading: Vec<CardText>,
+    /// 每段卡头的字号。
+    heading_sizes: Vec<i32>,
+    /// 副标题从哪一段开始（没有副标题时等于 heading.len()）。
+    heading_subtitle_start: usize,
+    /// 「此前 · …」小字从哪一段开始（没有时等于 usize::MAX）。
+    heading_note_start: usize,
+    /// 小字和副标题之间的额外间距。
+    heading_note_gap: i32,
     heading_height: i32,
     /// 每一块的段名（已编码），画在正文左侧的缩进列里。
     labels: Vec<Vec<u16>>,
@@ -6899,6 +7081,8 @@ struct CardLayout {
     /// 每个块自己的段名列宽；段名只缩进本块，不让最宽的标签压缩其它区域。
     label_columns: Vec<i32>,
     footer_height: i32,
+    /// 已归档卡：底部常驻「无新情报 / 即将收起」一行，高度里要预留它。
+    reserve_footer: bool,
     /// 人物双列的列宽与列间距。
     columns: Option<(i32, i32)>,
 }
@@ -6937,22 +7121,123 @@ impl CardLayout {
             }
         };
         let title_size = style.heading_size.min(content_width.max(font)).max(1);
-        let heading = if style.paint.body.opacity == 0 || card.heading.spans.is_empty() {
-            Vec::new()
-        } else {
-            CardText::measure_spans_weighted(
+        let subtitle_size = ((title_size * 3) / 5).max(age_size + 1).min(title_size);
+        let mut heading: Vec<CardText> = Vec::new();
+        let mut heading_sizes: Vec<i32> = Vec::new();
+        let mut heading_subtitle_start = 0usize;
+        let mut heading_note_start = usize::MAX;
+        let mut heading_note_gap = 0i32;
+        if !(style.paint.body.opacity == 0 || card.heading.spans.is_empty()) {
+            // 「此前 · …」是事件过期后的小字提醒，单独占一行，不参与标题拆分。
+            let mut note_spans: Vec<DisplaySpan> = Vec::new();
+            let spans: Vec<DisplaySpan> = card
+                .heading
+                .spans
+                .iter()
+                .filter(|span| {
+                    if span.id == display_model::HEADING_ARCHIVED_EVENT_ID {
+                        note_spans.push((*span).clone());
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect();
+            // 已归档卡的「重大事件 · 已归档」整句都是主标题，不拆副标题。
+            let archive_only = spans
+                .iter()
+                .any(|span| span.id == display_model::HEADING_ARCHIVE_ONLY_ID);
+            // 长标题在「 · 」处拆成主标题 + 副标题小字（例如「区域警戒」/「目标特征未知」）。
+            let split = if archive_only {
+                None
+            } else {
+                spans
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, span)| span.text.find(" · ").map(|pos| (index, pos)))
+            };
+            let (title_spans, subtitle_spans): (Vec<DisplaySpan>, Vec<DisplaySpan>) = match split {
+                Some((index, pos)) => {
+                    let mut title = spans[..index].to_vec();
+                    let mut first = spans[index].clone();
+                    let rest = first.text[pos + 3..].to_owned();
+                    first.text = first.text[..pos].to_owned();
+                    title.push(first);
+                    let mut subtitle = Vec::new();
+                    if !rest.is_empty() {
+                        let mut head = spans[index].clone();
+                        head.text = rest;
+                        subtitle.push(head);
+                    }
+                    subtitle.extend(spans[index + 1..].iter().cloned());
+                    (title, subtitle)
+                }
+                None => (spans, Vec::new()),
+            };
+            // 右上角时间改成「更新于 X 秒前」。
+            let heading_time = card.heading.time.clone().map(|mut time| {
+                time.bucket_text = format!("更新于 {}", time.bucket_text);
+                time
+            });
+            let heading_age = if heading_time.is_some() {
+                let sample = encode("更新于 59 秒前");
+                (surface.text_width(&sample, age_size, false) + gap)
+                    .min((content_width / 2).max(1))
+            } else {
+                0
+            };
+            let title_rows = CardText::measure_spans_weighted(
                 surface,
-                &card.heading.spans,
-                card.heading.time.as_ref(),
+                &title_spans,
+                heading_time.as_ref(),
                 content_width,
                 [title_size, age_size],
-                age_column(title_size * 6),
+                heading_age,
                 true,
-            )
+            );
+            heading_sizes.extend(std::iter::repeat(title_size).take(title_rows.len()));
+            heading.extend(title_rows);
+            heading_subtitle_start = heading.len();
+            if !subtitle_spans.is_empty() {
+                let sub_rows = CardText::measure_spans_weighted(
+                    surface,
+                    &subtitle_spans,
+                    None,
+                    content_width,
+                    [subtitle_size, age_size],
+                    0,
+                    false,
+                );
+                heading_sizes.extend(std::iter::repeat(subtitle_size).take(sub_rows.len()));
+                heading.extend(sub_rows);
+            }
+            if !note_spans.is_empty() {
+                heading_note_start = heading.len();
+                heading_note_gap = (gap / 2).max(2);
+                let note_rows = CardText::measure_spans_weighted(
+                    surface,
+                    &note_spans,
+                    None,
+                    content_width,
+                    [subtitle_size, age_size],
+                    0,
+                    false,
+                );
+                heading_sizes.extend(std::iter::repeat(subtitle_size).take(note_rows.len()));
+                heading.extend(note_rows);
+            }
+        }
+        let heading_subtitle_start = heading_subtitle_start.min(heading.len());
+        let heading_note_start = if heading_note_start < heading.len() {
+            heading_note_start
+        } else {
+            usize::MAX
         };
-        let heading_height = heading.iter().map(|part| part.height).sum::<i32>();
+        let heading_height =
+            heading.iter().map(|part| part.height).sum::<i32>() + heading_note_gap;
         let footer_height = surface.measure(
-            &encode("还有 4 条"),
+            &encode("还有 4 条情报"),
             content_width,
             age_size,
             false,
@@ -6981,6 +7266,21 @@ impl CardLayout {
             labels.push(text);
             label_columns.push(column);
         }
+        // 段名列统一宽度：所有块共用最宽的那一列，正文起始列一致。
+        let uniform_column = label_columns.iter().copied().max().unwrap_or(0);
+        for column in label_columns.iter_mut() {
+            if *column > 0 {
+                *column = uniform_column;
+            }
+        }
+        // 没有时间戳的行不再预留时间列，文字不必因为空列提前折行。
+        let age_for = |line: &DisplayLine| {
+            if line.time.is_some() {
+                age_column(font * 6)
+            } else {
+                0
+            }
+        };
         let mut rows = Vec::new();
         let mut columns = None;
         for (index, block) in card.blocks.iter().enumerate() {
@@ -6994,7 +7294,7 @@ impl CardLayout {
                         line.time.as_ref(),
                         content_width,
                         [font, age_size],
-                        age_column(font * 6),
+                        age_for(line),
                     ) {
                         rows.push(CardRow {
                             block: index,
@@ -7025,7 +7325,7 @@ impl CardLayout {
                                         line.time.as_ref(),
                                         column_width,
                                         [font, age_size],
-                                        age_column(font * 6),
+                                        age_for(line),
                                     )
                                     .into_iter()
                                     .map(|text| (text, row_identity(&line.spans)))
@@ -7133,7 +7433,7 @@ impl CardLayout {
                             line.time.as_ref(),
                             content_width,
                             [font, age_size],
-                            age_column(font * 6),
+                            age_for(line),
                         ) {
                             rows.push(CardRow {
                                 block: index,
@@ -7166,7 +7466,7 @@ impl CardLayout {
                     line.time.as_ref(),
                     block_width,
                     [font, age_size],
-                    age_column(font * 6),
+                    age_for(line),
                 )
                 .into_iter()
                 .enumerate()
@@ -7186,6 +7486,10 @@ impl CardLayout {
         }
         Self {
             heading,
+            heading_sizes,
+            heading_subtitle_start,
+            heading_note_start,
+            heading_note_gap,
             heading_height,
             labels,
             label_columns,
@@ -7196,7 +7500,17 @@ impl CardLayout {
             title_size,
             label_size,
             footer_height,
+            reserve_footer: card.is_archive_only(),
             columns,
+        }
+    }
+
+    /// 已归档卡底部常驻一行；普通卡的 footer 只在折叠时出现。
+    fn reserved_footer(&self) -> i32 {
+        if self.reserve_footer {
+            self.footer_height + self.gap
+        } else {
+            0
         }
     }
 
@@ -7231,7 +7545,7 @@ impl CardLayout {
                 height
             })
             .sum::<i32>();
-        self.rows_top() + rows + self.padding
+        self.rows_top() + rows + self.padding + self.reserved_footer()
     }
 
     /// 把视觉行按逻辑情报分组：一条情报折成几行仍然是同一条（E16）。
@@ -7257,36 +7571,85 @@ impl CardLayout {
         groups
     }
 
-    /// 这一屏显示哪些视觉行，以及还有多少条情报没显示。
+    /// 折叠容量：全部放得下时返回 `None`（只有一页）。
+    fn folded_capacity(&self, height: i32, groups: &[CardGroup]) -> Option<i32> {
+        let available = height - self.rows_top() - self.padding - self.reserved_footer();
+        let total: i32 = groups.iter().map(|group| group.height.max(0)).sum();
+        if total <= available {
+            return None;
+        }
+        // 放不下时要给「还有 N 条」留一行，剩下的情报按优先级取舍。
+        Some((available - self.footer_height - self.gap).max(1))
+    }
+
+    /// 所有折叠页：每页是一组组号（按版面顺序）。
+    ///
+    /// 第一页沿用原来的按优先级取舍；第一页放不下的组按同样的优先级排到
+    /// 后面的页里，渲染端每 6 秒轮换一页，不会永远看不到。
+    fn pages(&self, height: i32, groups: &[CardGroup]) -> Vec<Vec<usize>> {
+        let count = groups.len();
+        if count == 0 {
+            return vec![Vec::new()];
+        }
+        let Some(capacity) = self.folded_capacity(height, groups) else {
+            return vec![(0..count).collect()];
+        };
+        let select = |candidates: &[usize]| -> Vec<usize> {
+            let logical: Vec<render_policy::LogicalLine> = candidates
+                .iter()
+                .map(|&group| render_policy::LogicalLine {
+                    id: groups[group].line,
+                    priority: groups[group].priority,
+                    height: groups[group].height,
+                })
+                .collect();
+            let mut chosen: Vec<usize> = render_policy::select_visible_lines(&logical, capacity)
+                .into_iter()
+                .map(|position| candidates[position])
+                .collect();
+            if chosen.is_empty() {
+                // 单独一条比整页还高：至少给它一页，不能永远看不到。
+                if let Some(&first) = candidates
+                    .iter()
+                    .min_by_key(|&&group| (groups[group].priority, group))
+                {
+                    chosen.push(first);
+                }
+            }
+            chosen.sort_unstable();
+            chosen
+        };
+        let mut pages = Vec::new();
+        let mut rest: Vec<usize> = (0..count).collect();
+        while !rest.is_empty() {
+            let chosen = select(&rest);
+            if chosen.is_empty() {
+                break;
+            }
+            rest.retain(|group| !chosen.contains(group));
+            pages.push(chosen);
+        }
+        if pages.is_empty() {
+            pages.push(Vec::new());
+        }
+        pages
+    }
+
+    /// 第一页显示哪些视觉行，以及还有多少条情报没显示（测试用）。
     ///
     /// - 整条裁剪：一条情报要么整条显示，要么整条不显示。
     /// - 跨区域按 `priority` 取舍：后面区域里更重要的情报可以顶掉前面区域里
     ///   不那么重要的情报。
     /// - 「还有 N 条」数的是情报条数，不是折行后的视觉行数。
+    #[allow(dead_code)] // 生产走 `pages` 分页；这条保留给布局测试。
     fn visible(&self, height: i32) -> (Vec<usize>, usize) {
         let groups = self.groups();
-        let logical: Vec<render_policy::LogicalLine> = groups
+        let pages = self.pages(height, &groups);
+        let rows = pages[0]
             .iter()
-            .map(|group| render_policy::LogicalLine {
-                id: group.line,
-                priority: group.priority,
-                height: group.height,
-            })
+            .flat_map(|&group| groups[group].rows.iter().copied())
             .collect();
-        // 全部放得下就全显示，不用留「还有 N 条」的位置。
-        let available = height - self.rows_top() - self.padding;
-        let total: i32 = logical.iter().map(|line| line.height.max(0)).sum();
-        if total <= available {
-            return ((0..self.rows.len()).collect(), 0);
-        }
-        // 放不下时要给「还有 N 条」留一行，剩下的情报按优先级取舍。
-        let capacity = (available - self.footer_height - self.gap).max(1);
-        let chosen = render_policy::select_visible_lines(&logical, capacity);
-        let mut rows = Vec::new();
-        for group in &chosen {
-            rows.extend_from_slice(&groups[*group].rows);
-        }
-        let remaining = render_policy::remaining_count(&logical, &chosen);
+        let remaining = groups.len().saturating_sub(pages[0].len());
         (rows, remaining)
     }
 }
@@ -7537,6 +7900,17 @@ const CARD_EXIT_FADE: Duration = Duration::from_millis(220);
 const CARD_FADE_IN: Duration = Duration::from_millis(150);
 /// 新增事实的文字淡入时长（需求 §8 表：新增事实 → 对应文字淡入）。
 const CARD_APPEAR: Duration = Duration::from_millis(150);
+/// 折叠页自动轮换的间隔：放不下的情报每 6 秒翻一页。
+const CARD_ROTATE: Duration = Duration::from_secs(6);
+
+/// 卡片底部右侧的动态提示：折叠页轮换倒计时 / 已归档卡收起倒计时。
+#[derive(Clone, Copy, Debug, Default)]
+struct CardFooter {
+    /// 距离下一页还有几秒（只有多页时有值）。
+    rotate_in: Option<u32>,
+    /// 已归档卡距离收起还有几秒。
+    archive_in: Option<u32>,
+}
 
 /// 退出动画的亮度系数：180ms 内从满亮平滑降到 0。
 fn exit_dim(elapsed: Duration) -> u8 {
@@ -7551,6 +7925,8 @@ fn draw_card(
     card: &DisplayCard,
     elapsed: Duration,
     review_window: Duration,
+    page: usize,
+    footer: CardFooter,
     motion: &std::collections::HashMap<u64, Duration>,
     now: Instant,
     fade_in: u8,
@@ -7565,6 +7941,8 @@ fn draw_card(
         elapsed,
         review_window,
         255,
+        page,
+        footer,
         motion,
         now,
         fade_in,
@@ -7613,6 +7991,8 @@ fn draw_card_dim(
     _elapsed: Duration,
     _review_window: Duration,
     dim: u8,
+    page: usize,
+    footer_info: CardFooter,
     motion: &std::collections::HashMap<u64, Duration>,
     now: Instant,
     fade_in: u8,
@@ -7626,7 +8006,15 @@ fn draw_card_dim(
     let padding = layout.padding;
     let right = width - padding;
     let bottom = layout.height().min(height);
-    let (visible_rows, remaining) = layout.visible(bottom);
+    let groups = layout.groups();
+    let pages = layout.pages(bottom, &groups);
+    let page = page % pages.len().max(1);
+    let visible_rows: Vec<usize> = pages[page]
+        .iter()
+        .flat_map(|&group| groups[group].rows.iter().copied())
+        .collect();
+    let remaining = groups.len().saturating_sub(pages[page].len());
+    let archive = card.is_archive_only();
     // 颜色只由片段语气决定（方案 §08.2），不再按中文关键词猜危险（D10）。
     let ink = |tone: Tone| {
         scale_alpha(
@@ -7646,7 +8034,7 @@ fn draw_card_dim(
     let separator_alpha = 90;
     // 直角细框淡黑底 + 四角框标（左上角随语气色）。
     let background = scale_alpha(
-        style.paint.prefix.police_ink(display_model::BACKGROUND_RGB, 150),
+        style.paint.prefix.police_ink(display_model::BACKGROUND_RGB, 166),
         dim,
     );
     surface.fill([0, 0, width, bottom], background);
@@ -7672,6 +8060,7 @@ fn draw_card_dim(
 
     let title_end = (padding + layout.heading_height).min(bottom);
     let mut title_top = padding;
+    let mut heading_index = 0usize;
     // 标题跟随语气色（追捕暖橙 / 警戒琥珀 / 历史灰蓝 / 结束灰）。
     let heading_rgb = |tone: Tone| match tone {
         Tone::Visual | Tone::Responding => [255, 155, 100],
@@ -7687,16 +8076,26 @@ fn draw_card_dim(
         )
     };
     for part in &layout.heading {
+        if heading_index == layout.heading_note_start {
+            title_top += layout.heading_note_gap;
+        }
         let end = (title_top + part.height).min(title_end);
+        let size = layout
+            .heading_sizes
+            .get(heading_index)
+            .copied()
+            .unwrap_or(layout.title_size);
+        let bold = heading_index < layout.heading_subtitle_start;
         part.draw(
             surface,
             [padding, title_top, right, end],
-            [layout.title_size, style.secondary_size],
-            true,
+            [size, style.secondary_size],
+            bold,
             &heading_ink,
             layout.gap,
             motion,
         );
+        heading_index += 1;
         title_top = end;
     }
     if layout.heading_height > 0 && !layout.rows.is_empty() {
@@ -7709,7 +8108,7 @@ fn draw_card_dim(
             ),
         );
     }
-    let footer = if remaining > 0 {
+    let footer = if remaining > 0 || archive || footer_info.rotate_in.is_some() {
         layout.footer_height + layout.gap
     } else {
         0
@@ -7759,12 +8158,16 @@ fn draw_card_dim(
     // 以便不生成删除幽灵行（issue 07）。
     let mut scheduled: Vec<(usize, i32, i32)> = Vec::new();
     let mut dropped_lines = 0usize;
-    for group in layout.groups() {
+    for group in &groups {
         let selected = group
             .rows
             .iter()
             .any(|&index| chosen.get(index).copied().unwrap_or(false));
         if !selected {
+            // 不在这一页的组也是折叠，不是被删除的事实，不生成幽灵行。
+            for &index in &group.rows {
+                folded_rows.push(layout.rows[index].identity);
+            }
             continue;
         }
         let mut trial_top = top;
@@ -7927,19 +8330,75 @@ fn draw_card_dim(
         );
     }
     if footer > 0 {
-        // 不翻页：高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
-        // N 是没显示的情报条数，不是折行后的视觉行数（方案 V4 §04.3 / E16）。
-        surface.text(
-            &encode(&format!("还有 {remaining} 条")),
-            [padding, limit + layout.gap, right, bottom - padding],
-            style.secondary_size,
-            false,
-            LEFT | SINGLE,
-            ink(Tone::Secondary),
-        );
+        let footer_bounds = [padding, limit + layout.gap, right, bottom - padding];
+        if archive {
+            // 事件已归档、只剩这一条：说清楚「没有新情报了，马上收起」。
+            surface.text(
+                &encode("无新情报"),
+                footer_bounds,
+                style.secondary_size,
+                false,
+                LEFT | SINGLE,
+                ink(Tone::Secondary),
+            );
+            if let Some(secs) = footer_info.archive_in {
+                surface.text(
+                    &encode(&format!("即将收起 · {secs}s")),
+                    footer_bounds,
+                    style.secondary_size,
+                    false,
+                    RIGHT | SINGLE,
+                    ink(Tone::Secondary),
+                );
+            }
+        } else {
+            // 高度不够时把剩下的情报折叠成一句「还有 N 条」，绝不静默丢弃。
+            // N 是没显示的情报条数，不是折行后的视觉行数（方案 V4 §04.3 / E16）。
+            surface.text(
+                &encode(&format!("还有 {remaining} 条情报")),
+                footer_bounds,
+                style.secondary_size,
+                false,
+                LEFT | SINGLE,
+                ink(Tone::Secondary),
+            );
+            if let Some(secs) = footer_info.rotate_in {
+                // 右侧：页码点 + 「N 秒后轮换」，每 6 秒换到下一页。
+                let label = encode(&format!("{secs} 秒后轮换"));
+                let label_width = surface.text_width(&label, style.secondary_size, false);
+                surface.text(
+                    &label,
+                    footer_bounds,
+                    style.secondary_size,
+                    false,
+                    RIGHT | SINGLE,
+                    ink(Tone::Secondary),
+                );
+                let dot = (style.secondary_size / 3).max(3);
+                let spacing = (dot / 2).max(2);
+                let (first, last) = if pages.len() <= 8 {
+                    (0, pages.len())
+                } else {
+                    let first = page.saturating_sub(3).min(pages.len() - 8);
+                    (first, first + 8)
+                };
+                let mut x = right - label_width - layout.gap - dot;
+                let top = limit + layout.gap;
+                let mid = (top + bottom - padding) / 2;
+                let dot_top = (mid - dot / 2).max(top);
+                for index in (first..last).rev() {
+                    let color = if index == page {
+                        heading_ink(Tone::Visual)
+                    } else {
+                        scale_alpha(ink(Tone::Secondary), 120)
+                    };
+                    surface.fill([x, dot_top, x + dot, (dot_top + dot).min(bottom - padding)], color);
+                    x -= dot + spacing;
+                }
+            }
+        }
     }
-    // 不分页：卡片只有一页，剩下的折叠成「还有 N 条」。
-    1
+    pages.len()
 }
 
 /// Renders the layout editor's sample content with the same painter as the HUD.
@@ -8736,6 +9195,8 @@ fn draw_sample(
                 &sample_display_card(),
                 Duration::ZERO,
                 card_review_window(settings.subtitle_styles.police_idle_seconds()),
+                0,
+                CardFooter::default(),
                 &std::collections::HashMap::new(),
                 Instant::now(),
                 255,
