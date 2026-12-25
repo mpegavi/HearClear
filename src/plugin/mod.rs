@@ -1257,12 +1257,22 @@ fn match_audio(
                 let topic_of = |caption: &Caption| stream.conversation_topic(&caption.audio_id);
                 let current_topic = current.as_ref().and_then(topic_of);
 
-                // 当前句的说话人编号。
+                // 当前句的说话人编号。语音结束后探针快照里就没有这个说话人了，
+                // 但字幕还会停留几秒；这时沿用这条录音记住的编号，不能在句中
+                // 从「路人¹：」掉回「路人：」。
                 let mut current_number = None;
-                if let (Some((speaker, _)), Some(caption)) = (current_meta, current.as_ref()) {
-                    let number = npc_speakers.number_for(speaker, now);
+                if let Some(caption) = current.as_ref() {
+                    let number = match current_meta {
+                        Some((speaker, _)) => {
+                            let number = npc_speakers.number_for(speaker, now);
+                            if number > 0 {
+                                npc_speakers.remember_line(&caption.audio_id, number);
+                            }
+                            number
+                        }
+                        None => npc_speakers.line_number(&caption.audio_id).unwrap_or(0),
+                    };
                     if number > 0 {
-                        npc_speakers.remember_line(&caption.audio_id, number);
                         current_number = Some(number);
                     }
                 }

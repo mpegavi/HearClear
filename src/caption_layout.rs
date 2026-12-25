@@ -238,8 +238,9 @@ pub fn dialogue_prefix(
             .trim()
             .to_string()
     };
-    // 路人（没有说话人名字）右上角加说话人编号：上标数字宽度一致，正文整列对齐。
-    if npc {
+    // 没有说话人名字的路人（「路人：」）右上角加说话人编号：上标数字宽度一致，
+    // 正文整列对齐；有名字的角色（「杰克：」）不加。
+    if npc && speaker.is_empty() {
         if let Some(digit) = number.and_then(superscript_digit) {
             body.push(digit);
         }
@@ -658,7 +659,7 @@ mod tests {
         );
         assert_eq!(
             dialogue_prefix(true, false, "杰克", false, LabelLocale::ZhHans, Some(1)),
-            "杰克\u{00b9}："
+            "杰克："
         );
         assert_eq!(
             dialogue_prefix(true, false, "", false, LabelLocale::ZhHans, Some(0)),
@@ -671,6 +672,15 @@ mod tests {
         assert_eq!(dialogue_prefix(true, false, "  ", false, LabelLocale::ZhHans, None), "路人：");
         assert_eq!(dialogue_prefix(true, false, " 杰克 ", false, LabelLocale::ZhHans, None), "杰克：");
         assert_eq!(dialogue_prefix(true, false, "播报员:", false, LabelLocale::ZhHans, None), "播报员：");
+        // 编号只加在没名字的路人上；有名字的角色不加。
+        assert_eq!(
+            dialogue_prefix(true, false, "", false, LabelLocale::ZhHans, Some(1)),
+            "路人¹："
+        );
+        assert_eq!(
+            dialogue_prefix(true, false, "杰克", false, LabelLocale::ZhHans, Some(1)),
+            "杰克："
+        );
         // 电台和播客保持频道标签，不拿说话人字段顶替。
         assert_eq!(dialogue_prefix(false, true, "杰克", false, LabelLocale::ZhHans, None), "播客：");
         assert_eq!(dialogue_prefix(false, false, "杰克", false, LabelLocale::ZhHans, None), "电台：");
