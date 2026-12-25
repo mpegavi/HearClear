@@ -76,8 +76,9 @@ const RADIO_EXIT: Duration = Duration::from_millis(80);
 const RADIO_ENTER_CROSS: Duration = Duration::from_millis(160);
 /// 切句时旧画面淡到的最低亮度：两段动画重叠，切换不黑屏。
 const RADIO_FADE_FLOOR: u8 = 89;
-/// 旧行退位时沿着对角线往右上归位的起点偏移（右移 / 下移像素）。
-const RADIO_DEMOTED_RIGHT: i32 = 14;
+/// 旧行退位时从新条文字列（竖线右侧）斜左上滑回旧行位置（与竖线左缘对齐）的
+/// 起点偏移：水平等于竖线 + 小缝的缩进，垂直略往下一点。
+const RADIO_DEMOTED_RIGHT: i32 = 8;
 const RADIO_DEMOTED_DROP: i32 = 8;
 const RADIO_ENTER_SAME: Duration = Duration::from_millis(140);
 /// 跨身份进入：标签从下方 6px 浮上来；正文从左侧 7px 滑入。
