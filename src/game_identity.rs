@@ -68,8 +68,13 @@ fn joaat(text: &str) -> u32 {
 }
 
 /// `audio_<bank>_<wave>`（可带 `_s<数字>` 变体后缀）拆成 (bank, wave)。
+/// 警频库的 id 带来源前缀（如 `central_approx_v1:audio_f2ee000_000194e5`），
+/// `audio_` 前面允许是冒号结尾的前缀，照样按 bank/wave 建索引。
 pub fn parse_audio_id(audio_id: &str) -> Option<(u64, u32)> {
-    let rest = audio_id.strip_prefix("audio_")?;
+    let rest = match audio_id.split_once("audio_") {
+        Some((prefix, rest)) if prefix.is_empty() || prefix.ends_with(':') => rest,
+        _ => return None,
+    };
     let base = match rest.rsplit_once("_s") {
         Some((left, suffix))
             if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) =>
@@ -98,6 +103,8 @@ pub struct GameSpeech {
     /// 对白上下文哈希与序号（没有可用的 wave 时按「声音 + 上下文 + 序号」定位）。
     pub context: u32,
     pub take: u32,
+    /// 这段语音的总时长（毫秒）；警频的 wave 会跨 bank 撞号，靠它区分同 wave 的多条。
+    pub duration_ms: u32,
     pub elapsed: f64,
     /// 这条语音是否属于警频 scanner（没有 scanner 锚点时按参考实现全部接受）。
     pub police: bool,
@@ -158,8 +165,19 @@ impl GameIdentityIndex {
     where
         I: IntoIterator<Item = (i64, String, String)>,
     {
+        Self::build_with_canonical(rows, &HashMap::new())
+    }
+
+    /// 同 `build`，但先把每个 track 折叠到它的规范代表（警频统一库的
+    /// `reference_sources` 多个变体共用同一个 audio_id）：这样同一录音的多个
+    /// 变体不会把自己算成「身份冲突」，wave/stream 查找能落到代表行。
+    pub fn build_with_canonical<I>(rows: I, canonical: &HashMap<i64, i64>) -> Self
+    where
+        I: IntoIterator<Item = (i64, String, String)>,
+    {
         let mut index = Self::default();
         for (track, audio_id, info) in rows {
+            let track = canonical.get(&track).copied().unwrap_or(track);
             index.tracks += 1;
             if let Some((bank, wave)) = parse_audio_id(&audio_id) {
                 insert_unique(&mut index.by_bank_wave, (bank, wave), track);
@@ -427,6 +445,15 @@ mod tests {
         );
         assert_eq!(parse_audio_id("audio_abc_12"), None);
         assert_eq!(parse_audio_id("radio_1"), None);
+        // 警频库的 id 带来源前缀，同样能拆出 bank/wave（否则警频身份索引是空的）。
+        assert_eq!(
+            parse_audio_id("central_approx_v1:audio_f2ee000_000194e5"),
+            Some((0xf2ee000, 0x000194e5))
+        );
+        assert_eq!(
+            parse_audio_id("officers_raw_v1:audio_f2ee000_000194e5_s2"),
+            Some((0xf2ee000, 0x000194e5))
+        );
     }
 
     #[test]
@@ -555,6 +582,23 @@ mod tests {
             index.speech_track(0x1443, wave, [0x99999999, 0], 0xedf87aed, 2, false),
             Some(9)
         );
+    }
+
+    #[test]
+    fn canonical_variants_share_one_identity() {
+        let info = r#"{"stream_id":"0x00000010"}"#;
+        let mut canonical = HashMap::new();
+        canonical.insert(2, 1);
+        let index = GameIdentityIndex::build_with_canonical(
+            [
+                (1, "officers_raw_v1:audio_a_00000010".to_owned(), info.to_owned()),
+                (2, "officers_generic_candidate_v1:audio_a_00000010".to_owned(), info.to_owned()),
+            ],
+            &canonical,
+        );
+        // 两个变体折叠到同一个代表行，不再算冲突。
+        assert_eq!(index.stream(0x10), Some(1));
+        assert_eq!(index.wave(0x10), Some(1));
     }
 
     #[test]

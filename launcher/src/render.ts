@@ -125,7 +125,7 @@ export function renderShell(): string {
         ${tabs
           .map(
             (tab) =>
-              `<button type="button" role="tab" class="tab" data-tab="${tab.id}" aria-controls="settings-content">${esc(tab.label)}</button>`,
+              `<button type="button" role="tab" class="tab" data-tab="${tab.id}" aria-controls="settings-content">${esc(tab.label)}<span class="tab-count" hidden></span></button>`,
           )
           .join('')}
         <span class="ul" id="tab-ul"></span>
@@ -2959,7 +2959,14 @@ function updateChrome(tab: TabDef): void {
   buttons.forEach((button) => {
     button.setAttribute('aria-selected', String(button.dataset.tab === tab.id))
     const def = tabs.find((item) => item.id === button.dataset.tab)
-    button.classList.toggle('has-changes', def ? changedCount(def) > 0 : false)
+    const count = def ? changedCount(def) : 0
+    button.classList.toggle('has-changes', count > 0)
+    const badge = button.querySelector<HTMLElement>('.tab-count')
+    if (badge) {
+      badge.textContent = String(count)
+      badge.hidden = count === 0
+      badge.title = count > 0 ? `${count} 项未保存` : ''
+    }
   })
 
   // 底线指示条跟随当前 tab。
@@ -3077,55 +3084,95 @@ async function verifyGameDataEnable(): Promise<void> {
   }
 }
 
-/// 频道页 / 关于页上的一句「当前识别方式」：用大白话说明当前走的是哪条路。
-function recognitionModeText(): string {
+type RecognitionKind = 'ok' | 'partial' | 'fingerprint'
+
+interface RecognitionModeInfo {
+  /** 顶栏常驻的短标签。 */
+  short: string
+  /** 频道页 / 关于页的完整说明。 */
+  text: string
+  /** 顶栏标签配色：ok＝蓝色（可用）；partial＝琥珀色（待确认/部分）；fingerprint＝灰色。 */
+  kind: RecognitionKind
+}
+
+/// 当前的识别方式：把设置（自动 / 只用游戏内获取 / 只用声纹识别）和 ViceHook 运行状态
+/// 合成界面要显示的三段文字。选「只用游戏内获取」（fingerprint_fallback=false）时，
+/// 文字和配色都要和自动模式区分开，不能再说「回退声纹识别」。
+function recognitionModeInfo(): RecognitionModeInfo {
   const enabled = getPath(state.settings, 'game_data') === true
-  if (!enabled) return '声纹识别（声纹库）'
+  const fallback = getPath(state.settings, 'fingerprint_fallback') !== false
+  const only = enabled && !fallback
+  if (!enabled) {
+    return { short: '识别方式：声纹识别', text: '声纹识别（声纹库）', kind: 'fingerprint' }
+  }
   const status = state.vicehook
-  if (status && !status.installed) return '声纹识别（还没安装游戏内获取组件）'
+  if (status && !status.installed) {
+    return only
+      ? { short: '识别方式：只用游戏内获取（未安装组件）', text: '只用游戏内获取（还没安装游戏内获取组件，不会有字幕）', kind: 'fingerprint' }
+      : { short: '识别方式：声纹识别（未安装组件）', text: '声纹识别（还没安装游戏内获取组件）', kind: 'fingerprint' }
+  }
   if (status && status.installed && !status.exports_ok) {
-    return '声纹识别（游戏内获取组件不兼容，需要更新）'
+    return only
+      ? { short: '识别方式：只用游戏内获取（组件需更新）', text: '只用游戏内获取（游戏内获取组件不兼容，需要更新；不会有字幕）', kind: 'fingerprint' }
+      : { short: '识别方式：声纹识别（组件需更新）', text: '声纹识别（游戏内获取组件不兼容，需要更新）', kind: 'fingerprint' }
   }
   const runtime = status?.runtime ?? state.channelLive?.game_data
-  if (runtime?.state === 'not_loaded') return '声纹识别（游戏内获取组件在游戏里没有加载）'
-  if (runtime?.state === 'incompatible') return '声纹识别（游戏内获取组件不兼容，需要更新）'
+  if (runtime?.state === 'not_loaded') {
+    return only
+      ? { short: '识别方式：只用游戏内获取（组件未加载）', text: '只用游戏内获取（游戏内获取组件在游戏里没有加载）', kind: 'fingerprint' }
+      : { short: '识别方式：声纹识别（组件未加载）', text: '声纹识别（游戏内获取组件在游戏里没有加载）', kind: 'fingerprint' }
+  }
+  if (runtime?.state === 'incompatible') {
+    return only
+      ? { short: '识别方式：只用游戏内获取（组件不兼容）', text: '只用游戏内获取（游戏内获取组件不兼容，需要更新；不会有字幕）', kind: 'fingerprint' }
+      : { short: '识别方式：声纹识别（组件不兼容）', text: '声纹识别（游戏内获取组件不兼容，需要更新）', kind: 'fingerprint' }
+  }
   if (runtime?.state === 'attached') {
     const detail = runtime.detail ?? ''
     if (/no usable anchors/i.test(detail)) {
-      return '声纹识别（游戏内获取组件已加载，但没匹配到音频锚点）'
+      return only
+        ? { short: '识别方式：只用游戏内获取（无锚点）', text: '只用游戏内获取（组件已加载，但没匹配到音频锚点；不会有字幕）', kind: 'fingerprint' }
+        : { short: '识别方式：声纹识别（无锚点）', text: '声纹识别（游戏内获取组件已加载，但没匹配到音频锚点）', kind: 'fingerprint' }
     }
     const probe = /game probe: anchors (\d+)\/(\d+)\s*\(radio=(true|false), speech=(true|false)\)/.exec(detail)
     if (probe) {
       const [, got, total, radio, speech] = probe
       if (radio === 'true' && speech === 'true') {
-        return `游戏内获取可用：音频锚点已对上（${got}/${total}）；对不上时回退声纹识别`
+        return only
+          ? { short: '识别方式：只用游戏内获取', text: `只用游戏内获取（音频锚点已对上 ${got}/${total}）；不回退声纹识别`, kind: 'ok' }
+          : { short: '识别方式：游戏内获取 + 声纹回退', text: `游戏内获取可用：音频锚点已对上（${got}/${total}）；对不上时回退声纹识别`, kind: 'ok' }
       }
       if (radio === 'true' || speech === 'true') {
-        return `游戏内获取部分可用：音频锚点 ${got}/${total}；其余回退声纹识别`
+        return only
+          ? { short: '识别方式：只用游戏内获取（部分锚点）', text: `只用游戏内获取（部分锚点 ${got}/${total}）；没有锚点的音频不会有字幕`, kind: 'partial' }
+          : { short: '识别方式：游戏内获取（部分）+ 声纹', text: `游戏内获取部分可用：音频锚点 ${got}/${total}；其余回退声纹识别`, kind: 'partial' }
       }
-      return `声纹识别（游戏内获取组件已加载，但音频锚点不可用：锚点 ${got}/${total}）`
+      return only
+        ? { short: '识别方式：只用游戏内获取（锚点不可用）', text: `只用游戏内获取（组件已加载，但音频锚点不可用：锚点 ${got}/${total}）`, kind: 'fingerprint' }
+        : { short: '识别方式：声纹识别（锚点不可用）', text: `声纹识别（游戏内获取组件已加载，但音频锚点不可用：锚点 ${got}/${total}）`, kind: 'fingerprint' }
     }
-    return '游戏内获取优先，对不上时回退声纹识别'
+    return only
+      ? { short: '识别方式：只用游戏内获取（待确认）', text: '只用游戏内获取；进一次游戏后确认是否生效', kind: 'partial' }
+      : { short: '识别方式：游戏内获取（待确认）', text: '游戏内获取优先，对不上时回退声纹识别', kind: 'partial' }
   }
-  return '游戏内获取优先；进一次游戏后确认是否生效'
+  return only
+    ? { short: '识别方式：只用游戏内获取（待确认）', text: '只用游戏内获取；进一次游戏后确认是否生效', kind: 'partial' }
+    : { short: '识别方式：游戏内获取（待游戏内确认）', text: '游戏内获取优先；进一次游戏后确认是否生效', kind: 'partial' }
+}
+
+/// 频道页 / 关于页上的一句「当前识别方式」：用大白话说明当前走的是哪条路。
+function recognitionModeText(): string {
+  return recognitionModeInfo().text
 }
 
 /// 顶栏常驻标签用的分类：ok＝游戏内获取可用；partial＝部分可用；fingerprint＝声纹识别。
-function recognitionModeKind(): 'ok' | 'partial' | 'fingerprint' {
-  const text = recognitionModeText()
-  if (text.startsWith('游戏内获取可用')) return 'ok'
-  if (text.startsWith('游戏内获取')) return 'partial'
-  return 'fingerprint'
+function recognitionModeKind(): RecognitionKind {
+  return recognitionModeInfo().kind
 }
 
 /// 顶栏常驻的一句短文案：在任何页面都能一眼看出现在用的是哪条路。
 function recognitionModeShort(): string {
-  const text = recognitionModeText()
-  if (text.startsWith('游戏内获取可用')) return '识别方式：游戏内获取 + 声纹回退'
-  if (text.startsWith('游戏内获取部分可用')) return '识别方式：游戏内获取（部分）+ 声纹'
-  if (text.startsWith('游戏内获取')) return '识别方式：游戏内获取（待游戏内确认）'
-  if (text.startsWith('声纹识别（游戏内获取组件已加载')) return '识别方式：声纹识别（游戏内获取不可用）'
-  return '识别方式：声纹识别（声纹库）'
+  return recognitionModeInfo().short
 }
 
 /// 「从游戏里直接读取」开关旁边那行：文件、导出检查（能立刻查）加游戏内验证结果。

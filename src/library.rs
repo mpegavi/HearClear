@@ -68,6 +68,43 @@ pub struct Library {
     /// 供游戏数据探针按身份直接找到字幕。
     #[allow(dead_code)]
     game_identity: crate::game_identity::GameIdentityIndex,
+    /// 电台/音乐：10ms 量化的「唯一时长桶」→ track。游戏内获取的 entry hash 在
+    /// 上游电台库里对不上任何字段时，按槽位时长兜底匹配长节目/歌曲（碰撞的桶为 None）。
+    duration_buckets: HashMap<u32, Option<i64>>,
+    /// 警频：wave 跨 bank 撞号时的候选（规范代表行, 时长毫秒）。不撞号的 wave
+    /// 走 game_identity 的 by_wave；只有撞号的才列在这里，用语音总时长挑唯一一条。
+    police_wave_alternates: HashMap<u32, Vec<(i64, u32)>>,
+}
+
+/// 同 wave 的警频候选里，按时长挑唯一最接近的一条（150ms 容差；并列或超差返回 None）。
+fn select_police_variant(candidates: &[(i64, u32)], duration_ms: u32) -> Option<i64> {
+    if duration_ms == 0 || duration_ms == u32::MAX {
+        return None;
+    }
+    let mut best: Option<(u32, i64)> = None;
+    let mut tied = false;
+    for &(track, ms) in candidates {
+        if ms == 0 {
+            continue;
+        }
+        let diff = ms.abs_diff(duration_ms);
+        if diff > 150 {
+            continue;
+        }
+        match best {
+            None => {
+                best = Some((diff, track));
+                tied = false;
+            }
+            Some((best_diff, _)) if diff < best_diff => {
+                best = Some((diff, track));
+                tied = false;
+            }
+            Some((best_diff, _)) if diff == best_diff => tied = true,
+            _ => {}
+        }
+    }
+    (!tied).then(|| best.map(|(_, track)| track)).flatten()
 }
 
 enum References {
@@ -926,12 +963,70 @@ impl Library {
             None
         };
         let mut identity_rows = Vec::new();
+        let mut duration_buckets: HashMap<u32, Option<i64>> = HashMap::new();
+        if matches!(channel, Channel::Radio | Channel::Music) {
+            if let Ok(mut rows) = database.prepare("SELECT n, duration, info FROM tracks") {
+                while rows.step().unwrap_or(false) {
+                    let track = rows.integer(0);
+                    let raw = serde_json::from_str::<serde_json::Value>(&rows.text(2))
+                        .ok()
+                        .and_then(|value| value.get("duration_estimate").and_then(|v| v.as_f64()))
+                        .unwrap_or((rows.real(1) - 0.04).max(0.0));
+                    if (1.0..7200.0).contains(&raw) {
+                        // 10ms 量化：游戏槽位读到的时长与库里的 duration_estimate 一致到 0.01s，
+                        // 同桶多条的（时长完全相同）标成 None，不猜。
+                        let bucket = (raw * 100.0).round() as u32;
+                        duration_buckets
+                            .entry(bucket)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(track));
+                    }
+                }
+            }
+        }
         if let Ok(mut rows) = database.prepare("SELECT n, id, info FROM tracks") {
             while rows.step().unwrap_or(false) {
                 identity_rows.push((rows.integer(0), rows.text(1), rows.text(2)));
             }
         }
-        let game_identity = crate::game_identity::GameIdentityIndex::build(identity_rows);
+        let game_identity = crate::game_identity::GameIdentityIndex::build_with_canonical(
+            identity_rows,
+            &variant_representative,
+        );
+        // 警频统一库：wave 会跨 bank 撞号（同 wave 下多个 bank 是不同录音）。
+        // 按 (wave, 规范代表行) 分组，只保留有多个不同代表的 wave，运行时用语音
+        // 总时长（150ms 容差、唯一最近）来挑；不撞号的 wave 由身份索引直接命中。
+        let mut police_wave_alternates: HashMap<u32, Vec<(i64, u32)>> = HashMap::new();
+        if police_aliases {
+            let mut wave_rows: Vec<(u32, i64, u32)> = Vec::new();
+            for (&row, raw) in &stream_identities {
+                let Some((_, wave)) = crate::game_identity::parse_audio_id(raw) else {
+                    continue;
+                };
+                let rep = variant_representative.get(&row).copied().unwrap_or(row);
+                let ms = tracks
+                    .get(&rep)
+                    .map(|track| (track.duration * 1000.0).round() as u32)
+                    .unwrap_or(0);
+                wave_rows.push((wave, rep, ms));
+            }
+            wave_rows.sort_unstable_by_key(|&(wave, rep, _)| (wave, rep));
+            let mut at = 0usize;
+            while at < wave_rows.len() {
+                let wave = wave_rows[at].0;
+                let mut group: Vec<(i64, u32)> = Vec::new();
+                while at < wave_rows.len() && wave_rows[at].0 == wave {
+                    let (_, rep, ms) = wave_rows[at];
+                    if group.last().map(|&(known, _)| known) != Some(rep) {
+                        group.push((rep, ms));
+                    }
+                    at += 1;
+                }
+                if group.len() > 1 {
+                    police_wave_alternates.insert(wave, group);
+                }
+            }
+        }
         Ok(Self {
             database,
             subtitles,
@@ -957,6 +1052,8 @@ impl Library {
             variant_groups,
             reference_identities,
             game_identity,
+            duration_buckets,
+            police_wave_alternates,
         })
     }
 
@@ -964,6 +1061,61 @@ impl Library {
     #[allow(dead_code)]
     pub fn game_identity(&self) -> &crate::game_identity::GameIdentityIndex {
         &self.game_identity
+    }
+
+    /// 电台/音乐槽位 → track：先按身份哈希（entry/stream）找；对不上再看槽位时长。
+    ///
+    /// 上游电台库的 `tracks.info` 里没有游戏录音的 entry hash（只有音乐库的
+    /// `game_recording.hash` 才有），所以游戏内获取只拿得到 entry/stream 时，
+    /// 用槽位时长在「唯一时长桶」（10ms 量化，同桶多条的不猜）里兜底匹配节目/歌曲。
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    /// 警频语音身份 → track：wave 不撞号时走身份索引；撞号（跨 bank 同 wave）时
+    /// 用这段语音的总时长（毫秒）在候选里挑唯一最接近的一条（150ms 容差）。
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub fn police_speech_track(
+        &self,
+        container: u32,
+        wave: u32,
+        voices: [u32; 2],
+        context: u32,
+        take: u32,
+        duration_ms: u32,
+    ) -> Option<i64> {
+        if let Some(track) = self
+            .game_identity
+            .speech_track(container, wave, voices, context, take, false)
+        {
+            return Some(track);
+        }
+        if wave == 0 || wave == u32::MAX {
+            return None;
+        }
+        let stream = wave & 0x1fff_ffff;
+        let candidates = self
+            .police_wave_alternates
+            .get(&stream)
+            .or_else(|| self.police_wave_alternates.get(&wave))?;
+        if let [single] = candidates.as_slice() {
+            return Some(single.0);
+        }
+        select_police_variant(candidates, duration_ms)
+    }
+
+    pub fn radio_track(&self, entry_hash: u32, stream_hash: u32, duration: f64) -> Option<i64> {
+        let identity = self.game_identity();
+        identity
+            .lookup_any_u32(entry_hash)
+            .or_else(|| identity.lookup_any_u32(stream_hash))
+            .or_else(|| identity.lookup_any_u32(stream_hash & 0x1fff_ffff))
+            .or_else(|| {
+                if !duration.is_finite() || !(1.0..7200.0).contains(&duration) {
+                    return None;
+                }
+                self.duration_buckets
+                    .get(&((duration * 100.0).round() as u32))
+                    .copied()
+                    .flatten()
+            })
     }
 
     pub fn mission_lyrics_path(&self) -> Option<&Path> {
@@ -1681,6 +1833,51 @@ mod tests {
         assert!(!text_agrees(&mut differing, "好的", "let's go"));
         let mut silent = None;
         assert!(!text_agrees(&mut silent, "", ""));
+    }
+
+    #[test]
+    fn police_wave_collisions_are_picked_by_duration() {
+        let candidates = [(10, 2_000), (20, 3_000), (30, 5_000)];
+        assert_eq!(super::select_police_variant(&candidates, 3_050), Some(20));
+        assert_eq!(super::select_police_variant(&candidates, 3_150), Some(20));
+        // 超过 150ms 容差、时长为 0 或并列都不猜。
+        assert_eq!(super::select_police_variant(&candidates, 3_151), None);
+        assert_eq!(super::select_police_variant(&candidates, 0), None);
+        assert_eq!(
+            super::select_police_variant(&[(10, 1_000), (20, 1_000)], 1_000),
+            None
+        );
+    }
+
+    #[test]
+    fn radio_track_falls_back_to_unique_duration_bucket() {
+        let dir = scratch("duration");
+        let config = crate::radio::EngineConfig::default();
+        let (_, recordings, _) = crate::builder::synthesize(4, 1.5, config.rate);
+        crate::builder::build_resource(&dir, Channel::Radio, &config, &recordings).unwrap();
+        // 0: 350.20s（唯一长节目）；1、2: 都是 47.41s（碰撞）；3: 10.06s（短广告，唯一）。
+        let db = crate::sqlite::Db::create(&dir.join("library.sqlite")).unwrap();
+        for (track, duration, estimate) in [
+            (0, 350.25, 350.2),
+            (1, 47.45, 47.41),
+            (2, 47.43, 47.41),
+            (3, 10.10, 10.06),
+        ] {
+            let mut row = db.prepare("UPDATE tracks SET duration=?1, info=?2 WHERE n=?3").unwrap();
+            row.real_arg(1, duration).unwrap();
+            row.text_arg(2, &format!("{{\"duration_estimate\":{estimate}}}")).unwrap();
+            row.integer_arg(3, track).unwrap();
+            row.step().unwrap();
+        }
+        drop(db);
+        let library = Library::open(&dir, "zh-Hans", Channel::Radio).unwrap();
+        // 哈希对不上时按时长兜底：唯一的长节目、短广告都能找到。
+        assert_eq!(library.radio_track(0xdead_beef, 0x1234, 350.20), Some(0));
+        assert_eq!(library.radio_track(0xdead_beef, 0x1234, 10.06), Some(3));
+        // 同桶多条的时长不猜。
+        assert_eq!(library.radio_track(0xdead_beef, 0x1234, 47.41), None);
+        // 库里没有的时长当然不匹配。
+        assert_eq!(library.radio_track(0xdead_beef, 0x1234, 22.45), None);
     }
 
     #[test]

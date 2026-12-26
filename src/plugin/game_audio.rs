@@ -378,6 +378,8 @@ struct SpeechSound {
     wave: u32,
     container: u32,
     elapsed_ms: u32,
+    /// 语音总时长（毫秒），警频 wave 撞号时用来区分具体是哪条。
+    duration_ms: u32,
 }
 
 fn resolve_speech_handle(mem: &Mem, anchors: &Anchors, handle: u64) -> Option<SpeechSound> {
@@ -430,11 +432,12 @@ fn resolve_speech_handle(mem: &Mem, anchors: &Anchors, handle: u64) -> Option<Sp
     } else {
         (0, 0)
     };
-    let [elapsed_ms, _duration_ms] = mem.copy::<[u32; 2]>(address + 0x114)?;
+    let [elapsed_ms, duration_ms] = mem.copy::<[u32; 2]>(address + 0x114)?;
     (mem.u32(generation_addr)? == generation).then_some(SpeechSound {
         wave,
         container,
         elapsed_ms,
+        duration_ms,
     })
 }
 
@@ -510,6 +513,7 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
         voices: [voice0, voice1],
         context,
         take,
+        duration_ms: sound.duration_ms,
         elapsed: f64::from(elapsed) / 1000.0,
         police,
         distance: 0.0,
@@ -993,6 +997,7 @@ mod tests {
             voices: [0, 0],
             context: 0,
             take: 0,
+            duration_ms: 0,
             elapsed: 0.5,
             police,
             distance: 0.0,

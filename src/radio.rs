@@ -4995,10 +4995,9 @@ impl Radio {
                 if !(state.position.is_finite() && state.position >= 0.0) {
                     return None;
                 }
-                let track = identity
-                    .lookup_any_u32(state.entry_hash)
-                    .or_else(|| identity.lookup_any_u32(state.stream_hash))
-                    .or_else(|| identity.lookup_any_u32(state.stream_hash & 0x1fff_ffff))?;
+                let track =
+                    self.library
+                        .radio_track(state.entry_hash, state.stream_hash, state.duration)?;
                 let position = if state.duration > 0.0 && state.position > state.duration {
                     state.duration
                 } else {
@@ -5017,14 +5016,26 @@ impl Radio {
                     if self.channel == Channel::Police && !speech.police {
                         continue;
                     }
-                    let Some(track) = identity.speech_track(
-                        speech.container,
-                        speech.wave,
-                        speech.voices,
-                        speech.context,
-                        speech.take,
-                        self.channel == Channel::Npc,
-                    ) else {
+                    let track = if self.channel == Channel::Npc {
+                        identity.speech_track(
+                            speech.container,
+                            speech.wave,
+                            speech.voices,
+                            speech.context,
+                            speech.take,
+                            true,
+                        )
+                    } else {
+                        self.library.police_speech_track(
+                            speech.container,
+                            speech.wave,
+                            speech.voices,
+                            speech.context,
+                            speech.take,
+                            speech.duration_ms,
+                        )
+                    };
+                    let Some(track) = track else {
                         continue;
                     };
                     if make(track, 0.0).is_none() {
