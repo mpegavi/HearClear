@@ -589,9 +589,35 @@ fn read_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
         && anchors.fn_resolve_ped_handle.is_some()
         && anchors.fn_get_speech_audio_entity.is_some()
     {
-        return read_ped_speeches(mem, anchors, &nearby);
+        let mut out = read_ped_speeches(mem, anchors, &nearby);
+        // 附近 ped 只有路人；警频通话在活动语音池里（owner 指向 scanner），
+        // per-ped 路径看不到。不补上这一路的话，只用游戏内获取时警频和警情卡
+        // 永远没有身份命中。只有认得出 scanner 锚点时才补，免得把路人的池条目
+        // 误标成警频。
+        if anchors.g_police_scanner.is_some() {
+            merge_pool_police_speeches(&mut out, read_pool_speeches(mem, anchors));
+        }
+        return out;
     }
     read_pool_speeches(mem, anchors)
+}
+
+/// 把活动语音池里的警频通话补进 per-ped 的结果（按 container+wave 去重，最多 8 条）。
+fn merge_pool_police_speeches(out: &mut Vec<GameSpeech>, pool: Vec<GameSpeech>) {
+    for speech in pool {
+        if !speech.police {
+            continue;
+        }
+        let duplicate = out
+            .iter()
+            .any(|known| known.container == speech.container && known.wave == speech.wave);
+        if !duplicate {
+            out.push(speech);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
 }
 
 fn read_pool_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
@@ -685,10 +711,20 @@ fn read_slot_play_time(mem: &Mem, anchors: &Anchors, sp: usize) -> Option<f64> {
     Some(((now - start_time) + offset).max(0.0))
 }
 
-fn read_radio(mem: &Mem, anchors: &Anchors) -> Option<GameRadioState> {
-    let mgr = mem.ptr(anchors.g_radio_manager_slot?)?;
+/// 电台探针读到的一种结果：真正在放、确认在放/切台（关电台），还是没读出来。
+/// 读不出来不能当成「关电台」——否则每次轮询都会把声纹识别刚上的字幕清掉。
+enum RadioProbe {
+    Playing(GameRadioState),
+    Off,
+    Unknown,
+}
+
+fn read_radio(mem: &Mem, anchors: &Anchors) -> RadioProbe {
+    let Some(mgr) = anchors.g_radio_manager_slot.and_then(|slot| mem.ptr(slot)) else {
+        return RadioProbe::Unknown;
+    };
     if mgr < GAME_FLOOR {
-        return None;
+        return RadioProbe::Unknown;
     }
     // 参考实现优先走 lock-free 的 GetPlayerRadioEntity；没有该锚点时退回
     // mgr+0x0F90 的指针槽位。
@@ -706,16 +742,22 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> Option<GameRadioState> {
         None => mem.ptr(mgr + 0x0F90).unwrap_or(0),
     };
     if ent < GAME_FLOOR || !mem.readable(ent, 0x3E0) {
-        return None;
+        return RadioProbe::Unknown;
     }
-    let powered_on = mem.u8(ent + 0x3D7)? != 0;
-    let radio_state = mem.u32(ent + 0x38C)?;
-    if !powered_on || radio_state == 0 || radio_state == 3 {
-        return None;
+    let Some(powered_on) = mem.u8(ent + 0x3D7) else {
+        return RadioProbe::Unknown;
+    };
+    let Some(radio_state) = mem.u32(ent + 0x38C) else {
+        return RadioProbe::Unknown;
+    };
+    if powered_on == 0 || radio_state == 0 || radio_state == 3 {
+        return RadioProbe::Off;
     }
-    let station = mem.ptr(ent + 0x01C0)?;
+    let Some(station) = mem.ptr(ent + 0x01C0) else {
+        return RadioProbe::Unknown;
+    };
     if station < GAME_FLOOR || !mem.readable(station, 0x3B0) {
-        return None;
+        return RadioProbe::Unknown;
     }
     let play_b = mem.f64(station + 0x398).unwrap_or(0.0);
     let mut best: Option<(i32, RadioSlot)> = None;
@@ -766,11 +808,18 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> Option<GameRadioState> {
             ));
         }
     }
-    let (_, slot) = best?;
+    let Some((_, slot)) = best else {
+        return RadioProbe::Unknown;
+    };
     if slot.state != 2 {
-        return None;
+        // 站台/曲目切换中：确认当前没有在放，可以立即清场。
+        return RadioProbe::Off;
     }
-    let play_time = slot.play_time?;
+    let Some(play_time) = slot.play_time else {
+        // 播放状态正常但时钟没读出来：不知道放到哪，按「没读出来」处理，
+        // 不清字幕（自动模式下会由声纹识别接管）。
+        return RadioProbe::Unknown;
+    };
     let entry_ptr = mem.ptr(slot.sp + 0x2F8).unwrap_or(0);
     let entry_hash = if entry_ptr >= GAME_FLOOR {
         mem.u32(entry_ptr + 8).unwrap_or(0)
@@ -788,9 +837,9 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> Option<GameRadioState> {
         0
     };
     if entry_hash == 0 && stream_hash == 0 {
-        return None;
+        return RadioProbe::Unknown;
     }
-    Some(GameRadioState {
+    RadioProbe::Playing(GameRadioState {
         entry_hash,
         stream_hash,
         position: play_time.max(0.0),
@@ -872,8 +921,20 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             snapshot.speeches = read_speeches(&mem, &anchors);
         }
         if anchors.has_radio {
-            snapshot.radio = read_radio(&mem, &anchors);
-            snapshot.radio_off = snapshot.radio.is_none();
+            match read_radio(&mem, &anchors) {
+                RadioProbe::Playing(state) => {
+                    snapshot.radio = Some(state);
+                    snapshot.radio_off = false;
+                }
+                RadioProbe::Off => {
+                    snapshot.radio = None;
+                    snapshot.radio_off = true;
+                }
+                RadioProbe::Unknown => {
+                    snapshot.radio = None;
+                    snapshot.radio_off = false;
+                }
+            }
         }
         if last_logged.elapsed() >= Duration::from_secs(2) {
             if let Some(radio) = &snapshot.radio {
@@ -918,5 +979,40 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         }
         publish(snapshot);
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn speech(container: u32, wave: u32, police: bool) -> GameSpeech {
+        GameSpeech {
+            container,
+            wave,
+            voices: [0, 0],
+            context: 0,
+            take: 0,
+            elapsed: 0.5,
+            police,
+            distance: 0.0,
+            speaker: 0,
+        }
+    }
+
+    #[test]
+    fn per_ped_speeches_keep_police_pool_speeches() {
+        let mut out = vec![speech(1, 0x10, false)];
+        merge_pool_police_speeches(
+            &mut out,
+            vec![
+                speech(2, 0x20, false),      // 路人的池条目，不补
+                speech(3, 0x30, true),       // 警频通话，补上
+                speech(1, 0x10, true),       // 和已有条目重复，不补
+            ],
+        );
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().any(|item| item.police && item.wave == 0x30));
+        assert!(!out.iter().any(|item| item.wave == 0x20));
     }
 }
