@@ -303,9 +303,7 @@ select {
   transform: translateX(calc(var(--x, 0px) + 4px)) skewX(var(--sk));
   border-radius: 5px;
   background: var(--slab);
-  transition:
-    transform 0.3s var(--ease),
-    width 0.3s var(--ease);
+  transition: transform 0.3s var(--ease);
   pointer-events: none;
   opacity: 0;
 }

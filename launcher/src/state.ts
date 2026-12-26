@@ -122,7 +122,7 @@ export function isDirty(): boolean {
 }
 
 /// 缺失字段与 null 在 Rust 侧都是 None，比较前统一成 null。
-const normalized = (value: unknown): unknown => (value === undefined ? null : value)
+export const normalized = (value: unknown): unknown => (value === undefined ? null : value)
 
 /// 某一行是否与默认值不同（「恢复默认」按钮与「恢复本页默认」按钮据此显示）。
 export function isModified(paths: string[]): boolean {

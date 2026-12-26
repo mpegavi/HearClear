@@ -32,6 +32,8 @@ const PAT_SOUND_POOL_BUCKETS: &str =
     "4C 8B 0D ? ? ? ? 4D 85 C9 74 D3 41 F6 C0 10 75 2B 4C 69 C2 D0 8A 00 00";
 const PAT_SPEECH_SOUND: &str =
     "48 8D 05 ? ? ? ? 48 8D 8E 26 01 00 00 48 89 06 C7 86 08 01 00 00 FF FF FF FF";
+const PAT_SCANNER_SPEECH_PHRASE: &str =
+    "48 8D 05 ? ? ? ? 48 8D 8E 60 02 00 00 48 89 06 E8 ? ? ? ? 48 89 F0 48 83 C4 20 5E C3";
 const PAT_ACTIVE_SPEECH_POOL: &str =
     "48 8B 05 ? ? ? ? 83 78 0C 00 0F 84 ? ? ? ? C5 FA 10 35";
 const PAT_CANCEL_ALL_POLICE_REPORTS_HASH: &str =
@@ -65,6 +67,7 @@ struct Anchors {
     g_sound_pool_buckets_slot: Option<usize>,
     g_sound_slot_stride: Option<usize>,
     vt_speech_sound: Option<usize>,
+    vt_scanner_speech_phrase: Option<usize>,
     g_active_speech_pool_slot: Option<usize>,
     fn_get_player_radio_entity: Option<usize>,
     g_police_scanner: Option<usize>,
@@ -320,6 +323,7 @@ fn resolve_anchors(api: MemoryApi) -> Anchors {
         (target >= api.game_base && target < end).then_some(target)
     };
     anchors.vt_speech_sound = rip_target(PAT_SPEECH_SOUND);
+    anchors.vt_scanner_speech_phrase = rip_target(PAT_SCANNER_SPEECH_PHRASE);
     anchors.g_active_speech_pool_slot = rip_target(PAT_ACTIVE_SPEECH_POOL);
     if let Some(addr) = raws(PAT_CANCEL_ALL_POLICE_REPORTS_HASH) {
         if addr >= api.game_base.saturating_add(0x15) {
@@ -350,6 +354,7 @@ fn anchor_count(anchors: &Anchors) -> (usize, usize) {
         anchors.g_sound_pool_buckets_slot,
         anchors.g_sound_slot_stride,
         anchors.vt_speech_sound,
+        anchors.vt_scanner_speech_phrase,
         anchors.g_active_speech_pool_slot,
         anchors.fn_get_player_radio_entity,
         anchors.g_police_scanner,
@@ -467,10 +472,65 @@ fn speech_playing(mem: &Mem, active: usize) -> bool {
         && mem.u32(active + 0x214) == Some(5)
 }
 
+/// 参考实现 `pointer_list`：头部存数组指针，+8 存 u16 数量/容量。
+fn pointer_list(mem: &Mem, header: usize) -> Option<(usize, usize)> {
+    let array = mem.ptr(header)?;
+    let [count, capacity] = mem.copy::<[u16; 2]>(header.checked_add(8)?)?;
+    let bytes = usize::from(count) * 8;
+    (count > 0 && count <= capacity && mem.readable(array, bytes))
+        .then_some((array, count as usize))
+}
+
+/// 警频 dispatch 的候选来源，声明顺序就是参考实现的优先级：
+/// 当前报告句 > scanner 活动列表 > 一次性语音 > 活动语音池兜底。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DispatchSource {
+    Phrase,
+    Scanner,
+    OneShot,
+    SpeechPool,
+}
+
+struct DispatchClip {
+    active: usize,
+    source: DispatchSource,
+    handle: u64,
+    speech: GameSpeech,
+    elapsed_ms: u32,
+    stopped: bool,
+}
+
+/// 同时播报的警频最多两条（与 `radio::POLICE_LANES` 一致）。
+const DISPATCH_LANES: usize = 2;
+
+/// 跨轮询保留当前选中的警频片段，避免同一句在多个候选间来回跳。
+#[derive(Default)]
+struct PoliceSelection {
+    selected: [Option<(usize, u32)>; DISPATCH_LANES],
+    elapsed: Vec<(usize, u32, u32)>,
+}
+
+struct DispatchSpeech {
+    speech: GameSpeech,
+    handle: u64,
+    elapsed_ms: u32,
+}
+
+fn dispatch_sound_playing(sound: &SpeechSound) -> bool {
+    !matches!(sound.elapsed_ms, 0 | u32::MAX)
+        && (sound.duration_ms == 0 || sound.elapsed_ms < sound.duration_ms)
+}
+
 /// 警频 scanner 专用的活动语音槽位读取（参考实现 `read_dispatch`）：
 /// 比路人语音放宽可读范围与播放位检查（scanner 槽位 state==5 即算在播），
 /// 并在播放器的多个语音槽位里挑与 wave 对得上的那一个音效（含时长）。
-fn read_dispatch_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech> {
+/// 只有音效真的在播（已播时间 > 0 且未到时长）才返回：scanner 槽位在排队
+/// 或已经结束时仍然留在活动池里，不设这道门槛就会把预排的其它警频全读出来。
+fn read_dispatch_speech(
+    mem: &Mem,
+    anchors: &Anchors,
+    active: usize,
+) -> Option<DispatchSpeech> {
     if !mem.readable(active, 0x218) || mem.u32(active + 0x214) != Some(5) {
         return None;
     }
@@ -490,8 +550,7 @@ fn read_dispatch_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<G
         {
             continue;
         }
-        let playing = !matches!(sound.elapsed_ms, 0 | u32::MAX)
-            && (sound.duration_ms == 0 || sound.elapsed_ms < sound.duration_ms);
+        let playing = dispatch_sound_playing(&sound);
         let rank = (!playing, !valid_wave(sound.wave));
         if selected.as_ref().is_none_or(|(_, _, best)| rank < *best) {
             selected = Some((slot, sound, rank));
@@ -505,42 +564,331 @@ fn read_dispatch_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<G
     } else {
         0
     };
-    if wave == 0 && (!valid_wave(context) || take == 0) {
+    let (slot, sound, _) = selected?;
+    if !valid_wave(wave) || !dispatch_sound_playing(&sound) {
         return None;
     }
     if mem.ptr(active + 0x1C8) != Some(player)
         || mem.u64(player + 0x1C8) != Some(primary_handle)
         || mem.copy::<[u32; 5]>(player + 0xA30)
             != Some([voice0, voice1, player_wave, context, take])
-        || selected
-            .as_ref()
-            .is_some_and(|(slot, sound, _)| mem.u64(*slot) != Some(sound.handle))
+        || mem.u64(slot) != Some(sound.handle)
     {
         return None;
     }
-    let elapsed_ms = selected.as_ref().map_or(0, |(_, sound, _)| sound.elapsed_ms);
-    if elapsed_ms == u32::MAX {
-        return None;
-    }
-    Some(GameSpeech {
-        container: selected.as_ref().map_or(0, |(_, sound, _)| sound.container),
-        wave,
-        voices: [voice0, voice1],
-        context,
-        take,
-        duration_ms: selected.as_ref().map_or(0, |(_, sound, _)| sound.duration_ms),
-        elapsed: f64::from(elapsed_ms) / 1000.0,
-        police: true,
-        distance: 0.0,
-        speaker: 0,
+    let elapsed_ms = sound.elapsed_ms;
+    Some(DispatchSpeech {
+        handle: sound.handle,
+        elapsed_ms,
+        speech: GameSpeech {
+            container: sound.container,
+            wave,
+            voices: [voice0, voice1],
+            context,
+            take,
+            duration_ms: sound.duration_ms,
+            elapsed: f64::from(elapsed_ms) / 1000.0,
+            police: true,
+            distance: 0.0,
+            speaker: 0,
+        },
     })
 }
 
-/// 一条活动语音槽位：与参考实现相同的字段；`wave` 优先取播放器上的值，
-/// 缺失时退回音效请求里的 wave，另用 `player+0xA38` 的布局兜底警频用语。
+/// 当前报告句（参考实现 `current_phrase`）：报告 → 句子 → 当前短语 → 活动语音槽位。
+fn current_scanner_phrase(mem: &Mem, report: usize, speech_type: usize) -> Option<usize> {
+    if !mem.readable(report, 0x78) || mem.u32(report + 0x54)? != 5 {
+        return None;
+    }
+    let sentence = mem.ptr(report + 0x70)?;
+    if !mem.readable(sentence, 0x90) {
+        return None;
+    }
+    let (phrases, count) = pointer_list(mem, sentence + 0x78)?;
+    let current = usize::try_from(mem.i32(sentence + 0x88)?).ok()?;
+    if current >= count {
+        return None;
+    }
+    let phrase = mem.ptr(phrases + current * 8)?;
+    if !mem.readable(phrase, 0x268)
+        || mem.ptr(phrase) != Some(speech_type)
+        || mem.u32(phrase + 0x54)? != 5
+    {
+        return None;
+    }
+    mem.ptr(phrase + 0x260)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OneShotList {
+    capacity: u32,
+    count: u32,
+    data: usize,
+}
+
+impl OneShotList {
+    fn read(mem: &Mem, header: usize) -> Option<Self> {
+        let [capacity, count] = mem.copy::<[u32; 2]>(header)?;
+        let data = mem.ptr(header + 8)?;
+        Some(Self {
+            capacity,
+            count,
+            data,
+        })
+    }
+
+    fn snapshot(self, mem: &Mem) -> Option<Vec<[usize; 3]>> {
+        let count = self.count as usize;
+        if self.count > self.capacity || count > SOUND_SLOTS * 0xF {
+            return None;
+        }
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if self.data < GAME_FLOOR || !mem.readable(self.data, count.checked_mul(0x18)?) {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(count);
+        for index in 0..count {
+            entries.push(mem.copy::<[usize; 3]>(self.data + index * 0x18)?);
+        }
+        Some(entries)
+    }
+}
+
+fn dispatch_stream(speech: &GameSpeech) -> u32 {
+    speech.wave & 0x1FFF_FFFF
+}
+
+fn add_dispatch_clip(
+    mem: &Mem,
+    anchors: &Anchors,
+    clips: &mut Vec<DispatchClip>,
+    active: usize,
+    source: DispatchSource,
+) {
+    if active == 0 || clips.iter().any(|clip| clip.active == active) {
+        return;
+    }
+    let Some(dispatch) = read_dispatch_speech(mem, anchors, active) else {
+        return;
+    };
+    // 同一条音效可能同时挂在报告句和 scanner 列表里，句柄 + stream 相同就只收一次。
+    if clips.iter().any(|clip| {
+        clip.handle == dispatch.handle
+            && dispatch_stream(&clip.speech) == dispatch_stream(&dispatch.speech)
+    }) {
+        return;
+    }
+    clips.push(DispatchClip {
+        active,
+        source,
+        handle: dispatch.handle,
+        elapsed_ms: dispatch.elapsed_ms,
+        speech: dispatch.speech,
+        stopped: false,
+    });
+}
+
+fn collect_scanner_one_shots(
+    mem: &Mem,
+    anchors: &Anchors,
+    scanner: usize,
+    clips: &mut Vec<DispatchClip>,
+) {
+    let Some(header) = scanner.checked_add(0x53A0) else {
+        return;
+    };
+    let Some(list) = OneShotList::read(mem, header) else {
+        return;
+    };
+    let Some(entries) = list.snapshot(mem) else {
+        return;
+    };
+    let before = clips.len();
+    for entry in &entries {
+        add_dispatch_clip(mem, anchors, clips, entry[0], DispatchSource::OneShot);
+    }
+    // 读取期间列表被重排或扩容就丢弃这一批，避免拿到错配的槽位。
+    let stable = OneShotList::read(mem, header).is_some_and(|again| {
+        again == list && list.snapshot(mem).as_deref() == Some(entries.as_slice())
+    }) && OneShotList::read(mem, header) == Some(list);
+    if !stable {
+        clips.truncate(before);
+    }
+}
+
+/// 兜底：参考实现只在有通缉星级或活动报告、且列表里没有正在播的片段时
+/// 才扫活动语音池，并且只认 owner 正好是 scanner+0x248 的槽位。
+fn collect_scanner_pool(
+    mem: &Mem,
+    anchors: &Anchors,
+    scanner: usize,
+    clips: &mut Vec<DispatchClip>,
+) {
+    let Some(owner) = scanner.checked_add(0x248) else {
+        return;
+    };
+    let Some(slot) = anchors.g_active_speech_pool_slot else {
+        return;
+    };
+    let Some(pool) = mem.ptr(slot) else {
+        return;
+    };
+    if pool < GAME_FLOOR || !mem.readable(pool, 0x34) {
+        return;
+    }
+    let Some([stride, capacity, used]) = mem.copy::<[u32; 3]>(pool + 8) else {
+        return;
+    };
+    let Some(flags) = mem.ptr(pool + 0x28) else {
+        return;
+    };
+    let Some(mask) = mem.u32(pool + 0x30) else {
+        return;
+    };
+    let Some(data) = mem.ptr(pool) else {
+        return;
+    };
+    if stride != 0x2C0
+        || used == 0
+        || used > capacity
+        || mask == 0
+        || !mem.readable(flags, capacity as usize * 4)
+        || !mem.readable(data, capacity as usize * stride as usize)
+    {
+        return;
+    }
+    let mut remaining = used;
+    for index in 0..capacity as usize {
+        let flag = mem.u32(flags + index * 4).unwrap_or(0);
+        if flag & mask != mask {
+            continue;
+        }
+        let active = data + index * stride as usize;
+        if mem.ptr(active + 0x1A8) == Some(owner) {
+            add_dispatch_clip(mem, anchors, clips, active, DispatchSource::SpeechPool);
+        }
+        remaining = remaining.saturating_sub(1);
+        if remaining == 0 {
+            break;
+        }
+    }
+}
+
+/// 参考实现的选择顺序 `(stopped, source, selected != id)`：优先来源等级，
+/// 再优先没卡住的片段，最后保持上一轮的选中项。同时最多选 `DISPATCH_LANES`
+/// 条：主路先选，剩下的再给第二路选，两条都按同一套优先级。
+fn choose_police_clips(
+    clips: &mut [DispatchClip],
+    selection: &mut PoliceSelection,
+) -> Vec<usize> {
+    for clip in clips.iter_mut() {
+        let (active, stream) = (clip.active, dispatch_stream(&clip.speech));
+        clip.stopped = selection
+            .elapsed
+            .iter()
+            .any(|&(known_active, known_stream, elapsed)| {
+                known_active == active && known_stream == stream && elapsed == clip.elapsed_ms
+            });
+    }
+    selection.elapsed = clips
+        .iter()
+        .map(|clip| (clip.active, dispatch_stream(&clip.speech), clip.elapsed_ms))
+        .collect();
+    let mut chosen: Vec<usize> = Vec::with_capacity(DISPATCH_LANES);
+    for lane in 0..DISPATCH_LANES {
+        let mut best: Option<((bool, DispatchSource, bool), usize)> = None;
+        for (index, clip) in clips.iter().enumerate() {
+            if chosen.contains(&index) {
+                continue;
+            }
+            let key = (clip.active, dispatch_stream(&clip.speech));
+            let current = selection.selected[lane] == Some(key);
+            if clip.stopped && !current {
+                continue;
+            }
+            let rank = (clip.stopped, clip.source, !current);
+            if best.as_ref().is_none_or(|(priority, _)| rank < *priority) {
+                best = Some((rank, index));
+            }
+        }
+        let Some((_, index)) = best else {
+            break;
+        };
+        chosen.push(index);
+        let clip = &clips[index];
+        selection.selected[lane] = Some((clip.active, dispatch_stream(&clip.speech)));
+    }
+    for lane in chosen.len()..DISPATCH_LANES {
+        selection.selected[lane] = None;
+    }
+    chosen
+}
+
+/// 读取当前正在播报的警频（参考实现 `dispatch_clips`）：
+/// 报告列表的当前句 > scanner 活动列表 > 一次性语音；列表里不够两条时，
+/// 才在有通缉星级或活动报告的前提下扫活动语音池兜底凑第二条。
+fn read_police_dispatch(
+    mem: &Mem,
+    anchors: &Anchors,
+    selection: &mut PoliceSelection,
+) -> Vec<GameSpeech> {
+    let Some(scanner) = anchors.g_police_scanner else {
+        selection.selected = [None; DISPATCH_LANES];
+        selection.elapsed.clear();
+        return Vec::new();
+    };
+    if !mem.readable(scanner, 0x53B0) {
+        selection.selected = [None; DISPATCH_LANES];
+        selection.elapsed.clear();
+        return Vec::new();
+    }
+    let mut clips = Vec::new();
+    let mut reports = 0usize;
+    if let Some((array, count)) = pointer_list(mem, scanner + 0x5390) {
+        reports = count;
+        if let Some(speech_type) = anchors.vt_scanner_speech_phrase {
+            for index in 0..count {
+                let Some(report) = mem.ptr(array + index * 8) else {
+                    continue;
+                };
+                let Some(active) = current_scanner_phrase(mem, report, speech_type) else {
+                    continue;
+                };
+                add_dispatch_clip(mem, anchors, &mut clips, active, DispatchSource::Phrase);
+            }
+        }
+    }
+    collect_scanner_one_shots(mem, anchors, scanner, &mut clips);
+    if let Some((array, count)) = pointer_list(mem, scanner + 0x248 + 0x10) {
+        for index in 0..count {
+            let Some(active) = mem.ptr(array + index * 8) else {
+                continue;
+            };
+            add_dispatch_clip(mem, anchors, &mut clips, active, DispatchSource::Scanner);
+        }
+    }
+    let wanted = crate::wanted::player_stars().unwrap_or(0);
+    if (wanted > 0 || reports > 0) && clips.len() < DISPATCH_LANES {
+        collect_scanner_pool(mem, anchors, scanner, &mut clips);
+    }
+    choose_police_clips(&mut clips, selection)
+        .into_iter()
+        .map(|index| clips[index].speech.clone())
+        .collect()
+}
+
+/// 一条活动语音槽位（路人语音）：`wave` 优先取播放器上的值，
+/// 缺失时退回音效请求里的 wave。
 fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech> {
     if !mem.readable(active, 0x2B0) || !speech_playing(mem, active) {
         return None;
+    }
+    if let Some(scanner) = anchors.g_police_scanner {
+        if mem.ptr(active + 0x1A8) == scanner.checked_add(0x248) {
+            return None;
+        }
     }
     let player = mem.ptr(active + 0x1C8)?;
     if !mem.readable(player, 0xA44) {
@@ -549,36 +897,18 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
     let handle = mem.u64(player + 0x1C8)?;
     let sound = speech_sound(mem, anchors, player);
     let request = sound.as_ref().map_or(0, |sound| sound.wave);
-    // 与参考实现一致：活动池里属于警频 scanner 的槽位才按 dispatch 布局取 wave；
-    // 没有 scanner 锚点时按参考实现接受池里所有条目。
-    let owner = mem.ptr(active + 0x1A8).unwrap_or(0);
-    let police = match anchors.g_police_scanner {
-        Some(scanner) => owner
-            .checked_sub(scanner)
-            .is_some_and(|offset| matches!(offset, 0x248 | 0x55C0)),
-        None => true,
-    };
     let [voice0, voice1, npc_wave, context, take] = mem.copy::<[u32; 5]>(player + 0xA30)?;
-    let dispatch_wave = mem.u32(player + 0xA38).unwrap_or(0);
-    let (primary_wave, secondary_wave) = if police {
-        (dispatch_wave, npc_wave)
-    } else {
-        (npc_wave, dispatch_wave)
-    };
-    let mut wave = if valid_wave(primary_wave) {
-        primary_wave
-    } else if valid_wave(secondary_wave) {
-        secondary_wave
+    let wave = if valid_wave(npc_wave) {
+        npc_wave
+    } else if valid_wave(request) {
+        request
     } else {
         0
     };
-    if wave == 0 && valid_wave(request) {
-        wave = request;
-    }
-    if valid_wave(wave) && valid_wave(request) && (wave ^ request) & 0x1FFF_FFFF != 0 {
+    if wave == 0 && (!valid_wave(context) || take == 0) {
         return None;
     }
-    if wave == 0 && (!valid_wave(context) || take == 0) {
+    if valid_wave(wave) && valid_wave(request) && (wave ^ request) & 0x1FFF_FFFF != 0 {
         return None;
     }
     if mem.ptr(active + 0x1C8) != Some(player) || mem.u64(player + 0x1C8) != Some(handle) {
@@ -598,7 +928,7 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
         take,
         duration_ms: sound.duration_ms,
         elapsed: f64::from(elapsed) / 1000.0,
-        police,
+        police: false,
         distance: 0.0,
         speaker: 0,
     })
@@ -668,25 +998,28 @@ fn read_ped_speeches(
     out
 }
 
-fn read_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
+fn read_speeches(
+    mem: &Mem,
+    anchors: &Anchors,
+    selection: &mut PoliceSelection,
+) -> Vec<GameSpeech> {
+    let police = read_police_dispatch(mem, anchors, selection);
     // per-ped 路径可用时只看附近 ped 的语音（远处/背景的人天然被挡掉）；
     // 原生不可用或锚点缺失时退回活动语音池，保持原来的兜底行为。
     let (nearby_ready, nearby) = super::game_data::nearby_peds();
-    if nearby_ready
+    let mut out = if nearby_ready
         && anchors.fn_resolve_ped_handle.is_some()
         && anchors.fn_get_speech_audio_entity.is_some()
     {
-        let mut out = read_ped_speeches(mem, anchors, &nearby);
-        // 附近 ped 只有路人；警频通话在活动语音池里（owner 指向 scanner），
-        // per-ped 路径看不到。不补上这一路的话，只用游戏内获取时警频和警情卡
-        // 永远没有身份命中。只有认得出 scanner 锚点时才补，免得把路人的池条目
-        // 误标成警频。
-        if anchors.g_police_scanner.is_some() {
-            merge_pool_police_speeches(&mut out, read_pool_speeches(mem, anchors));
-        }
-        return out;
+        read_ped_speeches(mem, anchors, &nearby)
+    } else {
+        read_pool_speeches(mem, anchors)
+    };
+    // 附近 ped 只有路人；警频通话由 scanner 列表单独读取，再补进结果（最多两条）。
+    if !police.is_empty() {
+        merge_pool_police_speeches(&mut out, police);
     }
-    read_pool_speeches(mem, anchors)
+    out
 }
 
 /// 把活动语音池里的警频通话补进 per-ped 的结果（按 container+wave 去重，最多 8 条）。
@@ -739,26 +1072,21 @@ fn read_pool_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
     {
         return out;
     }
+    let scanner_owner = anchors
+        .g_police_scanner
+        .and_then(|scanner| scanner.checked_add(0x248));
     for index in 0..capacity as usize {
         let flag = mem.u32(flags + index * 4).unwrap_or(0);
         if flag & mask != mask {
             continue;
         }
         let active = data + index * stride as usize;
-        // 能认出 scanner 锚点时，属主指向 scanner 的槽位按警频 dispatch 布局读取
-        // （可读范围/在播判断比路人语音宽松，sound 也要在多个槽位里按 wave 挑）。
-        let owner = mem.ptr(active + 0x1A8).unwrap_or(0);
-        let scanner_owned = anchors.g_police_scanner.is_some_and(|scanner| {
-            owner
-                .checked_sub(scanner)
-                .is_some_and(|offset| matches!(offset, 0x248 | 0x55C0))
-        });
-        let speech = if scanner_owned {
-            read_dispatch_speech(mem, anchors, active)
-        } else {
-            read_speech(mem, anchors, active)
-        };
-        if let Some(speech) = speech {
+        // 警频 dispatch 由 scanner 列表单独读取；池里属于 scanner 的槽位跳过，
+        // 免得把预排/无关的警频通话当成路人语音或当前播报。
+        if scanner_owner.is_some_and(|owner| mem.ptr(active + 0x1A8) == Some(owner)) {
+            continue;
+        }
+        if let Some(speech) = read_speech(mem, anchors, active) {
             out.push(speech);
             if out.len() >= 8 {
                 break;
@@ -1006,8 +1334,10 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut last_radio = (0u32, 0u32);
     let mut last_speech = (0u32, 0u32);
     let mut last_logged = Instant::now() - Duration::from_secs(10);
+    let mut police_selection = PoliceSelection::default();
     loop {
         if !crate::wanted::game_data_enabled() {
+            police_selection = PoliceSelection::default();
             publish(GameAudioSnapshot::default());
             thread::sleep(POLL_INTERVAL);
             continue;
@@ -1017,7 +1347,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             ..GameAudioSnapshot::default()
         };
         if anchors.has_speech {
-            snapshot.speeches = read_speeches(&mem, &anchors);
+            snapshot.speeches = read_speeches(&mem, &anchors, &mut police_selection);
         }
         if anchors.has_radio {
             match read_radio(&mem, &anchors) {
@@ -1100,6 +1430,19 @@ mod tests {
         }
     }
 
+    fn clip(active: usize, source: DispatchSource, wave: u32, elapsed_ms: u32) -> DispatchClip {
+        let mut found = speech(1, wave, true);
+        found.elapsed = f64::from(elapsed_ms) / 1000.0;
+        DispatchClip {
+            active,
+            source,
+            handle: active as u64,
+            speech: found,
+            elapsed_ms,
+            stopped: false,
+        }
+    }
+
     #[test]
     fn per_ped_speeches_keep_police_pool_speeches() {
         let mut out = vec![speech(1, 0x10, false)];
@@ -1114,5 +1457,94 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().any(|item| item.police && item.wave == 0x30));
         assert!(!out.iter().any(|item| item.wave == 0x20));
+    }
+
+    #[test]
+    fn dispatch_sound_requires_an_audible_clock() {
+        let sound = |elapsed_ms, duration_ms| SpeechSound {
+            handle: 1,
+            wave: 0x10,
+            container: 1,
+            elapsed_ms,
+            duration_ms,
+        };
+        assert!(!dispatch_sound_playing(&sound(0, 1000)));
+        assert!(!dispatch_sound_playing(&sound(u32::MAX, 1000)));
+        assert!(!dispatch_sound_playing(&sound(1000, 1000)));
+        assert!(!dispatch_sound_playing(&sound(1200, 1000)));
+        assert!(dispatch_sound_playing(&sound(1, 1000)));
+        assert!(dispatch_sound_playing(&sound(400, 0)));
+    }
+
+    #[test]
+    fn dispatch_selection_picks_two_lanes_by_source_priority() {
+        let mut selection = PoliceSelection::default();
+        let mut clips = vec![
+            clip(20, DispatchSource::SpeechPool, 0x20, 100),
+            clip(30, DispatchSource::Scanner, 0x30, 200),
+            clip(40, DispatchSource::OneShot, 0x40, 300),
+            clip(10, DispatchSource::Phrase, 0x10, 400),
+        ];
+        // 同时播报最多两条：主路取当前报告句，第二路取 scanner 活动列表。
+        assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![3, 1]);
+        assert_eq!(
+            selection.selected,
+            [Some((10, 0x10)), Some((30, 0x30))]
+        );
+        // 下一轮所有片段都还在播：两条都保持原来的选择。
+        for (index, item) in clips.iter_mut().enumerate() {
+            item.elapsed_ms += 100 + index as u32;
+        }
+        assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![3, 1]);
+        // 报告句结束：scanner 列表那条升为主路，池兜底条目补第二路。
+        let mut remaining = vec![
+            clip(20, DispatchSource::SpeechPool, 0x20, 700),
+            clip(30, DispatchSource::Scanner, 0x30, 800),
+        ];
+        assert_eq!(choose_police_clips(&mut remaining, &mut selection), vec![1, 0]);
+        assert_eq!(
+            selection.selected,
+            [Some((30, 0x30)), Some((20, 0x20))]
+        );
+    }
+
+    #[test]
+    fn dispatch_selection_keeps_two_simultaneous_phrases_and_shrinks_to_one() {
+        let mut selection = PoliceSelection::default();
+        let mut clips = vec![
+            clip(10, DispatchSource::Phrase, 0x10, 100),
+            clip(11, DispatchSource::Phrase, 0x11, 150),
+            clip(20, DispatchSource::SpeechPool, 0x20, 600),
+        ];
+        // 两条同时播的报告句都保留，池兜底的第三条不能挤掉它们。
+        assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![0, 1]);
+        for item in clips.iter_mut() {
+            item.elapsed_ms += 200;
+        }
+        assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![0, 1]);
+        // 第一条结束：第二条从第二路升为主路，第二路让给剩下的候选。
+        let mut remaining = vec![
+            clip(11, DispatchSource::Phrase, 0x11, 700),
+            clip(20, DispatchSource::SpeechPool, 0x20, 900),
+        ];
+        assert_eq!(choose_police_clips(&mut remaining, &mut selection), vec![0, 1]);
+        assert_eq!(
+            selection.selected,
+            [Some((11, 0x11)), Some((20, 0x20))]
+        );
+    }
+
+    #[test]
+    fn dispatch_selection_ignores_a_stalled_non_selected_clip() {
+        let mut selection = PoliceSelection {
+            selected: [None, None],
+            elapsed: vec![(10, 0x10, 100)],
+        };
+        let mut clips = vec![
+            clip(10, DispatchSource::Phrase, 0x10, 100), // 已播时间没前进，已卡住
+            clip(20, DispatchSource::SpeechPool, 0x20, 50),
+        ];
+        assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![1]);
+        assert_eq!(selection.selected, [Some((20, 0x20)), None]);
     }
 }

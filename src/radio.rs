@@ -500,6 +500,8 @@ pub struct Radio {
     /// 游戏数据探针（ViceHook）这一拍给出的身份命中；有它时跳过指纹查询，
     /// 没有时照常走音频指纹。
     identity: Option<Match>,
+    /// 已经按哪一帧探针结果更新过第二路警频车道（同一帧结果不重复刷新）。
+    identity_partner_seen: Option<std::time::Instant>,
     locked: Option<Match>,
     cached: Option<Playable>,
     channel: Channel,
@@ -681,6 +683,8 @@ pub struct Radio {
     partner_view: Option<ViewId>,
     /// Cues for the partner line, loaded when it is first adopted.
     partner_cached: Option<Playable>,
+    /// 当前第二路警频车道是否由游戏数据探针建立（不是声纹复核出来的）。
+    partner_identity: bool,
     /// 这一窗里已经通过自己声学门的第二路提名。候选期只写这里，
     /// 不碰已提交的 `partner`：等主路这一窗确认落位时，`commit_lane` 再和
     /// 主路一起做联合拟合、车道规则与事实写入；主路没落位就随窗口丢掉。
@@ -3407,6 +3411,7 @@ impl Radio {
             analyzer: Analyzer::new(),
             pending: None,
             identity: None,
+            identity_partner_seen: None,
             locked: None,
             cached: None,
             channel,
@@ -3482,6 +3487,7 @@ impl Radio {
             partner: None,
             partner_view: None,
             partner_cached: None,
+            partner_identity: false,
             lane_proposals: Vec::new(),
             media_gate: crate::media_balance::MediaStereoGate::default(),
             media_filter: true,
@@ -4972,12 +4978,13 @@ impl Radio {
         found
     }
 
-    /// 把探针的一帧结果映射成本频道的一条已确认匹配；身份对不上返回 `None`。
-    fn game_identity_match(
+    /// 把探针的一帧结果映射成本频道的已确认匹配；身份对不上返回 `None`。
+    /// 警频最多同时给出两条：主路 + 第二路（`partner`），其它频道只有主路。
+    fn game_identity_matches(
         &self,
         snapshot: &crate::game_identity::GameAudioSnapshot,
         time: f64,
-    ) -> Option<Match> {
+    ) -> (Option<Match>, Option<Match>) {
         let identity = self.library.game_identity();
         let make = |track: i64, position: f64| {
             self.library.tracks.contains_key(&track).then(|| Match {
@@ -4991,51 +4998,42 @@ impl Radio {
         };
         match self.channel {
             Channel::Radio | Channel::Music => {
-                let state = snapshot.radio.as_ref()?;
+                let Some(state) = snapshot.radio.as_ref() else {
+                    return (None, None);
+                };
                 if !(state.position.is_finite() && state.position >= 0.0) {
-                    return None;
+                    return (None, None);
                 }
-                let track =
-                    self.library
-                        .radio_track(state.entry_hash, state.stream_hash, state.duration)?;
+                let Some(track) = self.library.radio_track(
+                    state.entry_hash,
+                    state.stream_hash,
+                    state.duration,
+                ) else {
+                    return (None, None);
+                };
                 let position = if state.duration > 0.0 && state.position > state.duration {
                     state.duration
                 } else {
                     state.position
                 };
-                make(track, position)
+                (make(track, position), None)
             }
-            Channel::Npc | Channel::Police => {
+            Channel::Npc => {
                 // 同时有多条语音时：NPC 优先离玩家近的说话人（per-ped 距离），
-                // 距离相同时再取已播时间更长的；警频仍按已播时间取最新。
+                // 距离相同时再取已播时间更长的。
                 let mut best: Option<(i64, f64, f32)> = None;
                 for speech in &snapshot.speeches {
-                    if !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+                    if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
                         continue;
                     }
-                    if self.channel == Channel::Police && !speech.police {
-                        continue;
-                    }
-                    let track = if self.channel == Channel::Npc {
-                        identity.speech_track(
-                            speech.container,
-                            speech.wave,
-                            speech.voices,
-                            speech.context,
-                            speech.take,
-                            true,
-                        )
-                    } else {
-                        self.library.police_speech_track(
-                            speech.container,
-                            speech.wave,
-                            speech.voices,
-                            speech.context,
-                            speech.take,
-                            speech.duration_ms,
-                        )
-                    };
-                    let Some(track) = track else {
+                    let Some(track) = identity.speech_track(
+                        speech.container,
+                        speech.wave,
+                        speech.voices,
+                        speech.context,
+                        speech.take,
+                        true,
+                    ) else {
                         continue;
                     };
                     if make(track, 0.0).is_none() {
@@ -5044,21 +5042,55 @@ impl Radio {
                     let better = match best {
                         None => true,
                         Some((_, elapsed, distance)) => {
-                            if self.channel == Channel::Npc {
-                                speech.distance < distance - 1e-3
-                                    || ((speech.distance - distance).abs() <= 1e-3
-                                        && speech.elapsed > elapsed)
-                            } else {
-                                speech.elapsed > elapsed
-                            }
+                            speech.distance < distance - 1e-3
+                                || ((speech.distance - distance).abs() <= 1e-3
+                                    && speech.elapsed > elapsed)
                         }
                     };
                     if better {
                         best = Some((track, speech.elapsed, speech.distance));
                     }
                 }
-                let (track, elapsed, _) = best?;
-                make(track, elapsed)
+                match best {
+                    Some((track, elapsed, _)) => (make(track, elapsed), None),
+                    None => (None, None),
+                }
+            }
+            Channel::Police => {
+                // 探针按「主路在前、第二路在后」给出同时在播的警频，这里按同一
+                // 顺序映射成两条车道；同一次发生或同一条录音不重复占第二条。
+                let mut found: Vec<Match> = Vec::with_capacity(POLICE_LANES);
+                for speech in &snapshot.speeches {
+                    if !speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+                        continue;
+                    }
+                    let Some(track) = self.library.police_speech_track(
+                        speech.container,
+                        speech.wave,
+                        speech.voices,
+                        speech.context,
+                        speech.take,
+                        speech.duration_ms,
+                    ) else {
+                        continue;
+                    };
+                    let Some(matched) = make(track, speech.elapsed) else {
+                        continue;
+                    };
+                    if found
+                        .iter()
+                        .any(|existing| self.same_occurrence(*existing, matched))
+                    {
+                        continue;
+                    }
+                    found.push(matched);
+                    if found.len() >= POLICE_LANES {
+                        break;
+                    }
+                }
+                let main = found.first().copied();
+                let partner = found.get(1).copied();
+                (main, partner)
             }
         }
     }
@@ -5521,6 +5553,7 @@ impl Radio {
         }
         self.partner = None;
         self.partner_view = None;
+        self.partner_identity = false;
     }
 
     fn set_partner(&mut self, candidate: Match, view: ViewId) {
@@ -5579,6 +5612,7 @@ impl Radio {
                 self.partner = None;
                 self.partner_view = None;
                 self.partner_cached = None;
+                self.partner_identity = false;
                 self.diag.candidates.continuation_ended += 1;
             }
         } else {
@@ -5590,6 +5624,81 @@ impl Radio {
     fn note_lane(&mut self, candidate: Match, time: f64) -> bool {
         let view = self.partner_view.unwrap_or(ViewId(self.view_probe as u16));
         self.note_lane_in_view(candidate, time, view)
+    }
+
+    /// 把探针同步过来的第二路警频接到第二车道。声纹路径的第二路靠候选池 +
+    /// 声学复核，这里直接用游戏数据给的身份；同一帧探针结果只更新一次，
+    /// 之后的时钟由车道自己按录音时长推进。
+    fn apply_identity_partner(
+        &mut self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+        partner: Option<Match>,
+        time: f64,
+    ) {
+        if self.channel != Channel::Police || POLICE_LANES < 2 {
+            return;
+        }
+        let fresh = snapshot.fresh() && snapshot.updated.is_some();
+        if !fresh {
+            if self.partner_identity {
+                self.clear_partner();
+                self.partner_cached = None;
+            }
+            self.identity_partner_seen = None;
+            return;
+        }
+        if self.identity_partner_seen == snapshot.updated {
+            return;
+        }
+        self.identity_partner_seen = snapshot.updated;
+        match partner {
+            Some(candidate) => {
+                if self
+                    .locked
+                    .is_some_and(|main| self.same_occurrence(main, candidate))
+                    || self
+                        .identity
+                        .is_some_and(|main| self.same_occurrence(main, candidate))
+                {
+                    if self.partner_identity {
+                        self.clear_partner();
+                        self.partner_cached = None;
+                    }
+                    return;
+                }
+                if self
+                    .partner
+                    .is_some_and(|existing| !self.same_occurrence(existing, candidate))
+                {
+                    self.clear_partner();
+                    self.partner_cached = None;
+                }
+                let view = self.partner_view.unwrap_or(ViewId(self.view_probe as u16));
+                self.partner_identity = self.note_lane_in_view(candidate, time, view);
+            }
+            None => {
+                if self.partner_identity {
+                    let promoted = self
+                        .identity
+                        .is_some_and(|main| {
+                            self.partner
+                                .is_some_and(|existing| self.same_occurrence(main, existing))
+                        })
+                        || self.locked.is_some_and(|main| {
+                            self.partner
+                                .is_some_and(|existing| self.same_occurrence(main, existing))
+                        });
+                    if promoted {
+                        // 原来的主路结束，第二路升成了主路：第二车道让出来。
+                        self.clear_partner();
+                        self.partner_cached = None;
+                    } else {
+                        // 探针不再列出第二路：让这条车道按自己的录音时长收尾。
+                        self.expire_partner_lane(time);
+                    }
+                }
+            }
+        }
     }
 
     fn note_lane_in_view(&mut self, candidate: Match, time: f64, view: ViewId) -> bool {
@@ -5799,6 +5908,7 @@ impl Radio {
             self.partner = None;
             self.partner_view = None;
             self.partner_cached = None;
+            self.partner_identity = false;
             return;
         }
         let Some(partner) = self.partner else {
@@ -5812,6 +5922,7 @@ impl Radio {
             self.partner = None;
             self.partner_view = None;
             self.partner_cached = None;
+            self.partner_identity = false;
             return;
         }
         // A partner whose own lane has not ended and whose evidence is still
@@ -5826,6 +5937,7 @@ impl Radio {
             self.partner = None;
             self.partner_view = None;
             self.partner_cached = None;
+            self.partner_identity = false;
         }
     }
 
@@ -8098,6 +8210,7 @@ impl Radio {
         self.partner = None;
         self.partner_view = None;
         self.partner_cached = None;
+        self.partner_identity = false;
         self.lane_proposals.clear();
         self.runner_up = None;
         self.alternates.clear();
@@ -8797,6 +8910,10 @@ impl Radio {
         main: Option<Match>,
     ) -> Result<()> {
         if self.channel != Channel::Police || POLICE_LANES < 2 || self.partner.is_none() {
+            return Ok(());
+        }
+        // 游戏数据给的第二路不需要声纹复核；关掉声纹兜底时也不该在这里偷偷跑指纹。
+        if self.partner_identity || !self.fingerprint_allowed() {
             return Ok(());
         }
         let view = self.partner_view.unwrap_or(ViewId(self.view_probe as u16));
@@ -13428,6 +13545,7 @@ impl Radio {
             self.partner = None;
             self.partner_view = None;
             self.partner_cached = None;
+            self.partner_identity = false;
         }
         self.lane_proposals.clear();
         self.mission_song = None;
@@ -15985,11 +16103,15 @@ impl Stream {
             self.radio.clear_media_now();
             return;
         }
-        self.radio.identity = if snapshot.fresh() {
-            self.radio.game_identity_match(snapshot, time)
+        let (main, partner) = if snapshot.fresh() {
+            self.radio.game_identity_matches(snapshot, time)
         } else {
-            None
+            (None, None)
         };
+        self.radio.identity = main;
+        if self.radio.channel == Channel::Police {
+            self.radio.apply_identity_partner(snapshot, partner, time);
+        }
     }
 
     /// 附近其他说话人的次行字幕（当前只有 NPC 频道会返回），带说话人身份与距离。
@@ -16013,6 +16135,9 @@ impl Stream {
         }
         let identity = self.radio.library.game_identity();
         for speech in &snapshot.speeches {
+            if speech.police {
+                continue;
+            }
             let Some(track) = identity.speech_track(
                 speech.container,
                 speech.wave,
@@ -22487,6 +22612,58 @@ mod v5_radio_tests {
             Some(partner_id)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_identity_second_police_lane_updates_once_per_probe_frame() {
+        let (_dir, mut radio) = seeded("police-identity-two-lanes", Channel::Police);
+        let t0 = std::time::Instant::now();
+        let snapshot = crate::game_identity::GameAudioSnapshot {
+            updated: Some(t0),
+            ..Default::default()
+        };
+        let main = Match {
+            track: 0,
+            position: 1.0,
+            observed_at: 10.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        let partner = Match {
+            track: 1,
+            position: 0.5,
+            observed_at: 10.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        radio.identity = Some(main);
+        radio.apply_identity_partner(&snapshot, Some(partner), 10.0);
+        assert_eq!(radio.partner.map(|lane| lane.track), Some(1));
+        assert!(radio.partner_identity);
+        assert_eq!(radio.partner.map(|lane| lane.observed_at), Some(10.0));
+        // 同一帧探针结果不重复刷新第二路，时钟交给车道自己按录音时长走。
+        radio.apply_identity_partner(&snapshot, Some(partner), 10.1);
+        assert_eq!(radio.partner.map(|lane| lane.observed_at), Some(10.0));
+
+        // 新一帧：原主路结束、第二路升为主路，第二车道要让出来。
+        let next = crate::game_identity::GameAudioSnapshot {
+            updated: Some(t0 + std::time::Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let promoted = Match {
+            track: 1,
+            position: 1.0,
+            observed_at: 10.5,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        };
+        radio.identity = Some(promoted);
+        radio.apply_identity_partner(&next, None, 10.5);
+        assert!(radio.partner.is_none());
+        assert!(!radio.partner_identity);
     }
 }
 

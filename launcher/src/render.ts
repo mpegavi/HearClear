@@ -16,7 +16,7 @@ import { cancelInstall, channelLive, checkAppUpdate, checkUpdates, installSelect
 import { languageLabel } from './languages'
 import { applyUiLanguageFromSettings, errorText } from './i18n'
 import { deletePath, getPath, sameJson, setPath } from './paths'
-import { isDirty, isModified, isUnsaved, redrawPage, resetPaths, setRedraw, state } from './state'
+import { isDirty, isModified, isUnsaved, normalized, redrawPage, resetPaths, setRedraw, state } from './state'
 
 const ICON_REVERT = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.5"/><path d="M3 3v2.5h2.5"/></svg>`
 const ICON_RESET = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.5"/><path d="M3 3v2.5h2.5"/></svg>`
@@ -157,6 +157,16 @@ export function renderShell(): string {
 
 export function wireShell(onSave: () => void, onDiscard: () => void): void {
   const track = el('tab-track')
+  // tab 宽度会因未保存徽标显隐、字体加载或界面语言切换而变化：布局一变就重算指示块。
+  if (typeof ResizeObserver !== 'undefined') {
+    const observer = new ResizeObserver(() => placeTabIndicator())
+    observer.observe(track)
+    track.querySelectorAll<HTMLElement>('[data-tab]').forEach((button) => observer.observe(button))
+  }
+  window.addEventListener('resize', () => placeTabIndicator())
+  if (document.fonts?.ready) {
+    void document.fonts.ready.then(() => placeTabIndicator())
+  }
   track.addEventListener('click', (event) => {
     const tab = (event.target as HTMLElement).closest<HTMLElement>('[data-tab]')
     if (!tab) return
@@ -716,25 +726,34 @@ function controlHtml(field: Field, value: unknown, disabled: boolean, id: string
   }
 }
 
-function fieldValue(field: Field): unknown {
-  if (field.synthetic) return field.synthetic.read(state.settings)
-  const own = getPath(state.settings, field.path)
-  if (own == null && field.effective) return field.effective(state.settings)
+/// 某个配置对象里这一行实际显示的值：配置留空但有效值来自自动推导时
+/// （如歌词显示模式的「自动」），按推导结果比较，避免显式选回同一个值后
+/// 仍被判成有改动。
+function fieldValueIn(field: Field, source: Record<string, unknown>): unknown {
+  if (field.synthetic) return field.synthetic.read(source)
+  const own = getPath(source, field.path)
+  if (own == null && field.effective) return field.effective(source)
   return own
+}
+
+function fieldValue(field: Field): unknown {
+  return fieldValueIn(field, state.settings)
 }
 
 /// 相对默认值有改动（决定是否显示「恢复默认」按钮）。
 function fieldModified(field: Field): boolean {
-  return field.synthetic
-    ? !sameJson(field.synthetic.read(state.settings), field.synthetic.read(state.defaults))
-    : isModified([field.path])
+  return !sameJson(
+    normalized(fieldValueIn(field, state.settings)),
+    normalized(fieldValueIn(field, state.defaults)),
+  )
 }
 
 /// 相对上次保存有改动（未保存）：决定橙点、「只看未保存」过滤与页签橙点。
 function fieldUnsaved(field: Field): boolean {
-  return field.synthetic
-    ? !sameJson(field.synthetic.read(state.settings), field.synthetic.read(state.saved))
-    : isUnsaved([field.path])
+  return !sameJson(
+    normalized(fieldValueIn(field, state.settings)),
+    normalized(fieldValueIn(field, state.saved)),
+  )
 }
 
 /// 依赖 ViceHook 的设置项：没装（或文件里的导出不全）时灰显，装了才让改。
@@ -942,20 +961,22 @@ function fontExtraFields(): Field[] {
         { value: 'single-line', label: '单行歌词' },
       ],
       // 配置里留空（自动）时，按当前实际生效的模式显示选中项。
+      // 比较 saved/defaults 时不能借用当前预览/启动值，要按那个配置本身推算。
       effective: (s) => {
-        const preview = state.preview?.lyrics?.mode
-        if (preview === 'scroll' || preview === 'single-line') return preview
+        const own = getPath(s, 'subtitle_styles.lyrics_mode')
+        if (own === 'scroll' || own === 'single-line') return own
         const boot = state.boot
         if (
           boot &&
           s === state.settings &&
-          sameJson(
-            getPath(s, 'subtitle_styles.lyrics_mode'),
-            getPath(boot.settings, 'subtitle_styles.lyrics_mode'),
-          ) &&
+          sameJson(own, getPath(boot.settings, 'subtitle_styles.lyrics_mode')) &&
           (boot.lyricsMode === 'scroll' || boot.lyricsMode === 'single-line')
         ) {
           return boot.lyricsMode
+        }
+        if (s === state.settings) {
+          const preview = state.preview?.lyrics?.mode
+          if (preview === 'scroll' || preview === 'single-line') return preview
         }
         const position = getPath(s, 'subtitle_styles.lyrics_position')
         return position === 'top' || position === 'bottom' ? 'single-line' : 'scroll'
@@ -2997,6 +3018,24 @@ function changedCount(tab: TabDef, mode: 'unsaved' | 'default' = 'unsaved'): num
   return count
 }
 
+/// 把斜切指示块对齐到当前 tab。用 tab 按钮当前实际尺寸计算，并在徽标显隐、
+/// 字体或翻译替换等布局变化后再调用一次，避免第一次切换时停在旧尺寸/位置。
+function placeTabIndicator(tabId?: string): void {
+  const track = document.getElementById('tab-track')
+  const ul = document.getElementById('tab-ul')
+  if (!track || !ul) return
+  const id = tabId ?? (tabs.find((item) => item.id === state.page) ?? tabs[0]).id
+  const active = Array.from(track.querySelectorAll<HTMLElement>('[data-tab]')).find(
+    (button) => button.dataset.tab === id,
+  )
+  if (!active) return
+  const trackRect = track.getBoundingClientRect()
+  const rect = active.getBoundingClientRect()
+  ul.style.setProperty('--x', `${rect.left - trackRect.left + track.scrollLeft}px`)
+  ul.style.setProperty('--w', `${rect.width}px`)
+  ul.classList.add('placed')
+}
+
 function updateChrome(tab: TabDef): void {
   const track = el('tab-track')
   const buttons = Array.from(track.querySelectorAll<HTMLElement>('[data-tab]'))
@@ -3013,16 +3052,9 @@ function updateChrome(tab: TabDef): void {
     }
   })
 
-  // 底线指示条跟随当前 tab。
-  const active = buttons.find((b) => b.dataset.tab === tab.id)
-  const ul = el('tab-ul')
-  if (active && ul) {
-    const trackRect = track.getBoundingClientRect()
-    const rect = active.getBoundingClientRect()
-    ul.style.setProperty('--x', `${rect.left - trackRect.left + track.scrollLeft}px`)
-    ul.style.setProperty('--w', `${rect.width}px`)
-    ul.classList.add('placed')
-  }
+  // 指示条跟随当前 tab；下一帧再校正一次，防止徽标/翻译/字体导致宽度晚一拍。
+  placeTabIndicator(tab.id)
+  requestAnimationFrame(() => placeTabIndicator())
 
   const dirty = isDirty()
   const pill = el('sync-pill')
