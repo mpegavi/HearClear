@@ -3259,10 +3259,28 @@ impl Window {
             // 单行与多行模式都按逐字进度绘制，多行另外带换句滑动。
             let animate = allow_motion && !settings.steady_lyrics;
             let tick = self.lyrics.update(now, hud.lyrics, lyrics_mode, animate);
-            if hud.captions[Channel::Radio as usize].is_some()
-                || !hud.companions[Channel::Radio as usize].is_empty()
-                || self.lyrics.visible(lyrics_mode)
-            {
+            let radio_showing = hud.captions[Channel::Radio as usize].is_some()
+                || !hud.companions[Channel::Radio as usize].is_empty();
+            let lyrics_showing = self.lyrics.visible(lyrics_mode);
+            // NPC 只在自己面板和正在显示的电台/歌词面板真的重叠时才收起：自定义
+            // 布局里几个面板各在各的位置，开着音乐时 NPC 也该照常显示。
+            let hide_npc = foreground.is_some_and(|viewport| {
+                let size = [viewport[2], viewport[3]];
+                let npc = HudPanel::place(Module::Npc, size, &settings, layout.as_ref()).bounds;
+                (radio_showing
+                    && panels_overlap(
+                        npc,
+                        HudPanel::place(Module::Dialogue, size, &settings, layout.as_ref())
+                            .bounds,
+                    ))
+                    || (lyrics_showing
+                        && panels_overlap(
+                            npc,
+                            HudPanel::place(Module::Lyrics, size, &settings, layout.as_ref())
+                                .bounds,
+                        ))
+            });
+            if hide_npc {
                 hud.captions[Channel::Npc as usize] = None;
                 hud.companions[Channel::Npc as usize].clear();
                 hud.secondary[Channel::Npc as usize].clear();
@@ -4345,6 +4363,14 @@ fn caption_text(caption: &Caption, display: Display) -> (Vec<u16>, Vec<u16>) {
     // 与上游 GameSubCaption.qml:117-118 相同的 primary / secondary 选择。
     let selection = caption_layout::select(display, &caption.cue.source, &caption.cue.translation);
     (encode(&selection.primary), encode(&selection.secondary))
+}
+
+/// 两个面板矩形（相对视口坐标 `[x, y, w, h]`）是否相交。
+fn panels_overlap(left: [i32; 4], right: [i32; 4]) -> bool {
+    left[0] < right[0] + right[2]
+        && right[0] < left[0] + left[2]
+        && left[1] < right[1] + right[3]
+        && right[1] < left[1] + left[3]
 }
 
 fn draw_caption(

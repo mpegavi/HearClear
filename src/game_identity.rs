@@ -122,6 +122,10 @@ pub struct GameRadioState {
     pub stream_hash: u32,
     pub position: f64,
     pub duration: f64,
+    /// 播放条目对象（slot+0x2F8）最前面的几个 32 位字段。录音哈希（音乐）在 +0x08；
+    /// 电台节目（台标/口播/广告/新闻）的哈希在库里对不上时，这几个字段里往往还带着
+    /// 能对上的 waveform/stream 身份（参考实现同样会扫这些字段）。
+    pub entry_words: [u32; 8],
 }
 
 /// 探针一次轮询的完整结果；`updated` 为 `None` 表示还没读到。
@@ -247,6 +251,14 @@ impl GameIdentityIndex {
                     insert_unique(&mut self.by_name, joaat(name), track);
                 }
             }
+        }
+        // 电台库把波形名放在 tracks.info 顶层（wave_references 里没有）。
+        if let Some(name) = value
+            .get("resolved_wave_name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            insert_unique(&mut self.by_name, joaat(name), track);
         }
         let group = value.get("game_recording").unwrap_or(value);
         if let Some(hash) = group.get("hash").and_then(as_hex_u32) {

@@ -15,6 +15,7 @@ mod discovery_scheduler;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod downmix;
 mod fingerprint;
+mod audio_rpf;
 mod latest_queue;
 mod library;
 pub mod lyric_layout;

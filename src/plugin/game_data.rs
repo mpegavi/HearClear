@@ -22,6 +22,10 @@ use windows_sys::Win32::{
 const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 /// `PLAYER::GET_PLAYER_WANTED_LEVEL`：参数是 ped 实体句柄，返回 0..=6。
 const GET_PLAYER_WANTED_LEVEL: u64 = 0xF674_0262_543A_CD06;
+/// `LAW::GET_WANTED_SCORE`：参数是玩家序号（0），返回当前通缉分数。案发后
+/// 星级还没涨上去（或正在躲避追捕）时它已经 > 0，参考实现据此把玩家当作
+/// 正在被通缉，不把刚发生案件时的第一条警频当成无关的环境警情滤掉。
+const GET_WANTED_SCORE: u64 = 0xB7E0_9B74_22A0_29FE;
 /// `PED::GET_PED_NEARBY_PEDS`：把附近 ped 写进第二个指针参数指向的脚本数组。
 const GET_PED_NEARBY_PEDS: u64 = 0x8173_B594_DC07_0A03;
 /// `ENTITY::GET_ENTITY_COORDS`：参数是实体和 `alive`，返回 Vector3。
@@ -270,6 +274,18 @@ unsafe fn read_wanted(api: &Api) -> Option<u8> {
     (0..=6).contains(&level).then_some(level as u8)
 }
 
+/// 读一次通缉分数（`LAW::GET_WANTED_SCORE(0)`）。原生不可用或读不到返回 None。
+unsafe fn read_wanted_score(api: &Api) -> Option<i32> {
+    if unsafe { (api.native_exists)(GET_WANTED_SCORE) } == 0 {
+        return None;
+    }
+    let result = unsafe { invoke_native(api, GET_WANTED_SCORE, &[0]) };
+    if result.is_null() {
+        return None;
+    }
+    Some(unsafe { *result } as i32)
+}
+
 /// 由 ViceHook 在游戏脚本线程上每帧/延时调用；自身不阻塞、不做文件操作。
 unsafe extern "system" fn script_main() {
     let Some(api) = API.get() else {
@@ -278,6 +294,18 @@ unsafe extern "system" fn script_main() {
     loop {
         if crate::wanted::game_data_enabled() {
             let stars = unsafe { read_wanted(api) };
+            // 星级还是 0（或读不到）但通缉分数已经 > 0：案发后的第一声警频往往在
+            // 星级涨上去之前就开始播了，按 1 星算，别被「无通缉星级」的闸门滤掉。
+            let stars = match stars {
+                Some(level) if level > 0 => Some(level),
+                _ => {
+                    if unsafe { read_wanted_score(api) }.is_some_and(|score| score > 0) {
+                        Some(1)
+                    } else {
+                        stars
+                    }
+                }
+            };
             crate::wanted::set_player_stars(stars);
             match collect_nearby_peds(api) {
                 Some(peds) => publish_nearby(true, peds),

@@ -3323,6 +3323,11 @@ impl Radio {
         self.reference_source
     }
 
+    /// 电台录音哈希索引（recordings.v1.json / audio.rpf）的来源或失败原因。
+    pub fn radio_recordings_notice(&self) -> Option<&str> {
+        self.library.radio_recordings_notice.as_deref()
+    }
+
     pub fn open_channel(root: &Path, language: &str, channel: Channel) -> Result<Self> {
         Self::open_with(root, language, channel, true, None)
     }
@@ -5031,6 +5036,7 @@ impl Radio {
                 } else {
                     self.library
                         .radio_track(state.entry_hash, state.stream_hash, state.duration)
+                        .or_else(|| self.library.radio_track_from_words(&state.entry_words))
                 };
                 let Some(track) = track else {
                     return (None, None);

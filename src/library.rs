@@ -71,6 +71,11 @@ pub struct Library {
     /// 电台/音乐：10ms 量化的「唯一时长桶」→ track。游戏内获取的 entry hash 在
     /// 上游电台库里对不上任何字段时，按槽位时长兜底匹配长节目/歌曲（碰撞的桶为 None）。
     duration_buckets: HashMap<u32, Option<i64>>,
+    /// 电台：游戏 entry hash → track。来自资源目录里上游格式的 `recordings.v1.json`，
+    /// 或由游戏 `audio.rpf` 的录音元数据现算（见 `audio_rpf`）。
+    radio_recordings: HashMap<u32, i64>,
+    /// 电台录音哈希索引的来源或失败原因，写进日志。
+    pub radio_recordings_notice: Option<String>,
     /// 警频：wave 跨 bank 撞号时的候选（规范代表行, 时长毫秒）。不撞号的 wave
     /// 走 game_identity 的 by_wave；只有撞号的才列在这里，用语音总时长挑唯一一条。
     police_wave_alternates: HashMap<u32, Vec<(i64, u32)>>,
@@ -1005,6 +1010,18 @@ impl Library {
                 identity_rows.push((rows.integer(0), rows.text(1), rows.text(2)));
             }
         }
+        let mut radio_recordings = HashMap::new();
+        let mut radio_recordings_notice = None;
+        if channel == Channel::Radio {
+            // 电台节目（新闻/广告/口播/台标/banter/播客）的 entry hash 不在 tracks.info
+            // 里：先看资源目录有没有上游格式的 recordings.v1.json，没有就从游戏
+            // audio.rpf 的录音（entry）元数据现算一份。
+            let revision = metadata(&database, "audio_revision")?;
+            let (map, notice) =
+                crate::audio_rpf::resolve(&root, revision.as_deref(), &tracks, &identity_rows);
+            radio_recordings = map;
+            radio_recordings_notice = Some(notice);
+        }
         let game_identity = crate::game_identity::GameIdentityIndex::build_with_canonical(
             identity_rows,
             &variant_representative,
@@ -1076,6 +1093,8 @@ impl Library {
             reference_identities,
             game_identity,
             duration_buckets,
+            radio_recordings,
+            radio_recordings_notice,
             police_wave_alternates,
         })
     }
@@ -1126,6 +1145,9 @@ impl Library {
 
     /// 电台/音乐槽位 → track：只认身份哈希（entry/stream），不用时长兜底。
     pub fn radio_track_by_hash(&self, entry_hash: u32, stream_hash: u32) -> Option<i64> {
+        if let Some(&track) = self.radio_recordings.get(&entry_hash) {
+            return Some(track);
+        }
         let identity = self.game_identity();
         identity
             .lookup_any_u32(entry_hash)
@@ -1142,6 +1164,19 @@ impl Library {
                 .get(&((duration * 100.0).round() as u32))
                 .copied()
                 .flatten()
+        })
+    }
+
+    /// 电台节目（台标/口播/广告/新闻）的条目哈希在库里没有时，用播放条目对象里的
+    /// 其他 32 位身份字段（sound/wave/stream/名称 hash）再试一次：条目里往往还带着
+    /// 能对上的波形身份。音乐录音哈希不拿来当电台身份。
+    pub fn radio_track_from_words(&self, words: &[u32]) -> Option<i64> {
+        let identity = self.game_identity();
+        words.iter().copied().find_map(|word| {
+            if word == 0 || word == u32::MAX || is_music_recording_hash(word) {
+                return None;
+            }
+            identity.lookup_any_u32(word)
         })
     }
 
@@ -1884,15 +1919,21 @@ mod tests {
         crate::builder::build_resource(&dir, Channel::Radio, &config, &recordings).unwrap();
         // 0: 350.20s（唯一长节目）；1、2: 都是 47.41s（碰撞）；3: 10.06s（短广告，唯一）。
         let db = crate::sqlite::Db::create(&dir.join("library.sqlite")).unwrap();
-        for (track, duration, estimate) in [
-            (0, 350.25, 350.2),
-            (1, 47.45, 47.41),
-            (2, 47.43, 47.41),
-            (3, 10.10, 10.06),
+        for (track, duration, estimate, wave) in [
+            (0, 350.25, 350.2, None),
+            (1, 47.45, 47.41, None),
+            (2, 47.43, 47.41, Some("11223344")),
+            (3, 10.10, 10.06, None),
         ] {
+            let info = match wave {
+                Some(wave) => format!(
+                    "{{\"duration_estimate\":{estimate},\"wave_references\":[{{\"wave_hash\":\"{wave}\"}}]}}"
+                ),
+                None => format!("{{\"duration_estimate\":{estimate}}}"),
+            };
             let mut row = db.prepare("UPDATE tracks SET duration=?1, info=?2 WHERE n=?3").unwrap();
             row.real_arg(1, duration).unwrap();
-            row.text_arg(2, &format!("{{\"duration_estimate\":{estimate}}}")).unwrap();
+            row.text_arg(2, &info).unwrap();
             row.integer_arg(3, track).unwrap();
             row.step().unwrap();
         }
@@ -1905,6 +1946,56 @@ mod tests {
         assert_eq!(library.radio_track(0xdead_beef, 0x1234, 47.41), None);
         // 库里没有的时长当然不匹配。
         assert_eq!(library.radio_track(0xdead_beef, 0x1234, 22.45), None);
+        // 条目对象里带的波形身份字段也能认出同一档节目（跳过空值）。
+        assert_eq!(
+            library.radio_track_from_words(&[0, u32::MAX, 0x1122_3344]),
+            Some(2)
+        );
+        assert_eq!(library.radio_track_from_words(&[0xdead_beef]), None);
+    }
+
+    #[test]
+    fn radio_recordings_json_maps_entry_hashes_to_tracks() {
+        let dir = scratch("recordings-json");
+        let config = crate::radio::EngineConfig::default();
+        let (_, recordings, _) = crate::builder::synthesize(3, 1.5, config.rate);
+        crate::builder::build_resource(&dir, Channel::Radio, &config, &recordings).unwrap();
+        let (audio_id, duration) = {
+            let db = crate::sqlite::Db::create(&dir.join("library.sqlite")).unwrap();
+            let mut rows = db
+                .prepare("SELECT id, duration FROM tracks WHERE n=1")
+                .unwrap();
+            assert!(rows.step().unwrap());
+            (rows.text(0), rows.real(1))
+        };
+        let duration_ms = (duration * 1000.0).round() as i64 - 30;
+        let document = serde_json::json!({
+            "audio_revision": "1",
+            "recordings": [{
+                "entry_hash": 0x1234_5678u32,
+                "duration_ms": duration_ms,
+                "audio_id": audio_id,
+            }]
+        });
+        fs::write(dir.join("recordings.v1.json"), document.to_string()).unwrap();
+        let library = Library::open(&dir, "zh-Hans", Channel::Radio).unwrap();
+        let notice = library.radio_recordings_notice.clone().unwrap_or_default();
+        assert!(notice.contains("recordings.v1.json"), "{notice}");
+        // 游戏读到的 entry hash 直接落到这份索引里的 track；其它哈希照旧回落。
+        assert_eq!(library.radio_track_by_hash(0x1234_5678, 0), Some(1));
+        assert_eq!(library.radio_track_by_hash(0xdead_beef, 0), None);
+        // 版本对不上的表整张不用。
+        let wrong = serde_json::json!({
+            "audio_revision": "2",
+            "recordings": [{
+                "entry_hash": 0x1234_5678u32,
+                "duration_ms": duration_ms,
+                "audio_id": "audio_missing",
+            }]
+        });
+        fs::write(dir.join("recordings.v1.json"), wrong.to_string()).unwrap();
+        let library = Library::open(&dir, "zh-Hans", Channel::Radio).unwrap();
+        assert_eq!(library.radio_track_by_hash(0x1234_5678, 0), None);
     }
 
     #[test]

@@ -1253,6 +1253,12 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> RadioProbe {
     } else {
         0
     };
+    let mut entry_words = [0u32; 8];
+    if entry_ptr >= GAME_FLOOR && mem.readable(entry_ptr, 0x20) {
+        for (index, word) in entry_words.iter_mut().enumerate() {
+            *word = mem.u32(entry_ptr + index * 4).unwrap_or(0);
+        }
+    }
     let stream_hash = if slot.stream318 >= GAME_FLOOR {
         mem.ptr(slot.stream318 + 0x48)
             .and_then(|p| (p >= GAME_FLOOR).then_some(p))
@@ -1271,6 +1277,7 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> RadioProbe {
         stream_hash,
         position: play_time.max(0.0),
         duration: slot.duration,
+        entry_words,
     })
 }
 
@@ -1333,7 +1340,10 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mem = Mem { api };
     let mut last_radio = (0u32, 0u32);
     let mut last_speech = (0u32, 0u32);
-    let mut last_logged = Instant::now() - Duration::from_secs(10);
+    // 电台和语音各记各的日志节流，免得语音日志把电台切条目那一行挤掉。
+    let mut last_radio_log = Instant::now() - Duration::from_secs(10);
+    let mut last_speech_log = Instant::now() - Duration::from_secs(10);
+    let mut radio_off_logged = false;
     let mut police_selection = PoliceSelection::default();
     loop {
         if !crate::wanted::game_data_enabled() {
@@ -1365,23 +1375,40 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                 }
             }
         }
-        if last_logged.elapsed() >= Duration::from_secs(2) {
+        if last_radio_log.elapsed() >= Duration::from_secs(2) {
             if let Some(radio) = &snapshot.radio {
+                radio_off_logged = false;
                 let key = (radio.entry_hash, radio.stream_hash);
                 if key != last_radio {
                     last_radio = key;
-                    last_logged = Instant::now();
+                    last_radio_log = Instant::now();
+                    let words: Vec<String> = radio
+                        .entry_words
+                        .iter()
+                        .map(|word| format!("{word:08X}"))
+                        .collect();
                     super::record(
                         &log,
                         &format!(
-                            "game probe: radio entry=0x{:08X} stream=0x{:08X} pos={:.2}s/{:.2}s",
-                            radio.entry_hash, radio.stream_hash, radio.position, radio.duration
+                            "game probe: radio entry=0x{:08X} stream=0x{:08X} pos={:.2}s/{:.2}s words={}",
+                            radio.entry_hash,
+                            radio.stream_hash,
+                            radio.position,
+                            radio.duration,
+                            words.join(",")
                         ),
                     );
                 }
             } else {
                 last_radio = (0, 0);
+                if snapshot.radio_off && !radio_off_logged {
+                    radio_off_logged = true;
+                    last_radio_log = Instant::now();
+                    super::record(&log, "game probe: radio off");
+                }
             }
+        }
+        if last_speech_log.elapsed() >= Duration::from_secs(2) {
             if let Some(speech) = snapshot
                 .speeches
                 .iter()
@@ -1390,7 +1417,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                 let key = (speech.container, speech.wave);
                 if key != last_speech {
                     last_speech = key;
-                    last_logged = Instant::now();
+                    last_speech_log = Instant::now();
                     super::record(
                         &log,
                         &format!(

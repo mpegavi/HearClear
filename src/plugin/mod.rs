@@ -325,6 +325,13 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
         }
     }
     let root = settings.resource_root(directory);
+    // 电台节目的录音哈希索引要读游戏目录里的 audio.rpf：先记下游戏进程 exe 的目录
+    // （`GetModuleFileNameW(NULL)`），找不到时由 `audio_rpf` 再沿资源目录向上找。
+    if let Ok(executable) = module_path(0) {
+        if let Some(game_dir) = executable.parent() {
+            crate::audio_rpf::set_game_dir(game_dir.to_path_buf());
+        }
+    }
     let bootstrap = format!(
         "HearClear {} build {} starting: resource_root={} language={} channels={:?} npc_mode={:?} npc_completion_startup={} media_stereo_filter={} game_data={} police_idle_seconds={} capture_rate={} downmix=channel-masked mid + raw views (one physical stream)",
         env!("CARGO_PKG_VERSION"),
@@ -610,6 +617,11 @@ impl ChannelWorker<'_> {
                     // `none` in the log means the pack cannot confirm a known
                     // recording at all and every candidate is dropped.
                     let reference_source = radio.reference_source();
+                    if self.channel == Channel::Radio {
+                        if let Some(notice) = radio.radio_recordings_notice() {
+                            record(self.log, &format!("radio recordings: {notice}"));
+                        }
+                    }
                     if !radio.fingerprint_ready() {
                         record(
                             self.log,
