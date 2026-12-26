@@ -1,8 +1,10 @@
 //! NPC 对话组与组内说话人编号。
 //!
-//! 每个对话组（topic）各自从 1 开始编号；同一个人在本组内保持同号。编号只用于
-//! 显示（「路人¹：」），不参与识别。显示层每组最多保留最近两句（当前/上一句），
-//! 其他对话组最多 3 组；高度由 NPC 字幕区域决定，放不下时由绘制端按优先级裁剪。
+//! 每个对话组（topic）各自从 1 开始编号；同一场对话里同一个人保持同号，对话
+//! 结束（空闲超时，或对话目录里下一场的开场句换了）后下一场重新从 1 开始。编号
+//! 只用于显示（「路人¹：」），不参与识别。显示层每组最多保留最近两句（当前/上
+//! 一句），其他对话组最多 3 组；高度由 NPC 字幕区域决定，放不下时由绘制端按优
+//! 先级裁剪。
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -14,6 +16,9 @@ use std::time::{Duration, Instant};
 const MAX_NUMBER: u8 = 99;
 /// 其他对话组里的旧句在没人说话后还能保留多久（压暗显示）。
 const GROUP_IDLE: Duration = Duration::from_secs(8);
+/// 同一个对话组这么久没有句子在显示，就当作上一场对话已经说完：之后这个组
+/// 再开口时编号从 1 重新开始（同一场对话里句子之间的停顿远短于这个值）。
+const GROUP_IDLE_RESET: Duration = Duration::from_secs(20);
 /// 每组内部最多保留的句子数；显示多少句由 NPC 区域高度决定。
 const MAX_STORED_LINES: usize = 8;
 /// 主对话之外最多显示几组其他对话。
@@ -39,25 +44,38 @@ pub(crate) struct NpcSpeakerNumbers {
     /// 录音 -> (所属对话组, 当时显示的组内编号)，历史句复用。
     lines: HashMap<String, (u64, u8)>,
     order: Vec<String>,
+    /// 每个对话组最近一次「开场句」（对话目录里位置 0 的录音），用来识别
+    /// 同一话题的新一场对话。
+    starts: HashMap<u64, String>,
 }
 
 #[derive(Default)]
 struct GroupNumbers {
     speakers: HashMap<u32, u8>,
+    last_seen: Option<Instant>,
 }
 
 impl NpcSpeakerNumbers {
     pub(crate) fn reset(&mut self) {
         self.groups.clear();
+        self.starts.clear();
     }
 
-    /// 给这个对话组里的说话人一个本地编号（1 开始，组内唯一且整个会话固定）。
-    /// `speaker == 0` 表示未知身份，返回 0（调用方当作没有编号）。
-    pub(crate) fn number_for(&mut self, group: u64, speaker: u32, _now: Instant) -> u8 {
+    /// 给这个对话组里的说话人一个本地编号（1 开始，组内唯一；同一场对话里
+    /// 固定，对话结束后下一场重新从 1 开始）。`speaker == 0` 表示未知身份，
+    /// 返回 0（调用方当作没有编号）。
+    pub(crate) fn number_for(&mut self, group: u64, speaker: u32, now: Instant) -> u8 {
         if speaker == 0 {
             return 0;
         }
         let state = self.groups.entry(group).or_default();
+        if state
+            .last_seen
+            .is_some_and(|seen| now.saturating_duration_since(seen) >= GROUP_IDLE_RESET)
+        {
+            state.speakers.clear();
+        }
+        state.last_seen = Some(now);
         if let Some(number) = state.speakers.get(&speaker) {
             return *number;
         }
@@ -79,6 +97,23 @@ impl NpcSpeakerNumbers {
             });
         state.speakers.insert(speaker, number);
         number
+    }
+
+    /// 对话目录里位置 0 的句子换了（一场新的对话开始）：清掉这个组以前的
+    /// 编号，让开口的人从 1 重新开始。同一句反复命中不算新的对话；已经显示过
+    /// 的上一句仍按 `lines` 里的旧编号显示（旧句还在屏上压暗）。
+    pub(crate) fn begin_conversation(&mut self, group: u64, audio_id: &str, now: Instant) {
+        if audio_id.is_empty() {
+            return;
+        }
+        if self.starts.get(&group).map(String::as_str) == Some(audio_id) {
+            return;
+        }
+        self.starts.insert(group, audio_id.to_owned());
+        if let Some(state) = self.groups.get_mut(&group) {
+            state.speakers.clear();
+            state.last_seen = Some(now);
+        }
     }
 
     /// 记下这条录音在本组显示时的编号；历史句按 audio_id 复用。
@@ -341,9 +376,9 @@ mod tests {
         // 另一组也从 1 开始，互不影响
         assert_eq!(numbers.number_for(200, 33, now), 1);
         assert_eq!(numbers.number_for(200, 44, now), 2);
-        // 组内第三个人是 3；同一个人停很久再说话仍保持原编号
+        // 组内第三个人是 3；同一场对话里停顿一会儿再说话仍保持原编号
         assert_eq!(numbers.number_for(100, 55, now), 3);
-        let later = now + Duration::from_secs(120);
+        let later = now + Duration::from_secs(12);
         assert_eq!(numbers.number_for(100, 11, later), 1);
         assert_eq!(numbers.number_for(100, 22, later), 2);
         assert_eq!(numbers.number_for(100, 55, later), 3);
@@ -351,6 +386,37 @@ mod tests {
         assert_eq!(numbers.number_for(100, 66, later), 4);
         // 新组仍从 1 开始
         assert_eq!(numbers.number_for(300, 77, later), 1);
+        // 沉默超过空闲时间：这一组当作换了一场对话，重新从 1 开始
+        let much_later = later + Duration::from_secs(30);
+        assert_eq!(numbers.number_for(100, 11, much_later), 1);
+        assert_eq!(numbers.number_for(100, 22, much_later), 2);
+        // 没说话的旧人不再占号：新来的第三个人拿 3，而不是 5
+        assert_eq!(numbers.number_for(100, 77, much_later), 3);
+    }
+
+    #[test]
+    fn a_new_conversation_start_restarts_that_groups_numbering() {
+        let now = Instant::now();
+        let mut numbers = NpcSpeakerNumbers::default();
+        numbers.begin_conversation(43, "audio_open_a", now);
+        assert_eq!(numbers.number_for(43, 11, now), 1);
+        assert_eq!(numbers.number_for(43, 22, now), 2);
+        numbers.remember_line(43, "audio_open_a", 1);
+        assert_eq!(numbers.line_number_in(43, "audio_open_a"), Some(1));
+        // 同一句反复命中不算新的对话
+        numbers.begin_conversation(43, "audio_open_a", now + Duration::from_secs(1));
+        assert_eq!(numbers.number_for(43, 11, now + Duration::from_secs(1)), 1);
+        // 下一场的开场句换了：编号重新从 1 开始；上一场已显示过的句子仍保留它的
+        // 编号（还在屏上压暗的那句不丢编号）
+        numbers.begin_conversation(43, "audio_open_b", now + Duration::from_secs(2));
+        assert_eq!(numbers.line_number_in(43, "audio_open_a"), Some(1));
+        assert_eq!(numbers.number_for(43, 33, now + Duration::from_secs(2)), 1);
+        assert_eq!(numbers.number_for(43, 44, now + Duration::from_secs(2)), 2);
+        // 别的组不受影响
+        numbers.begin_conversation(17, "audio_other", now);
+        assert_eq!(numbers.number_for(17, 55, now + Duration::from_secs(2)), 1);
+        numbers.begin_conversation(43, "audio_open_c", now + Duration::from_secs(3));
+        assert_eq!(numbers.number_for(17, 55, now + Duration::from_secs(3)), 1);
     }
 
     #[test]

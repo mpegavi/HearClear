@@ -468,6 +468,22 @@ fn subtitle_options(
     Ok(options)
 }
 
+fn music_recording_hashes() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 这个 entry hash 是不是音乐库登记过的录音（歌）。音乐库打开时登记。
+pub fn is_music_recording_hash(hash: u32) -> bool {
+    hash != 0
+        && hash != u32::MAX
+        && music_recording_hashes()
+            .lock()
+            .map(|set| set.contains(&hash))
+            .unwrap_or(false)
+}
+
 fn resource_root(root: &Path, channel: Channel) -> Result<PathBuf> {
     if let Some((_, path)) = crate::database_version::managed_database(root, channel)? {
         return Ok(path);
@@ -993,6 +1009,13 @@ impl Library {
             identity_rows,
             &variant_representative,
         );
+        if channel == Channel::Music {
+            // 音乐库里每条录音都带 game_recording.hash：登记下来，电台频道遇到
+            // 同一 entry 时就知道这是首歌，不会用「碰巧相同」的时长去配对节目。
+            if let Ok(mut set) = music_recording_hashes().lock() {
+                set.extend(game_identity.recording_hashes());
+            }
+        }
         // 警频统一库：wave 会跨 bank 撞号（同 wave 下多个 bank 是不同录音）。
         // 按 (wave, 规范代表行) 分组，只保留有多个不同代表的 wave，运行时用语音
         // 总时长（150ms 容差、唯一最近）来挑；不撞号的 wave 由身份索引直接命中。
@@ -1101,21 +1124,25 @@ impl Library {
         select_police_variant(candidates, duration_ms)
     }
 
-    pub fn radio_track(&self, entry_hash: u32, stream_hash: u32, duration: f64) -> Option<i64> {
+    /// 电台/音乐槽位 → track：只认身份哈希（entry/stream），不用时长兜底。
+    pub fn radio_track_by_hash(&self, entry_hash: u32, stream_hash: u32) -> Option<i64> {
         let identity = self.game_identity();
         identity
             .lookup_any_u32(entry_hash)
             .or_else(|| identity.lookup_any_u32(stream_hash))
             .or_else(|| identity.lookup_any_u32(stream_hash & 0x1fff_ffff))
-            .or_else(|| {
-                if !duration.is_finite() || !(1.0..7200.0).contains(&duration) {
-                    return None;
-                }
-                self.duration_buckets
-                    .get(&((duration * 100.0).round() as u32))
-                    .copied()
-                    .flatten()
-            })
+    }
+
+    pub fn radio_track(&self, entry_hash: u32, stream_hash: u32, duration: f64) -> Option<i64> {
+        self.radio_track_by_hash(entry_hash, stream_hash).or_else(|| {
+            if !duration.is_finite() || !(1.0..7200.0).contains(&duration) {
+                return None;
+            }
+            self.duration_buckets
+                .get(&((duration * 100.0).round() as u32))
+                .copied()
+                .flatten()
+        })
     }
 
     pub fn mission_lyrics_path(&self) -> Option<&Path> {

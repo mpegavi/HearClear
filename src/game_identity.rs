@@ -348,6 +348,11 @@ impl GameIdentityIndex {
         lookup(&self.by_recording_hash, &hash)
     }
 
+    /// 这个库里登记过的全部 `game_recording.hash` 键（音乐库用它锚定歌曲录音）。
+    pub fn recording_hashes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.by_recording_hash.keys().copied()
+    }
+
     pub fn sound_hash(&self, hash: u32) -> Option<i64> {
         lookup(&self.by_sound_hash, &hash)
     }

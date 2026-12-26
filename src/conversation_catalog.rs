@@ -401,6 +401,18 @@ impl Catalog {
             .unwrap_or(&[])
     }
 
+    /// 这句是不是一场对话的开场句：位置 0，而且同一个话题里没有别的槽位共用
+    /// 这句（两个位置共用同一句池的双向闲聊，每句都是位置 0，不算开场）。
+    pub(crate) fn opens_topic(&self, track: i64, placement: &Placement) -> bool {
+        placement.position == 0
+            && self
+                .placements_for(track)
+                .iter()
+                .filter(|other| other.topic == placement.topic)
+                .count()
+                == 1
+    }
+
     fn voice_of(&self, track: i64) -> Option<&str> {
         self.voices.get(&track).map(String::as_str)
     }
@@ -779,5 +791,59 @@ mod tests {
         assert_eq!(state.scenes.len(), 1);
         assert_eq!(state.scenes[0].position, 1);
         assert_eq!(state.prediction_ids(&catalog), Some(BTreeSet::from([2])));
+    }
+
+    #[test]
+    fn shared_replies_carry_every_topic_and_only_free_openers_open() {
+        let catalog = load(
+            json!({
+                "version": 1,
+                "clips": clips(&[
+                    ("open-a", "greet", "ann"),
+                    ("open-b", "greet-b", "ann"),
+                    ("reply", "answer", "bob"),
+                    ("riff-1", "riff", "ann"),
+                    ("riff-2", "riff", "bob")
+                ]),
+                "topics": [
+                    {"id": "first", "slots": [
+                        {"number": 1, "role": "INITIATOR", "contexts": ["greet"]},
+                        {"number": 2, "role": "RESPONDER", "contexts": ["answer"]}
+                    ]},
+                    {"id": "second", "slots": [
+                        {"number": 1, "role": "INITIATOR", "contexts": ["greet-b"]},
+                        {"number": 2, "role": "RESPONDER", "contexts": ["answer"]}
+                    ]},
+                    {"id": "duo", "slots": [
+                        {"number": 1, "role": "INITIATOR", "contexts": ["riff"]},
+                        {"number": 2, "role": "RESPONDER", "contexts": ["riff"]}
+                    ]}
+                ]
+            }),
+            &["open-a", "open-b", "reply", "riff-1", "riff-2"],
+        );
+        // The reply hangs off two topics so the caller can match it to whichever
+        // conversation is under way.
+        let reply_placements = catalog.placements_for(2);
+        assert_eq!(reply_placements.len(), 2);
+        assert_eq!(
+            reply_placements
+                .iter()
+                .map(|placement| (placement.topic, placement.position))
+                .collect::<Vec<_>>(),
+            [(0, 1), (1, 1)]
+        );
+        // An opener that is the only clip of its slot opens the conversation.
+        let open_a = &catalog.placements_for(0)[0];
+        assert!(catalog.opens_topic(0, open_a));
+        let open_b = &catalog.placements_for(1)[0];
+        assert!(catalog.opens_topic(1, open_b));
+        // A reply is not an opener; neither is a clip from a pool shared by both
+        // slots of a duo riff (it sits at position 0 and 1 of the same topic).
+        assert!(!catalog.opens_topic(2, &catalog.placements_for(2)[0]));
+        let riff = &catalog.placements_for(3)[0];
+        assert_eq!(riff.position, 0);
+        assert_eq!(catalog.placements_for(3).len(), 2);
+        assert!(!catalog.opens_topic(3, riff));
     }
 }

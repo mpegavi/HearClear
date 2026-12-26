@@ -426,6 +426,14 @@ impl ResetCounts {
     }
 }
 
+/// 参考实现 `wanted == 0 && !ambient` 的闸门：玩家没有通缉星级时，警频
+/// scanner 播的都是城里各处跟玩家无关的环境警情——不显示字幕，也不写进警情卡。
+/// 读不到星级（`None`，例如没开「游戏内获取」）时不拦截，保持原来的行为。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn police_ambient_suppressed() -> bool {
+    matches!(crate::wanted::player_stars(), Some(0))
+}
+
 /// 通缉星级是否刚从「有星」掉到 0（消星）。`None`（读不到）不改变记忆，
 /// 免得一次读失败把下一次归零漏掉。
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -4565,6 +4573,12 @@ impl Radio {
             } else {
                 matched
             };
+        // 没有通缉星级时不接收、不发布警频（环境警情跟玩家无关），指纹路径也拦。
+        let matched = if self.channel == Channel::Police && police_ambient_suppressed() {
+            None
+        } else {
+            matched
+        };
         // P01: continue an active second lane once per audible police window,
         // even when this window has no main-lane match. It uses the partner's
         // own source view PCM and never borrows the main view's samples.
@@ -5004,11 +5018,21 @@ impl Radio {
                 if !(state.position.is_finite() && state.position >= 0.0) {
                     return (None, None);
                 }
-                let Some(track) = self.library.radio_track(
-                    state.entry_hash,
-                    state.stream_hash,
-                    state.duration,
-                ) else {
+                // 音乐库每条录音都有 game_recording.hash：音乐频道只认哈希、不用
+                // 时长兜底；电台库没有录音哈希，但一条 entry 若在音乐库里对得上，
+                // 那它是歌不是电台节目——电台不要用时长为它配对。
+                let track = if self.channel == Channel::Music {
+                    self.library
+                        .radio_track_by_hash(state.entry_hash, state.stream_hash)
+                } else if crate::library::is_music_recording_hash(state.entry_hash)
+                    || crate::library::is_music_recording_hash(state.stream_hash)
+                {
+                    None
+                } else {
+                    self.library
+                        .radio_track(state.entry_hash, state.stream_hash, state.duration)
+                };
+                let Some(track) = track else {
                     return (None, None);
                 };
                 let position = if state.duration > 0.0 && state.position > state.duration {
@@ -5057,6 +5081,10 @@ impl Radio {
                 }
             }
             Channel::Police => {
+                // 没有通缉星级时 scanner 播的是环境警情（跟玩家无关），不接收。
+                if police_ambient_suppressed() {
+                    return (None, None);
+                }
                 // 探针按「主路在前、第二路在后」给出同时在播的警频，这里按同一
                 // 顺序映射成两条车道；同一次发生或同一条录音不重复占第二条。
                 let mut found: Vec<Match> = Vec::with_capacity(POLICE_LANES);
@@ -8910,6 +8938,14 @@ impl Radio {
         main: Option<Match>,
     ) -> Result<()> {
         if self.channel != Channel::Police || POLICE_LANES < 2 || self.partner.is_none() {
+            return Ok(());
+        }
+        if police_ambient_suppressed() {
+            // 没有通缉星级：第二路也不该在屏上挂着。等不到它自己的结尾就直接放掉。
+            if self.partner.is_some() {
+                self.clear_partner();
+                self.partner_cached = None;
+            }
             return Ok(());
         }
         // 游戏数据给的第二路不需要声纹复核；关掉声纹兜底时也不该在这里偷偷跑指纹。
@@ -16159,6 +16195,32 @@ impl Stream {
             }
         }
         None
+    }
+
+    /// 这条录音在对话目录里的全部位置 `(topic, position, opens)`；目录里没有
+    /// 就是 None。同一条句子可以挂在多个话题下（例如几种开场共用同一句回应），
+    /// 由调用方按正在进行的对话挑话题。`opens` 表示这句是所在话题的开场句
+    /// （位置 0，且同一个话题里没有别的槽位共用这句）。
+    pub fn conversation_placements(&self, audio_id: &str) -> Option<Vec<(u32, usize, bool)>> {
+        let library = &self.radio.library;
+        let catalog = library.conversation.as_ref()?;
+        let track = library.game_identity().audio_id(audio_id)?;
+        let placements = catalog.placements_for(track);
+        if placements.is_empty() {
+            return None;
+        }
+        Some(
+            placements
+                .iter()
+                .map(|placement| {
+                    (
+                        placement.topic as u32,
+                        placement.position,
+                        catalog.opens_topic(track, placement),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// 这条录音属于对话目录里的哪一场对话（topic）；目录里没有就是 None。

@@ -886,6 +886,77 @@ fn capture_audio(
     }
 }
 
+/// 最近看到的对话位置（话题 -> 上次看到的位置与时刻）。同一句录音可以挂在多个
+/// 话题下（几种开场共用同一句回应）：按「上一句在哪场对话的哪个位置」把句子接回
+/// 正在进行的对话，避免把同一场对话拆成两组。太久没动的话题忘掉，下一场对话
+/// 重新认起。
+const NPC_TOPIC_MEMORY: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct NpcTopicMemory {
+    topics: Vec<(u32, usize, Instant)>,
+}
+
+impl NpcTopicMemory {
+    /// 给这条录音挑一个对话位置 `(topic, position, opens)`：优先接上是同一场
+    /// 对话上一句所在的话题（位置正好 +1），其次选最近出现的那个话题，都不行
+    /// 就用目录里的第一个位置。只读，不改记忆（给历史句查所属话题用）。
+    fn resolve(
+        &self,
+        stream: &Stream,
+        audio_id: &str,
+        now: Instant,
+    ) -> Option<(u32, usize, bool)> {
+        let placements = stream.conversation_placements(audio_id)?;
+        let mut best: Option<(bool, Instant, std::cmp::Reverse<usize>, (u32, usize, bool))> =
+            None;
+        for (index, &placement) in placements.iter().enumerate() {
+            let (topic, position, _) = placement;
+            let Some(&(_, last_position, at)) = self
+                .topics
+                .iter()
+                .find(|(known, _, _)| *known == topic)
+                .filter(|(_, _, at)| now.saturating_duration_since(*at) <= NPC_TOPIC_MEMORY)
+            else {
+                continue;
+            };
+            let continues = position > 0 && last_position + 1 == position;
+            let key = (continues, at, std::cmp::Reverse(index));
+            if best
+                .as_ref()
+                .is_none_or(|(best_continues, best_at, best_index, _)| {
+                    key > (*best_continues, *best_at, *best_index)
+                })
+            {
+                best = Some((continues, at, std::cmp::Reverse(index), placement));
+            }
+        }
+        Some(
+            best.map(|(_, _, _, placement)| placement)
+                .unwrap_or(placements[0]),
+        )
+    }
+
+    /// 给当前/附近的句子挑位置，并记下这场对话进行到哪个位置。
+    fn placement(
+        &mut self,
+        stream: &Stream,
+        audio_id: &str,
+        now: Instant,
+    ) -> Option<(u32, usize, bool)> {
+        let chosen = self.resolve(stream, audio_id, now)?;
+        self.topics
+            .retain(|(_, _, at)| now.saturating_duration_since(*at) <= NPC_TOPIC_MEMORY);
+        if let Some(entry) = self.topics.iter_mut().find(|(known, _, _)| *known == chosen.0) {
+            entry.1 = chosen.1;
+            entry.2 = now;
+        } else {
+            self.topics.push((chosen.0, chosen.1, now));
+        }
+        Some(chosen)
+    }
+}
+
 fn match_audio(
     mut stream: Stream,
     channel: Channel,
@@ -917,6 +988,7 @@ fn match_audio(
     let mut stable = StableCaption::default();
     let mut npc_speakers = crate::npc_speakers::NpcSpeakerNumbers::default();
     let mut npc_groups = crate::npc_speakers::NpcGroups::default();
+    let mut npc_topics = NpcTopicMemory::default();
     // 最近几拍探针的（是否新鲜, 语音条数, 带身份条数），写进日志便于排查编号缺失。
     let mut npc_probe_log: Vec<(bool, usize, usize)> = Vec::new();
     let mut npc_log_at = Instant::now() + Duration::from_secs(2);
@@ -1286,11 +1358,19 @@ fn match_audio(
                     current = Some(nearest.caption);
                     stats.had_caption = true;
                 }
-                let topic_of = |caption: &Caption| stream.conversation_topic(&caption.audio_id);
-                let current_topic = current.as_ref().and_then(topic_of);
+                let current_placement = current
+                    .as_ref()
+                    .and_then(|caption| npc_topics.placement(&stream, &caption.audio_id, now));
+                let current_topic = current_placement.map(|(topic, _, _)| topic);
                 let main_group = current_topic
                     .map(u64::from)
                     .unwrap_or(crate::npc_speakers::MAIN_GROUP);
+                // 对话目录里的开场句换了：新的一场对话开始，这一组的编号从 1 重新开始。
+                if let (Some(caption), Some((_, _, true))) =
+                    (current.as_ref(), current_placement)
+                {
+                    npc_speakers.begin_conversation(main_group, &caption.audio_id, now);
+                }
 
                 // 这一拍还在说话的其他对话候选（与主对话同 topic 的接话跳过，
                 // 等它成为主行），交给分组状态保留每组最近两句。
@@ -1299,7 +1379,8 @@ fn match_audio(
                 // 第二行（和当前句一起点亮），不能当成「另一场对话」。
                 let mut same_topic_extras: Vec<crate::radio::NearbyCaption> = Vec::new();
                 for extra in extras {
-                    let topic = topic_of(&extra.caption);
+                    let placement = npc_topics.placement(&stream, &extra.caption.audio_id, now);
+                    let topic = placement.map(|(topic, _, _)| topic);
                     if let (Some(main), Some(own)) = (current_topic, topic) {
                         if main == own {
                             same_topic_extras.push(extra);
@@ -1307,6 +1388,15 @@ fn match_audio(
                         }
                     }
                     let key = crate::npc_speakers::other_group_key(topic, extra.speaker);
+                    if let Some((_, _, true)) = placement {
+                        if key != main_group {
+                            npc_speakers.begin_conversation(
+                                key,
+                                &extra.caption.audio_id,
+                                now,
+                            );
+                        }
+                    }
                     active_others.push((key, extra));
                 }
                 if gapped {
@@ -1386,7 +1476,12 @@ fn match_audio(
                 // 如果此刻没有其他人在说，才保留同一场对话的上一句（压暗）。
                 // 实际显示几句由高度决定，优先当前主对话组。
                 if let Some(main_topic) = current_topic {
-                    companions.retain(|line| topic_of(line).is_none_or(|own| own == main_topic));
+                    companions.retain(|line| {
+                        npc_topics
+                            .resolve(&stream, &line.audio_id, now)
+                            .map(|(own, _, _)| own)
+                            .is_none_or(|own| own == main_topic)
+                    });
                 }
                 let previous_main = companions.first().cloned();
                 let mut main_companions: Vec<(Caption, Option<u8>, bool)> = Vec::new();
