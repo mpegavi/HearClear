@@ -4510,7 +4510,14 @@ impl Radio {
             // 按目录文本预测一句（bridge）。`precision` 模式只保留前者：它要用
             // 音频真的对上目录里的回复，不会凭空多出一句；后者只是「有声音响起
             // 就假定是目录里的下一句」，属于补全。
-            match self.context_match(&samples, views, rate, chosen_view, time)? {
+            // 「只用游戏内获取」或省空间安装（没有指纹索引）时不再走声纹的上下文匹配：
+            // 否则设置里关掉的声纹识别会从这条路悄悄起作用、还白算一遍指纹。
+            let context = if self.fingerprint_allowed() {
+                self.context_match(&samples, views, rate, chosen_view, time)?
+            } else {
+                None
+            };
+            match context {
                 Some((hit_view, hit, possible)) => {
                     // M03: 上下文匹配可能由另一路声道胜出；胜出视图的 PCM
                     // 才是这一窗的证据。后面复核、续跟与会话都必须切到它，
@@ -13181,9 +13188,7 @@ impl Radio {
             samples
         };
         // Keep the shared Arc instead of copying every hash on each tick.
-        let marks = audio
-            .iter()
-            .any(|&value| value != 0.0)
+        let marks = (self.fingerprint_allowed() && audio.iter().any(|&value| value != 0.0))
             .then(|| shared_hashes(audio, self.library.config.density));
         let base = time - audio.len() as f64 / f64::from(rate);
         let radio = self.mission_radio_line(time);
