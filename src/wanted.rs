@@ -19,6 +19,8 @@ static PLAYER_STARS: AtomicI32 = AtomicI32::new(-1);
 /// 追捕是否还在进行：星级 > 0，或消星之后警情分数还没掉下来（上游
 /// `scanner_player` 的 `evasion_score_active`）。
 static PURSUIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 最近一次读到的警情分数（`LAW::GET_WANTED_SCORE`），只给探针日志用；-1 = 读不到。
+static LAST_SCORE: AtomicI32 = AtomicI32::new(-1);
 
 /// 设置加载或热更新时写入开关；关掉时把旧读数一并清掉，避免卡片继续按旧星级判定。
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -27,6 +29,7 @@ pub(crate) fn set_game_data_enabled(enabled: bool) {
     if !enabled {
         PLAYER_STARS.store(-1, Ordering::Relaxed);
         PURSUIT_ACTIVE.store(false, Ordering::Relaxed);
+        LAST_SCORE.store(-1, Ordering::Relaxed);
     }
 }
 
@@ -56,6 +59,19 @@ pub fn pursuit_active() -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn set_pursuit_active(active: bool) {
     PURSUIT_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// 最近一次读到的警情分数（`None` = 读不到）。只给日志用。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn last_score() -> Option<i32> {
+    let value = LAST_SCORE.load(Ordering::Relaxed);
+    (value >= 0).then_some(value)
+}
+
+/// 由游戏数据探针写入最近一次读到的警情分数。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_last_score(score: Option<i32>) {
+    LAST_SCORE.store(score.unwrap_or(-1), Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -91,9 +107,12 @@ mod tests {
         assert_eq!(player_stars(), Some(0));
         assert!(pursuit_active());
         // 关掉游戏数据开关时旧状态一并清掉。
+        set_last_score(Some(40));
+        assert_eq!(last_score(), Some(40));
         set_game_data_enabled(false);
         assert!(!pursuit_active());
         assert_eq!(player_stars(), None);
+        assert_eq!(last_score(), None);
         set_game_data_enabled(true);
     }
 }

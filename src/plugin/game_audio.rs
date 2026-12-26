@@ -1409,11 +1409,12 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         // 消星后围着「星级 0、追捕仍在」的那段显示的是围捕/逃脱通报。
         let stars = crate::wanted::player_stars();
         let pursuit = crate::wanted::pursuit_active();
+        let score = crate::wanted::last_score();
         if last_wanted_log != Some((stars, pursuit)) {
             last_wanted_log = Some((stars, pursuit));
             super::record(
                 &log,
-                &format!("game probe: wanted stars={stars:?} pursuit={pursuit}"),
+                &format!("game probe: wanted stars={stars:?} pursuit={pursuit} score={score:?}"),
             );
         }
         let mut snapshot = GameAudioSnapshot {

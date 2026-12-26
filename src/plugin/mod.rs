@@ -993,6 +993,8 @@ fn match_audio(
     let mut last_audio_id = None;
     // 电台最近一次记过日志的那一句（`audio_id@cue.start`）。
     let mut last_radio_line: Option<String> = None;
+    // 电台最近一次记过「没匹配上」日志的 entry hash。
+    let mut last_unmatched_radio: Option<u32> = None;
     let mut report_at = Instant::now() + Duration::from_secs(4);
     let slot = channel as usize;
     let mut card_at = Instant::now();
@@ -1139,6 +1141,20 @@ fn match_audio(
                     stream.set_media_hint(hint);
                 }
                 stream.apply_game_audio(&game_audio::snapshot(), packet.end);
+                if channel == Channel::Radio {
+                    if let Some((entry, stream_hash, duration)) = stream.take_unmatched_radio() {
+                        // 电台在播但电台库里对不上：每条 entry 记一行，看是哪个电台的什么内容漏了。
+                        if last_unmatched_radio != Some(entry) {
+                            last_unmatched_radio = Some(entry);
+                            record(
+                                log,
+                                &format!(
+                                    "radio unmatched: entry=0x{entry:08X} stream=0x{stream_hash:08X} duration={duration:.2}s"
+                                ),
+                            );
+                        }
+                    }
+                }
                 let match_start = Instant::now();
                 stream.push_views_layout(
                     &view_refs,

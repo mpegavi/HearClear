@@ -3591,6 +3591,7 @@ impl Radio {
             push_started: None,
             pushed_seconds: 0.0,
             offline_replay: false,
+            unmatched_radio: None,
             shared_hits: 0,
             shared_misses: 0,
             radio: self,
@@ -5052,6 +5053,21 @@ impl Radio {
                 let Some(track) = track else {
                     return (None, None);
                 };
+                // 时长核对：槽位时长和库里这条录音的时长差太多就是撞号（stream 之类
+                // 的短哈希偶尔会碰上别的曲目）。参考实现同一处也按时长核对。
+                if state.duration > 1.0
+                    && self
+                        .library
+                        .tracks
+                        .get(&track)
+                        .is_some_and(|entry| {
+                            entry.duration.is_finite()
+                                && entry.duration > 0.0
+                                && (state.duration - entry.duration).abs() > 6.0
+                        })
+                {
+                    return (None, None);
+                }
                 let position = if state.duration > 0.0 && state.position > state.duration {
                     state.duration
                 } else {
@@ -16065,6 +16081,9 @@ pub struct Stream {
     /// 机器负载会让同一段录音的推入速度慢于音频时长，不能因此把离线基准
     /// 误判成实时追帧，否则串行/并发会得到不同结果。
     offline_replay: bool,
+    /// 电台槽位在播、但电台库里对不上任何曲目时的最近一次读数
+    /// `(entry hash, stream hash, 时长)`：给日志用，看「哪个电台的什么内容」没匹配上。
+    unmatched_radio: Option<(u32, u32, f64)>,
     /// 上一次报告时共享特征缓存的累计命中/未命中，用来印每 12 秒的增量。
     /// 命中说明同一个窗被别的频道或别的相位复用过了，不必重算。
     shared_hits: u64,
@@ -16248,10 +16267,22 @@ impl Stream {
         } else {
             (None, None)
         };
+        // 电台槽位在播、电台库里却对不上：记下这一条，交给日志（`radio unmatched`）。
+        if self.radio.channel == Channel::Radio && snapshot.fresh() && main.is_none() {
+            if let Some(state) = snapshot.radio.as_ref() {
+                self.unmatched_radio = Some((state.entry_hash, state.stream_hash, state.duration));
+            }
+        }
         self.radio.identity = main;
         if self.radio.channel == Channel::Police {
             self.radio.apply_identity_partner(snapshot, partner, time);
         }
+    }
+
+    /// 取走最近一次「电台槽位在播但没匹配上」的读数（每条只取一次）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn take_unmatched_radio(&mut self) -> Option<(u32, u32, f64)> {
+        self.unmatched_radio.take()
     }
 
     /// 附近其他说话人的次行字幕（当前只有 NPC 频道会返回），带说话人身份与距离。

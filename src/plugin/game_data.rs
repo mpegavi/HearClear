@@ -346,10 +346,13 @@ unsafe fn read_wanted_score(api: &Api) -> Option<i32> {
 /// 2. 脚本 native `GET_PLAYER_WANTED_LEVEL`；
 /// 3. 都不可用时沿用上一次有效星级。
 ///
-/// 返回 `(星级, 警情分数是否还在)`。星级是屏幕上的星数（消星后就是 0）；
-/// 警情分数（`LAW::GET_WANTED_SCORE`）在消星之后还会留一阵——围捕、逃脱通报
-/// 就在那段时间里播出来，所以「星级归零」不等于「追捕结束」。
-unsafe fn read_wanted(api: &Api) -> (Option<u8>, bool) {
+/// 返回 `(星级, 警情分数是否还在, 分数原值)`。星级是屏幕上的星数（消星后就是 0）；
+/// 警情分数（`LAW::GET_WANTED_SCORE`）在案发后、星级还没涨上去时就已经 > 0，
+/// 消星之后也可能还留一阵——围捕、逃脱通报就在那段时间里播出来，所以
+/// 「星级归零」不等于「追捕结束」。
+unsafe fn read_wanted(api: &Api) -> (Option<u8>, bool, Option<i32>) {
+    let score = unsafe { read_wanted_score(api) };
+    let evasion = score.is_some_and(|score| score > 0);
     let ped = unsafe { player_ped(api) };
     let mut direct_zero = false;
     let mut object_zero = false;
@@ -367,55 +370,73 @@ unsafe fn read_wanted(api: &Api) -> (Option<u8>, bool) {
         if ped_ptr >= 0x1_0000_0000 {
             if let Some(level) = unsafe { ped_wanted_level(ped_ptr) } {
                 if (1..=6).contains(&level) {
-                    return (Some(level as u8), false);
+                    return (Some(level as u8), false, score);
                 }
                 direct_zero = level == 0;
             }
             if let Some(level) = unsafe { ped_wanted_object_level(ped_ptr) } {
                 if (1..=6).contains(&level) {
-                    return (Some(level as u8), false);
+                    return (Some(level as u8), false, score);
                 }
                 object_zero = level == 0;
             }
         }
     }
     let native = ped.and_then(|ped| unsafe { player_wanted_level_native(api, ped) });
-    let evasion = unsafe { read_wanted_score(api) }.is_some_and(|score| score > 0);
     if let Some(level) = native.filter(|level| (0..=6).contains(level)) {
         if level > 0 {
-            return (Some(level as u8), false);
+            return (Some(level as u8), false, score);
         }
-        return (Some(0), evasion);
+        return (Some(0), evasion, score);
     }
     if evasion {
-        return (Some(0), true);
+        return (Some(0), true, score);
     }
     if object_zero || direct_zero {
-        return (Some(0), false);
+        return (Some(0), false, score);
     }
     match LAST_WANTED.load(Ordering::Relaxed) {
-        level @ 0..=6 => (Some(level as u8), false),
-        _ => (None, false),
+        level @ 0..=6 => (Some(level as u8), false, score),
+        _ => (None, false, score),
     }
 }
+
+/// 消星之后警频闸门还保持开启的时长。围捕、逃脱这些通报就在消星那几秒里播出来，
+/// 而警情分数（`GET_WANTED_SCORE`）在实机上一次可能和星级同时归零，所以再兜一段
+/// 固定时间，之后照常把无关的环境警情拦回去。
+const POST_CLEAR_GRACE: Duration = Duration::from_secs(15);
 
 /// 由 ViceHook 在游戏脚本线程上每帧/延时调用；自身不阻塞、不做文件操作。
 unsafe extern "system" fn script_main() {
     let Some(api) = API.get() else {
         return;
     };
+    // 上一拍的追捕状态与警情分数是否 > 0：用来抓「分数刚涨起来」和「刚消星」两个边沿。
+    let mut pursuit_seen = PURSUIT_SEEN.load(Ordering::Relaxed);
+    let mut score_previously_active = false;
+    let mut last_wanted_at: Option<Instant> = None;
     loop {
         if crate::wanted::game_data_enabled() {
-            let (stars, evasion) = unsafe { read_wanted(api) };
+            let (stars, evasion, score) = unsafe { read_wanted(api) };
             if let Some(level) = stars {
                 LAST_WANTED.store(i32::from(level), Ordering::Relaxed);
             }
             crate::wanted::set_player_stars(stars);
-            // 追捕 = 有星级，或者刚刚还有过星级、现在警情分数还没掉下来
-            // （上游 `evasion_score_active`：消星之后围捕/逃脱的广播还要显示）。
-            // 从来没有过星级的人即使有警情分数也不算追捕，环境警情照旧不显示。
+            crate::wanted::set_last_score(score);
+            // 追捕 = 有星级；或者警情分数刚涨起来（案发后星级还没涨上去，第一条
+            // 警频就在这时候播）；或者追捕还在收尾（分数没掉 / 刚消星不到一段
+            // 时间）——消星之后围捕、逃脱的通报还要显示。
+            // 从来没有起过星、分数也没有新涨的人不算追捕，环境警情照旧不显示。
             let wanted = stars.is_some_and(|level| level >= 1);
-            let pursuit = wanted || (evasion && PURSUIT_SEEN.load(Ordering::Relaxed));
+            if wanted {
+                last_wanted_at = Some(Instant::now());
+            }
+            let score_rose = evasion && !score_previously_active;
+            score_previously_active = evasion;
+            let grace = pursuit_seen
+                && last_wanted_at.is_some_and(|at| at.elapsed() < POST_CLEAR_GRACE);
+            let pursuit = wanted || score_rose || (evasion && pursuit_seen) || grace;
+            pursuit_seen = pursuit;
             PURSUIT_SEEN.store(pursuit, Ordering::Relaxed);
             crate::wanted::set_pursuit_active(pursuit);
             match collect_nearby_peds(api) {
@@ -424,8 +445,12 @@ unsafe extern "system" fn script_main() {
             }
         } else {
             crate::wanted::set_player_stars(None);
+            crate::wanted::set_last_score(None);
             crate::wanted::set_pursuit_active(false);
             PURSUIT_SEEN.store(false, Ordering::Relaxed);
+            pursuit_seen = false;
+            score_previously_active = false;
+            last_wanted_at = None;
             publish_nearby(false, Vec::new());
         }
         // 250 ms 一次足够：星级变化是秒级事件，不必每帧调 native。
