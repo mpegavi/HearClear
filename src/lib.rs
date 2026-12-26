@@ -50,6 +50,7 @@ pub mod upgrade;
 mod wanted;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod npc_speakers;
+mod recognition;
 
 pub mod database_version;
 pub mod full_package;

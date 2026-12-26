@@ -3,6 +3,14 @@
 import { SUBTITLE_LANGUAGES, languageNote, uiLanguageFromSettings } from './languages'
 import { setPath } from './paths'
 
+export type RecognitionMode = 'auto' | 'game_data' | 'voiceprint'
+
+/// 把「游戏内获取开关 + 是否回退声纹」两个配置合并成界面上的三选一。
+export function recognitionModeChoice(s: Record<string, unknown>): RecognitionMode {
+  if (s.game_data !== true) return 'voiceprint'
+  return s.fingerprint_fallback === false ? 'game_data' : 'auto'
+}
+
 export interface FieldOpts {
   value: string
   label: string
@@ -170,11 +178,12 @@ export const tabs: TabDef[] = [
     id: 'channels',
     label: '频道状态',
     title: '频道状态',
-    desc: '四个频道的默认开关与切换快捷键，以及字幕行为、NPC 对白与游戏数据选项。',
+    desc: '四个频道的默认开关与切换快捷键，以及字幕行为、NPC 对白与游戏内获取选项。',
     tips: [
       '「默认」开关是进入游戏时的初始显示状态，游戏里用快捷键单独切换。',
       '频道快捷键不要和全局快捷键重复；重复时游戏里只有其中一个生效。',
       '字幕只对已安装对应识别库的频道生效，识别库可以在「资源下载」页安装与更新。',
+      '「识别方式」三选一：自动＝游戏内获取优先、不可用时回退声纹识别；只用游戏内获取＝不跑声纹识别、更省 CPU（需要 ViceHook，探针失效时该频道没字幕）；只用声纹识别＝不读取游戏数据。',
     ],
     sections: [
       {
@@ -200,7 +209,7 @@ export const tabs: TabDef[] = [
           {
             path: 'npc_nearby_lines',
             label: '附近其他对话组数',
-            desc: '装好 ViceHook 并打开「读取游戏状态」后，在主对话上方分组显示附近其他对话（按离玩家由近到远，最多 3 组，不含当前对话组）；正在说的句子点亮，刚说完的句子按朗读时间停留后压暗。每组显示几句由 NPC 区域高度决定：放不下时优先当前对话组，再按由近到远显示；关闭＝0 组',
+            desc: '装好 ViceHook 并打开「从游戏里直接读取」后，在主对话上方分组显示附近其他对话（按离玩家由近到远，最多 3 组，不含当前对话组）；正在说的句子点亮，刚说完的句子按朗读时间停留后压暗。每组显示几句由 NPC 区域高度决定：放不下时优先当前对话组，再按由近到远显示；关闭＝0 组',
             control: 'segmented',
             options: [
               { value: '0', label: '关闭' },
@@ -213,9 +222,43 @@ export const tabs: TabDef[] = [
         ],
       },
       {
-        title: '游戏数据',
+        title: '识别方式',
         fields: [
-          { path: 'game_data', label: '读取游戏状态（ViceHook，实验）', desc: '安装 ViceHook 后读取游戏内的通缉星级等状态，让警情卡与字幕时机更准；未安装或游戏版本不支持时自动忽略。ViceHook 可在「关于」页安装与更新（只装核心组件，不含菜单）', control: 'toggle' },
+          {
+            path: 'recognition_mode',
+            label: '怎么识别',
+            desc: '决定 HearClear 怎么知道游戏现在在放什么：从游戏里直接读出来（需要 ViceHook 组件），还是靠声纹识别库比对声音。',
+            control: 'segmented',
+            options: [
+              { value: 'auto', label: '自动（优先游戏内获取）' },
+              { value: 'game_data', label: '只用游戏内获取' },
+              { value: 'voiceprint', label: '只用声纹识别' },
+            ],
+            synthetic: {
+              read: (s) => recognitionModeChoice(s),
+              write: (s, value) => {
+                if (value === 'voiceprint') {
+                  setPath(s, 'game_data', false)
+                } else if (value === 'game_data') {
+                  setPath(s, 'game_data', true)
+                  setPath(s, 'fingerprint_fallback', false)
+                } else {
+                  setPath(s, 'game_data', true)
+                  setPath(s, 'fingerprint_fallback', true)
+                }
+              },
+            },
+            hint: (s) => {
+              switch (recognitionModeChoice(s)) {
+                case 'voiceprint':
+                  return '只用声纹识别：不读取游戏数据（不需要 ViceHook），靠声纹识别库比对声音；识别资源要装「完整」。'
+                case 'game_data':
+                  return '只用游戏内获取：不运行声纹识别，CPU 更低；需要 ViceHook 组件和至少「省空间」识别资源；探针失效时该频道没有字幕。'
+                default:
+                  return '自动：游戏内获取可用时优先用它（更准、更省），不可用时回退声纹识别；识别资源要装「完整」。'
+              }
+            },
+          },
         ],
       },
     ],
@@ -372,11 +415,12 @@ export const tabs: TabDef[] = [
     id: 'resources',
     label: '资源下载',
     title: '资源下载',
-    desc: '四个频道的识别库与字幕语言包：勾选一行即可安装或更新这一行需要的内容。',
+    desc: '四个频道各有一份识别库（台词 + 声纹数据）和当前语言的字幕；勾选一行＝这一行需要的都装上。',
     tips: [
       '识别库状态按资源目录实际检查（version / revision 取自已安装的库）。',
       '字幕语言包只换字幕文字，需要对应识别库匹配（音频修订一致），否则会提示先更新识别库。',
       '警频播报更新时，如果上游有和当前警频库匹配的增量补丁会自动用补丁，否则下载完整库（无需手动选择）。',
+      '「怎么装」决定下载什么：省空间＝只装台词与对照（配合游戏内获取；没有声纹索引，不能回退声纹识别）；完整＝连声纹库与音频模板一起装。换方式后已装频道会标「需重装」，点下载先弹确认框核对清单和体积。',
     ],
   },
   {

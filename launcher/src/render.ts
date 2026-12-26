@@ -6,6 +6,7 @@ import {
   FONT_ROWS,
   channelDisplayField,
   policeIsUpstream,
+  recognitionModeChoice,
   type Field,
   type FieldOpts,
   type TabDef,
@@ -288,13 +289,32 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
       drawCurrentPage()
       return
     }
+    const modeBtn = target.closest<HTMLElement>('[data-install-mode]')
+    if (modeBtn) {
+      const mode = modeBtn.dataset.installMode === 'full' ? 'full' : 'slim'
+      if (state.installMode !== mode) {
+        state.installMode = mode
+        autoSelectNeeded()
+        drawCurrentPage()
+      }
+      return
+    }
     const seg = target.closest<HTMLElement>('[data-seg-path]')
     if (seg && !seg.hasAttribute('disabled')) {
       const path = seg.dataset.segPath!
       const raw = seg.dataset.segValue === '' ? null : seg.dataset.segValue
-      const previous = getPath(state.settings, path)
-      setPath(state.settings, path, typeof previous === 'number' && raw !== null ? Number(raw) : raw)
+      const field = findField(path)
+      const hadGameData = getPath(state.settings, 'game_data') === true
+      if (field?.synthetic) {
+        field.synthetic.write(state.settings, raw)
+      } else {
+        const previous = getPath(state.settings, path)
+        setPath(state.settings, path, typeof previous === 'number' && raw !== null ? Number(raw) : raw)
+      }
       commit()
+      if (!hadGameData && getPath(state.settings, 'game_data') === true) {
+        void verifyGameDataEnable()
+      }
       return
     }
     const capture = target.closest<HTMLElement>('[data-hotkey-capture]')
@@ -324,7 +344,20 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
       return
     }
     if (target.closest('[data-action="install-selected"]')) {
+      if (!state.installing && installItems().length) {
+        state.installConfirm = true
+        drawCurrentPage()
+      }
+      return
+    }
+    if (target.closest('[data-action="confirm-install"]')) {
+      state.installConfirm = false
       void startInstall()
+      return
+    }
+    if (target.closest('[data-action="cancel-confirm"]')) {
+      state.installConfirm = false
+      drawCurrentPage()
       return
     }
     const browse = target.closest<HTMLElement>('[data-browse-path]')
@@ -516,7 +549,7 @@ function applyInputChange(target: HTMLElement): void {
   if (path === 'resource_dir') state.resources = null
   if (path === 'ui_language') applyUiLanguageFromSettings(state.settings)
   commit()
-  // 打开「读取游戏状态」时马上检查 ViceHook：文件在不在、导出齐不齐、
+  // 打开「从游戏里直接读取」时马上检查 ViceHook：文件在不在、导出齐不齐、
   // 上一次游戏里的验证有没有通过，不让用户等到进了游戏才发现没生效。
   if (path === 'game_data' && value === true) void verifyGameDataEnable()
 }
@@ -661,7 +694,7 @@ function fieldUnsaved(field: Field): boolean {
 }
 
 /// 依赖 ViceHook 的设置项：没装（或文件里的导出不全）时灰显，装了才让改。
-const VICEHOOK_FIELDS = new Set(['game_data', 'npc_nearby_lines'])
+const VICEHOOK_FIELDS = new Set(['npc_nearby_lines'])
 
 function vicehookUsable(): boolean {
   const status = state.vicehook
@@ -673,7 +706,7 @@ function rowHtml(field: Field): string {
   const modified = fieldUnsaved(field)
   const differs = fieldModified(field)
   // ViceHook 还没检测完（或检测失败）时先不灰，免得页面闪一下；检测结果出来后
-  // 没有安装或导出不全就把这几个开关置灰。已经打开的「读取游戏状态」始终允许关掉。
+  // 没有安装或导出不全就把这几个开关置灰。已经打开的「从游戏里直接读取」始终允许关掉。
   const vicehookLocked =
     VICEHOOK_FIELDS.has(field.path) && state.vicehook !== null && !vicehookUsable()
   const canTurnOff = field.path === 'game_data' && getPath(state.settings, 'game_data') === true
@@ -690,7 +723,7 @@ function rowHtml(field: Field): string {
       </div>
       ${field.desc ? `<p class="setting-desc">${markText(field.desc)}</p>` : ''}
       ${hint ? `<p class="setting-desc">${markText(hint)}</p>` : ''}
-      ${field.path === 'game_data' ? `<p class="setting-desc" id="game-data-status">${esc(gameDataInlineStatus())}</p>` : ''}
+      ${field.path === 'recognition_mode' ? `<p class="setting-desc" id="game-data-status">${esc(gameDataInlineStatus())}</p>` : ''}
       ${conflict ? `<p class="setting-desc kb-warn">与「${esc(hotkeyLabel(conflict))}」重复，保存前请改掉其中一个。</p>` : ''}
     </div>
     <div class="setting-control-cell${field.wide ? ' wide' : ''}">
@@ -2003,12 +2036,17 @@ interface PackRow {
   label: string
   desc: string
   size: number | null
+  /** 轻量安装的下载体积（后端还没算出来时为空）。 */
+  slimSize: number | null
   published: string | null
   sourceTag: string | null
   badge: 'ok' | 'avail' | 'muted'
   badgeText: string
   detail: string
   selectable: boolean
+  /** 已安装的方式和当前选的方式不一致时为真（要重新安装这个频道）。 */
+  modeSwitch: boolean
+  installedMode: 'slim' | 'full' | null
 }
 
 function packRows(): PackRow[] {
@@ -2060,20 +2098,41 @@ function packRows(): PackRow[] {
       detail = `未安装 → 可安装 ${availableVersion}`
     }
     const sourceTag = pkg?.source?.kind === 'bundle' ? pkg.source.tag ?? null : null
+    // 已安装的方式和现在选的不一样：这次不是普通更新，而是要按新方式重装这个频道。
+    const installedMode = info?.installed ? (info.mode ?? 'full') : null
+    const modeSwitch = installedMode !== null && installedMode !== state.installMode
+    if (installedMode !== null && !modeSwitch) {
+      detail = `已安装 ${installedVersion}（${installModeLabel(installedMode)}）`
+    }
+    if (modeSwitch) {
+      badge = 'avail'
+      badgeText = '需重装'
+      detail = `已装${installModeLabel(installedMode)}版，改成${
+        installModeLabel(state.installMode)
+      }版要重新下载这个频道`
+    }
     return {
       key: row.channel,
       resource,
       label: row.label,
       desc: row.desc,
       size: pkg?.size ?? null,
+      slimSize: pkg?.slim_size ?? null,
       published: pkg?.published ?? null,
       sourceTag,
       badge,
       badgeText,
       detail,
       selectable: !!pkg && badge === 'avail',
+      modeSwitch,
+      installedMode,
     }
   })
+}
+
+/// 安装方式的名字（界面与提示里统一用这两个说法）。
+function installModeLabel(mode: 'slim' | 'full'): string {
+  return mode === 'slim' ? '省空间' : '完整'
 }
 
 interface SubtitleRow {
@@ -2149,6 +2208,7 @@ interface ChannelCell {
   detail: string
   meta: string
   size: number | null
+  slimSize: number | null
   selectable: boolean
 }
 
@@ -2172,6 +2232,7 @@ function channelRows(): ChannelResourceRow[] {
       detail: pack?.detail ?? '未检查',
       meta: pack?.published ? `上传 ${pack.published}` : '',
       size: pack?.size ?? null,
+      slimSize: pack?.slimSize ?? null,
       selectable: pack?.selectable ?? false,
     }
     const subtitle: ChannelCell = {
@@ -2180,6 +2241,7 @@ function channelRows(): ChannelResourceRow[] {
       detail: sub?.detail ?? '未检查',
       meta: '',
       size: sub?.size ?? null,
+      slimSize: null,
       selectable: sub?.selectable ?? false,
     }
     return { key: row.channel, label: row.label, desc: row.desc, library, subtitle }
@@ -2194,7 +2256,12 @@ function selectionSummary(): { count: number; bytes: number } {
     const row = rows.find((item) => item.key === key)
     if (!row) continue
     count++
-    if (row.library.selectable) bytes += row.library.size ?? 0
+    if (row.library.selectable) {
+      bytes +=
+        (state.installMode === 'slim'
+          ? row.library.slimSize ?? row.library.size
+          : row.library.size) ?? 0
+    }
     if (row.subtitle.selectable) bytes += row.subtitle.size ?? 0
   }
   return { count, bytes }
@@ -2207,6 +2274,84 @@ function reconcileSelection(): void {
       .map((row) => row.key),
   )
   state.selectedResources = state.selectedResources.filter((key) => allowed.has(key))
+}
+
+/// 按当前安装方式自动勾选需要安装 / 更新 / 切换方式的频道（含字幕更新）。
+function autoSelectNeeded(): void {
+  const rows = channelRows()
+  state.selectedResources = rows
+    .filter((row) => row.library.selectable || row.subtitle.selectable)
+    .map((row) => row.key)
+}
+
+/// 确认弹窗里的一行：频道、要做什么、大概多少体积。
+interface ConfirmItem {
+  key: string
+  label: string
+  action: string
+  bytes: number | null
+}
+
+function confirmItems(): ConfirmItem[] {
+  const packs = packRows()
+  const subs = subtitleRows()
+  const items: ConfirmItem[] = []
+  for (const key of state.selectedResources) {
+    const pack = packs.find((item) => item.key === key)
+    const sub = subs.find((item) => item.key === key)
+    if (pack?.selectable) {
+      const action = pack.modeSwitch
+        ? `重装为${installModeLabel(state.installMode)}`
+        : pack.installedMode === null
+          ? '安装'
+          : '更新'
+      const bytes = state.installMode === 'slim' ? pack.slimSize ?? pack.size : pack.size
+      items.push({ key, label: pack.label, action: `识别库 · ${action}`, bytes })
+    }
+    if (sub?.selectable) {
+      const action = sub.badgeText === '可安装' ? '安装字幕' : '更新字幕'
+      items.push({ key: `${key}:sub`, label: sub.label, action: action, bytes: sub.size ?? null })
+    }
+  }
+  return items
+}
+
+function renderInstallConfirm(): string {
+  if (!state.installConfirm) return ''
+  const items = confirmItems()
+  if (!items.length) return ''
+  const slim = state.installMode === 'slim'
+  const bytes = items.reduce((sum, item) => sum + (item.bytes ?? 0), 0)
+  const modeLine = slim
+    ? '省空间 · 只用游戏内获取'
+    : '完整 · 两种识别都能用'
+  const rows = items
+    .map(
+      (item) =>
+        `<li><span class="rc-name">${esc(item.label)}</span><span class="rc-action">${esc(
+          item.action,
+        )}</span><span class="rc-size">${item.bytes != null ? esc(formatBytes(item.bytes)) : '—'}</span></li>`,
+    )
+    .join('')
+  const warn =
+    slim && !vicehookUsable()
+      ? `<p class="rc-warn">还没装游戏内获取组件（ViceHook）：省空间方式装完后不会有字幕，先去「关于」页装上它。</p>`
+      : ''
+  return `<div class="rc-backdrop" role="dialog" aria-modal="true" aria-label="确认安装">
+    <div class="rc-card">
+      <h3 class="rc-title">确认安装</h3>
+      <p class="rc-mode">安装方式：<b>${esc(modeLine)}</b></p>
+      <ul class="rc-list">${rows}</ul>
+      <p class="rc-total">共 ${items.length} 项 · 约 ${esc(formatBytes(bytes))}${
+        state.updates?.root ? ` · 安装到 <code>${esc(state.updates.root)}</code>` : ''
+      }</p>
+      ${warn}
+      <div class="rc-actions">
+        <button type="button" class="btn ghost" data-action="cancel-confirm">取消</button>
+        <button type="button" class="btn primary" data-action="confirm-install">确认安装</button>
+      </div>
+    </div>
+  </div>`
 }
 
 function toggleSelection(key: string, checked: boolean): void {
@@ -2236,6 +2381,7 @@ function installItems(): InstallItem[] {
 export async function startInstall(freeOld = false): Promise<void> {
   const items = installItems()
   if (!items.length || state.installing) return
+  state.installConfirm = false
   state.installing = true
   state.installDone = 0
   state.installTotal = 0
@@ -2244,7 +2390,7 @@ export async function startInstall(freeOld = false): Promise<void> {
   state.installErrors = []
   drawCurrentPage()
   try {
-    const result = (await installSelected(state.settings, items, freeOld)) ?? {}
+    const result = (await installSelected(state.settings, items, freeOld, state.installMode)) ?? {}
     const errors = result.errors ?? []
     state.installErrors = errors
     if (errors.length) {
@@ -2348,7 +2494,7 @@ export async function runViceHookInstall(): Promise<void> {
     state.vicehook = status
     if (!state.vicehookText) {
       state.vicehookText = status.installed
-        ? `ViceHook 已就绪${status.version ? `（v${status.version}）` : ''}。在「频道状态」打开「读取游戏状态（ViceHook）」后生效。`
+        ? `ViceHook 已就绪${status.version ? `（v${status.version}）` : ''}。在「频道状态」打开「从游戏里直接读取」后生效。`
         : '安装完成，但没有检测到 ViceHook.dll。'
     }
   } catch (error) {
@@ -2371,6 +2517,7 @@ export async function runUpdateCheck(): Promise<void> {
     state.resources = { root: result.root, channels: result.installed }
     state.updatesAt = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     reconcileSelection()
+    if (!state.selectedResources.length) autoSelectNeeded()
   } catch (error) {
     state.updatesError = errorText(error)
   } finally {
@@ -2435,6 +2582,38 @@ function renderPreviewPage(): string {
   </section>`
 }
 
+/// 资源页顶部的「安装方式」：轻量只要文本层（需要 ViceHook），完整连指纹与音频模板一起装。
+function installModeBlock(): string {
+  const slim = state.installMode === 'slim'
+  const vicehookMissing = !vicehookUsable()
+  const note = slim
+    ? `只装台词和识别对照，靠游戏内获取知道游戏现在放的是哪句；声纹识别库和音频模板都不下载。${
+        vicehookMissing
+          ? '还没装游戏内获取组件（ViceHook），这种方式不会有字幕——先到「关于」页装上。'
+          : ''
+      }`
+    : '连声纹识别库和音频模板一起装：游戏内获取和声纹识别两种都能用，没装游戏内获取组件也能认；体积大很多。'
+  return `<div class="res-mode">
+    <div class="res-mode-head">
+      <span class="res-mode-label">怎么装</span>
+      <div class="segmented" role="radiogroup">
+        <button type="button" role="radio" class="seg-btn" data-install-mode="slim" aria-checked="${slim}">省空间 · 只用游戏内获取</button>
+        <button type="button" role="radio" class="seg-btn" data-install-mode="full" aria-checked="${!slim}">完整 · 两种识别都能用</button>
+      </div>
+    </div>
+    <p class="res-mode-note${slim && vicehookMissing ? ' warn' : ''}">${esc(note)}</p>
+  </div>`
+}
+
+/// 一行识别库的体积：只显示当前选的那种方式，另一档在「需重装」时才提。
+function librarySizeMeta(row: ChannelCell, meta: string): string {
+  const size = state.installMode === 'slim' ? row.slimSize ?? row.size : row.size
+  const parts: string[] = []
+  if (size != null) parts.push(esc(formatBytes(size)))
+  if (meta) parts.push(esc(meta))
+  return parts.join(' · ')
+}
+
 function renderResourcesPage(): string {
   const updates = state.updates
   const header = `<section class="adv-section card res-top">
@@ -2449,6 +2628,7 @@ function renderResourcesPage(): string {
       </div>
     </div>
     ${resourceStatusLine()}
+    ${installModeBlock()}
   </section>`
 
   if (!updates) {
@@ -2468,14 +2648,14 @@ function renderResourcesPage(): string {
       return `<div class="res-row res-row-merged">
         <input type="checkbox" class="res-check" data-select="${esc(row.key)}" ${checked ? 'checked' : ''} ${selectable ? '' : 'disabled'} aria-label="选择 ${esc(row.label)}">
         <div class="res-name"><span class="mod-name">${esc(row.label)}</span><span class="mod-sub">${esc(row.desc)}</span></div>
-        <div class="res-state">${resBadge(row.library.badge, row.library.badgeText)}<span class="res-detail">${esc(row.library.detail)}</span><span class="res-meta">${row.library.size != null ? `${esc(formatBytes(row.library.size))} · ` : ''}${esc(row.library.meta)}</span></div>
+        <div class="res-state">${resBadge(row.library.badge, row.library.badgeText)}<span class="res-detail">${esc(row.library.detail)}</span><span class="res-meta">${librarySizeMeta(row.library, row.library.meta)}</span></div>
         <div class="res-state">${resBadge(row.subtitle.badge, row.subtitle.badgeText)}<span class="res-detail">${esc(row.subtitle.detail)}</span><span class="res-meta">${row.subtitle.size != null ? esc(formatBytes(row.subtitle.size)) : ''}</span></div>
       </div>`
     })
     .join('')
 
   const table = `<section class="adv-section card"><h3 class="adv-section-title">可安装与可更新的资源</h3>
-    <p class="section-desc">每一行是一个频道：左边是识别库（音频识别数据），右边是当前语言的字幕。勾选一行＝这一行需要的都装上。</p>
+    <p class="section-desc">每一行是一个频道：左边是识别库（台词 + 声纹数据），右边是当前语言的字幕。换了上面的安装方式后，已经装过但方式不同的频道会标成「需重装」。</p>
     <div class="res-table res-merged">
       <div class="res-head"><span></span><span>频道</span><span>识别库</span><span>字幕（${esc(resourceLanguageLabel())}）</span></div>
       ${body}
@@ -2483,7 +2663,9 @@ function renderResourcesPage(): string {
   </section>`
 
   const { count, bytes } = selectionSummary()
-  const summary = count > 0 ? `已选 ${count} 项 · 约 ${formatBytes(bytes)}` : '请勾选要安装或更新的频道'
+  const summary = count > 0
+    ? `已选 ${count} 项 · 约 ${formatBytes(bytes)}（${installModeLabel(state.installMode)}方式）`
+    : '请勾选要安装或更新的频道'
   const footer = state.installing
     ? `<div class="res-footer res-footer-busy">
         <span class="res-summary">${esc(state.installLabel || '正在处理')} ${esc(state.installStatus)}</span>
@@ -2511,7 +2693,7 @@ function renderResourcesPage(): string {
           : ''
       }</section>`
     : ''
-  return header + table + errors + footer
+  return header + table + errors + footer + renderInstallConfirm()
 }
 
 function renderAboutPage(): string {
@@ -2530,6 +2712,7 @@ function renderAboutPage(): string {
       title: '识别与字幕',
       items: [
         '电台与播客、音乐歌词（含剧情歌曲）、NPC 对白、警频播报四个独立频道，各装各的。',
+        '识别方式三选一：自动（游戏内获取优先、不可用时回退声纹识别）、只用游戏内获取、只用声纹识别；游戏内获取需要 ViceHook 组件。',
         '每个频道可单独选字幕显示方式，选项跟着「数据库语言」变化。',
         '警频播报可以同时上屏多条，并配一张实时更新的警情卡（常驻文字卡 / 动态状态卡两种外观）。',
       ],
@@ -2545,7 +2728,7 @@ function renderAboutPage(): string {
     {
       title: '资源与更新',
       items: [
-        '四个识别库各自独立安装与更新，字幕语言包按语言单独更新。',
+        '四个识别库各自独立安装与更新，可选「省空间」（配合游戏内获取）或「完整」两种安装方式，装之前弹确认框核对清单；字幕语言包按语言单独更新。',
         '设置程序可以检查并安装程序新版本：下载后校验大小与摘要，再自动替换。',
         '识别库装好以后，断网也能继续识别与显示字幕。',
       ],
@@ -2603,12 +2786,12 @@ function renderAboutPage(): string {
   <section class="adv-section card about-update-card">
     <div class="about-update-row">
       <div class="about-update-info">
-        <h3 class="adv-section-title">游戏数据（ViceHook）</h3>
+        <h3 class="adv-section-title">游戏内获取（ViceHook 组件）</h3>
         <p class="about-update-lead">${
           state.vicehook?.installed
             ? `已安装${state.vicehook.version ? ` <b>v${esc(state.vicehook.version)}</b>` : '（版本未知）'} · ${esc(state.vicehook.directory)}`
             : '未安装 · 可选组件'
-        }。安装后可以在「频道状态」打开「读取游戏状态（ViceHook，实验）」；没有安装时 HearClear 照常用音频指纹识别。</p>
+        }。安装后可以在「频道状态」打开「从游戏里直接读取（ViceHook 组件，实验）」；没有安装时 HearClear 照常用声纹识别。</p>
         <p class="about-update-lead">只从官方仓库 <b>0x000NULL/vicehook</b> 下载，按发布页的 SHA-256 校验后调用官方安装器，只装核心组件（不含菜单）；需要先关闭游戏。安装与更新都会自动识别本机加载器（LARP / VODKA / VIctory 等）。</p>
         <p class="about-update-lead">${esc(`当前识别方式：${recognitionModeText()}`)}</p>
         <p class="about-update-lead">${esc(vicehookExportLine())}</p>
@@ -2863,7 +3046,7 @@ function vicehookExportLine(): string {
   return `导出检查：不通过${missing ? ` —— 缺少 ${missing}` : ''}（需要 ViceHook 0.12 或更高，请更新）`
 }
 
-/// 在「频道状态」页打开「读取游戏状态」时立刻检查一次：文件在不在、导出齐不齐、
+/// 在「频道状态」页打开「从游戏里直接读取」时立刻检查一次：文件在不在、导出齐不齐、
 /// 上一次游戏里有没有验证通过；不等到进游戏才知道。
 async function verifyGameDataEnable(): Promise<void> {
   try {
@@ -2871,7 +3054,7 @@ async function verifyGameDataEnable(): Promise<void> {
     state.vicehook = status
     patchGameDataStatus()
     if (!status.installed) {
-      setNotice('已打开，但没有找到 ViceHook.dll —— 装好并让 Mod 加载器加载它之后，游戏数据才会生效；可在「关于」页安装。', true)
+      setNotice('已打开，但没有找到 ViceHook.dll —— 装好并让 Mod 加载器加载它之后，游戏内获取才会生效；可在「关于」页安装。', true)
       return
     }
     if (!status.exports_ok) {
@@ -2897,55 +3080,55 @@ async function verifyGameDataEnable(): Promise<void> {
 /// 频道页 / 关于页上的一句「当前识别方式」：用大白话说明当前走的是哪条路。
 function recognitionModeText(): string {
   const enabled = getPath(state.settings, 'game_data') === true
-  if (!enabled) return '声音识别（音频指纹）'
+  if (!enabled) return '声纹识别（声纹库）'
   const status = state.vicehook
-  if (status && !status.installed) return '声音识别（还没安装 ViceHook）'
+  if (status && !status.installed) return '声纹识别（还没安装游戏内获取组件）'
   if (status && status.installed && !status.exports_ok) {
-    return '声音识别（ViceHook 版本不兼容，需要更新）'
+    return '声纹识别（游戏内获取组件不兼容，需要更新）'
   }
   const runtime = status?.runtime ?? state.channelLive?.game_data
-  if (runtime?.state === 'not_loaded') return '声音识别（ViceHook 在游戏里没有加载）'
-  if (runtime?.state === 'incompatible') return '声音识别（ViceHook 版本不兼容，需要更新）'
+  if (runtime?.state === 'not_loaded') return '声纹识别（游戏内获取组件在游戏里没有加载）'
+  if (runtime?.state === 'incompatible') return '声纹识别（游戏内获取组件不兼容，需要更新）'
   if (runtime?.state === 'attached') {
     const detail = runtime.detail ?? ''
     if (/no usable anchors/i.test(detail)) {
-      return '声音识别（ViceHook 已加载，但音频探针没有匹配到锚点）'
+      return '声纹识别（游戏内获取组件已加载，但没匹配到音频锚点）'
     }
     const probe = /game probe: anchors (\d+)\/(\d+)\s*\(radio=(true|false), speech=(true|false)\)/.exec(detail)
     if (probe) {
       const [, got, total, radio, speech] = probe
       if (radio === 'true' && speech === 'true') {
-        return `游戏数据（ViceHook）可用：音频探针已启动（锚点 ${got}/${total}）；对不上时回退声音识别`
+        return `游戏内获取可用：音频锚点已对上（${got}/${total}）；对不上时回退声纹识别`
       }
       if (radio === 'true' || speech === 'true') {
-        return `游戏数据（ViceHook）部分可用：音频探针锚点 ${got}/${total}；其余回退声音识别`
+        return `游戏内获取部分可用：音频锚点 ${got}/${total}；其余回退声纹识别`
       }
-      return `声音识别（ViceHook 已加载，但音频探针不可用：锚点 ${got}/${total}）`
+      return `声纹识别（游戏内获取组件已加载，但音频锚点不可用：锚点 ${got}/${total}）`
     }
-    return '游戏数据（ViceHook）优先，对不上时回退声音识别'
+    return '游戏内获取优先，对不上时回退声纹识别'
   }
-  return '游戏数据（ViceHook）优先；进一次游戏后确认是否生效'
+  return '游戏内获取优先；进一次游戏后确认是否生效'
 }
 
-/// 顶栏常驻标签用的分类：ok＝游戏数据可用；partial＝部分可用；fingerprint＝声音识别。
+/// 顶栏常驻标签用的分类：ok＝游戏内获取可用；partial＝部分可用；fingerprint＝声纹识别。
 function recognitionModeKind(): 'ok' | 'partial' | 'fingerprint' {
   const text = recognitionModeText()
-  if (text.startsWith('游戏数据（ViceHook）可用')) return 'ok'
-  if (text.startsWith('游戏数据（ViceHook）')) return 'partial'
+  if (text.startsWith('游戏内获取可用')) return 'ok'
+  if (text.startsWith('游戏内获取')) return 'partial'
   return 'fingerprint'
 }
 
 /// 顶栏常驻的一句短文案：在任何页面都能一眼看出现在用的是哪条路。
 function recognitionModeShort(): string {
   const text = recognitionModeText()
-  if (text.startsWith('游戏数据（ViceHook）可用')) return '识别方式：游戏数据 + 声音识别回退'
-  if (text.startsWith('游戏数据（ViceHook）部分可用')) return '识别方式：游戏数据（部分）+ 声音识别'
-  if (text.startsWith('游戏数据（ViceHook）')) return '识别方式：游戏数据（待游戏内确认）'
-  if (text.startsWith('声音识别（ViceHook 已加载')) return '识别方式：声音识别（ViceHook 探针不可用）'
-  return '识别方式：声音识别（音频指纹）'
+  if (text.startsWith('游戏内获取可用')) return '识别方式：游戏内获取 + 声纹回退'
+  if (text.startsWith('游戏内获取部分可用')) return '识别方式：游戏内获取（部分）+ 声纹'
+  if (text.startsWith('游戏内获取')) return '识别方式：游戏内获取（待游戏内确认）'
+  if (text.startsWith('声纹识别（游戏内获取组件已加载')) return '识别方式：声纹识别（游戏内获取不可用）'
+  return '识别方式：声纹识别（声纹库）'
 }
 
-/// 「读取游戏状态」开关旁边那行：文件、导出检查（能立刻查）加游戏内验证结果。
+/// 「从游戏里直接读取」开关旁边那行：文件、导出检查（能立刻查）加游戏内验证结果。
 function gameDataInlineStatus(): string {
   const status = state.vicehook
   if (!status && !state.channelLive?.game_data) return ''
@@ -2962,6 +3145,9 @@ function gameDataInlineStatus(): string {
         parts.push(`ViceHook${version}：缺少导出 ${missing}（版本太旧或被裁剪，请到「关于」页更新）`)
       }
     }
+  }
+  if (recognitionModeChoice(state.settings) === 'game_data' && status && (!status.installed || !status.exports_ok)) {
+    parts.push('只用游戏内获取需要先装好 ViceHook')
   }
   const runtime = gameDataRuntimeLine()
   if (runtime) parts.push(runtime)
@@ -2985,11 +3171,11 @@ function gameDataRuntimeLine(): string {
       : ''
   }
   const phrases: Record<string, string> = {
-    disabled: '未启用（设置里没打开「读取游戏状态」）',
+    disabled: '未启用（识别方式选了「只用声纹识别」）',
     waiting: '正在等待 ViceHook.dll 被加载',
     not_loaded: '未加载 —— 游戏进程里没有 ViceHook.dll，检查 Mod 加载器是否加载了 mods 目录',
     incompatible: '不兼容 —— ViceHook 缺少需要的导出函数，版本太老',
-    attached: '已连接 —— 游戏数据探针可用',
+    attached: '已连接 —— 游戏内获取可用',
   }
   const phrase = phrases[runtime.state] ?? runtime.label
   const when = runtime.at ? new Date(runtime.at * 1000).toLocaleString() : ''

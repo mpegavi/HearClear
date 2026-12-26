@@ -33,6 +33,10 @@ export interface State {
   updatesAt: string | null
   /// 资源更新页里勾选的项目：`pack:radio`、`upgrade`、`sub:radio` …
   selectedResources: string[]
+  /// 识别库的安装方式：`slim` 只要文本层（需要 ViceHook），`full` 连指纹与音频模板一起装。
+  installMode: 'slim' | 'full'
+  /// 资源页的「确认安装」弹窗是否打开。
+  installConfirm: boolean
   /// 由语言包联动自动勾上的识别库（取消语言包时一并取消）。
   autoSelectedPacks: string[]
   /// 安装任务的进行状态（进度条与阶段文字）。
@@ -85,6 +89,8 @@ export const state: State = {
   updatesError: null,
   updatesAt: null,
   selectedResources: [],
+  installMode: 'slim',
+  installConfirm: false,
   autoSelectedPacks: [],
   installing: false,
   installLabel: '',

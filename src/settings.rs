@@ -682,6 +682,10 @@ impl SubtitleStyles {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_ui_language() -> String {
     "auto".to_owned()
 }
@@ -725,6 +729,9 @@ pub struct Settings {
     /// 只在检测到可用的 ViceHook 时生效，没有或读不到时自动退回纯音频识别。
     #[serde(default)]
     pub game_data: bool,
+    /// 游戏内获取不可用时是否回退到声纹识别（默认开）。关掉＝只用游戏内获取。
+    #[serde(default = "default_true")]
+    pub fingerprint_fallback: bool,
     pub settings_hotkey: Option<Hotkey>,
     pub toggle_hotkey: Option<Hotkey>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -753,6 +760,7 @@ impl Default for Settings {
             npc_nearby_lines: default_npc_nearby_lines(),
             npc_max_lines: default_npc_max_lines(),
             game_data: false,
+            fingerprint_fallback: true,
             settings_hotkey: Some(OPEN_SETTINGS),
             toggle_hotkey: Some(TOGGLE_SUBTITLES),
             channel_hotkeys: None,

@@ -3997,7 +3997,8 @@ fn dialogue_key(caption: &Caption) -> u64 {
     caption.cue.source.hash(&mut hasher);
     caption.cue.translation.hash(&mut hasher);
     caption.cue.speaker.hash(&mut hasher);
-    caption.predicted.hash(&mut hasher);
+    // 故意不算 `predicted`：预测句被音频确认是同一句原地换字（去掉「推测」），
+    // 身份不变才不会先淡出再淡入/从下面重新滑进来。
     hasher.finish()
 }
 
@@ -4082,7 +4083,8 @@ fn dialogue_blocks(
                     style,
                     numbers.current,
                 ),
-                fade.combined(caption, 255),
+                // 当前句从下方滑入时直接满亮，不从 0 淡入：字一露出来就是清楚的。
+                fade.tone(caption, 255),
                 dialogue_key(caption),
             )
         })
@@ -4585,6 +4587,14 @@ fn draw_dialogue_stack(
                         slides.push(record);
                         offset = blend_slide(record, pose.now) - target;
                     }
+                } else if block.1 == DialogueTier::Current {
+                    // 新主句从下方（字幕带底边外）滑进来：位移量取自身高度 + 行距，
+                    // 和旧主句上滑同一个量，两行保持固定行距整体上移，不会叠字。
+                    let header = if block.3.is_some() { GROUP_HEADER_HEIGHT } else { 0 };
+                    let from = target + header + block.0.height() + edge;
+                    let record = (key, pose.now, from, target);
+                    slides.push(record);
+                    offset = blend_slide(record, pose.now) - target;
                 }
             }
             pose.new_top.push((key, target));
@@ -4604,18 +4614,37 @@ fn draw_dialogue_stack(
                 .filter(|key| *key != 0)
                 .collect();
             pose.ghosts.retain(|ghost| !current_keys.contains(&ghost.key));
+            // 现在这摞会扫过的位置（目标位置 + 正在滑动的剩余位移）。如果某条消失的
+            // 旧行位置马上会被别人接手或滑过（旧主句滑进旧句槽），就不淡出它，
+            // 避免两行字叠在一起看不清。
+            let taken: Vec<(i32, i32)> = blocks
+                .iter()
+                .zip(tops.iter().copied().zip(offsets.iter().copied()))
+                .map(|((rows, _, _, header, _), (top, offset))| {
+                    let top = top + if header.is_some() { GROUP_HEADER_HEIGHT } else { 0 };
+                    let bottom = top + rows.height() + offset.max(0);
+                    (top, bottom)
+                })
+                .collect();
             for (key, rows, top, alpha) in pose.prev_blocks {
                 if *key != 0
                     && !current_keys.contains(key)
                     && !pose.ghosts.iter().any(|ghost| ghost.key == *key)
                 {
-                    pose.ghosts.push(DialogueGhost {
-                        key: *key,
-                        rows: rows.clone(),
-                        top: *top,
-                        started: pose.now,
-                        from_alpha: *alpha,
-                    });
+                    let ghost_top = *top;
+                    let ghost_bottom = ghost_top + rows.height();
+                    let overlaps = taken
+                        .iter()
+                        .any(|(other_top, other_bottom)| ghost_top < *other_bottom && *other_top < ghost_bottom);
+                    if !overlaps {
+                        pose.ghosts.push(DialogueGhost {
+                            key: *key,
+                            rows: rows.clone(),
+                            top: ghost_top,
+                            started: pose.now,
+                            from_alpha: *alpha,
+                        });
+                    }
                 }
             }
             pose.ghosts.retain(|ghost| {
@@ -4655,7 +4684,7 @@ fn draw_dialogue_stack(
         }
         let offset = offsets[index];
         let block_top = (tops[index] + offset).max(0);
-        if header.is_some() {
+        if header.is_some() && block_top < height {
             let top = block_top.min(height);
             let bottom = (top + GROUP_HEADER_HEIGHT).min(height);
             draw_group_header(surface, style, top, bottom, *header);
@@ -4668,7 +4697,9 @@ fn draw_dialogue_stack(
         let next = row_top + rows.height();
         let bottom = next.min(height);
         let alpha = ((*fade as u32 * scale as u32) / 255) as u8;
-        rows.draw(surface, row_top, bottom, style, alpha);
+        if row_top < bottom {
+            rows.draw(surface, row_top, bottom, style, alpha);
+        }
         if *key != 0 {
             new_blocks.push((*key, rows.clone(), row_top, alpha));
         }
@@ -4680,7 +4711,7 @@ fn draw_dialogue_stack(
 }
 
 /// 新句淡入与整句消失淡出的时长（系统关闭动画/设置关闭动效时不用）。
-const DIALOGUE_FADE_IN: Duration = Duration::from_millis(140);
+const DIALOGUE_FADE_IN: Duration = Duration::from_millis(120);
 const DIALOGUE_FADE_OUT: Duration = Duration::from_millis(120);
 
 /// 字幕文字的阴影档位。

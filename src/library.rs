@@ -20,6 +20,8 @@ pub struct Track {
 enum Postings {
     Sqlite,
     Compact(Compact),
+    /// 省空间安装：只有文本层，没有指纹索引；指纹查询一律返回空。
+    None,
 }
 
 pub struct Library {
@@ -117,6 +119,9 @@ struct Resource {
     police_reset_audio: Option<PathBuf>,
     #[serde(default)]
     conversations: Option<PathBuf>,
+    /// `slim` 表示只装了文本层（配合游戏内获取），缺指纹索引与音频模板是正常的。
+    #[serde(default)]
+    install_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -500,6 +505,7 @@ impl Library {
     ) -> Result<Self> {
         let root = resource_root(root, channel)?;
         let id = channel.id();
+        let mut slim = false;
         let mut waveform_path = None;
         let mut police_metadata_path = None;
         let mut spectral_path = None;
@@ -526,6 +532,7 @@ impl Library {
             if resources.next().is_some() || !entry.enabled {
                 return Err(format!("Expected one enabled {id} resource").into());
             }
+            slim = entry.install_mode.as_deref() == Some("slim");
             if channel == Channel::Police {
                 waveform_path = entry.templates.map(|path| root.join(path));
                 police_metadata_path = entry.police_metadata.map(|path| root.join(path));
@@ -553,16 +560,23 @@ impl Library {
                 (None, None, None) => None,
                 _ => return Err(format!("{id} track postings paths are incomplete").into()),
             };
-            let index = match entry.backend.as_str() {
-                "landmark" => None,
-                backend
-                    if backend == "compact"
-                        || (matches!(backend, "police_unified" | "police_target")
-                            && channel == Channel::Police) =>
-                {
-                    Some(root.join(entry.index.ok_or("Compact index path missing")?))
+            let index = if slim {
+                // 省空间安装没有指纹索引，清单里也不写 index。
+                None
+            } else {
+                match entry.backend.as_str() {
+                    "landmark" => None,
+                    backend
+                        if backend == "compact"
+                            || (matches!(backend, "police_unified" | "police_target")
+                                && channel == Channel::Police) =>
+                    {
+                        Some(root.join(entry.index.ok_or("Compact index path missing")?))
+                    }
+                    _ => {
+                        return Err(format!("Unsupported {id} backend {}", entry.backend).into());
+                    }
                 }
-                _ => return Err(format!("Unsupported {id} backend {}", entry.backend).into()),
             };
             let subtitle_options = subtitle_options(&root, id, language, entry.subtitles.as_ref())?;
             let mission_lyrics_path = if channel == Channel::Music {
@@ -644,7 +658,10 @@ impl Library {
             );
         }
 
-        let mut postings = if let Some(path) = index {
+        let mut postings = if slim {
+            // 省空间安装没有指纹索引：不打开紧凑索引，也不查 sqlite 的 fp 表。
+            Postings::None
+        } else if let Some(path) = index {
             let compact = if allow_reference_scan {
                 Compact::open(
                     &path,
@@ -775,7 +792,10 @@ impl Library {
                 None => None,
             },
         };
-        let (references, reference_notice) = match track_paths {
+        let (references, reference_notice) = if slim {
+            (References::None, None)
+        } else {
+            match track_paths {
             Some((index, offsets, packed)) => {
                 match crate::track_postings::TrackPostings::open(&index, &offsets, &packed) {
                     Ok(reader) => {
@@ -827,9 +847,15 @@ impl Library {
             }
             None => match &postings {
                 Postings::Sqlite => (References::Sqlite, None),
-                Postings::Compact(_) => (References::None, None),
+                Postings::Compact(_) | Postings::None => (References::None, None),
             },
+            }
         };
+        if slim {
+            waveform_path = None;
+            spectral_path = None;
+            police_reset_path = None;
+        }
         let preferred_subtitle = match &subtitles {
             Some(db) if police_aliases => db.table_exists("subtitle_sources")?,
             _ => false,
@@ -957,6 +983,11 @@ impl Library {
         self.stream.as_ref()
     }
 
+    /// 这个库是否带指纹索引（省空间安装只有文本层，返回 false）。
+    pub fn fingerprint_ready(&self) -> bool {
+        !matches!(self.postings, Postings::None)
+    }
+
     /// Where the reference rows of a known recording come from.
     ///
     /// The NPC admission path needs them for every candidate, so this is worth
@@ -968,6 +999,7 @@ impl Library {
                 Postings::Compact(compact) if compact.serves_reference_rows() => {
                     "compact-transpose"
                 }
+                Postings::None => "none (text-only)",
                 _ => "none",
             },
             References::Sqlite => "sqlite",
@@ -1096,6 +1128,7 @@ impl Library {
                 }
                 Ok(())
             }
+            Postings::None => Ok(()),
         }?;
         // Posting rows keep their actual internal variant id. Vote election
         // (`unified_fingerprint._votes`) happens once per window in the matcher
@@ -1119,6 +1152,7 @@ impl Library {
         let cap = self.config.max_postings;
         match &mut self.postings {
             Postings::Compact(index) => index.lookup_scoped(hash, cap, tracks, output),
+            Postings::None => Ok(()),
             Postings::Sqlite => {
                 let mut rows = self
                     .database
@@ -1647,6 +1681,44 @@ mod tests {
         assert!(!text_agrees(&mut differing, "好的", "let's go"));
         let mut silent = None;
         assert!(!text_agrees(&mut silent, "", ""));
+    }
+
+    #[test]
+    fn a_slim_install_opens_without_fingerprint_index() {
+        let dir = scratch("slim");
+        let config = crate::radio::EngineConfig::default();
+        let (_, recordings, _) = crate::builder::synthesize(3, 1.5, config.rate);
+        crate::builder::build_resource(&dir, Channel::Radio, &config, &recordings).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "resources": [{
+                "id": "radio",
+                "backend": "compact",
+                "database": "library.sqlite",
+                "install_mode": "slim"
+            }]
+        });
+        fs::write(dir.join("resources.json"), manifest.to_string()).unwrap();
+        let mut library = Library::open(&dir, "zh-Hans", Channel::Radio).unwrap();
+        assert!(!library.fingerprint_ready());
+        let mut out = Vec::new();
+        library.postings(123, &mut out).unwrap();
+        assert!(out.is_empty());
+        // 文本层（身份 + 台词）照常可用：游戏内获取靠它把 audio_id 对上台词。
+        assert!(!library.tracks.is_empty());
+
+        // 完整安装缺了索引仍然要报错，不能悄悄退化成无声的文本模式。
+        let full = serde_json::json!({
+            "version": 1,
+            "resources": [{
+                "id": "radio",
+                "backend": "compact",
+                "database": "library.sqlite",
+                "index": "missing.postings.index.json"
+            }]
+        });
+        fs::write(dir.join("resources.json"), full.to_string()).unwrap();
+        assert!(Library::open(&dir, "zh-Hans", Channel::Radio).is_err());
     }
 
     #[test]

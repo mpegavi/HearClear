@@ -222,6 +222,7 @@ struct LiveControls {
 impl LiveControls {
     fn new(settings: &Settings) -> Self {
         crate::wanted::set_game_data_enabled(settings.game_data);
+        crate::recognition::set_fingerprint_fallback(settings.fingerprint_fallback);
         Self {
             enabled: AtomicU8::new(settings.channels.mask()),
             offsets: Channel::ALL
@@ -267,6 +268,7 @@ impl LiveControls {
             Ordering::Relaxed,
         );
         crate::wanted::set_game_data_enabled(settings.game_data);
+        crate::recognition::set_fingerprint_fallback(settings.fingerprint_fallback);
     }
 
     fn enable_channel(&self, channel: Channel) {
@@ -608,6 +610,20 @@ impl ChannelWorker<'_> {
                     // `none` in the log means the pack cannot confirm a known
                     // recording at all and every candidate is dropped.
                     let reference_source = radio.reference_source();
+                    if !radio.fingerprint_ready() {
+                        record(
+                            self.log,
+                            &format!(
+                                "{} 省空间安装：没有指纹索引，只使用游戏内获取{}",
+                                self.channel.id(),
+                                if crate::wanted::game_data_enabled() {
+                                    ""
+                                } else {
+                                    "（设置里还没打开「从游戏里直接读取」，这个频道不会有字幕）"
+                                }
+                            ),
+                        );
+                    }
                     let mut stream = radio.stream_with_front(audio::RATE, self.front.clone())?;
                     // The NPC mode and the completion startup switch are applied
                     // before the session header is taken: the header reports what

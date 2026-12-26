@@ -418,6 +418,7 @@ fn check_updates_impl(settings: Value) -> Result<Value, String> {
                     "version": item.version.to_string(),
                     "filename": item.filename,
                     "size": item.size,
+                    "slim_size": item.slim_size,
                     "published": item.published,
                     "revision": item.revision,
                     "source": source,
@@ -434,6 +435,7 @@ fn check_updates_impl(settings: Value) -> Result<Value, String> {
                 "installed": true,
                 "version": found.version.to_string(),
                 "revision": found.revision,
+                "mode": found.mode.unwrap_or_else(|| "full".into()),
             }),
             Ok(None) => json!({ "installed": false }),
             Err(error) => json!({ "installed": false, "error": error.to_string() }),
@@ -723,6 +725,7 @@ fn resource_status_json(directory: &Path, settings: &Settings) -> Value {
                 "installed": true,
                 "version": details.version.to_string(),
                 "revision": details.revision,
+                "mode": details.mode.unwrap_or_else(|| "full".into()),
             }),
             Ok(None) => json!({ "installed": false }),
             Err(error) => json!({ "installed": false, "error": error.to_string() }),
@@ -845,6 +848,7 @@ async fn install_selected(
     settings: Value,
     items: Vec<Value>,
     free_old: Option<bool>,
+    mode: Option<String>,
 ) -> Result<Value, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -862,6 +866,7 @@ async fn install_selected(
             settings,
             &items,
             free_old.unwrap_or(false),
+            mode.as_deref(),
             &move |label: &str, text: &str| {
                 let _ = status_handle.emit("install-status", json!({ "label": label, "text": text }));
             },
@@ -1182,6 +1187,7 @@ fn main() {
             download,
             &cache,
             &root,
+            hearclear::full_package::InstallMode::Full,
             &cancel,
             &|message: String| println!("{message}"),
             &|done: u64, total: u64| println!("{done} / {total}"),
@@ -1220,6 +1226,7 @@ fn main() {
             settings,
             &items,
             false,
+            None,
             &|label: &str, text: &str| println!("[{label}] {text}"),
             &|label: &str, done: u64, total: u64| {
                 if total > 0 {

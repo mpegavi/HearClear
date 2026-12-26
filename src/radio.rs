@@ -3354,6 +3354,7 @@ impl Radio {
         if discover && channel == Channel::Npc {
             library.forbid_full_reference_scan();
         }
+        let fingerprint_ready = library.fingerprint_ready();
         let police = (discover && channel == Channel::Police).then(|| Police::open(&library));
         // 警频和路人各有一条发现线程：上游把整库扫描交给独立 worker
         // （`multi.py` 的 channel mailbox、`npc_startup.py:23-35` 的 `engine`），
@@ -3363,12 +3364,16 @@ impl Radio {
         // 上千条录音里攒票，票数被摊平，两版下来一窗都过不了准入。上游的
         // `npc_startup.py` 能把这件事放下，是因为它的 tracker 是跨窗累积证据的；
         // 我们的投票是单窗的，只有在本频道线程上带着 `locked`/`npc_scope` 才成立。
-        let discovery = if discover && matches!(channel, Channel::Police | Channel::Npc) {
+        // 省空间安装没有指纹索引：不启动发现/残差线程，识别只靠游戏内获取。
+        let discovery = if discover
+            && fingerprint_ready
+            && matches!(channel, Channel::Police | Channel::Npc)
+        {
             Some(Discovery::spawn(root, language, channel)?)
         } else {
             None
         };
-        let residual = if discover && channel == Channel::Police {
+        let residual = if discover && fingerprint_ready && channel == Channel::Police {
             Some(ResidualWorker::spawn(root, language, channel)?)
         } else {
             None
@@ -3500,18 +3505,30 @@ impl Radio {
         })
     }
 
+    /// 这个频道的资源是否带指纹索引（省空间安装只有文本层）。
+    pub fn fingerprint_ready(&self) -> bool {
+        self.library.fingerprint_ready()
+    }
+
+    /// 现在是否允许跑声纹（指纹）识别：资源带指纹索引，且设置里允许回退声纹识别。
+    fn fingerprint_allowed(&self) -> bool {
+        self.library.fingerprint_ready() && crate::recognition::fingerprint_fallback_enabled()
+    }
+
     pub fn validate_installed(root: &Path, language: &str, channel: Channel) -> Result<()> {
         let radio = Self::open_channel(root, language, channel)?;
+        let fingerprint = radio.fingerprint_ready();
         if let Some(police) = &radio.police {
-            if police.bank.is_none() || police.catalog.is_none() {
+            let bank_missing = fingerprint && police.bank.is_none();
+            if bank_missing || police.catalog.is_none() {
                 return Err(police.notices.join("; ").into());
             }
         }
         // K04: the NPC pack must actually use the per-recording index. Without
         // it every candidate needs a whole-library transpose to confirm, which
         // the player thread is not allowed to do (K03) — the pack would install
-        // and then recognise nothing.
-        if channel == Channel::Npc && radio.reference_source() != "track-postings" {
+        // and then recognise nothing. 省空间安装没有指纹索引，跳过这条检查。
+        if channel == Channel::Npc && fingerprint && radio.reference_source() != "track-postings" {
             return Err(format!(
                 "NPC 资料库没有逐录音索引（当前：{}），请重新安装资源包。",
                 radio.reference_source()
@@ -4429,7 +4446,8 @@ impl Radio {
                     }
                     hits.push(hit);
                 }
-                if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
+                if self.fingerprint_allowed() {
+                    if let (Some(samples), Some(discovery)) = (seed, &self.discovery) {
                     let warmup_samples = warmup * f64::from(fingerprint_rate);
                     let view = ViewId(seed_view.unwrap_or(self.view_probe) as u16);
                     let key = self.window_key(time, samples.len());
@@ -4443,6 +4461,7 @@ impl Radio {
                         warmup_samples,
                         self.media_hint.clone(),
                     );
+                    }
                 }
             }
             // 各视图各给一个候选。旧做法是只要互不一致就整窗作废，于是「混音里是
@@ -8236,6 +8255,11 @@ impl Radio {
     }
 
     fn probe_channel(&mut self, samples: &[f32], time: f64, submit: bool) -> Result<Heard> {
+        // 省空间安装没有指纹索引，或设置里选了「只用游戏内获取」：指纹路径直接
+        // 返回无命中，只等游戏内获取。
+        if !self.fingerprint_allowed() {
+            return Ok(Heard::Found(None));
+        }
         // 路人的扫描线程只服务「还没听见第一句」那一段，上游同样如此：
         // `multi.py:271-273` 里 `npc_startup` 跟着 `engine.startup_searching()`
         // 走，一旦锚定就退回本频道。以前这里只判 `discovery.is_some()`，锁定
@@ -9026,7 +9050,8 @@ impl Radio {
     /// L05: 这一窗是否还能走残差提名：警察声道、第二路还空着、波形速率
     /// 与 DCT bank 都在。
     fn residual_eligible(&self) -> bool {
-        self.channel == Channel::Police
+        crate::recognition::fingerprint_fallback_enabled()
+            && self.channel == Channel::Police
             && self.partner.is_none()
             && self.library.config.rate as usize == police_waveform::RATE
             && self

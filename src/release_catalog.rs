@@ -140,6 +140,9 @@ pub struct Download {
     pub filename: String,
     pub digest: String,
     pub size: Option<u64>,
+    /// 省空间安装需要下载的字节数（只有完整版来源能算出来；独立 zip 只能整包下载）。
+    #[serde(default)]
+    pub slim_size: Option<u64>,
     pub url: String,
     /// 发布日（`YYYY-MM-DD`）。上游的版本号本身就是日期，`2026.12.7` 和
     /// `2026.12.20` 放一起看不出版序，界面上要显式写清是哪天发的。
@@ -156,6 +159,9 @@ pub struct Download {
 pub struct BundlePack {
     pub revision: String,
     pub size: u64,
+    /// 只取文本层条目时的压缩体积（省空间安装）。
+    #[serde(default)]
+    pub slim_size: u64,
 }
 
 /// 最新完整版（分卷 ZIP64）里能按需提取的识别资源。
@@ -307,6 +313,7 @@ impl Catalog {
                     filename: item.filename.clone(),
                     digest: item.digest.clone(),
                     size: item.size,
+                    slim_size: None,
                     url: format!("{DOWNLOADS}/{}/{}", database.tag, item.filename),
                     published: database.published.clone(),
                     revision: (version == BUNDLED_VERSION)
@@ -484,6 +491,7 @@ impl Catalog {
                     filename: filename.clone(),
                     digest,
                     size: Some(asset.size),
+                    slim_size: None,
                     url: format!("{DOWNLOADS}/{}/{}", release.tag_name, filename),
                     published: published.clone(),
                     revision: (version == BUNDLED_VERSION)
@@ -524,6 +532,7 @@ impl Catalog {
                     filename: pack.filename("2026.12.7"),
                     digest: pack.bundled_digest().into(),
                     size: None,
+                    slim_size: None,
                     url: format!(
                         "{DOWNLOADS}/{TAG_PREFIX}2026.12.7/{}",
                         pack.filename("2026.12.7")
@@ -772,9 +781,14 @@ fn inspect_bundle(
         let size = entries
             .iter()
             .fold(0u64, |total, entry| total.saturating_add(entry.compressed));
+        let slim_size = entries
+            .iter()
+            .filter(|entry| full_package::is_slim_entry(&entry.name, pack))
+            .fold(0u64, |total, entry| total.saturating_add(entry.compressed));
         packs[pack as usize] = Some(BundlePack {
             revision: revision.to_owned(),
             size,
+            slim_size,
         });
     }
     if packs.iter().all(Option::is_none) {
@@ -826,6 +840,7 @@ fn apply_bundle(packages: &mut [Option<Download>; 4], bundle: Option<&Bundle>) {
                 filename: format!("{}-{}.bundle", bundle.tag, pack.folder()),
                 digest: String::new(),
                 size: Some(item.size),
+                slim_size: Some(item.slim_size),
                 url: format!("{DOWNLOADS}/{}/{}", bundle.tag, first_part.name),
                 published: bundle.published.clone(),
                 revision: Some(item.revision.clone()),
@@ -1413,6 +1428,7 @@ mod tests {
                 Some(BundlePack {
                     revision: "new".into(),
                     size: 123,
+                    slim_size: 45,
                 }),
             ],
         };
@@ -1422,6 +1438,7 @@ mod tests {
             filename: "police.zip".into(),
             digest: "d".into(),
             size: None,
+            slim_size: None,
             url: "u".into(),
             published: Some("2026-12-07".into()),
             revision: Some(Pack::Police.bundled_revision().into()),
@@ -1449,6 +1466,7 @@ mod tests {
             filename: "f".into(),
             digest: String::new(),
             size: Some(1),
+            slim_size: None,
             url: "u".into(),
             published: Some("2026-12-16".into()),
             revision: Some("rev-c9".into()),
@@ -1499,6 +1517,7 @@ mod tests {
             filename: "v2.2.6.1-police.bundle".into(),
             digest: String::new(),
             size: Some(1),
+            slim_size: None,
             url: "u".into(),
             published: Some("2026-12-24".into()),
             revision: Some("c9c53ff4".into()),

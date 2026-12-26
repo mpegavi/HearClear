@@ -5,7 +5,7 @@
 //! `AtomicBool` 控制；其余规则（校验值、路径、发布顺序、失败保留旧库）保持一致。
 
 use crate::net::{self, Download};
-use hearclear::full_package::{self, BundlePart, RemoteArchive, ZipEntry};
+use hearclear::full_package::{self, BundlePart, InstallMode, RemoteArchive, ZipEntry};
 use hearclear::release_catalog::{Fetcher, Source};
 use hearclear::{
     database_version::{
@@ -18,6 +18,7 @@ use hearclear::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -79,6 +80,7 @@ pub fn install_local_archive(archive: &Path, root: &Path) -> Result<RadioInstall
         BUNDLED_VERSION,
         Some(Pack::Radio.bundled_revision()),
         None,
+        InstallMode::Full,
         &cancel,
         &|_| {},
         &|_, _| {},
@@ -89,24 +91,29 @@ pub fn fetch(
     download: &Download,
     cache: &Path,
     root: &Path,
+    mode: InstallMode,
     cancel: &AtomicBool,
     status: &impl Fn(String),
     progress: &impl Fn(u64, u64),
 ) -> Result<String> {
     check_cancel(cancel)?;
     if let Some(details) = installed_details(root, pack.channel())? {
-        if hearclear::release_catalog::is_current(
-            download,
-            Some(details.version),
-            details.revision.as_deref(),
-        ) {
+        let installed_mode = InstallMode::parse(details.mode.as_deref());
+        if installed_mode == mode
+            && hearclear::release_catalog::is_current(
+                download,
+                Some(details.version),
+                details.revision.as_deref(),
+            )
+        {
             return Ok(format!("{}已安装 {}。", pack.label(), details.version));
         }
     }
     if let Source::Bundle { tag, parts } = &download.source {
         status(format!("正在读取完整包 {} 的资源目录…", tag));
         progress(0, 0);
-        let mut source = BundleSource::new(pack, parts, download.revision.as_deref(), cache)?;
+        let mut source =
+            BundleSource::new(pack, parts, download.revision.as_deref(), cache, mode)?;
         let mut needed = source.disk_need();
         // 新库校验通过之前旧的已装库不会删，装包过程中新旧两份同时占盘；
         // 可用空间要连旧库一起算，否则会拖到解压一半才磁盘写满。
@@ -140,6 +147,7 @@ pub fn fetch(
             download.version,
             download.revision.as_deref(),
             Some(&origin),
+            mode,
             cancel,
             status,
             progress,
@@ -197,6 +205,7 @@ pub fn fetch(
         download.version,
         revision.as_deref(),
         Some(&origin),
+        mode,
         cancel,
         status,
         progress,
@@ -277,6 +286,7 @@ pub fn install_subtitle_updates(
                     filename: asset.filename.clone(),
                     digest: asset.sha256.clone(),
                     size: Some(asset.bytes),
+                    slim_size: None,
                     url: asset.url.clone(),
                     published: None,
                     revision: None,
@@ -325,6 +335,7 @@ pub fn install_subtitle_updates(
             filename: row.baseline.filename.clone(),
             digest: row.baseline.sha256.clone(),
             size: Some(row.baseline.bytes),
+            slim_size: None,
             url: row.baseline.url.clone(),
             published: None,
             revision: None,
@@ -927,6 +938,7 @@ pub fn fetch_upgrade(
         filename: upgrade.filename.clone(),
         digest: upgrade.digest.clone(),
         size: upgrade.size,
+        slim_size: None,
         url: upgrade.url.clone(),
         published: upgrade.published.clone(),
         revision: None,
@@ -1195,6 +1207,7 @@ fn extract_zip(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_database(
     pack: Pack,
     archive: &Path,
@@ -1202,6 +1215,7 @@ fn install_database(
     version: DatabaseVersion,
     revision: Option<&str>,
     origin: Option<&serde_json::Value>,
+    mode: InstallMode,
     cancel: &AtomicBool,
     status: &impl Fn(String),
     progress: &impl Fn(u64, u64),
@@ -1216,12 +1230,14 @@ fn install_database(
         version,
         revision,
         origin,
+        mode,
         cancel,
         status,
         progress,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_database_from_source(
     pack: Pack,
     source: &mut impl PackageSource,
@@ -1229,6 +1245,7 @@ fn install_database_from_source(
     version: DatabaseVersion,
     revision: Option<&str>,
     origin: Option<&serde_json::Value>,
+    mode: InstallMode,
     cancel: &AtomicBool,
     status: &impl Fn(String),
     progress: &impl Fn(u64, u64),
@@ -1236,14 +1253,20 @@ fn install_database_from_source(
     check_cancel(cancel)?;
     let channel = pack.channel();
     let existing = installed_details(root, channel)?;
-    if same_content(
-        existing.as_ref().map(|details| details.version),
-        existing
-            .as_ref()
-            .and_then(|details| details.revision.as_deref()),
-        version,
-        revision,
-    ) {
+    let installed_mode = existing
+        .as_ref()
+        .map(|details| InstallMode::parse(details.mode.as_deref()))
+        .unwrap_or(mode);
+    if installed_mode == mode
+        && same_content(
+            existing.as_ref().map(|details| details.version),
+            existing
+                .as_ref()
+                .and_then(|details| details.revision.as_deref()),
+            version,
+            revision,
+        )
+    {
         return Ok(RadioInstall::Existing);
     }
     // 同一天发布的两个完整版会落到同一个版本目录；修订号不同时允许替换旧目录。
@@ -1257,11 +1280,12 @@ fn install_database_from_source(
     fs::create_dir_all(&ready)?;
 
     let mut entry = match pack {
-        Pack::Radio => install_compact(source, &ready, "radio", cancel, status, progress)?,
-        Pack::Music => install_compact(source, &ready, "music", cancel, status, progress)?,
-        Pack::Npc => install_npc(source, &ready, cancel, status, progress)?,
-        Pack::Police => install_police(source, &ready, cancel, status, progress)?,
+        Pack::Radio => install_compact(source, &ready, "radio", mode, cancel, status, progress)?,
+        Pack::Music => install_compact(source, &ready, "music", mode, cancel, status, progress)?,
+        Pack::Npc => install_npc(source, &ready, mode, cancel, status, progress)?,
+        Pack::Police => install_police(source, &ready, mode, cancel, status, progress)?,
     };
+    entry["install_mode"] = mode.as_str().into();
     // 各库的独立语言包（完整版会在 `languages/<locale>/<resource>.sqlite`
     // 里附带，运行时会优先读它）；没有这些文件的包跳过即可。
     let resource_id = channel.id();
@@ -1329,19 +1353,31 @@ fn install_compact(
     source: &mut impl PackageSource,
     ready: &Path,
     name: &str,
+    mode: InstallMode,
     cancel: &AtomicBool,
     status: &dyn Fn(String),
     progress: &dyn Fn(u64, u64),
 ) -> Result<serde_json::Value> {
     let root = source.prefix(name);
-    for file in RADIO_FILES {
-        source.extract(&format!("{root}{file}"), ready, cancel, status, progress)?;
+    if mode.is_slim() {
+        // 省空间：只要引擎配置、身份/台词库和语言包，不装 postings 指纹索引。
+        for file in [
+            "engine.json",
+            "subtitles.zh-Hans.sqlite",
+            "subtitles.zh-Hant.sqlite",
+            "tracks.sqlite",
+        ] {
+            source.extract(&format!("{root}{file}"), ready, cancel, status, progress)?;
+        }
+    } else {
+        for file in RADIO_FILES {
+            source.extract(&format!("{root}{file}"), ready, cancel, status, progress)?;
+        }
     }
     let mut entry = serde_json::json!({
         "id": name,
         "backend": "compact",
         "database": format!("{root}tracks.sqlite"),
-        "index": format!("{root}postings.index.json"),
         "config": format!("{root}engine.json"),
         "subtitles": {
             "zh-Hans": format!("{root}subtitles.zh-Hans.sqlite"),
@@ -1349,6 +1385,9 @@ fn install_compact(
             "default": format!("{root}subtitles.zh-Hans.sqlite")
         }
     });
+    if !mode.is_slim() {
+        entry["index"] = format!("{root}postings.index.json").into();
+    }
     if name == "music" {
         // The full GameSub distribution additionally carries the story-song
         // bank. Older database-only archives omit it, so extract it only when
@@ -1371,11 +1410,32 @@ fn install_compact(
 fn install_npc(
     source: &mut impl PackageSource,
     ready: &Path,
+    mode: InstallMode,
     cancel: &AtomicBool,
     status: &impl Fn(String),
     progress: &impl Fn(u64, u64),
 ) -> Result<serde_json::Value> {
     let root = source.prefix("npc");
+    if mode.is_slim() {
+        // 省空间：只装台词、身份/对话目录与引擎配置，跳过 postings 指纹索引。
+        for name in [
+            "npc/conversations.json",
+            "npc/engine.json",
+            "npc/fingerprints.sqlite",
+            "npc/subtitles.zh-Hans.sqlite",
+        ] {
+            let name = with_prefix(name, &root, "npc/");
+            source.extract(&name, ready, cancel, status, progress)?;
+        }
+        return Ok(serde_json::json!({
+            "id": "npc",
+            "backend": "compact",
+            "database": format!("{root}fingerprints.sqlite"),
+            "config": format!("{root}engine.json"),
+            "conversations": format!("{root}conversations.json"),
+            "subtitles": {"default": format!("{root}subtitles.zh-Hans.sqlite")}
+        }));
+    }
     for name in NPC_FILES {
         let name = with_prefix(name, &root, "npc/");
         source.extract(&name, ready, cancel, status, progress)?;
@@ -1434,6 +1494,7 @@ fn install_npc(
 fn install_police(
     source: &mut impl PackageSource,
     ready: &Path,
+    mode: InstallMode,
     cancel: &AtomicBool,
     status: &impl Fn(String),
     progress: &impl Fn(u64, u64),
@@ -1442,6 +1503,55 @@ fn install_police(
     let stem = police_stem(source, &root);
     let path = |template: &str| with_prefix(template, &root, "police/").replace("{stem}", stem);
     let packed = source.has("prepare-needed.txt");
+    if mode.is_slim() {
+        // 省空间：只装数据库与目录/字幕，跳过波形模板、频谱、postings 和提示音。
+        if packed {
+            let mutate = |name: &str| {
+                name.replacen(".distribution/police/", &format!(".distribution/{root}"), 1)
+                    .replace("{stem}", stem)
+            };
+            source.extract(".distribution/recipe.json", ready, cancel, status, progress)?;
+            source.extract("prepare-needed.txt", ready, cancel, status, progress)?;
+            for name in [
+                mutate("{stem}.tracks.sqlite.zst"),
+                mutate("police-metadata.sqlite.zst"),
+            ] {
+                source.extract(&name, ready, cancel, status, progress)?;
+            }
+            let subtitles = mutate("{stem}.subtitles.zh-Hans.sqlite.zst");
+            if source.has(&subtitles) {
+                source.extract(&subtitles, ready, cancel, status, progress)?;
+            }
+            resource_prepare::restore_police_databases(ready, cancel, status)?;
+            fs::remove_dir_all(ready.join(".distribution"))?;
+            fs::remove_file(ready.join("prepare-needed.txt"))?;
+        } else {
+            for template in [
+                "police/{stem}.engine.json",
+                "police/{stem}.tracks.sqlite",
+                "police/police-metadata.sqlite",
+            ] {
+                source.extract(&path(template), ready, cancel, status, progress)?;
+            }
+            let subtitles = path("police/{stem}.subtitles.zh-Hans.sqlite");
+            if source.has(&subtitles) {
+                source.extract(&subtitles, ready, cancel, status, progress)?;
+            }
+        }
+        let database = path("police/{stem}.tracks.sqlite");
+        let subtitles = path("police/{stem}.subtitles.zh-Hans.sqlite");
+        let mut entry = serde_json::json!({
+            "id": "police_unified",
+            "backend": "police_unified",
+            "database": database,
+            "police_metadata": path("police/police-metadata.sqlite"),
+            "config": path("police/{stem}.engine.json"),
+        });
+        if ready.join(&subtitles).is_file() {
+            entry["subtitles"] = serde_json::json!({"default": subtitles});
+        }
+        return Ok(entry);
+    }
     let listed = if packed {
         &POLICE_PACKED[..]
     } else {
@@ -1545,6 +1655,8 @@ struct BundleSource {
     fetcher: net::Curl,
     parts: Vec<BundlePart>,
     pack: Pack,
+    /// 省空间安装只允许取这些条目（`GameSub/...` 全名）；完整安装为 None。
+    allowed: Option<HashSet<String>>,
     total: u64,
     done: u64,
     uncompressed_total: u64,
@@ -1558,6 +1670,7 @@ impl BundleSource {
         parts: &[BundlePart],
         expected_revision: Option<&str>,
         cache: &Path,
+        mode: InstallMode,
     ) -> Result<Self> {
         let mut fetcher = net::Curl;
         for part in parts {
@@ -1589,10 +1702,16 @@ impl BundleSource {
                 .into());
             }
         }
-        let entries = full_package::pack_entries(archive.entries(), pack);
+        let mut entries = full_package::pack_entries(archive.entries(), pack);
+        if mode.is_slim() {
+            entries.retain(|entry| full_package::is_slim_entry(&entry.name, pack));
+        }
         if entries.is_empty() {
             return Err(format!("完整包里没有{}资源。", pack.label()).into());
         }
+        let allowed: Option<HashSet<String>> = mode
+            .is_slim()
+            .then(|| entries.iter().map(|entry| entry.name.clone()).collect());
         let total = entries
             .iter()
             .fold(0u64, |sum, entry| sum.saturating_add(entry.compressed));
@@ -1604,14 +1723,16 @@ impl BundleSource {
             .map(|entry| entry.compressed)
             .max()
             .unwrap_or(0);
-        let has_npc_track_index = archive
-            .entry("GameSub/npc/track-postings.index.json")
-            .is_some();
+        let has_npc_track_index = !mode.is_slim()
+            && archive
+                .entry("GameSub/npc/track-postings.index.json")
+                .is_some();
         Ok(Self {
             archive,
             fetcher,
             parts: parts.to_vec(),
             pack,
+            allowed,
             total,
             done: 0,
             uncompressed_total,
@@ -1843,7 +1964,11 @@ impl PackageSource for BundleSource {
     }
 
     fn has(&self, name: &str) -> bool {
-        self.archive.entry(&format!("GameSub/{name}")).is_some()
+        let full = format!("GameSub/{name}");
+        if let Some(allowed) = &self.allowed {
+            return allowed.contains(&full);
+        }
+        self.archive.entry(&full).is_some()
     }
 
     fn extract(
@@ -1856,6 +1981,11 @@ impl PackageSource for BundleSource {
     ) -> Result<()> {
         check_cancel(cancel)?;
         let full_name = format!("GameSub/{name}");
+        if let Some(allowed) = &self.allowed {
+            if !allowed.contains(&full_name) {
+                return Err(format!("省空间安装不需要 {name}。").into());
+            }
+        }
         let entry = self
             .archive
             .entry(&full_name)
@@ -2242,10 +2372,12 @@ pub fn install_selected(
     settings: Value,
     items: &[Value],
     free_old: bool,
+    mode: Option<&str>,
     status: &dyn Fn(&str, &str),
     progress: &dyn Fn(&str, u64, u64),
     cancel: &AtomicBool,
 ) -> std::result::Result<Value, String> {
+    let mode = InstallMode::parse(mode);
     let directory = crate::data_dir();
     let cache = directory.join("downloads");
     let parsed: hearclear::Settings = serde_json::from_value(settings)
@@ -2301,7 +2433,8 @@ pub fn install_selected(
                     continue;
                 };
                 // 警频库：上游有和当前库匹配的增量补丁就自动走补丁，不然下载完整库。
-                if pack == Pack::Police {
+                // 省空间安装不装指纹索引，增量补丁（含指纹）用不上，直接按方式装。
+                if pack == Pack::Police && !mode.is_slim() {
                     if let Some(upgrade) = catalog.upgrade.as_ref() {
                         if upgrade_applies(&root, upgrade) {
                             let label = pack.label().to_owned();
@@ -2330,7 +2463,7 @@ pub fn install_selected(
                 let label_for_progress = label.clone();
                 let status = move |message: String| status(&label_for_status, &message);
                 let progress = move |read: u64, total: u64| progress(&label_for_progress, read, total);
-                match fetch(pack, download, &cache, &root, cancel, &status, &progress) {
+                match fetch(pack, download, &cache, &root, mode, cancel, &status, &progress) {
                     Ok(message) => done.push(message),
                     Err(error) => failed.push(format!("{}：{error}", pack.label())),
                 }

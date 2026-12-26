@@ -255,6 +255,8 @@ pub struct InstalledDetails {
     pub version: DatabaseVersion,
     pub revision: Option<String>,
     pub source: Option<InstallSource>,
+    /// 安装方式（`slim` / `full`）；旧安装没有这个字段时视为 `full`。
+    pub mode: Option<String>,
 }
 
 /// 已装内容与候选版本是否已经是同一份。
@@ -299,33 +301,39 @@ pub fn installed_details(root: &Path, channel: Channel) -> Result<Option<Install
             version,
             revision: None,
             source: None,
+            mode: None,
         }));
     };
     let source: Option<InstallSource> = document
         .get("source")
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok());
+    let resource = || {
+        document["resources"].as_array()?.iter().find(|row| {
+            row["id"].as_str().is_some_and(|id| {
+                id == channel.id() || (channel == Channel::Police && id.starts_with("police"))
+            })
+        })
+    };
     let revision = source
         .as_ref()
         .and_then(|source| source.revision.clone())
         .or_else(|| {
-            document["resources"]
-                .as_array()?
-                .iter()
-                .find(|row| {
-                    row["id"].as_str().is_some_and(|id| {
-                        id == channel.id()
-                            || (channel == Channel::Police && id.starts_with("police"))
-                    })
-                })
-                .and_then(|row| row["revision"].as_str())
+            resource()?
+                .get("revision")?
+                .as_str()
                 .filter(|revision| !revision.is_empty())
                 .map(str::to_owned)
         });
+    let mode = resource()
+        .and_then(|row| row.get("install_mode").and_then(|value| value.as_str()))
+        .or_else(|| document.get("install_mode").and_then(|value| value.as_str()))
+        .map(str::to_owned);
     Ok(Some(InstalledDetails {
         version,
         revision,
         source,
+        mode,
     }))
 }
 

@@ -212,7 +212,58 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
         return Err("Unsupported police distribution recipe".into());
     }
 
-    for name in &sqlites {
+    restore_sqlites(root, &payload, &recipe, &sqlites, cancel, status)?;
+
+    status("正在重建警频音频指纹索引…".into());
+    restore_postings_prefix(root, &payload, &prefix, postings, cancel)?;
+    let manifest = payload.join("resources.json");
+    verify_file(&manifest, &recipe.manifest, cancel)?;
+    Ok(())
+}
+
+/// 只还原警频的数据库（tracks / metadata / subtitles），跳过指纹索引与波形：
+/// 省空间安装用。
+pub fn restore_police_databases(
+    root: &Path,
+    cancel: &AtomicBool,
+    status: &dyn Fn(String),
+) -> Result<()> {
+    let payload = root.join(".distribution");
+    let raw = fs::read(payload.join("recipe.json"))?;
+    let expected_token = format!("{:x}\n", Sha256::digest(&raw));
+    if fs::read(root.join("prepare-needed.txt"))? != expected_token.as_bytes() {
+        return Err("Police preparation recipe checksum differs".into());
+    }
+    let recipe: Recipe = serde_json::from_slice(&raw)?;
+    let prefix = recipe
+        .postings
+        .keys()
+        .find(|key| PREFIXES.contains(&key.as_str()))
+        .cloned()
+        .ok_or("Police index recipe is missing")?;
+    let directory = &prefix[..=prefix.rfind('/').unwrap_or(0)];
+    let tracks = format!("{prefix}tracks.sqlite");
+    let metadata = format!("{directory}police-metadata.sqlite");
+    let subtitles = format!("{prefix}subtitles.zh-Hans.sqlite");
+    let mut sqlites = vec![tracks, metadata];
+    if recipe.sqlite.contains_key(&subtitles) {
+        sqlites.push(subtitles);
+    }
+    if recipe.version != 1 || sqlites.iter().any(|name| !recipe.sqlite.contains_key(name)) {
+        return Err("Unsupported police distribution recipe".into());
+    }
+    restore_sqlites(root, &payload, &recipe, &sqlites, cancel, status)
+}
+
+fn restore_sqlites(
+    root: &Path,
+    payload: &Path,
+    recipe: &Recipe,
+    sqlites: &[String],
+    cancel: &AtomicBool,
+    status: &dyn Fn(String),
+) -> Result<()> {
+    for name in sqlites {
         status(format!(
             "正在还原警频数据库 · {}",
             name.rsplit('/').next().unwrap_or(name)
@@ -237,11 +288,6 @@ pub fn restore_police(root: &Path, cancel: &AtomicBool, status: &dyn Fn(String))
         }
         verify_file(&root.join(name), &spec.file, cancel)?;
     }
-
-    status("正在重建警频音频指纹索引…".into());
-    restore_postings_prefix(root, &payload, &prefix, postings, cancel)?;
-    let manifest = payload.join("resources.json");
-    verify_file(&manifest, &recipe.manifest, cancel)?;
     Ok(())
 }
 

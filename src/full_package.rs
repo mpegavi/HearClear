@@ -437,6 +437,62 @@ pub fn pack_entries<'a>(entries: &'a [ZipEntry], pack: Pack) -> Vec<&'a ZipEntry
         .collect()
 }
 
+/// 识别库的安装方式：`Slim` 只装文本层（配合游戏内获取），`Full` 连指纹索引和音频模板一起装。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InstallMode {
+    Slim,
+    Full,
+}
+
+impl InstallMode {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some(text) if text.eq_ignore_ascii_case("slim") => Self::Slim,
+            _ => Self::Full,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slim => "slim",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn is_slim(self) -> bool {
+        matches!(self, Self::Slim)
+    }
+}
+
+/// 这个条目是否属于「文本层」（省空间安装要的那部分）：
+/// 台词与身份对照库、语言包、引擎配置、对话/警情目录。
+/// 指纹索引（postings / compact / track-postings）、波形与频谱模板、警频提示音、
+/// 流索引和打包还原用的 `.distribution` 都不算。
+pub fn is_slim_entry(name: &str, pack: Pack) -> bool {
+    if !is_pack_file(name, pack) {
+        return false;
+    }
+    if name.starts_with("GameSub/languages/") {
+        return true;
+    }
+    let prefix = format!("GameSub/{}/", pack.folder());
+    let Some(rest) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('.') || rest.contains("/.") {
+        return false;
+    }
+    let file = rest.rsplit('/').next().unwrap_or(rest);
+    let sqlite = file.ends_with(".sqlite");
+    matches!(file, "resources.json" | "engine.json" | "conversations.json" | "mission-lyrics.json")
+        || (file.ends_with(".engine.json"))
+        || (sqlite
+            && (matches!(file, "library.sqlite" | "tracks.sqlite" | "fingerprints.sqlite" | "police-metadata.sqlite")
+                || file.ends_with(".tracks.sqlite")
+                || file.starts_with("subtitles.")
+                || file.contains(".subtitles.")))
+}
+
 /// 路径安全检查：只允许相对的、没有 `..` 的普通路径。
 pub fn safe_name(name: &str) -> bool {
     !name.is_empty()
@@ -666,6 +722,59 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slim_entries_keep_text_and_identity_and_skip_fingerprints_and_audio() {
+        for keep in [
+            "GameSub/radio/engine.json",
+            "GameSub/radio/tracks.sqlite",
+            "GameSub/radio/subtitles.zh-Hans.sqlite",
+            "GameSub/radio/conversations.json",
+            "GameSub/music/mission-lyrics.json",
+            "GameSub/npc/fingerprints.sqlite",
+            "GameSub/npc/engine.json",
+            "GameSub/npc/conversations.json",
+            "GameSub/police/unified.engine.json",
+            "GameSub/police/unified.tracks.sqlite",
+            "GameSub/police/unified.subtitles.zh-Hans.sqlite",
+            "GameSub/police/police-metadata.sqlite",
+            "GameSub/languages/zh-Hans/police_unified.sqlite",
+        ] {
+            let pack = if keep.contains("/npc/") || keep.contains("/npc.") {
+                Pack::Npc
+            } else if keep.contains("/music/") {
+                Pack::Music
+            } else if keep.contains("/police/") || keep.contains("police_unified") {
+                Pack::Police
+            } else {
+                Pack::Radio
+            };
+            assert!(is_slim_entry(keep, pack), "should keep {keep}");
+        }
+        for drop in [
+            "GameSub/radio/postings.index.json",
+            "GameSub/radio/postings.packed.npy",
+            "GameSub/npc/npc.postings.packed.npy",
+            "GameSub/npc/track-postings.packed.npy",
+            "GameSub/npc/track-postings.index.json",
+            "GameSub/police/unified.dct.templates.json",
+            "GameSub/police/unified.dct.entries.npy",
+            "GameSub/police/unified.spectral.templates.json",
+            "GameSub/police/police-reset-audio.sqlite",
+            "GameSub/police/unified.track-postings.packed.npy",
+            "GameSub/police/.distribution/recipe.json",
+        ] {
+            let pack = if drop.contains("/npc/") {
+                Pack::Npc
+            } else if drop.contains("/police/") {
+                Pack::Police
+            } else {
+                Pack::Radio
+            };
+            assert!(!is_slim_entry(drop, pack), "should skip {drop}");
+        }
+    }
+
     use std::collections::HashMap;
 
     struct Memory {

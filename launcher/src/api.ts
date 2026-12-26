@@ -38,6 +38,8 @@ export const saveSettings = (settings: Record<string, unknown>) =>
 
 export interface ChannelResource {
   installed: boolean
+  /** 已安装的是哪种方式：`slim` 只装了文本层，`full` 连指纹与音频模板一起装了。 */
+  mode?: 'slim' | 'full' | null
   version?: string
   revision?: string | null
   error?: string
@@ -124,6 +126,8 @@ export interface UpdatePackage {
   version: string
   filename: string
   size: number | null
+  /** 轻量安装（只要台词文本与身份对照）需要的下载体积；后端还没算出来时为空。 */
+  slim_size?: number | null
   published: string | null
   revision: string | null
   source: { kind: string; tag?: string }
@@ -197,11 +201,13 @@ export const installSelected = (
   settings: Record<string, unknown>,
   items: InstallItem[],
   freeOld = false,
+  mode: 'slim' | 'full' = 'full',
 ) =>
   invoke<{ status: string; messages?: string[]; errors?: string[] }>('install_selected', {
     settings,
     items,
     freeOld,
+    mode,
   })
 
 export const cancelInstall = () => invoke<void>('cancel_install')
