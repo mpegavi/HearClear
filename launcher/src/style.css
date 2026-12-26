@@ -1541,8 +1541,8 @@ select {
 }
 
 .tab[aria-selected="true"] .tab-count {
-  background: rgba(20, 14, 6, 0.72);
-  color: var(--accent-fg);
+  background: rgba(20, 14, 6, 0.78);
+  color: #ffffff;
 }
 
 mark {

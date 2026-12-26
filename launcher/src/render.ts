@@ -280,6 +280,7 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
       const sibling = target.parentElement?.querySelector<HTMLInputElement>('input.hex')
       if (sibling) sibling.value = hex
     }
+    if (target.matches('[data-path]')) applyLiveInput(target as HTMLInputElement)
   })
   content.addEventListener('click', (event) => {
     const target = event.target as HTMLElement
@@ -552,6 +553,49 @@ function applyInputChange(target: HTMLElement): void {
   // 打开「从游戏里直接读取」时马上检查 ViceHook：文件在不在、导出齐不齐、
   // 上一次游戏里的验证有没有通过，不让用户等到进了游戏才发现没生效。
   if (path === 'game_data' && value === true) void verifyGameDataEnable()
+}
+
+/// 输入框打字过程中的实时更新：立刻写进内存里的配置并刷新保存按钮 / 页签未保存计数，
+/// 但不整页重绘（重绘会让输入框失焦）。空值或还没输完的数先不写，失焦/回车时由
+/// `applyInputChange` 按原规则收尾。
+function applyLiveInput(target: HTMLInputElement): void {
+  const path = target.dataset.path!
+  const kind = target.dataset.kind
+  if (kind !== 'number' && kind !== 'text') return
+  let value: unknown
+  if (kind === 'number') {
+    const raw = target.value.trim()
+    if (raw === '') return
+    const num = Number(raw)
+    if (!Number.isFinite(num)) return
+    value = num
+  } else {
+    const nullable = target.dataset.nullable === '1'
+    value = target.value.trim() === '' && nullable ? null : target.value
+  }
+  setPath(state.settings, path, value)
+  if (path === 'resource_dir') state.resources = null
+  if (path === 'ui_language') applyUiLanguageFromSettings(state.settings)
+  refreshDirtyUi()
+}
+
+/// 轻量刷新未保存状态：页签徽标、顶栏状态胶囊、保存/放弃按钮和右侧「本页未保存改动」，
+/// 不重绘页面内容。
+function refreshDirtyUi(): void {
+  const tab = tabs.find((t) => t.id === state.page) ?? tabs[0]
+  updateChrome(tab)
+  const changed = changedCount(tab)
+  const differs = changedCount(tab, 'default')
+  const stat = document.querySelector<HTMLElement>('#inspector .stat-value b')
+  if (stat) stat.textContent = String(changed)
+  const filter = document.getElementById('changed-filter')
+  if (filter) {
+    filter.setAttribute('aria-pressed', String(state.changedOnly))
+    const badge = filter.querySelector('b')
+    if (badge) badge.textContent = `(${changed})`
+  }
+  const reset = document.getElementById('reset-page-btn') as HTMLButtonElement | null
+  if (reset) reset.disabled = differs === 0
 }
 
 /// 资源目录或数据库语言变了：识别库状态、可更新目录、频道状态都要重新查。

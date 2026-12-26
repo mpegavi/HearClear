@@ -374,7 +374,9 @@ const LIVE_GENERATIONS: usize = 0x7608;
 const SOUND_SLOTS: usize = (LIVE_GENERATIONS - GENERATIONS) / 4;
 const REQUEST_SLOTS: usize = (GENERATIONS - 0x60A0) / 2;
 
+#[derive(Clone, Copy)]
 struct SpeechSound {
+    handle: u64,
     wave: u32,
     container: u32,
     elapsed_ms: u32,
@@ -434,6 +436,7 @@ fn resolve_speech_handle(mem: &Mem, anchors: &Anchors, handle: u64) -> Option<Sp
     };
     let [elapsed_ms, duration_ms] = mem.copy::<[u32; 2]>(address + 0x114)?;
     (mem.u32(generation_addr)? == generation).then_some(SpeechSound {
+        handle,
         wave,
         container,
         elapsed_ms,
@@ -448,9 +451,89 @@ fn speech_sound(mem: &Mem, anchors: &Anchors, player: usize) -> Option<SpeechSou
     })
 }
 
+fn speech_sounds(mem: &Mem, anchors: &Anchors, player: usize) -> Vec<(usize, SpeechSound)> {
+    [0x1C8usize, 0x08, 0x10]
+        .into_iter()
+        .filter_map(|offset| {
+            let slot = player.checked_add(offset)?;
+            let handle = mem.u64(slot)?;
+            Some((slot, resolve_speech_handle(mem, anchors, handle)?))
+        })
+        .collect()
+}
+
 fn speech_playing(mem: &Mem, active: usize) -> bool {
     mem.u8(active + 0x2AC).is_some_and(|bits| bits & 2 != 0)
         && mem.u32(active + 0x214) == Some(5)
+}
+
+/// 警频 scanner 专用的活动语音槽位读取（参考实现 `read_dispatch`）：
+/// 比路人语音放宽可读范围与播放位检查（scanner 槽位 state==5 即算在播），
+/// 并在播放器的多个语音槽位里挑与 wave 对得上的那一个音效（含时长）。
+fn read_dispatch_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech> {
+    if !mem.readable(active, 0x218) || mem.u32(active + 0x214) != Some(5) {
+        return None;
+    }
+    let player = mem.ptr(active + 0x1C8)?;
+    if !mem.readable(player, 0xA3C) {
+        return None;
+    }
+    let primary_handle = mem.u64(player + 0x1C8)?;
+    let [voice0, voice1, player_wave, context, take] =
+        mem.copy::<[u32; 5]>(player + 0xA30)?;
+    let sounds = speech_sounds(mem, anchors, player);
+    let mut selected: Option<(usize, SpeechSound, (bool, bool))> = None;
+    for (slot, sound) in sounds {
+        if valid_wave(player_wave)
+            && valid_wave(sound.wave)
+            && (sound.wave ^ player_wave) & 0x1FFF_FFFF != 0
+        {
+            continue;
+        }
+        let playing = !matches!(sound.elapsed_ms, 0 | u32::MAX)
+            && (sound.duration_ms == 0 || sound.elapsed_ms < sound.duration_ms);
+        let rank = (!playing, !valid_wave(sound.wave));
+        if selected.as_ref().is_none_or(|(_, _, best)| rank < *best) {
+            selected = Some((slot, sound, rank));
+        }
+    }
+    let request = selected.as_ref().map_or(0, |(_, sound, _)| sound.wave);
+    let wave = if valid_wave(player_wave) {
+        player_wave
+    } else if valid_wave(request) {
+        request
+    } else {
+        0
+    };
+    if wave == 0 && (!valid_wave(context) || take == 0) {
+        return None;
+    }
+    if mem.ptr(active + 0x1C8) != Some(player)
+        || mem.u64(player + 0x1C8) != Some(primary_handle)
+        || mem.copy::<[u32; 5]>(player + 0xA30)
+            != Some([voice0, voice1, player_wave, context, take])
+        || selected
+            .as_ref()
+            .is_some_and(|(slot, sound, _)| mem.u64(*slot) != Some(sound.handle))
+    {
+        return None;
+    }
+    let elapsed_ms = selected.as_ref().map_or(0, |(_, sound, _)| sound.elapsed_ms);
+    if elapsed_ms == u32::MAX {
+        return None;
+    }
+    Some(GameSpeech {
+        container: selected.as_ref().map_or(0, |(_, sound, _)| sound.container),
+        wave,
+        voices: [voice0, voice1],
+        context,
+        take,
+        duration_ms: selected.as_ref().map_or(0, |(_, sound, _)| sound.duration_ms),
+        elapsed: f64::from(elapsed_ms) / 1000.0,
+        police: true,
+        distance: 0.0,
+        speaker: 0,
+    })
 }
 
 /// 一条活动语音槽位：与参考实现相同的字段；`wave` 优先取播放器上的值，
@@ -650,7 +733,6 @@ fn read_pool_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
     if stride != 0x2C0
         || used == 0
         || used > capacity
-        || capacity > 64
         || mask == 0
         || !mem.readable(flags, capacity as usize * 4)
         || !mem.readable(data, capacity as usize * stride as usize)
@@ -663,7 +745,20 @@ fn read_pool_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
             continue;
         }
         let active = data + index * stride as usize;
-        if let Some(speech) = read_speech(mem, anchors, active) {
+        // 能认出 scanner 锚点时，属主指向 scanner 的槽位按警频 dispatch 布局读取
+        // （可读范围/在播判断比路人语音宽松，sound 也要在多个槽位里按 wave 挑）。
+        let owner = mem.ptr(active + 0x1A8).unwrap_or(0);
+        let scanner_owned = anchors.g_police_scanner.is_some_and(|scanner| {
+            owner
+                .checked_sub(scanner)
+                .is_some_and(|offset| matches!(offset, 0x248 | 0x55C0))
+        });
+        let speech = if scanner_owned {
+            read_dispatch_speech(mem, anchors, active)
+        } else {
+            read_speech(mem, anchors, active)
+        };
+        if let Some(speech) = speech {
             out.push(speech);
             if out.len() >= 8 {
                 break;
