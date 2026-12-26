@@ -8,7 +8,10 @@
 use std::{
     ffi::c_void,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -246,32 +249,80 @@ unsafe fn export<T: Copy>(module: HMODULE, name: &str) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy::<_, T>(&proc) })
 }
 
-/// 读一次通缉星级。只在游戏脚本线程（ViceHook 的脚本 fiber）里调用。
-unsafe fn read_wanted(api: &Api) -> Option<u8> {
-    if unsafe { (api.native_exists)(PLAYER_PED_ID) } == 0
-        || unsafe { (api.native_exists)(GET_PLAYER_WANTED_LEVEL) } == 0
-    {
+/// 引擎侧通缉读数的辅助函数地址（游戏数据探针解析锚点后写入；读不到保持 0）。
+static RESOLVE_PED_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static PED_WANTED_LEVEL: AtomicUsize = AtomicUsize::new(0);
+static PED_WANTED_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static WANTED_LEVEL_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// 上一次读到的有效星级：所有读数都不可用时沿用它（参考实现 `last_wanted_level`）。
+static LAST_WANTED: AtomicI32 = AtomicI32::new(-1);
+/// 上一拍是否处于追捕中：消星之后警情分数还在时，靠它把追捕状态延续下去。
+static PURSUIT_SEEN: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_wanted_helpers(
+    resolve_ped: Option<usize>,
+    ped_wanted_level: Option<usize>,
+    ped_wanted_object: Option<usize>,
+    wanted_offset: Option<usize>,
+) {
+    RESOLVE_PED_HANDLE.store(resolve_ped.unwrap_or(0), Ordering::Relaxed);
+    PED_WANTED_LEVEL.store(ped_wanted_level.unwrap_or(0), Ordering::Relaxed);
+    PED_WANTED_OBJECT.store(ped_wanted_object.unwrap_or(0), Ordering::Relaxed);
+    WANTED_LEVEL_OFFSET.store(wanted_offset.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// 玩家 ped 的句柄两段（`PLAYER_PED_ID`）。
+unsafe fn player_ped(api: &Api) -> Option<(u64, u64)> {
+    if unsafe { (api.native_exists)(PLAYER_PED_ID) } == 0 {
         return None;
     }
-    unsafe { (api.native_init)(PLAYER_PED_ID) };
-    let ped = unsafe { (api.native_call)() };
+    let ped = unsafe { invoke_native(api, PLAYER_PED_ID, &[]) };
     if ped.is_null() {
         return None;
     }
-    let ped_a = unsafe { *ped };
-    let ped_b = unsafe { *ped.add(1) };
-    if ped_a == 0 && ped_b == 0 {
+    let (a, b) = unsafe { (*ped, *ped.add(1)) };
+    (a != 0 || b != 0).then_some((a, b))
+}
+
+/// 引擎函数 `GET_PED_WANTED_LEVEL(ped_ptr)`：比脚本 native 更早反映星级。
+unsafe fn ped_wanted_level(ped_ptr: usize) -> Option<i32> {
+    let address = PED_WANTED_LEVEL.load(Ordering::Relaxed);
+    if address == 0 || ped_ptr == 0 {
         return None;
     }
-    unsafe { (api.native_init)(GET_PLAYER_WANTED_LEVEL) };
-    unsafe { (api.native_push)(ped_a) };
-    unsafe { (api.native_push)(ped_b) };
-    let result = unsafe { (api.native_call)() };
+    let function: unsafe extern "system" fn(usize) -> i32 =
+        unsafe { std::mem::transmute(address) };
+    Some(unsafe { function(ped_ptr) })
+}
+
+/// 引擎函数 `GET_PED_WANTED_OBJECT(ped_ptr)` 指到的通缉对象里的星级字段。
+unsafe fn ped_wanted_object_level(ped_ptr: usize) -> Option<i32> {
+    let address = PED_WANTED_OBJECT.load(Ordering::Relaxed);
+    let offset = WANTED_LEVEL_OFFSET.load(Ordering::Relaxed);
+    if address == 0 || offset == 0 || ped_ptr == 0 {
+        return None;
+    }
+    let function: unsafe extern "system" fn(usize) -> usize =
+        unsafe { std::mem::transmute(address) };
+    let object = unsafe { function(ped_ptr) };
+    if object < 0x1_0000 {
+        return None;
+    }
+    let addr = object.checked_add(offset)?;
+    let mut bytes = [0u8; 4];
+    read_game_bytes(addr, &mut bytes).then(|| i32::from_le_bytes(bytes))
+}
+
+/// 脚本 native `GET_PLAYER_WANTED_LEVEL(ped)`。
+unsafe fn player_wanted_level_native(api: &Api, ped: (u64, u64)) -> Option<i32> {
+    if unsafe { (api.native_exists)(GET_PLAYER_WANTED_LEVEL) } == 0 {
+        return None;
+    }
+    let result = unsafe { invoke_native(api, GET_PLAYER_WANTED_LEVEL, &[ped.0, ped.1]) };
     if result.is_null() {
         return None;
     }
-    let level = unsafe { *result } as i32;
-    (0..=6).contains(&level).then_some(level as u8)
+    Some(unsafe { *result } as i32)
 }
 
 /// 读一次通缉分数（`LAW::GET_WANTED_SCORE(0)`）。原生不可用或读不到返回 None。
@@ -286,6 +337,68 @@ unsafe fn read_wanted_score(api: &Api) -> Option<i32> {
     Some(unsafe { *result } as i32)
 }
 
+/// 读一次通缉星级与「警情分数是否还在」。只在游戏脚本线程（ViceHook 的脚本
+/// fiber）里调用。
+///
+/// 顺序参考上游 `scanner_player`：
+/// 1. 引擎函数 `GET_PED_WANTED_LEVEL` / 通缉对象里的星级字段——案发后、
+///    消星后的搜捕阶段都还能读到非零；
+/// 2. 脚本 native `GET_PLAYER_WANTED_LEVEL`；
+/// 3. 都不可用时沿用上一次有效星级。
+///
+/// 返回 `(星级, 警情分数是否还在)`。星级是屏幕上的星数（消星后就是 0）；
+/// 警情分数（`LAW::GET_WANTED_SCORE`）在消星之后还会留一阵——围捕、逃脱通报
+/// 就在那段时间里播出来，所以「星级归零」不等于「追捕结束」。
+unsafe fn read_wanted(api: &Api) -> (Option<u8>, bool) {
+    let ped = unsafe { player_ped(api) };
+    let mut direct_zero = false;
+    let mut object_zero = false;
+    if let Some((ped_a, ped_b)) = ped {
+        let resolve = RESOLVE_PED_HANDLE.load(Ordering::Relaxed);
+        let ped_ptr = if resolve != 0 {
+            let function: unsafe extern "C" fn(*const [u64; 2]) -> *mut std::ffi::c_void =
+                unsafe { std::mem::transmute(resolve) };
+            let handle = [ped_a, ped_b];
+            let resolved = unsafe { function(&handle as *const [u64; 2]) };
+            resolved as usize
+        } else {
+            0
+        };
+        if ped_ptr >= 0x1_0000_0000 {
+            if let Some(level) = unsafe { ped_wanted_level(ped_ptr) } {
+                if (1..=6).contains(&level) {
+                    return (Some(level as u8), false);
+                }
+                direct_zero = level == 0;
+            }
+            if let Some(level) = unsafe { ped_wanted_object_level(ped_ptr) } {
+                if (1..=6).contains(&level) {
+                    return (Some(level as u8), false);
+                }
+                object_zero = level == 0;
+            }
+        }
+    }
+    let native = ped.and_then(|ped| unsafe { player_wanted_level_native(api, ped) });
+    let evasion = unsafe { read_wanted_score(api) }.is_some_and(|score| score > 0);
+    if let Some(level) = native.filter(|level| (0..=6).contains(level)) {
+        if level > 0 {
+            return (Some(level as u8), false);
+        }
+        return (Some(0), evasion);
+    }
+    if evasion {
+        return (Some(0), true);
+    }
+    if object_zero || direct_zero {
+        return (Some(0), false);
+    }
+    match LAST_WANTED.load(Ordering::Relaxed) {
+        level @ 0..=6 => (Some(level as u8), false),
+        _ => (None, false),
+    }
+}
+
 /// 由 ViceHook 在游戏脚本线程上每帧/延时调用；自身不阻塞、不做文件操作。
 unsafe extern "system" fn script_main() {
     let Some(api) = API.get() else {
@@ -293,26 +406,26 @@ unsafe extern "system" fn script_main() {
     };
     loop {
         if crate::wanted::game_data_enabled() {
-            let stars = unsafe { read_wanted(api) };
-            // 星级还是 0（或读不到）但通缉分数已经 > 0：案发后的第一声警频往往在
-            // 星级涨上去之前就开始播了，按 1 星算，别被「无通缉星级」的闸门滤掉。
-            let stars = match stars {
-                Some(level) if level > 0 => Some(level),
-                _ => {
-                    if unsafe { read_wanted_score(api) }.is_some_and(|score| score > 0) {
-                        Some(1)
-                    } else {
-                        stars
-                    }
-                }
-            };
+            let (stars, evasion) = unsafe { read_wanted(api) };
+            if let Some(level) = stars {
+                LAST_WANTED.store(i32::from(level), Ordering::Relaxed);
+            }
             crate::wanted::set_player_stars(stars);
+            // 追捕 = 有星级，或者刚刚还有过星级、现在警情分数还没掉下来
+            // （上游 `evasion_score_active`：消星之后围捕/逃脱的广播还要显示）。
+            // 从来没有过星级的人即使有警情分数也不算追捕，环境警情照旧不显示。
+            let wanted = stars.is_some_and(|level| level >= 1);
+            let pursuit = wanted || (evasion && PURSUIT_SEEN.load(Ordering::Relaxed));
+            PURSUIT_SEEN.store(pursuit, Ordering::Relaxed);
+            crate::wanted::set_pursuit_active(pursuit);
             match collect_nearby_peds(api) {
                 Some(peds) => publish_nearby(true, peds),
                 None => publish_nearby(false, Vec::new()),
             }
         } else {
             crate::wanted::set_player_stars(None);
+            crate::wanted::set_pursuit_active(false);
+            PURSUIT_SEEN.store(false, Ordering::Relaxed);
             publish_nearby(false, Vec::new());
         }
         // 250 ms 一次足够：星级变化是秒级事件，不必每帧调 native。

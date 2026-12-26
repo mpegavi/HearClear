@@ -991,9 +991,13 @@ fn match_audio(
     let mut gap_forgotten = false;
     let mut stats = AudioStats::new(stream.attempted_windows());
     let mut last_audio_id = None;
+    // 电台最近一次记过日志的那一句（`audio_id@cue.start`）。
+    let mut last_radio_line: Option<String> = None;
     let mut report_at = Instant::now() + Duration::from_secs(4);
     let slot = channel as usize;
     let mut card_at = Instant::now();
+    // 上一拍采样到的追捕状态：用来抓「追捕彻底结束」的边沿（星级和警情分数都归零）。
+    let mut last_pursuit = false;
     // 队列溢出（丢最旧、留最新）的累计数；每 12 秒报一次增量，
     // 这样「采集跟不上」和「识别跟不上」在日志里能分开看。
     let mut dropped_reported = 0u64;
@@ -1287,15 +1291,41 @@ fn match_audio(
                 );
                 last_audio_id = Some(current.audio_id.clone());
             }
+            // 电台换句也记一行：时间轴 + 文本摘录。和叠加层的 `HUD radio caption`
+            // 对照，就能看出电台字幕是没送到 HUD、没被叠加层取到，还是没上屏。
+            if channel == Channel::Radio {
+                let key = format!("{}@{:.2}", current.audio_id, current.cue.start);
+                if last_radio_line.as_deref() != Some(key.as_str()) {
+                    last_radio_line = Some(key);
+                    let text = if current.cue.translation.trim().is_empty() {
+                        &current.cue.source
+                    } else {
+                        &current.cue.translation
+                    };
+                    let excerpt: String = text.chars().take(24).collect();
+                    record(
+                        log,
+                        &format!(
+                            "radio caption line: audio_id={} cue={:.2}-{:.2}s pos={:.2}s text={excerpt:?}",
+                            current.audio_id, current.cue.start, current.cue.end, audio_now,
+                        ),
+                    );
+                }
+            }
         }
         let now = Instant::now();
         let mut upstream = None;
         let mut upstream_sampled = false;
         let mut wanted_cleared = false;
+        let mut pursuit_ended = false;
         let card = if channel == Channel::Police && now >= card_at {
             card_at = now + Duration::from_millis(100);
             Some({
                 wanted_cleared = stream.set_wanted_stars(crate::wanted::player_stars());
+                // 追捕结束（星级与警情分数都归零）是另一个边沿：消星时只收卡片，
+                // 播报还要撑到追捕真正结束（围捕/逃脱通报就在消星之后）。
+                let pursuit = crate::wanted::pursuit_active();
+                pursuit_ended = std::mem::replace(&mut last_pursuit, pursuit) && !pursuit;
                 // 方案 V2 §5.2 / D17：字幕不再参与事实的寿命推导。警频在屏上多久、
                 // 重播几遍都只影响字幕本身，卡片只跟随事实自己的生命周期。
                 upstream = stream.police_upstream(audio_now);
@@ -1627,18 +1657,29 @@ fn match_audio(
                 hud.police = card;
             }
             if channel == Channel::Police && wanted_cleared {
-                // 消星（ViceHook 读到通缉等级归零）：警情卡和警频字幕一起退场，
-                // 不让上一轮追捕的卡片和播报挂到静默超时。
+                // 消星（ViceHook 读到通缉等级归零）：警情卡立刻退场，不让上一轮
+                // 追捕的卡片挂到静默超时。但屏幕上的这句播报让它自己读完——上游
+                // `finishing_pursuit` 就是这么处理的：消星那一刻正在播的那句仍然
+                // 认，消星之后新来的围捕/逃脱通报也照常显示（追捕状态还没结束）。
+                // 播报列表不清：新的通报按时间插到前面，旧的自然被顶出去。
+                hud.companions[slot].clear();
+                hud.police_upstream = None;
+                hud.police = None;
+            }
+            if channel == Channel::Police && pursuit_ended {
+                // 追捕彻底结束（星级和警情分数都归零）：上一轮的播报列表和残留
+                // 字幕这时才真正退场。
                 stable = StableCaption::default();
                 hud.captions[slot] = None;
                 hud.companions[slot].clear();
                 hud.police_broadcasts.reset();
-                hud.police_upstream = None;
-                hud.police = None;
             }
         }
         if channel == Channel::Police && wanted_cleared {
             record(log, "police pursuit cleared: wanted stars reached 0");
+        }
+        if channel == Channel::Police && pursuit_ended {
+            record(log, "police pursuit ended: wanted score dropped to 0");
         }
         if now >= report_at {
             let mut detail = stream.take_diagnostics();

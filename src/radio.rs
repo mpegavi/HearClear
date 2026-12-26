@@ -429,9 +429,13 @@ impl ResetCounts {
 /// 参考实现 `wanted == 0 && !ambient` 的闸门：玩家没有通缉星级时，警频
 /// scanner 播的都是城里各处跟玩家无关的环境警情——不显示字幕，也不写进警情卡。
 /// 读不到星级（`None`，例如没开「游戏内获取」）时不拦截，保持原来的行为。
+///
+/// 星级归零不等于追捕结束：消星之后警情分数还会留一阵（上游
+/// `evasion_score_active`），那段时间里围捕、逃脱的通报仍然要显示，所以还要
+/// 看一眼追捕状态。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn police_ambient_suppressed() -> bool {
-    matches!(crate::wanted::player_stars(), Some(0))
+    matches!(crate::wanted::player_stars(), Some(0)) && !crate::wanted::pursuit_active()
 }
 
 /// 通缉星级是否刚从「有星」掉到 0（消星）。`None`（读不到）不改变记忆，
@@ -516,6 +520,8 @@ pub struct Radio {
     last_music_position: Option<f64>,
     last_caption_position: Option<f64>,
     shown: Option<Caption>,
+    /// 这次锁定里已经显示到 `cached` 的第几句（提前量不能跳过还没显示过的句子）。
+    shown_cue: Option<usize>,
     continuing: bool,
     quiet_since: Option<f64>,
     /// 已经进入静音段（V6 G06 边沿状态）：静音中重复拍不再触发重置，
@@ -3431,6 +3437,7 @@ impl Radio {
             last_music_position: None,
             last_caption_position: None,
             shown: None,
+            shown_cue: None,
             continuing: false,
             quiet_since: None,
             quiet_latched: false,
@@ -4156,6 +4163,7 @@ impl Radio {
         self.last_music_position = None;
         self.last_caption_position = None;
         self.shown = None;
+        self.shown_cue = None;
         self.continuing = true;
         self.bridge = None;
         self.reconcile_partner_on_main_lock(time, matched);
@@ -4813,6 +4821,7 @@ impl Radio {
                 self.continuing = true;
                 self.pending = None;
                 self.shown = None;
+                self.shown_cue = None;
                 // A new line clears the predicted reply from the display; the
                 // single bridge allowance is reset by `observe_conversation`
                 // only when this is a new play (different audio or origin).
@@ -4919,6 +4928,7 @@ impl Radio {
             self.locked = None;
             self.cached = None;
             self.shown = None;
+            self.shown_cue = None;
             self.continuing = false;
             self.pending = None;
             self.identity = None;
@@ -4928,6 +4938,7 @@ impl Radio {
             self.locked = None;
             self.cached = None;
             self.shown = None;
+            self.shown_cue = None;
             self.continuing = false;
             self.pending = None;
             self.identity = None;
@@ -8239,6 +8250,7 @@ impl Radio {
         self.cached = None;
         self.media_hint = None;
         self.shown = None;
+        self.shown_cue = None;
         self.continuing = false;
         self.quiet_since = None;
         self.partner = None;
@@ -13215,18 +13227,43 @@ impl Radio {
             return None;
         }
         if self.continuing {
-            let data = self.cached.as_ref()?;
-            let late = if self.channel == Channel::Police {
-                0.95
-            } else {
-                0.70
+            let picked = {
+                let data = self.cached.as_ref()?;
+                let late = if self.channel == Channel::Police {
+                    0.95
+                } else {
+                    0.70
+                };
+                let cues = &data.cues;
+                let index = if lead > 0.0 {
+                    // 提前量（警频默认 1.2 s）把显示位置挪到音频前面：不能再让
+                    // 还没显示过的句子被跳过去（提前量比一句还长时会从第一句
+                    // 直接跳到后面），最后一句的停留也要加上同一段提前量，
+                    // 否则会比音频早一个提前量收掉。
+                    lead_cue_index(cues, position, target, late + lead, self.shown_cue)
+                } else {
+                    speech_cue(cues, position, target, late)
+                        .and_then(|cue| cues.iter().position(|other| std::ptr::eq(other, cue)))
+                };
+                index.map(|index| {
+                    (
+                        index,
+                        Caption {
+                            audio_id: self.library.tracks[&locked.track].id.clone(),
+                            cue: cues[index].clone(),
+                            podcast: data.podcast,
+                            predicted: false,
+                        },
+                    )
+                })
             };
-            self.shown = speech_cue(&data.cues, position, target, late).map(|cue| Caption {
-                audio_id: self.library.tracks[&locked.track].id.clone(),
-                cue: cue.clone(),
-                podcast: data.podcast,
-                predicted: false,
-            });
+            match picked {
+                Some((index, caption)) => {
+                    self.shown_cue = Some(index);
+                    self.shown = Some(caption);
+                }
+                None => self.shown = None,
+            }
         } else if self
             .shown
             .as_ref()
@@ -13673,6 +13710,34 @@ fn speech_cue(cues: &[Cue], position: f64, target: f64, late: f64) -> Option<&Cu
     eligible
         .find(|cue| cue.end > target)
         .or_else(|| (latest.start <= position && target - latest.end <= late).then_some(latest))
+}
+
+/// 带提前量（`lead > 0`）时的选句：先按 `speech_cue` 选 `target` 所在的句子，
+/// 但不让还没显示过的句子被提前量跳过去——`shown` 是这次锁定里已经显示到的
+/// 句子下标，下一句应当从它的后一句接着来；`target` 已经越过这一句时也先补上
+/// 它（只要它还在播）。空文本句和已经播完的句子直接跳过。
+fn lead_cue_index(
+    cues: &[Cue],
+    position: f64,
+    target: f64,
+    late: f64,
+    shown: Option<usize>,
+) -> Option<usize> {
+    let mut next = shown.map_or(0, |index| index + 1);
+    while next < cues.len()
+        && ((cues[next].source.is_empty() && cues[next].translation.is_empty())
+            || cues[next].end <= position)
+    {
+        next += 1;
+    }
+    let mut chosen = speech_cue(cues, position, target, late)
+        .and_then(|cue| cues.iter().position(|other| std::ptr::eq(other, cue)));
+    match chosen {
+        Some(index) if index > next && next < cues.len() => chosen = Some(next),
+        None if next < cues.len() && cues[next].start <= target => chosen = Some(next),
+        _ => {}
+    }
+    chosen
 }
 
 #[cfg(test)]
@@ -14256,6 +14321,39 @@ mod tests {
         assert_eq!(speech_cue(&cues, 0.9, 0.9, 0.7), Some(&cues[1]));
         assert_eq!(speech_cue(&cues, 0.8, 1.0, 0.7), Some(&cues[1]));
         assert_eq!(speech_cue(&cues, 2.2, 2.2, 0.7), None);
+    }
+
+    #[test]
+    fn a_lead_never_skips_an_unseen_cue_or_cuts_the_last_one_early() {
+        let cue = |start, end, text: &str| Cue {
+            start,
+            end,
+            source: text.into(),
+            translation: String::new(),
+            speaker: String::new(),
+        };
+        // 三句：第一句不到 1 秒，提前量（1.2 s）本身就比它还长。
+        let cues = [
+            cue(0.0, 0.5, "first"),
+            cue(0.6, 1.1, "second"),
+            cue(1.2, 2.4, "last"),
+        ];
+        let lead = 1.2;
+        let late = 0.95 + lead;
+        // 刚锁定：target 已经落在第二句/第三句上也先显示第一句。
+        let index = lead_cue_index(&cues, 0.08, 0.08 + lead, late, None).unwrap();
+        assert_eq!(cues[index].source, "first");
+        // 第一句显示过之后，下一句是第二句，再下一句是第三句。
+        let index = lead_cue_index(&cues, 0.12, 0.12 + lead, late, Some(0)).unwrap();
+        assert_eq!(cues[index].source, "second");
+        let index = lead_cue_index(&cues, 0.7, 0.7 + lead, late, Some(1)).unwrap();
+        assert_eq!(cues[index].source, "last");
+        // 最后一句停在音频结尾附近：加上提前量的停留时间让它撑到播完。
+        let index = lead_cue_index(&cues, 2.3, 2.3 + lead, late, Some(2)).unwrap();
+        assert_eq!(cues[index].source, "last");
+        // 没有提前量时不介入：仍然按原来的 speech_cue 选句。
+        let index = lead_cue_index(&cues, 0.08, 0.08, 0.95, Some(0));
+        assert_eq!(index.map(|index| cues[index].source.as_str()), Some("first"));
     }
 
     #[test]

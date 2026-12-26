@@ -40,6 +40,9 @@ const PAT_CANCEL_ALL_POLICE_REPORTS_HASH: &str =
     "48 B9 50 F0 06 4B 90 4E 8F 89 48 89 08 EB CD";
 const PAT_RESOLVE_PED_HANDLE: &str =
     "56 48 83 EC 20 E8 ? ? ? ? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA 59 16 82 94 48 89 F1";
+/// `GET_PED_WANTED_LEVEL`（引擎函数，不是脚本 native；与上游 LeonidaSub 相同的特征）。
+const PAT_GET_PED_WANTED_LEVEL: &str =
+    "56 57 48 83 EC 28 E8 ? ? ? ? 31 F6 48 85 C0 74 1B 8B 88 ? ? ? ?";
 const PAT_GET_LAST_PLAYED_SPEECH_INNER: &str =
     "56 48 83 EC 20 31 F6 48 85 C9 74 27 8B 89 ? ? ? ? E8 ? ? ? ? 48 85 C0 74 17 8B 80 ? ? ? ?";
 
@@ -73,6 +76,11 @@ struct Anchors {
     g_police_scanner: Option<usize>,
     fn_resolve_ped_handle: Option<usize>,
     fn_get_speech_audio_entity: Option<usize>,
+    /// 引擎侧通缉星级（参考实现 `scanner_player` 用它比脚本 native 更早看到星级）。
+    fn_get_ped_wanted_level: Option<usize>,
+    /// 通缉对象（带星级的对象）读取函数与对象里的星级字段偏移。
+    fn_get_ped_wanted_object: Option<usize>,
+    wanted_level_offset: Option<usize>,
     has_radio: bool,
     has_speech: bool,
 }
@@ -295,6 +303,26 @@ fn resolve_rip(mem: &Mem, instr: usize, disp_offset: usize, instr_len: usize) ->
     next.checked_add(displacement as isize).map(|value| value as usize)
 }
 
+/// 上游 `derive_wanted_object_fallback`：从 `GET_PED_WANTED_LEVEL` 的机器码里读出
+/// 它调用的「取通缉对象」函数（`call rel32`）和对象里星级字段的偏移
+/// （`mov esi, [rax+off]`）。读不出来就只留星级函数。
+fn derive_wanted_object(mem: &Mem, addr: usize) -> Option<(usize, usize)> {
+    let mut bytes = [0u8; 0x2D];
+    if !mem.read(addr, &mut bytes) {
+        return None;
+    }
+    if bytes[0x06] != 0xE8 || bytes[0x27..0x29] != [0x8B, 0xB7] {
+        return None;
+    }
+    let object = resolve_rip(mem, addr + 0x06, 1, 5)?;
+    let end = mem.api.game_base.checked_add(mem.api.image_size)?;
+    if object < mem.api.game_base || object >= end {
+        return None;
+    }
+    let offset = u32::from_le_bytes(bytes[0x29..0x2D].try_into().ok()?) as usize;
+    (offset != 0 && offset <= 0x20000).then_some((object, offset))
+}
+
 fn resolve_anchors(api: MemoryApi) -> Anchors {
     let mem = Mem { api };
     let mut anchors = Anchors::default();
@@ -336,6 +364,13 @@ fn resolve_anchors(api: MemoryApi) -> Anchors {
     if let Some(addr) = raws(PAT_GET_LAST_PLAYED_SPEECH_INNER) {
         anchors.fn_get_speech_audio_entity = resolve_rip(&mem, addr + 0x12, 1, 5);
     }
+    if let Some(addr) = raws(PAT_GET_PED_WANTED_LEVEL) {
+        anchors.fn_get_ped_wanted_level = Some(addr);
+        if let Some((object, offset)) = derive_wanted_object(&mem, addr) {
+            anchors.fn_get_ped_wanted_object = Some(object);
+            anchors.wanted_level_offset = Some(offset);
+        }
+    }
     // 两份电台特征里至少一个、以及时钟，才算电台探针就绪。
     let _ = raws(PAT_AUDIO_IS_MUSIC_PLAYING_HASH);
     anchors.has_radio = anchors.g_radio_manager_slot.is_some()
@@ -360,6 +395,9 @@ fn anchor_count(anchors: &Anchors) -> (usize, usize) {
         anchors.g_police_scanner,
         anchors.fn_resolve_ped_handle,
         anchors.fn_get_speech_audio_entity,
+        anchors.fn_get_ped_wanted_level,
+        anchors.fn_get_ped_wanted_object,
+        anchors.wanted_level_offset,
     ];
     (
         values.iter().filter(|value| value.is_some()).count(),
@@ -869,8 +907,11 @@ fn read_police_dispatch(
             add_dispatch_clip(mem, anchors, &mut clips, active, DispatchSource::Scanner);
         }
     }
-    let wanted = crate::wanted::player_stars().unwrap_or(0);
-    if (wanted > 0 || reports > 0) && clips.len() < DISPATCH_LANES {
+    // 上游 `dispatch_clips` 的 `allow_pool_scan`：wanted > 0 或已经有播报时，
+    // 才去把 scanner 的备用语音池也捞一遍。消星之后追捕还没结束（警情分数还在）
+    // 时也算 wanted。
+    let wanted = crate::wanted::pursuit_active();
+    if (wanted || reports > 0) && clips.len() < DISPATCH_LANES {
         collect_scanner_pool(mem, anchors, scanner, &mut clips);
     }
     choose_police_clips(&mut clips, selection)
@@ -1295,13 +1336,21 @@ pub(super) fn start(log: &Path) {
 
 fn run(log: std::path::PathBuf, api: MemoryApi) {
     let anchors = resolve_anchors(api);
+    // 把引擎侧的通缉读数函数交给脚本线程的通缉星级读取。
+    super::game_data::set_wanted_helpers(
+        anchors.fn_resolve_ped_handle,
+        anchors.fn_get_ped_wanted_level,
+        anchors.fn_get_ped_wanted_object,
+        anchors.wanted_level_offset,
+    );
     let (resolved, total) = anchor_count(&anchors);
     let usable = anchors.has_radio || anchors.has_speech;
+    let wanted_helpers = anchors.fn_get_ped_wanted_level.is_some();
     super::record(
         &log,
         &format!(
-            "game probe: anchors {resolved}/{total} (radio={}, speech={})",
-            anchors.has_radio, anchors.has_speech
+            "game probe: anchors {resolved}/{total} (radio={}, speech={}, wanted={})",
+            anchors.has_radio, anchors.has_speech, wanted_helpers
         ),
     );
     // 把探针结果也写进状态文件和 trace：日志会轮转，这两处不会丢。
@@ -1320,7 +1369,10 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         .map(|state| state.detail)
         .unwrap_or_default();
     let probe_detail = if usable {
-        format!("game probe: anchors {resolved}/{total} (radio={}, speech={})", anchors.has_radio, anchors.has_speech)
+        format!(
+            "game probe: anchors {resolved}/{total} (radio={}, speech={}, wanted={})",
+            anchors.has_radio, anchors.has_speech, wanted_helpers
+        )
     } else {
         format!("game probe: no usable anchors ({resolved}/{total}) for this game build; audio fingerprint fallback")
     };
@@ -1344,6 +1396,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut last_radio_log = Instant::now() - Duration::from_secs(10);
     let mut last_speech_log = Instant::now() - Duration::from_secs(10);
     let mut radio_off_logged = false;
+    let mut last_wanted_log: Option<(Option<u8>, bool)> = None;
     let mut police_selection = PoliceSelection::default();
     loop {
         if !crate::wanted::game_data_enabled() {
@@ -1351,6 +1404,17 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             publish(GameAudioSnapshot::default());
             thread::sleep(POLL_INTERVAL);
             continue;
+        }
+        // 通缉星级/追捕状态变化记一行（警频的闸门以它们为准，排查「第一条/最后一条」靠它）。
+        // 消星后围着「星级 0、追捕仍在」的那段显示的是围捕/逃脱通报。
+        let stars = crate::wanted::player_stars();
+        let pursuit = crate::wanted::pursuit_active();
+        if last_wanted_log != Some((stars, pursuit)) {
+            last_wanted_log = Some((stars, pursuit));
+            super::record(
+                &log,
+                &format!("game probe: wanted stars={stars:?} pursuit={pursuit}"),
+            );
         }
         let mut snapshot = GameAudioSnapshot {
             updated: Some(Instant::now()),

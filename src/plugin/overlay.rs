@@ -3072,6 +3072,9 @@ impl Window {
         let rebuild_clock = Instant::now();
         // 上一帧看到的游戏前台窗口句柄：游戏窗口被重建时用来发现并整块重画。
         let mut last_game_window: Option<HWND> = None;
+        // 诊断：电台字幕的上屏状态（哪一句、窗口有没有真的显示）。
+        let mut last_radio_caption_key: Option<(String, i64)> = None;
+        let mut last_radio_window_visible = false;
         if let Some(note) = self.render_note.take() {
             record(log, &note);
         }
@@ -3449,6 +3452,8 @@ impl Window {
                             .filter(|(_, _, origin)| *origin == [radio.bounds[0], radio.bounds[1]])
                             .map(|(height, shown, _)| (height, shown))
                     });
+            // 诊断：这一帧要画的电台字幕（`hud.captions[0]` 随后会被 `take()` 走）。
+            let radio_caption = hud.captions[Channel::Radio as usize].clone();
             for ((channel, module, panel), window) in [
                 (Channel::Radio, Module::Dialogue, radio_panel),
                 (Channel::Npc, Module::Npc, npc_panel),
@@ -3518,6 +3523,53 @@ impl Window {
                         module,
                         animate,
                         now,
+                    );
+                }
+            }
+            // 诊断：电台字幕每换一句记一行（时间轴、文本、面板位置），窗口显隐翻转也记。
+            // 排查「日志里 radio caption matched 了、屏幕上却没有」时，对照这里就能分清是
+            // 没送到 HUD、面板没排出来，还是窗口没上屏。
+            {
+                let key = radio_caption.as_ref().map(|caption| {
+                    (
+                        caption.audio_id.clone(),
+                        (caption.cue.start * 100.0).round() as i64,
+                    )
+                });
+                if key != last_radio_caption_key {
+                    last_radio_caption_key = key;
+                    if let Some(caption) = &radio_caption {
+                        let selected = caption_layout::select(
+                            displays[Channel::Radio as usize],
+                            &caption.cue.source,
+                            &caption.cue.translation,
+                        );
+                        let excerpt: String = selected.primary.chars().take(24).collect();
+                        record(
+                            log,
+                            &format!(
+                                "HUD radio caption: cue={:.2}-{:.2}s text={excerpt:?} panel={:?}",
+                                caption.cue.start,
+                                caption.cue.end,
+                                radio_panel.map(|panel| panel.bounds),
+                            ),
+                        );
+                    } else {
+                        record(log, "HUD radio caption: cleared");
+                    }
+                }
+                if self.windows[0].visible != last_radio_window_visible {
+                    last_radio_window_visible = self.windows[0].visible;
+                    record(
+                        log,
+                        &format!(
+                            "HUD radio window {}",
+                            if last_radio_window_visible {
+                                "shown"
+                            } else {
+                                "hidden"
+                            }
+                        ),
                     );
                 }
             }

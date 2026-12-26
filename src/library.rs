@@ -989,11 +989,26 @@ impl Library {
             if let Ok(mut rows) = database.prepare("SELECT n, duration, info FROM tracks") {
                 while rows.step().unwrap_or(false) {
                     let track = rows.integer(0);
-                    let raw = serde_json::from_str::<serde_json::Value>(&rows.text(2))
-                        .ok()
-                        .and_then(|value| value.get("duration_estimate").and_then(|v| v.as_f64()))
+                    let info = serde_json::from_str::<serde_json::Value>(&rows.text(2)).ok();
+                    // 优先用库里的时长估计；混合电台（mixed_radio）没有
+                    // duration_estimate，但它带游戏里的实际时长 duration_seconds
+                    // （字符串，例如 "7231.7175"），和探针读到的槽位时长同源。
+                    let raw = info
+                        .as_ref()
+                        .and_then(|value| {
+                            value
+                                .get("duration_estimate")
+                                .and_then(|v| v.as_f64())
+                                .or_else(|| {
+                                    value.get("duration_seconds").and_then(|v| {
+                                        v.as_str()
+                                            .and_then(|text| text.trim().parse::<f64>().ok())
+                                            .or_else(|| v.as_f64())
+                                    })
+                                })
+                        })
                         .unwrap_or((rows.real(1) - 0.04).max(0.0));
-                    if (1.0..7200.0).contains(&raw) {
+                    if (1.0..10800.0).contains(&raw) {
                         // 10ms 量化：游戏槽位读到的时长与库里的 duration_estimate 一致到 0.01s，
                         // 同桶多条的（时长完全相同）标成 None，不猜。
                         let bucket = (raw * 100.0).round() as u32;
@@ -1157,7 +1172,7 @@ impl Library {
 
     pub fn radio_track(&self, entry_hash: u32, stream_hash: u32, duration: f64) -> Option<i64> {
         self.radio_track_by_hash(entry_hash, stream_hash).or_else(|| {
-            if !duration.is_finite() || !(1.0..7200.0).contains(&duration) {
+            if !duration.is_finite() || !(1.0..10800.0).contains(&duration) {
                 return None;
             }
             self.duration_buckets
@@ -1915,21 +1930,23 @@ mod tests {
     fn radio_track_falls_back_to_unique_duration_bucket() {
         let dir = scratch("duration");
         let config = crate::radio::EngineConfig::default();
-        let (_, recordings, _) = crate::builder::synthesize(4, 1.5, config.rate);
+        let (_, recordings, _) = crate::builder::synthesize(5, 1.5, config.rate);
         crate::builder::build_resource(&dir, Channel::Radio, &config, &recordings).unwrap();
-        // 0: 350.20s（唯一长节目）；1、2: 都是 47.41s（碰撞）；3: 10.06s（短广告，唯一）。
+        // 0: 350.20s（唯一长节目，只带 duration_seconds）；1、2: 都是 47.41s（碰撞）；
+        // 3: 10.06s（短广告，唯一）；4: 7231.72s（超过 2 小时的混合电台，只有 duration_seconds）。
         let db = crate::sqlite::Db::create(&dir.join("library.sqlite")).unwrap();
         for (track, duration, estimate, wave) in [
-            (0, 350.25, 350.2, None),
-            (1, 47.45, 47.41, None),
-            (2, 47.43, 47.41, Some("11223344")),
-            (3, 10.10, 10.06, None),
+            (0, 350.25, "\"duration_seconds\":\"350.2034\"".to_string(), None),
+            (1, 47.45, "\"duration_estimate\":47.41".to_string(), None),
+            (2, 47.43, "\"duration_estimate\":47.41".to_string(), Some("11223344")),
+            (3, 10.10, "\"duration_estimate\":10.06".to_string(), None),
+            (4, 7231.7535, "\"duration_seconds\":\"7231.7175\"".to_string(), None),
         ] {
             let info = match wave {
                 Some(wave) => format!(
-                    "{{\"duration_estimate\":{estimate},\"wave_references\":[{{\"wave_hash\":\"{wave}\"}}]}}"
+                    "{{{estimate},\"wave_references\":[{{\"wave_hash\":\"{wave}\"}}]}}"
                 ),
-                None => format!("{{\"duration_estimate\":{estimate}}}"),
+                None => format!("{{{estimate}}}"),
             };
             let mut row = db.prepare("UPDATE tracks SET duration=?1, info=?2 WHERE n=?3").unwrap();
             row.real_arg(1, duration).unwrap();
@@ -1939,9 +1956,11 @@ mod tests {
         }
         drop(db);
         let library = Library::open(&dir, "zh-Hans", Channel::Radio).unwrap();
-        // 哈希对不上时按时长兜底：唯一的长节目、短广告都能找到。
+        // 哈希对不上时按时长兜底：唯一的长节目、短广告都能找到；没有
+        // duration_estimate 的混合电台用游戏实际时长 duration_seconds。
         assert_eq!(library.radio_track(0xdead_beef, 0x1234, 350.20), Some(0));
         assert_eq!(library.radio_track(0xdead_beef, 0x1234, 10.06), Some(3));
+        assert_eq!(library.radio_track(0xdead_beef, 0x1234, 7231.72), Some(4));
         // 同桶多条的时长不猜。
         assert_eq!(library.radio_track(0xdead_beef, 0x1234, 47.41), None);
         // 库里没有的时长当然不匹配。
