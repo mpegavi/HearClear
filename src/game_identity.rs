@@ -128,6 +128,41 @@ pub struct GameRadioState {
     pub entry_words: [u32; 8],
 }
 
+/// 音频引擎里一个正在播的 sound（声音池里的一个槽位）。
+///
+/// 电台槽位只覆盖「玩家电台」——车里电台放的歌和节目。场景里的收音机、场所
+/// 音响、叠在歌上的 DJ 插播都不是电台槽位条目，只有在声音池里能看见它们。
+/// 拿到这些 sound 的身份哈希后，可以拿它们去库里查是哪条录音。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveSound {
+    /// 声音的波形哈希（库里的 wave / stream / 名称哈希都可能对上它）。
+    pub wave: u32,
+    /// 声音容器的哈希（和语音那边读到的 container 同一套）。
+    pub container: u32,
+    /// 已经播了多久（毫秒）。
+    pub elapsed_ms: u32,
+    /// 这段声音的总时长（毫秒）。
+    pub duration_ms: u32,
+}
+
+/// 探针的锚点健康度：解出来几个、音频锚点是否可用。
+///
+/// 「没字幕」有两种完全不同的原因：探针没工作（锚点没对上）和库里没有这条
+/// 录音。把锚点状态放进会话头，用户一眼就能分清这两种情况。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeHealth {
+    /// 解出来的锚点数。
+    pub resolved: usize,
+    /// 认识的锚点总数。
+    pub total: usize,
+    /// 电台锚点（槽位、时钟）是否可用。
+    pub radio: bool,
+    /// 语音锚点是否可用。
+    pub speech: bool,
+    /// 通缉星级（引擎侧）是否可用。
+    pub wanted: bool,
+}
+
 /// 探针一次轮询的完整结果；`updated` 为 `None` 表示还没读到。
 #[derive(Clone, Debug, Default)]
 pub struct GameAudioSnapshot {
@@ -136,6 +171,10 @@ pub struct GameAudioSnapshot {
     pub radio: Option<GameRadioState>,
     /// 探针确认电台/音乐当前没有在播放（关电台、切台重调中或静音）。
     pub radio_off: bool,
+    /// 音频引擎里正在播的声音（不含玩家电台槽位里那一条）。
+    pub sounds: Vec<ActiveSound>,
+    /// 锚点健康度。
+    pub health: ProbeHealth,
 }
 
 impl GameAudioSnapshot {

@@ -1200,6 +1200,10 @@ const SPEECH_PHASES: [usize; 2] = [0, HOP / 2];
 /// 上游 `police_sequence.py:399-458` 的 `SequenceChannel._run` 就是两张卡：
 /// 每张卡一个 `Display`、一个 `Engine`、一个 `origin`，谁先到谁占槽位。
 const POLICE_LANES: usize = 2;
+/// 电台槽位「不在放」持续多久才算真的关了电台（秒）。切歌/切台时槽位会短暂
+/// 不是「在放」的状态，那一下不该把正在显示的字幕清掉。
+const RADIO_OFF_GRACE_SECONDS: f64 = 0.35;
+
 /// 追捕开始后，还能补上「刚被环境警情闸门挡下的那一句」的时限（秒）。
 /// 案发后第一声警频总在星级涨上来之前播完，所以这句要记一小会儿。
 const AMBIENT_CATCHUP_SECONDS: f64 = 3.0;
@@ -3663,6 +3667,7 @@ impl Radio {
             pushed_seconds: 0.0,
             offline_replay: false,
             unmatched_radio: None,
+            radio_off_since: None,
             shared_hits: 0,
             shared_misses: 0,
             radio: self,
@@ -4392,28 +4397,39 @@ impl Radio {
             || self.locked.is_some_and(|locked| {
                 (0.0..=config.coast + 0.6).contains(&(time - locked.observed_at))
             });
-        if self.channel == Channel::Npc
-            && identity_hit.is_none()
-            && !npc_audible(&samples, config.rate, continuing)
-        {
-            self.diag.npc_reject_volume += 1;
-            if self.locked.is_none() {
-                self.pending = None;
+        if self.channel == Channel::Npc {
+            let audible = npc_audible(&samples, config.rate, continuing);
+            if !audible {
+                self.diag.npc_reject_volume += 1;
+                if identity_hit.is_some() {
+                    // 游戏数据探针报到的语音，这一窗里却听不见声音：要么已经停了
+                    // （探针读到的是残留记录），要么离得太远根本听不到。这种不
+                    // 上屏——字幕凭空冒出来比晚半句更糟。也不预测：没有真实声音
+                    // 的时候不要补下一句。
+                    self.pending = None;
+                    self.continuing = self
+                        .locked
+                        .is_some_and(|locked| time - locked.observed_at <= config.coast);
+                    return Ok(());
+                }
+                if self.locked.is_none() {
+                    self.pending = None;
+                }
+                let coast = config.coast;
+                // A quiet reply still bridges if the catalog names it and real sound
+                // starts after the boundary; predict_bridge applies its own gate.
+                // Precision mode never predicts, so it skips the bridge entirely and
+                // marks the conversation suspended when the sound stopped mid-line.
+                if self.npc_mode == NpcMode::Completion {
+                    self.predict_bridge(&samples, time)?;
+                } else {
+                    self.conversation.quiet(time);
+                }
+                self.continuing = self
+                    .locked
+                    .is_some_and(|locked| time - locked.observed_at <= coast);
+                return Ok(());
             }
-            let coast = config.coast;
-            // A quiet reply still bridges if the catalog names it and real sound
-            // starts after the boundary; predict_bridge applies its own gate.
-            // Precision mode never predicts, so it skips the bridge entirely and
-            // marks the conversation suspended when the sound stopped mid-line.
-            if self.npc_mode == NpcMode::Completion {
-                self.predict_bridge(&samples, time)?;
-            } else {
-                self.conversation.quiet(time);
-            }
-            self.continuing = self
-                .locked
-                .is_some_and(|locked| time - locked.observed_at <= coast);
-            return Ok(());
         }
         if self.channel == Channel::Police {
             let rate = config.rate;
@@ -5025,7 +5041,7 @@ impl Radio {
             return;
         }
         for speech in &snapshot.speeches {
-            if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+            if speech.police || !speech_still_playing(speech) {
                 continue;
             }
             let key = (speech.container, speech.wave);
@@ -5068,6 +5084,49 @@ impl Radio {
         }
     }
 
+    /// 从音频引擎里正在播的 sound 里认出这个频道的录音。
+    ///
+    /// 认不出、或者同时有两条不同的录音都对得上时都返回 `None`：认不准就不认。
+    fn sound_pool_track(
+        &self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+    ) -> Option<(i64, f64)> {
+        let mut found: Option<(i64, f64)> = None;
+        for sound in &snapshot.sounds {
+            let Some(track) = self.sound_pool_lookup(sound) else {
+                continue;
+            };
+            let elapsed = f64::from(sound.elapsed_ms) / 1000.0;
+            let duration = f64::from(sound.duration_ms) / 1000.0;
+            // 进度要落在录音时长内：脚步、开门这类短声音的时长对不上任何录音。
+            if !(duration > 1.0) || elapsed > duration {
+                continue;
+            }
+            match found {
+                None => found = Some((track, elapsed)),
+                Some((known, _)) if known != track => return None,
+                Some(_) => {}
+            }
+        }
+        found
+    }
+
+    /// 这个正在播的声音是不是这个频道的某条录音。
+    fn sound_pool_lookup(&self, sound: &crate::game_identity::ActiveSound) -> Option<i64> {
+        let identity = self.library.game_identity();
+        let track = identity
+            .lookup_any_u32(sound.wave)
+            .or_else(|| identity.lookup_any_u32(sound.container))?;
+        // 电台频道不认音乐录音（那是音乐频道的事），音乐频道只认音乐录音。
+        let music = crate::library::is_music_recording_hash(sound.wave)
+            || crate::library::is_music_recording_hash(sound.container);
+        match self.channel {
+            Channel::Music if !music => None,
+            Channel::Radio if music => None,
+            _ => Some(track),
+        }
+    }
+
     /// 附近其他正在说话的 NPC（per-ped 探针给出的主行以外的语音），
     /// 用来在字幕区作为淡一点的次行显示；最多 2 条，按距离从近到远。
     fn game_extra_captions(
@@ -5086,7 +5145,7 @@ impl Radio {
         };
         let mut found: Vec<NearbyCaption> = Vec::new();
         for speech in &snapshot.speeches {
-            if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+            if speech.police || !speech_still_playing(speech) {
                 continue;
             }
             // 先在对白库里查；查不到再试警频频道认出来的警官台词（追捕时身边
@@ -5152,7 +5211,13 @@ impl Radio {
         match self.channel {
             Channel::Radio | Channel::Music => {
                 let Some(state) = snapshot.radio.as_ref() else {
-                    return (None, None);
+                    // 玩家电台槽位没在放（不在车里，或放的是场景里的收音机）：
+                    // 看音频引擎里正在播的 sound。场景收音机、场所音响、叠在歌上
+                    // 的 DJ 插播都不在电台槽位里，只有声音池能看见它们。
+                    let Some((track, elapsed)) = self.sound_pool_track(snapshot) else {
+                        return (None, None);
+                    };
+                    return (make(track, elapsed), None);
                 };
                 if !(state.position.is_finite() && state.position >= 0.0) {
                     return (None, None);
@@ -5202,7 +5267,7 @@ impl Radio {
                 // 距离相同时再取已播时间更长的。
                 let mut best: Option<(i64, f64, f32)> = None;
                 for speech in &snapshot.speeches {
-                    if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+                    if speech.police || !speech_still_playing(speech) {
                         continue;
                     }
                     let Some(track) = identity.speech_track(
@@ -8025,8 +8090,21 @@ fn pcm_identity(samples: &[f32]) -> (usize, usize, u64) {
     (samples.as_ptr() as usize, samples.len(), hash)
 }
 
-fn npc_audible(samples: &[f32], rate: u32, continuing: bool) -> bool {
-    let threshold = if continuing { -48.0 } else { -42.0 };
+/// 这条语音还在播吗？
+///
+/// 游戏给出的时长是硬上限：已播时间超过它，探针读到的是残留记录（声音早就停了）。
+/// 这种不上屏——否则会出现「没人说话、字幕自己冒出来」。
+fn speech_still_playing(speech: &crate::game_identity::GameSpeech) -> bool {
+    if !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+        return false;
+    }
+    if speech.duration_ms == 0 || speech.duration_ms == u32::MAX {
+        return true;
+    }
+    speech.elapsed <= f64::from(speech.duration_ms) / 1000.0 + 0.25
+}
+
+fn npc_audible(samples: &[f32], rate: u32, continuing: bool) -> bool {    let threshold = if continuing { -48.0 } else { -42.0 };
     let width = (0.02 * f64::from(rate)).round().max(1.0) as usize;
     let tail_len = ((0.5 * f64::from(rate)).round() as usize).min(samples.len());
     if tail_len < width * 3 {
@@ -14015,6 +14093,31 @@ mod tests {
     }
 
     #[test]
+    fn a_speech_that_has_already_ended_is_not_shown() {
+        let speech = |elapsed: f64, duration_ms: u32| crate::game_identity::GameSpeech {
+            container: 0x13D0,
+            wave: 0x55AA,
+            voices: [0; 2],
+            context: 0,
+            take: 0,
+            duration_ms,
+            elapsed,
+            police: false,
+            distance: 3.0,
+            speaker: 7,
+        };
+        // 还在播：已播时间在总时长以内，或者刚好收尾（留一点容差）。
+        assert!(speech_still_playing(&speech(0.5, 3000)));
+        assert!(speech_still_playing(&speech(3.1, 3000)));
+        // 已经播完还留在探针里（残留读数）：不上屏。
+        assert!(!speech_still_playing(&speech(4.0, 3000)));
+        // 没有时长信息时不拦；负的/NaN 进度本身就是坏读数。
+        assert!(speech_still_playing(&speech(5.0, 0)));
+        assert!(!speech_still_playing(&speech(-0.1, 3000)));
+        assert!(!speech_still_playing(&speech(f64::NAN, 3000)));
+    }
+
+    #[test]
     fn ambient_police_line_is_caught_up_only_within_the_grace_window() {
         // 追捕刚开始：3 秒内记下的那句能补出来，进度和音频时刻都对。
         let mut pending = Some((7, 1.25, 100.0));
@@ -16339,6 +16442,8 @@ pub struct Stream {
     /// 电台槽位在播、但电台库里对不上任何曲目时的最近一次读数
     /// `(entry hash, stream hash, 时长)`：给日志用，看「哪个电台的什么内容」没匹配上。
     unmatched_radio: Option<(u32, u32, f64)>,
+    /// 电台槽位「不在放」的第一刻：切歌/切台的那一瞬和真的关电台要分开。
+    radio_off_since: Option<f64>,
     /// 上一次报告时共享特征缓存的累计命中/未命中，用来印每 12 秒的增量。
     /// 命中说明同一个窗被别的频道或别的相位复用过了，不必重算。
     shared_hits: u64,
@@ -16512,11 +16617,19 @@ impl Stream {
             && snapshot.fresh()
             && snapshot.radio_off
         {
-            // 探针确认切台/静音/关电台：立即清场，不留到 cue 结束。
-            self.radio.identity = None;
-            self.radio.clear_media_now();
+            // 槽位「不在放」有两种：切歌/切台时的那一瞬（几百毫秒），和真的关了
+            // 电台/静音。前者不该把当前这句清掉——切歌那一下字幕会闪断。先记下
+            // 这次 off 的起点，超过宽限时间才当真的关电台处理。
+            let since = *self.radio_off_since.get_or_insert(time);
+            if time - since >= RADIO_OFF_GRACE_SECONDS {
+                // 探针确认切台/静音/关电台：立即清场，不留到 cue 结束。
+                self.radio.identity = None;
+                self.radio.clear_media_now();
+                self.radio_off_since = None;
+            }
             return;
         }
+        self.radio_off_since = None;
         let (main, partner) = if snapshot.fresh() {
             self.radio.game_identity_matches(snapshot, time)
         } else {

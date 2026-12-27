@@ -321,6 +321,21 @@ fn store_session_bootstrap(line: String) {
         .unwrap_or_else(|poison| poison.into_inner()) = line;
 }
 
+/// 会话头 + 探针锚点健康度：把「游戏内获取到底能不能用」写进每个频道的会话头，
+/// 这样「没字幕」时一眼能分清是探针没对上锚点，还是库里没有这条录音。
+fn session_header_with_probe(stream: &crate::radio::Stream) -> String {
+    let header = stream.session_header();
+    let health = game_audio::snapshot().health;
+    if health.total == 0 {
+        format!("{header} | game data: probe not started")
+    } else {
+        format!(
+            "{header} | game data: anchors {}/{} (radio={} speech={} wanted={})",
+            health.resolved, health.total, health.radio, health.speech, health.wanted
+        )
+    }
+}
+
 fn store_session_header(channel: Channel, header: String) {
     let mut headers = SESSION_HEADERS
         .lock()
@@ -693,7 +708,7 @@ impl ChannelWorker<'_> {
                             reference_source,
                         ),
                     );
-                    let header = stream.session_header();
+                    let header = session_header_with_probe(&stream);
                     record(
                         self.log,
                         &format!("{} session header: {header}", self.channel.id()),
@@ -1106,7 +1121,7 @@ fn match_audio(
             stream.set_completion_startup(startup);
             if effective_npc != Some((mode, startup)) {
                 effective_npc = Some((mode, startup));
-                let header = stream.session_header();
+                let header = session_header_with_probe(&stream);
                 record(
                     log,
                     &format!(

@@ -323,6 +323,12 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
         const previous = getPath(state.settings, path)
         setPath(state.settings, path, typeof previous === 'number' && raw !== null ? Number(raw) : raw)
       }
+      if (path === 'recognition_mode') {
+        // 识别方式一变，「怎么装」默认跟着它需要的那一档走（用户之后仍可手动换）。
+        state.installModeTouched = false
+        state.installMode = resourceRequirement().needsFull ? 'full' : 'slim'
+        if (state.updates) autoSelectNeeded()
+      }
       commit()
       if (!hadGameData && getPath(state.settings, 'game_data') === true) {
         void verifyGameDataEnable()
@@ -2743,7 +2749,17 @@ function installModeBlock(): string {
     : slim && vicehookMissing
       ? '还没装游戏内获取组件（ViceHook）：省空间方式装完后不会有字幕，先到「关于」页装上它。'
       : ''
+  // 识别方式就在这一页也能改：改了它，「怎么装」会自动换成它需要的那一档。
+  const recognition = findField('recognition_mode')
+  const recognitionRow = recognition
+    ? `<div class="res-mode-head">
+        <span class="res-mode-label">怎么识别</span>
+        ${controlHtml(recognition, fieldValue(recognition), false, safeId('recognition_mode'))}
+      </div>
+      <p class="res-mode-note">识别方式决定要装哪一档识别库：只用游戏内获取装「省空间」就够；自动、只用声纹识别要装「完整」。改了识别方式，「怎么装」会自动跟着换。游戏内获取需要游戏内获取组件（ViceHook）。</p>`
+    : ''
   return `<div class="res-mode">
+    ${recognitionRow}
     <div class="res-mode-head">
       <span class="res-mode-label">怎么装</span>
       <div class="segmented" role="radiogroup">

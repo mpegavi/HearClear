@@ -414,6 +414,8 @@ const en: Record<string, string> = {
     'Each row is one channel: the recognition library (subtitles + voiceprint data) on the left, the subtitles for your language on the right. The full version contains everything in the space-saver version: a channel installed as Full needs no reinstall when you pick Space saver; only upgrading a Space-saver channel to Full is marked "Needs reinstall".',
   '识别方式': 'Recognition mode',
   '怎么识别': 'How to recognise',
+  '识别方式决定要装哪一档识别库：只用游戏内获取装「省空间」就够；自动、只用声纹识别要装「完整」。改了识别方式，「怎么装」会自动跟着换。游戏内获取需要游戏内获取组件（ViceHook）。':
+    'The recognition mode decides which library to install: In-game data only is fine with "Space saver"; Auto and Voiceprint only need "Full". Changing the recognition mode switches "How to install" automatically. In-game data needs the in-game component (ViceHook).',
   '决定 HearClear 怎么知道游戏现在在放什么：从游戏里直接读出来（需要 ViceHook 组件），还是靠声纹识别库比对声音。':
     'How HearClear knows what the game is playing: read it directly from the game (needs the ViceHook component), or match the sound against the voiceprint library.',
   '自动（优先游戏内获取）': 'Auto (in-game data first)',
