@@ -35,6 +35,8 @@ export interface State {
   selectedResources: string[]
   /// 识别库的安装方式：`slim` 只要文本层（需要 ViceHook），`full` 连指纹与音频模板一起装。
   installMode: 'slim' | 'full'
+  /// 用户手动点过「怎么装」之后就不再按已装/识别方式自动初始化。
+  installModeTouched: boolean
   /// 资源页的「确认安装」弹窗是否打开。
   installConfirm: boolean
   /// 由语言包联动自动勾上的识别库（取消语言包时一并取消）。
@@ -90,6 +92,7 @@ export const state: State = {
   updatesAt: null,
   selectedResources: [],
   installMode: 'slim',
+  installModeTouched: false,
   installConfirm: false,
   autoSelectedPacks: [],
   installing: false,

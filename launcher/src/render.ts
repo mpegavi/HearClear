@@ -305,6 +305,7 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
       const mode = modeBtn.dataset.installMode === 'full' ? 'full' : 'slim'
       if (state.installMode !== mode) {
         state.installMode = mode
+        state.installModeTouched = true
         autoSelectNeeded()
         drawCurrentPage()
       }
@@ -762,6 +763,65 @@ const VICEHOOK_FIELDS = new Set(['npc_nearby_lines'])
 function vicehookUsable(): boolean {
   const status = state.vicehook
   return Boolean(status && status.installed && status.exports_ok)
+}
+
+/// 当前识别方式对识别资源的要求：装「省空间」行不行、哪一档是硬要求。
+///
+/// 资源页与设置页都从这里取一句话，不再各写各的：
+/// - 「只用声纹识别」：必须装「完整」（省空间版没有声纹识别库，一点字幕都不会有）；
+/// - 「只用游戏内获取」：装「省空间」就够（前提是游戏内获取组件可用）；
+/// - 「自动」：组件可用时装「省空间」就够，组件不可用时只能靠声纹识别回退，必须装「完整」。
+interface ResourceRequirement {
+  /** 装「省空间」能不能用。 */
+  slimWorks: boolean
+  /** 必须装「完整」才不会有字幕。 */
+  needsFull: boolean
+  /** 一句话说明，显示在资源页。 */
+  label: string
+}
+
+function resourceRequirement(): ResourceRequirement {
+  const mode = recognitionModeChoice(state.settings)
+  if (mode === 'voiceprint') {
+    return {
+      slimWorks: false,
+      needsFull: true,
+      label: '当前识别方式是「只用声纹识别」：识别库必须装「完整」（含声纹识别库），省空间版不会有字幕。',
+    }
+  }
+  if (mode === 'game_data') {
+    return {
+      slimWorks: true,
+      needsFull: false,
+      label: '当前识别方式是「只用游戏内获取」：识别库装「省空间」就够（需要游戏内获取组件可用）；装「完整」也行，只是体积大很多。',
+    }
+  }
+  const usable = vicehookUsable()
+  return {
+    slimWorks: usable,
+    needsFull: !usable,
+    label: usable
+      ? '当前识别方式是「自动」：游戏内获取组件可用时装「省空间」就够；组件不可用时要靠声纹识别回退，那时必须装「完整」。'
+      : '当前识别方式是「自动」，但现在没有可用的游戏内获取组件：必须装「完整」，否则回退不了。',
+  }
+}
+
+/// 第一次拿到资源清单时，把「怎么装」初始化成用户实际装的那一档：
+/// 已装频道的方式一致就照它，一个都没装（或装得参差不齐）就按当前识别方式
+/// 需要的那一档。用户手动点过就不再覆盖——否则一刷新资源页就把选择改回去了。
+function syncInstallMode(): void {
+  if (state.installModeTouched) return
+  const installed = state.updates?.installed ?? {}
+  const modes = new Set<'slim' | 'full'>()
+  for (const key of Object.keys(installed)) {
+    const info = installed[key]
+    if (info?.installed) modes.add(info.mode ?? 'full')
+  }
+  if (modes.size === 1) {
+    state.installMode = [...modes][0]
+  } else if (modes.size === 0) {
+    state.installMode = resourceRequirement().needsFull ? 'full' : 'slim'
+  }
 }
 
 function rowHtml(field: Field): string {
@@ -2105,7 +2165,7 @@ interface PackRow {
   slimSize: number | null
   published: string | null
   sourceTag: string | null
-  badge: 'ok' | 'avail' | 'muted'
+  badge: 'ok' | 'avail' | 'warn' | 'muted'
   badgeText: string
   detail: string
   selectable: boolean
@@ -2163,11 +2223,15 @@ function packRows(): PackRow[] {
       detail = `未安装 → 可安装 ${availableVersion}`
     }
     const sourceTag = pkg?.source?.kind === 'bundle' ? pkg.source.tag ?? null : null
-    // 已安装的方式和现在选的不一样：这次不是普通更新，而是要按新方式重装这个频道。
+    // 完整版包含省空间版的全部内容：已装完整版时选「省空间」不用重装（两种识别都能用）；
+    // 只有装的是省空间版、却要用「完整」版（缺声纹识别库）时，才要按新方式重装。
     const installedMode = info?.installed ? (info.mode ?? 'full') : null
-    const modeSwitch = installedMode !== null && installedMode !== state.installMode
+    const modeSwitch = installedMode === 'slim' && state.installMode === 'full'
     if (installedMode !== null && !modeSwitch) {
       detail = `已安装 ${installedVersion}（${installModeLabel(installedMode)}）`
+      if (installedMode === 'full' && state.installMode === 'slim') {
+        detail += ' · 已含省空间版的全部内容，不用重装'
+      }
     }
     if (modeSwitch) {
       badge = 'avail'
@@ -2175,6 +2239,15 @@ function packRows(): PackRow[] {
       detail = `已装${installModeLabel(installedMode)}版，改成${
         installModeLabel(state.installMode)
       }版要重新下载这个频道`
+    }
+    // 已装的方式不满足当前识别方式：这个频道现在不会有字幕（省空间版没有声纹
+    // 识别库，而当前识别方式只能靠声纹识别）。和「需重装」是两件事，分开说。
+    const need = resourceRequirement()
+    const unusable = installedMode === 'slim' && !need.slimWorks && !modeSwitch
+    if (unusable) {
+      badge = 'warn'
+      badgeText = '不可用'
+      detail = `已装${installModeLabel(installedMode)}版，但当前识别方式需要含声纹识别库的完整版，这个频道不会有字幕；把上面的「怎么装」改成完整再重装`
     }
     return {
       key: row.channel,
@@ -2387,9 +2460,7 @@ function renderInstallConfirm(): string {
   if (!items.length) return ''
   const slim = state.installMode === 'slim'
   const bytes = items.reduce((sum, item) => sum + (item.bytes ?? 0), 0)
-  const modeLine = slim
-    ? '省空间 · 只用游戏内获取'
-    : '完整 · 两种识别都能用'
+  const modeLine = slim ? '省空间 · 只要台词' : '完整 · 含声纹识别库'
   const rows = items
     .map(
       (item) =>
@@ -2402,6 +2473,11 @@ function renderInstallConfirm(): string {
     slim && !vicehookUsable()
       ? `<p class="rc-warn">还没装游戏内获取组件（ViceHook）：省空间方式装完后不会有字幕，先去「关于」页装上它。</p>`
       : ''
+  const need = resourceRequirement()
+  const needWarn =
+    slim && !need.slimWorks
+      ? `<p class="rc-warn">${esc(need.label)}</p>`
+      : ''
   return `<div class="rc-backdrop" role="dialog" aria-modal="true" aria-label="确认安装">
     <div class="rc-card">
       <h3 class="rc-title">确认安装</h3>
@@ -2410,6 +2486,7 @@ function renderInstallConfirm(): string {
       <p class="rc-total">共 ${items.length} 项 · 约 ${esc(formatBytes(bytes))}${
         state.updates?.root ? ` · 安装到 <code>${esc(state.updates.root)}</code>` : ''
       }</p>
+      ${needWarn}
       ${warn}
       <div class="rc-actions">
         <button type="button" class="btn ghost" data-action="cancel-confirm">取消</button>
@@ -2580,6 +2657,7 @@ export async function runUpdateCheck(): Promise<void> {
     const result = await checkUpdates(state.settings)
     state.updates = result
     state.resources = { root: result.root, channels: result.installed }
+    syncInstallMode()
     state.updatesAt = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     reconcileSelection()
     if (!state.selectedResources.length) autoSelectNeeded()
@@ -2648,25 +2726,34 @@ function renderPreviewPage(): string {
 }
 
 /// 资源页顶部的「安装方式」：轻量只要文本层（需要 ViceHook），完整连指纹与音频模板一起装。
+///
+/// 这一块只说「两种安装方式各装什么」；当前识别方式需要哪一档，由 `resourceRequirement`
+/// 单独一行说明，两件事不再混在一句话里。
 function installModeBlock(): string {
   const slim = state.installMode === 'slim'
+  const need = resourceRequirement()
   const vicehookMissing = !vicehookUsable()
-  const note = slim
-    ? `只装台词和识别对照，靠游戏内获取知道游戏现在放的是哪句；声纹识别库和音频模板都不下载。${
-        vicehookMissing
-          ? '还没装游戏内获取组件（ViceHook），这种方式不会有字幕——先到「关于」页装上。'
-          : ''
-      }`
-    : '连声纹识别库和音频模板一起装：游戏内获取和声纹识别两种都能用，没装游戏内获取组件也能认；体积大很多。'
+  const modeNote = slim
+    ? '「省空间」：只装台词和识别对照，不下载声纹识别库和音频模板；靠游戏内获取知道游戏现在放的是哪句。'
+    : '「完整」：连声纹识别库和音频模板一起装；游戏内获取和声纹识别两种都能用，体积大很多。'
+  // 选的方式和当前识别方式对不上：这是真正会让用户白装一次的错，在这里说清楚。
+  const broken = slim && !need.slimWorks
+  const warn = broken
+    ? need.label
+    : slim && vicehookMissing
+      ? '还没装游戏内获取组件（ViceHook）：省空间方式装完后不会有字幕，先到「关于」页装上它。'
+      : ''
   return `<div class="res-mode">
     <div class="res-mode-head">
       <span class="res-mode-label">怎么装</span>
       <div class="segmented" role="radiogroup">
-        <button type="button" role="radio" class="seg-btn" data-install-mode="slim" aria-checked="${slim}">省空间 · 只用游戏内获取</button>
-        <button type="button" role="radio" class="seg-btn" data-install-mode="full" aria-checked="${!slim}">完整 · 两种识别都能用</button>
+        <button type="button" role="radio" class="seg-btn" data-install-mode="slim" aria-checked="${slim}">省空间 · 只要台词</button>
+        <button type="button" role="radio" class="seg-btn" data-install-mode="full" aria-checked="${!slim}">完整 · 含声纹识别库</button>
       </div>
     </div>
-    <p class="res-mode-note${slim && vicehookMissing ? ' warn' : ''}">${esc(note)}</p>
+    <p class="res-mode-note">${esc(modeNote)}</p>
+    <p class="res-mode-note${broken ? ' warn' : ''}">${esc(need.label)}</p>
+    ${warn && !broken ? `<p class="res-mode-note warn">${esc(warn)}</p>` : ''}
   </div>`
 }
 
@@ -2720,7 +2807,7 @@ function renderResourcesPage(): string {
     .join('')
 
   const table = `<section class="adv-section card"><h3 class="adv-section-title">可安装与可更新的资源</h3>
-    <p class="section-desc">每一行是一个频道：左边是识别库（台词 + 声纹数据），右边是当前语言的字幕。换了上面的安装方式后，已经装过但方式不同的频道会标成「需重装」。</p>
+    <p class="section-desc">每一行是一个频道：左边是识别库（台词 + 声纹数据），右边是当前语言的字幕。完整版包含省空间版的全部内容：装过完整版的频道选省空间不用重装，只有省空间版要换成完整版时才会标成「需重装」。</p>
     <div class="res-table res-merged">
       <div class="res-head"><span></span><span>频道</span><span>识别库</span><span>字幕（${esc(resourceLanguageLabel())}）</span></div>
       ${body}

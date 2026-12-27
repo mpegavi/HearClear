@@ -388,19 +388,30 @@ const en: Record<string, string> = {
   '警情卡正文 色值': 'Status card body hex',
   '警情卡正文 颜色': 'Status card body color',
   '怎么装': 'How to install',
-  '省空间 · 只用游戏内获取': 'Space saver · in-game data only',
-  '完整 · 两种识别都能用': 'Full · both recognition modes',
+  '省空间 · 只要台词': 'Space saver · subtitles only',
+  '完整 · 含声纹识别库': 'Full · with voiceprint library',
   '省空间': 'Space saver',
   '完整': 'Full',
   '需重装': 'Needs reinstall',
-  '只装台词和识别对照，靠游戏内获取知道游戏现在放的是哪句；声纹识别库和音频模板都不下载。':
-    'Installs the subtitles and the lookup tables only; in-game data tells us what is playing, so no voiceprint library or audio templates are downloaded.',
-  '连声纹识别库和音频模板一起装：游戏内获取和声纹识别两种都能用，没装游戏内获取组件也能认；体积大很多。':
-    'Also installs the voiceprint library and audio templates: both in-game data and voiceprint work, so recognition still works without the in-game component — but it is much larger.',
+  '不可用': 'Unusable',
+  '「省空间」：只装台词和识别对照，不下载声纹识别库和音频模板；靠游戏内获取知道游戏现在放的是哪句。':
+    '"Space saver": installs the subtitles and the lookup tables only, without the voiceprint library or audio templates; in-game data tells us what is playing.',
+  '「完整」：连声纹识别库和音频模板一起装；游戏内获取和声纹识别两种都能用，体积大很多。':
+    '"Full": also installs the voiceprint library and audio templates, so both in-game data and voiceprint work — but it is much larger.',
+  '当前识别方式是「只用声纹识别」：识别库必须装「完整」（含声纹识别库），省空间版不会有字幕。':
+    'The current recognition mode is "Voiceprint only": the library must be installed as "Full" (with the voiceprint library) — the space-saver version shows no subtitles.',
+  '当前识别方式是「只用游戏内获取」：识别库装「省空间」就够（需要游戏内获取组件可用）；装「完整」也行，只是体积大很多。':
+    'The current recognition mode is "In-game data only": "Space saver" is enough (the in-game component must work); "Full" also works but is much larger.',
+  '当前识别方式是「自动」：游戏内获取组件可用时装「省空间」就够；组件不可用时要靠声纹识别回退，那时必须装「完整」。':
+    'The current recognition mode is "Auto": "Space saver" is enough while the in-game component works; when it does not, the voiceprint fallback needs "Full".',
+  '当前识别方式是「自动」，但现在没有可用的游戏内获取组件：必须装「完整」，否则回退不了。':
+    'The current recognition mode is "Auto", but no in-game component is available right now: "Full" is required, otherwise there is no fallback.',
+  '已装省空间版，但当前识别方式需要含声纹识别库的完整版，这个频道不会有字幕；把上面的「怎么装」改成完整再重装':
+    'The space-saver version is installed, but the current recognition mode needs the full version with the voiceprint library, so this channel shows no subtitles; switch "How to install" to Full and reinstall.',
   '还没装游戏内获取组件（ViceHook），这种方式不会有字幕——先到「关于」页装上。':
     'The in-game component (ViceHook) is not installed, so this mode shows no subtitles — install it from the About page first.',
-  '每一行是一个频道：左边是识别库（台词 + 声纹数据），右边是当前语言的字幕。勾选一行＝这一行需要的都装上。换了上面的安装方式后，已经装过但方式不同的频道会标成「需重装」。':
-    'Each row is one channel: the recognition library (subtitles + voiceprint data) on the left, the subtitles for your language on the right. Tick a row to install everything that row needs. After switching the install mode above, channels that were installed in the other mode are marked "Needs reinstall".',
+  '每一行是一个频道：左边是识别库（台词 + 声纹数据），右边是当前语言的字幕。完整版包含省空间版的全部内容：装过完整版的频道选省空间不用重装，只有省空间版要换成完整版时才会标成「需重装」。':
+    'Each row is one channel: the recognition library (subtitles + voiceprint data) on the left, the subtitles for your language on the right. The full version contains everything in the space-saver version: a channel installed as Full needs no reinstall when you pick Space saver; only upgrading a Space-saver channel to Full is marked "Needs reinstall".',
   '识别方式': 'Recognition mode',
   '怎么识别': 'How to recognise',
   '决定 HearClear 怎么知道游戏现在在放什么：从游戏里直接读出来（需要 ViceHook 组件），还是靠声纹识别库比对声音。':
@@ -408,17 +419,19 @@ const en: Record<string, string> = {
   '自动（优先游戏内获取）': 'Auto (in-game data first)',
   '只用游戏内获取': 'In-game data only',
   '只用声纹识别': 'Voiceprint only',
-  '只用声纹识别：不读取游戏数据（不需要 ViceHook），靠声纹识别库比对声音；识别资源要装「完整」。':
-    'Voiceprint only: does not read game data (ViceHook not needed) and matches sound against the voiceprint library; install the "Full" recognition resources.',
-  '只用游戏内获取：不运行声纹识别，CPU 更低；需要 ViceHook 组件和至少「省空间」识别资源；探针失效时该频道没有字幕。':
-    'In-game data only: voiceprint matching is not run, so CPU use is lower; needs the ViceHook component and at least "Space saver" resources; when the probe cannot run, the channel shows no subtitles.',
-  '自动：游戏内获取可用时优先用它（更准、更省），不可用时回退声纹识别；识别资源要装「完整」。':
-    'Auto: in-game data is used first when available (more accurate, cheaper); falls back to voiceprint when it is not; install the "Full" recognition resources.',
+  '只用声纹识别：不读取游戏数据（不需要 ViceHook），靠声纹识别库比对声音；识别库必须装「完整」（含声纹识别库）。':
+    'Voiceprint only: does not read game data (ViceHook not needed) and matches sound against the voiceprint library; the library must be installed as "Full" (with the voiceprint library).',
+  '只用游戏内获取：不运行声纹识别，CPU 更低；需要 ViceHook 组件，识别库装「省空间」就够；探针失效时该频道没有字幕。':
+    'In-game data only: voiceprint matching is not run, so CPU use is lower; needs the ViceHook component, and "Space saver" resources are enough; when the probe cannot run, the channel shows no subtitles.',
+  '自动：游戏内获取可用时优先用它（更准、更省），不可用时回退声纹识别；装了游戏内获取组件时装「省空间」就够，否则要装「完整」。':
+    'Auto: in-game data is used first when available (more accurate, cheaper); falls back to voiceprint when it is not; "Space saver" is enough while the in-game component works, otherwise install "Full".',
   '只用游戏内获取需要先装好 ViceHook': 'In-game data only needs ViceHook installed first',
   '「识别方式」三选一：自动＝游戏内获取优先、不可用时回退声纹识别；只用游戏内获取＝不跑声纹识别、更省 CPU（需要 ViceHook，探针失效时该频道没字幕）；只用声纹识别＝不读取游戏数据。':
     '"Recognition mode" has three choices: Auto = in-game data first, falling back to voiceprint; In-game data only = no voiceprint matching, lower CPU (needs ViceHook; no subtitles if the probe stops); Voiceprint only = does not read game data.',
-  '「怎么装」决定下载什么：省空间＝只装台词与对照（配合游戏内获取；没有声纹索引，不能回退声纹识别）；完整＝连声纹库与音频模板一起装。换方式后已装频道会标「需重装」，点下载先弹确认框核对清单和体积。':
-    '"How to install" decides what is downloaded: Space saver = subtitles and lookup tables only (for in-game data; no voiceprint index, so no voiceprint fallback); Full = includes the voiceprint library and audio templates. After switching, installed channels are marked "Needs reinstall"; downloading opens a confirmation dialog listing the items and their sizes.',
+  '「怎么装」决定下载什么：省空间＝只装台词与对照（配合游戏内获取；没有声纹索引，不能回退声纹识别）；完整＝连声纹库与音频模板一起装。完整版包含省空间版的全部内容，装过完整的频道选省空间不用重装；只有省空间版要换成完整版时才会标「需重装」。点下载先弹确认框核对清单和体积。':
+    '"How to install" decides what is downloaded: Space saver = subtitles and lookup tables only (for in-game data; no voiceprint index, so no voiceprint fallback); Full = includes the voiceprint library and audio templates. The full version contains everything in the space-saver version, so a channel installed as Full needs no reinstall when you pick Space saver; only upgrading a Space-saver channel to Full is marked "Needs reinstall". Downloading opens a confirmation dialog listing the items and their sizes.',
+  '装哪一档由「频道状态 → 识别方式」决定：只用声纹识别必须装完整，只用游戏内获取装省空间就够，自动模式看游戏内获取组件能不能用。装的方式和当前识别方式对不上的频道会标「不可用」。':
+    'Which one to install follows "Channels → Recognition mode": Voiceprint only needs Full, In-game data only is fine with Space saver, and Auto depends on whether the in-game component works. Channels whose installed mode does not match the current recognition mode are marked "Unusable".',
   '识别方式三选一：自动（游戏内获取优先、不可用时回退声纹识别）、只用游戏内获取、只用声纹识别；游戏内获取需要 ViceHook 组件。':
     'Recognition mode has three choices: Auto (in-game data first, falling back to voiceprint), In-game data only, and Voiceprint only; in-game data needs the ViceHook component.',
   '四个识别库各自独立安装与更新，可选「省空间」（配合游戏内获取）或「完整」两种安装方式，装之前弹确认框核对清单；字幕语言包按语言单独更新。':
