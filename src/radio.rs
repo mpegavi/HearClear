@@ -17168,6 +17168,27 @@ impl Stream {
         Some((track.id.clone(), locked.position_at(now)))
     }
 
+    /// 锁着某条录音、却没有字幕可显示时的诊断：这条录音的 cue 有多少、
+    /// 覆盖到哪一段、槽位现在报的位置是多少。
+    ///
+    /// 用来分清「位置落在两句之间的空档」（正常）和「这条录音根本没有 cue /
+    /// cue 的时间轴对不上」（匹配错了或库里缺文本）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn locked_cue_summary(&self, now: f64) -> Option<(String, f64, usize, f64, f64)> {
+        let locked = self.radio.locked?;
+        let track = self.radio.library.tracks.get(&locked.track)?;
+        let cues = self.radio.library.cues(locked.track).ok()?;
+        let first = cues.first().map_or(0.0, |cue| cue.start);
+        let last = cues.last().map_or(0.0, |cue| cue.end);
+        Some((
+            track.id.clone(),
+            locked.position_at(now),
+            cues.len(),
+            first,
+            last,
+        ))
+    }
+
     /// The second police lane and its position, for offline scoring.
     ///
     /// Same rule as `locked`: report what the matcher believes, independent of

@@ -441,7 +441,21 @@ const MAX_SCANNED_SLOTS: usize = 2048;
 /// 波形哈希、容器哈希、已播时长和总时长。拿这些去库里查，就能认出是哪条录音。
 ///
 /// 这里只读不猜：槽位不可读、状态不是「在播」、请求下标越界的都跳过。
-fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::ActiveSound> {
+/// 一次声音池扫描走到哪一步：排查「一个声音都没枚举出来」时看是哪道检查全刷掉了。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SoundScan {
+    buckets: u32,
+    slots: u32,
+    bucket_ok: u32,
+    flags_ok: u32,
+    accepted: u32,
+}
+
+fn active_sounds(
+    mem: &Mem,
+    anchors: &Anchors,
+    scan: &mut SoundScan,
+) -> Vec<crate::game_identity::ActiveSound> {
     let mut out = Vec::new();
     let Some(stride_addr) = anchors.g_sound_slot_stride else {
         return out;
@@ -472,6 +486,7 @@ fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::Acti
         if capacity == 0 || capacity > SOUND_SLOTS {
             continue;
         }
+        scan.buckets += 1;
         let Some(base) = mem.ptr(bucket + 0x8AB8) else {
             continue;
         };
@@ -490,6 +505,7 @@ fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::Acti
                 return out;
             }
             budget -= 1;
+            scan.slots += 1;
             let Some(address) = base.checked_add(slot * stride as usize) else {
                 continue;
             };
@@ -498,6 +514,7 @@ fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::Acti
             if mem.u8(address + 0x7E) != Some(bucket_id as u8) {
                 continue;
             }
+            scan.bucket_ok += 1;
             let Some(request) = mem.u16(address + 0xD4).map(|index| index as usize) else {
                 continue;
             };
@@ -514,6 +531,7 @@ fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::Acti
             if flags & 0x25 != 1 {
                 continue;
             }
+            scan.flags_ok += 1;
             let Some([wave, _, container]) = mem.copy::<[u32; 3]>(payload) else {
                 continue;
             };
@@ -530,6 +548,7 @@ fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::Acti
             {
                 continue;
             }
+            scan.accepted += 1;
             out.push(crate::game_identity::ActiveSound {
                 wave,
                 container,
@@ -1539,6 +1558,8 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut radio_off_logged = false;
     // 声音池里「超过 1 秒」的声音（音乐、语音这类）的哈希集合：变了才记一行。
     let mut last_sounds: Vec<(u32, u32, u32)> = Vec::new();
+    let mut last_sound_scan = SoundScan::default();
+    let mut last_sound_scan_log = Instant::now() - Duration::from_secs(10);
     let mut last_sounds_log = Instant::now() - Duration::from_secs(10);
     let mut last_wanted_log: Option<(Option<u8>, bool)> = None;
     let mut police_selection = PoliceSelection::default();
@@ -1577,7 +1598,19 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         }
         // 声音池里正在播的 sound：场景收音机、场所音响、DJ 插播都不在电台槽位里，
         // 只有这里能看见它们。每轮枚举一次，交给频道去库里查身份。
-        snapshot.sounds = active_sounds(&mem, &anchors);
+        let mut scan = SoundScan::default();
+        snapshot.sounds = active_sounds(&mem, &anchors, &mut scan);
+        if scan != last_sound_scan && last_sound_scan_log.elapsed() >= Duration::from_secs(10) {
+            last_sound_scan = scan;
+            last_sound_scan_log = Instant::now();
+            super::record(
+                &log,
+                &format!(
+                    "game probe: sounds scan buckets={} slots={} bucket_ok={} flags_ok={} accepted={}",
+                    scan.buckets, scan.slots, scan.bucket_ok, scan.flags_ok, scan.accepted
+                ),
+            );
+        }
         // 诊断：声音池里时长超过 1 秒的 sound（音乐/语音，脚步这类短音不算）。
         // 场景收音机、场所音响、DJ 插播都在这里；只在集合真的变了才记一行，
         // 最多 5 秒一行、最多 6 条——不然这一行会把日志刷满。

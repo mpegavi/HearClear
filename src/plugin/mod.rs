@@ -1034,6 +1034,8 @@ fn match_audio(
     let mut last_audio_id = None;
     // 电台最近一次记过日志的那一句（`audio_id@cue.start`）。
     let mut last_radio_line: Option<String> = None;
+    // 电台「锁着却没有字幕」诊断的上一次 key（audio_id + 位置每 5 秒一档）。
+    let mut last_locked_cue: Option<(String, i64)> = None;
     // 电台最近一次记过「没匹配上」日志的 entry hash。
     let mut last_unmatched_radio: Option<u32> = None;
     let mut report_at = Instant::now() + Duration::from_secs(4);
@@ -1353,6 +1355,25 @@ fn match_audio(
         };
         if lyrics.as_ref().is_some_and(|lyrics| lyrics.active) {
             stats.had_caption = true;
+        }
+        // 电台：锁着某条录音却没有字幕可显示时，隔一会儿记一行——这条录音的 cue
+        // 覆盖到哪、槽位报的位置是多少。分清「在两句之间的空档」和「这条根本没 cue
+        // / 时间轴对不上」（匹配错了或库里缺文本）。
+        if channel == Channel::Radio && current.is_none() {
+            if let Some((audio_id, position, cues, first, last)) =
+                stream.locked_cue_summary(audio_now)
+            {
+                let key = (audio_id.clone(), (position / 5.0).floor() as i64);
+                if last_locked_cue.as_ref() != Some(&key) {
+                    last_locked_cue = Some(key);
+                    record(
+                        log,
+                        &format!(
+                            "radio locked without cue: audio_id={audio_id} pos={position:.1}s cues={cues} span={first:.1}..{last:.1}s"
+                        ),
+                    );
+                }
+            }
         }
         if let Some(current) = &current {
             stats.had_caption = true;
