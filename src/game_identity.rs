@@ -414,6 +414,15 @@ impl GameIdentityIndex {
 
     /// 按一个 32 位哈希值尝试所有可能的身份命名空间（录音 hash、sound hash、wave、
     /// stream、wave 名）。电台槽位里拿到的数可能属于其中任意一种。
+    /// 只按「录音哈希」查（音乐库的 `game_recording.hash`、电台库 `audio.rpf` 的
+    /// entry hash）：命中就说明就是这条录音本身，是最强的一种身份。
+    pub fn lookup_recording_hash(&self, value: u32) -> Option<i64> {
+        if value == 0 || value == u32::MAX {
+            return None;
+        }
+        lookup(&self.by_recording_hash, &value)
+    }
+
     pub fn lookup_any_u32(&self, value: u32) -> Option<i64> {
         if value == 0 || value == u32::MAX {
             return None;

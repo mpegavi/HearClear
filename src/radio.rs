@@ -5225,24 +5225,38 @@ impl Radio {
                 // 音乐库每条录音都有 game_recording.hash：音乐频道只认哈希、不用
                 // 时长兜底；电台库没有录音哈希，但一条 entry 若在音乐库里对得上，
                 // 那它是歌不是电台节目——电台不要用时长为它配对。
-                let track = if self.channel == Channel::Music {
+                // 强身份（录音哈希）命中就是这条录音本身；弱身份（wave/stream/名称）
+                // 只在时长对得上时才认。
+                let found = if self.channel == Channel::Music {
                     self.library
-                        .radio_track_by_hash(state.entry_hash, state.stream_hash)
+                        .radio_track_by_hash_checked(state.entry_hash, state.stream_hash)
                 } else if crate::library::is_music_recording_hash(state.entry_hash)
                     || crate::library::is_music_recording_hash(state.stream_hash)
                 {
                     None
                 } else {
-                    self.library
-                        .radio_track(state.entry_hash, state.stream_hash, state.duration)
-                        .or_else(|| self.library.radio_track_from_words(&state.entry_words))
+                    match self
+                        .library
+                        .radio_track_by_hash_checked(state.entry_hash, state.stream_hash)
+                    {
+                        Some(found) => Some(found),
+                        // 录音哈希对不上时还有两条路：时长桶（库里唯一时长的那条）和
+                        // 播放条目里的其它身份字段。两条都是弱身份，要时长核对。
+                        None => self
+                            .library
+                            .radio_track(state.entry_hash, state.stream_hash, state.duration)
+                            .or_else(|| self.library.radio_track_from_words(&state.entry_words))
+                            .map(|track| (track, false)),
+                    }
                 };
-                let Some(track) = track else {
+                let Some((track, strong)) = found else {
                     return (None, None);
                 };
-                // 时长核对：槽位时长和库里这条录音的时长差太多就是撞号（stream 之类
-                // 的短哈希偶尔会碰上别的曲目）。参考实现同一处也按时长核对。
-                if state.duration > 1.0
+                // 时长核对：弱身份下槽位时长和库里这条录音的时长差太多就是撞号
+                // （stream 之类的短哈希偶尔会碰上别的曲目）。强身份不核对——电台放的
+                // 常常是剪辑版，库里记的是完整长度，差几秒也会被误伤。
+                if !strong
+                    && state.duration > 1.0
                     && self
                         .library
                         .tracks
@@ -16636,9 +16650,13 @@ impl Stream {
             (None, None)
         };
         // 电台槽位在播、电台库里却对不上：记下这一条，交给日志（`radio unmatched`）。
+        // 歌曲不算：哈希在音乐库里的那些由音乐频道管，不是「电台节目没匹配上」。
         if self.radio.channel == Channel::Radio && snapshot.fresh() && main.is_none() {
             if let Some(state) = snapshot.radio.as_ref() {
-                self.unmatched_radio = Some((state.entry_hash, state.stream_hash, state.duration));
+                if !crate::library::is_music_recording_hash(state.entry_hash) {
+                    self.unmatched_radio =
+                        Some((state.entry_hash, state.stream_hash, state.duration));
+                }
             }
         }
         let mut main = main;

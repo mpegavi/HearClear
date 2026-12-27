@@ -325,7 +325,10 @@ fn store_session_bootstrap(line: String) {
 /// 这样「没字幕」时一眼能分清是探针没对上锚点，还是库里没有这条录音。
 fn session_header_with_probe(stream: &crate::radio::Stream) -> String {
     let header = stream.session_header();
-    let health = game_audio::snapshot().health;
+    let health = match game_audio::health() {
+        Some(health) => health,
+        None => return header,
+    };
     if health.total == 0 {
         format!("{header} | game data: probe not started")
     } else {
@@ -1752,7 +1755,7 @@ fn match_audio(
             record(log, "police pursuit cleared: wanted stars reached 0");
         }
         if channel == Channel::Police && pursuit_ended {
-            record(log, "police pursuit ended: wanted score dropped to 0");
+            record(log, "police pursuit ended: no pursuit context left");
         }
         if now >= report_at {
             let mut detail = stream.take_diagnostics();

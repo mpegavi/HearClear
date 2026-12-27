@@ -1160,14 +1160,32 @@ impl Library {
 
     /// 电台/音乐槽位 → track：只认身份哈希（entry/stream），不用时长兜底。
     pub fn radio_track_by_hash(&self, entry_hash: u32, stream_hash: u32) -> Option<i64> {
+        self.radio_track_by_hash_checked(entry_hash, stream_hash)
+            .map(|(track, _)| track)
+    }
+
+    /// 电台/音乐槽位 → track，并说明这是不是「录音哈希」这种强身份。
+    ///
+    /// 强身份（录音哈希：电台库 `audio.rpf` 的 entry hash、音乐库的
+    /// `game_recording.hash`）命中的就是这条录音本身，不需要再用时长兜底；弱身份
+    /// （wave / stream / 名称哈希）才需要时长核对——短哈希偶尔会撞上别的曲目。
+    pub fn radio_track_by_hash_checked(
+        &self,
+        entry_hash: u32,
+        stream_hash: u32,
+    ) -> Option<(i64, bool)> {
         if let Some(&track) = self.radio_recordings.get(&entry_hash) {
-            return Some(track);
+            return Some((track, true));
         }
         let identity = self.game_identity();
-        identity
+        if let Some(track) = identity.lookup_recording_hash(entry_hash) {
+            return Some((track, true));
+        }
+        let weak = identity
             .lookup_any_u32(entry_hash)
             .or_else(|| identity.lookup_any_u32(stream_hash))
-            .or_else(|| identity.lookup_any_u32(stream_hash & 0x1fff_ffff))
+            .or_else(|| identity.lookup_any_u32(stream_hash & 0x1fff_ffff))?;
+        Some((weak, false))
     }
 
     pub fn radio_track(&self, entry_hash: u32, stream_hash: u32, duration: f64) -> Option<i64> {

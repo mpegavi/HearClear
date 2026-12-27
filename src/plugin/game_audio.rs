@@ -429,6 +429,8 @@ struct SpeechSound {
 
 /// 一次枚举最多上报多少个正在播的声音。
 const MAX_ACTIVE_SOUNDS: usize = 48;
+/// 声音时长上限（4 小时）：超过就是读错了字段，不是真的在放这么长的声音。
+const MAX_SOUND_DURATION_MS: u32 = 4 * 60 * 60 * 1000;
 
 /// 枚举音频引擎里正在播的声音（声音池的槽位）。
 ///
@@ -485,35 +487,44 @@ fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::Acti
             let Some(address) = base.checked_add(slot * stride as usize) else {
                 continue;
             };
-            if !mem.readable(address, 0x130) {
+            if !mem.readable(address, 0xd6) {
                 continue;
             }
-            // 只有「在播」的槽位有意义（与语音那条读法一致）。
-            let Some(state) = mem.u8(address + 0xFE) else {
+            // 槽位必须属于这个 bucket（上游同样的校验）：不校验就会把别的结构
+            // 当成声音读，读出来的时长是几十天那种 nonsense。
+            if mem.u8(address + 0x7E) != Some(bucket_id as u8) {
+                continue;
+            }
+            let Some(request) = mem.u16(address + 0xD4).map(|index| index as usize) else {
                 continue;
             };
-            if state & 3 != 2 {
+            if request >= request_count {
+                continue;
+            }
+            let Some(payload) = requests.checked_add(request * req_stride as usize) else {
+                continue;
+            };
+            // 请求标志：只有正在播的（flags & 0x25 == 1）才算数。
+            let Some(flags) = mem.u8(payload + 0x63a) else {
+                continue;
+            };
+            if flags & 0x25 != 1 {
+                continue;
+            }
+            let Some([wave, _, container]) = mem.copy::<[u32; 3]>(payload) else {
+                continue;
+            };
+            if !valid_wave(wave) {
                 continue;
             }
             let Some([elapsed_ms, duration_ms]) = mem.copy::<[u32; 2]>(address + 0x114) else {
                 continue;
             };
-            // 请求下标：语音那条读 +0x128，上游读 +0xD4；两个都试，取在范围内的。
-            let Some(request) = [0x128usize, 0xD4]
-                .into_iter()
-                .filter_map(|offset| mem.u16(address + offset))
-                .map(|index| index as usize)
-                .find(|index| *index < request_count)
-            else {
-                continue;
-            };
-            let Some(payload) = requests.checked_add(request * req_stride as usize) else {
-                continue;
-            };
-            let Some([wave, _, container]) = mem.copy::<[u32; 3]>(payload) else {
-                continue;
-            };
-            if !valid_wave(wave) {
+            // 时间也得说得通：时长不超过 4 小时、进度不超过时长。
+            if duration_ms == 0
+                || duration_ms > MAX_SOUND_DURATION_MS
+                || elapsed_ms > duration_ms
+            {
                 continue;
             }
             out.push(crate::game_identity::ActiveSound {
@@ -1427,6 +1438,14 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> RadioProbe {
 
 // ---- 轮询线程 -------------------------------------------------------------
 
+/// 探针的锚点健康度（静态）：频道会话头随时能读，不用等探针发出第一帧。
+static HEALTH: OnceLock<crate::game_identity::ProbeHealth> = OnceLock::new();
+
+/// 探针的锚点健康度；探针还没起来时返回 `None`。
+pub(super) fn health() -> Option<crate::game_identity::ProbeHealth> {
+    HEALTH.get().copied()
+}
+
 pub(super) fn start(log: &Path) {
     let Some(api) = super::game_data::memory_api() else {
         return;
@@ -1449,6 +1468,13 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let (resolved, total) = anchor_count(&anchors);
     let usable = anchors.has_radio || anchors.has_speech;
     let wanted_helpers = anchors.fn_get_ped_wanted_level.is_some();
+    let _ = HEALTH.set(crate::game_identity::ProbeHealth {
+        resolved,
+        total,
+        radio: anchors.has_radio,
+        speech: anchors.has_speech,
+        wanted: wanted_helpers,
+    });
     super::record(
         &log,
         &format!(
@@ -1500,7 +1526,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut last_speech_log = Instant::now() - Duration::from_secs(10);
     let mut radio_off_logged = false;
     // 声音池里「超过 1 秒」的声音（音乐、语音这类）的哈希集合：变了才记一行。
-    let mut last_sounds: Vec<u32> = Vec::new();
+    let mut last_sounds: Vec<(u32, u32, u32)> = Vec::new();
     let mut last_sounds_log = Instant::now() - Duration::from_secs(10);
     let mut last_wanted_log: Option<(Option<u8>, bool)> = None;
     let mut police_selection = PoliceSelection::default();
@@ -1541,18 +1567,23 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         // 只有这里能看见它们。每轮枚举一次，交给频道去库里查身份。
         snapshot.sounds = active_sounds(&mem, &anchors);
         // 诊断：声音池里时长超过 1 秒的 sound（音乐/语音，脚步这类短音不算）。
-        // 场景收音机、场所音响、DJ 插播都在这里；哈希变了才记一行。
+        // 场景收音机、场所音响、DJ 插播都在这里；只在集合真的变了才记一行，
+        // 最多 5 秒一行、最多 6 条——不然这一行会把日志刷满。
         let long: Vec<&crate::game_identity::ActiveSound> = snapshot
             .sounds
             .iter()
             .filter(|sound| sound.duration_ms >= 1000)
             .collect();
-        let key: Vec<u32> = long.iter().map(|sound| sound.wave).collect();
-        if key != last_sounds && last_sounds_log.elapsed() >= Duration::from_secs(2) {
+        let key: Vec<(u32, u32, u32)> = long
+            .iter()
+            .map(|sound| (sound.wave, sound.container, sound.duration_ms))
+            .collect();
+        if key != last_sounds && last_sounds_log.elapsed() >= Duration::from_secs(5) {
             last_sounds = key;
             last_sounds_log = Instant::now();
-            let text: Vec<String> = long
+            let mut text: Vec<String> = long
                 .iter()
+                .take(6)
                 .map(|sound| {
                     format!(
                         "wave=0x{:08X} container=0x{:08X} {:.1}s/{:.1}s",
@@ -1563,6 +1594,9 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                     )
                 })
                 .collect();
+            if long.len() > text.len() {
+                text.push(format!("…共 {} 条", long.len()));
+            }
             super::record(
                 &log,
                 &format!("game probe: sounds {}", if text.is_empty() { "none".to_owned() } else { text.join(", ") }),
