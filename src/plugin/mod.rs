@@ -201,10 +201,28 @@ fn npc_mode_from(code: u8) -> NpcMode {
     }
 }
 
+/// 警频显示范围（`settings::PoliceTrigger`）与热更新通道之间的编码。
+fn police_trigger_code(trigger: crate::settings::PoliceTrigger) -> u8 {
+    match trigger {
+        crate::settings::PoliceTrigger::WantedOnly => 0,
+        crate::settings::PoliceTrigger::Always => 1,
+    }
+}
+
+fn police_trigger_from(code: u8) -> crate::settings::PoliceTrigger {
+    if code == 1 {
+        crate::settings::PoliceTrigger::Always
+    } else {
+        crate::settings::PoliceTrigger::WantedOnly
+    }
+}
+
 struct LiveControls {
     enabled: AtomicU8,
     offsets: [AtomicI32; 4],
     police_idle_seconds: AtomicU8,
+    /// 警频什么时候显示（0 = 只在追捕期间，1 = 连环境警情一起）。
+    police_trigger: AtomicU8,
     media_stereo_filter: AtomicBool,
     npc_mode: AtomicU8,
     /// 补全模式下的额外首句探测（实验开关，默认关）。
@@ -228,6 +246,7 @@ impl LiveControls {
             offsets: Channel::ALL
                 .map(|channel| AtomicI32::new(settings.subtitle_styles.channel(channel).offset_ms)),
             police_idle_seconds: AtomicU8::new(settings.subtitle_styles.police_idle_seconds()),
+            police_trigger: AtomicU8::new(police_trigger_code(settings.subtitle_styles.police_trigger)),
             media_stereo_filter: AtomicBool::new(settings.media_stereo_filter),
             npc_mode: AtomicU8::new(npc_mode_code(settings.npc_mode)),
             npc_completion_startup: AtomicBool::new(settings.npc_completion_startup),
@@ -251,6 +270,10 @@ impl LiveControls {
             .store(settings.channels.mask(), Ordering::Relaxed);
         self.police_idle_seconds.store(
             settings.subtitle_styles.police_idle_seconds(),
+            Ordering::Relaxed,
+        );
+        self.police_trigger.store(
+            police_trigger_code(settings.subtitle_styles.police_trigger),
             Ordering::Relaxed,
         );
         self.media_stereo_filter
@@ -1023,6 +1046,9 @@ fn match_audio(
     // 都去碰状态。
     let mut effective_idle: Option<u8> =
         (channel == Channel::Police).then(|| controls.police_idle_seconds.load(Ordering::Relaxed));
+    // 警频显示范围：初始留空，第一拍就把设置里的值下发下去（默认是「只在追捕期间」，
+    // 但用户可能一启动就选了「总是」）。
+    let mut effective_trigger: Option<crate::settings::PoliceTrigger> = None;
     let mut effective_media_filter: Option<bool> =
         matches!(channel, Channel::Radio | Channel::Music)
             .then(|| controls.media_stereo_filter.load(Ordering::Relaxed));
@@ -1045,6 +1071,22 @@ fn match_audio(
                         "setting": "police_idle_seconds",
                         "value": idle,
                     }),
+                );
+            }
+            // 警频显示范围（只在追捕期间 / 连环境警情一起）。
+            let trigger = police_trigger_from(controls.police_trigger.load(Ordering::Relaxed));
+            if effective_trigger != Some(trigger) {
+                effective_trigger = Some(trigger);
+                stream.set_police_trigger(trigger);
+                record(
+                    log,
+                    &format!(
+                        "police trigger effective: {}",
+                        match trigger {
+                            crate::settings::PoliceTrigger::WantedOnly => "wanted-only",
+                            crate::settings::PoliceTrigger::Always => "always",
+                        }
+                    ),
                 );
             }
         } else if matches!(channel, Channel::Radio | Channel::Music) {

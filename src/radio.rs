@@ -433,9 +433,67 @@ impl ResetCounts {
 /// 星级归零不等于追捕结束：消星之后警情分数还会留一阵（上游
 /// `evasion_score_active`），那段时间里围捕、逃脱的通报仍然要显示，所以还要
 /// 看一眼追捕状态。
+///
+/// 用户把警频设成「总是显示」时，闸门整个放开（`settings::PoliceTrigger`）。
 #[cfg_attr(not(windows), allow(dead_code))]
-fn police_ambient_suppressed() -> bool {
-    matches!(crate::wanted::player_stars(), Some(0)) && !crate::wanted::pursuit_active()
+fn police_ambient_suppressed(trigger: crate::settings::PoliceTrigger) -> bool {
+    trigger == crate::settings::PoliceTrigger::WantedOnly
+        && matches!(crate::wanted::player_stars(), Some(0))
+        && !crate::wanted::pursuit_active()
+}
+
+/// 警频频道认出来的「附近警官台词」：警员库里的条目，`(container, wave)` 作键。
+///
+/// NPC 频道只开了对白库，追捕时身边警员喊的话在警员库、不在对白库里——NPC 频道
+/// 自己查不到时就用这里补上（参考实现 `npc.rs` 的 `police.resolve_officer` 回退）。
+#[derive(Clone)]
+struct OfficerLine {
+    audio_id: String,
+    cues: Arc<[Cue]>,
+}
+
+/// 这张表只需留最近几秒的台词，满了就整个清掉重来。
+const MAX_OFFICER_LINES: usize = 64;
+
+fn officer_lines(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u32), OfficerLine>> {
+    static LINES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(u32, u32), OfficerLine>>,
+    > = std::sync::OnceLock::new();
+    LINES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 这条附近语音在警官台词表里有没有；有就按语音进度取正在说的那一句。
+fn officer_caption(speech: &crate::game_identity::GameSpeech) -> Option<Caption> {
+    let line = {
+        let map = officer_lines().lock().ok()?;
+        map.get(&(speech.container, speech.wave))?.clone()
+    };
+    let cue = speech_cue(&line.cues, speech.elapsed, speech.elapsed, 0.95)?;
+    Some(Caption {
+        audio_id: line.audio_id.clone(),
+        cue: cue.clone(),
+        podcast: false,
+        predicted: false,
+    })
+}
+
+/// 追捕刚开始时把刚才记下的那句「被闸门挡下的警频」变成一次真正的匹配。
+/// 超过 `AMBIENT_CATCHUP_SECONDS` 就不补了：那时候补出来的是早就说过的话。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn catch_up_match(pending: &mut Option<(i64, f64, f64)>, time: f64) -> Option<Match> {
+    let (track, elapsed, at) = pending.take()?;
+    if !time.is_finite() || time - at > AMBIENT_CATCHUP_SECONDS {
+        return None;
+    }
+    Some(Match {
+        track,
+        position: elapsed,
+        observed_at: time,
+        waveform: true,
+        alternate: false,
+        continuation: false,
+    })
 }
 
 /// 通缉星级是否刚从「有星」掉到 0（消星）。`None`（读不到）不改变记忆，
@@ -709,6 +767,13 @@ pub struct Radio {
     media_filter: bool,
     /// 路人/电话是否允许按目录补全下一句（见 `settings::NpcMode`）。
     npc_mode: NpcMode,
+    /// 警频什么时候显示（见 `settings::PoliceTrigger`）。
+    police_trigger: crate::settings::PoliceTrigger,
+    /// 追捕状态的上一次读数：用来抓「刚开始被通缉」这个边沿。
+    pursuit_seen: bool,
+    /// 最近一句被「环境警情」闸门挡下的警频（`(track, 语音进度, 音频时刻)`）。
+    /// 案发后的第一声警频总在星级涨上来之前播，追捕一开始就用它补上。
+    pending_ambient: Option<(i64, f64, f64)>,
     /// Completion 模式下是否启用首句额外探测（V5 E06 对照开关，默认关）。
     completion_startup: bool,
     /// 媒体频道锁定时发布的参考行提示（NPC 搜索线程用它遮掩已知节目）。
@@ -1135,6 +1200,9 @@ const SPEECH_PHASES: [usize; 2] = [0, HOP / 2];
 /// 上游 `police_sequence.py:399-458` 的 `SequenceChannel._run` 就是两张卡：
 /// 每张卡一个 `Display`、一个 `Engine`、一个 `origin`，谁先到谁占槽位。
 const POLICE_LANES: usize = 2;
+/// 追捕开始后，还能补上「刚被环境警情闸门挡下的那一句」的时限（秒）。
+/// 案发后第一声警频总在星级涨上来之前播完，所以这句要记一小会儿。
+const AMBIENT_CATCHUP_SECONDS: f64 = 3.0;
 
 /// 同一条录音的两次提名，句首相差不到这个量就算同一条车道。
 ///
@@ -3512,6 +3580,9 @@ impl Radio {
             media_gate: crate::media_balance::MediaStereoGate::default(),
             media_filter: true,
             npc_mode: NpcMode::default(),
+            police_trigger: crate::settings::PoliceTrigger::default(),
+            pursuit_seen: false,
+            pending_ambient: None,
             completion_startup: false,
             media_hint: None,
             media_hint_cache: None,
@@ -4588,7 +4659,7 @@ impl Radio {
                 matched
             };
         // 没有通缉星级时不接收、不发布警频（环境警情跟玩家无关），指纹路径也拦。
-        let matched = if self.channel == Channel::Police && police_ambient_suppressed() {
+        let matched = if self.channel == Channel::Police && police_ambient_suppressed(self.police_trigger) {
             None
         } else {
             matched
@@ -4947,6 +5018,56 @@ impl Radio {
         }
     }
 
+    /// 把附近非警频语音里能在警员库认出来的那些记进共享表（`officer_lines`），
+    /// NPC 频道在自己的对白库里查不到时用它们补字幕。
+    fn publish_officer_lines(&self, snapshot: &crate::game_identity::GameAudioSnapshot) {
+        if self.channel != Channel::Police {
+            return;
+        }
+        for speech in &snapshot.speeches {
+            if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+                continue;
+            }
+            let key = (speech.container, speech.wave);
+            if officer_lines()
+                .lock()
+                .map(|map| map.contains_key(&key))
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let Some(track) = self.library.police_speech_track(
+                speech.container,
+                speech.wave,
+                speech.voices,
+                speech.context,
+                speech.take,
+                speech.duration_ms,
+            ) else {
+                continue;
+            };
+            let Some(entry) = self.library.tracks.get(&track) else {
+                continue;
+            };
+            let Ok(cues) = self.library.cues(track) else {
+                continue;
+            };
+            if cues.is_empty() {
+                continue;
+            }
+            let line = OfficerLine {
+                audio_id: entry.id.clone(),
+                cues: cues.into(),
+            };
+            if let Ok(mut map) = officer_lines().lock() {
+                if map.len() >= MAX_OFFICER_LINES {
+                    map.clear();
+                }
+                map.insert(key, line);
+            }
+        }
+    }
+
     /// 附近其他正在说话的 NPC（per-ped 探针给出的主行以外的语音），
     /// 用来在字幕区作为淡一点的次行显示；最多 2 条，按距离从近到远。
     fn game_extra_captions(
@@ -4968,30 +5089,31 @@ impl Radio {
             if speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
                 continue;
             }
-            let Some(track) = identity.speech_track(
-                speech.container,
-                speech.wave,
-                speech.voices,
-                speech.context,
-                speech.take,
-                true,
-            ) else {
+            // 先在对白库里查；查不到再试警频频道认出来的警官台词（追捕时身边
+            // 警员的话在警员库、不在对白库里）。
+            let caption = identity
+                .speech_track(
+                    speech.container,
+                    speech.wave,
+                    speech.voices,
+                    speech.context,
+                    speech.take,
+                    true,
+                )
+                .and_then(|track| {
+                    let entry = self.library.tracks.get(&track)?;
+                    let cues = self.library.cues(track).ok()?;
+                    let cue = speech_cue(&cues, speech.elapsed, speech.elapsed, 0.95)?;
+                    Some(Caption {
+                        audio_id: entry.id.clone(),
+                        cue: cue.clone(),
+                        podcast: false,
+                        predicted: false,
+                    })
+                })
+                .or_else(|| officer_caption(speech));
+            let Some(caption) = caption else {
                 continue;
-            };
-            let Some(entry) = self.library.tracks.get(&track) else {
-                continue;
-            };
-            let Ok(cues) = self.library.cues(track) else {
-                continue;
-            };
-            let Some(cue) = speech_cue(&cues, speech.elapsed, speech.elapsed, 0.95) else {
-                continue;
-            };
-            let caption = Caption {
-                audio_id: entry.id.clone(),
-                cue: cue.clone(),
-                podcast: false,
-                predicted: false,
             };
             if current.is_some_and(|shown| same(shown, &caption))
                 || found.iter().any(|line| same(&line.caption, &caption))
@@ -5012,7 +5134,7 @@ impl Radio {
     /// 把探针的一帧结果映射成本频道的已确认匹配；身份对不上返回 `None`。
     /// 警频最多同时给出两条：主路 + 第二路（`partner`），其它频道只有主路。
     fn game_identity_matches(
-        &self,
+        &mut self,
         snapshot: &crate::game_identity::GameAudioSnapshot,
         time: f64,
     ) -> (Option<Match>, Option<Match>) {
@@ -5114,8 +5236,14 @@ impl Radio {
                 }
             }
             Channel::Police => {
+                // 先把附近路人的语音在警员库里认一遍（追捕时身边的警员台词不在
+                // 对白库里），结果交给 NPC 频道补字幕。
+                self.publish_officer_lines(snapshot);
                 // 没有通缉星级时 scanner 播的是环境警情（跟玩家无关），不接收。
-                if police_ambient_suppressed() {
+                if police_ambient_suppressed(self.police_trigger) {
+                    // 但要把它记下来：案发后的第一声警频总在星级涨上来之前播，
+                    // 追捕一开始就用它补上（见 `take_pending_ambient`）。
+                    self.remember_ambient_police(snapshot, time);
                     return (None, None);
                 }
                 // 探针按「主路在前、第二路在后」给出同时在播的警频，这里按同一
@@ -5154,6 +5282,45 @@ impl Radio {
                 (main, partner)
             }
         }
+    }
+
+    /// 记下最近一句被「环境警情」闸门挡下的警频（`(track, 语音进度, 音频时刻)`）。
+    ///
+    /// 案发后的第一声警频总在通缉星级涨上来之前就播完了，那一句正是用户要的
+    /// 「第一条」；闸门把它挡掉就永远补不回来，所以先记着，等追捕开始时补上。
+    fn remember_ambient_police(
+        &mut self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+        time: f64,
+    ) {
+        let mut best: Option<(i64, f64)> = None;
+        for speech in &snapshot.speeches {
+            if !speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+                continue;
+            }
+            let Some(track) = self.library.police_speech_track(
+                speech.container,
+                speech.wave,
+                speech.voices,
+                speech.context,
+                speech.take,
+                speech.duration_ms,
+            ) else {
+                continue;
+            };
+            if best.is_none_or(|(_, elapsed)| speech.elapsed > elapsed) {
+                best = Some((track, speech.elapsed));
+            }
+        }
+        if let Some((track, elapsed)) = best {
+            self.pending_ambient = Some((track, elapsed, time));
+        }
+    }
+
+    /// 追捕刚开始时取回刚被挡下的那句警频。超过时限就不补：那时候补出来的是
+    /// 早就说过的话，反而更糟。
+    fn take_pending_ambient(&mut self, time: f64) -> Option<Match> {
+        catch_up_match(&mut self.pending_ambient, time)
     }
 
     /// Publish the reference rows of a freshly locked media line as a hint for
@@ -8974,7 +9141,7 @@ impl Radio {
         if self.channel != Channel::Police || POLICE_LANES < 2 || self.partner.is_none() {
             return Ok(());
         }
-        if police_ambient_suppressed() {
+        if police_ambient_suppressed(self.police_trigger) {
             // 没有通缉星级：第二路也不该在屏上挂着。等不到它自己的结尾就直接放掉。
             if self.partner.is_some() {
                 self.clear_partner();
@@ -13644,6 +13811,9 @@ impl Radio {
         }
         self.lane_proposals.clear();
         self.mission_song = None;
+        // 记着的那句「被挡下的警频」也属于上一段：段落重置后不该再补出来。
+        self.pending_ambient = None;
+        self.pursuit_seen = crate::wanted::pursuit_active();
         if clear_shared_cache {
             if let Some(mission) = &mut self.mission {
                 mission.reset_capture();
@@ -13775,6 +13945,91 @@ mod tests {
         assert!(!wanted_clear_edge(&mut active, Some(9)));
         assert!(!wanted_clear_edge(&mut active, Some(1)));
         assert!(wanted_clear_edge(&mut active, Some(0)));
+    }
+
+    #[test]
+    fn police_trigger_always_lets_ambient_chatter_through() {
+        use crate::settings::PoliceTrigger;
+        crate::wanted::set_pursuit_active(false);
+        crate::wanted::set_player_stars(Some(0));
+        // 默认：没星、没在追捕时环境警情被拦下。
+        assert!(police_ambient_suppressed(PoliceTrigger::WantedOnly));
+        // 用户选了「总是显示」：闸门整个放开。
+        assert!(!police_ambient_suppressed(PoliceTrigger::Always));
+        // 追捕期间两种设置都放行。
+        crate::wanted::set_pursuit_active(true);
+        assert!(!police_ambient_suppressed(PoliceTrigger::WantedOnly));
+        crate::wanted::set_pursuit_active(false);
+        // 读不到星级时不拦（保持原来的行为）。
+        crate::wanted::set_player_stars(None);
+        assert!(!police_ambient_suppressed(PoliceTrigger::WantedOnly));
+    }
+
+    #[test]
+    fn officer_track_covers_nearby_ped_lines_missing_from_the_npc_library() {
+        let cue = |start, end, text: &str| Cue {
+            start,
+            end,
+            source: text.into(),
+            translation: String::new(),
+            speaker: String::new(),
+        };
+        let cues: Arc<[Cue]> = vec![
+            cue(0.0, 1.0, "Freeze!"),
+            cue(1.0, 2.5, "Hands where I can see them."),
+        ]
+        .into();
+        officer_lines().lock().unwrap().insert(
+            (0x13D0, 0x55AA),
+            OfficerLine {
+                audio_id: "audio_officer_1".into(),
+                cues,
+            },
+        );
+        let speech = |elapsed: f64| crate::game_identity::GameSpeech {
+            container: 0x13D0,
+            wave: 0x55AA,
+            voices: [0; 2],
+            context: 0,
+            take: 0,
+            duration_ms: 2500,
+            elapsed,
+            police: false,
+            distance: 3.0,
+            speaker: 7,
+        };
+        // 按语音进度取正在说的那一句。
+        let caption = officer_caption(&speech(1.4)).expect("officer line");
+        assert_eq!(caption.audio_id, "audio_officer_1");
+        assert_eq!(caption.cue.source, "Hands where I can see them.");
+        assert!(!caption.podcast && !caption.predicted);
+        let first = officer_caption(&speech(0.2)).expect("first officer line");
+        assert_eq!(first.cue.source, "Freeze!");
+        // 最后一句说完超过宽限时间就不再配字。
+        assert!(officer_caption(&speech(3.6)).is_none());
+        // 没记过的语音返回 None，交给别的路径。
+        let mut unknown = speech(0.5);
+        unknown.wave = 0x9999;
+        assert!(officer_caption(&unknown).is_none());
+        officer_lines().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn ambient_police_line_is_caught_up_only_within_the_grace_window() {
+        // 追捕刚开始：3 秒内记下的那句能补出来，进度和音频时刻都对。
+        let mut pending = Some((7, 1.25, 100.0));
+        let matched = catch_up_match(&mut pending, 101.5).expect("caught up");
+        assert_eq!(matched.track, 7);
+        assert_eq!(matched.position, 1.25);
+        assert_eq!(matched.observed_at, 101.5);
+        assert!(pending.is_none(), "取走之后不再重复补");
+        // 超过时限：丢掉，不补旧话。
+        let mut stale = Some((7, 1.25, 100.0));
+        assert!(catch_up_match(&mut stale, 100.0 + AMBIENT_CATCHUP_SECONDS + 0.5).is_none());
+        assert!(stale.is_none());
+        // 没有记下的句子时什么都不发生。
+        let mut empty: Option<(i64, f64, f64)> = None;
+        assert!(catch_up_match(&mut empty, 100.0).is_none());
     }
 
     fn lyric(start: f64, end: f64, text: &str) -> Cue {
@@ -16273,6 +16528,17 @@ impl Stream {
                 self.unmatched_radio = Some((state.entry_hash, state.stream_hash, state.duration));
             }
         }
+        let mut main = main;
+        if self.radio.channel == Channel::Police {
+            // 追捕刚开始（星级或警情分数刚涨起来）：把刚才被「环境警情」闸门挡下的
+            // 那一句补上——案发后的第一声警频总在星级涨上来之前就播完了。
+            let pursuit = crate::wanted::pursuit_active();
+            let rising = pursuit && !self.radio.pursuit_seen;
+            self.radio.pursuit_seen = pursuit;
+            if main.is_none() && rising {
+                main = self.radio.take_pending_ambient(time);
+            }
+        }
         self.radio.identity = main;
         if self.radio.channel == Channel::Police {
             self.radio.apply_identity_partner(snapshot, partner, time);
@@ -16935,6 +17201,12 @@ impl Stream {
         if let Some(police) = &mut self.radio.police {
             police.status.set_idle_seconds(seconds);
         }
+    }
+
+    /// 警频什么时候显示（只在追捕期间，还是连环境警情一起）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set_police_trigger(&mut self, trigger: crate::settings::PoliceTrigger) {
+        self.radio.police_trigger = trigger;
     }
 
     pub fn take_notices(&mut self) -> Vec<String> {

@@ -327,6 +327,16 @@ export const tabs: TabDef[] = [
         title: '警频对话',
         fields: [
           {
+            path: 'subtitle_styles.police_trigger',
+            label: '警频显示范围',
+            desc: '只在追捕期间＝平时城里与玩家无关的环境警情不显示（默认）；总是显示＝环境警情也显示字幕',
+            control: 'segmented',
+            options: [
+              { value: 'wanted-only', label: '只在追捕期间' },
+              { value: 'always', label: '总是显示' },
+            ],
+          },
+          {
             path: 'subtitle_styles.police_feed',
             label: '警频显示条数',
             desc: '单条＝只显示最新一条通报；多条＝多条从底部滑入并保留最近几条（见下方「多条时最多保留」）',

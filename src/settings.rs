@@ -198,6 +198,21 @@ pub enum PoliceFeedMode {
     #[default]
     Recent,
 }
+
+/// 警频什么时候显示。
+///
+/// 参考实现的闸门是「没有通缉星级就当作环境警情不显示」；但案发后的第一声警频
+/// 往往在星级涨上来之前就播了。默认仍然只在追捕期间显示，另外给一个「总是」
+/// 让用户自己决定要不要连环境警情一起看。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PoliceTrigger {
+    /// 只在追捕期间显示（默认）；与玩家无关的环境警情不显示。
+    #[default]
+    WantedOnly,
+    /// 一直显示警频，包括城里各处与玩家无关的环境警情。
+    Always,
+}
 /// 字号下限与上限。按 1080p 的像素算：8 px 是还能认出笔画的极限（再小就只是
 /// 一团光），80 px 已经占掉屏幕高度的十三分之一。上下限都收紧到"真能看"的范围，
 /// 免得存进一个渲染端要再改一次的数值。
@@ -500,6 +515,8 @@ pub struct SubtitleStyles {
     pub lyrics_mode: Option<LyricsMode>,
     pub blocks: BlockStyles,
     pub police_display: PoliceDisplay,
+    /// 警频什么时候显示：只在追捕期间（默认），还是连环境警情一起显示。
+    pub police_trigger: PoliceTrigger,
     /// 警情与警频外观，默认保留 HearClear 原版（常驻文字卡与警频）。
     pub police_card_style: PoliceCardStyle,
     pub police_feed: PoliceFeedMode,
@@ -547,6 +564,7 @@ impl Default for SubtitleStyles {
             lyrics_mode: None,
             blocks: BlockStyles::default(),
             police_display: PoliceDisplay::default(),
+            police_trigger: PoliceTrigger::default(),
             police_card_style: PoliceCardStyle::default(),
             police_feed: PoliceFeedMode::default(),
             police_recent_lines: None,
@@ -567,6 +585,7 @@ pub struct PoliceStyleKey {
     pub feed: PoliceFeedMode,
     pub recent_lines: u8,
     pub display: PoliceDisplay,
+    pub trigger: PoliceTrigger,
     pub idle_seconds: u8,
 }
 
@@ -613,6 +632,7 @@ impl Settings {
                 feed: self.subtitle_styles.police_feed,
                 recent_lines: self.subtitle_styles.recent_police_lines(),
                 display: self.subtitle_styles.police_display,
+                trigger: self.subtitle_styles.police_trigger,
                 idle_seconds: self.subtitle_styles.police_idle_seconds(),
             },
         }
