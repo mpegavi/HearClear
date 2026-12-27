@@ -1193,10 +1193,20 @@ impl Library {
             if !duration.is_finite() || !(1.0..10800.0).contains(&duration) {
                 return None;
             }
-            self.duration_buckets
-                .get(&((duration * 100.0).round() as u32))
-                .copied()
+            let bucket = (duration * 100.0).round() as u32;
+            let track = self.duration_buckets.get(&bucket).copied().flatten()?;
+            // 相邻桶里有另一条唯一曲目、或相邻桶本身就是撞号桶：说明这个时长
+            // 附近有多条不同的录音，槽位读数的舍入误差就可能指到另一条上，不猜。
+            // （参考实现在 50ms 桶上同样做了邻桶检查。）
+            let neighbor_conflict = [bucket.checked_sub(1), bucket.checked_add(1)]
+                .into_iter()
                 .flatten()
+                .any(|adjacent| match self.duration_buckets.get(&adjacent) {
+                    Some(Some(other)) => *other != track,
+                    Some(None) => true,
+                    None => false,
+                });
+            (!neighbor_conflict).then_some(track)
         })
     }
 

@@ -333,25 +333,42 @@ pub fn read_recordings_json(
     for (&row, track) in tracks {
         by_id.insert(track.id.as_str(), row);
     }
+    // 单条不合规只跳过那一条（库里没有这个 audio_id、时长对不上、重复的曲目），
+    // 不再整张表作废：上游同样改成逐条跳过 + 撞号的 entry hash 谁都不给。
     let mut map = HashMap::with_capacity(rows.len());
     let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut collided = std::collections::HashSet::new();
     for entry in rows {
-        let entry_hash = entry["entry_hash"].as_u64().and_then(|v| u32::try_from(v).ok())?;
-        let duration_ms = entry["duration_ms"].as_u64()?;
-        let audio_id = entry["audio_id"].as_str()?;
-        let &track_row = by_id.get(audio_id)?;
+        let Some(entry_hash) = entry["entry_hash"].as_u64().and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(duration_ms) = entry["duration_ms"].as_u64() else {
+            continue;
+        };
+        let Some(audio_id) = entry["audio_id"].as_str() else {
+            continue;
+        };
+        let Some(&track_row) = by_id.get(audio_id) else {
+            continue;
+        };
         let track = &tracks[&track_row];
         if matches!(entry_hash, 0 | u32::MAX)
             || !(1_001..10_800_000).contains(&duration_ms)
             || !track.duration.is_finite()
             || (track.duration * 1000.0 - duration_ms as f64).abs() > 100.0
             || !seen.insert(track_row)
-            || map.insert(entry_hash, track_row).is_some()
+            || collided.contains(&entry_hash)
         {
-            return None;
+            continue;
+        }
+        if map.insert(entry_hash, track_row).is_some() {
+            // 同一个 entry hash 被两条曲目认领：这条哈希谁都不给。
+            map.remove(&entry_hash);
+            collided.insert(entry_hash);
         }
     }
-    Some(map)
+    (!map.is_empty()).then_some(map)
 }
 
 fn shallow_find(dir: &Path, depth: usize) -> Option<PathBuf> {
@@ -568,6 +585,7 @@ mod tests {
         let mut tracks = HashMap::new();
         tracks.insert(5, Track { id: "audio_a".into(), duration: 12.04 });
         tracks.insert(6, Track { id: "audio_b".into(), duration: 30.04 });
+        tracks.insert(7, Track { id: "audio_c".into(), duration: 20.04 });
         let valid = json!({
             "audio_revision": "rev",
             "recordings": [
@@ -580,18 +598,31 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(&111), Some(&5));
         assert_eq!(map.get(&222), Some(&6));
-        // Revision mismatch, unknown audio id, duplicate hash and bad duration reject the map.
+        // Revision mismatch rejects the whole map; single bad rows are skipped instead
+        // (an unknown audio id, a bad duration, a repeated track), and an entry hash
+        // claimed by two tracks is dropped for both.
         assert!(read_recordings_json(&path, Some("other"), &tracks).is_none());
         assert!(read_recordings_json(&path, None, &tracks).is_none());
         let unknown = json!({"audio_revision": "rev", "recordings": [
             {"entry_hash": 1, "duration_ms": 12000, "audio_id": "missing"}]});
         std::fs::write(&path, unknown.to_string()).unwrap();
         assert!(read_recordings_json(&path, Some("rev"), &tracks).is_none());
+        let mixed = json!({"audio_revision": "rev", "recordings": [
+            {"entry_hash": 111, "duration_ms": 12000, "audio_id": "audio_a"},
+            {"entry_hash": 1, "duration_ms": 12000, "audio_id": "missing"},
+            {"entry_hash": 2, "duration_ms": 13000, "audio_id": "audio_b"}]});
+        std::fs::write(&path, mixed.to_string()).unwrap();
+        let map = read_recordings_json(&path, Some("rev"), &tracks).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&111), Some(&5));
         let duplicate = json!({"audio_revision": "rev", "recordings": [
             {"entry_hash": 1, "duration_ms": 12000, "audio_id": "audio_a"},
-            {"entry_hash": 1, "duration_ms": 30000, "audio_id": "audio_b"}]});
+            {"entry_hash": 1, "duration_ms": 30000, "audio_id": "audio_b"},
+            {"entry_hash": 222, "duration_ms": 20000, "audio_id": "audio_c"}]});
         std::fs::write(&path, duplicate.to_string()).unwrap();
-        assert!(read_recordings_json(&path, Some("rev"), &tracks).is_none());
+        let map = read_recordings_json(&path, Some("rev"), &tracks).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&222), Some(&7));
         let bad_duration = json!({"audio_revision": "rev", "recordings": [
             {"entry_hash": 1, "duration_ms": 13000, "audio_id": "audio_a"}]});
         std::fs::write(&path, bad_duration.to_string()).unwrap();

@@ -20,6 +20,9 @@ use super::game_data::MemoryApi;
 const GAME_FLOOR: usize = 0x1_0000_0000;
 const MAX_RADIO_SECONDS: f64 = 3.0 * 60.0 * 60.0;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// 电台槽位的位置连续这么多拍（250 ms 一拍，约 1.5 秒）没变，就当作时钟卡住、
+/// 不在播（参考实现同样的常数）。
+const RADIO_CLOCK_STALL_POLLS: u32 = 6;
 
 const PAT_IS_RADIO_RETUNING_INNER: &str =
     "48 83 EC 28 48 8B 0D ? ? ? ? E8 ? ? ? ? 48 85 C0 74 0C 83 B8 ? ? ? ? 03";
@@ -669,6 +672,8 @@ struct DispatchClip {
     handle: u64,
     speech: GameSpeech,
     elapsed_ms: u32,
+    /// 进度连续没变的拍数。
+    stalls: u32,
     stopped: bool,
 }
 
@@ -679,7 +684,8 @@ const DISPATCH_LANES: usize = 2;
 #[derive(Default)]
 struct PoliceSelection {
     selected: [Option<(usize, u32)>; DISPATCH_LANES],
-    elapsed: Vec<(usize, u32, u32)>,
+    /// 每个片段上一拍看到的进度 `(active, stream, elapsed_ms, 连续没变的拍数)`。
+    elapsed: Vec<(usize, u32, u32, u32)>,
 }
 
 struct DispatchSpeech {
@@ -859,6 +865,7 @@ fn add_dispatch_clip(
         handle: dispatch.handle,
         elapsed_ms: dispatch.elapsed_ms,
         speech: dispatch.speech,
+        stalls: 0,
         stopped: false,
     });
 }
@@ -958,16 +965,28 @@ fn choose_police_clips(
 ) -> Vec<usize> {
     for clip in clips.iter_mut() {
         let (active, stream) = (clip.active, dispatch_stream(&clip.speech));
-        clip.stopped = selection
+        let previous = selection
             .elapsed
             .iter()
-            .any(|&(known_active, known_stream, elapsed)| {
+            .find(|&&(known_active, known_stream, elapsed, _)| {
                 known_active == active && known_stream == stream && elapsed == clip.elapsed_ms
-            });
+            })
+            .map(|&(_, _, _, stalls)| stalls);
+        // 进度没变才累计；上一拍没见到就从 0 数起。连续两拍没动才算停（参考实现
+        // `stalled_ticks >= 2`）：游戏偶尔一拍读得晚，一拍就把片段判停会让警频字幕闪断。
+        clip.stalls = previous.map_or(0, |stalls| stalls.saturating_add(1));
+        clip.stopped = clip.stalls >= 2;
     }
     selection.elapsed = clips
         .iter()
-        .map(|clip| (clip.active, dispatch_stream(&clip.speech), clip.elapsed_ms))
+        .map(|clip| {
+            (
+                clip.active,
+                dispatch_stream(&clip.speech),
+                clip.elapsed_ms,
+                clip.stalls,
+            )
+        })
         .collect();
     let mut chosen: Vec<usize> = Vec::with_capacity(DISPATCH_LANES);
     for lane in 0..DISPATCH_LANES {
@@ -1556,6 +1575,9 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut last_radio_log = Instant::now() - Duration::from_secs(10);
     let mut last_speech_log = Instant::now() - Duration::from_secs(10);
     let mut radio_off_logged = false;
+    // 电台槽位时钟卡住检测：上一次读到的位置 + 连续没变的拍数。
+    let mut radio_clock_last_pos: Option<f64> = None;
+    let mut radio_clock_stalled: u32 = 0;
     // 声音池里「超过 1 秒」的声音（音乐、语音这类）的哈希集合：变了才记一行。
     let mut last_sounds: Vec<(u32, u32, u32)> = Vec::new();
     let mut last_sound_scan = SoundScan::default();
@@ -1650,14 +1672,33 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         if anchors.has_radio {
             match read_radio(&mem, &anchors) {
                 RadioProbe::Playing(state) => {
-                    snapshot.radio = Some(state);
-                    snapshot.radio_off = false;
+                    // 槽位时钟卡住（游戏暂停、音频淡出）：连续 6 拍（约 1.5 秒）位置
+                    // 没动就当作没在读，不让字幕停在卡住的那一句上（参考实现
+                    // RADIO_CLOCK_STALL_POLLS = 6）。
+                    if radio_clock_last_pos.is_some_and(|last| (state.position - last).abs() < 1e-3)
+                    {
+                        radio_clock_stalled = radio_clock_stalled.saturating_add(1);
+                    } else {
+                        radio_clock_last_pos = Some(state.position);
+                        radio_clock_stalled = 0;
+                    }
+                    if radio_clock_stalled >= RADIO_CLOCK_STALL_POLLS {
+                        snapshot.radio = None;
+                        snapshot.radio_off = false;
+                    } else {
+                        snapshot.radio = Some(state);
+                        snapshot.radio_off = false;
+                    }
                 }
                 RadioProbe::Off => {
+                    radio_clock_last_pos = None;
+                    radio_clock_stalled = 0;
                     snapshot.radio = None;
                     snapshot.radio_off = true;
                 }
                 RadioProbe::Unknown => {
+                    radio_clock_last_pos = None;
+                    radio_clock_stalled = 0;
                     snapshot.radio = None;
                     snapshot.radio_off = false;
                 }
@@ -1764,6 +1805,7 @@ mod tests {
             handle: active as u64,
             speech: found,
             elapsed_ms,
+            stalls: 0,
             stopped: false,
         }
     }
@@ -1863,7 +1905,8 @@ mod tests {
     fn dispatch_selection_ignores_a_stalled_non_selected_clip() {
         let mut selection = PoliceSelection {
             selected: [None, None],
-            elapsed: vec![(10, 0x10, 100)],
+            // 上一拍已经卡了一拍（进度没变），这一拍还没动就是连续两拍 → 判停。
+            elapsed: vec![(10, 0x10, 100, 1)],
         };
         let mut clips = vec![
             clip(10, DispatchSource::Phrase, 0x10, 100), // 已播时间没前进，已卡住
@@ -1871,5 +1914,20 @@ mod tests {
         ];
         assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![1]);
         assert_eq!(selection.selected, [Some((20, 0x20)), None]);
+    }
+
+    #[test]
+    fn dispatch_selection_tolerates_one_stalled_tick() {
+        // 只有一拍没变不算停（参考实现 stalled_ticks >= 2）：读得晚一拍不该把
+        // 正在播的报告句判死、让字幕闪断。
+        let mut selection = PoliceSelection::default();
+        let mut clips = vec![clip(10, DispatchSource::Phrase, 0x10, 100)];
+        assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![0]);
+        // 第二拍进度没变：卡了一拍，仍算在播。
+        assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![0]);
+        assert!(!clips[0].stopped);
+        // 第三拍还是没变：连续两拍卡住 → 判停。
+        assert_eq!(choose_police_clips(&mut clips, &mut selection), vec![0]);
+        assert!(clips[0].stopped);
     }
 }
