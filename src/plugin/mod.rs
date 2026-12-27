@@ -1725,12 +1725,22 @@ fn match_audio(
             if channel == Channel::Music {
                 hud.lyrics = lyrics;
             }
-            if channel == Channel::Police && upstream_sampled {
-                // 事实全部过期时快照为 None，必须同步清掉，否则旧状态卡会一直残留。
-                hud.police_upstream = upstream;
-            }
-            if let Some(card) = card {
-                hud.police = card;
+            // 消星之后（追捕已经结束，只剩宽限窗口在放宽频字幕）：不让新的播报
+            // 再撑起警情卡——那时候听到的常常是别的警情或与玩家无关的环境警情，
+            // 卡片会把这些不相关的信息摆到屏幕上，而且追捕结束后还要挂到静默超时。
+            let pursuit_over =
+                channel == Channel::Police && crate::wanted::player_stars() == Some(0);
+            if pursuit_over {
+                hud.police = None;
+                hud.police_upstream = None;
+            } else {
+                if channel == Channel::Police && upstream_sampled {
+                    // 事实全部过期时快照为 None，必须同步清掉，否则旧状态卡会一直残留。
+                    hud.police_upstream = upstream;
+                }
+                if let Some(card) = card {
+                    hud.police = card;
+                }
             }
             if channel == Channel::Police && wanted_cleared {
                 // 消星（ViceHook 读到通缉等级归零）：警情卡立刻退场，不让上一轮
@@ -1743,12 +1753,14 @@ fn match_audio(
                 hud.police = None;
             }
             if channel == Channel::Police && pursuit_ended {
-                // 追捕彻底结束（星级和警情分数都归零）：上一轮的播报列表和残留
-                // 字幕这时才真正退场。
+                // 追捕彻底结束（星级和警情分数都归零）：上一轮的播报列表、残留
+                // 字幕和警情卡这时才真正退场。
                 stable = StableCaption::default();
                 hud.captions[slot] = None;
                 hud.companions[slot].clear();
                 hud.police_broadcasts.reset();
+                hud.police = None;
+                hud.police_upstream = None;
             }
         }
         if channel == Channel::Police && wanted_cleared {

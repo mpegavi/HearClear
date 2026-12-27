@@ -431,6 +431,8 @@ struct SpeechSound {
 const MAX_ACTIVE_SOUNDS: usize = 48;
 /// 声音时长上限（4 小时）：超过就是读错了字段，不是真的在放这么长的声音。
 const MAX_SOUND_DURATION_MS: u32 = 4 * 60 * 60 * 1000;
+/// 一次轮询最多检查多少个槽位（防止某些构建的容量异常时把探针拖慢）。
+const MAX_SCANNED_SLOTS: usize = 2048;
 
 /// 枚举音频引擎里正在播的声音（声音池的槽位）。
 ///
@@ -456,13 +458,13 @@ fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::Acti
     if buckets < GAME_FLOOR {
         return out;
     }
+    // 每 250 ms 扫一次，这里不能做「整块 readable」那种分配（一个 bucket 35 KB、
+    // 一个槽位两百多字节）：直接读字段，读不到自然返回 None。
+    let mut budget = MAX_SCANNED_SLOTS;
     for bucket_id in 0..count.min(0x10) as usize {
         let Some(bucket) = buckets.checked_add(bucket_id * BUCKET_BYTES) else {
             continue;
         };
-        if !mem.readable(bucket, BUCKET_BYTES) {
-            continue;
-        }
         let Some(capacity) = mem.u16(bucket + 0x8AA8) else {
             continue;
         };
@@ -484,12 +486,13 @@ fn active_sounds(mem: &Mem, anchors: &Anchors) -> Vec<crate::game_identity::Acti
             continue;
         }
         for slot in 0..capacity {
+            if budget == 0 {
+                return out;
+            }
+            budget -= 1;
             let Some(address) = base.checked_add(slot * stride as usize) else {
                 continue;
             };
-            if !mem.readable(address, 0xd6) {
-                continue;
-            }
             // 槽位必须属于这个 bucket（上游同样的校验）：不校验就会把别的结构
             // 当成声音读，读出来的时长是几十天那种 nonsense。
             if mem.u8(address + 0x7E) != Some(bucket_id as u8) {
@@ -556,9 +559,8 @@ fn resolve_speech_handle(mem: &Mem, anchors: &Anchors, handle: u64) -> Option<Sp
         return None;
     }
     let bucket = buckets.checked_add(bucket_id.checked_mul(BUCKET_BYTES)?)?;
-    if !mem.readable(bucket, BUCKET_BYTES) {
-        return None;
-    }
+    // 不整块 readable（35 KB 的临时缓冲，每条语音每一拍都要）：直接读字段，
+    // 读不到就是 None。
     let capacity = mem.u16(bucket + 0x8AA8)? as usize;
     if slot >= capacity || capacity > SOUND_SLOTS {
         return None;
@@ -571,7 +573,6 @@ fn resolve_speech_handle(mem: &Mem, anchors: &Anchors, handle: u64) -> Option<Sp
     let base = mem.ptr(bucket + 0x8AB8)?;
     let address = base.checked_add(slot.checked_mul(stride as usize)?)?;
     if base < GAME_FLOOR
-        || !mem.readable(address, 0x130)
         || mem.ptr(address) != anchors.vt_speech_sound
         || mem.u8(address + 0xFE)? & 3 != 2
     {
@@ -743,6 +744,7 @@ fn read_dispatch_speech(
             police: true,
             distance: 0.0,
             speaker: 0,
+            police_source: 0,
         },
     })
 }
@@ -1030,7 +1032,16 @@ fn read_police_dispatch(
     }
     choose_police_clips(&mut clips, selection)
         .into_iter()
-        .map(|index| clips[index].speech.clone())
+        .map(|index| {
+            let mut speech = clips[index].speech.clone();
+            speech.police_source = match clips[index].source {
+                DispatchSource::Phrase => 1,
+                DispatchSource::Scanner => 2,
+                DispatchSource::OneShot => 3,
+                DispatchSource::SpeechPool => 4,
+            };
+            speech
+        })
         .collect()
 }
 
@@ -1086,6 +1097,7 @@ fn read_speech(mem: &Mem, anchors: &Anchors, active: usize) -> Option<GameSpeech
         police: false,
         distance: 0.0,
         speaker: 0,
+        police_source: 0,
     })
 }
 
@@ -1661,10 +1673,19 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                 if key != last_speech {
                     last_speech = key;
                     last_speech_log = Instant::now();
+                    // 警频的播报来源（调度报告句 / 扫描器列表 / 单发登记 / 语音池）：
+                    // 排查「不是自己的警频」时先看它走的是哪一路。
+                    let source = match speech.police_source {
+                        1 => " via=phrase",
+                        2 => " via=scanner",
+                        3 => " via=oneshot",
+                        4 => " via=pool",
+                        _ => "",
+                    };
                     super::record(
                         &log,
                         &format!(
-                            "game probe: speech container=0x{:08X} wave=0x{:08X} elapsed={:.2}s ({} active)",
+                            "game probe: speech container=0x{:08X} wave=0x{:08X} elapsed={:.2}s ({} active){source}",
                             speech.container,
                             speech.wave,
                             speech.elapsed,
@@ -1697,6 +1718,7 @@ mod tests {
             police,
             distance: 0.0,
             speaker: 0,
+            police_source: 0,
         }
     }
 

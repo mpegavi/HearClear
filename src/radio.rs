@@ -14089,6 +14089,7 @@ mod tests {
             police: false,
             distance: 3.0,
             speaker: 7,
+            police_source: 0,
         };
         // 按语音进度取正在说的那一句。
         let caption = officer_caption(&speech(1.4)).expect("officer line");
@@ -14119,6 +14120,7 @@ mod tests {
             police: false,
             distance: 3.0,
             speaker: 7,
+            police_source: 0,
         };
         // 还在播：已播时间在总时长以内，或者刚好收尾（留一点容差）。
         assert!(speech_still_playing(&speech(0.5, 3000)));
