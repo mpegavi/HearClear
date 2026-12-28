@@ -759,6 +759,28 @@ struct SoundScan {
     sample_duration_ms: u32,
 }
 
+impl SoundScan {
+    /// 日志节流键：只看结论性的计数（扫描量、接受数、有没有通过 vtable / 起停
+    /// 这一关、被拒计数与首个样本）。`bucket_ok` / `vt_ok` / `flags_ok` 这类
+    /// 随场景里正在播的声音数浮动的统计不算在内——把它们算进 key 等于每 10 秒
+    /// 固定刷一行。
+    fn log_key(&self) -> (u32, u32, u32, bool, bool, u32, u32, u32, u32, u32, u32) {
+        (
+            self.buckets,
+            self.slots,
+            self.accepted,
+            self.vt_ok > 0,
+            self.flags_ok > 0,
+            self.bad_payload,
+            self.bad_wave,
+            self.bad_time,
+            self.sample_wave,
+            self.sample_elapsed_ms,
+            self.sample_duration_ms,
+        )
+    }
+}
+
 fn active_sounds(
     mem: &Mem,
     anchors: &Anchors,
@@ -2145,6 +2167,14 @@ impl Reception {
         text
     }
 
+    /// 日志节流用的稳定状态键：接收器判定与各路计数，不含每拍随玩家移动/场景
+    /// 变化的样本部分（`db` / `listener_m` / `max_m` / `request`）。追捕时
+    /// `listener_m` 每秒都在变，拿整行做 key 等于每 2 秒固定刷一行。
+    fn log_key(&self) -> String {
+        let text = self.diagnostics();
+        text.split(" db=").next().unwrap_or(&text).to_owned()
+    }
+
     fn member(
         &mut self,
         mem: &Mem,
@@ -2717,7 +2747,9 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     // 声音池里「超过 1 秒」的声音（音乐、语音这类）的哈希集合：变了才记一行。
     let mut last_sounds: Vec<(u32, u32, u32)> = Vec::new();
     // 第一次扫描总是记一行（见下面），所以用 Option 和「还没记过」区分开。
-    let mut last_sound_scan: Option<SoundScan> = None;
+    // 只存 `SoundScan::log_key()`（结论性的计数），不存整份扫描统计。
+    let mut last_sound_scan: Option<(u32, u32, u32, bool, bool, u32, u32, u32, u32, u32, u32)> =
+        None;
     let mut last_sound_scan_log = Instant::now() - Duration::from_secs(10);
     let mut last_sounds_log = Instant::now() - Duration::from_secs(10);
     let mut last_wanted_log: Option<(Option<u8>, bool, Option<i32>)> = None;
@@ -2829,7 +2861,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         snapshot.live_sources = active_live_sources(&mem);
         let live_key: Vec<u32> = snapshot.live_sources.iter().map(|s| s.stream).collect();
         if last_live_key.as_ref() != Some(&live_key)
-            && last_live_log.elapsed() >= Duration::from_secs(5)
+            && last_live_log.elapsed() >= Duration::from_secs(15)
         {
             last_live_key = Some(live_key);
             last_live_log = Instant::now();
@@ -2853,11 +2885,13 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             let mut scan = SoundScan::default();
             last_sounds_scan = active_sounds(&mem, &anchors, &mut scan);
             // 第一次扫描总是记一行，哪怕全 0（全 0 说明桶/步长锚点或容量检查
-            // 一开始就没过）；之后变化才记，最短隔 10 秒。
-            if last_sound_scan != Some(scan)
+            // 一开始就没过）；结论性的计数（见 `SoundScan::log_key`）变了才记，
+            // 最短隔 10 秒。
+            let scan_key = scan.log_key();
+            if last_sound_scan.as_ref() != Some(&scan_key)
                 && last_sound_scan_log.elapsed() >= Duration::from_secs(10)
             {
-                last_sound_scan = Some(scan);
+                last_sound_scan = Some(scan_key);
                 last_sound_scan_log = Instant::now();
                 super::record(
                     &log,
@@ -2987,7 +3021,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                 }
             }
         }
-        if last_speech_log.elapsed() >= Duration::from_secs(5) {
+        if last_speech_log.elapsed() >= Duration::from_secs(10) {
             if snapshot.speeches.is_empty() {
                 last_speech.clear();
             } else {
@@ -3051,10 +3085,17 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         };
         snapshot.police_receiver = reception.receiver;
         let rx_line = reception.diagnostics();
-        if last_police_rx.as_deref() != Some(rx_line.as_str())
-            && last_police_rx_log.elapsed() >= Duration::from_secs(2)
-        {
-            last_police_rx = Some(rx_line.clone());
+        // 稳定状态（接收器判定与计数）变了才写（最短隔 2 秒）；状态没变时每
+        // 30 秒带一次完整样本（含距离/信号），追捕时不再每 2 秒刷一行。
+        let rx_key = reception.log_key();
+        let rx_changed = last_police_rx.as_deref() != Some(rx_key.as_str());
+        let rx_due = if rx_changed {
+            last_police_rx_log.elapsed() >= Duration::from_secs(2)
+        } else {
+            last_police_rx_log.elapsed() >= Duration::from_secs(30)
+        };
+        if rx_due {
+            last_police_rx = Some(rx_key);
             last_police_rx_log = Instant::now();
             super::record(&log, &format!("game probe: police rx {rx_line}"));
         }

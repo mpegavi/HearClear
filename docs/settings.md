@@ -326,7 +326,7 @@ JSON 键 → 范围 → 作用」排列，方便查一处设置到底存在哪�
 | 静音门 | −65 dBFS | `src/radio.rs`（`EngineConfig::silence_db` 默认值） |
 | 对话句停留时长 / 换句最小间隔 | 朗读估计 2.4–7.0 秒；换句最小 0.85–1.45 秒，警频 0.8–1.2 秒 | `src/caption_timing.rs`（`reading_time`、`StableCaption::hold`、`minimum`） |
 
-`hearclear.log` 每 12 秒给每个频道写一行 `diagnostics:` 记录电平，可用来对照上面的阈值：`peak=xx.x dBFS` 是该时段单包峰值，`level=平均/最低/最高 dBFS` 是该时段高于静音门（−65 dBFS）的音频包 RMS 电平（全时段都在静音门以下时写 `level=none`）；`hearclear-status.json` 里的 `telemetry.level_db` 是最近一个音频包的 RMS 实时值。
+`hearclear.log` 每 30 秒给每个频道写一行 `diagnostics:` 记录电平，可用来对照上面的阈值：`peak=xx.x dBFS` 是该时段单包峰值，`level=平均/最低/最高 dBFS` 是该时段高于静音门（−65 dBFS）的音频包 RMS 电平（全时段都在静音门以下时写 `level=none`）；`hearclear-status.json` 里的 `telemetry.level_db` 是最近一个音频包的 RMS 实时值。这行里值为 0 的计数不再打印（只列非零项，完整字段按同一格式见 `benchmark::diagnostics` 解析器）。
 
 ## 十三、游戏内获取（ViceHook 组件，可选）
 

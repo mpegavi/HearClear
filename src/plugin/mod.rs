@@ -1049,6 +1049,41 @@ impl NpcTopicMemory {
     }
 }
 
+/// 记下这句 NPC 字幕最后一次「正在说」的时刻（按 audio_id + cue.start 定位）。
+/// 停止刷新后仍按朗读停留时间保持点亮（见 `npc_line_lit`）。
+fn remember_npc_lit(
+    lit: &mut Vec<((String, f64), Instant)>,
+    audio_id: &str,
+    start: f64,
+    now: Instant,
+) {
+    // 朗读停留最长 7 秒：超过 30 秒的旧记录顺手清掉，列表不会一直涨。
+    lit.retain(|(_, at)| now.saturating_duration_since(*at) <= Duration::from_secs(30));
+    if let Some(entry) = lit
+        .iter_mut()
+        .find(|((id, known), _)| id == audio_id && (*known - start).abs() <= 0.05)
+    {
+        entry.1 = now;
+    } else {
+        lit.push(((audio_id.to_owned(), start), now));
+    }
+}
+
+/// 这句刚说完的 NPC 字幕是否还在朗读停留时间内（保持点亮，看得清再压暗）。
+fn npc_line_lit(
+    lit: &[((String, f64), Instant)],
+    audio_id: &str,
+    start: f64,
+    cue: &crate::radio::Cue,
+    now: Instant,
+) -> bool {
+    lit.iter()
+        .find(|((id, known), _)| id == audio_id && (*known - start).abs() <= 0.05)
+        .is_some_and(|(_, at)| {
+            now.saturating_duration_since(*at) <= crate::caption_timing::reading_time(cue)
+        })
+}
+
 /// 挂起 / 事件重置时立刻清掉这个频道在 HUD 上的字幕与派生状态。
 fn clear_channel_hud(shared: &Mutex<Hud>, channel: Channel) {
     let Ok(mut hud) = shared.lock() else {
@@ -1120,6 +1155,9 @@ fn match_audio(
     // 主对话最近一次的话题与时刻：当前句暂时不在屏上（句间停顿）时沿用，
     // 让同一场对话的上下文照常留着。
     let mut last_main_topic: Option<(u32, Instant)> = None;
+    // 主对话组里正在说 / 刚说完的句子最后一次还在说的时刻（按 audio_id +
+    // cue.start 定位）：停下后按朗读停留时间保持点亮，再压暗。
+    let mut npc_lit: Vec<((String, f64), Instant)> = Vec::new();
     // 最近几拍探针的（是否新鲜, 语音条数, 带身份条数, 能对上字幕库的条数, 当前话题），
     // 写进日志便于排查编号缺失与漏字幕。
     let mut npc_probe_log: Vec<(bool, usize, usize, usize, Option<u32>)> = Vec::new();
@@ -1659,6 +1697,10 @@ fn match_audio(
                     .iter()
                     .map(|extra| (extra.caption.audio_id.clone(), extra.caption.cue.start))
                     .collect();
+                // 记下这一拍还在说的句子，停下后仍按朗读停留时间保持点亮。
+                for (audio_id, start) in &active_ids {
+                    remember_npc_lit(&mut npc_lit, audio_id, *start, now);
+                }
                 extras.retain(|extra| !companions.iter().any(|line| same(line, &extra.caption)));
                 let mut current_meta =
                     current.as_ref().and_then(|c| stream.speech_meta(&snapshot, &c.audio_id));
@@ -1744,6 +1786,7 @@ fn match_audio(
                 }
                 if gapped {
                     npc_groups.reset();
+                    npc_lit.clear();
                 } else if nearby_on {
                     npc_groups.observe(now, active_others);
                 } else {
@@ -1860,7 +1903,7 @@ fn match_audio(
                         .or_else(|| npc_speakers.line_number(&line.audio_id));
                     let active = active_ids.iter().any(|(audio_id, start)| {
                         audio_id == &line.audio_id && (start - line.cue.start).abs() <= 0.05
-                    });
+                    }) || npc_line_lit(&npc_lit, &line.audio_id, line.cue.start, &line.cue, now);
                     main_companions.push((line, number, active));
                 }
                 companions = main_companions

@@ -1885,6 +1885,54 @@ struct SchedulerSeen {
     budget: [u64; 4],
 }
 
+/// 诊断字段拼装：值为 0 的计数不写进 `describe` 的行里。
+///
+/// 周期日志里一行 `* diagnostics` 有几百个计数器、绝大部分恒为 0（4.36 日志
+/// 里平均每行 1.1 KB，四条频道合起来占半个日志文件）。只写非零项后一行通常
+/// 只剩几百字节；读日志的人关心的本来就是「哪道门拦下了」，0 是没有信息量的。
+/// 解析端 `benchmark::diagnostics` 对缺失的计数按 0 处理，所以格式不变、只是
+/// 省略零项（`police=` 后的公共段保持完整：解析器靠其中的 `view_missing`
+/// 跳过重复段）。
+#[derive(Default)]
+struct DiagFields(String);
+
+impl DiagFields {
+    /// 非零才写：` label value`。
+    fn add<V: TryInto<u64>>(&mut self, label: &str, value: V) {
+        let Ok(value) = value.try_into() else {
+            return;
+        };
+        if value != 0 {
+            self.labeled(label, &value.to_string());
+        }
+    }
+
+    /// 原样写一个 ` label value`（浮点数等不适合按整数判断的字段）。
+    fn labeled(&mut self, label: &str, value: &str) {
+        self.0.push(' ');
+        self.0.push_str(label);
+        self.0.push(' ');
+        self.0.push_str(value);
+    }
+
+    /// ` label last X max Y`：两段都为 0 时整项不写。
+    fn timing(&mut self, label: &str, last: u64, max: u64) {
+        if last != 0 || max != 0 {
+            self.0.push(' ');
+            self.0.push_str(label);
+            self.0.push_str(&format!(" last {last} max {max}"));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn finish(self) -> String {
+        self.0
+    }
+}
+
 #[derive(Clone, Default)]
 struct WindowDiagnostics {
     /// 整库查询跑过的次数。每一窗都记，跟票数无关——之前只在够票时才记，
@@ -2156,154 +2204,197 @@ impl WindowDiagnostics {
             self.view_missing
         );
         if channel == Channel::Police {
-            let police = format!(
-                " police={common} no_verify {} no_waveform {} no_spectrum {} over_budget {} confirm_failed {} seq live {} props {} confirmed {} continued {} used {} hits {} residual req {} nom {} ver {} rej {} pub {} att {} sup {} thr {} que {} exp {} ref_ms last {} max {} wave_ms last {} max {} wave {}",
-                self.below_verify,
-                self.verify_failed,
-                self.spectral_failed,
-                self.over_budget,
-                self.confirm_failed,
-                self.sequence_live,
-                self.sequence_props,
-                self.sequence_confirmed,
-                self.sequence_continued,
-                self.sequence_used,
-                self.sequence_hits,
-                self.residual_requested,
-                self.residual_nominated,
-                self.residual_verified,
-                self.residual_rejected,
-                self.residual_published,
-                self.residual_attempted,
-                self.residual_suppressed,
-                self.residual_throttled,
-                self.residual_queued,
-                self.residual_expired,
+            let mut text = format!(" police={common}");
+            let mut fields = DiagFields::default();
+            fields.add("no_verify", self.below_verify);
+            fields.add("no_waveform", self.verify_failed);
+            fields.add("no_spectrum", self.spectral_failed);
+            fields.add("over_budget", self.over_budget);
+            fields.add("confirm_failed", self.confirm_failed);
+            fields.add("seq live", self.sequence_live);
+            fields.add("props", self.sequence_props);
+            fields.add("confirmed", self.sequence_confirmed);
+            fields.add("continued", self.sequence_continued);
+            fields.add("used", self.sequence_used);
+            fields.add("hits", self.sequence_hits);
+            fields.add("residual req", self.residual_requested);
+            fields.add("nom", self.residual_nominated);
+            fields.add("ver", self.residual_verified);
+            fields.add("rej", self.residual_rejected);
+            fields.add("pub", self.residual_published);
+            fields.add("att", self.residual_attempted);
+            fields.add("sup", self.residual_suppressed);
+            fields.add("thr", self.residual_throttled);
+            fields.add("que", self.residual_queued);
+            fields.add("exp", self.residual_expired);
+            fields.timing(
+                "ref_ms",
                 self.residual_ref_micros_last / 1000,
                 self.residual_ref_micros_max / 1000,
+            );
+            fields.timing(
+                "wave_ms",
                 self.waveform_micros_last / 1000,
                 self.waveform_micros_max / 1000,
-                self.waveform_attempts
             );
-            let police = format!(
-                "{police} cands fast {} rescue {} residual {} stream {} dup {} view {} exp {} budget {} ver {} vfail {} main {} second {} second_rej {} facts {} cont {} cfail {} cmiss {} cend {}",
-                self.candidates.fast,
-                self.candidates.rescue,
-                self.candidates.residual,
-                self.candidates.stream,
-                self.candidates.duplicate,
-                self.candidates.view,
-                self.candidates.expired,
-                self.candidates.budget,
-                self.candidates.verified,
-                self.candidates.verify_failed,
-                self.candidates.main_chosen,
-                self.candidates.second_published,
-                self.candidates.second_rejected,
-                self.candidates.facts,
-                self.candidates.continuation_verified,
-                self.candidates.continuation_failed,
-                self.candidates.continuation_missing,
-                self.candidates.continuation_ended
-            );
+            fields.add("wave", self.waveform_attempts);
+            text.push_str(&fields.finish());
+            let mut cands = DiagFields::default();
+            cands.add("fast", self.candidates.fast);
+            cands.add("rescue", self.candidates.rescue);
+            cands.add("residual", self.candidates.residual);
+            cands.add("stream", self.candidates.stream);
+            cands.add("dup", self.candidates.duplicate);
+            cands.add("view", self.candidates.view);
+            cands.add("exp", self.candidates.expired);
+            cands.add("budget", self.candidates.budget);
+            cands.add("ver", self.candidates.verified);
+            cands.add("vfail", self.candidates.verify_failed);
+            cands.add("main", self.candidates.main_chosen);
+            cands.add("second", self.candidates.second_published);
+            cands.add("second_rej", self.candidates.second_rejected);
+            cands.add("facts", self.candidates.facts);
+            cands.add("cont", self.candidates.continuation_verified);
+            cands.add("cfail", self.candidates.continuation_failed);
+            cands.add("cmiss", self.candidates.continuation_missing);
+            cands.add("cend", self.candidates.continuation_ended);
+            if !cands.is_empty() {
+                text.push_str(" cands");
+                text.push_str(&cands.finish());
+            }
             // V7-01：Rescue 分阶段结局与耗时，以及触发/抑制原因。
-            let police = format!(
-                "{police} rescue_stage {} [{}] {} [{}] {} [{}] rescue_trigger voice {} second {} suppress dual {} load {} rate {} subm {}",
-                RescueStage::Bandpass.id(),
-                self.rescue_stages[RescueStage::Bandpass.index()].describe(),
-                RescueStage::ExtraPhase.id(),
-                self.rescue_stages[RescueStage::ExtraPhase.index()].describe(),
-                RescueStage::HighDensity.id(),
-                self.rescue_stages[RescueStage::HighDensity.index()].describe(),
-                self.rescue_trigger_voice,
-                self.rescue_trigger_second,
-                self.rescue_suppress_dual,
-                self.rescue_suppress_load,
-                self.rescue_suppress_rate,
-                self.rescue_submitted
-            );
-            let police = match &self.confirm_sample {
-                Some(sample) => format!("{police} last confirm {sample}"),
-                None => police,
-            };
-            let police = match &self.sequence_sample {
-                Some(sample) => format!("{police} last seq {sample}"),
-                None => police,
-            };
-            let police = match &self.residual_sample {
-                Some(sample) => format!("{police} last residual {sample}"),
-                None => police,
-            };
-            let police = format!(
-                "{police} fixes lowcorr {} cbudget {} scommit {} rmerge {} xreset {} qkeep {}",
+            let mut stages = String::new();
+            for (stage, stats) in [
+                (
+                    RescueStage::Bandpass,
+                    &self.rescue_stages[RescueStage::Bandpass.index()],
+                ),
+                (
+                    RescueStage::ExtraPhase,
+                    &self.rescue_stages[RescueStage::ExtraPhase.index()],
+                ),
+                (
+                    RescueStage::HighDensity,
+                    &self.rescue_stages[RescueStage::HighDensity.index()],
+                ),
+            ] {
+                if stats.complete + stats.partial + stats.not_run + stats.failed + stats.candidates
+                    > 0
+                    || stats.micros_total > 0
+                {
+                    stages.push_str(&format!(" {} [{}]", stage.id(), stats.describe()));
+                }
+            }
+            if !stages.is_empty() {
+                text.push_str(" rescue_stage");
+                text.push_str(&stages);
+            }
+            let mut trigger = DiagFields::default();
+            trigger.add("voice", self.rescue_trigger_voice);
+            trigger.add("second", self.rescue_trigger_second);
+            trigger.add("suppress dual", self.rescue_suppress_dual);
+            trigger.add("load", self.rescue_suppress_load);
+            trigger.add("rate", self.rescue_suppress_rate);
+            trigger.add("subm", self.rescue_submitted);
+            if !trigger.is_empty() {
+                text.push_str(" rescue_trigger");
+                text.push_str(&trigger.finish());
+            }
+            if let Some(sample) = &self.confirm_sample {
+                text.push_str(&format!(" last confirm {sample}"));
+            }
+            if let Some(sample) = &self.sequence_sample {
+                text.push_str(&format!(" last seq {sample}"));
+            }
+            if let Some(sample) = &self.residual_sample {
+                text.push_str(&format!(" last residual {sample}"));
+            }
+            let mut fixes = DiagFields::default();
+            fixes.add(
+                "lowcorr",
                 self.candidates.continuation_low_correlation,
-                self.candidates.continuation_budget_skipped,
-                self.candidates.second_spectral_commit,
-                self.candidates.rescue_stage_merged,
-                self.candidates.export_window_resets,
-                self.candidates.quiet_captions_kept
             );
-            let police = match &self.sample {
-                Some(sample) => format!("{police} last {sample}"),
-                None => police,
-            };
-            return match &self.candidates.trace {
-                Some(trace) => format!("{police} trace {trace}"),
-                None => police,
-            };
+            fixes.add(
+                "cbudget",
+                self.candidates.continuation_budget_skipped,
+            );
+            fixes.add("scommit", self.candidates.second_spectral_commit);
+            fixes.add("rmerge", self.candidates.rescue_stage_merged);
+            fixes.add("xreset", self.candidates.export_window_resets);
+            fixes.add("qkeep", self.candidates.quiet_captions_kept);
+            if !fixes.is_empty() {
+                text.push_str(" fixes");
+                text.push_str(&fixes.finish());
+            }
+            if let Some(sample) = &self.sample {
+                text.push_str(&format!(" last {sample}"));
+            }
+            if let Some(trace) = &self.candidates.trace {
+                text.push_str(&format!(" trace {trace}"));
+            }
+            return text;
         }
-        let mut text = format!(
-            " {common} weak {} consensus {} witness {} confirmed {}",
-            self.weak, self.consensus, self.witness, self.confirmed
-        );
+        let mut text = format!(" {common}");
+        let mut basics = DiagFields::default();
+        basics.add("weak", self.weak);
+        basics.add("consensus", self.consensus);
+        basics.add("witness", self.witness);
+        basics.add("confirmed", self.confirmed);
+        text.push_str(&basics.finish());
         if channel == Channel::Npc {
-            text.push_str(&format!(
-                " npc predicted gen {} shown {} corrected {} challenge {} event {} display_suppressed {}",
-                self.npc_predicted_generated,
-                self.npc_predicted_shown,
-                self.npc_predicted_corrected,
-                self.npc_challenges,
-                self.npc_challenge_events,
-                self.display_suppressed
-            ));
-            text.push_str(&format!(
-                " npc_gate nom {} rej_fresh {} rej_span {} rej_hashes {} rej_ends {} rej_cov {} rej_age {} rej_vol {} rej_vol_id {} rej_votes {} rej_text {} rescue elig {} att {} miss_ref {} decoy {} align {} age {} view {} ok {} regular {} disp {} dsup {} exp {}",
-                self.npc_nominated,
-                self.npc_reject_fresh,
-                self.npc_reject_span,
-                self.npc_reject_hashes,
-                self.npc_reject_ends,
-                self.npc_reject_coverage,
-                self.npc_reject_age,
-                self.npc_reject_volume,
-                self.npc_reject_volume_identity,
-                self.npc_reject_votes,
-                self.npc_reject_text_consensus,
-                self.npc_rescue_eligible,
-                self.npc_rescue_attempted,
-                self.npc_rescue_missing_reference,
-                self.npc_rescue_decoy,
-                self.npc_rescue_alignment,
-                self.npc_rescue_age,
-                self.npc_rescue_view_conflict,
-                self.npc_rescue_accepted,
-                self.npc_accepted_regular,
-                self.npc_displayed,
-                self.npc_display_suppressed,
-                self.npc_expired
-            ));
-            text.push_str(&format!(
-                " npc_rank top1 {} top2 {} margin {} pos {:.3} endpoints {} scope {} hits {} ref_missing {} ref_rows {}",
-                self.npc_top1_votes,
-                self.npc_top2_votes,
-                self.npc_margin,
-                self.npc_top1_position,
-                self.npc_distinct_endpoints,
-                self.npc_scope_windows,
-                self.npc_scope_hits,
-                self.npc_refbank_missing,
-                self.npc_reference_rows
-            ));
+            // 段落标题（`npc predicted` / `npc_gate`）始终保留：解析器靠它们
+            // 切换计数字段分组（见 `benchmark::diagnostics`），零值字段才省略。
+            let mut predicted = DiagFields::default();
+            predicted.add("gen", self.npc_predicted_generated);
+            predicted.add("shown", self.npc_predicted_shown);
+            predicted.add("corrected", self.npc_predicted_corrected);
+            predicted.add("challenge", self.npc_challenges);
+            predicted.add("event", self.npc_challenge_events);
+            predicted.add("display_suppressed", self.display_suppressed);
+            text.push_str(" npc predicted");
+            text.push_str(&predicted.finish());
+            let mut gate = DiagFields::default();
+            gate.add("nom", self.npc_nominated);
+            gate.add("rej_fresh", self.npc_reject_fresh);
+            gate.add("rej_span", self.npc_reject_span);
+            gate.add("rej_hashes", self.npc_reject_hashes);
+            gate.add("rej_ends", self.npc_reject_ends);
+            gate.add("rej_cov", self.npc_reject_coverage);
+            gate.add("rej_age", self.npc_reject_age);
+            gate.add("rej_vol", self.npc_reject_volume);
+            gate.add("rej_vol_id", self.npc_reject_volume_identity);
+            gate.add("rej_votes", self.npc_reject_votes);
+            gate.add("rej_text", self.npc_reject_text_consensus);
+            gate.add("rescue elig", self.npc_rescue_eligible);
+            gate.add("att", self.npc_rescue_attempted);
+            gate.add("miss_ref", self.npc_rescue_missing_reference);
+            gate.add("decoy", self.npc_rescue_decoy);
+            gate.add("align", self.npc_rescue_alignment);
+            gate.add("age", self.npc_rescue_age);
+            gate.add("view", self.npc_rescue_view_conflict);
+            gate.add("ok", self.npc_rescue_accepted);
+            gate.add("regular", self.npc_accepted_regular);
+            gate.add("disp", self.npc_displayed);
+            gate.add("dsup", self.npc_display_suppressed);
+            gate.add("exp", self.npc_expired);
+            text.push_str(" npc_gate");
+            text.push_str(&gate.finish());
+            let mut rank = DiagFields::default();
+            rank.add("top1", self.npc_top1_votes);
+            rank.add("top2", self.npc_top2_votes);
+            rank.add("margin", self.npc_margin);
+            if self.npc_top1_position != 0.0 {
+                rank.labeled("pos", &format!("{:.3}", self.npc_top1_position));
+            }
+            rank.add("endpoints", self.npc_distinct_endpoints);
+            rank.add("scope", self.npc_scope_windows);
+            rank.add("hits", self.npc_scope_hits);
+            rank.add("ref_missing", self.npc_refbank_missing);
+            rank.add("ref_rows", self.npc_reference_rows);
+            if !rank.is_empty() {
+                text.push_str(" npc_rank");
+                text.push_str(&rank.finish());
+            }
             if self.npc_ref_verified + self.npc_ref_rejected > 0 {
                 text.push_str(&format!(
                     " ref_verify ok {} reject {}",
@@ -15292,6 +15383,7 @@ mod tests {
             weak: 1,
             consensus: 1,
             witness: 1,
+            verify_failed: 2,
             best_votes: 5,
             best_track: 7,
             probe_micros_last: 4_000,
@@ -15309,8 +15401,39 @@ mod tests {
         assert!(!radio.contains("police="), "{radio}");
         let police = diagnostics.describe(Channel::Police);
         assert!(police.starts_with(" police=windows 3"), "{police}");
-        assert!(police.contains("no_waveform 0"), "{police}");
+        // 非零的字段照写；恒 0 的字段不再占日志。
+        assert!(police.contains("no_waveform 2"), "{police}");
+        assert!(!police.contains("no_spectrum"), "{police}");
         assert!(police.contains("no_candidate 1"), "{police}");
+    }
+
+    #[test]
+    fn compact_diagnostics_parse_back_and_omit_zero_counters() {
+        let radio_diag = WindowDiagnostics {
+            windows: 4,
+            matched: 1,
+            weak: 2,
+            ..WindowDiagnostics::default()
+        };
+        let radio_text = radio_diag.describe(Channel::Radio);
+        assert!(!radio_text.contains("consensus"), "{radio_text}");
+        let line = crate::benchmark::diagnostics::parse(&radio_text);
+        assert_eq!(line.counter("windows"), 4);
+        assert_eq!(line.counter("matched"), 1);
+        // 省略的零计数按 0 读。
+        assert_eq!(line.counter("consensus"), 0);
+        let police = WindowDiagnostics {
+            verify_failed: 2,
+            sequence_confirmed: 1,
+            sequence_sample: Some("pos 1.0".into()),
+            ..WindowDiagnostics::default()
+        };
+        let police_text = police.describe(Channel::Police);
+        assert!(police_text.contains("no_waveform 2"), "{police_text}");
+        assert!(!police_text.contains("no_spectrum"), "{police_text}");
+        let line = crate::benchmark::diagnostics::parse(&police_text);
+        assert_eq!(line.counter("no_waveform"), 2);
+        assert_eq!(line.counter("seq_confirmed"), 1);
     }
 
     #[test]
@@ -20521,7 +20644,8 @@ mod v5_radio_tests {
             text.contains("rescue_stage bandpass [c1 p0 n0 f0 cand0"),
             "{text}"
         );
-        assert!(text.contains("rescue_trigger voice 0 second 0"), "{text}");
+        // 零值的触发计数不再打印（以前是整串 voice 0 second 0 …）。
+        assert!(!text.contains("voice 0"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -299,10 +299,11 @@ impl NpcGroups {
     }
 
     /// 按距离由近到远取最多 `max_groups` 组；每组返回最近最多
-    /// `MAX_DISPLAY_LINES` 句（正在说的点亮，已说完的压暗作上下文），按观察
-    /// 先后从旧到新排列。实际显示多少句由绘制端按 NPC 区域高度决定——不再
-    /// 固定只保留「当前句 + 刚说完一句」。
-    pub(crate) fn display(&self, max_groups: usize, _now: Instant) -> Vec<DisplayGroup> {
+    /// `MAX_DISPLAY_LINES` 句（正在说的点亮；刚停下、还在朗读停留时间内的
+    /// 也保持点亮，过了停留时间才压暗作上下文），按观察先后从旧到新排列。
+    /// 实际显示多少句由绘制端按 NPC 区域高度决定——不再固定只保留
+    /// 「当前句 + 刚说完一句」。
+    pub(crate) fn display(&self, max_groups: usize, now: Instant) -> Vec<DisplayGroup> {
         let mut groups: Vec<&StoredGroup> = self
             .groups
             .iter()
@@ -325,13 +326,31 @@ impl NpcGroups {
                         .map(|line| DisplayLine {
                             caption: line.caption.clone(),
                             speaker: line.speaker,
-                            active: line.active,
+                            // 正在说，或刚停下还没过朗读停留时间：保持点亮，
+                            // 保证说得快/短的句子看得清再压暗。
+                            active: line.active
+                                || line.last_active.is_some_and(|seen| {
+                                    now.saturating_duration_since(seen)
+                                        <= reading_dwell(&line.caption)
+                                }),
                         })
                         .collect(),
                 })
             })
             .collect()
     }
+}
+
+/// 一句刚说完的字幕保持点亮多久：按朗读时间估算（至少 2.4 秒）。
+#[cfg(any(windows, test))]
+fn reading_dwell(caption: &Caption) -> Duration {
+    crate::caption_timing::reading_time(&caption.cue)
+}
+
+/// 非 Windows 构建不编译 `caption_timing`，按最短朗读时间兜底（只影响编译通过）。
+#[cfg(not(any(windows, test)))]
+fn reading_dwell(_caption: &Caption) -> Duration {
+    Duration::from_secs(3)
 }
 
 fn same_caption(left: &Caption, right: &Caption) -> bool {
@@ -477,7 +496,7 @@ mod tests {
         assert_eq!(listed[0].lines[0].caption.audio_id, "b");
         assert_eq!(listed[0].lines[1].caption.audio_id, "c");
         assert_eq!(listed[1].key, 10);
-        // 第二拍只有 b 还在说：c 停下后仍在朗读停留时间内（压暗保留）
+        // 第二拍只有 b 还在说：c 刚停下、还在朗读停留时间内 → 仍点亮。
         let later = now + Duration::from_secs(1);
         groups.observe(
             later,
@@ -486,10 +505,18 @@ mod tests {
                 (10, nearby("a", 0.0, 1, 5.0)),
             ],
         );
-        let listed = groups.display(MAX_OTHER_GROUPS, now);
+        let listed = groups.display(MAX_OTHER_GROUPS, later);
+        let near = &listed[0].lines;
+        assert!(near.iter().any(|line| line.caption.audio_id == "c" && line.active));
+        assert!(near.iter().any(|line| line.caption.audio_id == "b" && line.active));
+        // 过了朗读停留时间（最短 2.4 秒）才压暗，但仍作为上下文保留。
+        // 先喂一拍「都不在说」的探针（生产里每拍都喂，active 标记才会落下）。
+        let settled = later + Duration::from_secs(3);
+        groups.observe(settled, []);
+        let listed = groups.display(MAX_OTHER_GROUPS, settled);
         let near = &listed[0].lines;
         assert!(near.iter().any(|line| line.caption.audio_id == "c" && !line.active));
-        assert!(near.iter().any(|line| line.caption.audio_id == "b" && line.active));
+        assert!(near.iter().any(|line| line.caption.audio_id == "b" && !line.active));
         // 朗读停留时间和 idle 都过去后整组收起
         groups.observe(now + Duration::from_secs(30), []);
         assert!(groups.display(MAX_OTHER_GROUPS, now).is_empty());
@@ -519,8 +546,13 @@ mod tests {
             .map(|line| line.caption.audio_id.as_str())
             .collect();
         assert_eq!(ids, ["a", "b", "c", "d"]);
-        assert!(shown[0].lines[3].active);
-        assert!(shown[0].lines[..3].iter().all(|line| !line.active));
+        // 都在朗读停留时间内：正在说的和刚停下的都点亮。
+        assert!(shown[0].lines.iter().all(|line| line.active));
+        // 过了朗读停留时间（最短 2.4 秒）后全部压暗，但仍作上下文保留。
+        // 先喂一拍「都不在说」的探针（生产里每拍都喂，active 标记才会落下）。
+        groups.observe(now + Duration::from_secs(5), []);
+        let settled = groups.display(MAX_OTHER_GROUPS, now + Duration::from_secs(5));
+        assert!(settled[0].lines.iter().all(|line| !line.active));
         // 整组空闲超过 GROUP_IDLE 后收起。
         groups.observe(now + Duration::from_secs(20), []);
         assert!(groups
