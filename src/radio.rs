@@ -1965,6 +1965,8 @@ struct WindowDiagnostics {
     npc_reject_coverage: u64,
     npc_reject_age: u64,
     npc_reject_volume: u64,
+    /// 可听性闸门拦下的窗里，带游戏数据身份（identity_hit）的窗数。
+    npc_reject_volume_identity: u64,
     npc_reject_votes: u64,
     npc_reject_text_consensus: u64,
     npc_rescue_eligible: u64,
@@ -2218,7 +2220,7 @@ impl WindowDiagnostics {
                 self.display_suppressed
             ));
             text.push_str(&format!(
-                " npc_gate nom {} rej_fresh {} rej_span {} rej_hashes {} rej_ends {} rej_cov {} rej_age {} rej_vol {} rej_votes {} rej_text {} rescue elig {} att {} miss_ref {} decoy {} align {} age {} view {} ok {} regular {} disp {} dsup {} exp {}",
+                " npc_gate nom {} rej_fresh {} rej_span {} rej_hashes {} rej_ends {} rej_cov {} rej_age {} rej_vol {} rej_vol_id {} rej_votes {} rej_text {} rescue elig {} att {} miss_ref {} decoy {} align {} age {} view {} ok {} regular {} disp {} dsup {} exp {}",
                 self.npc_nominated,
                 self.npc_reject_fresh,
                 self.npc_reject_span,
@@ -2227,6 +2229,7 @@ impl WindowDiagnostics {
                 self.npc_reject_coverage,
                 self.npc_reject_age,
                 self.npc_reject_volume,
+                self.npc_reject_volume_identity,
                 self.npc_reject_votes,
                 self.npc_reject_text_consensus,
                 self.npc_rescue_eligible,
@@ -2364,6 +2367,10 @@ impl WindowDiagnostics {
             npc_reject_coverage: delta(self.npc_reject_coverage, previous.npc_reject_coverage),
             npc_reject_age: delta(self.npc_reject_age, previous.npc_reject_age),
             npc_reject_volume: delta(self.npc_reject_volume, previous.npc_reject_volume),
+            npc_reject_volume_identity: delta(
+                self.npc_reject_volume_identity,
+                previous.npc_reject_volume_identity,
+            ),
             npc_reject_votes: delta(self.npc_reject_votes, previous.npc_reject_votes),
             npc_reject_text_consensus: delta(
                 self.npc_reject_text_consensus,
@@ -2576,6 +2583,7 @@ impl WindowDiagnostics {
         self.npc_reject_coverage += other.npc_reject_coverage;
         self.npc_reject_age += other.npc_reject_age;
         self.npc_reject_volume += other.npc_reject_volume;
+        self.npc_reject_volume_identity += other.npc_reject_volume_identity;
         self.npc_reject_votes += other.npc_reject_votes;
         self.npc_reject_text_consensus += other.npc_reject_text_consensus;
         self.npc_rescue_eligible += other.npc_rescue_eligible;
@@ -4402,6 +4410,7 @@ impl Radio {
             if !audible {
                 self.diag.npc_reject_volume += 1;
                 if identity_hit.is_some() {
+                    self.diag.npc_reject_volume_identity += 1;
                     // 游戏数据探针报到的语音，这一窗里却听不见声音：要么已经停了
                     // （探针读到的是残留记录），要么离得太远根本听不到。这种不
                     // 上屏——字幕凭空冒出来比晚半句更糟。也不预测：没有真实声音
@@ -5084,6 +5093,44 @@ impl Radio {
         }
     }
 
+    /// 从游戏自己的电台接收器表里认出这个频道正在放的录音。
+    ///
+    /// 表里是**所有**正在收电台的接收器（车里的电台、场景里的收音机、场所
+    /// 音响），每个带着当前曲目标识哈希 + 已播秒数 + 总时长。拿标识哈希去库里
+    /// 查；只有一条对得上、进度落在录音时长内才认。
+    fn station_track(&self) -> Option<(i64, f64)> {
+        if !matches!(self.channel, Channel::Radio | Channel::Music) {
+            return None;
+        }
+        let stations = crate::game_identity::stations()?;
+        let identity = self.library.game_identity();
+        let mut found: Option<(i64, f64)> = None;
+        for slot in stations.iter() {
+            if !(slot.activity.is_finite() && slot.activity > 0.0)
+                || slot.track == 0
+                || slot.track == u32::MAX
+            {
+                continue;
+            }
+            let Some(track) = identity.lookup_any_u32(slot.track) else {
+                continue;
+            };
+            if !self.library.tracks.contains_key(&track) {
+                continue;
+            }
+            if slot.duration > 1.0 && slot.position > slot.duration + 1.0 {
+                continue;
+            }
+            match found {
+                None => found = Some((track, slot.position)),
+                // 两台收音机在放不同的东西、又都认得出来：认不准就不认。
+                Some((known, _)) if known != track => return None,
+                Some(_) => {}
+            }
+        }
+        found
+    }
+
     /// 从音频引擎里正在播的 sound 里认出这个频道的录音。
     ///
     /// 认不出、或者同时有两条不同的录音都对得上时都返回 `None`：认不准就不认。
@@ -5210,71 +5257,73 @@ impl Radio {
         };
         match self.channel {
             Channel::Radio | Channel::Music => {
-                let Some(state) = snapshot.radio.as_ref() else {
-                    // 玩家电台槽位没在放（不在车里，或放的是场景里的收音机）：
-                    // 看音频引擎里正在播的 sound。场景收音机、场所音响、叠在歌上
-                    // 的 DJ 插播都不在电台槽位里，只有声音池能看见它们。
-                    let Some((track, elapsed)) = self.sound_pool_track(snapshot) else {
-                        return (None, None);
-                    };
-                    return (make(track, elapsed), None);
-                };
-                if !(state.position.is_finite() && state.position >= 0.0) {
-                    return (None, None);
-                }
-                // 音乐库每条录音都有 game_recording.hash：音乐频道只认哈希、不用
-                // 时长兜底；电台库没有录音哈希，但一条 entry 若在音乐库里对得上，
-                // 那它是歌不是电台节目——电台不要用时长为它配对。
-                // 强身份（录音哈希）命中就是这条录音本身；弱身份（wave/stream/名称）
-                // 只在时长对得上时才认。
-                let found = if self.channel == Channel::Music {
-                    self.library
-                        .radio_track_by_hash_checked(state.entry_hash, state.stream_hash)
-                } else if crate::library::is_music_recording_hash(state.entry_hash)
-                    || crate::library::is_music_recording_hash(state.stream_hash)
-                {
-                    None
-                } else {
-                    match self
-                        .library
-                        .radio_track_by_hash_checked(state.entry_hash, state.stream_hash)
-                    {
-                        Some(found) => Some(found),
-                        // 录音哈希对不上时还有两条路：时长桶（库里唯一时长的那条）和
-                        // 播放条目里的其它身份字段。两条都是弱身份，要时长核对。
-                        None => self
-                            .library
-                            .radio_track(state.entry_hash, state.stream_hash, state.duration)
-                            .or_else(|| self.library.radio_track_from_words(&state.entry_words))
-                            .map(|track| (track, false)),
+                // 先在玩家电台槽位里认（车里那台电台）。
+                let from_slot = (|| {
+                    let state = snapshot.radio.as_ref()?;
+                    if !(state.position.is_finite() && state.position >= 0.0) {
+                        return None;
                     }
-                };
-                let Some((track, strong)) = found else {
-                    return (None, None);
-                };
-                // 时长核对：弱身份下槽位时长和库里这条录音的时长差太多就是撞号
-                // （stream 之类的短哈希偶尔会碰上别的曲目）。强身份不核对——电台放的
-                // 常常是剪辑版，库里记的是完整长度，差几秒也会被误伤。
-                if !strong
-                    && state.duration > 1.0
-                    && self
-                        .library
-                        .tracks
-                        .get(&track)
-                        .is_some_and(|entry| {
+                    // 音乐库每条录音都有 game_recording.hash：音乐频道只认哈希、不用
+                    // 时长兜底；电台库没有录音哈希，但一条 entry 若在音乐库里对得上，
+                    // 那它是歌不是电台节目——电台不要用时长为它配对。
+                    // 强身份（录音哈希）命中就是这条录音本身；弱身份（wave/stream/名称）
+                    // 只在时长对得上时才认。
+                    let found = if self.channel == Channel::Music {
+                        self.library
+                            .radio_track_by_hash_checked(state.entry_hash, state.stream_hash)
+                    } else if crate::library::is_music_recording_hash(state.entry_hash)
+                        || crate::library::is_music_recording_hash(state.stream_hash)
+                    {
+                        None
+                    } else {
+                        match self
+                            .library
+                            .radio_track_by_hash_checked(state.entry_hash, state.stream_hash)
+                        {
+                            Some(found) => Some(found),
+                            // 录音哈希对不上时还有两条路：时长桶（库里唯一时长的那条）和
+                            // 播放条目里的其它身份字段。两条都是弱身份，要时长核对。
+                            None => self
+                                .library
+                                .radio_track(state.entry_hash, state.stream_hash, state.duration)
+                                .or_else(|| self.library.radio_track_from_words(&state.entry_words))
+                                .map(|track| (track, false)),
+                        }
+                    };
+                    let (track, strong) = found?;
+                    // 时长核对：弱身份下槽位时长和库里这条录音的时长差太多就是撞号
+                    // （stream 之类的短哈希偶尔会碰上别的曲目）。强身份不核对——电台放的
+                    // 常常是剪辑版，库里记的是完整长度，差几秒也会被误伤。
+                    if !strong
+                        && state.duration > 1.0
+                        && self.library.tracks.get(&track).is_some_and(|entry| {
                             entry.duration.is_finite()
                                 && entry.duration > 0.0
                                 && (state.duration - entry.duration).abs() > 6.0
                         })
-                {
-                    return (None, None);
+                    {
+                        return None;
+                    }
+                    let position = if state.duration > 0.0 && state.position > state.duration {
+                        state.duration
+                    } else {
+                        state.position
+                    };
+                    make(track, position)
+                })();
+                if let Some(matched) = from_slot {
+                    return (Some(matched), None);
                 }
-                let position = if state.duration > 0.0 && state.position > state.duration {
-                    state.duration
-                } else {
-                    state.position
+                // 槽位没在放、或槽位对不上：看游戏自己的电台接收器表——场景里的
+                // 收音机、场所音响都在那张表里（不进车也能认出在放什么）。
+                if let Some(matched) = self.station_track().and_then(|(track, position)| make(track, position)) {
+                    return (Some(matched), None);
+                }
+                // 最后看音频引擎声音池里正在播的 sound（DJ 插播这类没有站台的）。
+                let Some((track, elapsed)) = self.sound_pool_track(snapshot) else {
+                    return (None, None);
                 };
-                (make(track, position), None)
+                (make(track, elapsed), None)
             }
             Channel::Npc => {
                 // 同时有多条语音时：NPC 优先离玩家近的说话人（per-ped 距离），
@@ -16682,6 +16731,58 @@ impl Stream {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn take_unmatched_radio(&mut self) -> Option<(u32, u32, f64)> {
         self.unmatched_radio.take()
+    }
+
+    /// 电台接收器表的诊断：`(变化 key, 日志文本)`。
+    ///
+    /// 每台活跃接收器连同它的曲目标识哈希，以及它在**本频道库**里能不能认出来
+    /// （音轨 id 或 `unmatched`）。同一张表在电台频道（只查电台库）和音乐频道
+    /// （只查音乐库）里的命中结果可能不同，所以由这两个频道各自记一行。
+    /// key 不含播放进度，只有接收器 / 曲目 / 命中结果变化时才会变。
+    /// `stations()` 读不到时文本是 `unavailable`，没有在收的接收器时是 `none`。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn station_diagnostic(
+        &self,
+    ) -> (Option<Vec<(u32, u32, u32, Option<String>)>>, String) {
+        let Some(stations) = crate::game_identity::stations() else {
+            return (None, "unavailable".to_owned());
+        };
+        let identity = self.radio.library.game_identity();
+        let mut key = Vec::new();
+        let mut lines = Vec::new();
+        for slot in stations.iter() {
+            if !(slot.activity.is_finite() && slot.activity > 0.0) {
+                continue;
+            }
+            let resolved = if slot.track == 0 || slot.track == u32::MAX {
+                None
+            } else {
+                identity
+                    .lookup_any_u32(slot.track)
+                    .filter(|track| self.radio.library.tracks.contains_key(track))
+                    .and_then(|track| {
+                        self.radio
+                            .library
+                            .tracks
+                            .get(&track)
+                            .map(|entry| entry.id.clone())
+                    })
+            };
+            key.push((slot.control, slot.station, slot.track, resolved.clone()));
+            lines.push(format!(
+                "control=0x{:X} station=0x{:X} track=0x{:08X} pos={:.1}s/{:.1}s → {}",
+                slot.control,
+                slot.station,
+                slot.track,
+                slot.position,
+                slot.duration,
+                resolved.as_deref().unwrap_or("unmatched")
+            ));
+        }
+        if lines.is_empty() {
+            return (Some(key), "none".to_owned());
+        }
+        (Some(key), lines.join(", "))
     }
 
     /// 附近其他说话人的次行字幕（当前只有 NPC 频道会返回），带说话人身份与距离。

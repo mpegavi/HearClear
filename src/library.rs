@@ -6,6 +6,7 @@ use crate::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
@@ -79,6 +80,10 @@ pub struct Library {
     /// 警频：wave 跨 bank 撞号时的候选（规范代表行, 时长毫秒）。不撞号的 wave
     /// 走 game_identity 的 by_wave；只有撞号的才列在这里，用语音总时长挑唯一一条。
     police_wave_alternates: HashMap<u32, Vec<(i64, u32)>>,
+    /// 每条 track 的 cue 缓存：`cues()` 原来是每次一条 SQLite 查询，而 NPC 的
+    /// 附近字幕等热路径每拍（约 25 ms）对每条语音都查一次。`Library` 只在本频道
+    /// 线程内使用，用 `RefCell` 就够了；写入后数据只读，不会失效。
+    cues_cache: RefCell<HashMap<i64, Vec<Cue>>>,
 }
 
 /// 同 wave 的警频候选里，按时长挑唯一最接近的一条（150ms 容差；并列或超差返回 None）。
@@ -1111,6 +1116,7 @@ impl Library {
             radio_recordings,
             radio_recordings_notice,
             police_wave_alternates,
+            cues_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -1475,6 +1481,22 @@ impl Library {
     }
 
     pub fn cues(&self, track: i64) -> Result<Vec<Cue>> {
+        // 缓存命中：clone 一份给调用方（调用方可能改写说话人字段，不能共享可变）。
+        let cached = self.cues_cache.borrow().get(&track).cloned();
+        if let Some(cues) = cached {
+            return Ok(cues);
+        }
+        let cues = self.load_cues(track)?;
+        const CUES_CACHE_MAX: usize = 256;
+        let mut cache = self.cues_cache.borrow_mut();
+        if cache.len() >= CUES_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(track, cues.clone());
+        Ok(cues)
+    }
+
+    fn load_cues(&self, track: i64) -> Result<Vec<Cue>> {
         let Some(subtitles) = &self.subtitles else {
             let mut rows = self
                 .database

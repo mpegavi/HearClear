@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -116,6 +117,46 @@ pub struct GameSpeech {
     /// 警频播报的来源：0＝不是警频，1＝调度报告句，2＝扫描器列表，3＝单发登记，
     /// 4＝活动语音池。语音池那一路最可能是环境警情（别的案子、巡逻闲聊）。
     pub police_source: u8,
+}
+
+/// 游戏电台站台表里的一个接收器（一台正在收电台的收音机：车里的、场景里的、
+/// 场所音响……）。
+///
+/// 玩家电台槽位只覆盖车里那一台；站台表是游戏自己的「所有电台接收器」列表，
+/// 每个接收器带着当前曲目的标识哈希和播放进度——场景里的收音机放什么，只能
+/// 从这里读到。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StationSlot {
+    /// 接收器的控制号（站台表里的键）。
+    pub control: u32,
+    /// 站台序号（查询曲目/进度的参数）。
+    pub station: u32,
+    /// 接收器活跃度（> 0 表示正在接收）。
+    pub activity: f32,
+    /// 当前曲目标识哈希（拿它去库里查是哪条录音）。
+    pub track: u32,
+    /// 已播秒数。
+    pub position: f64,
+    /// 总时长（秒）。
+    pub duration: f64,
+}
+
+static STATIONS: std::sync::Mutex<Option<Arc<Vec<StationSlot>>>> = std::sync::Mutex::new(None);
+
+/// 游戏数据探针（脚本线程）写入最近一次读到的电台接收器表。
+/// `None` 表示还没读到（或这张表读不到）。
+pub fn publish_stations(stations: Option<Vec<StationSlot>>) {
+    if let Ok(mut slot) = STATIONS.lock() {
+        *slot = stations.map(Arc::new);
+    }
+}
+
+/// 电台站台表最近一次读到的结果（`None` = 还没读到 / 读不到）。
+///
+/// 返回 `Arc`：电台/音乐频道每个音频包（约 25 ms）都要取一次，clone 整个
+/// Vec 太浪费，换 Arc 只加一次引用计数。
+pub fn stations() -> Option<Arc<Vec<StationSlot>>> {
+    STATIONS.lock().ok().and_then(|slot| slot.clone())
 }
 
 /// 游戏音频探针读到的电台/音乐播放状态。
@@ -500,6 +541,25 @@ impl GameIdentityIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stations_round_trip_and_can_be_cleared() {
+        assert!(stations().is_none());
+        let slot = StationSlot {
+            control: 3,
+            station: 0x1234,
+            activity: 0.5,
+            track: 0x026d_8d3c,
+            position: 12.5,
+            duration: 36.6,
+        };
+        publish_stations(Some(vec![slot]));
+        assert_eq!(stations().map(|list| (*list).clone()), Some(vec![slot]));
+        publish_stations(Some(Vec::new()));
+        assert_eq!(stations().map(|list| list.len()), Some(0));
+        publish_stations(None);
+        assert!(stations().is_none());
+    }
 
     #[test]
     fn audio_ids_split_into_bank_and_wave() {

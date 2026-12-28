@@ -6,6 +6,7 @@
 //! 其余行为不受影响。
 
 use std::{
+    collections::HashMap,
     ffi::c_void,
     path::Path,
     sync::{
@@ -154,8 +155,26 @@ unsafe fn invoke_native(api: &Api, hash: u64, cells: &[u64]) -> *const u64 {
     unsafe { (api.native_call)() }
 }
 
+/// 这个 native 在本进程里存不存在：结果不会变（ViceHook 的 native 表加载后固定），
+/// 缓存起来。脚本线程每 250 ms 的轮询里，`GET_ENTITY_COORDS`（每个附近 ped）、
+/// 站台表的三个 native、`GET_WANTED_SCORE` 等都会被反复问到。
+fn native_available(api: &Api, hash: u64) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&known) = guard.get(&hash) {
+            return known;
+        }
+    }
+    let exists = unsafe { (api.native_exists)(hash) } != 0;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(hash, exists);
+    }
+    exists
+}
+
 fn entity_coords(api: &Api, ped: (u64, u64)) -> Option<[f32; 3]> {
-    if unsafe { (api.native_exists)(GET_ENTITY_COORDS) } == 0 {
+    if !native_available(api, GET_ENTITY_COORDS) {
         return None;
     }
     let result = unsafe { invoke_native(api, GET_ENTITY_COORDS, &[ped.0, ped.1, 1]) };
@@ -171,9 +190,7 @@ fn entity_coords(api: &Api, ped: (u64, u64)) -> Option<[f32; 3]> {
 /// `GET_ENTITY_COORDS` 算距离；原生不可用或没有玩家时返回 `None`，
 /// 探针会退回活动语音池。
 fn collect_nearby_peds(api: &Api) -> Option<Vec<NearbyPed>> {
-    if unsafe { (api.native_exists)(PLAYER_PED_ID) } == 0
-        || unsafe { (api.native_exists)(GET_PED_NEARBY_PEDS) } == 0
-    {
+    if !native_available(api, PLAYER_PED_ID) || !native_available(api, GET_PED_NEARBY_PEDS) {
         return None;
     }
     let ped_ptr = unsafe { invoke_native(api, PLAYER_PED_ID, &[]) };
@@ -273,7 +290,7 @@ pub(super) fn set_wanted_helpers(
 
 /// 玩家 ped 的句柄两段（`PLAYER_PED_ID`）。
 unsafe fn player_ped(api: &Api) -> Option<(u64, u64)> {
-    if unsafe { (api.native_exists)(PLAYER_PED_ID) } == 0 {
+    if !native_available(api, PLAYER_PED_ID) {
         return None;
     }
     let ped = unsafe { invoke_native(api, PLAYER_PED_ID, &[]) };
@@ -315,7 +332,7 @@ unsafe fn ped_wanted_object_level(ped_ptr: usize) -> Option<i32> {
 
 /// 脚本 native `GET_PLAYER_WANTED_LEVEL(ped)`。
 unsafe fn player_wanted_level_native(api: &Api, ped: (u64, u64)) -> Option<i32> {
-    if unsafe { (api.native_exists)(GET_PLAYER_WANTED_LEVEL) } == 0 {
+    if !native_available(api, GET_PLAYER_WANTED_LEVEL) {
         return None;
     }
     let result = unsafe { invoke_native(api, GET_PLAYER_WANTED_LEVEL, &[ped.0, ped.1]) };
@@ -327,7 +344,7 @@ unsafe fn player_wanted_level_native(api: &Api, ped: (u64, u64)) -> Option<i32> 
 
 /// 读一次通缉分数（`LAW::GET_WANTED_SCORE(0)`）。原生不可用或读不到返回 None。
 unsafe fn read_wanted_score(api: &Api) -> Option<i32> {
-    if unsafe { (api.native_exists)(GET_WANTED_SCORE) } == 0 {
+    if !native_available(api, GET_WANTED_SCORE) {
         return None;
     }
     let result = unsafe { invoke_native(api, GET_WANTED_SCORE, &[0]) };
@@ -406,6 +423,122 @@ unsafe fn read_wanted(api: &Api) -> (Option<u8>, bool, Option<i32>) {
 /// 固定时间，之后照常把无关的环境警情拦回去。
 const POST_CLEAR_GRACE: Duration = Duration::from_secs(15);
 
+// ---- 电台接收器表（所有收音机，不只是车里那台） ---------------------------
+
+/// 站台表管理器的指针槽、vtable 校验值、数量与数组偏移（1.0.2.1）。
+const STATION_TABLE_SLOT: usize = 0xab5cdf8;
+const STATION_TABLE_VTABLE: usize = 0x61da110;
+const STATION_COUNT_OFFSET: usize = 0x840;
+const STATION_LIST_OFFSET: usize = 0x40;
+const STATION_CONTROL_OFFSET: usize = 0x08;
+const STATION_ASSET_OFFSET: usize = 0x360;
+const STATION_ACTIVITY_OFFSET: usize = 0x638;
+const ASSET_STATION_OFFSET: usize = 0x08;
+/// 三个 native：当前曲目标识哈希、已播秒、总时长；参数都是站台序号。
+/// （与 LeonidaCue 相同的 id，同为 1.0.2.1 构建。）
+const NATIVE_STATION_TRACK: u64 = 0x82C1_2348_BE8E_F532;
+const NATIVE_STATION_POSITION: u64 = 0x9F04_FC8D_DB7D_C4CA;
+const NATIVE_STATION_DURATION: u64 = 0xBD16_1DCE_A282_7A85;
+
+fn read_game_u32(addr: usize) -> Option<u32> {
+    read_game_u64(addr).map(|value| value as u32)
+}
+
+/// 调一个只取一个返回值的 native；不可用、调用失败都返回 `None`。
+unsafe fn native_u32(api: &Api, hash: u64, arg: u32) -> Option<u32> {
+    if !native_available(api, hash) {
+        return None;
+    }
+    let result = unsafe { invoke_native(api, hash, &[u64::from(arg)]) };
+    (!result.is_null()).then(|| unsafe { *result as u32 })
+}
+
+/// 读游戏自己的电台接收器表：所有正在收电台的接收器（车里的电台、场景里的
+/// 收音机、场所音响……），以及各自在放的曲目标识哈希、已播秒数、总时长。
+///
+/// 玩家电台槽位只覆盖车里那一台；场景里的收音机只能从这张表读。布局与自校验
+/// 照 LeonidaCue（同为 1.0.2.1 构建）：管理器的 vtable 对不上就当作读不到，
+/// 不猜。`None` = 这张表读不到。
+fn read_stations(api: &Api) -> Option<Vec<crate::game_identity::StationSlot>> {
+    let memory = MEMORY.get()?;
+    let base = memory.game_base;
+    let mgr = read_game_u64(base + STATION_TABLE_SLOT)? as usize;
+    if mgr < 0x1_0000_0000 || read_game_u64(mgr) != Some((base + STATION_TABLE_VTABLE) as u64) {
+        return None;
+    }
+    let count = read_game_u64(mgr + STATION_COUNT_OFFSET)? as usize;
+    if count == 0 || count > 256 {
+        return None;
+    }
+    // 同一站台可能挂着多台接收器（车里、场景里的音响），native 参数是站台序号，
+    // 答案相同：一拍里一个站台只问一次，并且给每拍的站台查询数设个上限，
+    // 免得表异常或接收器特别多时把游戏脚本线程拖住。
+    const MAX_STATION_LOOKUPS: usize = 24;
+    let mut queried: HashMap<u32, (u32, f64, f64)> = HashMap::new();
+    let mut lookups = 0usize;
+    let mut out = Vec::new();
+    for index in 0..count {
+        let Some(object) = read_game_u64(mgr + STATION_LIST_OFFSET + index * 8) else {
+            continue;
+        };
+        let object = object as usize;
+        if object < 0x1_0000_0000 {
+            continue;
+        }
+        let Some(asset) = read_game_u64(object + STATION_ASSET_OFFSET) else {
+            continue;
+        };
+        let asset = asset as usize;
+        if asset < 0x1_0000_0000 {
+            continue;
+        }
+        let Some(station) = read_game_u32(asset + ASSET_STATION_OFFSET) else {
+            continue;
+        };
+        if station == 0 || station == u32::MAX {
+            continue;
+        }
+        // 接收器活跃度：只有正在收的才去问 native（没在收的站台不用问）。
+        let activity = read_game_u64(object + STATION_ACTIVITY_OFFSET)
+            .map_or(0.0, |bits| f32::from_bits(bits as u32));
+        if !(activity.is_finite() && activity > 0.0) {
+            continue;
+        }
+        let control = read_game_u32(object + STATION_CONTROL_OFFSET).unwrap_or(0);
+        let values = match queried.get(&station) {
+            Some(&values) => values,
+            None => {
+                if lookups >= MAX_STATION_LOOKUPS {
+                    continue;
+                }
+                lookups += 1;
+                let track = unsafe { native_u32(api, NATIVE_STATION_TRACK, station) }.unwrap_or(0);
+                let position = unsafe { native_u32(api, NATIVE_STATION_POSITION, station) }
+                    .map(f32::from_bits)
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .map_or(0.0, f64::from);
+                let duration = unsafe { native_u32(api, NATIVE_STATION_DURATION, station) }
+                    .map(f32::from_bits)
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .map_or(0.0, f64::from);
+                let values = (track, position, duration);
+                queried.insert(station, values);
+                values
+            }
+        };
+        let (track, position, duration) = values;
+        out.push(crate::game_identity::StationSlot {
+            control,
+            station,
+            activity,
+            track,
+            position,
+            duration,
+        });
+    }
+    Some(out)
+}
+
 /// 由 ViceHook 在游戏脚本线程上每帧/延时调用；自身不阻塞、不做文件操作。
 unsafe extern "system" fn script_main() {
     let Some(api) = API.get() else {
@@ -423,6 +556,8 @@ unsafe extern "system" fn script_main() {
             }
             crate::wanted::set_player_stars(stars);
             crate::wanted::set_last_score(score);
+            // 电台接收器表（所有收音机，包括场景里的那台）：给电台/音乐频道用。
+            crate::game_identity::publish_stations(read_stations(api));
             // 追捕 = 有星级；或者警情分数刚涨起来（案发后星级还没涨上去，第一条
             // 警频就在这时候播）；或者追捕还在收尾（分数没掉 / 刚消星不到一段
             // 时间）——消星之后围捕、逃脱的通报还要显示。
@@ -446,6 +581,7 @@ unsafe extern "system" fn script_main() {
         } else {
             crate::wanted::set_player_stars(None);
             crate::wanted::set_last_score(None);
+            crate::game_identity::publish_stations(None);
             crate::wanted::set_pursuit_active(false);
             PURSUIT_SEEN.store(false, Ordering::Relaxed);
             pursuit_seen = false;

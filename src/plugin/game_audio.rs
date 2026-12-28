@@ -8,7 +8,7 @@
 use std::{
     ffi::{c_void, CString},
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -49,20 +49,23 @@ const PAT_GET_PED_WANTED_LEVEL: &str =
 const PAT_GET_LAST_PLAYED_SPEECH_INNER: &str =
     "56 48 83 EC 20 31 F6 48 85 C9 74 27 8B 89 ? ? ? ? E8 ? ? ? ? 48 85 C0 74 17 8B 80 ? ? ? ?";
 
-static SNAPSHOT: OnceLock<Mutex<GameAudioSnapshot>> = OnceLock::new();
+static SNAPSHOT: OnceLock<Mutex<Arc<GameAudioSnapshot>>> = OnceLock::new();
 
 /// 最近一次探针结果；探针没启动或没更新时 `fresh()` 为假，频道会退回指纹。
-pub(super) fn snapshot() -> GameAudioSnapshot {
+///
+/// 返回 `Arc`：每个频道线程每个音频包（约 25 ms）都要取一次快照，整份 clone
+/// （最多 8 条语音 + 48 条 sound 的 Vec）太浪费；换 Arc 只加一次引用计数。
+pub(super) fn snapshot() -> Arc<GameAudioSnapshot> {
     SNAPSHOT
         .get()
-        .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()))
+        .and_then(|slot| slot.lock().ok().map(|guard| Arc::clone(&guard)))
         .unwrap_or_default()
 }
 
 fn publish(next: GameAudioSnapshot) {
-    let slot = SNAPSHOT.get_or_init(|| Mutex::new(GameAudioSnapshot::default()));
+    let slot = SNAPSHOT.get_or_init(|| Mutex::new(Arc::new(GameAudioSnapshot::default())));
     if let Ok(mut guard) = slot.lock() {
-        *guard = next;
+        *guard = Arc::new(next);
     }
 }
 
@@ -122,8 +125,22 @@ impl Mem {
         if len == 0 || len > 0x40_0000 {
             return false;
         }
-        let mut probe = vec![0u8; len];
-        self.read(addr, &mut probe)
+        // 用栈上的固定缓冲分块探测，不做堆分配：探针每 250 ms 对语音句柄
+        // （0.7/2.6 KB）、活动语音池（几十 KB）和电台槽位反复调用 readable，
+        // 以前每次都分配一块临时 Vec。4 KB 以内仍是一次 mem_read，和原来一样。
+        let mut probe = [0u8; 4096];
+        let mut offset = 0usize;
+        while offset < len {
+            let Some(at) = addr.checked_add(offset) else {
+                return false;
+            };
+            let chunk = (len - offset).min(probe.len());
+            if !self.read(at, &mut probe[..chunk]) {
+                return false;
+            }
+            offset += chunk;
+        }
+        true
     }
 
     fn ptr(&self, addr: usize) -> Option<usize> {
@@ -385,27 +402,42 @@ fn resolve_anchors(api: MemoryApi) -> Anchors {
     anchors
 }
 
+/// 认识的锚点：(名字, 解出来的地址)。`anchor_count` 和启动日志里的缺失清单
+/// 共用这一张表，免得两处漏一个。
+fn anchor_status(anchors: &Anchors) -> [(&'static str, Option<usize>); 14] {
+    [
+        ("radio_manager", anchors.g_radio_manager_slot),
+        ("radio_clock_mgr", anchors.g_radio_clock_mgr_slot),
+        ("sound_pool_buckets", anchors.g_sound_pool_buckets_slot),
+        ("sound_slot_stride", anchors.g_sound_slot_stride),
+        ("vt_speech_sound", anchors.vt_speech_sound),
+        ("vt_scanner_speech_phrase", anchors.vt_scanner_speech_phrase),
+        ("active_speech_pool", anchors.g_active_speech_pool_slot),
+        ("player_radio_entity", anchors.fn_get_player_radio_entity),
+        ("police_scanner", anchors.g_police_scanner),
+        ("resolve_ped_handle", anchors.fn_resolve_ped_handle),
+        ("get_speech_audio_entity", anchors.fn_get_speech_audio_entity),
+        ("get_ped_wanted_level", anchors.fn_get_ped_wanted_level),
+        ("get_ped_wanted_object", anchors.fn_get_ped_wanted_object),
+        ("wanted_level_offset", anchors.wanted_level_offset),
+    ]
+}
+
 fn anchor_count(anchors: &Anchors) -> (usize, usize) {
-    let values = [
-        anchors.g_radio_manager_slot,
-        anchors.g_radio_clock_mgr_slot,
-        anchors.g_sound_pool_buckets_slot,
-        anchors.g_sound_slot_stride,
-        anchors.vt_speech_sound,
-        anchors.vt_scanner_speech_phrase,
-        anchors.g_active_speech_pool_slot,
-        anchors.fn_get_player_radio_entity,
-        anchors.g_police_scanner,
-        anchors.fn_resolve_ped_handle,
-        anchors.fn_get_speech_audio_entity,
-        anchors.fn_get_ped_wanted_level,
-        anchors.fn_get_ped_wanted_object,
-        anchors.wanted_level_offset,
-    ];
+    let status = anchor_status(anchors);
     (
-        values.iter().filter(|value| value.is_some()).count(),
-        values.len(),
+        status.iter().filter(|(_, value)| value.is_some()).count(),
+        status.len(),
     )
+}
+
+/// 没解出来的锚点名：只写「12/14」时看不出缺的是哪两个（比如声音池那两个
+/// 缺了，声音扫描就永远是全 0）。
+fn missing_anchors(anchors: &Anchors) -> Vec<&'static str> {
+    anchor_status(anchors)
+        .into_iter()
+        .filter_map(|(name, value)| value.is_none().then_some(name))
+        .collect()
 }
 
 fn valid_wave(wave: u32) -> bool {
@@ -1516,6 +1548,12 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         anchors.wanted_level_offset,
     );
     let (resolved, total) = anchor_count(&anchors);
+    let missing = missing_anchors(&anchors);
+    let missing_text = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(" missing=[{}]", missing.join(","))
+    };
     let usable = anchors.has_radio || anchors.has_speech;
     let wanted_helpers = anchors.fn_get_ped_wanted_level.is_some();
     let _ = HEALTH.set(crate::game_identity::ProbeHealth {
@@ -1528,7 +1566,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     super::record(
         &log,
         &format!(
-            "game probe: anchors {resolved}/{total} (radio={}, speech={}, wanted={})",
+            "game probe: anchors {resolved}/{total} (radio={}, speech={}, wanted={}){missing_text}",
             anchors.has_radio, anchors.has_speech, wanted_helpers
         ),
     );
@@ -1549,11 +1587,13 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         .unwrap_or_default();
     let probe_detail = if usable {
         format!(
-            "game probe: anchors {resolved}/{total} (radio={}, speech={}, wanted={})",
+            "game probe: anchors {resolved}/{total} (radio={}, speech={}, wanted={}){missing_text}",
             anchors.has_radio, anchors.has_speech, wanted_helpers
         )
     } else {
-        format!("game probe: no usable anchors ({resolved}/{total}) for this game build; audio fingerprint fallback")
+        format!(
+            "game probe: no usable anchors ({resolved}/{total}){missing_text} for this game build; audio fingerprint fallback"
+        )
     };
     let combined = if base_detail.is_empty() {
         probe_detail
@@ -1570,7 +1610,8 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     }
     let mem = Mem { api };
     let mut last_radio = (0u32, 0u32);
-    let mut last_speech = (0u32, 0u32);
+    // 这一拍所有语音的 (container, wave)：有语音加入/离开才记一行。
+    let mut last_speech: Vec<(u32, u32)> = Vec::new();
     // 电台和语音各记各的日志节流，免得语音日志把电台切条目那一行挤掉。
     let mut last_radio_log = Instant::now() - Duration::from_secs(10);
     let mut last_speech_log = Instant::now() - Duration::from_secs(10);
@@ -1580,7 +1621,8 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut radio_clock_stalled: u32 = 0;
     // 声音池里「超过 1 秒」的声音（音乐、语音这类）的哈希集合：变了才记一行。
     let mut last_sounds: Vec<(u32, u32, u32)> = Vec::new();
-    let mut last_sound_scan = SoundScan::default();
+    // 第一次扫描总是记一行（见下面），所以用 Option 和「还没记过」区分开。
+    let mut last_sound_scan: Option<SoundScan> = None;
     let mut last_sound_scan_log = Instant::now() - Duration::from_secs(10);
     let mut last_sounds_log = Instant::now() - Duration::from_secs(10);
     let mut last_wanted_log: Option<(Option<u8>, bool)> = None;
@@ -1622,8 +1664,10 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         // 只有这里能看见它们。每轮枚举一次，交给频道去库里查身份。
         let mut scan = SoundScan::default();
         snapshot.sounds = active_sounds(&mem, &anchors, &mut scan);
-        if scan != last_sound_scan && last_sound_scan_log.elapsed() >= Duration::from_secs(10) {
-            last_sound_scan = scan;
+        // 第一次扫描总是记一行，哪怕全 0（全 0 说明桶/步长锚点或容量检查
+        // 一开始就没过）；之后变化才记，最短隔 10 秒。
+        if last_sound_scan != Some(scan) && last_sound_scan_log.elapsed() >= Duration::from_secs(10) {
+            last_sound_scan = Some(scan);
             last_sound_scan_log = Instant::now();
             super::record(
                 &log,
@@ -1704,6 +1748,8 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                 }
             }
         }
+        // 电台接收器表的诊断日志在电台/音乐频道线程里写（那边能拿到本频道的
+        // 身份索引，能标出 track 哈希有没有对上库）。
         if last_radio_log.elapsed() >= Duration::from_secs(2) {
             if let Some(radio) = &snapshot.radio {
                 radio_off_logged = false;
@@ -1738,37 +1784,56 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             }
         }
         if last_speech_log.elapsed() >= Duration::from_secs(2) {
-            if let Some(speech) = snapshot
-                .speeches
-                .iter()
-                .max_by(|left, right| left.elapsed.total_cmp(&right.elapsed))
-            {
-                let key = (speech.container, speech.wave);
+            if snapshot.speeches.is_empty() {
+                last_speech.clear();
+            } else {
+                let mut key: Vec<(u32, u32)> = snapshot
+                    .speeches
+                    .iter()
+                    .map(|speech| (speech.container, speech.wave))
+                    .collect();
+                key.sort_unstable();
+                key.dedup();
                 if key != last_speech {
                     last_speech = key;
                     last_speech_log = Instant::now();
-                    // 警频的播报来源（调度报告句 / 扫描器列表 / 单发登记 / 语音池）：
-                    // 排查「不是自己的警频」时先看它走的是哪一路。
-                    let source = match speech.police_source {
-                        1 => " via=phrase",
-                        2 => " via=scanner",
-                        3 => " via=oneshot",
-                        4 => " via=pool",
-                        _ => "",
-                    };
-                    super::record(
-                        &log,
-                        &format!(
-                            "game probe: speech container=0x{:08X} wave=0x{:08X} elapsed={:.2}s ({} active){source}",
-                            speech.container,
-                            speech.wave,
-                            speech.elapsed,
-                            snapshot.speeches.len()
-                        ),
-                    );
+                    // 同一拍可能有多条语音同时在播（路人 + 警频）。以前只记
+                    // elapsed 最长的那条，另一条（往往正是没匹配上的那条）不会
+                    // 出现在日志里；现在把当拍全部列出来，按已播时间从长到短。
+                    let mut list: Vec<&GameSpeech> = snapshot.speeches.iter().collect();
+                    list.sort_by(|left, right| right.elapsed.total_cmp(&left.elapsed));
+                    let text = list
+                        .iter()
+                        .enumerate()
+                        .map(|(index, speech)| {
+                            // 警频的播报来源（调度报告句 / 扫描器列表 / 单发登记 / 语音池）：
+                            // 排查「不是自己的警频」时先看它走的是哪一路。
+                            let source = match speech.police_source {
+                                1 => " via=phrase",
+                                2 => " via=scanner",
+                                3 => " via=oneshot",
+                                4 => " via=pool",
+                                _ => "",
+                            };
+                            if index == 0 {
+                                format!(
+                                    "container=0x{:08X} wave=0x{:08X} elapsed={:.2}s ({} active){source}",
+                                    speech.container,
+                                    speech.wave,
+                                    speech.elapsed,
+                                    snapshot.speeches.len()
+                                )
+                            } else {
+                                format!(
+                                    "container=0x{:08X} wave=0x{:08X} elapsed={:.2}s{source}",
+                                    speech.container, speech.wave, speech.elapsed
+                                )
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    super::record(&log, &format!("game probe: speech {text}"));
                 }
-            } else {
-                last_speech = (0, 0);
             }
         }
         publish(snapshot);

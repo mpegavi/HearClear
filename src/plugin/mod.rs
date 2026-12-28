@@ -1038,6 +1038,14 @@ fn match_audio(
     let mut last_locked_cue: Option<(String, i64)> = None;
     // 电台最近一次记过「没匹配上」日志的 entry hash。
     let mut last_unmatched_radio: Option<u32> = None;
+    // 电台接收器表诊断（只在电台/音乐频道）：上一次记录的 key 与时刻。key 不含
+    // 播放进度，只有接收器 / 曲目 / 命中结果变化时才记；包一层 Option 让第一次
+    // 检查（哪怕表一开始就是 unavailable）也能落一行。
+    const STATION_PROBE_CHECK: Duration = Duration::from_millis(250);
+    const STATION_PROBE_LOG_EVERY: Duration = Duration::from_secs(5);
+    let mut last_station_probe: Option<Option<Vec<(u32, u32, u32, Option<String>)>>> = None;
+    let mut next_station_probe = Instant::now();
+    let mut last_station_probe_log: Option<Instant> = None;
     let mut report_at = Instant::now() + Duration::from_secs(4);
     let slot = channel as usize;
     let mut card_at = Instant::now();
@@ -1050,9 +1058,20 @@ fn match_audio(
     let mut npc_speakers = crate::npc_speakers::NpcSpeakerNumbers::default();
     let mut npc_groups = crate::npc_speakers::NpcGroups::default();
     let mut npc_topics = NpcTopicMemory::default();
-    // 最近几拍探针的（是否新鲜, 语音条数, 带身份条数），写进日志便于排查编号缺失。
-    let mut npc_probe_log: Vec<(bool, usize, usize)> = Vec::new();
+    // 最近几拍探针的（是否新鲜, 语音条数, 带身份条数, 能对上字幕库的条数, 当前话题），
+    // 写进日志便于排查编号缺失与漏字幕。
+    let mut npc_probe_log: Vec<(bool, usize, usize, usize, Option<u32>)> = Vec::new();
     let mut npc_log_at = Instant::now() + Duration::from_secs(2);
+    // `npc probe` 日志只在状态变化时写；状态一直不变时最多 10 秒补一行心跳，
+    // 免得空闲时每 2 秒重复一行把日志轮转掉。
+    const NPC_PROBE_HEARTBEAT: Duration = Duration::from_secs(10);
+    let mut last_npc_probe: Option<String> = None;
+    let mut npc_probe_logged_at = Instant::now();
+    // 探针快照 250 ms 才更新一次，NPC 循环约 25 ms 一拍：按 `snapshot.updated`
+    // 缓存 `game_extra_captions` 的结果，快照没换（或已过期）就不重新对身份/查 cue。
+    let mut npc_mapped_ready = false;
+    let mut npc_mapped_updated: Option<Instant> = None;
+    let mut npc_mapped_captions: Vec<crate::radio::NearbyCaption> = Vec::new();
     let mut timing = SubtitleTiming::default();
     // 打开流时已经按当前配置设过一遍，所以这里先记下生效值；只有热更新真的
     // 改了模式或首句开关时才重新写头，不每拍打印。
@@ -1215,6 +1234,22 @@ fn match_audio(
                                 ),
                             );
                         }
+                    }
+                }
+                if matches!(channel, Channel::Radio | Channel::Music)
+                    && Instant::now() >= next_station_probe
+                {
+                    next_station_probe = Instant::now() + STATION_PROBE_CHECK;
+                    let (key, text) = stream.station_diagnostic();
+                    let due = last_station_probe_log
+                        .is_none_or(|at| at.elapsed() >= STATION_PROBE_LOG_EVERY);
+                    if last_station_probe.as_ref() != Some(&key) && due {
+                        last_station_probe = Some(key);
+                        last_station_probe_log = Some(Instant::now());
+                        record(
+                            log,
+                            &format!("game probe: stations [{}] {}", channel.id(), text),
+                        );
                     }
                 }
                 let match_start = Instant::now();
@@ -1458,29 +1493,39 @@ fn match_audio(
                         .min(crate::npc_speakers::MAX_OTHER_GROUPS as u8),
                 );
                 let nearby_on = max_other_groups > 0;
-                // 诊断：探针有没有给出带身份的语音（编号靠它）。
-                npc_probe_log.push((
-                    snapshot.fresh(),
-                    snapshot.speeches.len(),
-                    snapshot
-                        .speeches
-                        .iter()
-                        .filter(|speech| speech.speaker != 0)
-                        .count(),
-                ));
-                if npc_probe_log.len() > 8 {
-                    npc_probe_log.remove(0);
-                }
                 let same = |left: &Caption, right: &Caption| {
                     left.audio_id == right.audio_id
                         && (left.cue.start - right.cue.start).abs() <= 0.05
                 };
-                // 探针给的附近其他正在说话的人（按距离由近到远）。
-                let mut extras = if nearby_on {
-                    stream.game_extra_captions(&snapshot, current.as_ref(), 8)
+                // 探针给的、能对上字幕的正在说的语音（对白库，或警员库兜底），
+                // 按距离由近到远。注意：`npc_nearby_lines` 只管「其他对话组」显示
+                // 几组，不能把同一场对话的另一个人和警员兜底一起关掉——它们也走
+                // 这份列表（当前句缺省时最近的一条会提成主行）。
+                let snapshot_fresh = snapshot.fresh();
+                let snapshot_updated = if snapshot_fresh {
+                    snapshot.updated
                 } else {
-                    Vec::new()
+                    None
                 };
+                if !npc_mapped_ready || npc_mapped_updated != snapshot_updated {
+                    npc_mapped_ready = true;
+                    npc_mapped_updated = snapshot_updated;
+                    npc_mapped_captions = if snapshot_fresh {
+                        stream.game_extra_captions(&snapshot, None, 8)
+                    } else {
+                        Vec::new()
+                    };
+                }
+                let mapped = npc_mapped_captions.len();
+                let mut extras: Vec<_> = npc_mapped_captions
+                    .iter()
+                    .filter(|extra| {
+                        current
+                            .as_ref()
+                            .is_none_or(|shown| !same(shown, &extra.caption))
+                    })
+                    .cloned()
+                    .collect();
                 // 这一拍仍在说的字幕（在过滤历史重复之前记下，已经变成上一句但
                 // 说话人还在继续说时也要保持点亮）。
                 let active_ids: Vec<(String, f64)> = extras
@@ -1501,6 +1546,23 @@ fn match_audio(
                     .as_ref()
                     .and_then(|caption| npc_topics.placement(&stream, &caption.audio_id, now));
                 let current_topic = current_placement.map(|(topic, _, _)| topic);
+                // 诊断：探针有没有给出带身份的语音（编号靠它），以及其中有多少条
+                // 能对上字幕库（对白库或警员库兜底）——`mapped < with_speaker`
+                // 说明库里没有这条，`mapped > 0` 却没上屏才该看可听性闸门。
+                npc_probe_log.push((
+                    snapshot.fresh(),
+                    snapshot.speeches.len(),
+                    snapshot
+                        .speeches
+                        .iter()
+                        .filter(|speech| speech.speaker != 0)
+                        .count(),
+                    mapped,
+                    current_topic,
+                ));
+                if npc_probe_log.len() > 8 {
+                    npc_probe_log.remove(0);
+                }
                 let main_group = current_topic
                     .map(u64::from)
                     .unwrap_or(crate::npc_speakers::MAIN_GROUP);
@@ -1713,7 +1775,10 @@ fn match_audio(
             }
             if channel == Channel::Npc && now >= npc_log_at {
                 npc_log_at = now + Duration::from_secs(2);
-                let (fresh, speeches, identified) = npc_probe_log.last().copied().unwrap_or((false, 0, 0));
+                let (fresh, speeches, identified, mapped, topic) = npc_probe_log
+                    .last()
+                    .copied()
+                    .unwrap_or((false, 0, 0, 0, None));
                 let (shown_groups, shown_lines, hidden_active, group_shown) =
                     overlay::npc_display_stats();
                 let group_shown: Vec<String> = group_shown
@@ -1721,23 +1786,30 @@ fn match_audio(
                     .take(npc_group_detail.len().min(3))
                     .map(u32::to_string)
                     .collect();
-                record(
-                    log,
-                    &format!(
-                        "npc probe: snapshot_fresh={} speeches={} with_speaker={} current_number={:?} groups={} history={} group_active=[{}] group_shown=[{}] shown_groups={} shown_lines={} hidden_active={}",
-                        fresh,
-                        speeches,
-                        identified,
-                        numbers.current,
-                        numbers.secondary_groups.len(),
-                        companions.len(),
-                        npc_group_detail.join(","),
-                        group_shown.join(","),
-                        shown_groups,
-                        shown_lines,
-                        hidden_active
-                    ),
+                let line = format!(
+                    "npc probe: snapshot_fresh={} speeches={} with_speaker={} mapped={} current_number={:?} topic={:?} groups={} history={} group_active=[{}] group_shown=[{}] shown_groups={} shown_lines={} hidden_active={}",
+                    fresh,
+                    speeches,
+                    identified,
+                    mapped,
+                    numbers.current,
+                    topic,
+                    numbers.secondary_groups.len(),
+                    companions.len(),
+                    npc_group_detail.join(","),
+                    group_shown.join(","),
+                    shown_groups,
+                    shown_lines,
+                    hidden_active
                 );
+                // 状态没变就不重复写：只在内容变化或距上次记录超过心跳间隔时落盘。
+                if last_npc_probe.as_deref() != Some(line.as_str())
+                    || now.saturating_duration_since(npc_probe_logged_at) >= NPC_PROBE_HEARTBEAT
+                {
+                    record(log, &line);
+                    last_npc_probe = Some(line);
+                    npc_probe_logged_at = now;
+                }
             }
             hud.captions[slot] = current;
             hud.companions[slot] = companions;
