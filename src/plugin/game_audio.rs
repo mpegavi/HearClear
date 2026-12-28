@@ -2600,6 +2600,18 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         speech: anchors.has_speech,
         wanted: wanted_helpers,
     });
+    // 锚点健康度按字段写进状态文件：设置程序直接显示「电台✓ 对白✓ 通缉✓」，
+    // 不用从日志那句话里正则抠。
+    crate::game_data_state::merge_parts(&crate::game_data_state::ProbeParts {
+        probe: Some(crate::game_identity::ProbeHealth {
+            resolved,
+            total,
+            radio: anchors.has_radio,
+            speech: anchors.has_speech,
+            wanted: wanted_helpers,
+        }),
+        ..Default::default()
+    });
     super::record(
         &log,
         &format!(

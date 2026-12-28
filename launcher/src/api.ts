@@ -234,12 +234,37 @@ export const previewFrame = (
   dragging: boolean,
 ) => invoke<ArrayBuffer>('preview_frame', { settings, width, height, selected, dragging })
 
+/// 探针的锚点健康度：解出来几个、三个能力分别可用不可用。
+export interface ProbeHealth {
+  resolved: number
+  total: number
+  radio: boolean
+  speech: boolean
+  wanted: boolean
+}
+
+/// 一条提示：某个能力在这个游戏版本里没有，或被降级了。
+export interface ProbeNotice {
+  code: string
+  detail: string
+}
+
+/// 探针的结构化信息（组件版本 / 游戏构建 / 锚点健康度 / 提示）。
+export interface ProbeParts {
+  vicehook?: string | null
+  game_build?: string | null
+  probe?: ProbeHealth | null
+  notices?: ProbeNotice[]
+}
+
 /// 游戏里上一次跑出来的探针结果（`hearclear-status.json` 里的 `game_data`）。
 export interface GameDataRuntime {
   state: 'disabled' | 'waiting' | 'not_loaded' | 'incompatible' | 'attached'
   label: string
   detail: string
   at: number
+  /** 结构化信息；旧版本插件写的状态文件里没有这个字段。 */
+  parts?: ProbeParts | null
 }
 
 export interface ViceHookStatus {

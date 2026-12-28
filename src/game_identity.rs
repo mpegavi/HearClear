@@ -217,7 +217,7 @@ pub struct ActiveSound {
 ///
 /// 「没字幕」有两种完全不同的原因：探针没工作（锚点没对上）和库里没有这条
 /// 录音。把锚点状态放进会话头，用户一眼就能分清这两种情况。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeHealth {
     /// 解出来的锚点数。
     pub resolved: usize,

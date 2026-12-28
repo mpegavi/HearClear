@@ -1009,6 +1009,17 @@ fn attach(log: &Path, module: HMODULE) {
             describe_version(hook_version)
         ),
     );
+    // 结构化信息：组件版本、游戏构建、逐条提示。设置程序直接读这些字段显示，
+    // 不用再从上面那句英文说明里抠字符串。
+    crate::game_data_state::merge_parts(&crate::game_data_state::ProbeParts {
+        vicehook: Some(describe_version(hook_version)),
+        game_build: Some(build.clone()),
+        probe: None,
+        notices: vec![crate::game_data_state::ProbeNotice {
+            code: "police.heat_tier".to_owned(),
+            detail: heat_field.clone(),
+        }],
+    });
     super::record(
         log,
         &format!(

@@ -61,6 +61,32 @@ impl Probe {
     }
 }
 
+/// 一条提示：某个能力在这个游戏版本里没有，或被降级了。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProbeNotice {
+    /// 能力代号（如 "police.heat_tier"）。
+    pub code: String,
+    /// 人话说明（组件自己的描述）。
+    pub detail: String,
+}
+
+/// 探针的结构化信息。
+///
+/// 设置程序以前只能从 `detail` 这一句人话里用正则抠「锚点 21/21」，字段一变就
+/// 读不出来。这里把同样的信息按字段写进状态文件，界面直接读字段；`detail`
+/// 保留下来继续给人读。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProbeParts {
+    /// 游戏内获取组件的版本（如 "0.34.0"）。
+    pub vicehook: Option<String>,
+    /// 游戏构建名（如 "Xbox Series 1.0.2.1"）。
+    pub game_build: Option<String>,
+    /// 音频探针的锚点健康度。
+    pub probe: Option<crate::game_identity::ProbeHealth>,
+    /// 逐条提示（某项能力在这个游戏版本里没有等）。
+    pub notices: Vec<ProbeNotice>,
+}
+
 /// 写进状态文件的内容。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GameDataState {
@@ -69,6 +95,9 @@ pub struct GameDataState {
     pub detail: String,
     /// 记录时刻（Unix 秒）；0 表示还没记录过。
     pub at: u64,
+    /// 结构化信息（组件版本 / 游戏构建 / 锚点健康度 / 提示）。
+    #[serde(default)]
+    pub parts: ProbeParts,
 }
 
 /// 还没记录过任何结果时的哨兵值。
@@ -77,6 +106,12 @@ const UNSET: u8 = u8::MAX;
 static STATE: AtomicU8 = AtomicU8::new(UNSET);
 static DETAIL: Mutex<String> = Mutex::new(String::new());
 static AT: AtomicU64 = AtomicU64::new(0);
+static PARTS: Mutex<ProbeParts> = Mutex::new(ProbeParts {
+    vicehook: None,
+    game_build: None,
+    probe: None,
+    notices: Vec::new(),
+});
 
 /// 记录一次探针结果。
 pub fn set(state: Probe, detail: impl Into<String>) {
@@ -98,6 +133,27 @@ pub fn note(detail: impl Into<String>) {
     AT.store(unix_now(), Ordering::Relaxed);
 }
 
+/// 合并结构化信息：只覆盖给定的字段，其余保留。
+///
+/// 组件版本与游戏构建在连接时就知道，锚点健康度要等探针跑完才有，所以分两次
+/// 写；提示按整体替换（连接时的提示集合就是最终集合）。
+pub fn merge_parts(update: &ProbeParts) {
+    if let Ok(mut slot) = PARTS.lock() {
+        if update.vicehook.is_some() {
+            slot.vicehook = update.vicehook.clone();
+        }
+        if update.game_build.is_some() {
+            slot.game_build = update.game_build.clone();
+        }
+        if update.probe.is_some() {
+            slot.probe = update.probe;
+        }
+        if !update.notices.is_empty() {
+            slot.notices = update.notices.clone();
+        }
+    }
+}
+
 /// 当前探针结果；这一局游戏还没记录过就是 `None`。
 pub fn snapshot() -> Option<GameDataState> {
     let code = STATE.load(Ordering::Relaxed);
@@ -108,10 +164,15 @@ pub fn snapshot() -> Option<GameDataState> {
         .lock()
         .map(|slot| slot.clone())
         .unwrap_or_default();
+    let parts = PARTS
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default();
     Some(GameDataState {
         state: Probe::from_code(code)?,
         detail,
         at: AT.load(Ordering::Relaxed),
+        parts,
     })
 }
 
@@ -169,7 +230,43 @@ mod tests {
         assert_eq!(state.state, Probe::Attached);
         assert_eq!(state.detail, "ok");
         assert_eq!(state.at, 1_700_000_000);
+        // 旧状态文件没有结构化字段时按空处理，界面退回读说明文字。
+        assert!(state.parts.vicehook.is_none());
+        assert!(state.parts.probe.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_parts_merge_without_losing_each_other() {
+        set(Probe::Attached, "base");
+        merge_parts(&ProbeParts {
+            vicehook: Some("0.34.0".into()),
+            game_build: Some("Xbox Series 1.0.2.1".into()),
+            probe: None,
+            notices: vec![ProbeNotice {
+                code: "police.heat_tier".into(),
+                detail: "unavailable in this build".into(),
+            }],
+        });
+        // 探针稍后才跑完：只补上锚点健康度，其余字段保持不变。
+        merge_parts(&ProbeParts {
+            probe: Some(crate::game_identity::ProbeHealth {
+                resolved: 21,
+                total: 21,
+                radio: true,
+                speech: true,
+                wanted: false,
+            }),
+            ..Default::default()
+        });
+        let state = snapshot().expect("记录过");
+        assert_eq!(state.parts.vicehook.as_deref(), Some("0.34.0"));
+        assert_eq!(state.parts.game_build.as_deref(), Some("Xbox Series 1.0.2.1"));
+        let probe = state.parts.probe.expect("锚点健康度");
+        assert_eq!(probe.resolved, 21);
+        assert!(probe.radio && probe.speech && !probe.wanted);
+        assert_eq!(state.parts.notices.len(), 1);
+        assert_eq!(state.parts.notices[0].code, "police.heat_tier");
     }
 
     #[test]

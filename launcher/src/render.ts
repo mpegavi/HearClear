@@ -852,7 +852,7 @@ function rowHtml(field: Field): string {
       </div>
       ${field.desc ? `<p class="setting-desc">${markText(field.desc)}</p>` : ''}
       ${hint ? `<p class="setting-desc">${markText(hint)}</p>` : ''}
-      ${field.path === 'recognition_mode' ? `<p class="setting-desc" id="game-data-status">${esc(gameDataInlineStatus())}</p>` : ''}
+      ${field.path === 'recognition_mode' ? `<div class="game-data-status" id="game-data-status">${gameDataStatusLines().map((line) => `<p class="setting-desc">${esc(line)}</p>`).join('')}</div>` : ''}
       ${conflict ? `<p class="setting-desc kb-warn">与「${esc(hotkeyLabel(conflict))}」重复，保存前请改掉其中一个。</p>` : ''}
     </div>
     <div class="setting-control-cell${field.wide ? ' wide' : ''}">
@@ -914,6 +914,8 @@ function patchChannelLive(): void {
     }
     const liveEl = document.getElementById(`ch-live-${key}`)
     if (liveEl) liveEl.textContent = `游戏内：${entry.live}`
+    const pathEl = document.getElementById(`ch-path-${key}`)
+    if (pathEl) pathEl.textContent = channelPathLabel(key)
   }
   const note = document.getElementById('channels-live-note')
   if (note) note.textContent = live.note
@@ -972,6 +974,7 @@ function renderChannelsPage(): string {
       <div class="channel-status">
         <span class="channel-desc${warn ? ' kb-warn' : ''}" id="ch-res-${row.channel}">${esc(status.resource)}</span>
         <span class="channel-desc" id="ch-live-${row.channel}">${esc(status.live)}</span>
+        <span class="channel-desc" id="ch-path-${row.channel}">${esc(channelPathLabel(row.channel))}</span>
       </div>
     </div>`
   })
@@ -3307,28 +3310,27 @@ function recognitionModeInfo(): RecognitionModeInfo {
       : { short: '识别方式：声纹识别（组件不兼容）', text: '声纹识别（游戏内获取组件不兼容，需要更新）', kind: 'fingerprint' }
   }
   if (runtime?.state === 'attached') {
-    const detail = runtime.detail ?? ''
-    if (/no usable anchors/i.test(detail)) {
-      return only
-        ? { short: '识别方式：只用游戏内获取（无锚点）', text: '只用游戏内获取（组件已加载，但没匹配到音频锚点；不会有字幕）', kind: 'fingerprint' }
-        : { short: '识别方式：声纹识别（无锚点）', text: '声纹识别（游戏内获取组件已加载，但没匹配到音频锚点）', kind: 'fingerprint' }
-    }
-    const probe = /game probe: anchors (\d+)\/(\d+)\s*\(radio=(true|false), speech=(true|false)\)/.exec(detail)
-    if (probe) {
-      const [, got, total, radio, speech] = probe
-      if (radio === 'true' && speech === 'true') {
+    const summary = probeSummary()
+    if (summary) {
+      if (!summary.usable) {
         return only
-          ? { short: '识别方式：只用游戏内获取', text: `只用游戏内获取（音频锚点已对上 ${got}/${total}）；不回退声纹识别`, kind: 'ok' }
-          : { short: '识别方式：游戏内获取 + 声纹回退', text: `游戏内获取可用：音频锚点已对上（${got}/${total}）；对不上时回退声纹识别`, kind: 'ok' }
+          ? { short: '识别方式：只用游戏内获取（无锚点）', text: '只用游戏内获取（组件已加载，但没匹配到音频锚点；不会有字幕）', kind: 'fingerprint' }
+          : { short: '识别方式：声纹识别（无锚点）', text: '声纹识别（游戏内获取组件已加载，但没匹配到音频锚点）', kind: 'fingerprint' }
       }
-      if (radio === 'true' || speech === 'true') {
+      const { resolved, total, radio, speech } = summary
+      if (radio && speech) {
         return only
-          ? { short: '识别方式：只用游戏内获取（部分锚点）', text: `只用游戏内获取（部分锚点 ${got}/${total}）；没有锚点的音频不会有字幕`, kind: 'partial' }
-          : { short: '识别方式：游戏内获取（部分）+ 声纹', text: `游戏内获取部分可用：音频锚点 ${got}/${total}；其余回退声纹识别`, kind: 'partial' }
+          ? { short: '识别方式：只用游戏内获取', text: `只用游戏内获取（音频锚点已对上 ${resolved}/${total}）；不回退声纹识别`, kind: 'ok' }
+          : { short: '识别方式：游戏内获取 + 声纹回退', text: `游戏内获取可用：音频锚点已对上（${resolved}/${total}）；对不上时回退声纹识别`, kind: 'ok' }
+      }
+      if (radio || speech) {
+        return only
+          ? { short: '识别方式：只用游戏内获取（部分锚点）', text: `只用游戏内获取（部分锚点 ${resolved}/${total}）；没有锚点的音频不会有字幕`, kind: 'partial' }
+          : { short: '识别方式：游戏内获取（部分）+ 声纹', text: `游戏内获取部分可用：音频锚点 ${resolved}/${total}；其余回退声纹识别`, kind: 'partial' }
       }
       return only
-        ? { short: '识别方式：只用游戏内获取（锚点不可用）', text: `只用游戏内获取（组件已加载，但音频锚点不可用：锚点 ${got}/${total}）`, kind: 'fingerprint' }
-        : { short: '识别方式：声纹识别（锚点不可用）', text: `声纹识别（游戏内获取组件已加载，但音频锚点不可用：锚点 ${got}/${total}）`, kind: 'fingerprint' }
+        ? { short: '识别方式：只用游戏内获取（锚点不可用）', text: `只用游戏内获取（组件已加载，但音频锚点不可用：锚点 ${resolved}/${total}）`, kind: 'fingerprint' }
+        : { short: '识别方式：声纹识别（锚点不可用）', text: `声纹识别（游戏内获取组件已加载，但音频锚点不可用：锚点 ${resolved}/${total}）`, kind: 'fingerprint' }
     }
     return only
       ? { short: '识别方式：只用游戏内获取（待确认）', text: '只用游戏内获取；进一次游戏后确认是否生效', kind: 'partial' }
@@ -3354,36 +3356,159 @@ function recognitionModeShort(): string {
   return recognitionModeInfo().short
 }
 
-/// 「从游戏里直接读取」开关旁边那行：文件、导出检查（能立刻查）加游戏内验证结果。
-function gameDataInlineStatus(): string {
+/// 探针的锚点健康度。优先读状态文件里的结构化字段（新版插件写的），
+/// 旧状态文件才退回从说明文字里抠。
+interface ProbeSummary {
+  resolved: number
+  total: number
+  radio: boolean
+  speech: boolean
+  wanted: boolean
+  /** 至少一条音频链路可用（电台或对白）。 */
+  usable: boolean
+}
+
+function probeSummary(): ProbeSummary | null {
+  const runtime = state.vicehook?.runtime ?? state.channelLive?.game_data
+  const probe = runtime?.parts?.probe
+  if (probe) {
+    return {
+      resolved: probe.resolved,
+      total: probe.total,
+      radio: probe.radio,
+      speech: probe.speech,
+      wanted: probe.wanted,
+      usable: probe.radio || probe.speech,
+    }
+  }
+  const detail = runtime?.detail ?? ''
+  const match = /game probe: anchors (\d+)\/(\d+)\s*\(radio=(true|false), speech=(true|false)(?:, wanted=(true|false))?\)/.exec(
+    detail,
+  )
+  if (!match) {
+    return /no usable anchors/i.test(detail)
+      ? { resolved: 0, total: 0, radio: false, speech: false, wanted: false, usable: false }
+      : null
+  }
+  const [, got, total, radio, speech, wanted] = match
+  return {
+    resolved: Number(got),
+    total: Number(total),
+    radio: radio === 'true',
+    speech: speech === 'true',
+    wanted: wanted === 'true',
+    usable: radio === 'true' || speech === 'true',
+  }
+}
+
+const yesNo = (value: boolean): string => (value ? '✓' : '✗')
+
+/// 一个频道当前走哪条识别路径：电台锚点喂电台与音乐，对白锚点喂 NPC 与警频。
+/// 能力缺失时自动模式回退声纹识别，「只用游戏内获取」则那个频道不会有字幕。
+function channelPathLabel(channel: string): string {
+  const mode = recognitionModeChoice(state.settings)
+  if (mode === 'voiceprint') return '识别路径：声纹识别'
+  const summary = probeSummary()
+  if (!summary) return ''
+  const ok = channel === 'radio' || channel === 'music' ? summary.radio : summary.speech
+  if (ok) return '识别路径：游戏内获取'
+  const fallback = getPath(state.settings, 'fingerprint_fallback') !== false
+  return fallback ? '识别路径：声纹回退' : '识别路径：没有字幕'
+}
+
+/// 每个频道当前实际走哪条识别路径：探针的三个能力分别喂哪几个频道。
+///
+/// 电台锚点 → 电台与播客 / 音乐歌词；对白锚点 → NPC 对白 / 警频播报；
+/// 通缉锚点 → 通缉星级（警情卡）。能力缺失时，自动模式回退声纹识别，
+/// 「只用游戏内获取」则那个频道不会有字幕。
+function recognitionPathLine(): string {
+  const mode = recognitionModeChoice(state.settings)
+  if (mode === 'voiceprint') return '当前路径：全部频道走声纹识别（不读取游戏数据）'
+  const summary = probeSummary()
+  if (!summary) return ''
+  const fallback = getPath(state.settings, 'fingerprint_fallback') !== false
+  const path = (ok: boolean, label: string): string => {
+    if (ok) return `${label} → 游戏内获取`
+    return fallback ? `${label} → 声纹回退` : `${label} → 没有字幕`
+  }
+  return [
+    '当前路径：',
+    [
+      path(summary.radio, '电台/音乐'),
+      path(summary.speech, 'NPC/警频'),
+      path(summary.wanted, '通缉星级'),
+    ].join(' · '),
+  ].join('')
+}
+
+/// 「识别方式」下面的结构化状态：分行列出可用性、组件与版本、每个频道当前
+/// 走的路径、逐条提示——不用再把一整句英文说明原样贴在界面上。
+function gameDataStatusLines(): string[] {
+  const lines: string[] = []
   const status = state.vicehook
-  if (!status && !state.channelLive?.game_data) return ''
-  const parts: string[] = []
+  const runtime = state.vicehook?.runtime ?? state.channelLive?.game_data
+  if (!status && !runtime) return lines
+
   if (status) {
     if (!status.installed) {
-      parts.push('ViceHook：未安装（可在「关于」页安装）')
+      lines.push('ViceHook：未安装（可在「关于」页安装）')
     } else {
       const version = status.version ? ` v${status.version}` : ''
       if (status.exports_ok) {
-        parts.push(`ViceHook${version}：导出齐全（${status.export_count ?? 0} 个导出）`)
+        lines.push(`ViceHook${version}：导出齐全（${status.export_count ?? 0} 个导出）`)
       } else {
         const missing = (status.missing ?? []).join('、')
-        parts.push(`ViceHook${version}：缺少导出 ${missing}（版本太旧或被裁剪，请到「关于」页更新）`)
+        lines.push(`ViceHook${version}：缺少导出 ${missing}（版本太旧或被裁剪，请到「关于」页更新）`)
       }
     }
   }
-  if (recognitionModeChoice(state.settings) === 'game_data' && status && (!status.installed || !status.exports_ok)) {
-    parts.push('只用游戏内获取需要先装好 ViceHook')
+  if (
+    recognitionModeChoice(state.settings) === 'game_data' &&
+    status &&
+    (!status.installed || !status.exports_ok)
+  ) {
+    lines.push('只用游戏内获取需要先装好 ViceHook')
   }
-  const runtime = gameDataRuntimeLine()
-  if (runtime) parts.push(runtime)
-  return parts.join(' · ')
+
+  if (runtime) {
+    const phrases: Record<string, string> = {
+      disabled: '未启用（识别方式选了「只用声纹识别」）',
+      waiting: '正在等待 ViceHook.dll 被加载',
+      not_loaded: '未加载 —— 游戏进程里没有 ViceHook.dll',
+      incompatible: '不兼容 —— ViceHook 缺少需要的导出函数',
+      attached: '已连接 —— 游戏内获取可用',
+    }
+    const summary = probeSummary()
+    const probeText = summary
+      ? `探针锚点 ${summary.resolved}/${summary.total} · 电台 ${yesNo(summary.radio)} 对白 ${yesNo(summary.speech)} 通缉 ${yesNo(summary.wanted)}`
+      : ''
+    lines.push(
+      ['游戏内验证：', phrases[runtime.state] ?? runtime.label, probeText ? ` · ${probeText}` : '']
+        .join('')
+        .trim(),
+    )
+    const parts = runtime.parts
+    const build: string[] = []
+    if (parts?.vicehook) build.push(`组件版本 ViceHook ${parts.vicehook}`)
+    if (parts?.game_build) build.push(`游戏构建 ${parts.game_build}`)
+    if (build.length) lines.push(build.join(' · '))
+    const path = recognitionPathLine()
+    if (path) lines.push(path)
+    for (const notice of parts?.notices ?? []) {
+      lines.push(`提示：${notice.code} — ${notice.detail}`)
+    }
+  }
+  return lines
 }
 
 /// 只更新开关旁边那行，不整页重绘（频道页每 650ms 轮询一次）。
 function patchGameDataStatus(): void {
   const element = document.getElementById('game-data-status')
-  if (element) element.textContent = gameDataInlineStatus()
+  if (element) {
+    element.innerHTML = gameDataStatusLines()
+      .map((line) => `<span class="setting-desc">${esc(line)}</span>`)
+      .join('')
+  }
   patchRecognitionMode()
 }
 
@@ -3406,6 +3531,16 @@ function gameDataRuntimeLine(): string {
   const phrase = phrases[runtime.state] ?? runtime.label
   const when = runtime.at ? new Date(runtime.at * 1000).toLocaleString() : ''
   const parts = [`游戏内验证：${phrase}`]
+  const summary = probeSummary()
+  if (summary) {
+    parts.push(
+      `探针锚点 ${summary.resolved}/${summary.total} · 电台 ${yesNo(summary.radio)} 对白 ${yesNo(summary.speech)} 通缉 ${yesNo(summary.wanted)}`,
+    )
+  }
+  const build: string[] = []
+  if (runtime.parts?.vicehook) build.push(`组件版本 ViceHook ${runtime.parts.vicehook}`)
+  if (runtime.parts?.game_build) build.push(`游戏构建 ${runtime.parts.game_build}`)
+  parts.push(...build)
   if (runtime.detail) parts.push(runtime.detail)
   if (when) parts.push(when)
   return parts.join(' · ')

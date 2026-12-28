@@ -991,6 +991,9 @@ fn runtime_game_data(directory: &Path) -> Value {
             "label": state.state.label(),
             "detail": state.detail,
             "at": state.at,
+            // 结构化信息：组件版本、游戏构建、锚点健康度、提示。界面直接读这些
+            // 字段显示，不用从 detail 那句人话里抠。
+            "parts": state.parts,
         }),
         None => Value::Null,
     }
