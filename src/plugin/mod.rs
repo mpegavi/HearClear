@@ -1117,6 +1117,9 @@ fn match_audio(
     let mut npc_speakers = crate::npc_speakers::NpcSpeakerNumbers::default();
     let mut npc_groups = crate::npc_speakers::NpcGroups::default();
     let mut npc_topics = NpcTopicMemory::default();
+    // 主对话最近一次的话题与时刻：当前句暂时不在屏上（句间停顿）时沿用，
+    // 让同一场对话的上下文照常留着。
+    let mut last_main_topic: Option<(u32, Instant)> = None;
     // 最近几拍探针的（是否新鲜, 语音条数, 带身份条数, 能对上字幕库的条数, 当前话题），
     // 写进日志便于排查编号缺失与漏字幕。
     let mut npc_probe_log: Vec<(bool, usize, usize, usize, Option<u32>)> = Vec::new();
@@ -1662,7 +1665,7 @@ fn match_audio(
                 // 当前句缺省：最近的候选提成主行（满亮），不再只剩次行那么淡。
                 if current.is_none() && !extras.is_empty() {
                     let nearest = extras.remove(0);
-                    current_meta = Some((nearest.speaker, nearest.distance));
+                    current_meta = Some((nearest.speaker, nearest.distance, nearest.elapsed));
                     current = Some(nearest.caption);
                     stats.had_caption = true;
                 }
@@ -1670,6 +1673,21 @@ fn match_audio(
                     .as_ref()
                     .and_then(|caption| npc_topics.placement(&stream, &caption.audio_id, now));
                 let current_topic = current_placement.map(|(topic, _, _)| topic);
+                if let Some(topic) = current_topic {
+                    last_main_topic = Some((topic, now));
+                }
+                // 当前句暂时不在屏上（句间停顿、阅读停留到期）时沿用刚才的主话题：
+                // `caption_history = keep` 下历史句还在屏上，之前会被当成「没有
+                // 话题」把上下文从 5 句收成 1 句。当前句本身在屏但没有话题（临时
+                // 招呼 / 警员喊话）时仍按无话题处理。
+                let effective_topic = current_topic.or_else(|| {
+                    if current.is_some() {
+                        return None;
+                    }
+                    last_main_topic
+                        .filter(|(_, at)| now.saturating_duration_since(*at) <= NPC_TOPIC_MEMORY)
+                        .map(|(topic, _)| topic)
+                });
                 // 诊断：探针有没有给出带身份的语音（编号靠它），以及其中有多少条
                 // 能对上字幕库（对白库或警员库兜底）——`mapped < with_speaker`
                 // 说明库里没有这条，`mapped > 0` 却没上屏才该看可听性闸门。
@@ -1687,7 +1705,7 @@ fn match_audio(
                 if npc_probe_log.len() > 8 {
                     npc_probe_log.remove(0);
                 }
-                let main_group = current_topic
+                let main_group = effective_topic
                     .map(u64::from)
                     .unwrap_or(crate::npc_speakers::MAIN_GROUP);
                 // 对话目录里的开场句换了：新的一场对话开始，这一组的编号从 1 重新开始。
@@ -1733,33 +1751,37 @@ fn match_audio(
                 }
                 // 主对话的 topic 一旦成为当前对话，旧的其他对话分组里可能还留着
                 // 同一句；直接丢掉这一组，避免同一句在两个组里各显示一次。
-                if let Some(main_topic) = current_topic {
+                if let Some(main_topic) = effective_topic {
                     npc_groups.forget(u64::from(main_topic));
                 }
 
                 // 主对话组内编号：当前句和同组同时说话的所有人按「谁先开口」排序
-                // 编号（cue.start 早的先拿 1，后开口的 2、3…）；语音结束后探针
+                // 编号（先开始的先拿 1，后开口的 2、3…）；语音结束后探针
                 // 快照里没有这个说话人时，沿用这条录音在本组记住的编号。
+                // 同组其他人按「刚开口的在前」排（elapsed 越小越新），和主对话
+                // 数组「新的在前」的口径一致。
                 let mut same_topic_extras = same_topic_extras;
-                same_topic_extras.sort_by(|left, right| {
-                    left.caption.cue.start.total_cmp(&right.caption.cue.start)
-                });
+                same_topic_extras.sort_by(|left, right| left.elapsed.total_cmp(&right.elapsed));
                 let current_number;
                 let mut extra_numbers: Vec<Option<u8>> = vec![None; same_topic_extras.len()];
                 {
                     let mut entries: Vec<(f64, u8, usize, u32)> = Vec::new();
-                    if let Some(caption) = current.as_ref() {
+                    if current.is_some() {
                         entries.push((
-                            caption.cue.start,
+                            // 当前句没有探针读数时按「刚开口」算，排在同组其他人之后。
+                            current_meta.map(|(_, _, elapsed)| elapsed).unwrap_or(0.0),
                             0,
                             0,
-                            current_meta.map(|(speaker, _)| speaker).unwrap_or(0),
+                            current_meta.map(|(speaker, _, _)| speaker).unwrap_or(0),
                         ));
                     }
                     for (index, extra) in same_topic_extras.iter().enumerate() {
-                        entries.push((extra.caption.cue.start, 1, index, extra.speaker));
+                        entries.push((extra.elapsed, 1, index, extra.speaker));
                     }
-                    entries.sort_by(|left, right| left.0.total_cmp(&right.0));
+                    // 谁先开口谁拿 1：按已播时长从大到小（先开始的播得更久）；
+                    // 不同录音的 cue.start 都从 0 起，不能拿来比先后。相同时
+                    // 当前句排前（sort 稳定，当前句先入）。
+                    entries.sort_by(|left, right| right.0.total_cmp(&left.0));
                     let mut current_assigned = None;
                     for (_, slot, extra_index, speaker) in entries {
                         let caption = if slot == 0 {
@@ -1801,7 +1823,7 @@ fn match_audio(
                 // 同一场对话最近几句（压暗上下文，能看出这场对话在聊什么）。数组
                 // 按「新的在前」排；绘制端按高度取前 N 句后翻回旧→新，所以高度不够
                 // 时优先保住正在说和最新的句子，够了就多显示几句上下文。
-                if let Some(main_topic) = current_topic {
+                if let Some(main_topic) = effective_topic {
                     companions.retain(|line| {
                         npc_topics
                             .resolve(&stream, &line.audio_id, now)
@@ -1811,19 +1833,19 @@ fn match_audio(
                 }
                 const MAIN_CONTEXT_LINES: usize = 5;
                 let mut main_companions: Vec<(Caption, Option<u8>, bool)> = Vec::new();
-                let mut active_extras: Vec<(Caption, Option<u8>)> = same_topic_extras
+                // `same_topic_extras` 已按「刚开口的在前」排好，直接按这个顺序
+                // 放进主对话组（紧挨在当前句上方）。
+                let active_extras: Vec<(Caption, Option<u8>)> = same_topic_extras
                     .iter()
                     .enumerate()
                     .map(|(index, extra)| (extra.caption.clone(), extra_numbers[index]))
                     .collect();
-                active_extras
-                    .sort_by(|left, right| right.0.cue.start.total_cmp(&left.0.cue.start));
                 for (caption, number) in active_extras {
                     main_companions.push((caption, number, true));
                 }
                 // 有话题的对话保留同一话题的最近几句作上下文；没有话题（临时招呼 /
                 // 警员喊话）只保留上一句，免得把无关路人的话串成一场对话。
-                let history_lines: Vec<Caption> = if current_topic.is_some() {
+                let history_lines: Vec<Caption> = if effective_topic.is_some() {
                     companions
                         .iter()
                         .take(MAIN_CONTEXT_LINES)
@@ -1880,6 +1902,9 @@ fn match_audio(
                         .filter(|line| !already_shown(&shown_lines, &line.caption))
                         .collect();
                     let count = lines.len();
+                    if count == 0 {
+                        continue;
+                    }
                     let active_count = lines.iter().filter(|line| line.active).count();
                     npc_group_detail.push(format!("{active_count}/{count}"));
                     // 组内按时间从旧到新编号：先说话的人拿 1；显示顺序仍是
@@ -1905,9 +1930,7 @@ fn match_audio(
                         numbers.secondary.push(assigned[index]);
                         numbers.secondary_active.push(line.active);
                     }
-                    if count > 0 {
-                        numbers.secondary_groups.push(count);
-                    }
+                    numbers.secondary_groups.push(count);
                 }
                 numbers.current = current_number;
                 // 屏幕上已经没有任何 NPC 字幕了：无话题的主对话组当作结束，

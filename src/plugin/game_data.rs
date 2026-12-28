@@ -693,7 +693,10 @@ fn read_stations(api: &Api) -> Result<Vec<crate::game_identity::StationSlot>, St
             "vtable {vtable:?} != expected 0x{expected:X} (mgr=0x{mgr:X})"
         ));
     }
-    let count = read_game_u64(mgr + STATION_COUNT_OFFSET).unwrap_or(0) as usize;
+    // 数量是 32 位整数（LeonidaCue `rd(stations+0x840, U n)`）；紧跟着的 4 字节
+    // 是别的字段（实机里读成 u64 会得到 0xd1f1dca0000008d 这种高 32 位带垃圾
+    // 的值，低 32 位才是真数量）。按 u32 取。
+    let count = read_game_u32(mgr + STATION_COUNT_OFFSET).unwrap_or(0) as usize;
     if count == 0 || count > 256 {
         return Err(format!("count={count}"));
     }

@@ -4377,74 +4377,96 @@ fn dialogue_blocks(
     let mut available_for_fit = available_blocks;
     let (take_current, take_history, taken_per_group, main_hidden) = if kind == Module::Npc {
         // 按像素高度分配（不是按句数）：每行高度不同，按高度算才不会溢出面板。
-        let mut budget = available_blocks;
-        let mut taken_per_group: Vec<usize> = vec![0; secondary_groups.len()];
-        let mut take_current = false;
-        if let Some((rows, _, _)) = current.as_ref() {
-            let height = rows.height();
-            if height <= budget {
-                take_current = true;
-                budget -= height;
-            }
-        }
-        for (index, group) in secondary_groups.iter().enumerate() {
-            if group.is_empty() {
-                continue;
-            }
-            // 组内正在说的句子全保；这一组没人说话时保最新一句当上下文。
-            let active = group.iter().filter(|row| row.active).count();
-            let want = active.max(1).min(group.len());
-            let mut taken = 0usize;
-            while taken < want {
-                let header = if taken == 0 { GROUP_HEADER_HEIGHT } else { 0 };
-                let height = group[taken].rows.height() + header;
-                if height > budget {
-                    break;
+        // 和 `dialogue_stack_height` / `draw_dialogue_stack` 同一口径：块与块
+        // 之间还有 `edge` 间距，每组第一行上方带 `GROUP_HEADER_HEIGHT` 小标题——
+        // 都要算进预算，不然行选进来了却画到面板外（最下面的当前句会被裁掉）。
+        let fit = |budget_blocks: i32| -> (bool, usize, Vec<usize>, u8) {
+            let mut budget = budget_blocks.max(1);
+            let mut blocks = 0i32;
+            let mut taken_per_group: Vec<usize> = vec![0; secondary_groups.len()];
+            let mut take_current = false;
+            if let Some((rows, _, _)) = current.as_ref() {
+                if npc_block_fits(&mut budget, &mut blocks, rows.height(), false, edge) {
+                    take_current = true;
                 }
-                budget -= height;
-                taken += 1;
             }
-            taken_per_group[index] = taken;
-        }
-        // 主对话的上下文（新的在前）：正在说的同场说话人排在最前。
-        let mut take_history = 0usize;
-        for (rows, _, _, _) in &history {
-            let height = rows.height();
-            if height > budget {
-                break;
-            }
-            budget -= height;
-            take_history += 1;
-        }
-        // 余下高度轮转补给各组，补更早的上下文（近组先补）。
-        loop {
-            let mut progressed = false;
             for (index, group) in secondary_groups.iter().enumerate() {
-                if budget <= 0 {
+                if group.is_empty() {
+                    continue;
+                }
+                // 组内正在说的句子全保；这一组没人说话时保最新一句当上下文。
+                let active = group.iter().filter(|row| row.active).count();
+                let want = active.max(1).min(group.len());
+                let mut taken = 0usize;
+                while taken < want {
+                    let header = taken == 0;
+                    if !npc_block_fits(
+                        &mut budget,
+                        &mut blocks,
+                        group[taken].rows.height(),
+                        header,
+                        edge,
+                    ) {
+                        break;
+                    }
+                    taken += 1;
+                }
+                taken_per_group[index] = taken;
+            }
+            // 主对话的上下文（新的在前）：正在说的同场说话人排在最前。
+            let mut take_history = 0usize;
+            for (rows, _, _, _) in &history {
+                if !npc_block_fits(&mut budget, &mut blocks, rows.height(), false, edge) {
                     break;
                 }
-                let next = taken_per_group[index];
-                if next >= group.len() {
-                    continue;
-                }
-                let height = group[next].rows.height();
-                if height > budget {
-                    continue;
-                }
-                budget -= height;
-                taken_per_group[index] += 1;
-                progressed = true;
+                take_history += 1;
             }
-            if !progressed || budget <= 0 {
-                break;
+            // 余下高度轮转补给各组，补更早的上下文（近组先补）。
+            loop {
+                let mut progressed = false;
+                for (index, group) in secondary_groups.iter().enumerate() {
+                    if budget <= 0 {
+                        break;
+                    }
+                    let next = taken_per_group[index];
+                    if next >= group.len() {
+                        continue;
+                    }
+                    let header = next == 0;
+                    if npc_block_fits(
+                        &mut budget,
+                        &mut blocks,
+                        group[next].rows.height(),
+                        header,
+                        edge,
+                    ) {
+                        taken_per_group[index] += 1;
+                        progressed = true;
+                    }
+                }
+                if !progressed || budget <= 0 {
+                    break;
+                }
             }
+            let main_hidden = history
+                .iter()
+                .skip(take_history)
+                .filter(|(_, active, _, _)| *active)
+                .count()
+                .min(255) as u8;
+            (take_current, take_history, taken_per_group, main_hidden)
+        };
+        let (mut take_current, mut take_history, mut taken_per_group, mut main_hidden) =
+            fit(available_blocks);
+        // 主对话被高度裁掉活跃句时要补一行「当前对话 +N 人」小标题：把标题高度
+        // 从预算里扣掉再排一次（和其它模块分支同一做法）。
+        if main_hidden > 0
+            && (take_history > 0 || take_current)
+            && available_blocks > GROUP_HEADER_HEIGHT
+        {
+            (take_current, take_history, taken_per_group, main_hidden) =
+                fit(available_blocks - GROUP_HEADER_HEIGHT);
         }
-        let main_hidden = history
-            .iter()
-            .skip(take_history)
-            .filter(|(_, active, _, _)| *active)
-            .count()
-            .min(255) as u8;
         (take_current, take_history, taken_per_group, main_hidden)
     } else {
         loop {
@@ -4609,6 +4631,26 @@ fn blocks_have_divider(blocks: &[DialogueBlock]) -> bool {
         }
     }
     false
+}
+
+/// NPC 分支按像素高度选块时扣掉一块的代价：行高 +（组首行的）小标题 +
+/// 与上一块的 `edge` 间距（第一块没有间距）。和 `dialogue_stack_height` /
+/// `draw_dialogue_stack` 同一口径。
+fn npc_block_fits(
+    budget: &mut i32,
+    blocks: &mut i32,
+    height: i32,
+    header: bool,
+    edge: i32,
+) -> bool {
+    let gap = if *blocks > 0 { edge } else { 0 };
+    let cost = height + if header { GROUP_HEADER_HEIGHT } else { 0 } + gap;
+    if cost > *budget {
+        return false;
+    }
+    *budget -= cost;
+    *blocks += 1;
+    true
 }
 
 /// 一叠字幕块的总高度（行高之和 + 组标题 + 块间距 + 可能的分隔线）。
@@ -7463,6 +7505,26 @@ mod police_card_text_tests {
         // 压暗只动 alpha，三个颜色通道保持原样。
         assert_eq!(scale_alpha([10, 200, 30, 255], 70), [10, 200, 30, 70]);
         assert_eq!(scale_alpha([10, 200, 30, 128], 0), [10, 200, 30, 0]);
+    }
+
+    #[test]
+    fn npc_budget_counts_edge_gaps_and_group_headers() {
+        // 每块扣行高 +（组首行的）18px 标题 + 与上一块的 6px 间距——和
+        // `dialogue_stack_height` / `draw_dialogue_stack` 同一口径，否则选了
+        // 放不下的块，最下面的当前句会被画到面板外。
+        let (mut budget, mut blocks) = (300, 0);
+        assert!(npc_block_fits(&mut budget, &mut blocks, 30, false, 6));
+        assert_eq!(budget, 270, "first block has no gap");
+        assert!(npc_block_fits(&mut budget, &mut blocks, 30, false, 6));
+        assert_eq!(budget, 234, "second block pays the 6px gap");
+        assert!(npc_block_fits(&mut budget, &mut blocks, 30, true, 6));
+        assert_eq!(budget, 180, "group header costs 18px on top of gap");
+        // 第一个块就带组标题时也要扣标题；放不下时不扣预算、不计数。
+        let (mut budget, mut blocks) = (40, 0);
+        assert!(!npc_block_fits(&mut budget, &mut blocks, 30, true, 6));
+        assert_eq!((budget, blocks), (40, 0));
+        assert!(npc_block_fits(&mut budget, &mut blocks, 30, false, 6));
+        assert_eq!((budget, blocks), (10, 1));
     }
 
     /// 折行的分段文本不能把前面的文字重复带入后续行（截图里卡头曾出现两遍

@@ -744,9 +744,12 @@ struct SoundScan {
     buckets: u32,
     slots: u32,
     bucket_ok: u32,
+    /// vtable 与播放状态都对上的语音音效对象数（有 `vt_speech_sound` 锚点时走这条）。
+    vt_ok: u32,
+    /// 没有 vtable 锚点时退回接收器路径、起停标志 `flags & 0x25 == 1` 的槽位数。
     flags_ok: u32,
     accepted: u32,
-    /// flags 过了之后被拒的三种原因（payload 读不到 / wave 非法 / 时长不合法）。
+    /// 通过校验之后被拒的三种原因（payload 读不到 / wave 非法 / 时长不合法）。
     bad_payload: u32,
     bad_wave: u32,
     bad_time: u32,
@@ -814,14 +817,46 @@ fn active_sounds(
             let Some(address) = base.checked_add(slot * stride as usize) else {
                 continue;
             };
-            // 槽位必须属于这个 bucket（上游同样的校验）：不校验就会把别的结构
-            // 当成声音读，读出来的时长是几十天那种 nonsense。
-            if mem.u8(address + 0x7E) != Some(bucket_id as u8) {
-                continue;
+            let bucket_tag = mem.u8(address + 0x7E) == Some(bucket_id as u8);
+            if bucket_tag {
+                scan.bucket_ok += 1;
             }
-            scan.bucket_ok += 1;
-            let Some(request) = mem.u16(address + 0xD4).map(|index| index as usize) else {
-                continue;
+            let request = if let Some(vt) = anchors.vt_speech_sound {
+                // 语音音效对象（SpeechSound）：vtable `0x65F93A0`、+0xFE 播放状态
+                // （& 3 == 2 才是在播）、+0x128 才是带 wave/container 的请求下标。
+                // +0xD4 那个请求只带起停标志，payload 里的 wave 恒为 0（4.36 日志：
+                // flags_ok 全过、wave 全拒），不能拿它读 wave/container。
+                if mem.ptr(address) != Some(vt)
+                    || mem.u8(address + 0xFE).is_none_or(|state| state & 3 != 2)
+                {
+                    continue;
+                }
+                scan.vt_ok += 1;
+                let Some(request) = mem.u16(address + 0x128).map(usize::from) else {
+                    scan.bad_payload += 1;
+                    continue;
+                };
+                request
+            } else {
+                // 没有 vtable 锚点时退回接收器那条路径：槽位必须属于这个 bucket
+                // （上游同样的校验）+ +0xD4 请求 + +0x63A 起停标志。
+                if !bucket_tag {
+                    continue;
+                }
+                let Some(request) = mem.u16(address + 0xD4).map(usize::from) else {
+                    continue;
+                };
+                let Some(payload) = requests.checked_add(request * req_stride as usize) else {
+                    continue;
+                };
+                let Some(flags) = mem.u8(payload + 0x63a) else {
+                    continue;
+                };
+                if flags & 0x25 != 1 {
+                    continue;
+                }
+                scan.flags_ok += 1;
+                request
             };
             if request >= request_count {
                 continue;
@@ -829,14 +864,6 @@ fn active_sounds(
             let Some(payload) = requests.checked_add(request * req_stride as usize) else {
                 continue;
             };
-            // 请求标志：只有正在播的（flags & 0x25 == 1）才算数。
-            let Some(flags) = mem.u8(payload + 0x63a) else {
-                continue;
-            };
-            if flags & 0x25 != 1 {
-                continue;
-            }
-            scan.flags_ok += 1;
             let Some([wave, _, container]) = mem.copy::<[u32; 3]>(payload) else {
                 scan.bad_payload += 1;
                 continue;
@@ -2835,10 +2862,11 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                 super::record(
                     &log,
                     &format!(
-                        "game probe: sounds scan buckets={} slots={} bucket_ok={} flags_ok={} accepted={} rej payload={} wave={} time={} sample_wave=0x{:08X} sample_time={}ms/{}ms",
+                        "game probe: sounds scan buckets={} slots={} bucket_ok={} vt_ok={} flags_ok={} accepted={} rej payload={} wave={} time={} sample_wave=0x{:08X} sample_time={}ms/{}ms",
                         scan.buckets,
                         scan.slots,
                         scan.bucket_ok,
+                        scan.vt_ok,
                         scan.flags_ok,
                         scan.accepted,
                         scan.bad_payload,

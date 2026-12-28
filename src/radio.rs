@@ -253,6 +253,9 @@ pub struct NearbyCaption {
     pub caption: Caption,
     pub speaker: u32,
     pub distance: f32,
+    /// 这段语音已经播了多少秒（`GameSpeech.elapsed`）。同场对话里同时说话的
+    /// 几个人靠它比「谁先开口」——不同录音的 `cue.start` 都从 0 起，没法比较。
+    pub elapsed: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -455,6 +458,20 @@ fn police_ambient_suppressed(
         PoliceTrigger::Auto => {
             matches!(crate::wanted::player_stars(), Some(0)) && !receiver.audible()
         }
+    }
+}
+
+/// 这条警频能不能写进警情事实（警情卡 / 警情动态）。
+///
+/// 上游 `if wanted > 0 { apply_annotation(...) }`：无星时（即使 `auto` 档下
+/// 听到环境警频、字幕照常上屏）通报只是环境背景，不写进警情卡，也不开新的
+/// 警情轮次。消星后的残留追捕（evasion 分数还没掉下来）仍算追捕期间。
+/// 读不到星级（`None`，例如没开「游戏内获取」）时不拦截，保持原来的行为。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn police_intel_allowed() -> bool {
+    match crate::wanted::player_stars() {
+        Some(0) => crate::wanted::pursuit_active(),
+        _ => true,
     }
 }
 
@@ -2763,6 +2780,10 @@ struct Police {
     /// 不再重放识别事件与报告查询；只有确定结果才结案，数据库读取错误
     /// 等暂态失败保留重试机会（C02）。
     observations: ObservationLog,
+    /// 0 星环境警频（只上字幕、没写进警情事实）里最近的一条，以及记下的时刻：
+    /// 追捕在这句还新鲜时开始的话，补写它本该带来的情报（上游在 `wanted > 0`
+    /// 时对仍在播的剪辑 `apply_annotation`）。
+    pending_intel: Option<(Match, std::time::Instant)>,
 }
 
 /// 同一发生实例的一次观察缓存状态。
@@ -2945,6 +2966,7 @@ impl Police {
             catalog_error_reported: false,
             degraded_notice: false,
             observations: ObservationLog::default(),
+            pending_intel: None,
         }
     }
 
@@ -2980,13 +3002,36 @@ impl Police {
                 }),
             );
         }
-        let result = self.status.observe_outcome(
-            self.catalog.as_ref(),
-            audio_id,
-            onset,
-            matched.observed_at,
-            || library.aliases(audio_id),
-        );
+        if !police_intel_allowed() {
+            // 无星环境警频：字幕照常上屏（`auto` 档听到的），但不写警情事实——
+            // 上游只在 `wanted > 0` 时才 `apply_annotation`，环境喊话不会开新的
+            // 警情轮次，也不会把无关的描述摆上警情卡。记下这一句，追捕在这句还
+            // 新鲜时开始时由 `flush_pending_intel` 补报。
+            self.observations.settle(index);
+            self.pending_intel = Some((matched, std::time::Instant::now()));
+            if crate::trace::is_enabled() {
+                crate::trace::emit(
+                    "police.report",
+                    serde_json::json!({
+                        "channel": "police",
+                        "report_id": format!("rep-{audio_id}@{onset:.3}"),
+                        "occurrence_id": format!("occ-{audio_id}@{onset:.3}"),
+                        "audio_id": audio_id,
+                        "onset": onset,
+                        "confirmed_at": matched.observed_at,
+                        "lookup": "ambient",
+                        "alias_count": 0,
+                        "fact_count": 0,
+                        "accepted": false,
+                        "outcome": "ambient",
+                        "terminal": false,
+                        "audio_time": matched.observed_at,
+                    }),
+                );
+            }
+            return;
+        }
+        let result = self.report_intel(library, matched);
         // 暂态失败（读取错误、没有可用的元数据目录）不能登记成「已见过」：
         // 节流一秒后再试，既不会每拍砸数据库，也不会把这一句永久判死。
         if outcome_is_retryable(&result) {
@@ -2995,6 +3040,19 @@ impl Police {
         } else {
             self.observations.settle(index);
         }
+    }
+
+    /// 查这条警频的报告并交给警情状态机（写事实 / 开新的警情轮次）。
+    fn report_intel(&mut self, library: &Library, matched: Match) -> Result<ObserveOutcome> {
+        let audio_id = &library.tracks[&matched.track].id;
+        let onset = matched.observed_at - matched.position;
+        let result = self.status.observe_outcome(
+            self.catalog.as_ref(),
+            audio_id,
+            onset,
+            matched.observed_at,
+            || library.aliases(audio_id),
+        );
         match &result {
             Err(error) => {
                 if !self.catalog_error_reported {
@@ -3013,8 +3071,34 @@ impl Police {
             // 成功、空报告、重复、太旧、查无此资产：语义上已确定，结案。
             Ok(_) => {}
         }
+        result
+    }
+
+    /// 追捕开始后，把刚才被当作 0 星环境警频、还没写进警情事实的那一句补报上。
+    ///
+    /// 只在记下后几秒内补：上游是剪辑还在播的时候 `wanted > 0` 才 apply 它的
+    /// annotation；已经播完很久的旧通报补出来只是旧闻。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn flush_pending_intel(&mut self, library: &Library) {
+        if !police_intel_allowed() {
+            return;
+        }
+        let Some((matched, recorded)) = self.pending_intel.take() else {
+            return;
+        };
+        if recorded.elapsed() > PENDING_INTEL_TTL || !library.tracks.contains_key(&matched.track) {
+            return;
+        }
+        let result = self.report_intel(library, matched);
+        if outcome_is_retryable(&result) {
+            // 暂态失败：放回去下一拍再试（超过时限自然丢弃）。
+            self.pending_intel = Some((matched, recorded));
+        }
     }
 }
+
+/// 0 星环境警频记下后，多久之内追捕开始还补它的情报。
+const PENDING_INTEL_TTL: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// 一次观察的结果是不是「还能再试」（方案 C02）。
 ///
@@ -5297,6 +5381,7 @@ impl Radio {
                 caption,
                 speaker: speech.speaker,
                 distance: speech.distance,
+                elapsed: speech.elapsed,
             });
         }
         found.sort_by(|left, right| left.distance.total_cmp(&right.distance));
@@ -14055,6 +14140,8 @@ impl Radio {
                 detector.reset();
             }
             police.early.clear();
+            // 上一段音频里没写进情报的环境警频也作废。
+            police.pending_intel = None;
             // 序列里的假设、跟随者与「已发布到哪里」都绑在上一段音频上，
             // 采集重开之后它们全是过期结论。
             if let Some(sequence) = &mut police.sequence {
@@ -14226,6 +14313,25 @@ mod tests {
             PoliceTrigger::Auto,
             PoliceReceiver::Silent
         ));
+    }
+
+    #[test]
+    fn ambient_police_intel_is_gated_on_pursuit() {
+        // 无星且不在追捕：环境警频只上字幕，不写警情事实（上游 wanted > 0 才
+        // apply_annotation）；追捕残留（消星后的 evasion 分数）仍算追捕期间。
+        crate::wanted::set_pursuit_active(false);
+        crate::wanted::set_player_stars(Some(0));
+        assert!(!police_intel_allowed());
+        crate::wanted::set_pursuit_active(true);
+        assert!(police_intel_allowed());
+        // 有星：照常写情报。
+        crate::wanted::set_pursuit_active(false);
+        crate::wanted::set_player_stars(Some(2));
+        assert!(police_intel_allowed());
+        // 读不到星级：不拦截（保持原来的行为）。
+        crate::wanted::set_player_stars(None);
+        assert!(police_intel_allowed());
+        crate::wanted::set_pursuit_active(false);
     }
 
     #[test]
@@ -16974,12 +17080,12 @@ impl Stream {
         self.radio.game_extra_captions(snapshot, current, limit)
     }
 
-    /// 探针里这条 audio_id 对应的说话人身份与距离（主行用；指纹命中的句子没有）。
+    /// 探针里这条 audio_id 对应的说话人身份、距离与已播秒数（主行用；指纹命中的句子没有）。
     pub fn speech_meta(
         &self,
         snapshot: &crate::game_identity::GameAudioSnapshot,
         audio_id: &str,
-    ) -> Option<(u32, f32)> {
+    ) -> Option<(u32, f32, f64)> {
         if !snapshot.fresh() {
             return None;
         }
@@ -17005,7 +17111,7 @@ impl Stream {
                 .get(&track)
                 .is_some_and(|entry| entry.id == audio_id)
             {
-                return Some((speech.speaker, speech.distance));
+                return Some((speech.speaker, speech.distance, speech.elapsed));
             }
         }
         None
@@ -17552,6 +17658,11 @@ impl Stream {
         }
         if let Some(police) = &mut self.radio.police {
             police.status.set_wanted_stars(stars);
+        }
+        // 追捕（星级或警情分数）刚起来：把刚才只上字幕、没写情报的那句环境
+        // 警频补报给警情状态机（几秒内有效，见 `flush_pending_intel`）。
+        if let Some(police) = &mut self.radio.police {
+            police.flush_pending_intel(&self.radio.library);
         }
         cleared
     }

@@ -363,6 +363,7 @@ mod tests {
             caption: caption(id, start, id),
             speaker,
             distance,
+            elapsed: 0.0,
         }
     }
 
