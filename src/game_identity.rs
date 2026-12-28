@@ -142,13 +142,25 @@ pub struct StationSlot {
 }
 
 static STATIONS: std::sync::Mutex<Option<Arc<Vec<StationSlot>>>> = std::sync::Mutex::new(None);
+/// 站台表内容变化版本号（`publish_stations` 内容真的变了才加一），频道按它
+/// 和探针快照版本一起缓存身份匹配结果。
+static STATIONS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 游戏数据探针（脚本线程）写入最近一次读到的电台接收器表。
 /// `None` 表示还没读到（或这张表读不到）。
 pub fn publish_stations(stations: Option<Vec<StationSlot>>) {
     if let Ok(mut slot) = STATIONS.lock() {
-        *slot = stations.map(Arc::new);
+        let changed = slot.as_deref().map(Vec::as_slice) != stations.as_deref();
+        if changed {
+            *slot = stations.map(Arc::new);
+            STATIONS_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
+}
+
+/// 站台表内容版本号（内容变了才递增）。
+pub fn stations_version() -> u64 {
+    STATIONS_VERSION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 电台站台表最近一次读到的结果（`None` = 还没读到 / 读不到）。
@@ -164,12 +176,24 @@ pub fn stations() -> Option<Arc<Vec<StationSlot>>> {
 pub struct GameRadioState {
     pub entry_hash: u32,
     pub stream_hash: u32,
+    /// 当前站台序号（电台元数据 `+0x08`），诊断日志用。
+    pub station: u32,
     pub position: f64,
     pub duration: f64,
     /// 播放条目对象（slot+0x2F8）最前面的几个 32 位字段。录音哈希（音乐）在 +0x08；
     /// 电台节目（台标/口播/广告/新闻）的哈希在库里对不上时，这几个字段里往往还带着
     /// 能对上的 waveform/stream 身份（参考实现同样会扫这些字段）。
     pub entry_words: [u32; 8],
+}
+
+/// 音频引擎活动音源池里的一个正在播的音源（LeonidaCue live source pool）。
+///
+/// 比声音池更底层：每个活跃节点带着当前流的低 29 位 stream 号与播放进度，
+/// 能补站台表 / 声音池之外的场所音乐、DJ 插播等非站台音源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveSource {
+    pub stream: u32,
+    pub elapsed_ms: u32,
 }
 
 /// 音频引擎里一个正在播的 sound（声音池里的一个槽位）。
@@ -207,6 +231,39 @@ pub struct ProbeHealth {
     pub wanted: bool,
 }
 
+/// 警频接收器可听性（参考 LeonidaSub `engine/police/receiver.rs`）。
+///
+/// 0 星时「自动」模式据此判断一条警频是不是玩家真的听得到的：所乘车辆的
+/// 警用前台声音、或附近车辆/行人的空间接收器在有效监听距离内才算可听。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoliceReceiver {
+    /// 没读到，或接收器锚点缺失 / 读取失败。
+    #[default]
+    Unavailable,
+    /// 前台声音确认来自玩家所乘车辆（`vehicle_fe`）。
+    Frontend,
+    /// 附近车辆或行人的空间接收器（`vehicle_pos` / `ped_pos`）。
+    Positional,
+    /// 有混音绑定，但没有符合条件的接收器。
+    Silent,
+}
+
+impl PoliceReceiver {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Frontend => "fe",
+            Self::Positional => "pos",
+            Self::Silent => "none",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    /// 玩家此刻听得到警频吗（`auto` 模式下无星时用来放行）。
+    pub fn audible(self) -> bool {
+        matches!(self, Self::Frontend | Self::Positional)
+    }
+}
+
 /// 探针一次轮询的完整结果；`updated` 为 `None` 表示还没读到。
 #[derive(Clone, Debug, Default)]
 pub struct GameAudioSnapshot {
@@ -217,6 +274,14 @@ pub struct GameAudioSnapshot {
     pub radio_off: bool,
     /// 音频引擎里正在播的声音（不含玩家电台槽位里那一条）。
     pub sounds: Vec<ActiveSound>,
+    /// 警频接收器可听性（0 星 Auto 模式用）。
+    pub police_receiver: PoliceReceiver,
+    /// 活动音源池里正在播的音源（stream 低 29 位 + 播放进度）。
+    pub live_sources: Vec<LiveSource>,
+    /// 游戏原生剧情字幕当前在屏行数（0–4，读不到为 0）。
+    pub native_subtitles: u8,
+    /// 游戏处于暂停 / 加载 / 过场 / 死亡等应挂起字幕的状态。
+    pub game_suspended: bool,
     /// 锚点健康度。
     pub health: ProbeHealth,
 }
@@ -512,6 +577,11 @@ impl GameIdentityIndex {
             if hits.len() > 1 {
                 return None;
             }
+            // 组合键没有命中时，先拿完整 wave 编号查唯一名称哈希（上游
+            // `by_unique_name_joaat`）：有唯一名称时即使带了声优也认。
+            if let Some(track) = lookup(&self.by_name, &wave) {
+                return Some(track);
+            }
             // 探针给了声音哈希却一条都没对上：说明不是这家人的录音，别再拿
             // 单独 stream 去乱认（stream 号在不同 bank 之间会重复）。
             // 只有路人库这样要求：警频的说话人字段不是身份键。
@@ -709,6 +779,37 @@ mod tests {
         assert_eq!(
             index.speech_track(0x1443, wave, [0x99999999, 0], 0xedf87aed, 2, false),
             Some(9)
+        );
+    }
+
+    /// 组合键没命中时，完整 wave 编号查唯一名称哈希（上游 `by_unique_name_joaat`）：
+    /// 即使带了声优、声优+stream 也没命中，唯一名称仍能认出来。
+    #[test]
+    fn npc_speech_falls_back_to_unique_wave_name_hash() {
+        let name = "unique_bark_ped";
+        let wave = joaat(name);
+        let info = format!(r#"{{"resolved_wave_name":"{name}"}}"#);
+        let index = GameIdentityIndex::build([(5, "bark_x".to_owned(), info)]);
+        assert_eq!(
+            index.speech_track(0x1443, wave, [0x11111111, 0], 0, 0, true),
+            Some(5)
+        );
+        // 两条 track 共用同一个名称时算冲突，不认。
+        let conflict = GameIdentityIndex::build([
+            (
+                5,
+                "bark_a".to_owned(),
+                format!(r#"{{"resolved_wave_name":"{name}"}}"#),
+            ),
+            (
+                6,
+                "bark_b".to_owned(),
+                format!(r#"{{"resolved_wave_name":"{name}"}}"#),
+            ),
+        ]);
+        assert_eq!(
+            conflict.speech_track(0x1443, wave, [0x11111111, 0], 0, 0, true),
+            None
         );
     }
 

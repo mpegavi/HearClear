@@ -329,9 +329,10 @@ export const tabs: TabDef[] = [
           {
             path: 'subtitle_styles.police_trigger',
             label: '警频显示范围',
-            desc: '只在追捕期间＝平时城里与玩家无关的环境警情不显示（默认）；总是显示＝环境警情也显示字幕',
+            desc: '自动＝有星/追捕时全部显示，无星时只显示确认听得到的（所乘车辆警用电台或附近警车/警员的接收器）；只在追捕期间＝无星时一律不显示；总是显示＝全部显示',
             control: 'segmented',
             options: [
+              { value: 'auto', label: '自动（听到才显示）' },
               { value: 'wanted-only', label: '只在追捕期间' },
               { value: 'always', label: '总是显示' },
             ],

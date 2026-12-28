@@ -204,16 +204,17 @@ fn npc_mode_from(code: u8) -> NpcMode {
 /// 警频显示范围（`settings::PoliceTrigger`）与热更新通道之间的编码。
 fn police_trigger_code(trigger: crate::settings::PoliceTrigger) -> u8 {
     match trigger {
-        crate::settings::PoliceTrigger::WantedOnly => 0,
-        crate::settings::PoliceTrigger::Always => 1,
+        crate::settings::PoliceTrigger::Auto => 0,
+        crate::settings::PoliceTrigger::WantedOnly => 1,
+        crate::settings::PoliceTrigger::Always => 2,
     }
 }
 
 fn police_trigger_from(code: u8) -> crate::settings::PoliceTrigger {
-    if code == 1 {
-        crate::settings::PoliceTrigger::Always
-    } else {
-        crate::settings::PoliceTrigger::WantedOnly
+    match code {
+        2 => crate::settings::PoliceTrigger::Always,
+        1 => crate::settings::PoliceTrigger::WantedOnly,
+        _ => crate::settings::PoliceTrigger::Auto,
     }
 }
 
@@ -1010,6 +1011,26 @@ impl NpcTopicMemory {
     }
 }
 
+/// 挂起 / 事件重置时立刻清掉这个频道在 HUD 上的字幕与派生状态。
+fn clear_channel_hud(shared: &Mutex<Hud>, channel: Channel) {
+    let Ok(mut hud) = shared.lock() else {
+        return;
+    };
+    let slot = channel as usize;
+    hud.captions[slot] = None;
+    hud.companions[slot].clear();
+    hud.secondary[slot].clear();
+    hud.numbers[slot] = CaptionNumbers::default();
+    if channel == Channel::Music {
+        hud.lyrics = None;
+    }
+    if channel == Channel::Police {
+        hud.police = None;
+        hud.police_upstream = None;
+        hud.police_broadcasts.reset();
+    }
+}
+
 fn match_audio(
     mut stream: Stream,
     channel: Channel,
@@ -1091,7 +1112,64 @@ fn match_audio(
     let mut effective_media_filter: Option<bool> =
         matches!(channel, Channel::Radio | Channel::Music)
             .then(|| controls.media_stereo_filter.load(Ordering::Relaxed));
+    // 事件边沿 / 游戏状态挂起的本地已见序号。
+    let mut last_reset_seq = game_data::event_reset().0;
+    let mut last_vehicle_seq = game_data::vehicle_event_seq();
+    let mut game_suspended_local = false;
     while is_enabled(&controls.enabled, channel) {
+        // 事件边沿：死亡 / 重生 / 存档（硬重置）与上下车（电台/音乐软重置）。
+        let (reset_seq, reset_code) = game_data::event_reset();
+        if reset_seq != last_reset_seq {
+            last_reset_seq = reset_seq;
+            stream.reset();
+            clear_channel_hud(shared, channel);
+            record(
+                log,
+                &format!(
+                    "{} game event reset: {}",
+                    channel.id(),
+                    game_data::reset_reason_name(reset_code)
+                ),
+            );
+        }
+        let vehicle_seq = game_data::vehicle_event_seq();
+        if vehicle_seq != last_vehicle_seq {
+            last_vehicle_seq = vehicle_seq;
+            if matches!(channel, Channel::Radio | Channel::Music) {
+                stream.reset_acoustic();
+                clear_channel_hud(shared, channel);
+                record(log, &format!("{} vehicle event: soft reset", channel.id()));
+            }
+        }
+        // 暂停 / 加载 / 过场 / 死亡等：挂起识别并清掉当前字幕。
+        let (game_suspended, game_suspended_hard) = game_audio::game_suspended();
+        if game_suspended {
+            if !game_suspended_local {
+                game_suspended_local = true;
+                if game_suspended_hard {
+                    stream.reset();
+                } else {
+                    stream.reset_acoustic();
+                }
+                clear_channel_hud(shared, channel);
+                record(
+                    log,
+                    &format!(
+                        "{} suspended by game state (hard={game_suspended_hard})",
+                        channel.id()
+                    ),
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        } else if game_suspended_local {
+            game_suspended_local = false;
+            stream.reset_acoustic();
+            record(
+                log,
+                &format!("{} resumed from game state suspension", channel.id()),
+            );
+        }
         // Notices are one-shot facts about the stream (bank unavailable, reset
         // stingers ready, ...). Drain them every tick, not just once at open, or
         // the non-police channels never log the ones raised after startup.
@@ -1122,6 +1200,7 @@ fn match_audio(
                     &format!(
                         "police trigger effective: {}",
                         match trigger {
+                            crate::settings::PoliceTrigger::Auto => "auto",
                             crate::settings::PoliceTrigger::WantedOnly => "wanted-only",
                             crate::settings::PoliceTrigger::Always => "always",
                         }
@@ -1772,6 +1851,11 @@ fn match_audio(
                     }
                 }
                 numbers.current = current_number;
+                // 屏幕上已经没有任何 NPC 字幕了：无话题的主对话组当作结束，
+                // 下一场路人开口编号从 1 重新开始（有 topic 的组仍按开场句/空闲重置）。
+                if current.is_none() && companions.is_empty() && secondary.is_empty() {
+                    npc_speakers.reset_group(crate::npc_speakers::MAIN_GROUP);
+                }
             }
             if channel == Channel::Npc && now >= npc_log_at {
                 npc_log_at = now + Duration::from_secs(2);

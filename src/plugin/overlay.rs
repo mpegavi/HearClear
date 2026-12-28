@@ -6,8 +6,8 @@ use crate::{
     caption_layout,
     hotkey::{KeyPress, Modifiers},
     hud_layout::{
-        compose_panels, preview_design_width, upstream_preview_scale, HudLayout, HudPanel, Module,
-        PanelContent,
+        compose_panels_with_subtitles, preview_design_width, upstream_preview_scale, HudLayout,
+        HudPanel, Module, PanelContent,
     },
     hud_motion::{self, Reveal},
     police_feed::{complete_rows, FeedEntry},
@@ -351,6 +351,8 @@ type PanelLayout = [Option<HudPanel>; Module::ALL.len()];
 struct LayoutInputs {
     viewport: [i32; 4],
     visible: [bool; Module::ALL.len()],
+    /// 原生剧情字幕在屏行数（多行时下方避让带变高）。
+    native_subtitles: u8,
 }
 
 /// 建立一个覆盖层窗口：GPU 路径用 DirectComposition 交换链呈现，窗口不能是
@@ -3415,15 +3417,23 @@ impl Window {
             ];
             let [radio_panel, lyrics_panel, npc_panel, broadcast_panel, card_panel] = active_bounds
                 .map(|viewport| {
+                    let native_subtitles = super::game_audio::native_subtitles();
                     let inputs = LayoutInputs {
                         viewport,
                         visible: active,
+                        native_subtitles,
                     };
                     if last_layout
                         .as_ref()
                         .is_none_or(|(previous, _)| *previous != inputs)
                     {
-                        let panels = compose_panels(viewport, &settings, layout.as_ref(), active);
+                        let panels = compose_panels_with_subtitles(
+                            viewport,
+                            &settings,
+                            layout.as_ref(),
+                            active,
+                            native_subtitles,
+                        );
                         last_layout = Some((inputs, panels));
                     }
                     last_layout

@@ -7,10 +7,10 @@
 
 use std::{
     collections::HashMap,
-    ffi::c_void,
+    ffi::{c_char, c_void, CString},
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         Mutex, OnceLock,
     },
     thread,
@@ -47,6 +47,33 @@ type GetGameBuildName = unsafe extern "system" fn(*mut u8, i32) -> i32;
 type MemRead = unsafe extern "system" fn(*const c_void, *mut c_void, usize) -> i32;
 type PatternFind = unsafe extern "system" fn(*const i8, *mut i32) -> *mut c_void;
 type GetGameImage = unsafe extern "system" fn(*mut usize) -> *mut c_void;
+/// ViceHook 游戏状态 / 剧情流 / 事件总线（全部 0.12+，gameState 0.32+）。
+type GameStateFn = unsafe extern "system" fn(*mut u32) -> u32;
+type GameInViewFn = unsafe extern "system" fn() -> i32;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct VhFlow {
+    pub(super) running: i32,
+    pub(super) ticking: i32,
+    pub(super) busy: i32,
+    pub(super) active_nodes: i32,
+}
+type GetFlowStateFn = unsafe extern "system" fn(*mut VhFlow) -> i32;
+type VhEventHandler = unsafe extern "system" fn(*const c_char, *const c_char, *mut c_void);
+type EventSubscribeFn =
+    unsafe extern "system" fn(HMODULE, *const c_char, VhEventHandler, *mut c_void) -> i32;
+/// ViceHook 0.20+ 的游戏字段接口（`gameFieldGet` 仅脚本线程可读，`gameFieldInfo`
+/// 任意线程可问这版构建有没有这个字段）。
+type GameFieldGet = unsafe extern "system" fn(Entity, *const c_char, *mut f64) -> i32;
+type GameFieldInfo = unsafe extern "system" fn(*const c_char, *mut c_char, i32) -> i32;
+
+/// ViceHook 的 `Entity`：不透明的 16 字节句柄；世界字段传全 0（`Entity{}`）。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Entity {
+    a: u64,
+    b: u64,
+}
 
 /// ViceHook 的内存/特征扫描接口（0.12+），供游戏音频探针只读轮询使用。
 #[derive(Clone, Copy)]
@@ -70,6 +97,156 @@ struct Api {
     native_push: NativePush64,
     native_call: NativeCall,
     native_exists: NativeExists,
+    /// ViceHook 0.20+ 的 `gameFieldGet`（读 `police.heat_tier` 用；旧版没有）。
+    game_field_get: Option<GameFieldGet>,
+    /// 插件模块句柄（订阅事件用）。
+    module: HMODULE,
+    game_state: Option<GameStateFn>,
+    game_in_view: Option<GameInViewFn>,
+    get_flow_state: Option<GetFlowStateFn>,
+    event_subscribe: Option<EventSubscribeFn>,
+}
+
+/// 事件处理回调留下的边沿（序号递增，每个频道线程自己记上次看到的序号）：
+/// `player_died` / `player_spawned` / `save_done` 让各频道立刻清场（硬重置），
+/// `entered_vehicle` / `left_vehicle` 让电台/音乐清掉上一段（软重置）。
+static EVENT_RESET_SEQ: AtomicU64 = AtomicU64::new(0);
+static EVENT_RESET_CODE: AtomicU8 = AtomicU8::new(0);
+static EVENT_VEHICLE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 最近一次需要硬重置的事件 `(序号, 原因码)`；原因码 1 = died，2 = spawned，3 = save_done。
+pub(super) fn event_reset() -> (u64, u8) {
+    (
+        EVENT_RESET_SEQ.load(Ordering::Relaxed),
+        EVENT_RESET_CODE.load(Ordering::Relaxed),
+    )
+}
+
+pub(super) fn reset_reason_name(code: u8) -> &'static str {
+    match code {
+        1 => "player_died",
+        2 => "player_spawned",
+        3 => "save_done",
+        _ => "event",
+    }
+}
+
+/// 上下车事件序号（软重置电台/音乐）。
+pub(super) fn vehicle_event_seq() -> u64 {
+    EVENT_VEHICLE_SEQ.load(Ordering::Relaxed)
+}
+
+fn push_reset_event(code: u8) {
+    EVENT_RESET_CODE.store(code, Ordering::Relaxed);
+    EVENT_RESET_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 从事件 JSON 里读一个整数键（`"level":2`），不依赖 serde 兼容畸形输入。
+fn json_int(text: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let bytes = rest.as_bytes();
+    let mut index = 0usize;
+    let negative = bytes.first() == Some(&b'-');
+    if negative {
+        index = 1;
+    }
+    let digits_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == digits_start {
+        return None;
+    }
+    let value: i64 = rest[digits_start..index].parse().ok()?;
+    Some(if negative { -value } else { value })
+}
+
+unsafe extern "system" fn on_vice_event(name: *const c_char, json: *const c_char, _ctx: *mut c_void) {
+    if name.is_null() {
+        return;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }
+        .to_str()
+        .unwrap_or("");
+    let json = if json.is_null() {
+        ""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(json) }
+            .to_str()
+            .unwrap_or("")
+    };
+    match name {
+        "wanted_changed" => {
+            if let Some(level) = json_int(json, "level").filter(|level| (0..=6).contains(level)) {
+                crate::wanted::set_player_stars(Some(level as u8));
+            }
+        }
+        "player_died" => push_reset_event(1),
+        "player_spawned" => push_reset_event(2),
+        "save_done" => push_reset_event(3),
+        "entered_vehicle" | "left_vehicle" => {
+            EVENT_VEHICLE_SEQ.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// 探针线程读 ViceHook 的 `gameState` / `gameInView`（任意线程可调）。
+/// 返回 `(state bits, in_view)`；接口缺失时返回 `(0, true)`（不挂起）。
+pub(super) fn poll_game_state() -> (u32, bool) {
+    let Some(api) = API.get() else {
+        return (0, true);
+    };
+    let state = match api.game_state {
+        Some(function) => {
+            let mut known = 0u32;
+            unsafe { function(&mut known) }
+        }
+        None => 0,
+    };
+    let in_view = match api.game_in_view {
+        Some(function) => (unsafe { function() }) != 0,
+        None => true,
+    };
+    (state, in_view)
+}
+
+/// 剧情流状态（`getFlowState`；1.0.2.1 可用，调用会扫内存，别太频繁）。
+pub(super) fn poll_flow_state() -> Option<VhFlow> {
+    let api = API.get()?;
+    let function = api.get_flow_state?;
+    let mut flow = VhFlow::default();
+    (unsafe { function(&mut flow) } != 0).then_some(flow)
+}
+
+/// ViceHook 状态位（`VH_STATE_*`）：暂停 / 加载 / 过场 / 死亡等应该挂起字幕的状态。
+const VH_STATE_LOADING: u32 = 1;
+const VH_STATE_FADED_OUT: u32 = 2;
+const VH_STATE_FADING: u32 = 4;
+const VH_STATE_PAUSE_MENU: u32 = 16;
+const VH_STATE_PAUSED: u32 = 32;
+const VH_STATE_SWITCHING: u32 = 64;
+const VH_STATE_CUTSCENE: u32 = 128;
+const VH_STATE_DEAD: u32 = 256;
+const VH_STATE_NOT_READY: u32 = 0x8000_0000;
+/// 软挂起（暂停 / 过场 / 褪色）：清当前字幕与锁，保留警情事实。
+const SUSPEND_SOFT: u32 =
+    VH_STATE_FADED_OUT | VH_STATE_FADING | VH_STATE_PAUSE_MENU | VH_STATE_PAUSED | VH_STATE_CUTSCENE;
+/// 硬挂起（加载 / 死亡 / 未就绪 / 切角）：连警情事实一起清。
+const SUSPEND_HARD: u32 = VH_STATE_LOADING | VH_STATE_SWITCHING | VH_STATE_DEAD | VH_STATE_NOT_READY;
+
+/// 当前状态该不该挂起字幕；硬挂起时 `hard = true`。
+pub(super) fn state_suspends(state: u32) -> Option<bool> {
+    if state & SUSPEND_HARD != 0 {
+        Some(true)
+    } else if state & SUSPEND_SOFT != 0 {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 static API: OnceLock<Api> = OnceLock::new();
@@ -275,6 +452,13 @@ static WANTED_LEVEL_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static LAST_WANTED: AtomicI32 = AtomicI32::new(-1);
 /// 上一拍是否处于追捕中：消星之后警情分数还在时，靠它把追捕状态延续下去。
 static PURSUIT_SEEN: AtomicBool = AtomicBool::new(false);
+/// 玩家 `CPed*`（脚本线程解析后写，探针线程读警频接收器用）；0 = 还没解析到。
+static PLAYER_OBJECT: AtomicUsize = AtomicUsize::new(0);
+
+/// 探针线程取玩家 `CPed*`（警频接收器判定里的所乘车辆 / 监听归属要用）。
+pub(super) fn player_object() -> usize {
+    PLAYER_OBJECT.load(Ordering::Relaxed)
+}
 
 pub(super) fn set_wanted_helpers(
     resolve_ped: Option<usize>,
@@ -363,58 +547,88 @@ unsafe fn read_wanted_score(api: &Api) -> Option<i32> {
 /// 2. 脚本 native `GET_PLAYER_WANTED_LEVEL`；
 /// 3. 都不可用时沿用上一次有效星级。
 ///
-/// 返回 `(星级, 警情分数是否还在, 分数原值)`。星级是屏幕上的星数（消星后就是 0）；
-/// 警情分数（`LAW::GET_WANTED_SCORE`）在案发后、星级还没涨上去时就已经 > 0，
-/// 消星之后也可能还留一阵——围捕、逃脱通报就在那段时间里播出来，所以
-/// 「星级归零」不等于「追捕结束」。
-unsafe fn read_wanted(api: &Api) -> (Option<u8>, bool, Option<i32>) {
+/// 返回 `(星级, 是否处于 evasion, 警情分数原值, 残留热度原值)`。星级是屏幕上的
+/// 星数（消星后就是 0）；警情分数（`LAW::GET_WANTED_SCORE`）和消星后残留热度
+/// （ViceHook 游戏字段 `police.heat_tier`）大于 0 都算 evasion：案发后星级还没涨
+/// 上来、或空心闪星 / 消星后搜寻阶段，即使直接读数是 0 也按 1 星处理（对齐上游
+/// `scanner_player`），「星级归零」不等于「追捕结束」。
+unsafe fn read_wanted(api: &Api) -> (Option<u8>, bool, Option<i32>, Option<i32>) {
     let score = unsafe { read_wanted_score(api) };
-    let evasion = score.is_some_and(|score| score > 0);
+    let heat = unsafe { read_police_heat(api) }.map(|value| value.round() as i32);
+    let evasion = score.is_some_and(|score| score > 0) || heat.is_some_and(|value| value > 0);
+
     let ped = unsafe { player_ped(api) };
-    let mut direct_zero = false;
-    let mut object_zero = false;
-    if let Some((ped_a, ped_b)) = ped {
-        let resolve = RESOLVE_PED_HANDLE.load(Ordering::Relaxed);
-        let ped_ptr = if resolve != 0 {
+    let resolve = RESOLVE_PED_HANDLE.load(Ordering::Relaxed);
+    let ped_ptr = match ped {
+        Some((ped_a, ped_b)) if resolve != 0 => {
             let function: unsafe extern "C" fn(*const [u64; 2]) -> *mut std::ffi::c_void =
                 unsafe { std::mem::transmute(resolve) };
             let handle = [ped_a, ped_b];
-            let resolved = unsafe { function(&handle as *const [u64; 2]) };
-            resolved as usize
-        } else {
-            0
-        };
-        if ped_ptr >= 0x1_0000_0000 {
-            if let Some(level) = unsafe { ped_wanted_level(ped_ptr) } {
-                if (1..=6).contains(&level) {
-                    return (Some(level as u8), false, score);
-                }
-                direct_zero = level == 0;
-            }
-            if let Some(level) = unsafe { ped_wanted_object_level(ped_ptr) } {
-                if (1..=6).contains(&level) {
-                    return (Some(level as u8), false, score);
-                }
-                object_zero = level == 0;
-            }
+            (unsafe { function(&handle as *const [u64; 2]) }) as usize
         }
-    }
-    let native = ped.and_then(|ped| unsafe { player_wanted_level_native(api, ped) });
-    if let Some(level) = native.filter(|level| (0..=6).contains(level)) {
-        if level > 0 {
-            return (Some(level as u8), false, score);
-        }
-        return (Some(0), evasion, score);
-    }
-    if evasion {
-        return (Some(0), true, score);
-    }
-    if object_zero || direct_zero {
-        return (Some(0), false, score);
-    }
-    match LAST_WANTED.load(Ordering::Relaxed) {
-        level @ 0..=6 => (Some(level as u8), false, score),
-        _ => (None, false, score),
+        _ => 0,
+    };
+    // 探针线程读警频接收器要用玩家 CPed 指针。
+    PLAYER_OBJECT.store(
+        if ped_ptr >= 0x1_0000_0000 { ped_ptr } else { 0 },
+        Ordering::Relaxed,
+    );
+    let reads = crate::wanted::WantedReads {
+        direct: (ped_ptr >= 0x1_0000_0000)
+            .then(|| unsafe { ped_wanted_level(ped_ptr) })
+            .flatten(),
+        object: (ped_ptr >= 0x1_0000_0000)
+            .then(|| unsafe { ped_wanted_object_level(ped_ptr) })
+            .flatten(),
+        native: ped.and_then(|ped| unsafe { player_wanted_level_native(api, ped) }),
+        evasion,
+        last: match LAST_WANTED.load(Ordering::Relaxed) {
+            level @ 0..=6 => Some(level),
+            _ => None,
+        },
+    };
+    let (stars, active_evasion) = crate::wanted::resolve_wanted_level(&reads);
+    (stars, active_evasion, score, heat)
+}
+
+/// 读 `police.heat_tier`：消星之后还残留的热度（0–6，ViceHook 0.29.2 起的游戏
+/// 字段）。只能在脚本线程读；ViceHook < 0.20 没有 `gameFieldGet`，或这版构建
+/// 没有这个字段、读到无效值时返回 `None`。大于 0 时和警情分数一样算 evasion
+/// （空心闪星 / 搜寻阶段），同时写进日志。
+unsafe fn read_police_heat(api: &Api) -> Option<f64> {
+    let get = api.game_field_get?;
+    let name = b"police.heat_tier\0";
+    let mut value = 0.0f64;
+    let ok = unsafe { get(Entity::default(), name.as_ptr().cast(), &mut value) };
+    (ok != 0 && value.is_finite() && (0.0..=6.0).contains(&value)).then_some(value)
+}
+
+/// 启动日志用：问 ViceHook 这版构建有没有 `police.heat_tier` 字段（`gameFieldInfo`，
+/// 任意线程可调）。旧版没有 `gameFieldInfo` 时也写清楚。
+fn heat_field_status(hook: HMODULE) -> String {
+    let Some(info) = (unsafe { export::<GameFieldInfo>(hook, "gameFieldInfo") }) else {
+        return "no gameFieldInfo export (ViceHook < 0.20)".to_owned();
+    };
+    let name = b"police.heat_tier\0";
+    let mut text = [0u8; 160];
+    let status = unsafe {
+        info(
+            name.as_ptr().cast(),
+            text.as_mut_ptr().cast(),
+            text.len() as i32,
+        )
+    };
+    let end = text
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(text.len());
+    let detail = String::from_utf8_lossy(&text[..end]).trim().to_owned();
+    match status {
+        1 if detail.is_empty() => "available".to_owned(),
+        1 => format!("available ({detail})"),
+        0 if detail.is_empty() => "unavailable in this build".to_owned(),
+        0 => format!("unavailable in this build ({detail})"),
+        other => format!("unknown (code {other}: {detail})"),
     }
 }
 
@@ -544,18 +758,36 @@ unsafe extern "system" fn script_main() {
     let Some(api) = API.get() else {
         return;
     };
+    // 在脚本里订阅 ViceHook 事件总线（文档要求在脚本里订阅，不能在 DllMain）。
+    if let Some(subscribe) = api.event_subscribe {
+        for name in [
+            "wanted_changed",
+            "player_died",
+            "player_spawned",
+            "save_done",
+            "entered_vehicle",
+            "left_vehicle",
+        ] {
+            if let Ok(text) = CString::new(name) {
+                unsafe {
+                    subscribe(api.module, text.as_ptr(), on_vice_event, std::ptr::null_mut())
+                };
+            }
+        }
+    }
     // 上一拍的追捕状态与警情分数是否 > 0：用来抓「分数刚涨起来」和「刚消星」两个边沿。
     let mut pursuit_seen = PURSUIT_SEEN.load(Ordering::Relaxed);
     let mut score_previously_active = false;
     let mut last_wanted_at: Option<Instant> = None;
     loop {
         if crate::wanted::game_data_enabled() {
-            let (stars, evasion, score) = unsafe { read_wanted(api) };
+            let (stars, evasion, score, heat) = unsafe { read_wanted(api) };
             if let Some(level) = stars {
                 LAST_WANTED.store(i32::from(level), Ordering::Relaxed);
             }
             crate::wanted::set_player_stars(stars);
             crate::wanted::set_last_score(score);
+            crate::wanted::set_heat_tier(heat);
             // 电台接收器表（所有收音机，包括场景里的那台）：给电台/音乐频道用。
             crate::game_identity::publish_stations(read_stations(api));
             // 追捕 = 有星级；或者警情分数刚涨起来（案发后星级还没涨上去，第一条
@@ -581,6 +813,8 @@ unsafe extern "system" fn script_main() {
         } else {
             crate::wanted::set_player_stars(None);
             crate::wanted::set_last_score(None);
+            crate::wanted::set_heat_tier(None);
+            PLAYER_OBJECT.store(0, Ordering::Relaxed);
             crate::game_identity::publish_stations(None);
             crate::wanted::set_pursuit_active(false);
             PURSUIT_SEEN.store(false, Ordering::Relaxed);
@@ -705,6 +939,13 @@ fn attach(log: &Path, module: HMODULE) {
         native_push,
         native_call,
         native_exists,
+        // ViceHook 0.20+ 的游戏字段接口；旧版没有就只读不到 heat_tier，其余照常。
+        game_field_get: unsafe { export::<GameFieldGet>(hook, "gameFieldGet") },
+        module,
+        game_state: unsafe { export::<GameStateFn>(hook, "gameState") },
+        game_in_view: unsafe { export::<GameInViewFn>(hook, "gameInView") },
+        get_flow_state: unsafe { export::<GetFlowStateFn>(hook, "getFlowState") },
+        event_subscribe: unsafe { export::<EventSubscribeFn>(hook, "eventSubscribe") },
     };
     if API.set(api).is_err() {
         return;
@@ -729,6 +970,7 @@ fn attach(log: &Path, module: HMODULE) {
         .map(|version| unsafe { version() })
         .unwrap_or(0);
     let build = game_build_name(hook);
+    let heat_field = heat_field_status(hook);
     unsafe { register(module, Some(script_main)) };
     let memory = (|| {
         let mem_read = unsafe { export::<MemRead>(hook, "memRead") }?;
@@ -758,14 +1000,14 @@ fn attach(log: &Path, module: HMODULE) {
     crate::game_data_state::set(
         crate::game_data_state::Probe::Attached,
         format!(
-            "ViceHook {}; game build {build}; {probe}; {switch}",
+            "ViceHook {}; game build {build}; {probe}; {switch}; police.heat_tier: {heat_field}",
             describe_version(hook_version)
         ),
     );
     super::record(
         log,
         &format!(
-            "game data: ViceHook {} detected (game {}); wanted stars script registered, {probe}; setting game_data controls both",
+            "game data: ViceHook {} detected (game {}); wanted stars script registered, {probe}; police.heat_tier field: {heat_field}; setting game_data controls both",
             describe_version(hook_version),
             build
         ),

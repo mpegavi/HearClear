@@ -652,20 +652,38 @@ pub(crate) fn upstream_police_shares_anchor(
 
 /// 按视口与可见模块算出一组面板位置。
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 pub(crate) fn compose_panels(
     bounds: [i32; 4],
     settings: &Settings,
     layout: Option<&HudLayout>,
     active: [bool; Module::ALL.len()],
 ) -> [Option<HudPanel>; Module::ALL.len()] {
+    compose_panels_with_subtitles(bounds, settings, layout, active, 0)
+}
+
+/// 同 `compose_panels`，但按游戏原生剧情字幕当前在屏行数 `native_subtitles`
+/// 动态扩大下方保留的字幕带：没有 / 单行保持原位（76%–86%），多出一行往上多
+/// 占 4% 屏高（最多 3 行，64%–86%），自动摆放的面板会跟着上抬（像上游 v1.2.0
+/// 的原生对白避让）。
+#[cfg(any(windows, test))]
+pub(crate) fn compose_panels_with_subtitles(
+    bounds: [i32; 4],
+    settings: &Settings,
+    layout: Option<&HudLayout>,
+    active: [bool; Module::ALL.len()],
+    native_subtitles: u8,
+) -> [Option<HudPanel>; Module::ALL.len()] {
     let [x, y, width, height] = bounds;
     let mut obstacles = Vec::with_capacity(7);
-    // Reserve the game's usual subtitle band. HearClear has no live geometry for it.
+    let extra_rows = i32::from(native_subtitles.saturating_sub(1)).min(3);
+    let band_top = height * (76 - 4 * extra_rows) / 100;
+    let band_bottom = height * 86 / 100;
     obstacles.push([
         x + width / 10,
-        y + height * 76 / 100,
+        y + band_top,
         width * 8 / 10,
-        height * 10 / 100,
+        (band_bottom - band_top).max(height / 10),
     ]);
     let mut result = Module::ALL.map(|module| {
         let block = settings.subtitle_styles.blocks.get(module);

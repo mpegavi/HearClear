@@ -430,16 +430,32 @@ impl ResetCounts {
 /// scanner 播的都是城里各处跟玩家无关的环境警情——不显示字幕，也不写进警情卡。
 /// 读不到星级（`None`，例如没开「游戏内获取」）时不拦截，保持原来的行为。
 ///
-/// 星级归零不等于追捕结束：消星之后警情分数还会留一阵（上游
+/// 星级归零不等于追捕结束：消星之后警情分数 / 残留热度还会留一阵（上游
 /// `evasion_score_active`），那段时间里围捕、逃脱的通报仍然要显示，所以还要
 /// 看一眼追捕状态。
 ///
-/// 用户把警频设成「总是显示」时，闸门整个放开（`settings::PoliceTrigger`）。
+/// 三档（`settings::PoliceTrigger`）：
+/// - `Always`：闸门整个放开；
+/// - `WantedOnly`：无星且不在追捕时拦下；
+/// - `Auto`（默认，对齐上游 `caption_trigger = auto`）：无星时只有接收器判定
+///   玩家听得到（所乘车辆前台 / 附近空间接收器）的警频才放行。
 #[cfg_attr(not(windows), allow(dead_code))]
-fn police_ambient_suppressed(trigger: crate::settings::PoliceTrigger) -> bool {
-    trigger == crate::settings::PoliceTrigger::WantedOnly
-        && matches!(crate::wanted::player_stars(), Some(0))
-        && !crate::wanted::pursuit_active()
+fn police_ambient_suppressed(
+    trigger: crate::settings::PoliceTrigger,
+    receiver: crate::game_identity::PoliceReceiver,
+) -> bool {
+    use crate::settings::PoliceTrigger;
+    match trigger {
+        PoliceTrigger::Always => false,
+        PoliceTrigger::WantedOnly => {
+            matches!(crate::wanted::player_stars(), Some(0)) && !crate::wanted::pursuit_active()
+        }
+        // 空心闪星阶段 `read_wanted` 会把星级折算成 1，不会落到这里；这里只处理
+        // 真正的无星。探针读不到接收器（Unavailable）按听不到处理。
+        PoliceTrigger::Auto => {
+            matches!(crate::wanted::player_stars(), Some(0)) && !receiver.audible()
+        }
+    }
 }
 
 /// 警频频道认出来的「附近警官台词」：警员库里的条目，`(container, wave)` 作键。
@@ -769,6 +785,20 @@ pub struct Radio {
     npc_mode: NpcMode,
     /// 警频什么时候显示（见 `settings::PoliceTrigger`）。
     police_trigger: crate::settings::PoliceTrigger,
+    /// 警频接收器可听性（0 星 Auto 模式用；由探针快照更新）。
+    receiver: crate::game_identity::PoliceReceiver,
+    /// 游戏数据身份匹配缓存：探针快照版本 / 站台表版本 / 通缉状态 / 触发档 /
+    /// 接收器都没变时，同一份快照不必每个音频包重算一遍哈希查找。
+    identity_cache: Option<(
+        Option<std::time::Instant>,
+        u64,
+        Option<u8>,
+        bool,
+        crate::settings::PoliceTrigger,
+        crate::game_identity::PoliceReceiver,
+        Option<(i64, f64)>,
+        Option<(i64, f64)>,
+    )>,
     /// 追捕状态的上一次读数：用来抓「刚开始被通缉」这个边沿。
     pursuit_seen: bool,
     /// 最近一句被「环境警情」闸门挡下的警频（`(track, 语音进度, 音频时刻)`）。
@@ -3593,6 +3623,8 @@ impl Radio {
             media_filter: true,
             npc_mode: NpcMode::default(),
             police_trigger: crate::settings::PoliceTrigger::default(),
+            receiver: crate::game_identity::PoliceReceiver::Unavailable,
+            identity_cache: None,
             pursuit_seen: false,
             pending_ambient: None,
             completion_startup: false,
@@ -4684,7 +4716,9 @@ impl Radio {
                 matched
             };
         // 没有通缉星级时不接收、不发布警频（环境警情跟玩家无关），指纹路径也拦。
-        let matched = if self.channel == Channel::Police && police_ambient_suppressed(self.police_trigger) {
+        let matched = if self.channel == Channel::Police
+            && police_ambient_suppressed(self.police_trigger, self.receiver)
+        {
             None
         } else {
             matched
@@ -5131,6 +5165,39 @@ impl Radio {
         found
     }
 
+    /// 从音频引擎活动音源池（LeonidaCue live source pool）里认出这个频道的录音。
+    ///
+    /// 比声音池更底层：场所音乐、DJ 插播等没有站台/没有 sound 记录的流也能对上。
+    /// 同样只认唯一命中、进度在录音时长内；两条不同录音对得上就不认。
+    fn live_source_track(
+        &self,
+        snapshot: &crate::game_identity::GameAudioSnapshot,
+    ) -> Option<(i64, f64)> {
+        if !matches!(self.channel, Channel::Radio | Channel::Music) {
+            return None;
+        }
+        let identity = self.library.game_identity();
+        let mut found: Option<(i64, f64)> = None;
+        for source in &snapshot.live_sources {
+            let Some(track) = identity.lookup_any_u32(source.stream) else {
+                continue;
+            };
+            let Some(entry) = self.library.tracks.get(&track) else {
+                continue;
+            };
+            let elapsed = f64::from(source.elapsed_ms) / 1000.0;
+            if entry.duration > 1.0 && elapsed > entry.duration + 1.0 {
+                continue;
+            }
+            match found {
+                None => found = Some((track, elapsed)),
+                Some((known, _)) if known != track => return None,
+                Some(_) => {}
+            }
+        }
+        found
+    }
+
     /// 从音频引擎里正在播的 sound 里认出这个频道的录音。
     ///
     /// 认不出、或者同时有两条不同的录音都对得上时都返回 `None`：认不准就不认。
@@ -5319,6 +5386,13 @@ impl Radio {
                 if let Some(matched) = self.station_track().and_then(|(track, position)| make(track, position)) {
                     return (Some(matched), None);
                 }
+                // 再看音频引擎活动音源池（场所音乐、DJ 插播这类没有站台/声音池条目的）。
+                if let Some(matched) = self
+                    .live_source_track(snapshot)
+                    .and_then(|(track, elapsed)| make(track, elapsed))
+                {
+                    return (Some(matched), None);
+                }
                 // 最后看音频引擎声音池里正在播的 sound（DJ 插播这类没有站台的）。
                 let Some((track, elapsed)) = self.sound_pool_track(snapshot) else {
                     return (None, None);
@@ -5368,10 +5442,13 @@ impl Radio {
                 // 对白库里），结果交给 NPC 频道补字幕。
                 self.publish_officer_lines(snapshot);
                 // 没有通缉星级时 scanner 播的是环境警情（跟玩家无关），不接收。
-                if police_ambient_suppressed(self.police_trigger) {
-                    // 但要把它记下来：案发后的第一声警频总在星级涨上来之前播，
-                    // 追捕一开始就用它补上（见 `take_pending_ambient`）。
-                    self.remember_ambient_police(snapshot, time);
+                if police_ambient_suppressed(self.police_trigger, self.receiver) {
+                    // 只在「只在追捕期间」档记下来：案发后的第一声警频总在星级
+                    // 涨上来之前播，追捕一开始就用它补上（见 `take_pending_ambient`）。
+                    // Auto 档按上游规则：无星时没听到的静默旧句不补播。
+                    if self.police_trigger == crate::settings::PoliceTrigger::WantedOnly {
+                        self.remember_ambient_police(snapshot, time);
+                    }
                     return (None, None);
                 }
                 // 探针按「主路在前、第二路在后」给出同时在播的警频，这里按同一
@@ -9282,7 +9359,7 @@ impl Radio {
         if self.channel != Channel::Police || POLICE_LANES < 2 || self.partner.is_none() {
             return Ok(());
         }
-        if police_ambient_suppressed(self.police_trigger) {
+        if police_ambient_suppressed(self.police_trigger, self.receiver) {
             // 没有通缉星级：第二路也不该在屏上挂着。等不到它自己的结尾就直接放掉。
             if self.partner.is_some() {
                 self.clear_partner();
@@ -14090,20 +14167,65 @@ mod tests {
 
     #[test]
     fn police_trigger_always_lets_ambient_chatter_through() {
+        use crate::game_identity::PoliceReceiver;
         use crate::settings::PoliceTrigger;
         crate::wanted::set_pursuit_active(false);
         crate::wanted::set_player_stars(Some(0));
-        // 默认：没星、没在追捕时环境警情被拦下。
-        assert!(police_ambient_suppressed(PoliceTrigger::WantedOnly));
-        // 用户选了「总是显示」：闸门整个放开。
-        assert!(!police_ambient_suppressed(PoliceTrigger::Always));
-        // 追捕期间两种设置都放行。
+        // 只在追捕期间：没星、没在追捕时环境警情被拦下。
+        assert!(police_ambient_suppressed(
+            PoliceTrigger::WantedOnly,
+            PoliceReceiver::Frontend
+        ));
+        // 总是显示：闸门整个放开。
+        assert!(!police_ambient_suppressed(
+            PoliceTrigger::Always,
+            PoliceReceiver::Silent
+        ));
+        // Auto（默认）：无星时只有接收器确认听得到才放行。
+        assert!(police_ambient_suppressed(
+            PoliceTrigger::Auto,
+            PoliceReceiver::Unavailable
+        ));
+        assert!(police_ambient_suppressed(
+            PoliceTrigger::Auto,
+            PoliceReceiver::Silent
+        ));
+        assert!(!police_ambient_suppressed(
+            PoliceTrigger::Auto,
+            PoliceReceiver::Frontend
+        ));
+        assert!(!police_ambient_suppressed(
+            PoliceTrigger::Auto,
+            PoliceReceiver::Positional
+        ));
+        // 追捕期间「只在追捕期间」档放行（含消星后的围捕宽限）。
         crate::wanted::set_pursuit_active(true);
-        assert!(!police_ambient_suppressed(PoliceTrigger::WantedOnly));
+        assert!(!police_ambient_suppressed(
+            PoliceTrigger::WantedOnly,
+            PoliceReceiver::Silent
+        ));
+        // Auto 档按上游规则：消星后即使还在宽限里，也要接收器确认听得到才放行。
+        assert!(police_ambient_suppressed(
+            PoliceTrigger::Auto,
+            PoliceReceiver::Silent
+        ));
         crate::wanted::set_pursuit_active(false);
+        // 有星（含空心闪星折算出的 1 星）三档都放行。
+        crate::wanted::set_player_stars(Some(1));
+        assert!(!police_ambient_suppressed(
+            PoliceTrigger::Auto,
+            PoliceReceiver::Silent
+        ));
         // 读不到星级时不拦（保持原来的行为）。
         crate::wanted::set_player_stars(None);
-        assert!(!police_ambient_suppressed(PoliceTrigger::WantedOnly));
+        assert!(!police_ambient_suppressed(
+            PoliceTrigger::WantedOnly,
+            PoliceReceiver::Silent
+        ));
+        assert!(!police_ambient_suppressed(
+            PoliceTrigger::Auto,
+            PoliceReceiver::Silent
+        ));
     }
 
     #[test]
@@ -16678,6 +16800,12 @@ impl Stream {
         snapshot: &crate::game_identity::GameAudioSnapshot,
         time: f64,
     ) {
+        // 警频接收器可听性（0 星 Auto 模式）：快照过期时按读不到处理。
+        self.radio.receiver = if snapshot.fresh() {
+            snapshot.police_receiver
+        } else {
+            crate::game_identity::PoliceReceiver::Unavailable
+        };
         if matches!(self.radio.channel, Channel::Radio | Channel::Music)
             && snapshot.fresh()
             && snapshot.radio_off
@@ -16696,7 +16824,51 @@ impl Stream {
         }
         self.radio_off_since = None;
         let (main, partner) = if snapshot.fresh() {
-            self.radio.game_identity_matches(snapshot, time)
+            let key = (
+                snapshot.updated,
+                crate::game_identity::stations_version(),
+                crate::wanted::player_stars(),
+                crate::wanted::pursuit_active(),
+                self.radio.police_trigger,
+                self.radio.receiver,
+            );
+            let cached = self.radio.identity_cache.as_ref().and_then(
+                |(updated, version, stars, pursuit, trigger, receiver, main, partner)| {
+                    ((*updated, *version, *stars, *pursuit, *trigger, *receiver) == key)
+                        .then_some((*main, *partner))
+                },
+            );
+            let (main, partner) = match cached {
+                Some(cached) => cached,
+                None => {
+                    let (main, partner) = self.radio.game_identity_matches(snapshot, time);
+                    self.radio.identity_cache = Some((
+                        key.0,
+                        key.1,
+                        key.2,
+                        key.3,
+                        key.4,
+                        key.5,
+                        main.map(|matched| (matched.track, matched.position)),
+                        partner.map(|matched| (matched.track, matched.position)),
+                    ));
+                    (
+                        main.map(|matched| (matched.track, matched.position)),
+                        partner.map(|matched| (matched.track, matched.position)),
+                    )
+                }
+            };
+            let stamp = |pair: Option<(i64, f64)>| {
+                pair.map(|(track, position)| Match {
+                    track,
+                    position,
+                    observed_at: time,
+                    waveform: true,
+                    alternate: false,
+                    continuation: false,
+                })
+            };
+            (stamp(main), stamp(partner))
         } else {
             (None, None)
         };

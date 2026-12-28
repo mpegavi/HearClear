@@ -99,6 +99,16 @@ impl NpcSpeakerNumbers {
         number
     }
 
+    /// 清掉一个对话组记住的说话人编号（不动历史句的 `lines` 映射）：
+    /// 无话题的主对话在屏上完全清空后调用，下一场再开口从 1 开始。
+    pub(crate) fn reset_group(&mut self, group: u64) {
+        if let Some(state) = self.groups.get_mut(&group) {
+            state.speakers.clear();
+            state.last_seen = None;
+        }
+        self.starts.remove(&group);
+    }
+
     /// 对话目录里位置 0 的句子换了（一场新的对话开始）：清掉这个组以前的
     /// 编号，让开口的人从 1 重新开始。同一句反复命中不算新的对话；已经显示过
     /// 的上一句仍按 `lines` 里的旧编号显示（旧句还在屏上压暗）。
@@ -417,6 +427,23 @@ mod tests {
         assert_eq!(numbers.number_for(17, 55, now + Duration::from_secs(2)), 1);
         numbers.begin_conversation(43, "audio_open_c", now + Duration::from_secs(3));
         assert_eq!(numbers.number_for(17, 55, now + Duration::from_secs(3)), 1);
+    }
+
+    #[test]
+    fn reset_group_restarts_numbering_without_forgetting_lines() {
+        let now = Instant::now();
+        let mut numbers = NpcSpeakerNumbers::default();
+        assert_eq!(numbers.number_for(100, 11, now), 1);
+        assert_eq!(numbers.number_for(100, 22, now), 2);
+        numbers.remember_line(100, "audio_a", 1);
+        numbers.reset_group(100);
+        // 下一场从 1 重新开始，但已显示过的历史句编号还在。
+        assert_eq!(numbers.number_for(100, 11, now), 1);
+        assert_eq!(numbers.line_number_in(100, "audio_a"), Some(1));
+        // 其它组不受影响。
+        assert_eq!(numbers.number_for(200, 33, now), 1);
+        numbers.reset_group(100);
+        assert_eq!(numbers.number_for(200, 33, now), 1);
     }
 
     #[test]

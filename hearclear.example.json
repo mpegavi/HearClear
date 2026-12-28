@@ -17,7 +17,7 @@
     "police": { "offset_ms": 1200 },
     "lyrics_position": "follow-layout",
     "police_display": "radio-and-card",
-    "police_trigger": "wanted-only",
+    "police_trigger": "auto",
     "police_card_style": "persistent",
     "caption_history": "clear",
     "police_feed": "recent",

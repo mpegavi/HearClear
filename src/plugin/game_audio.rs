@@ -8,7 +8,10 @@
 use std::{
     ffi::{c_void, CString},
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,10 +22,10 @@ use super::game_data::MemoryApi;
 
 const GAME_FLOOR: usize = 0x1_0000_0000;
 const MAX_RADIO_SECONDS: f64 = 3.0 * 60.0 * 60.0;
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// 电台槽位的位置连续这么多拍（250 ms 一拍，约 1.5 秒）没变，就当作时钟卡住、
-/// 不在播（参考实现同样的常数）。
-const RADIO_CLOCK_STALL_POLLS: u32 = 6;
+const POLL_INTERVAL: Duration = Duration::from_millis(125);
+/// 电台槽位的位置连续这么多拍（125 ms 一拍，约 1.5 秒）没变，就当作时钟卡住、
+/// 不在播（参考实现同样的时长）。
+const RADIO_CLOCK_STALL_POLLS: u32 = 12;
 
 const PAT_IS_RADIO_RETUNING_INNER: &str =
     "48 83 EC 28 48 8B 0D ? ? ? ? E8 ? ? ? ? 48 85 C0 74 0C 83 B8 ? ? ? ? 03";
@@ -48,8 +51,37 @@ const PAT_GET_PED_WANTED_LEVEL: &str =
     "56 57 48 83 EC 28 E8 ? ? ? ? 31 F6 48 85 C0 74 1B 8B 88 ? ? ? ?";
 const PAT_GET_LAST_PLAYED_SPEECH_INNER: &str =
     "56 48 83 EC 20 31 F6 48 85 C9 74 27 8B 89 ? ? ? ? E8 ? ? ? ? 48 85 C0 74 17 8B 80 ? ? ? ?";
+// 警频接收器（0 星 Auto 模式可听性判定）的 6 个锚点来源特征，与 LeonidaSub
+// `anchors.rs` 相同（同为 1.0.2.1 构建）。
+const PAT_SCANNER_SUBMIXES: &str = "48 8B 05 ? ? ? ? 48 89 F2 48 8B 48 18 E8 ? ? ? ? 66 89 05 ? ? ? ? 48 89 F1 41 B0 01 41 B1 01 66 44 89 74 24 28 66 44 89 74 24 20 0F BF 15 ? ? ? ? E8 ? ? ? ?";
+const PAT_SUBMIX_REFCOUNT: &str = "48 8B 05 ? ? ? ? 48 69 CB 20 08 00 00 48 8B 40 18 FF 84 08 E0 07 00 00";
+const PAT_SCANNER_PED_POOL: &str = "41 B8 64 7A 68 9D 41 B9 01 00 00 00 48 8B 48 08 8B 50 10 E8 ? ? ? ? 48 89 F1 89 C2 41 B8 A8 00 00 00 48 C7 46 20 00 00 00 00 E8 ? ? ? ? 48 8B 4C 24 28 48 89 35 ? ? ? ?";
+const PAT_SCANNER_VEHICLE_POOL: &str = "41 B8 B6 F9 0C E2 41 B9 01 00 00 00 48 8B 48 08 8B 50 10 E8 ? ? ? ? 48 89 F1 89 C2 41 B8 A8 00 00 00 48 C7 46 20 00 00 00 00 E8 ? ? ? ? 48 8B 4C 24 28 48 89 35 ? ? ? ?";
+const PAT_PED_VEHICLE: &str = "8B 8F 9C 00 00 00 E8 ? ? ? ? 48 85 C0 74 40 48 8B 88 98 08 00 00 48 85 C9 74 34 F6 40 10 20 74 2E 8B 89 9C 00 00 00 E8 ? ? ? ? 48 85 C0 74 1E";
+const PAT_SCANNER_LISTENERS: &str = "80 F9 02 73 17 0F B6 C1 48 8D 0D ? ? ? ? 48 69 C0 B0 10 00 00 48 8D 44 08 30 C3";
+// 原生剧情字幕管理器（v1.2.0 动态避让用）：init 里 +0x1F 的 RIP 引用、shutdown 里 +5 的 RIP 引用。
+const PAT_SUBTITLE_MGR_INIT: &str = "56 48 83 EC 20 B9 F0 09 00 00 E8 ? ? ? ? 48 89 C6 48 85 C0 74 08 48 89 F1 E8 ? ? ? ? 48 89 35 ? ? ? ?";
+const PAT_SUBTITLE_MGR_SHUTDOWN: &str = "56 48 83 EC 20 48 8B 35 ? ? ? ? 48 85 F6 74 20 48 89 F1 E8 ? ? ? ? BA F0 09 00 00 48 89 F1";
 
 static SNAPSHOT: OnceLock<Mutex<Arc<GameAudioSnapshot>>> = OnceLock::new();
+/// 游戏状态是否该挂起字幕（pause/loading/cutscene/dead），以及是否硬挂起。
+static GAME_SUSPENDED: AtomicBool = AtomicBool::new(false);
+static GAME_SUSPENDED_HARD: AtomicBool = AtomicBool::new(false);
+/// 原生剧情字幕当前在屏行数（0–4），overlay 做动态避让用。
+static NATIVE_SUBTITLES: AtomicU8 = AtomicU8::new(0);
+
+/// 游戏状态挂起：`(suspended, hard)`。
+pub(super) fn game_suspended() -> (bool, bool) {
+    (
+        GAME_SUSPENDED.load(Ordering::Relaxed),
+        GAME_SUSPENDED_HARD.load(Ordering::Relaxed),
+    )
+}
+
+/// 原生剧情字幕在屏行数（0–4）。
+pub(super) fn native_subtitles() -> u8 {
+    NATIVE_SUBTITLES.load(Ordering::Relaxed)
+}
 
 /// 最近一次探针结果；探针没启动或没更新时 `fresh()` 为假，频道会退回指纹。
 ///
@@ -87,8 +119,129 @@ struct Anchors {
     /// 通缉对象（带星级的对象）读取函数与对象里的星级字段偏移。
     fn_get_ped_wanted_object: Option<usize>,
     wanted_level_offset: Option<usize>,
+    /// 警频接收器（0 星 Auto 模式可听性判定）：ScannerFE / ScannerPos 绑定计数。
+    g_scanner_fe: Option<usize>,
+    g_scanner_pos: Option<usize>,
+    /// 警频行人 / 车辆接收器池指针槽。
+    g_scanner_ped_pool_slot: Option<usize>,
+    g_scanner_vehicle_pool_slot: Option<usize>,
+    /// `PedComponents` 表起址（步长槽 +0x0、索引槽 +0xC、池槽 +0x1C）。
+    g_ped_components: Option<usize>,
+    /// 两组监听点表起址（`0xAB73C10`）。
+    g_scanner_listeners: Option<usize>,
+    /// 原生剧情字幕管理器指针槽（读在屏行数做避让）。
+    g_subtitle_manager_slot: Option<usize>,
     has_radio: bool,
     has_speech: bool,
+}
+
+impl Anchors {
+    /// 警频接收器判定需要的 6 个锚点是否齐全。
+    fn scanner_receiver_ready(&self) -> bool {
+        self.g_scanner_fe.is_some()
+            && self.g_scanner_pos.is_some()
+            && self.g_scanner_ped_pool_slot.is_some()
+            && self.g_scanner_vehicle_pool_slot.is_some()
+            && self.g_ped_components.is_some()
+            && self.g_scanner_listeners.is_some()
+    }
+}
+
+/// 探针线程的可读区缓存（对应 LeonidaSub 的 readable-region cache 简化版：
+/// ViceHook 没有 VirtualQuery，所以成功/失败都用一次真实 memRead 换一段 TTL）。
+/// 声音池、语音池、警频接收器池这些反复探测的大块地址不再每拍重读。
+const READABLE_CACHE_SLOTS: usize = 64;
+const READABLE_NEGATIVE_PAGES: usize = 64;
+const READABLE_POSITIVE_TTL: Duration = Duration::from_secs(30);
+const READABLE_NEGATIVE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Default)]
+struct ReadableRegion {
+    base: usize,
+    limit: usize,
+    expires: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReadableNegPage {
+    page: usize,
+    expires: Option<Instant>,
+}
+
+struct ReadableCache {
+    positive: [ReadableRegion; READABLE_CACHE_SLOTS],
+    next_positive: usize,
+    negative: [ReadableNegPage; READABLE_NEGATIVE_PAGES],
+}
+
+impl Default for ReadableCache {
+    fn default() -> Self {
+        Self {
+            positive: [ReadableRegion::default(); READABLE_CACHE_SLOTS],
+            next_positive: 0,
+            negative: [ReadableNegPage::default(); READABLE_NEGATIVE_PAGES],
+        }
+    }
+}
+
+impl ReadableCache {
+    fn neg_index(page: usize) -> usize {
+        ((page >> 12) ^ (page >> 20)) & (READABLE_NEGATIVE_PAGES - 1)
+    }
+
+    fn lookup(&mut self, addr: usize, end: usize, now: Instant) -> Option<bool> {
+        for region in &mut self.positive {
+            if region.base != 0 && addr >= region.base && end <= region.limit {
+                if region.expires.is_some_and(|expires| now < expires) {
+                    return Some(true);
+                }
+                *region = ReadableRegion::default();
+            }
+        }
+        let first = addr & !0xFFF;
+        let last = (end - 1) & !0xFFF;
+        let pages = ((last - first) >> 12) + 1;
+        if pages <= READABLE_NEGATIVE_PAGES as usize {
+            let mut page = first;
+            loop {
+                let index = Self::neg_index(page);
+                let entry = self.negative[index];
+                if entry.page == page {
+                    if entry.expires.is_some_and(|expires| now < expires) {
+                        return Some(false);
+                    }
+                    self.negative[index] = ReadableNegPage::default();
+                }
+                if page == last {
+                    break;
+                }
+                page += 0x1000;
+            }
+        }
+        None
+    }
+
+    fn insert_positive(&mut self, addr: usize, end: usize, now: Instant) {
+        self.positive[self.next_positive] = ReadableRegion {
+            base: addr,
+            limit: end,
+            expires: Some(now + READABLE_POSITIVE_TTL),
+        };
+        self.next_positive = (self.next_positive + 1) % READABLE_CACHE_SLOTS;
+    }
+
+    fn insert_negative(&mut self, addr: usize, now: Instant) {
+        let page = addr & !0xFFF;
+        self.negative[Self::neg_index(page)] = ReadableNegPage {
+            page,
+            expires: Some(now + READABLE_NEGATIVE_TTL),
+        };
+    }
+}
+
+thread_local! {
+    static READABLE_CACHE: std::cell::RefCell<ReadableCache> =
+        std::cell::RefCell::new(ReadableCache::default());
 }
 
 struct Mem {
@@ -122,8 +275,16 @@ impl Mem {
     }
 
     fn readable(&self, addr: usize, len: usize) -> bool {
-        if len == 0 || len > 0x40_0000 {
+        if len == 0 || len > 0x40_0000 || addr < GAME_FLOOR {
             return false;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let now = Instant::now();
+        let cached = READABLE_CACHE.with(|cache| cache.borrow_mut().lookup(addr, end, now));
+        if let Some(hit) = cached {
+            return hit;
         }
         // 用栈上的固定缓冲分块探测，不做堆分配：探针每 250 ms 对语音句柄
         // （0.7/2.6 KB）、活动语音池（几十 KB）和电台槽位反复调用 readable，
@@ -136,10 +297,12 @@ impl Mem {
             };
             let chunk = (len - offset).min(probe.len());
             if !self.read(at, &mut probe[..chunk]) {
+                READABLE_CACHE.with(|cache| cache.borrow_mut().insert_negative(at, now));
                 return false;
             }
             offset += chunk;
         }
+        READABLE_CACHE.with(|cache| cache.borrow_mut().insert_positive(addr, end, now));
         true
     }
 
@@ -391,6 +554,87 @@ fn resolve_anchors(api: MemoryApi) -> Anchors {
             anchors.wanted_level_offset = Some(offset);
         }
     }
+    // ---- 警频接收器锚点（参考 LeonidaSub anchors.rs / docs/m0-offsets.md）----
+    // `SCANNER_SUBMIXES` 初始化 ScannerFE / ScannerPos 两个子混音索引，并引用
+    // 电台时钟管理器作为混音器的同一指针槽；`SUBMIX_REFCOUNT` 的引用也必须
+    // 指向同一个槽，三者对上才收。
+    let submixes = || {
+        let init = pattern_address(&api, PAT_SCANNER_SUBMIXES)?;
+        let manager = anchors.g_radio_clock_mgr_slot?;
+        if resolve_rip(&mem, init, 3, 7)? != manager
+            || rip_target(PAT_SUBMIX_REFCOUNT)? != manager
+        {
+            return None;
+        }
+        let fe = resolve_rip(&mem, init + 0x13, 3, 7)?;
+        let pos = resolve_rip(&mem, init + 0x2f, 3, 7)?;
+        let end = api.game_base.checked_add(api.image_size)?;
+        (fe != pos
+            && fe >= api.game_base
+            && pos >= api.game_base
+            && fe % 2 == 0
+            && pos % 2 == 0
+            && fe <= end.saturating_sub(2)
+            && pos <= end.saturating_sub(2))
+        .then_some((fe, pos))
+    };
+    if let Some((fe, pos)) = submixes() {
+        anchors.g_scanner_fe = Some(fe);
+        anchors.g_scanner_pos = Some(pos);
+    }
+    let emitter_pool = |pattern: &str| {
+        let site = pattern_address(&api, pattern)?;
+        let slot = resolve_rip(&mem, site + 0x35, 3, 7)?;
+        let end = api.game_base.checked_add(api.image_size)?;
+        (slot >= api.game_base && slot % 8 == 0 && slot.checked_add(8)? <= end).then_some(slot)
+    };
+    anchors.g_scanner_ped_pool_slot = emitter_pool(PAT_SCANNER_PED_POOL);
+    anchors.g_scanner_vehicle_pool_slot = emitter_pool(PAT_SCANNER_VEHICLE_POOL);
+    anchors.g_scanner_listeners = (|| {
+        let site = pattern_address(&api, PAT_SCANNER_LISTENERS)?;
+        let table = resolve_rip(&mem, site + 8, 3, 7)?;
+        let end = api.game_base.checked_add(api.image_size)?;
+        (table >= api.game_base && table.checked_add(0x30 + 2 * 0x10b0)? <= end).then_some(table)
+    })();
+    anchors.g_ped_components = (|| {
+        let caller = pattern_address(&api, PAT_PED_VEHICLE)?;
+        let site = resolve_rip(&mem, caller + 6, 1, 5)?;
+        let end = api.game_base.checked_add(api.image_size)?;
+        if site < api.game_base || site.checked_add(0x48)? > end {
+            return None;
+        }
+        let mut code = [0u8; 0x48];
+        if !mem.read(site, &mut code) {
+            return None;
+        }
+        if code[0x22..0x25] != [0x83, 0xc1, 0x47]
+            || code[0x38..0x48]
+                != [
+                    0x48, 0x0f, 0xaf, 0x81, 0x78, 4, 0, 0, 0x48, 3, 0x81, 0x70, 4, 0, 0, 0xc3,
+                ]
+        {
+            return None;
+        }
+        let stride = resolve_rip(&mem, site + 0x14, 3, 7)?;
+        (stride >= api.game_base
+            && stride.checked_add(0x24)? <= end
+            && resolve_rip(&mem, site + 0x1b, 3, 7)? == stride + 0xc
+            && resolve_rip(&mem, site + 0x31, 3, 7)? == stride + 0x1c)
+            .then_some(stride)
+    })();
+    anchors.g_subtitle_manager_slot = (|| {
+        let end = api.game_base.checked_add(api.image_size)?;
+        let valid = |slot: usize| {
+            (slot >= api.game_base && slot % 8 == 0 && slot.checked_add(8)? <= end).then_some(slot)
+        };
+        if let Some(addr) = raws(PAT_SUBTITLE_MGR_INIT) {
+            if let Some(slot) = resolve_rip(&mem, addr + 0x1F, 3, 7).and_then(valid) {
+                return Some(slot);
+            }
+        }
+        let addr = raws(PAT_SUBTITLE_MGR_SHUTDOWN)?;
+        resolve_rip(&mem, addr + 5, 3, 7).and_then(valid)
+    })();
     // 两份电台特征里至少一个、以及时钟，才算电台探针就绪。
     let _ = raws(PAT_AUDIO_IS_MUSIC_PLAYING_HASH);
     anchors.has_radio = anchors.g_radio_manager_slot.is_some()
@@ -404,7 +648,7 @@ fn resolve_anchors(api: MemoryApi) -> Anchors {
 
 /// 认识的锚点：(名字, 解出来的地址)。`anchor_count` 和启动日志里的缺失清单
 /// 共用这一张表，免得两处漏一个。
-fn anchor_status(anchors: &Anchors) -> [(&'static str, Option<usize>); 14] {
+fn anchor_status(anchors: &Anchors) -> [(&'static str, Option<usize>); 21] {
     [
         ("radio_manager", anchors.g_radio_manager_slot),
         ("radio_clock_mgr", anchors.g_radio_clock_mgr_slot),
@@ -420,6 +664,13 @@ fn anchor_status(anchors: &Anchors) -> [(&'static str, Option<usize>); 14] {
         ("get_ped_wanted_level", anchors.fn_get_ped_wanted_level),
         ("get_ped_wanted_object", anchors.fn_get_ped_wanted_object),
         ("wanted_level_offset", anchors.wanted_level_offset),
+        ("scanner_fe", anchors.g_scanner_fe),
+        ("scanner_pos", anchors.g_scanner_pos),
+        ("scanner_ped_pool", anchors.g_scanner_ped_pool_slot),
+        ("scanner_vehicle_pool", anchors.g_scanner_vehicle_pool_slot),
+        ("ped_components", anchors.g_ped_components),
+        ("scanner_listeners", anchors.g_scanner_listeners),
+        ("subtitle_manager", anchors.g_subtitle_manager_slot),
     ]
 }
 
@@ -1333,6 +1584,774 @@ fn read_pool_speeches(mem: &Mem, anchors: &Anchors) -> Vec<GameSpeech> {
     out
 }
 
+// ---- 原生剧情字幕 / 活动音源池 ----------------------------------------------
+
+const NATIVE_SUBTITLE_BUCKETS: usize = 5;
+const NATIVE_SUBTITLE_MAX_PER_BUCKET: usize = 64;
+
+/// 游戏原生剧情字幕当前在屏行数（0 = 没有 / 读不到；最多 4 行）。
+fn read_native_subtitles(mem: &Mem, anchors: &Anchors) -> u8 {
+    let Some(slot) = anchors.g_subtitle_manager_slot else {
+        return 0;
+    };
+    let Some(mgr) = mem.ptr(slot) else {
+        return 0;
+    };
+    if mgr < GAME_FLOOR || mem.u8(mgr + 0x9E0) == Some(1) {
+        return 0;
+    }
+    let mut buckets = [0u8; NATIVE_SUBTITLE_BUCKETS * 16];
+    if !mem.read(mgr + 0x08, &mut buckets) {
+        return 0;
+    }
+    let mut total = 0usize;
+    for chunk in buckets.chunks_exact(16) {
+        let cap = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+        let count = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+        if count > NATIVE_SUBTITLE_MAX_PER_BUCKET || (count > 0 && count > cap) {
+            return 0;
+        }
+        total += count;
+    }
+    total.min(4) as u8
+}
+
+fn read_block<const N: usize>(mem: &Mem, addr: usize) -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    (addr >= GAME_FLOOR && mem.read(addr, &mut bytes)).then_some(bytes)
+}
+
+// LeonidaCue 活动音源池（1.0.2.1 绝对偏移，与站台表一样按构建固定）。
+const LIVE_POOL_SLOT: usize = 0x9af2_9f8;
+const LIVE_POOL_BITS: usize = 0x9aeb_630;
+const LIVE_POOL_TYPES: usize = 0x9aeb_630 + 0xaa8;
+const LIVE_POOL_BANKS: usize = 0xa924_6e8;
+const LIVE_POOL_NODE_TYPE: usize = 0x65f4_e20;
+const LIVE_POOL_MAX_SLOTS: usize = 2048;
+const LIVE_POOL_MAX_SOURCES: usize = 16;
+
+struct LivePoolSource {
+    stream: u32,
+    elapsed_ms: u32,
+}
+
+/// 从一个活跃节点取 stream 号（低 29 位）和已播毫秒：多层 stem 与独立音源两条
+/// 校验路径照 LeonidaCue `live_radio::stem` / `voice_probe::standalone`。
+fn live_source_node(
+    mem: &Mem,
+    banks: usize,
+    node: usize,
+    n: &[u8; 0x120],
+) -> Option<LivePoolSource> {
+    let block_u16 = |off: usize| u16::from_le_bytes([n[off], n[off + 1]]);
+    let block_u32 = |off: usize| u32::from_le_bytes([n[off], n[off + 1], n[off + 2], n[off + 3]]);
+    let block_ptr = |off: usize| -> usize {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&n[off..off + 8]);
+        usize::from_le_bytes(raw)
+    };
+    let clip = block_ptr(0x70);
+    let decoder = block_ptr(0x60);
+    let bank = block_u16(0x68);
+    let ord = block_u16(0x6a);
+    let channels = block_u16(0x78);
+    let rate = block_u16(0xbc);
+    let length = block_u32(0xd8);
+    let sample = block_u32(0xac);
+    if clip == 0
+        || decoder == 0
+        || bank >= 32768
+        || rate == 0
+        || length == 0
+        || sample >= length
+    {
+        return None;
+    }
+    let control = block_u16(0x34);
+    let (stream, elapsed_ms) = if control < 4 && ord == 1 && (1..=2).contains(&channels) {
+        let fmt = read_block::<32>(mem, clip)?;
+        if fmt[28] != 11
+            || u16::from(fmt[29]) != channels
+            || u16::from_le_bytes([fmt[8], fmt[9]]) != rate
+            || u32::from_le_bytes([fmt[0], fmt[1], fmt[2], fmt[3]]) != length
+        {
+            return None;
+        }
+        let bank_slot = banks.checked_add(bank as usize * 0x868)?.checked_add(8)?;
+        let resource = mem.ptr(bank_slot)?;
+        if resource < GAME_FLOOR {
+            return None;
+        }
+        let refs = read_block::<24>(mem, resource.checked_add(0x30)?)?;
+        let header_ptr = usize::from_le_bytes(refs[0..8].try_into().ok()?);
+        let header = read_block::<16>(mem, header_ptr)?;
+        if u32::from_le_bytes([header[0], header[1], header[2], header[3]]) != 0x5441_4441
+            || header[6] != 0x25
+            || u32::from_le_bytes([header[8], header[9], header[10], header[11]]) != 2
+        {
+            return None;
+        }
+        let table = usize::from_le_bytes(refs[16..24].try_into().ok()?);
+        let word = mem.u32(table.checked_add(4)?)?;
+        if mem.ptr(bank_slot)? != resource
+            || mem.u32(node.checked_add(0x68)?) != Some(block_u32(0x68))
+            || mem.ptr(node.checked_add(0x70)?) != Some(clip)
+        {
+            return None;
+        }
+        let stream = word & 0x1fff_ffff;
+        let elapsed_ms =
+            ((u64::from(sample) * 1000) / (u64::from(rate) * u64::from(channels))) as u32;
+        (stream, elapsed_ms)
+    } else if channels == 1 && ord < 32768 && (rate == 32000 || rate == 48000) {
+        let fmt = read_block::<32>(mem, clip)?;
+        if fmt[28] != 11
+            || u16::from_le_bytes([fmt[8], fmt[9]]) != rate
+            || u32::from_le_bytes([fmt[0], fmt[1], fmt[2], fmt[3]]) != length
+        {
+            return None;
+        }
+        let bank_slot = banks.checked_add(bank as usize * 0x868)?.checked_add(8)?;
+        let resource = mem.ptr(bank_slot)?;
+        if resource < GAME_FLOOR {
+            return None;
+        }
+        let refs = read_block::<24>(mem, resource.checked_add(0x30)?)?;
+        let header_ptr = usize::from_le_bytes(refs[0..8].try_into().ok()?);
+        let header = read_block::<16>(mem, header_ptr)?;
+        if u32::from_le_bytes([header[0], header[1], header[2], header[3]]) != 0x5441_4441
+            || header[6] != 2
+        {
+            return None;
+        }
+        let num = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+        let table = usize::from_le_bytes(refs[16..24].try_into().ok()?);
+        let header_size =
+            u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
+        if table == 0 || num <= ord as usize || num > 32768 || header_size < 32 + 4 * num {
+            return None;
+        }
+        let word = mem.u32(table + 4 * ord as usize)?;
+        if mem.u32(node.checked_add(0x68)?) != Some(block_u32(0x68))
+            || mem.ptr(node.checked_add(0x70)?) != Some(clip)
+        {
+            return None;
+        }
+        let stream = word & 0x1fff_ffff;
+        let elapsed_ms = ((u64::from(sample) * 1000) / u64::from(rate)) as u32;
+        (stream, elapsed_ms)
+    } else {
+        return None;
+    };
+    (stream != 0).then_some(LivePoolSource {
+        stream,
+        elapsed_ms,
+    })
+}
+
+/// 枚举活动音源池里正在播的音源（stream 低 29 位 + 播放进度）。
+fn active_live_sources(mem: &Mem) -> Vec<crate::game_identity::LiveSource> {
+    let base = mem.api.game_base;
+    let Some(pool) = base.checked_add(LIVE_POOL_SLOT) else {
+        return Vec::new();
+    };
+    let Some(pool_base) = mem.ptr(pool) else {
+        return Vec::new();
+    };
+    let Some(count) = mem.u32(pool + 8) else {
+        return Vec::new();
+    };
+    let Some(stride) = mem.u32(pool + 12) else {
+        return Vec::new();
+    };
+    let count = count as usize;
+    let stride = stride as usize;
+    if pool_base < GAME_FLOOR
+        || count == 0
+        || count > LIVE_POOL_MAX_SLOTS
+        || !(512..=65536).contains(&stride)
+    {
+        return Vec::new();
+    }
+    let Some(bits_addr) = base.checked_add(LIVE_POOL_BITS) else {
+        return Vec::new();
+    };
+    let Some(types_addr) = base.checked_add(LIVE_POOL_TYPES) else {
+        return Vec::new();
+    };
+    let Some(banks) = base
+        .checked_add(LIVE_POOL_BANKS)
+        .and_then(|addr| mem.ptr(addr))
+    else {
+        return Vec::new();
+    };
+    if banks < GAME_FLOOR {
+        return Vec::new();
+    }
+    let mut bits = [0u8; 256];
+    let mut types = [0u8; LIVE_POOL_MAX_SLOTS];
+    if !mem.read(bits_addr, &mut bits) || !mem.read(types_addr, &mut types) {
+        return Vec::new();
+    }
+    let node_type = base.checked_add(LIVE_POOL_NODE_TYPE).unwrap_or(0);
+    let mut seen: Vec<u32> = Vec::new();
+    let mut out = Vec::new();
+    for slot in 0..count {
+        if bits[slot / 8] & (1 << (slot % 8)) == 0 || types[slot] != 0 {
+            continue;
+        }
+        let Some(node) = slot
+            .checked_mul(stride)
+            .and_then(|offset| pool_base.checked_add(offset))
+        else {
+            continue;
+        };
+        if mem.ptr(node) != Some(node_type) {
+            continue;
+        }
+        let Some(block) = read_block::<0x120>(mem, node) else {
+            continue;
+        };
+        let Some(source) = live_source_node(mem, banks, node, &block) else {
+            continue;
+        };
+        if seen.contains(&source.stream) {
+            continue;
+        }
+        seen.push(source.stream);
+        out.push(crate::game_identity::LiveSource {
+            stream: source.stream,
+            elapsed_ms: source.elapsed_ms,
+        });
+        if out.len() >= LIVE_POOL_MAX_SOURCES {
+            break;
+        }
+    }
+    out
+}
+
+// ---- 警频接收器可听性（0 星 Auto 模式） ------------------------------------
+//
+// 参考 LeonidaSub `engine/police/receiver.rs`（docs/police.md「警频接收器与混音」、
+// docs/m0-offsets.md）。全是只读内存访问，在探针线程跑；玩家 CPed 指针由脚本
+// 线程解析后放在 `game_data::player_object()`。
+//
+// 无星时只有确认玩家听得到的警频才出字幕：
+// - 前台声音所属对象（音频实体 +0x70）必须等于玩家 CPed 查到的所乘车辆；
+// - 或附近车辆 / 行人的空间接收器，最近有效监听点到声源距离不超过设置的最大距离。
+// 混音绑定计数、乘车状态、行人前台声音本身都不足以确认。
+
+const RECEIVER_MAX_SOUNDS: usize = SOUND_SLOTS * 0xF;
+
+#[derive(Clone, Copy)]
+struct ReceiverSoundHandle {
+    bucket_id: usize,
+    slot: usize,
+    generation: u32,
+    generation_offset: usize,
+}
+
+impl ReceiverSoundHandle {
+    fn decode(handle: u64) -> Option<Self> {
+        let generation = handle as u32;
+        let slot = (handle >> 32) as usize & 0x7FF;
+        let bucket_id = (handle >> 48) as usize & 0xF;
+        let table = if handle & (1 << 52) != 0 {
+            LIVE_GENERATIONS
+        } else {
+            GENERATIONS
+        };
+        (generation != 0 && slot < SOUND_SLOTS && bucket_id != 0xF).then_some(Self {
+            bucket_id,
+            slot,
+            generation,
+            generation_offset: table + slot * 4,
+        })
+    }
+}
+
+/// 读一个声音句柄请求的启动/停止标志（`0x63A`），前后核对代际。
+fn receiver_request_flags(
+    mem: &Mem,
+    anchors: &Anchors,
+    handle: ReceiverSoundHandle,
+) -> Option<u8> {
+    let [stride, req_stride, count] = mem.copy::<[u32; 3]>(anchors.g_sound_slot_stride?)?;
+    let buckets = mem.ptr(anchors.g_sound_pool_buckets_slot?)?;
+    if buckets < GAME_FLOOR
+        || handle.bucket_id >= count as usize
+        || stride < 0xd6
+        || req_stride <= 0x63a
+    {
+        return None;
+    }
+    let bucket = buckets.checked_add(handle.bucket_id * BUCKET_BYTES)?;
+    let capacity = mem.u16(bucket.checked_add(0x8aa8)?)? as usize;
+    let base = mem.ptr(bucket.checked_add(0x8ab8)?)?;
+    let requests = mem.ptr(bucket.checked_add(0x8ac0)?)?;
+    let request_count = mem.u16(bucket.checked_add(0x8aae)?)? as usize;
+    if handle.slot >= capacity || capacity > SOUND_SLOTS || base == 0 {
+        return None;
+    }
+    let generation_addr = bucket.checked_add(handle.generation_offset)?;
+    if mem.u32(generation_addr) != Some(handle.generation) {
+        return None;
+    }
+    let sound = base.checked_add(handle.slot.checked_mul(stride as usize)?)?;
+    if mem.u8(sound.checked_add(0x7e)?)? as usize != handle.bucket_id {
+        return None;
+    }
+    let index = mem.u16(sound.checked_add(0xd4)?)? as usize;
+    if requests == 0 || index >= request_count || request_count > REQUEST_SLOTS {
+        return None;
+    }
+    let flags = mem.u8(
+        requests.checked_add(index.checked_mul(req_stride as usize)?.checked_add(0x63a)?)?,
+    )?;
+    (mem.u32(generation_addr) == Some(handle.generation)).then_some(flags)
+}
+
+/// 玩家 `CPed` 所乘车辆的对象指针（`Some(0)` = 步行 / 不在车里，`None` = 读不到）。
+fn receiver_player_vehicle(mem: &Mem, anchors: &Anchors, player: usize) -> Option<usize> {
+    let tables = anchors.g_ped_components?;
+    let id = mem.u32(player.checked_add(0x9c)?)?;
+    if id & 0x3e0000 != 0x60000 {
+        return None;
+    }
+    let stride = mem.u32(tables)? as usize;
+    let indices = mem.ptr(tables.checked_add(0xc)?)?;
+    let data = mem.ptr(tables.checked_add(0x1c)?)?;
+    if indices == 0 || data == 0 || stride <= 0x47 {
+        return None;
+    }
+    let offset = (id as usize & 0x1ffff)
+        .checked_mul(stride)?
+        .checked_add(0x47)?
+        .checked_mul(2)?;
+    let index = mem.u16(indices.checked_add(offset)?)?;
+    if index == u16::MAX {
+        return Some(0);
+    }
+    let component = data.checked_add(0x470)?;
+    let base = mem.ptr(component)?;
+    let step = mem.ptr(component.checked_add(8)?)?;
+    if base == 0 || step < 0x8a0 {
+        return None;
+    }
+    let entry = base.checked_add((index as usize).checked_mul(step)?)?;
+    if mem.u8(entry.checked_add(0x10)?)? & 0x20 == 0 {
+        return Some(0);
+    }
+    mem.ptr(entry.checked_add(0x898)?)
+}
+
+/// 声源对象到最近有效监听点的距离平方（两组监听器，权重 > 1e-5）。
+fn receiver_listener_distance_sq(mem: &Mem, anchors: &Anchors, owner: usize) -> Option<f32> {
+    let table = anchors.g_scanner_listeners?;
+    let px = f32::from_bits(mem.u32(owner.checked_add(0x70)?)?);
+    let py = f32::from_bits(mem.u32(owner.checked_add(0x74)?)?);
+    let pz = f32::from_bits(mem.u32(owner.checked_add(0x78)?)?);
+    let gx = mem.u16(owner.checked_add(0x7c)?)? as i16;
+    let gy = mem.u16(owner.checked_add(0x7e)?)? as i16;
+    let xyz = [px + 32.0 * f32::from(gx), py + 32.0 * f32::from(gy), pz];
+    let mut best = f32::INFINITY;
+    for group in 0..2usize {
+        let base = table
+            .checked_add(0x30)?
+            .checked_add(group.checked_mul(0x10b0)?)?;
+        let weight = f32::from_bits(mem.u32(base.checked_add(0x1080)?)?);
+        if !weight.is_finite() || weight <= 1e-5 {
+            continue;
+        }
+        let count = mem.u32(base.checked_add(0x280)?)? as usize;
+        if count > (0x280 - 0x160) / 0x90 {
+            return None;
+        }
+        for n in 0..count {
+            let point = base
+                .checked_add(0x1a0)?
+                .checked_add(n.checked_mul(0x90)?)?;
+            let points = [
+                f32::from_bits(mem.u32(point)?),
+                f32::from_bits(mem.u32(point.checked_add(4)?)?),
+                f32::from_bits(mem.u32(point.checked_add(8)?)?),
+            ];
+            let distance = (0..3)
+                .map(|axis| (points[axis] - xyz[axis]).powi(2))
+                .sum::<f32>();
+            best = best.min(distance);
+        }
+    }
+    best.is_finite().then_some(best)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ReceiverSample {
+    path: &'static str,
+    db: u32,
+    metres: Option<u32>,
+    range: u32,
+    flags: Option<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Reception {
+    receiver: crate::game_identity::PoliceReceiver,
+    reason: &'static str,
+    fe: u32,
+    pos: u32,
+    ped_fe: u32,
+    local_fe: u32,
+    car_fe: u32,
+    ped_pos: u32,
+    car_pos: u32,
+    stopped: u32,
+    stale: u32,
+    muted: u32,
+    raw_local_fe: u32,
+    other_car: u32,
+    far: u32,
+    no_listener: u32,
+    vehicle: &'static str,
+    sample: Option<ReceiverSample>,
+}
+
+impl Default for Reception {
+    fn default() -> Self {
+        Self {
+            receiver: crate::game_identity::PoliceReceiver::Unavailable,
+            reason: "mixer",
+            fe: 0,
+            pos: 0,
+            ped_fe: 0,
+            local_fe: 0,
+            car_fe: 0,
+            ped_pos: 0,
+            car_pos: 0,
+            stopped: 0,
+            stale: 0,
+            muted: 0,
+            raw_local_fe: 0,
+            other_car: 0,
+            far: 0,
+            no_listener: 0,
+            vehicle: "unchecked",
+            sample: None,
+        }
+    }
+}
+
+struct ReceiverListener {
+    player: usize,
+    vehicle: Option<usize>,
+}
+
+impl Reception {
+    /// 诊断日志文本（字段含义见 LeonidaSub docs/police.md 的 `[M3_RX]` 读法）。
+    fn diagnostics(&self) -> String {
+        let mut text = format!(
+            "recv={} fe={} pos={} reason={} vehicle={} car_fe={} other_car={} ped_fe={} local_fe={} raw_local_fe={} car_pos={} ped_pos={} stale={} stopped={} inactive={} far={} no_listener={}",
+            self.receiver.label(),
+            self.fe,
+            self.pos,
+            self.reason,
+            self.vehicle,
+            self.car_fe,
+            self.other_car,
+            self.ped_fe,
+            self.local_fe,
+            self.raw_local_fe,
+            self.car_pos,
+            self.ped_pos,
+            self.stale,
+            self.stopped,
+            self.muted,
+            self.far,
+            self.no_listener
+        );
+        if let Some(sample) = self.sample {
+            let metres = sample
+                .metres
+                .map_or_else(|| "?".to_owned(), |d| d.to_string());
+            let flags = sample
+                .flags
+                .map_or_else(|| "?".to_owned(), |f| format!("{f:02X}"));
+            text.push_str(&format!(
+                " path={} db={:.1} listener_m={} max_m={:.1} request={}",
+                sample.path,
+                f32::from_bits(sample.db),
+                metres,
+                f32::from_bits(sample.range),
+                flags
+            ));
+        }
+        text
+    }
+
+    fn member(
+        &mut self,
+        mem: &Mem,
+        anchors: &Anchors,
+        address: usize,
+        car: bool,
+        listener: &ReceiverListener,
+    ) -> Option<()> {
+        if !mem.readable(address, 0x90) {
+            return None;
+        }
+        let owner = mem.ptr(address.checked_add(0x70)?)?;
+        let settings = mem.ptr(address.checked_add(0x88)?)?;
+        let control = mem.ptr(address.checked_add(0x48)?)?;
+        for (front, count, offset) in [(true, self.fe, 0x80usize), (false, self.pos, 0x78)] {
+            if count == 0 {
+                continue;
+            }
+            let Some(handle) = mem
+                .ptr(address.checked_add(offset)?)
+                .and_then(|raw| ReceiverSoundHandle::decode(raw as u64))
+            else {
+                continue;
+            };
+            let local = owner != 0 && owner == listener.player;
+            if !car && front && local {
+                self.raw_local_fe += 1;
+            }
+            if owner == 0
+                || mem.ptr(address.checked_add(0x40)?).unwrap_or(0) == 0
+                || control == 0
+                || settings == 0
+                || mem
+                    .u8(control.checked_add(0x1e)?)
+                    .is_none_or(|bits| bits & 8 == 0)
+            {
+                self.muted += 1;
+                continue;
+            }
+            let db = f32::from_bits(mem.u32(settings.checked_add(4)?)?);
+            let flags = receiver_request_flags(mem, anchors, handle);
+            let path = match (car, front) {
+                (true, true) => "vehicle_fe",
+                (true, false) => "vehicle_pos",
+                (false, true) => "ped_fe",
+                _ => "ped_pos",
+            };
+            let distance_sq = receiver_listener_distance_sq(mem, anchors, owner);
+            let range_bits = mem.u32(settings.checked_add(0x14)?)?;
+            let range = f32::from_bits(range_bits);
+            if self.sample.is_none() || !front {
+                self.sample = Some(ReceiverSample {
+                    path,
+                    db: db.to_bits(),
+                    flags,
+                    metres: distance_sq.map(|sq| sq.sqrt().round() as u32),
+                    range: range_bits,
+                });
+            }
+            if !(db > -300.0 && db <= 24.0) {
+                self.muted += 1;
+                continue;
+            }
+            let Some(flags) = flags else {
+                self.stale += 1;
+                continue;
+            };
+            if flags & 0x25 != 1 {
+                self.stopped += 1;
+                continue;
+            }
+            if !front {
+                let Some(distance) = distance_sq else {
+                    self.no_listener += 1;
+                    continue;
+                };
+                if !range.is_finite() || range <= 0.0 || distance > range * range {
+                    self.far += 1;
+                    continue;
+                }
+            }
+            match (car, front) {
+                (true, true) if listener.vehicle == Some(owner) => self.car_fe += 1,
+                (true, true) => self.other_car += 1,
+                (true, false) => self.car_pos += 1,
+                (false, true) => {
+                    self.ped_fe += 1;
+                    if local {
+                        self.local_fe += 1;
+                    }
+                }
+                (false, false) if !local => self.ped_pos += 1,
+                _ => self.muted += 1,
+            }
+        }
+        Some(())
+    }
+
+    fn pool(
+        &mut self,
+        mem: &Mem,
+        anchors: &Anchors,
+        slot: usize,
+        car: bool,
+        listener: &ReceiverListener,
+    ) -> Option<()> {
+        let pool = mem.ptr(slot)?;
+        if pool < GAME_FLOOR {
+            return None;
+        }
+        let base = mem.ptr(pool)?;
+        let stride = mem.u32(pool.checked_add(8)?)?;
+        let capacity = mem.u32(pool.checked_add(0xc)?)? as usize;
+        let mut live = mem.u32(pool.checked_add(0x10)?)? as usize;
+        let flags = mem.ptr(pool.checked_add(0x28)?)?;
+        let mask = mem.u32(pool.checked_add(0x30)?)?;
+        if stride != 0xa8 || mask != 0xffffff || live > capacity || capacity > mask as usize {
+            return None;
+        }
+        if live == 0 {
+            return Some(());
+        }
+        if base == 0 || flags == 0 {
+            return None;
+        }
+        let mut batch = [0u8; 256];
+        for first in (0..capacity).step_by(batch.len() / 4) {
+            let bytes = ((capacity - first) * 4).min(batch.len());
+            let at = flags.checked_add(first.checked_mul(4)?)?;
+            if !mem.read(at, &mut batch[..bytes]) {
+                return None;
+            }
+            for (n, item) in batch[..bytes].chunks_exact(4).enumerate() {
+                let bits = u32::from_le_bytes([item[0], item[1], item[2], item[3]]);
+                if bits & mask != mask {
+                    continue;
+                }
+                let index = first + n;
+                self.member(
+                    mem,
+                    anchors,
+                    base.checked_add(index.checked_mul(0xa8)?)?,
+                    car,
+                    listener,
+                )?;
+                live = live.saturating_sub(1);
+                if live == 0 {
+                    return (mem.ptr(slot)? == pool).then_some(());
+                }
+            }
+        }
+        (mem.ptr(slot)? == pool).then_some(())
+    }
+}
+
+/// 读 ScannerFE / ScannerPos 两个子混音的绑定计数（表项在混音器管理器里）。
+fn receiver_bindings(mem: &Mem, anchors: &Anchors) -> Option<(u32, u32)> {
+    let slot = anchors.g_radio_clock_mgr_slot?;
+    let manager = mem.ptr(slot)?;
+    let fe = mem.u16(anchors.g_scanner_fe?)? as usize;
+    let pos = mem.u16(anchors.g_scanner_pos?)? as usize;
+    if manager < GAME_FLOOR || fe == pos || fe.max(pos) > i8::MAX as usize {
+        return None;
+    }
+    let capacity = mem.u32(manager.checked_add(0x14)?)? as usize;
+    let table = mem.ptr(manager.checked_add(0x18)?)?;
+    if table < GAME_FLOOR || fe.max(pos) >= capacity {
+        return None;
+    }
+    let bound = |index: usize| -> Option<u32> {
+        let record = table
+            .checked_add(index.checked_mul(0x820)?)?
+            .checked_add(0x7d4)?;
+        let entry = mem.u32(record)? as usize;
+        let refs = mem.u32(record.checked_add(12)?)?;
+        (entry == index && refs as usize <= RECEIVER_MAX_SOUNDS).then_some(refs)
+    };
+    let counts = (bound(fe)?, bound(pos)?);
+    (mem.ptr(slot)? == manager).then_some(counts)
+}
+
+fn scanner_reception(mem: &Mem, anchors: &Anchors, player: usize) -> Reception {
+    let Some((fe, pos)) = receiver_bindings(mem, anchors) else {
+        return Reception::default();
+    };
+    let mut r = Reception {
+        fe,
+        pos,
+        ..Reception::default()
+    };
+    if fe != 0 || pos != 0 {
+        // 有绑定才需要扫接收器池；锚点缺了就不能判定（保持 unavailable）。
+        let (Some(ped_pool), Some(car_pool)) = (
+            anchors.g_scanner_ped_pool_slot,
+            anchors.g_scanner_vehicle_pool_slot,
+        ) else {
+            r.reason = "pool_anchor";
+            return r;
+        };
+        let vehicle = if fe == 0 || player == 0 {
+            None
+        } else {
+            receiver_player_vehicle(mem, anchors, player)
+        };
+        let listener = ReceiverListener { player, vehicle };
+        r.vehicle = match vehicle {
+            Some(0) => "on_foot",
+            Some(_) => "occupied",
+            None if player == 0 => "no_player",
+            None if fe == 0 => "unchecked",
+            None => "unavailable",
+        };
+        if ped_pool == car_pool
+            || r.pool(mem, anchors, car_pool, true, &listener).is_none()
+            || r.pool(mem, anchors, ped_pool, false, &listener).is_none()
+        {
+            r.reason = "pool_read";
+            return r;
+        }
+    }
+    // 行人前台声音、乘车状态或子混音计数本身都不能确认前台接收。
+    let (receiver, reason) = if r.car_fe > 0 {
+        (crate::game_identity::PoliceReceiver::Frontend, "vehicle_fe")
+    } else if r.car_pos > 0 {
+        (
+            crate::game_identity::PoliceReceiver::Positional,
+            "vehicle_pos",
+        )
+    } else if r.ped_pos > 0 {
+        (
+            crate::game_identity::PoliceReceiver::Positional,
+            "ped_pos",
+        )
+    } else {
+        let reason = if fe == 0 && pos == 0 {
+            "unbound"
+        } else if r.no_listener > 0 {
+            "no_listener"
+        } else if r.far > 0 {
+            "out_of_range"
+        } else if r.other_car > 0 && player == 0 {
+            "no_player"
+        } else if r.other_car > 0 && r.vehicle == "unavailable" {
+            "vehicle_unavailable"
+        } else if r.other_car > 0 {
+            "other_vehicle"
+        } else if r.ped_fe > 0 {
+            "ped_fe_only"
+        } else if r.stopped > 0 {
+            "stopping"
+        } else if r.stale > 0 {
+            "stale"
+        } else if r.muted > 0 {
+            "inactive"
+        } else {
+            "no_emitter"
+        };
+        (crate::game_identity::PoliceReceiver::Silent, reason)
+    };
+    r.receiver = receiver;
+    r.reason = reason;
+    r
+}
+
 // ---- 电台 / 音乐 ----------------------------------------------------------
 
 struct RadioSlot {
@@ -1423,6 +2442,12 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> RadioProbe {
     if station < GAME_FLOOR || !mem.readable(station, 0x3B0) {
         return RadioProbe::Unknown;
     }
+    let station_meta = mem.ptr(station + 0x360).unwrap_or(0);
+    let station_id = if station_meta >= GAME_FLOOR {
+        mem.u32(station_meta + 8).unwrap_or(0)
+    } else {
+        0
+    };
     let play_b = mem.f64(station + 0x398).unwrap_or(0.0);
     let mut best: Option<(i32, RadioSlot)> = None;
     for index in 0..4usize {
@@ -1512,6 +2537,7 @@ fn read_radio(mem: &Mem, anchors: &Anchors) -> RadioProbe {
     RadioProbe::Playing(GameRadioState {
         entry_hash,
         stream_hash,
+        station: station_id,
         position: play_time.max(0.0),
         duration: slot.duration,
         entry_words,
@@ -1609,7 +2635,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         return;
     }
     let mem = Mem { api };
-    let mut last_radio = (0u32, 0u32);
+    let mut last_radio = (0u32, 0u32, 0u32);
     // 这一拍所有语音的 (container, wave)：有语音加入/离开才记一行。
     let mut last_speech: Vec<(u32, u32)> = Vec::new();
     // 电台和语音各记各的日志节流，免得语音日志把电台切条目那一行挤掉。
@@ -1625,11 +2651,23 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut last_sound_scan: Option<SoundScan> = None;
     let mut last_sound_scan_log = Instant::now() - Duration::from_secs(10);
     let mut last_sounds_log = Instant::now() - Duration::from_secs(10);
-    let mut last_wanted_log: Option<(Option<u8>, bool)> = None;
+    let mut last_wanted_log: Option<(Option<u8>, bool, Option<i32>)> = None;
+    // 警频接收器可听性诊断：文本变了才记（最短隔 2 秒）。
+    let mut last_police_rx: Option<String> = None;
+    let mut last_police_rx_log = Instant::now() - Duration::from_secs(10);
+    let mut last_probe_state: Option<(u32, bool)> = None;
+    let mut last_flow: Option<(i32, i32, i32, i32)> = None;
+    let mut last_flow_poll = Instant::now() - Duration::from_secs(10);
+    let mut last_native_subs: Option<u8> = None;
+    let mut last_live_key: Option<Vec<u32>> = None;
+    let mut last_live_log = Instant::now() - Duration::from_secs(10);
     let mut police_selection = PoliceSelection::default();
     loop {
         if !crate::wanted::game_data_enabled() {
             police_selection = PoliceSelection::default();
+            GAME_SUSPENDED.store(false, Ordering::Relaxed);
+            GAME_SUSPENDED_HARD.store(false, Ordering::Relaxed);
+            NATIVE_SUBTITLES.store(0, Ordering::Relaxed);
             publish(GameAudioSnapshot::default());
             thread::sleep(POLL_INTERVAL);
             continue;
@@ -1639,15 +2677,53 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         let stars = crate::wanted::player_stars();
         let pursuit = crate::wanted::pursuit_active();
         let score = crate::wanted::last_score();
-        if last_wanted_log != Some((stars, pursuit)) {
-            last_wanted_log = Some((stars, pursuit));
+        // 消星后残留热度（ViceHook 游戏字段 `police.heat_tier`，读不到为 None）：
+        // 和警情分数一样参与 evasion 判定（空心闪星 / 搜寻阶段），同时写进日志。
+        let heat = crate::wanted::heat_tier();
+        if last_wanted_log != Some((stars, pursuit, heat)) {
+            last_wanted_log = Some((stars, pursuit, heat));
             super::record(
                 &log,
-                &format!("game probe: wanted stars={stars:?} pursuit={pursuit} score={score:?}"),
+                &format!(
+                    "game probe: wanted stars={stars:?} pursuit={pursuit} score={score:?} heat={heat:?}"
+                ),
             );
+        }
+        // ViceHook 状态（暂停/加载/过场/死亡等）与剧情流：挂起时频道清场。
+        let (state_bits, in_view) = super::game_data::poll_game_state();
+        let suspend = super::game_data::state_suspends(state_bits);
+        GAME_SUSPENDED.store(suspend.is_some(), Ordering::Relaxed);
+        GAME_SUSPENDED_HARD.store(suspend == Some(true), Ordering::Relaxed);
+        if last_probe_state != Some((state_bits, in_view)) {
+            last_probe_state = Some((state_bits, in_view));
+            super::record(
+                &log,
+                &format!(
+                    "game probe: state bits=0x{state_bits:08X} suspended={} hard={} in_view={in_view}",
+                    suspend.is_some(),
+                    suspend == Some(true)
+                ),
+            );
+        }
+        if last_flow_poll.elapsed() >= Duration::from_secs(1) {
+            last_flow_poll = Instant::now();
+            if let Some(flow) = super::game_data::poll_flow_state() {
+                let key = (flow.running, flow.ticking, flow.busy, flow.active_nodes);
+                if last_flow != Some(key) {
+                    last_flow = Some(key);
+                    super::record(
+                        &log,
+                        &format!(
+                            "game probe: flow running={} ticking={} busy={} active={}",
+                            key.0, key.1, key.2, key.3
+                        ),
+                    );
+                }
+            }
         }
         let mut snapshot = GameAudioSnapshot {
             updated: Some(Instant::now()),
+            game_suspended: suspend.is_some(),
             health: crate::game_identity::ProbeHealth {
                 resolved,
                 total,
@@ -1659,6 +2735,38 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         };
         if anchors.has_speech {
             snapshot.speeches = read_speeches(&mem, &anchors, &mut police_selection);
+        }
+        // 原生剧情字幕在屏行数（动态避让用）与活动音源池（场景/场所音乐、DJ 插播）。
+        snapshot.native_subtitles = read_native_subtitles(&mem, &anchors);
+        NATIVE_SUBTITLES.store(snapshot.native_subtitles, Ordering::Relaxed);
+        if last_native_subs != Some(snapshot.native_subtitles) {
+            last_native_subs = Some(snapshot.native_subtitles);
+            super::record(
+                &log,
+                &format!(
+                    "game probe: native subtitles rows={}",
+                    snapshot.native_subtitles
+                ),
+            );
+        }
+        snapshot.live_sources = active_live_sources(&mem);
+        let live_key: Vec<u32> = snapshot.live_sources.iter().map(|s| s.stream).collect();
+        if last_live_key.as_ref() != Some(&live_key)
+            && last_live_log.elapsed() >= Duration::from_secs(2)
+        {
+            last_live_key = Some(live_key);
+            last_live_log = Instant::now();
+            let text = if snapshot.live_sources.is_empty() {
+                "none".to_owned()
+            } else {
+                snapshot
+                    .live_sources
+                    .iter()
+                    .map(|source| format!("stream=0x{:08X} {}ms", source.stream, source.elapsed_ms))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            super::record(&log, &format!("game probe: live sources {text}"));
         }
         // 声音池里正在播的 sound：场景收音机、场所音响、DJ 插播都不在电台槽位里，
         // 只有这里能看见它们。每轮枚举一次，交给频道去库里查身份。
@@ -1753,7 +2861,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         if last_radio_log.elapsed() >= Duration::from_secs(2) {
             if let Some(radio) = &snapshot.radio {
                 radio_off_logged = false;
-                let key = (radio.entry_hash, radio.stream_hash);
+                let key = (radio.entry_hash, radio.stream_hash, radio.station);
                 if key != last_radio {
                     last_radio = key;
                     last_radio_log = Instant::now();
@@ -1765,9 +2873,10 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                     super::record(
                         &log,
                         &format!(
-                            "game probe: radio entry=0x{:08X} stream=0x{:08X} pos={:.2}s/{:.2}s words={}",
+                            "game probe: radio entry=0x{:08X} stream=0x{:08X} station=0x{:08X} pos={:.2}s/{:.2}s words={}",
                             radio.entry_hash,
                             radio.stream_hash,
+                            radio.station,
                             radio.position,
                             radio.duration,
                             words.join(",")
@@ -1775,7 +2884,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                     );
                 }
             } else {
-                last_radio = (0, 0);
+                last_radio = (0, 0, 0);
                 if snapshot.radio_off && !radio_off_logged {
                     radio_off_logged = true;
                     last_radio_log = Instant::now();
@@ -1835,6 +2944,24 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                     super::record(&log, &format!("game probe: speech {text}"));
                 }
             }
+        }
+        // 警频接收器可听性（0 星 Auto 模式）：锚点不齐时按 unavailable，日志写一次。
+        let reception = if anchors.scanner_receiver_ready() {
+            scanner_reception(&mem, &anchors, super::game_data::player_object())
+        } else {
+            Reception {
+                reason: "anchors",
+                ..Reception::default()
+            }
+        };
+        snapshot.police_receiver = reception.receiver;
+        let rx_line = reception.diagnostics();
+        if last_police_rx.as_deref() != Some(rx_line.as_str())
+            && last_police_rx_log.elapsed() >= Duration::from_secs(2)
+        {
+            last_police_rx = Some(rx_line.clone());
+            last_police_rx_log = Instant::now();
+            super::record(&log, &format!("game probe: police rx {rx_line}"));
         }
         publish(snapshot);
         thread::sleep(POLL_INTERVAL);
