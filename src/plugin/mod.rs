@@ -1134,9 +1134,11 @@ fn match_audio(
     let mut last_unmatched_radio: Option<u32> = None;
     // 电台接收器表诊断（只在电台/音乐频道）：上一次记录的 key 与时刻。key 不含
     // 播放进度，只有接收器 / 曲目 / 命中结果变化时才记；包一层 Option 让第一次
-    // 检查（哪怕表一开始就是 unavailable）也能落一行。
+    // 检查（哪怕表一开始就是 unavailable）也能落一行。站台表通了之后，路过的
+    // 车辆/店面收音机会让「在收的接收器」一直变（4.38 日志里 5 秒节流仍占了
+    // 17% 的日志量），所以变化日志压到 30 秒一次。
     const STATION_PROBE_CHECK: Duration = Duration::from_millis(250);
-    const STATION_PROBE_LOG_EVERY: Duration = Duration::from_secs(5);
+    const STATION_PROBE_LOG_EVERY: Duration = Duration::from_secs(30);
     let mut last_station_probe: Option<Option<Vec<(u32, u32, u32, Option<String>)>>> = None;
     let mut next_station_probe = Instant::now();
     let mut last_station_probe_log: Option<Instant> = None;
@@ -1995,12 +1997,12 @@ fn match_audio(
                     .take(npc_group_detail.len().min(3))
                     .map(u32::to_string)
                     .collect();
-                let line = format!(
-                    "npc probe: snapshot_fresh={} speeches={} with_speaker={} mapped={} current_number={:?} topic={:?} groups={} history={} group_active=[{}] group_shown=[{}] shown_groups={} shown_lines={} hidden_active={}",
-                    fresh,
-                    speeches,
-                    identified,
-                    mapped,
+                // 真正要追踪的是显示状态（当前句编号/话题/分组/历史/实际显示）；
+                // 前面的 `snapshot_fresh/speeches/with_speaker/mapped` 是探针里
+                // 此刻在播的语音条数，行人来来去去每拍都在变（4.38 日志里近一半
+                // 的 npc probe 行只是这几个数变了），只拿来打印，不单独触发一行。
+                let state = format!(
+                    "current_number={:?} topic={:?} groups={} history={} group_active=[{}] group_shown=[{}] shown_groups={} shown_lines={} hidden_active={}",
                     numbers.current,
                     topic,
                     numbers.secondary_groups.len(),
@@ -2011,12 +2013,17 @@ fn match_audio(
                     shown_lines,
                     hidden_active
                 );
-                // 状态没变就不重复写：只在内容变化或距上次记录超过心跳间隔时落盘。
-                if last_npc_probe.as_deref() != Some(line.as_str())
+                let line = format!(
+                    "npc probe: snapshot_fresh={} speeches={} with_speaker={} mapped={} {}",
+                    fresh, speeches, identified, mapped, state
+                );
+                // 显示状态没变就不重复写：只在它变化或距上次记录超过心跳间隔时落盘
+                // （语音条数变化会随下一次落盘的 fresh/speeches 一起带出来）。
+                if last_npc_probe.as_deref() != Some(state.as_str())
                     || now.saturating_duration_since(npc_probe_logged_at) >= NPC_PROBE_HEARTBEAT
                 {
                     record(log, &line);
-                    last_npc_probe = Some(line);
+                    last_npc_probe = Some(state);
                     npc_probe_logged_at = now;
                 }
             }

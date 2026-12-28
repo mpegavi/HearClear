@@ -126,7 +126,7 @@ fn publish(state: &State) {
     let segment = |index: usize| {
         let avg = state.sum_ns[index] / frames / 1000;
         let max = state.max_ns[index] / 1000;
-        let p95 = percentile_us(&state.hist[index], frames, 95);
+        let p95 = percentile_us(&state.hist[index], 95);
         serde_json::json!({ "avg_us": avg, "p95_us": p95, "max_us": max })
     };
     crate::trace::emit(
@@ -147,8 +147,17 @@ fn publish(state: &State) {
 }
 
 /// 从直方图取分位数对应的桶上界（微秒）。`percent` 取 0–100。
-fn percentile_us(hist: &[u32; BUCKET_COUNT], frames: u64, percent: u64) -> u64 {
-    let target = (frames * percent).div_ceil(100).max(1);
+///
+/// 分母用直方图自己的样本总数，不是帧总数：某一段不是每一帧都记录（没有字幕
+/// 可排 / 没有上屏的帧不记 layout / paint / present），拿帧总数当分母时 `seen`
+/// 永远到不了目标，p95 会一路落到兜底的最后一桶 16667——看起来像「95% 的帧都
+/// 超预算」，实际只是样本比帧少。没有样本时返回 0。
+fn percentile_us(hist: &[u32; BUCKET_COUNT], percent: u64) -> u64 {
+    let total: u64 = hist.iter().map(|&count| u64::from(count)).sum();
+    if total == 0 {
+        return 0;
+    }
+    let target = (total * percent).div_ceil(100).max(1);
     let mut seen = 0u64;
     for (index, &count) in hist.iter().enumerate() {
         seen += u64::from(count);
@@ -157,4 +166,26 @@ fn percentile_us(hist: &[u32; BUCKET_COUNT], frames: u64, percent: u64) -> u64 {
         }
     }
     16667
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_uses_recorded_samples_not_frame_count() {
+        // 300 帧里只有 118 帧记了 layout（其余帧没有字幕可排）：p95 应是这些
+        // 样本的 95 分位（≤62µs 桶），而不是因为到不了 300×95% 落进最后一桶。
+        let mut hist = [0u32; BUCKET_COUNT];
+        hist[0] = 116;
+        hist[1] = 1;
+        hist[2] = 1;
+        assert_eq!(percentile_us(&hist, 95), 62);
+        // 唯一一个样本在 1ms 桶 → 95 分位就是那一桶。
+        let mut one = [0u32; BUCKET_COUNT];
+        one[4] = 1;
+        assert_eq!(percentile_us(&one, 95), 1000);
+        // 这一段这 300 帧一次都没记 → 0，不是 16667。
+        assert_eq!(percentile_us(&[0u32; BUCKET_COUNT], 95), 0);
+    }
 }

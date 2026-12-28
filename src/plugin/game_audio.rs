@@ -2889,7 +2889,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             // 最短隔 10 秒。
             let scan_key = scan.log_key();
             if last_sound_scan.as_ref() != Some(&scan_key)
-                && last_sound_scan_log.elapsed() >= Duration::from_secs(10)
+                && last_sound_scan_log.elapsed() >= Duration::from_secs(30)
             {
                 last_sound_scan = Some(scan_key);
                 last_sound_scan_log = Instant::now();
@@ -2926,7 +2926,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             .iter()
             .map(|sound| (sound.wave, sound.container, sound.duration_ms))
             .collect();
-        if key != last_sounds && last_sounds_log.elapsed() >= Duration::from_secs(5) {
+        if key != last_sounds && last_sounds_log.elapsed() >= Duration::from_secs(20) {
             last_sounds = key;
             last_sounds_log = Instant::now();
             let mut text: Vec<String> = long

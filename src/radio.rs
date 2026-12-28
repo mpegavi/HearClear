@@ -7268,13 +7268,15 @@ impl Discovery {
             superseded += report.replaced_result as usize;
             searched += report.published as usize;
             stale += (report.stale_publish + report.cancelled_inflight) as usize;
-            per_kind.push_str(&format!(
-                " {} sub {} rep {} run {}",
-                kind.id(),
-                report.submitted,
-                report.replaced,
-                report.published
-            ));
+            if report.submitted > 0 || report.replaced > 0 || report.published > 0 {
+                per_kind.push_str(&format!(
+                    " {} sub {} rep {} run {}",
+                    kind.id(),
+                    report.submitted,
+                    report.replaced,
+                    report.published
+                ));
+            }
             // V6 G01：真实耗时来自任务单调时钟（秒 → 毫秒），无样本打印 NA。
             if let Some(last) = timing.compute_us.last_us {
                 search_last = Some(search_last.map_or(last, |value| value.max(last)));
@@ -7290,45 +7292,60 @@ impl Discovery {
                 || delta.submitted > 0
                 || timing.compute_us.n > 0
             {
-                lines.push_str(&format!(
-                    " | discovery_kind {} started {} full {} partial {} cand {} nocand {} queue_timeout {} hard_deadline {} compute_budget {} partial_budget {} cancelled {} invalid {} replaced {} worker_error {} expired_result {} replaced_result {} stale {} | queue_ms {} | compute_ms {} | e2e_ms {} | delta sub {} pub {} consumed {} settled {} | total sub {} pub {} consumed {} settled {} pcm_peak_kb {} has_result {}",
-                    kind.id(),
-                    delta.started,
-                    delta.finished_full,
-                    delta.finished_partial,
-                    delta.has_candidate,
-                    delta.no_candidate_complete,
-                    delta.queue_timeout,
-                    delta.hard_deadline,
-                    delta.compute_budget,
-                    delta.partial_budget,
-                    delta.cancelled,
-                    delta.invalid_identity,
-                    delta.replaced_pending,
-                    delta.worker_error,
-                    delta.expired_result,
-                    delta.replaced_result,
-                    delta.stale_publish,
+                // 结局计数只写非零项（4.38 日志里这一段每行 200+ 字节几乎全是 0）；
+                // 三个耗时分布和累计数照旧保留。
+                let mut line = format!(" | discovery_kind {}", kind.id());
+                let mut fields = DiagFields::default();
+                fields.add("started", delta.started);
+                fields.add("full", delta.finished_full);
+                fields.add("partial", delta.finished_partial);
+                fields.add("cand", delta.has_candidate);
+                fields.add("nocand", delta.no_candidate_complete);
+                fields.add("queue_timeout", delta.queue_timeout);
+                fields.add("hard_deadline", delta.hard_deadline);
+                fields.add("compute_budget", delta.compute_budget);
+                fields.add("partial_budget", delta.partial_budget);
+                fields.add("cancelled", delta.cancelled);
+                fields.add("invalid", delta.invalid_identity);
+                fields.add("replaced", delta.replaced_pending);
+                fields.add("worker_error", delta.worker_error);
+                fields.add("expired_result", delta.expired_result);
+                fields.add("replaced_result", delta.replaced_result);
+                fields.add("stale", delta.stale_publish);
+                line.push_str(&fields.finish());
+                line.push_str(&format!(
+                    " | queue_ms {} | compute_ms {} | e2e_ms {}",
                     timing.queue_us.ms(),
                     timing.compute_us.ms(),
-                    timing.end_to_end_us.ms(),
-                    delta.submitted,
-                    delta.published,
-                    delta.consumed,
-                    delta.settled,
-                    report.submitted,
-                    report.published,
-                    report.consumed,
-                    report.settled,
-                    report.pcm_high_water_bytes / 1024,
-                    report.has_result
+                    timing.end_to_end_us.ms()
                 ));
+                let mut interval = DiagFields::default();
+                interval.add("sub", delta.submitted);
+                interval.add("pub", delta.published);
+                interval.add("consumed", delta.consumed);
+                interval.add("settled", delta.settled);
+                if !interval.is_empty() {
+                    line.push_str(" | delta");
+                    line.push_str(&interval.finish());
+                }
+                let mut total = DiagFields::default();
+                total.add("sub", report.submitted);
+                total.add("pub", report.published);
+                total.add("consumed", report.consumed);
+                total.add("settled", report.settled);
+                total.add("pcm_peak_kb", report.pcm_high_water_bytes / 1024);
+                total.add("has_result", u64::from(report.has_result));
+                if !total.is_empty() {
+                    line.push_str(" | total");
+                    line.push_str(&total.finish());
+                }
+                lines.push_str(&line);
             }
         }
-        per_kind.push_str(&format!(
-            " view_conflict {}",
-            self.mailbox.lock().view_conflicts
-        ));
+        let view_conflicts = self.mailbox.lock().view_conflicts;
+        if view_conflicts > 0 {
+            per_kind.push_str(&format!(" view_conflict {view_conflicts}"));
+        }
         let show_ms = |value: Option<u64>| {
             value.map_or_else(
                 || "NA".to_string(),
@@ -7336,21 +7353,28 @@ impl Discovery {
             )
         };
         let (lock_wait_ns, lock_wait_max_ns) = self.scheduler.lock_wait_ns();
-        format!(
-            " discovery submitted {} replaced {} superseded {} searched {} stale {} search_ms last {} max {}{}{} lock_wait_us total {} max {}{}",
-            submitted,
-            replaced,
-            superseded,
-            searched,
-            stale,
+        let mut head = String::from(" discovery");
+        let mut fields = DiagFields::default();
+        fields.add("submitted", submitted as u64);
+        fields.add("replaced", replaced as u64);
+        fields.add("superseded", superseded as u64);
+        fields.add("searched", searched as u64);
+        fields.add("stale", stale as u64);
+        head.push_str(&fields.finish());
+        head.push_str(&format!(
+            " search_ms last {} max {}",
             show_ms(search_last),
-            show_ms(search_max),
-            per_kind,
-            lines,
+            show_ms(search_max)
+        ));
+        head.push_str(&per_kind);
+        head.push_str(&lines);
+        head.push_str(&format!(
+            " lock_wait_us total {} max {}{}",
             lock_wait_ns / 1000,
             lock_wait_max_ns / 1000,
             self.scheduler.detail()
-        )
+        ));
+        head
     }
 
     /// 收取一份结论。`now` 是音频时间，`view` 是当前这一路视图。
@@ -18059,54 +18083,64 @@ impl Stream {
                 .unwrap_or_default();
             let delta = search.since(&self.radio.search_reported);
             self.radio.search_reported = search;
-            text.push_str(&format!(
-                " | search windows {} queries {} below_votes {} no_candidate {} matched {} trimmed {} weak {} consensus {} top {} votes query {} anchors {}",
-                delta.windows,
-                delta.queries,
-                delta.below_votes,
-                delta.no_candidate,
-                delta.matched,
-                delta.trimmed,
-                delta.weak,
-                delta.consensus,
-                delta.top_votes,
-                delta.query_hashes,
-                delta.anchors
-            ));
+            text.push_str(" | search");
+            let mut fields = DiagFields::default();
+            fields.add("windows", delta.windows);
+            fields.add("queries", delta.queries);
+            fields.add("below_votes", delta.below_votes);
+            fields.add("no_candidate", delta.no_candidate);
+            fields.add("matched", delta.matched);
+            fields.add("trimmed", delta.trimmed);
+            fields.add("weak", delta.weak);
+            fields.add("consensus", delta.consensus);
+            if delta.top_votes > 0 {
+                fields.labeled("top", &format!("{} votes", delta.top_votes));
+            }
+            fields.add("query", delta.query_hashes);
+            fields.add("anchors", delta.anchors);
+            text.push_str(&fields.finish());
             if self.radio.channel == Channel::Npc {
                 // V6 G03：后台搜索侧的完整准入门与救援诊断（含排名/范围/拒绝样本），
-                // 与 owner 侧确认诊断分开输出。
-                text.push_str(&format!(
-                    " | search_npc gate nom {} rej_fresh {} rej_span {} rej_hashes {} rej_ends {} rej_cov {} rej_age {} rej_vol {} rej_votes {} rej_text {} rescue elig {} att {} miss_ref {} decoy {} align {} age {} view {} ok {} regular {} rank top1 {} top2 {} margin {} pos {:.3} endpoints {} scope {} hits {} ref_missing {} ref_rows {}",
-                    delta.npc_nominated,
-                    delta.npc_reject_fresh,
-                    delta.npc_reject_span,
-                    delta.npc_reject_hashes,
-                    delta.npc_reject_ends,
-                    delta.npc_reject_coverage,
-                    delta.npc_reject_age,
-                    delta.npc_reject_volume,
-                    delta.npc_reject_votes,
-                    delta.npc_reject_text_consensus,
-                    delta.npc_rescue_eligible,
-                    delta.npc_rescue_attempted,
-                    delta.npc_rescue_missing_reference,
-                    delta.npc_rescue_decoy,
-                    delta.npc_rescue_alignment,
-                    delta.npc_rescue_age,
-                    delta.npc_rescue_view_conflict,
-                    delta.npc_rescue_accepted,
-                    delta.npc_accepted_regular,
-                    delta.npc_top1_votes,
-                    delta.npc_top2_votes,
-                    delta.npc_margin,
-                    delta.npc_top1_position,
-                    delta.npc_distinct_endpoints,
-                    delta.npc_scope_windows,
-                    delta.npc_scope_hits,
-                    delta.npc_refbank_missing,
-                    delta.npc_reference_rows
-                ));
+                // 与 owner 侧确认诊断分开输出。和 `describe` 一样只写非零计数
+                // （4.38 日志里这一段每行约 500 字节、几乎全是 0）。
+                text.push_str(" | search_npc gate");
+                let mut gate = DiagFields::default();
+                gate.add("nom", delta.npc_nominated);
+                gate.add("rej_fresh", delta.npc_reject_fresh);
+                gate.add("rej_span", delta.npc_reject_span);
+                gate.add("rej_hashes", delta.npc_reject_hashes);
+                gate.add("rej_ends", delta.npc_reject_ends);
+                gate.add("rej_cov", delta.npc_reject_coverage);
+                gate.add("rej_age", delta.npc_reject_age);
+                gate.add("rej_vol", delta.npc_reject_volume);
+                gate.add("rej_votes", delta.npc_reject_votes);
+                gate.add("rej_text", delta.npc_reject_text_consensus);
+                gate.add("rescue elig", delta.npc_rescue_eligible);
+                gate.add("att", delta.npc_rescue_attempted);
+                gate.add("miss_ref", delta.npc_rescue_missing_reference);
+                gate.add("decoy", delta.npc_rescue_decoy);
+                gate.add("align", delta.npc_rescue_alignment);
+                gate.add("age", delta.npc_rescue_age);
+                gate.add("view", delta.npc_rescue_view_conflict);
+                gate.add("ok", delta.npc_rescue_accepted);
+                gate.add("regular", delta.npc_accepted_regular);
+                text.push_str(&gate.finish());
+                let mut rank = DiagFields::default();
+                rank.add("top1", delta.npc_top1_votes);
+                rank.add("top2", delta.npc_top2_votes);
+                rank.add("margin", delta.npc_margin);
+                if delta.npc_top1_position != 0.0 {
+                    rank.labeled("pos", &format!("{:.3}", delta.npc_top1_position));
+                }
+                rank.add("endpoints", delta.npc_distinct_endpoints);
+                rank.add("scope", delta.npc_scope_windows);
+                rank.add("hits", delta.npc_scope_hits);
+                rank.add("ref_missing", delta.npc_refbank_missing);
+                rank.add("ref_rows", delta.npc_reference_rows);
+                if !rank.is_empty() {
+                    text.push_str(" rank");
+                    text.push_str(&rank.finish());
+                }
                 if let Some(sample) = &delta.npc_rescue_sample {
                     text.push_str(&format!(" | search_npc last rescue {sample}"));
                 }
@@ -18143,17 +18177,17 @@ impl Stream {
                         )
                     })
                     .unwrap_or_else(|| "none".into());
-                text.push_str(&format!(
-                    " | reset quiet {} hold {} fmt {} cap {} init {} wanted {} epoch {} last {}",
-                    delta.quiet,
-                    delta.silence_hold,
-                    delta.format_change,
-                    delta.capture_reset,
-                    delta.init,
-                    delta.wanted_cleared,
-                    self.radio.acoustic_epoch,
-                    last
-                ));
+                text.push_str(" | reset");
+                let mut fields = DiagFields::default();
+                fields.add("quiet", delta.quiet);
+                fields.add("hold", delta.silence_hold);
+                fields.add("fmt", delta.format_change);
+                fields.add("cap", delta.capture_reset);
+                fields.add("init", delta.init);
+                fields.add("wanted", delta.wanted_cleared);
+                fields.add("epoch", self.radio.acoustic_epoch);
+                text.push_str(&fields.finish());
+                text.push_str(&format!(" last {last}"));
             }
             self.radio.reset_reported = self.radio.reset_counts;
         }
@@ -24004,8 +24038,12 @@ mod g06_tests {
         }
         let text = stream.take_diagnostics();
         assert!(
-            text.contains("reset quiet 1 hold 0 fmt 0 cap 0") && text.contains(" | reset "),
+            text.contains(" | reset quiet 1 ") && text.contains(" | reset "),
             "{text}"
+        );
+        assert!(
+            !text.contains("hold 0"),
+            "zero counters are omitted from the reset section: {text}"
         );
         assert!(
             text.contains(&format!("epoch {}", epoch0.wrapping_add(1))),
@@ -24114,7 +24152,7 @@ mod g01_g03_tests {
             "interval consumed -> NA: {text}"
         );
         assert!(
-            text.contains("total sub 0 pub 1 consumed 0 settled 1"),
+            text.contains("total pub 1 settled 1"),
             "cumulative stays visible: {text}"
         );
     }
@@ -24226,10 +24264,10 @@ mod g01_g03_tests {
         );
         let next = stream.take_diagnostics();
         assert!(
-            next.contains("search_npc gate nom 0 rej_fresh 0"),
-            "delta counters reset between reports: {next}"
+            next.contains("search_npc gate rank top1 9"),
+            "delta counters reset between reports and zeros are omitted: {next}"
         );
-        assert!(next.contains("rank top1 9"), "{next}");
+        assert!(!next.contains("nom 0"), "{next}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -219,6 +219,8 @@ struct CaptionWindow {
     card_rotate_since: Option<Instant>,
     /// 刚提交的页数变了：下一帧要再画一次，把页码点和轮换倒计时补上。
     card_pages_pending: bool,
+    /// 上一帧有没有超宽单行在走马灯滚动：滚动期间卡片要持续重画。
+    card_ticker_active: bool,
     /// 上一次画出来的底部动态提示（轮换倒计时 / 收起倒计时）的秒数：
     /// 秒数变了就强制重画，倒计时才会一秒一跳。
     card_footer_key: (Option<u32>, Option<u32>),
@@ -436,6 +438,7 @@ impl CaptionWindow {
             card_pages: 1,
             card_rotate_since: None,
             card_pages_pending: false,
+            card_ticker_active: false,
             card_footer_key: (None, None),
             card_exit_started: None,
             card_arrived: None,
@@ -1783,6 +1786,7 @@ impl CaptionWindow {
         self.card_page = 0;
         self.card_rotate_since = None;
         self.card_pages_pending = false;
+        self.card_ticker_active = false;
         self.card_footer_key = (None, None);
         self.last_rows.clear();
         self.ghost_rows.clear();
@@ -2099,6 +2103,7 @@ impl CaptionWindow {
                 self.card_page = 0;
                 self.card_rotate_since = None;
                 self.card_pages_pending = false;
+                self.card_ticker_active = false;
                 self.card_footer_key = (None, None);
                 self.card_height = None;
                 self.card_target = None;
@@ -2114,6 +2119,7 @@ impl CaptionWindow {
                 return;
             }
             self.card_exit_started = None;
+            self.card_ticker_active = false;
             self.animation_settlement = render_policy::AnimationSettlement::default();
             self.render_content(None, font_family, false, |_, _| 0, |_, _| {});
             return;
@@ -2153,7 +2159,10 @@ impl CaptionWindow {
         if std::mem::take(&mut self.card_pages_pending) {
             reasons.visible_changed = true;
         }
-        if reasons.content_changed || self.card_pages <= 1 {
+        // 轮换计时不因内容更新重置：追捕中事实 / 时间桶几秒一变，以前每次
+        // `content_changed` 都把页码拨回第 1 页并重计 6 秒，后面的页永远轮不到
+        // （「还有 N 条情报」一直停在第 1 页）。只有回到单页才复位页码。
+        if self.card_pages <= 1 {
             if self.card_page != 0 {
                 self.card_page = 0;
                 reasons.visible_changed = true;
@@ -2257,8 +2266,13 @@ impl CaptionWindow {
             .line_since
             .values()
             .any(|since| now.saturating_duration_since(*since) < CARD_HIGHLIGHT);
-        reasons.animation_active =
-            line_animating || !ghosts.is_empty() || transition.is_some() || fade_in < 255;
+        // 动画还在跑吗：行高亮、幽灵淡出、整卡淡入、高度过渡，以及超宽单行的
+        // 走马灯（滚动一天没完就一天要继续重画）。
+        reasons.animation_active = line_animating
+            || !ghosts.is_empty()
+            || transition.is_some()
+            || fade_in < 255
+            || self.card_ticker_active;
         // 上一帧仍在动画、这一帧已到终点时，强制画一次终态帧；提交成功后恢复按需重绘。
         let animation_active = reasons.animation_active;
         let dirty = self.animation_settlement.redraw(reasons);
@@ -2309,14 +2323,17 @@ impl CaptionWindow {
         let mut folded_rows: Vec<u64> = Vec::new();
         let mut pages = self.card_pages;
         let page = self.card_page;
+        let mut ticker_now = self.card_ticker_active;
         let outcome = self.render_content(
             panel.filter(|_| card.is_some()),
             font_family,
             dirty,
             |surface, style| {
-                let target = card
-                    .as_ref()
-                    .map_or(0, |card| card_height(surface, style, card));
+                let target = card.as_ref().map_or(0, |card| {
+                    let layout = CardLayout::measure(surface, style, card);
+                    ticker_now = layout.rows.iter().any(row_has_ticker);
+                    layout.height()
+                });
                 target_height = Some(target);
                 // 目标高度变了：从上次实际绘制的高度起步，这一帧先停在旧高度，
                 // 免得先跳到新高度再反向收缩回来。
@@ -2424,6 +2441,7 @@ impl CaptionWindow {
                 self.card_size_from = pending_transition
                     .filter(|(_, start)| now.saturating_duration_since(*start) < CARD_GROW);
                 self.card = card;
+                self.card_ticker_active = ticker_now;
                 let pages = pages.max(1);
                 if self.card_pages != pages {
                     self.card_pages_pending = true;
@@ -2455,6 +2473,7 @@ impl CaptionWindow {
                 self.card_page = 0;
                 self.card_rotate_since = None;
                 self.card_pages_pending = false;
+                self.card_ticker_active = false;
                 self.card_footer_key = (None, None);
                 self.card_height = None;
                 self.card_target = None;
@@ -2475,7 +2494,8 @@ impl CaptionWindow {
                 );
             }
         }
-        self.animation_settlement.after(outcome, animation_active);
+        self.animation_settlement
+            .after(outcome, animation_active || self.card_ticker_active);
     }
 }
 
@@ -6270,6 +6290,9 @@ struct CardText {
     tone: Tone,
     /// 整行只有一种颜色时的动画键（`runs` 为空时用；0 表示不参与动画）。
     motion: u64,
+    /// 不折行的正文行放不下时超出的宽度（像素）；> 0 时这一行横向走马灯滚动，
+    /// 不截断也不提前换行。普通（折行）行是 0。
+    overflow: i32,
 }
 
 /// 一行里的一段文字。颜色只由语义语气 `tone` 决定（方案 §08.2）。
@@ -6381,6 +6404,7 @@ impl CardText {
             runs: Vec::new(),
             tone: Tone::Primary,
             motion: 0,
+            overflow: 0,
         }
     }
 
@@ -6486,9 +6510,85 @@ impl CardText {
                 runs,
                 tone,
                 motion: 0,
+                // 折行行：每行都在可用宽度内，不需要走马灯。
+                overflow: 0,
             });
         }
         output
+    }
+
+    /// 单行测量（不折行）：一条情报占一行，多片段保持各自颜色；放不下时把超出
+    /// 的宽度记在 `overflow` 里，由绘制端按 `ticker_offset` 横向走马灯滚出来。
+    ///
+    /// 静态警情卡的文字不再折成多行（折行会让卡片变高、被整条折到后几页），
+    /// 也不会截断：超出的部分滚动显示，全部文字都能看到。
+    fn measure_spans_single(
+        surface: &mut Surface,
+        spans: &[DisplaySpan],
+        time: Option<&DisplayTime>,
+        width: i32,
+        sizes: [i32; 2],
+        age_column: i32,
+    ) -> Self {
+        let [font, age_size] = sizes;
+        let age = time.map_or_else(Vec::new, |value| encode(&value.bucket_text));
+        let age_column = if age.is_empty() { 0 } else { age_column };
+        let text_width = (width - age_column).max(1);
+        let mut runs = Vec::new();
+        let mut total = 0i32;
+        for span in spans {
+            let motion = fragment_key(span);
+            let widths = run_widths(surface, &span.text, font, false);
+            let run_width: i32 = widths.iter().map(|(_, width)| *width).sum();
+            if span.text.is_empty() || run_width <= 0 {
+                continue;
+            }
+            runs.push(CardRun {
+                text: encode(&span.text),
+                tone: span.tone,
+                width: run_width,
+                motion,
+            });
+            total += run_width;
+        }
+        if runs.is_empty() {
+            runs.push(CardRun {
+                text: Vec::new(),
+                tone: Tone::Primary,
+                width: 0,
+                motion: 0,
+            });
+        }
+        let joined: String = runs
+            .iter()
+            .map(|run| String::from_utf16_lossy(&run.text))
+            .collect();
+        let text = encode(&joined);
+        let text_height = surface.measure(
+            &text,
+            text_width.max(total).max(1),
+            font,
+            false,
+            LEFT | SINGLE,
+        );
+        let age_height = surface.measure(&age, width, age_size, false, LEFT | SINGLE);
+        let height = if age_column == 0 {
+            text_height + age_height
+        } else {
+            text_height.max(age_height)
+        };
+        let tone = runs.first().map_or(Tone::Primary, |run| run.tone);
+        Self {
+            text,
+            age,
+            text_height,
+            height,
+            age_column,
+            runs,
+            tone,
+            motion: 0,
+            overflow: (total - text_width).max(0),
+        }
     }
 
     fn measure_rows(
@@ -6569,6 +6669,7 @@ impl CardText {
         rows
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         surface: &mut Surface,
@@ -6578,6 +6679,7 @@ impl CardText {
         ink: ToneInk,
         gap: i32,
         motion: &std::collections::HashMap<u64, Duration>,
+        scroll_x: i32,
     ) {
         let text_right = right - self.age_column;
         let text_bottom = bottom.min(top + self.text_height);
@@ -6592,22 +6694,27 @@ impl CardText {
             );
         } else {
             // 分段逐段画：每段的宽度在度量时已经算好，这里只累加横坐标。
-            let mut x = left;
-            for run in &self.runs {
-                if run.text.is_empty() {
-                    continue;
+            // 超宽的单行按 `scroll_x` 向左平移（走马灯），裁在自己的文字列里：
+            // 不盖时间列/段名列，也不截断字形——整行滚一遍都能看到。
+            let clip = [left, top, text_right, bottom];
+            surface.with_text_clip_rect(clip, |surface| {
+                let mut x = left - scroll_x;
+                for run in &self.runs {
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                    surface.text(
+                        &run.text,
+                        [x, top, x + run.width + 2, text_bottom],
+                        font,
+                        bold,
+                        LEFT | SINGLE,
+                        // §04.2 / E13：动画按片段算，同一行里只有变了的那一段在闪。
+                        fragment_ink(ink(run.tone), motion.get(&run.motion).copied()),
+                    );
+                    x += run.width;
                 }
-                surface.text(
-                    &run.text,
-                    [x, top, (x + run.width + 2).min(text_right), text_bottom],
-                    font,
-                    bold,
-                    LEFT | SINGLE,
-                    // §04.2 / E13：动画按片段算，同一行里只有变了的那一段在闪。
-                    fragment_ink(ink(run.tone), motion.get(&run.motion).copied()),
-                );
-                x += run.width;
-            }
+            });
         }
         let age_bounds = if self.age_column == 0 {
             [left, text_bottom, right, bottom]
@@ -7525,6 +7632,62 @@ mod police_card_text_tests {
         assert_eq!((budget, blocks), (40, 0));
         assert!(npc_block_fits(&mut budget, &mut blocks, 30, false, 6));
         assert_eq!((budget, blocks), (10, 1));
+    }
+
+    #[test]
+    fn ticker_pauses_then_scrolls_the_whole_overflow_and_loops() {
+        let overflow = 96; // 48px/s → 2.0 秒滚完
+        assert_eq!(ticker_offset(0, Duration::from_secs(5)), 0);
+        // 开头停 1.2 秒看行首。
+        assert_eq!(ticker_offset(overflow, Duration::from_millis(500)), 0);
+        assert_eq!(ticker_offset(overflow, Duration::from_millis(1200)), 0);
+        // 匀速滚过超出的宽度：中点一半、终点正好滚完（不截断，整行都能看到）。
+        assert_eq!(
+            ticker_offset(overflow, Duration::from_millis(1200 + 1000)),
+            48
+        );
+        assert_eq!(
+            ticker_offset(overflow, Duration::from_millis(1200 + 2000)),
+            overflow
+        );
+        // 结尾停 1.8 秒看行尾，然后从头循环。
+        assert_eq!(
+            ticker_offset(overflow, Duration::from_millis(1200 + 2500)),
+            overflow
+        );
+        let cycle = 1.2 + 2.0 + 1.8;
+        assert_eq!(
+            ticker_offset(overflow, Duration::from_secs_f64(cycle + 0.3)),
+            0
+        );
+    }
+
+    #[test]
+    fn overlong_card_lines_stay_one_row_with_overflow_instead_of_wrapping() -> Result<()> {
+        let mut surface = Surface::new(360, 220)?;
+        let panel = HudPanel::place(
+            Module::PoliceStatus,
+            [1920, 1080],
+            &Settings::default(),
+            None,
+        );
+        let card = card_with_long_facts(2);
+        let layout = CardLayout::measure(&mut surface, panel, &card);
+        // 两条长情报各占一行（不再各折成好几行把卡片撑高、挤到后几页）。
+        assert_eq!(layout.rows.len(), 2, "每条情报一行");
+        let text = "最后目击在码头北侧穿过停车场经过旧货仓继续往东前往桥下";
+        for row in &layout.rows {
+            match &row.body {
+                CardBody::Line(value) => {
+                    // 文字一个字都不少（不截断），放不下的部分走 overflow 横向滚。
+                    assert_eq!(String::from_utf16_lossy(&value.text), text);
+                    assert!(value.overflow > 0, "窄卡下应记下超出的宽度");
+                    assert!(row_has_ticker(row));
+                }
+                CardBody::Pair(..) => panic!("这条情报应是单列"),
+            }
+        }
+        Ok(())
     }
 
     /// 折行的分段文本不能把前面的文字重复带入后续行（截图里卡头曾出现两遍
@@ -8563,23 +8726,22 @@ impl CardLayout {
                 // 人数、身份等摘要行放在任何人物排版之前；以前只在通用
                 // `block.lines` 分支里画，人物块被单独处理后整块摘要丢了。
                 for line in &block.lines {
-                    for text in CardText::measure_spans(
+                    let text = CardText::measure_spans_single(
                         surface,
                         &line.spans,
                         line.time.as_ref(),
                         content_width,
                         [font, age_size],
                         age_for(line),
-                    ) {
-                        rows.push(CardRow {
-                            block: index,
-                            identity: row_identity(&line.spans),
-                            line: label_revision(&line.id),
-                            priority: line.priority,
-                            label: false,
-                            body: CardBody::Line(text),
-                        });
-                    }
+                    );
+                    rows.push(CardRow {
+                        block: index,
+                        identity: row_identity(&line.spans),
+                        line: label_revision(&line.id),
+                        priority: line.priority,
+                        label: false,
+                        body: CardBody::Line(text),
+                    });
                 }
                 if block.people.len() == 2 && block.layout == display_model::Layout::PeopleGrid {
                     let column_gap = gap;
@@ -8702,24 +8864,23 @@ impl CardLayout {
                         });
                     }
                     for line in &person.lines {
-                        for text in CardText::measure_spans(
+                        let text = CardText::measure_spans_single(
                             surface,
                             &line.spans,
                             line.time.as_ref(),
                             content_width,
                             [font, age_size],
                             age_for(line),
-                        ) {
-                            rows.push(CardRow {
-                                block: index,
+                        );
+                        rows.push(CardRow {
+                            block: index,
 
-                                identity: row_identity(&line.spans),
-                                line: label_revision(&line.id),
-                                priority: line.priority,
-                                label: false,
-                                body: CardBody::Line(text),
-                            });
-                        }
+                            identity: row_identity(&line.spans),
+                            line: label_revision(&line.id),
+                            priority: line.priority,
+                            label: false,
+                            body: CardBody::Line(text),
+                        });
                     }
                 }
                 continue;
@@ -8735,27 +8896,23 @@ impl CardLayout {
             };
             let mut first = true;
             for line in &block.lines {
-                for (part, text) in CardText::measure_spans(
+                let text = CardText::measure_spans_single(
                     surface,
                     &line.spans,
                     line.time.as_ref(),
                     block_width,
                     [font, age_size],
                     age_for(line),
-                )
-                .into_iter()
-                .enumerate()
-                {
-                    rows.push(CardRow {
-                        block: index,
+                );
+                rows.push(CardRow {
+                    block: index,
 
-                        identity: row_identity(&line.spans),
-                        line: label_revision(&line.id),
-                        priority: line.priority,
-                        label: first && narrow && part == 0,
-                        body: CardBody::Line(text),
-                    });
-                }
+                    identity: row_identity(&line.spans),
+                    line: label_revision(&line.id),
+                    priority: line.priority,
+                    label: first && narrow,
+                    body: CardBody::Line(text),
+                });
                 first = false;
             }
         }
@@ -9171,6 +9328,59 @@ const CARD_FADE_IN: Duration = Duration::from_millis(150);
 const CARD_APPEAR: Duration = Duration::from_millis(150);
 /// 折叠页自动轮换的间隔：放不下的情报每 6 秒翻一页。
 const CARD_ROTATE: Duration = Duration::from_secs(6);
+/// 走马灯（静态卡超宽单行横向滚动）：开头停一下让人看到行首，按固定速度滚完
+/// 超出的部分，再停一下让人看到行尾，然后循环（节奏与动态状态卡的 ticker 一致）。
+const CARD_TICKER_PAUSE_START: f64 = 1.2;
+const CARD_TICKER_PAUSE_END: f64 = 1.8;
+const CARD_TICKER_SPEED: f64 = 48.0;
+
+/// 超宽单行在 `age`（这一行首次出现的年龄）时刻的横向滚动量（像素）。
+fn ticker_offset(overflow: i32, age: Duration) -> i32 {
+    if overflow <= 0 {
+        return 0;
+    }
+    let scroll = (f64::from(overflow) / CARD_TICKER_SPEED).max(0.6);
+    let cycle = CARD_TICKER_PAUSE_START + scroll + CARD_TICKER_PAUSE_END;
+    let t = age.as_secs_f64() % cycle;
+    if t < CARD_TICKER_PAUSE_START {
+        0
+    } else if t < CARD_TICKER_PAUSE_START + scroll {
+        let progress = (t - CARD_TICKER_PAUSE_START) / scroll;
+        (f64::from(overflow) * progress).round() as i32
+    } else {
+        overflow
+    }
+}
+
+/// 这一行当前要横向滚多少像素（不超宽、或还没到该滚的时刻都是 0）。
+fn card_text_scroll(
+    value: &CardText,
+    motion: &std::collections::HashMap<u64, Duration>,
+) -> i32 {
+    if value.overflow <= 0 {
+        return 0;
+    }
+    // 行的年龄取「最晚出现的片段」：文字一变就从头开始滚，不会半路跳。
+    let age = value
+        .runs
+        .iter()
+        .filter(|run| run.motion != 0)
+        .filter_map(|run| motion.get(&run.motion).copied())
+        .min()
+        .unwrap_or(Duration::ZERO);
+    ticker_offset(value.overflow, age)
+}
+
+/// 这一行是不是超宽、需要走马灯（用来让卡片在滚动期间持续重画）。
+fn row_has_ticker(row: &CardRow) -> bool {
+    match &row.body {
+        CardBody::Line(value) => value.overflow > 0,
+        CardBody::Pair(left, right) => {
+            left.as_ref().is_some_and(|value| value.overflow > 0)
+                || right.as_ref().is_some_and(|value| value.overflow > 0)
+        }
+    }
+}
 
 /// 卡片底部右侧的动态提示：折叠页轮换倒计时 / 自动收起倒计时。
 #[derive(Clone, Copy, Debug, Default)]
@@ -9332,6 +9542,7 @@ fn draw_card_dim(
             &heading_ink,
             layout.gap,
             motion,
+            0,
         );
         heading_index += 1;
         title_top = end;
@@ -9497,6 +9708,7 @@ fn draw_card_dim(
                 &row_ink,
                 layout.gap,
                 motion,
+                card_text_scroll(value, motion),
             ),
             CardBody::Pair(left, right_part) => {
                 if let Some((column, column_gap)) = layout.columns {
@@ -9509,6 +9721,7 @@ fn draw_card_dim(
                             &row_ink,
                             layout.gap,
                             motion,
+                            card_text_scroll(left, motion),
                         );
                     }
                     if let Some(right_part) = right_part {
@@ -9520,6 +9733,7 @@ fn draw_card_dim(
                             &row_ink,
                             layout.gap,
                             motion,
+                            card_text_scroll(right_part, motion),
                         );
                     }
                 }
