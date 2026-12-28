@@ -142,9 +142,26 @@ pub struct StationSlot {
 }
 
 static STATIONS: std::sync::Mutex<Option<Arc<Vec<StationSlot>>>> = std::sync::Mutex::new(None);
+/// 站台表最近一次读失败的原因（vtable 对不上 / 指针读不到 / count 异常等）。
+/// 读成功时清空；诊断日志把它带上，免得只看到一句 `unavailable`。
+static STATION_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// 站台表内容变化版本号（`publish_stations` 内容真的变了才加一），频道按它
 /// 和探针快照版本一起缓存身份匹配结果。
 static STATIONS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 记录站台表读失败的原因（`None` = 已读成功，清掉旧原因）。
+pub fn publish_station_failure(reason: Option<String>) {
+    if let Ok(mut slot) = STATION_FAILURE.lock() {
+        if *slot != reason {
+            *slot = reason;
+        }
+    }
+}
+
+/// 站台表最近一次读失败的原因；读过就是 `None`。
+pub fn station_failure() -> Option<String> {
+    STATION_FAILURE.lock().ok().and_then(|slot| slot.clone())
+}
 
 /// 游戏数据探针（脚本线程）写入最近一次读到的电台接收器表。
 /// `None` 表示还没读到（或这张表读不到）。
@@ -629,6 +646,14 @@ mod tests {
         assert_eq!(stations().map(|list| list.len()), Some(0));
         publish_stations(None);
         assert!(stations().is_none());
+    }
+
+    #[test]
+    fn station_failure_reason_is_kept_until_cleared() {
+        publish_station_failure(Some("vtable mismatch".into()));
+        assert_eq!(station_failure().as_deref(), Some("vtable mismatch"));
+        publish_station_failure(None);
+        assert_eq!(station_failure(), None);
     }
 
     #[test]

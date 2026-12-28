@@ -810,7 +810,7 @@ fn record(path: &Path, message: &str) {
         if let Ok(mut slot) = LOG_ROTATE_CHECK.lock() {
             *slot = Some(Instant::now());
         }
-        if std::fs::metadata(path).is_ok_and(|info| info.len() > 256 * 1024) {
+        if std::fs::metadata(path).is_ok_and(|info| info.len() > 512 * 1024) {
             if let Ok(bytes) = std::fs::read(path) {
                 let tail = bytes.len().saturating_sub(64 * 1024);
                 let start = bytes[tail..]
@@ -1110,7 +1110,7 @@ fn match_audio(
     let mut card_at = Instant::now();
     // 上一拍采样到的追捕状态：用来抓「追捕彻底结束」的边沿（星级和警情分数都归零）。
     let mut last_pursuit = false;
-    // 队列溢出（丢最旧、留最新）的累计数；每 12 秒报一次增量，
+    // 队列溢出（丢最旧、留最新）的累计数；每 30 秒报一次增量，
     // 这样「采集跟不上」和「识别跟不上」在日志里能分开看。
     let mut dropped_reported = 0u64;
     let mut stable = StableCaption::default();
@@ -1198,7 +1198,14 @@ fn match_audio(
                     ),
                 );
             }
-            thread::sleep(Duration::from_millis(25));
+            // 挂起期间不识别，但照样把队列里积压的包取出来丢掉：否则队列攒到
+            // hard_cap 后每来一包就记一次丢包（状态里的 drops 和日志里的
+            // `dropped N audio packets` 刷屏），恢复后还要把挂起前几十秒的旧
+            // 音频喂给识别器（late 计数暴涨、真正的新音频被拖后）。
+            match queue.pop_timeout(Duration::from_millis(25)) {
+                Popped::Closed => return Ok(false),
+                _ => {}
+            }
             continue;
         } else if game_suspended_local {
             game_suspended_local = false;
@@ -2028,7 +2035,7 @@ fn match_audio(
                 }),
             );
             // 完整统计文本只在 capture.health 里输出一次；这里只留长度与引用，
-            // 避免每 12 秒把同一份几 KB 的文本再写一遍。
+            // 避免每 30 秒把同一份几 KB 的文本再写一遍。
             crate::trace::emit(
                 "perf.window",
                 serde_json::json!({
@@ -2038,7 +2045,7 @@ fn match_audio(
                     "detail_event": "capture.health",
                 }),
             );
-            report_at = now + Duration::from_secs(12);
+            report_at = now + Duration::from_secs(30);
         }
     }
     Ok(true)

@@ -672,17 +672,30 @@ unsafe fn native_u32(api: &Api, hash: u64, arg: u32) -> Option<u32> {
 ///
 /// 玩家电台槽位只覆盖车里那一台；场景里的收音机只能从这张表读。布局与自校验
 /// 照 LeonidaCue（同为 1.0.2.1 构建）：管理器的 vtable 对不上就当作读不到，
-/// 不猜。`None` = 这张表读不到。
-fn read_stations(api: &Api) -> Option<Vec<crate::game_identity::StationSlot>> {
-    let memory = MEMORY.get()?;
+/// 不猜。`Err(原因)` 会被诊断日志带到 `game probe: stations ... unavailable (...)`
+/// 里，方便确认是偏移对不上还是表还没建好。
+fn read_stations(api: &Api) -> Result<Vec<crate::game_identity::StationSlot>, String> {
+    let Some(memory) = MEMORY.get() else {
+        return Err("no memory api".to_owned());
+    };
     let base = memory.game_base;
-    let mgr = read_game_u64(base + STATION_TABLE_SLOT)? as usize;
-    if mgr < 0x1_0000_0000 || read_game_u64(mgr) != Some((base + STATION_TABLE_VTABLE) as u64) {
-        return None;
+    let raw = read_game_u64(base + STATION_TABLE_SLOT);
+    let mgr = raw.unwrap_or(0) as usize;
+    if mgr < 0x1_0000_0000 {
+        return Err(format!(
+            "manager slot 0x{STATION_TABLE_SLOT:X} unreadable ({raw:?})"
+        ));
     }
-    let count = read_game_u64(mgr + STATION_COUNT_OFFSET)? as usize;
+    let expected = (base + STATION_TABLE_VTABLE) as u64;
+    let vtable = read_game_u64(mgr);
+    if vtable != Some(expected) {
+        return Err(format!(
+            "vtable {vtable:?} != expected 0x{expected:X} (mgr=0x{mgr:X})"
+        ));
+    }
+    let count = read_game_u64(mgr + STATION_COUNT_OFFSET).unwrap_or(0) as usize;
     if count == 0 || count > 256 {
-        return None;
+        return Err(format!("count={count}"));
     }
     // 同一站台可能挂着多台接收器（车里、场景里的音响），native 参数是站台序号，
     // 答案相同：一拍里一个站台只问一次，并且给每拍的站台查询数设个上限，
@@ -750,7 +763,7 @@ fn read_stations(api: &Api) -> Option<Vec<crate::game_identity::StationSlot>> {
             duration,
         });
     }
-    Some(out)
+    Ok(out)
 }
 
 /// 由 ViceHook 在游戏脚本线程上每帧/延时调用；自身不阻塞、不做文件操作。
@@ -793,7 +806,16 @@ unsafe extern "system" fn script_main() {
             // 电台接收器表（所有收音机，包括场景里的那台）：给电台/音乐频道用。
             tick = tick.wrapping_add(1);
             if tick % 2 == 1 {
-                crate::game_identity::publish_stations(read_stations(api));
+                match read_stations(api) {
+                    Ok(slots) => {
+                        crate::game_identity::publish_station_failure(None);
+                        crate::game_identity::publish_stations(Some(slots));
+                    }
+                    Err(reason) => {
+                        crate::game_identity::publish_stations(None);
+                        crate::game_identity::publish_station_failure(Some(reason));
+                    }
+                }
             }
             // 追捕 = 有星级；或者警情分数刚涨起来（案发后星级还没涨上去，第一条
             // 警频就在这时候播）；或者追捕还在收尾（分数没掉 / 刚消星不到一段
@@ -821,6 +843,7 @@ unsafe extern "system" fn script_main() {
             crate::wanted::set_heat_tier(None);
             PLAYER_OBJECT.store(0, Ordering::Relaxed);
             crate::game_identity::publish_stations(None);
+            crate::game_identity::publish_station_failure(None);
             crate::wanted::set_pursuit_active(false);
             PURSUIT_SEEN.store(false, Ordering::Relaxed);
             pursuit_seen = false;

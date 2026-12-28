@@ -16911,13 +16911,20 @@ impl Stream {
     /// （音轨 id 或 `unmatched`）。同一张表在电台频道（只查电台库）和音乐频道
     /// （只查音乐库）里的命中结果可能不同，所以由这两个频道各自记一行。
     /// key 不含播放进度，只有接收器 / 曲目 / 命中结果变化时才会变。
-    /// `stations()` 读不到时文本是 `unavailable`，没有在收的接收器时是 `none`。
+    /// `stations()` 读不到时文本是 `unavailable（原因）`，没有在收的接收器时是 `none`。
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn station_diagnostic(
         &self,
     ) -> (Option<Vec<(u32, u32, u32, Option<String>)>>, String) {
         let Some(stations) = crate::game_identity::stations() else {
-            return (None, "unavailable".to_owned());
+            let reason = crate::game_identity::station_failure()
+                .unwrap_or_else(|| "not probed yet".to_owned());
+            // 失败原因放进 key 的第一项（真实站台的 station 号不会是 0）：原因变了
+            // 就再记一行诊断。
+            return (
+                Some(vec![(0, 0, 0, Some(reason.clone()))]),
+                format!("unavailable ({reason})"),
+            );
         };
         let identity = self.radio.library.game_identity();
         let mut key = Vec::new();

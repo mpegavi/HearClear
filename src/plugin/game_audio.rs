@@ -746,6 +746,14 @@ struct SoundScan {
     bucket_ok: u32,
     flags_ok: u32,
     accepted: u32,
+    /// flags 过了之后被拒的三种原因（payload 读不到 / wave 非法 / 时长不合法）。
+    bad_payload: u32,
+    bad_wave: u32,
+    bad_time: u32,
+    /// 第一个被拒样本的原始值（布局对不上时一眼能看出来）。
+    sample_wave: u32,
+    sample_elapsed_ms: u32,
+    sample_duration_ms: u32,
 }
 
 fn active_sounds(
@@ -830,12 +838,18 @@ fn active_sounds(
             }
             scan.flags_ok += 1;
             let Some([wave, _, container]) = mem.copy::<[u32; 3]>(payload) else {
+                scan.bad_payload += 1;
                 continue;
             };
             if !valid_wave(wave) {
+                if scan.bad_wave == 0 {
+                    scan.sample_wave = wave;
+                }
+                scan.bad_wave += 1;
                 continue;
             }
             let Some([elapsed_ms, duration_ms]) = mem.copy::<[u32; 2]>(address + 0x114) else {
+                scan.bad_time += 1;
                 continue;
             };
             // 时间也得说得通：时长不超过 4 小时、进度不超过时长。
@@ -843,6 +857,11 @@ fn active_sounds(
                 || duration_ms > MAX_SOUND_DURATION_MS
                 || elapsed_ms > duration_ms
             {
+                if scan.bad_time == 0 && scan.sample_duration_ms == 0 {
+                    scan.sample_elapsed_ms = elapsed_ms;
+                    scan.sample_duration_ms = duration_ms;
+                }
+                scan.bad_time += 1;
                 continue;
             }
             scan.accepted += 1;
@@ -2682,6 +2701,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut last_flow: Option<(i32, i32, i32, i32)> = None;
     let mut last_flow_poll = Instant::now() - Duration::from_secs(10);
     let mut last_native_subs: Option<u8> = None;
+    let mut last_native_subs_log = Instant::now() - Duration::from_secs(10);
     let mut last_live_key: Option<Vec<u32>> = None;
     let mut last_live_log = Instant::now() - Duration::from_secs(10);
     let mut police_selection = PoliceSelection::default();
@@ -2766,8 +2786,11 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         // 原生剧情字幕在屏行数（动态避让用）与活动音源池（场景/场所音乐、DJ 插播）。
         snapshot.native_subtitles = read_native_subtitles(&mem, &anchors);
         NATIVE_SUBTITLES.store(snapshot.native_subtitles, Ordering::Relaxed);
-        if last_native_subs != Some(snapshot.native_subtitles) {
+        if last_native_subs != Some(snapshot.native_subtitles)
+            && last_native_subs_log.elapsed() >= Duration::from_secs(2)
+        {
             last_native_subs = Some(snapshot.native_subtitles);
+            last_native_subs_log = Instant::now();
             super::record(
                 &log,
                 &format!(
@@ -2779,7 +2802,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
         snapshot.live_sources = active_live_sources(&mem);
         let live_key: Vec<u32> = snapshot.live_sources.iter().map(|s| s.stream).collect();
         if last_live_key.as_ref() != Some(&live_key)
-            && last_live_log.elapsed() >= Duration::from_secs(2)
+            && last_live_log.elapsed() >= Duration::from_secs(5)
         {
             last_live_key = Some(live_key);
             last_live_log = Instant::now();
@@ -2812,8 +2835,18 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                 super::record(
                     &log,
                     &format!(
-                        "game probe: sounds scan buckets={} slots={} bucket_ok={} flags_ok={} accepted={}",
-                        scan.buckets, scan.slots, scan.bucket_ok, scan.flags_ok, scan.accepted
+                        "game probe: sounds scan buckets={} slots={} bucket_ok={} flags_ok={} accepted={} rej payload={} wave={} time={} sample_wave=0x{:08X} sample_time={}ms/{}ms",
+                        scan.buckets,
+                        scan.slots,
+                        scan.bucket_ok,
+                        scan.flags_ok,
+                        scan.accepted,
+                        scan.bad_payload,
+                        scan.bad_wave,
+                        scan.bad_time,
+                        scan.sample_wave,
+                        scan.sample_elapsed_ms,
+                        scan.sample_duration_ms
                     ),
                 );
             }
@@ -2926,7 +2959,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
                 }
             }
         }
-        if last_speech_log.elapsed() >= Duration::from_secs(2) {
+        if last_speech_log.elapsed() >= Duration::from_secs(5) {
             if snapshot.speeches.is_empty() {
                 last_speech.clear();
             } else {

@@ -684,7 +684,9 @@ impl CaptionWindow {
         surface.set_latin_split(true);
         surface.set_letter_spacing(panel.letter_spacing);
         let mut fitted = panel;
+        let layout_started = Instant::now();
         fitted.fit_content(measure(surface, panel));
+        super::frame_timing::record_since(super::frame_timing::LAYOUT, layout_started);
         let [x, y, width, height] = fitted.bounds;
         let resized = match self.surface.as_mut() {
             Some(surface) if surface.size() == [width, height] => true,
@@ -695,6 +697,9 @@ impl CaptionWindow {
             return RenderOutcome::Failed;
         }
         if let Some(surface) = &mut self.surface {
+            // 经典字幕/歌词/静态警情卡走这里：排版、绘制、上屏三段都计入帧耗时
+            // 统计（以前只有 upstream 路径打点，trace 里的 hud.frame_timing 恒为 0）。
+            let paint_started = Instant::now();
             surface.set_font_family(font_family);
             surface.set_latin_split(true);
             surface.set_letter_spacing(fitted.letter_spacing);
@@ -713,7 +718,11 @@ impl CaptionWindow {
                     surface.clip_to(clip);
                 }
             }
-            match surface.present(self.hwnd, x, y) {
+            super::frame_timing::record_since(super::frame_timing::PAINT, paint_started);
+            let present_started = Instant::now();
+            let status = surface.present(self.hwnd, x, y);
+            super::frame_timing::record_since(super::frame_timing::PRESENT, present_started);
+            match status {
                 PresentStatus::Presented => {
                     self.present_retry = false;
                     self.frame_presented = true;
