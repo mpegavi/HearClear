@@ -25,7 +25,7 @@ use crate::{
 use std::{
     collections::VecDeque,
     ffi::c_void,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -1958,9 +1958,7 @@ fn match_audio(
                     // 事实全部过期时快照为 None，必须同步清掉，否则旧状态卡会一直残留。
                     hud.police_upstream = upstream.map(Arc::new);
                 }
-                if let Some(card) = card {
-                    hud.police = Some(Arc::new(card));
-                }
+                hud.police = card.flatten().map(Arc::new);
             }
             if channel == Channel::Police && wanted_cleared {
                 // 消星（ViceHook 读到通缉等级归零）：警情卡立刻退场，不让上一轮
@@ -2002,7 +2000,7 @@ fn match_audio(
                 // 用户报「卡片内容不对 / 条数漏」时，唯一能核对的就是卡片本身：
                 // 把它按行打进同一行日志，事后可以和音频里真正说过的话对齐。
                 let card = shared.lock().ok().and_then(|hud| hud.police.clone());
-                detail.push_str(&card_summary(card.as_ref()));
+                detail.push_str(&card_summary(card.as_deref()));
             }
             stats.report(log, channel, stream.attempted_windows(), &detail);
             let detail_bytes = detail.len();
