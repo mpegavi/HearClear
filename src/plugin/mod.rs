@@ -172,9 +172,10 @@ struct Hud {
     secondary: [Vec<Caption>; Channel::ALL.len()],
     /// 每行对应的说话人编号。
     numbers: [CaptionNumbers; Channel::ALL.len()],
-    police: Option<DisplayCard>,
+    // 大对象放 Arc：overlay 每帧 clone 一份 Hud，深拷贝整张卡太浪费。
+    police: Option<Arc<DisplayCard>>,
     #[cfg(any(windows, test))]
-    police_upstream: Option<crate::police_status::upstream::UpstreamStatus>,
+    police_upstream: Option<Arc<crate::police_status::upstream::UpstreamStatus>>,
     /// 最近一次识别线程看到的音频时钟，供上游状态卡的年龄/定时使用。
     audio_clock: f64,
     police_broadcasts: police_feed::Feed,
@@ -785,23 +786,51 @@ fn record(path: &Path, message: &str) {
     // Serialize the rotate+append so two diagnostics can never interleave into a
     // single malformed line.
     static LOG_LOCK: Mutex<()> = Mutex::new(());
+    // 打开的文件句柄缓存住：诊断行变多时，每行都 open 一次是几百次系统调用。
+    static LOG_FILE: Mutex<Option<(std::path::PathBuf, File)>> = Mutex::new(None);
+    // 轮转检查节流：文件大小每 2 秒查一次就够了。
+    static LOG_ROTATE_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
     let _guard = LOG_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut rotated = false;
-    if std::fs::metadata(path).is_ok_and(|info| info.len() > 256 * 1024) {
-        if let Ok(bytes) = std::fs::read(path) {
-            let tail = bytes.len().saturating_sub(64 * 1024);
-            let start = bytes[tail..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(tail, |index| tail + index + 1);
-            // 轮转前把整份旧日志留成 hearclear.log.old：只保留尾部 64KB 会把
-            // 会话开头写的关键诊断（例如 game data: 探针结果）裁掉。
-            let _ = std::fs::write(path.with_extension("log.old"), &bytes);
-            let _ = std::fs::write(path, &bytes[start..]);
-            rotated = true;
+    let check_due = LOG_ROTATE_CHECK
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+        .is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+    if check_due {
+        if let Ok(mut slot) = LOG_ROTATE_CHECK.lock() {
+            *slot = Some(Instant::now());
+        }
+        if std::fs::metadata(path).is_ok_and(|info| info.len() > 256 * 1024) {
+            if let Ok(bytes) = std::fs::read(path) {
+                let tail = bytes.len().saturating_sub(64 * 1024);
+                let start = bytes[tail..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(tail, |index| tail + index + 1);
+                // 轮转前把整份旧日志留成 hearclear.log.old：只保留尾部 64KB 会把
+                // 会话开头写的关键诊断（例如 game data: 探针结果）裁掉。
+                let _ = std::fs::write(path.with_extension("log.old"), &bytes);
+                let _ = std::fs::write(path, &bytes[start..]);
+                rotated = true;
+            }
         }
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    // 轮转重写了同一个文件（同一个 inode），已打开的句柄仍然有效；只有路径换了
+    // （例如 panic 用别的日志）才重新打开。
+    let mut handle = LOG_FILE.lock().unwrap_or_else(|poison| poison.into_inner());
+    let needs_open = handle
+        .as_ref()
+        .is_none_or(|(known, _)| known.as_path() != path);
+    if needs_open {
+        *handle = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(|file| (path.to_path_buf(), file));
+    }
+    if let Some((_, file)) = handle.as_mut() {
         let _ = writeln!(file, "{message}");
         if rotated {
             let bootstrap = SESSION_BOOTSTRAP
@@ -1752,9 +1781,10 @@ fn match_audio(
                     current_number = current_assigned;
                 }
 
-                // 主对话组：当前句 + 同一场对话里此刻还在说话的所有人（都点亮）；
-                // 如果此刻没有其他人在说，才保留同一场对话的上一句（压暗）。
-                // 实际显示几句由高度决定，优先当前主对话组。
+                // 主对话组：当前句 + 同一场对话里此刻还在说话的所有人（都点亮）+
+                // 同一场对话最近几句（压暗上下文，能看出这场对话在聊什么）。数组
+                // 按「新的在前」排；绘制端按高度取前 N 句后翻回旧→新，所以高度不够
+                // 时优先保住正在说和最新的句子，够了就多显示几句上下文。
                 if let Some(main_topic) = current_topic {
                     companions.retain(|line| {
                         npc_topics
@@ -1763,17 +1793,30 @@ fn match_audio(
                             .is_none_or(|own| own == main_topic)
                     });
                 }
-                let previous_main = companions.first().cloned();
+                const MAIN_CONTEXT_LINES: usize = 5;
                 let mut main_companions: Vec<(Caption, Option<u8>, bool)> = Vec::new();
-                if !same_topic_extras.is_empty() {
-                    for (index, extra) in same_topic_extras.into_iter().enumerate() {
-                        main_companions.push((
-                            extra.caption,
-                            extra_numbers[index],
-                            true,
-                        ));
-                    }
-                } else if let Some(line) = previous_main {
+                let mut active_extras: Vec<(Caption, Option<u8>)> = same_topic_extras
+                    .iter()
+                    .enumerate()
+                    .map(|(index, extra)| (extra.caption.clone(), extra_numbers[index]))
+                    .collect();
+                active_extras
+                    .sort_by(|left, right| right.0.cue.start.total_cmp(&left.0.cue.start));
+                for (caption, number) in active_extras {
+                    main_companions.push((caption, number, true));
+                }
+                // 有话题的对话保留同一话题的最近几句作上下文；没有话题（临时招呼 /
+                // 警员喊话）只保留上一句，免得把无关路人的话串成一场对话。
+                let history_lines: Vec<Caption> = if current_topic.is_some() {
+                    companions
+                        .iter()
+                        .take(MAIN_CONTEXT_LINES)
+                        .cloned()
+                        .collect()
+                } else {
+                    companions.iter().take(1).cloned().collect()
+                };
+                for line in history_lines {
                     let number = npc_speakers
                         .line_number_in(main_group, &line.audio_id)
                         .or_else(|| npc_speakers.line_number(&line.audio_id));
@@ -1913,10 +1956,10 @@ fn match_audio(
             } else {
                 if channel == Channel::Police && upstream_sampled {
                     // 事实全部过期时快照为 None，必须同步清掉，否则旧状态卡会一直残留。
-                    hud.police_upstream = upstream;
+                    hud.police_upstream = upstream.map(Arc::new);
                 }
                 if let Some(card) = card {
-                    hud.police = card;
+                    hud.police = Some(Arc::new(card));
                 }
             }
             if channel == Channel::Police && wanted_cleared {

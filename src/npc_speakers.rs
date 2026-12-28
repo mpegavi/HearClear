@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 
 /// 每组最多编号到 99（上标数字支持多位）；实际几乎不会用完。
 const MAX_NUMBER: u8 = 99;
-/// 其他对话组里的旧句在没人说话后还能保留多久（压暗显示）。
-const GROUP_IDLE: Duration = Duration::from_secs(8);
+/// 其他对话组里的旧句在没人说话后还能保留多久（压暗显示，留着上下文）。
+const GROUP_IDLE: Duration = Duration::from_secs(12);
 /// 同一个对话组这么久没有句子在显示，就当作上一场对话已经说完：之后这个组
 /// 再开口时编号从 1 重新开始（同一场对话里句子之间的停顿远短于这个值）。
 const GROUP_IDLE_RESET: Duration = Duration::from_secs(20);
 /// 每组内部最多保留的句子数；显示多少句由 NPC 区域高度决定。
 const MAX_STORED_LINES: usize = 8;
+/// 每组最多交给绘制端的最近句数（更旧的只留作内部去重/编号）。
+const MAX_DISPLAY_LINES: usize = 6;
 /// 主对话之外最多显示几组其他对话。
 pub(crate) const MAX_OTHER_GROUPS: usize = 3;
 /// 记住最近多少条历史录音的组内编号。
@@ -41,9 +43,10 @@ pub(crate) fn other_group_key(topic: Option<u32>, speaker: u32) -> u64 {
 pub(crate) struct NpcSpeakerNumbers {
     /// 每个对话组自己的编号表：说话人 -> (组内编号, 最后一次出现)。
     groups: HashMap<u64, GroupNumbers>,
-    /// 录音 -> (所属对话组, 当时显示的组内编号)，历史句复用。
-    lines: HashMap<String, (u64, u8)>,
-    order: Vec<String>,
+    /// (对话组, 录音) -> 当时显示的组内编号，历史句复用；按组分开存，
+    /// 同一录音在不同组说话时不会互相覆盖编号。
+    lines: HashMap<(u64, String), u8>,
+    order: Vec<(u64, String)>,
     /// 每个对话组最近一次「开场句」（对话目录里位置 0 的录音），用来识别
     /// 同一话题的新一场对话。
     starts: HashMap<u64, String>,
@@ -126,35 +129,37 @@ impl NpcSpeakerNumbers {
         }
     }
 
-    /// 记下这条录音在本组显示时的编号；历史句按 audio_id 复用。
+    /// 记下这条录音在本组显示时的编号；历史句按 (组, audio_id) 复用。
     pub(crate) fn remember_line(&mut self, group: u64, audio_id: &str, number: u8) {
         if number == 0 || audio_id.is_empty() {
             return;
         }
-        if !self.lines.contains_key(audio_id) {
-            self.order.push(audio_id.to_owned());
+        let key = (group, audio_id.to_owned());
+        if !self.lines.contains_key(&key) {
+            self.order.push(key.clone());
         }
-        self.lines.insert(audio_id.to_owned(), (group, number));
+        self.lines.insert(key, number);
         while self.order.len() > LINE_MEMORY {
             let oldest = self.order.remove(0);
             self.lines.remove(&oldest);
         }
     }
 
-    /// 历史句的编号；没记过就是 `None`。
+    /// 这条录音在任意组里的编号（最近记住的优先）；没记过就是 `None`。
     pub(crate) fn line_number(&self, audio_id: &str) -> Option<u8> {
-        self.lines
-            .get(audio_id)
-            .map(|(_, number)| *number)
+        self.order
+            .iter()
+            .rev()
+            .filter(|(_, id)| id == audio_id)
+            .find_map(|key| self.lines.get(key).copied())
             .filter(|number| *number > 0)
     }
 
     /// 只在指定分组里查这条录音的编号。
     pub(crate) fn line_number_in(&self, group: u64, audio_id: &str) -> Option<u8> {
         self.lines
-            .get(audio_id)
-            .filter(|(saved, _)| *saved == group)
-            .map(|(_, number)| *number)
+            .get(&(group, audio_id.to_owned()))
+            .copied()
             .filter(|number| *number > 0)
     }
 
@@ -182,7 +187,9 @@ struct StoredLine {
     speaker: u32,
     distance: f32,
     active: bool,
-    /// 最后一次听到说话的时刻；停下后再按朗读时间保留一段「热句」，保证看得清。
+    /// 第一次观察到这句的时刻：组内按它排先后（跨录音的 cue.start 没有先后意义）。
+    first_seen: Instant,
+    /// 最后一次听到说话的时刻；停下后作为压暗的上下文保留到整组空闲超时。
     last_active: Option<Instant>,
 }
 
@@ -252,14 +259,18 @@ impl NpcGroups {
                     speaker: nearby.speaker,
                     distance: nearby.distance,
                     active: true,
+                    first_seen: now,
                     last_active: Some(now),
                 });
             }
         }
         for group in &mut self.groups {
-            group
-                .lines
-                .sort_by(|left, right| left.caption.cue.start.total_cmp(&right.caption.cue.start));
+            // 组内按第一次观察到的先后排（不同录音的 cue.start 都从 0 起，不能拿来排序）。
+            group.lines.sort_by(|left, right| {
+                left.first_seen
+                    .cmp(&right.first_seen)
+                    .then_with(|| left.caption.cue.start.total_cmp(&right.caption.cue.start))
+            });
             // 超过内部保留数时先丢最旧的已说完句；全都在说才丢最早开口的。
             while group.lines.len() > MAX_STORED_LINES {
                 let oldest_inactive = group
@@ -268,10 +279,10 @@ impl NpcGroups {
                     .position(|line| !line.active);
                 group.lines.remove(oldest_inactive.unwrap_or(0));
             }
+            // 组距离取组内所有行（含压暗上下文）的最小距离：没人说话时也跟得上。
             if let Some(nearest) = group
                 .lines
                 .iter()
-                .filter(|line| line.active)
                 .map(|line| line.distance)
                 .min_by(f32::total_cmp)
             {
@@ -287,10 +298,11 @@ impl NpcGroups {
         });
     }
 
-    /// 按距离由近到远取最多 `max_groups` 组；每组返回「热句」：正在说的，
-    /// 以及刚停下、还在朗读停留时间内的句子，按开口时间从旧到新排列（先显示的
-    /// 不会被新开口的人挤掉）。实际显示多少句由绘制端按 NPC 区域高度决定。
-    pub(crate) fn display(&self, max_groups: usize, now: Instant) -> Vec<DisplayGroup> {
+    /// 按距离由近到远取最多 `max_groups` 组；每组返回最近最多
+    /// `MAX_DISPLAY_LINES` 句（正在说的点亮，已说完的压暗作上下文），按观察
+    /// 先后从旧到新排列。实际显示多少句由绘制端按 NPC 区域高度决定——不再
+    /// 固定只保留「当前句 + 刚说完一句」。
+    pub(crate) fn display(&self, max_groups: usize, _now: Instant) -> Vec<DisplayGroup> {
         let mut groups: Vec<&StoredGroup> = self
             .groups
             .iter()
@@ -301,22 +313,11 @@ impl NpcGroups {
         groups
             .into_iter()
             .filter_map(|group| {
-                let mut lines: Vec<&StoredLine> = group
-                    .lines
-                    .iter()
-                    .filter(|line| {
-                        line.active
-                            || line.last_active.is_some_and(|seen| {
-                                now.saturating_duration_since(seen) <= reading_dwell(&line.caption)
-                            })
-                    })
-                    .collect();
+                let skip = group.lines.len().saturating_sub(MAX_DISPLAY_LINES);
+                let lines: Vec<&StoredLine> = group.lines.iter().skip(skip).collect();
                 if lines.is_empty() {
                     return None;
                 }
-                lines.sort_by(|left, right| {
-                    left.caption.cue.start.total_cmp(&right.caption.cue.start)
-                });
                 Some(DisplayGroup {
                     key: group.key,
                     lines: lines
@@ -331,16 +332,6 @@ impl NpcGroups {
             })
             .collect()
     }
-}
-
-#[cfg(any(windows, test))]
-fn reading_dwell(caption: &Caption) -> Duration {
-    crate::caption_timing::reading_time(&caption.cue)
-}
-
-#[cfg(not(any(windows, test)))]
-fn reading_dwell(_caption: &Caption) -> Duration {
-    Duration::from_secs(3)
 }
 
 fn same_caption(left: &Caption, right: &Caption) -> bool {
@@ -508,6 +499,32 @@ mod tests {
             (0..5u64).map(|index| (index, nearby("x", index as f64, index as u32 + 1, index as f32))),
         );
         assert_eq!(many.display(MAX_OTHER_GROUPS, now).len(), 3);
+    }
+
+    #[test]
+    fn groups_show_recent_context_lines_not_just_two_in_observation_order() {
+        let now = Instant::now();
+        let mut groups = NpcGroups::default();
+        for (index, id) in ["a", "b", "c", "d"].iter().enumerate() {
+            let mut line = nearby(id, 0.0, 1, 4.0);
+            // 不同录音的 cue.start 没有先后意义；组内应按观察先后排。
+            line.caption.cue.start = (3 - index) as f64;
+            groups.observe(now + Duration::from_millis(index as u64 * 500), [(7, line)]);
+        }
+        let shown = groups.display(MAX_OTHER_GROUPS, now + Duration::from_secs(2));
+        let ids: Vec<_> = shown[0]
+            .lines
+            .iter()
+            .map(|line| line.caption.audio_id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+        assert!(shown[0].lines[3].active);
+        assert!(shown[0].lines[..3].iter().all(|line| !line.active));
+        // 整组空闲超过 GROUP_IDLE 后收起。
+        groups.observe(now + Duration::from_secs(20), []);
+        assert!(groups
+            .display(MAX_OTHER_GROUPS, now + Duration::from_secs(20))
+            .is_empty());
     }
 
     #[test]

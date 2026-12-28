@@ -779,6 +779,8 @@ unsafe extern "system" fn script_main() {
     let mut pursuit_seen = PURSUIT_SEEN.load(Ordering::Relaxed);
     let mut score_previously_active = false;
     let mut last_wanted_at: Option<Instant> = None;
+    // 站台表整表扫描（最多 256 项）按 500 ms 一次就够了，隔一拍读一次。
+    let mut tick: u64 = 0;
     loop {
         if crate::wanted::game_data_enabled() {
             let (stars, evasion, score, heat) = unsafe { read_wanted(api) };
@@ -789,7 +791,10 @@ unsafe extern "system" fn script_main() {
             crate::wanted::set_last_score(score);
             crate::wanted::set_heat_tier(heat);
             // 电台接收器表（所有收音机，包括场景里的那台）：给电台/音乐频道用。
-            crate::game_identity::publish_stations(read_stations(api));
+            tick = tick.wrapping_add(1);
+            if tick % 2 == 1 {
+                crate::game_identity::publish_stations(read_stations(api));
+            }
             // 追捕 = 有星级；或者警情分数刚涨起来（案发后星级还没涨上去，第一条
             // 警频就在这时候播）；或者追捕还在收尾（分数没掉 / 刚消星不到一段
             // 时间）——消星之后围捕、逃脱的通报还要显示。

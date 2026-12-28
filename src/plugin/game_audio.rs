@@ -22,7 +22,18 @@ use super::game_data::MemoryApi;
 
 const GAME_FLOOR: usize = 0x1_0000_0000;
 const MAX_RADIO_SECONDS: f64 = 3.0 * 60.0 * 60.0;
-const POLL_INTERVAL: Duration = Duration::from_millis(125);
+/// 探针轮询间隔：默认 125 ms，可用环境变量 `HEARCLEAR_PROBE_MS` 覆盖（100–500）。
+fn poll_interval() -> Duration {
+    static INTERVAL: OnceLock<Duration> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let ms = std::env::var("HEARCLEAR_PROBE_MS")
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map(|ms| ms.clamp(100, 500))
+            .unwrap_or(125);
+        Duration::from_millis(ms)
+    })
+}
 /// 电台槽位的位置连续这么多拍（125 ms 一拍，约 1.5 秒）没变，就当作时钟卡住、
 /// 不在播（参考实现同样的时长）。
 const RADIO_CLOCK_STALL_POLLS: u32 = 12;
@@ -2662,6 +2673,10 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
     let mut last_live_key: Option<Vec<u32>> = None;
     let mut last_live_log = Instant::now() - Duration::from_secs(10);
     let mut police_selection = PoliceSelection::default();
+    // 声音池枚举最重（最多 2048 槽），按 250 ms 的节奏扫：125 ms 轮询时隔一拍扫一次，
+    // 中间那拍沿用上次的结果。
+    let mut tick: u64 = 0;
+    let mut last_sounds_scan: Vec<crate::game_identity::ActiveSound> = Vec::new();
     loop {
         if !crate::wanted::game_data_enabled() {
             police_selection = PoliceSelection::default();
@@ -2669,7 +2684,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             GAME_SUSPENDED_HARD.store(false, Ordering::Relaxed);
             NATIVE_SUBTITLES.store(0, Ordering::Relaxed);
             publish(GameAudioSnapshot::default());
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(poll_interval());
             continue;
         }
         // 通缉星级/追捕状态变化记一行（警频的闸门以它们为准，排查「第一条/最后一条」靠它）。
@@ -2769,22 +2784,29 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             super::record(&log, &format!("game probe: live sources {text}"));
         }
         // 声音池里正在播的 sound：场景收音机、场所音响、DJ 插播都不在电台槽位里，
-        // 只有这里能看见它们。每轮枚举一次，交给频道去库里查身份。
-        let mut scan = SoundScan::default();
-        snapshot.sounds = active_sounds(&mem, &anchors, &mut scan);
-        // 第一次扫描总是记一行，哪怕全 0（全 0 说明桶/步长锚点或容量检查
-        // 一开始就没过）；之后变化才记，最短隔 10 秒。
-        if last_sound_scan != Some(scan) && last_sound_scan_log.elapsed() >= Duration::from_secs(10) {
-            last_sound_scan = Some(scan);
-            last_sound_scan_log = Instant::now();
-            super::record(
-                &log,
-                &format!(
-                    "game probe: sounds scan buckets={} slots={} bucket_ok={} flags_ok={} accepted={}",
-                    scan.buckets, scan.slots, scan.bucket_ok, scan.flags_ok, scan.accepted
-                ),
-            );
+        // 只有这里能看见它们。按 250 ms 的节奏枚举（125 ms 轮询时隔一拍扫一次），
+        // 其余拍沿用上次的结果。
+        tick = tick.wrapping_add(1);
+        if tick % 2 == 1 {
+            let mut scan = SoundScan::default();
+            last_sounds_scan = active_sounds(&mem, &anchors, &mut scan);
+            // 第一次扫描总是记一行，哪怕全 0（全 0 说明桶/步长锚点或容量检查
+            // 一开始就没过）；之后变化才记，最短隔 10 秒。
+            if last_sound_scan != Some(scan)
+                && last_sound_scan_log.elapsed() >= Duration::from_secs(10)
+            {
+                last_sound_scan = Some(scan);
+                last_sound_scan_log = Instant::now();
+                super::record(
+                    &log,
+                    &format!(
+                        "game probe: sounds scan buckets={} slots={} bucket_ok={} flags_ok={} accepted={}",
+                        scan.buckets, scan.slots, scan.bucket_ok, scan.flags_ok, scan.accepted
+                    ),
+                );
+            }
         }
+        snapshot.sounds = last_sounds_scan.clone();
         // 诊断：声音池里时长超过 1 秒的 sound（音乐/语音，脚步这类短音不算）。
         // 场景收音机、场所音响、DJ 插播都在这里；只在集合真的变了才记一行，
         // 最多 5 秒一行、最多 6 条——不然这一行会把日志刷满。
@@ -2964,7 +2986,7 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             super::record(&log, &format!("game probe: police rx {rx_line}"));
         }
         publish(snapshot);
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(poll_interval());
     }
 }
 

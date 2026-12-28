@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{
     alpha::{InlineLine, PresentStatus, Surface, LEFT, MIDDLE, RIGHT, SINGLE, WRAP},
     gpu, lyrics_view, record, CaptionNumbers, Display, Hud, LiveControls, Settings,
@@ -194,7 +196,7 @@ struct CaptionWindow {
     broadcast_parts: Vec<(String, usize)>,
     broadcast_pages: Vec<usize>,
     broadcast_paginated: bool,
-    card: Option<DisplayCard>,
+    card: Option<Arc<DisplayCard>>,
     card_since: Option<Instant>,
     /// 整卡第一次出现的时刻（需求 §8：首次出现 → 整卡淡入）。
     card_first_shown: Option<Instant>,
@@ -2037,7 +2039,7 @@ impl CaptionWindow {
 
     fn card(
         &mut self,
-        card: Option<DisplayCard>,
+        card: Option<Arc<DisplayCard>>,
         panel: Option<HudPanel>,
         font_family: &str,
         now: Instant,
@@ -3344,7 +3346,7 @@ impl Window {
             let upstream_frame =
                 if card_style == PoliceCardStyle::Upstream && active_bounds.is_some() {
                     self.police_card.upstream_update(
-                        hud.police_upstream.as_ref(),
+                        hud.police_upstream.as_deref(),
                         police_font,
                         &status_look,
                         status_spacing,
@@ -3376,7 +3378,7 @@ impl Window {
                     now,
                     displays[Channel::Police as usize],
                     settings.subtitle_styles.upstream_feed_limit(),
-                    hud.police_upstream.as_ref(),
+                    hud.police_upstream.as_deref(),
                     &upstream_board_asset_ids,
                     upstream_status_shown,
                     hud.audio_clock,
@@ -4244,8 +4246,11 @@ fn dialogue_blocks(
         .filter(|(rows, _, _, _)| rows.height() > 0)
         .collect();
 
-    // 放不下时的优先级：当前组（当前句 → 上一句）→ 其他对话组由近到远
-    // （每组内最新句先于上一句）。每组有标题时把标题高度算在最新句上。
+    // 放不下时怎么分配高度：
+    // - NPC：当前句必保 → 每个可见对话组先保「正在说的句子」（这一组没人说话时
+    //   保最新一句当上下文，保证每组都露脸、看得出在聊什么）→ 主对话的上下文
+    //   （新的在前）→ 余下高度轮转补给各组补更早的上下文（近组先补）。
+    // - 其它模块：当前组（当前句 → 上一句）→ 其他对话组由近到远。
     let mut fitted_heights: Vec<i32> = history.iter().map(|(rows, _, _, _)| rows.height()).collect();
     for group in &secondary_groups {
         for (index, row) in group.iter().enumerate() {
@@ -4255,51 +4260,134 @@ fn dialogue_blocks(
     }
     // 主对话被高度裁掉活跃句时要补一行「当前对话 +N 人」，先按带标题的高度重算一次。
     let mut available_for_fit = available_blocks;
-    let (take_current, take_history, taken_per_group, main_hidden) = loop {
-        let count = caption_layout::dialogue_blocks_that_fit(
-            current.as_ref().map(|(rows, _, _)| rows.height()),
-            &fitted_heights,
-            edge,
-            available_for_fit,
-        );
-        let mut remaining = count;
-        let take_current = remaining > 0 && current.is_some();
-        if take_current {
-            remaining -= 1;
-        }
-        let take_history = history.len().min(remaining);
-        remaining -= take_history;
-        let mut take_secondary = remaining;
-
-        // 从近到远取放得下的其他对话行（每组内取最新句在前）。
+    let (take_current, take_history, taken_per_group, main_hidden) = if kind == Module::Npc {
+        // 按像素高度分配（不是按句数）：每行高度不同，按高度算才不会溢出面板。
+        let mut budget = available_blocks;
         let mut taken_per_group: Vec<usize> = vec![0; secondary_groups.len()];
+        let mut take_current = false;
+        if let Some((rows, _, _)) = current.as_ref() {
+            let height = rows.height();
+            if height <= budget {
+                take_current = true;
+                budget -= height;
+            }
+        }
         for (index, group) in secondary_groups.iter().enumerate() {
-            if take_secondary == 0 {
+            if group.is_empty() {
+                continue;
+            }
+            // 组内正在说的句子全保；这一组没人说话时保最新一句当上下文。
+            let active = group.iter().filter(|row| row.active).count();
+            let want = active.max(1).min(group.len());
+            let mut taken = 0usize;
+            while taken < want {
+                let header = if taken == 0 { GROUP_HEADER_HEIGHT } else { 0 };
+                let height = group[taken].rows.height() + header;
+                if height > budget {
+                    break;
+                }
+                budget -= height;
+                taken += 1;
+            }
+            taken_per_group[index] = taken;
+        }
+        // 主对话的上下文（新的在前）：正在说的同场说话人排在最前。
+        let mut take_history = 0usize;
+        for (rows, _, _, _) in &history {
+            let height = rows.height();
+            if height > budget {
                 break;
             }
-            let take = group.len().min(take_secondary);
-            taken_per_group[index] = take;
-            take_secondary -= take;
+            budget -= height;
+            take_history += 1;
         }
-        let hidden_after = history
+        // 余下高度轮转补给各组，补更早的上下文（近组先补）。
+        loop {
+            let mut progressed = false;
+            for (index, group) in secondary_groups.iter().enumerate() {
+                if budget <= 0 {
+                    break;
+                }
+                let next = taken_per_group[index];
+                if next >= group.len() {
+                    continue;
+                }
+                let height = group[next].rows.height();
+                if height > budget {
+                    continue;
+                }
+                budget -= height;
+                taken_per_group[index] += 1;
+                progressed = true;
+            }
+            if !progressed || budget <= 0 {
+                break;
+            }
+        }
+        let main_hidden = history
             .iter()
             .skip(take_history)
             .filter(|(_, active, _, _)| *active)
-            .count();
-        let main_hidden = if kind == Module::Npc {
-            hidden_after.min(255) as u8
-        } else {
-            0
-        };
-        if main_hidden > 0
-            && (take_history > 0 || take_current)
-            && available_for_fit == available_blocks
-            && available_blocks > GROUP_HEADER_HEIGHT
-        {
-            available_for_fit = available_blocks - GROUP_HEADER_HEIGHT;
-            continue;
+            .count()
+            .min(255) as u8;
+        (take_current, take_history, taken_per_group, main_hidden)
+    } else {
+        loop {
+            let count = caption_layout::dialogue_blocks_that_fit(
+                current.as_ref().map(|(rows, _, _)| rows.height()),
+                &fitted_heights,
+                edge,
+                available_for_fit,
+            );
+            let mut remaining = count;
+            let take_current = remaining > 0 && current.is_some();
+            if take_current {
+                remaining -= 1;
+            }
+            let take_history = history.len().min(remaining);
+            remaining -= take_history;
+            let take_secondary = remaining;
+
+            // 高度有限时先保证每个可见对话组都露出最新一两句（轮转分配，组内
+            // 新的在前），再给近组补更早的上下文；不再让最近的组把高度全占掉。
+            let mut taken_per_group: Vec<usize> = vec![0; secondary_groups.len()];
+            let mut remaining_secondary = take_secondary;
+            loop {
+                let mut progressed = false;
+                for (index, group) in secondary_groups.iter().enumerate() {
+                    if remaining_secondary == 0 {
+                        break;
+                    }
+                    if taken_per_group[index] < group.len() {
+                        taken_per_group[index] += 1;
+                        remaining_secondary -= 1;
+                        progressed = true;
+                    }
+                }
+                if !progressed || remaining_secondary == 0 {
+                    break;
+                }
+            }
+            let hidden_after = history
+                .iter()
+                .skip(take_history)
+                .filter(|(_, active, _, _)| *active)
+                .count();
+            let main_hidden = if kind == Module::Npc {
+                hidden_after.min(255) as u8
+            } else {
+                0
+            };
+            if main_hidden > 0
+                && (take_history > 0 || take_current)
+                && available_for_fit == available_blocks
+                && available_blocks > GROUP_HEADER_HEIGHT
+            {
+                available_for_fit = available_blocks - GROUP_HEADER_HEIGHT;
+                continue;
+            }
+            break (take_current, take_history, taken_per_group, main_hidden);
         }
-        break (take_current, take_history, taken_per_group, main_hidden);
     };
     let hidden_secondary: Vec<u8> = secondary_groups
         .iter()
@@ -4341,8 +4429,8 @@ fn dialogue_blocks(
         if taken == 0 {
             continue;
         }
-        let start = group.len() - taken;
-        for (position, row) in group[start..].iter().rev().enumerate() {
+        // group 是「新的在前」；取前 taken 句（最新的），反过来画成旧→新。
+        for (position, row) in group[..taken].iter().rev().enumerate() {
             let tier = if row.active {
                 DialogueTier::Secondary
             } else {
@@ -4362,10 +4450,10 @@ fn dialogue_blocks(
     } else {
         DialogueHeader::None
     };
+    // companions / 上下文一律按「新的在前」传入：先取放得下的最新几句，再翻回
+    // 旧→新从上到下画。
     let mut history: Vec<_> = history.into_iter().take(take_history).collect();
-    if kind != Module::Npc {
-        history.reverse();
-    }
+    history.reverse();
     for (index, (rows, active, alpha, key)) in history.into_iter().enumerate() {
         let tier = if active {
             DialogueTier::HistoryActive
