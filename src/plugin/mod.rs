@@ -357,7 +357,16 @@ fn run(directory: &Path, log: &Path, module: HMODULE) -> Result<()> {
     };
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     initialize_hud_fonts(directory);
-    let settings = Settings::read(&directory.join("hearclear.json"))?;
+    let settings = match Settings::read(&directory.join("hearclear.json")) {
+        Ok(settings) => settings,
+        Err(error) => {
+            record(
+                log,
+                &format!("hearclear.json unreadable ({error}); falling back to default settings"),
+            );
+            Settings::default()
+        }
+    };
     // 方案 §05：可选的 `police_lifecycle.json` 覆盖内置寿命表；读不出来或条目
     // 非法时逐条跳过并告警，不影响启动（安全回退到默认表）。
     if let Some(name) = settings.subtitle_styles.police_lifecycle() {
@@ -1958,7 +1967,11 @@ fn match_audio(
                     // 事实全部过期时快照为 None，必须同步清掉，否则旧状态卡会一直残留。
                     hud.police_upstream = upstream.map(Arc::new);
                 }
-                hud.police = card.flatten().map(Arc::new);
+                // `card` 外层是 100 ms 刷新门：没到刷新拍（None）时保持上一张卡不动，
+                // 否则每拍都会被清成 None，卡片会不停闪。
+                if let Some(card) = card {
+                    hud.police = card.map(Arc::new);
+                }
             }
             if channel == Channel::Police && wanted_cleared {
                 // 消星（ViceHook 读到通缉等级归零）：警情卡立刻退场，不让上一轮

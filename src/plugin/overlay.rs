@@ -3076,6 +3076,8 @@ impl Window {
         let rebuild_clock = Instant::now();
         // 上一帧看到的游戏前台窗口句柄：游戏窗口被重建时用来发现并整块重画。
         let mut last_game_window: Option<HWND> = None;
+        // 上一帧前台区域是否可用（HUD 只在前台可用时绘制）：翻转时记一行日志。
+        let mut last_foreground_available: Option<bool> = None;
         // 诊断：电台字幕的上屏状态（哪一句、窗口有没有真的显示）。
         let mut last_radio_caption_key: Option<(String, i64)> = None;
         let mut last_radio_window_visible = false;
@@ -3114,11 +3116,24 @@ impl Window {
                 allow_motion = motion_enabled();
                 let stamp = file_stamp(&settings_file);
                 if stamp != settings_stamp {
-                    settings_stamp = stamp;
                     match Settings::read(&settings_file) {
                         Ok(next) => {
+                            settings_stamp = stamp;
                             if next.show_subtitles != settings.show_subtitles {
                                 enabled = next.show_subtitles;
+                                record(
+                                    log,
+                                    &format!(
+                                        "HearClear subtitle display {} (settings)",
+                                        if enabled { "on" } else { "off" }
+                                    ),
+                                );
+                            }
+                            if next.channels != settings.channels {
+                                record(
+                                    log,
+                                    &format!("HearClear channel switches: {:?}", next.channels),
+                                );
                             }
                             visible_channels = next.channels;
                             channel_hotkeys = next.channel_hotkeys();
@@ -3126,6 +3141,8 @@ impl Window {
                             settings = next;
                         }
                         Err(error) => {
+                            // 读到半截/非法文件时先不记 stamp：下次刷新再试，改好后
+                            // 能自动生效，不会因为一次失败以后永不重载。
                             record(log, &format!("HearClear settings update rejected: {error}"))
                         }
                     }
@@ -3160,6 +3177,18 @@ impl Window {
                 }
             }
             let foreground = foreground_bounds(pid);
+            // 「所有字幕都不显示」时，日志里要能分清是前台判断失败（游戏在后台/
+            // 最小化/前台是辅助窗口）还是总开关被关掉。前台可用状态翻转各记一行。
+            if last_foreground_available != Some(foreground.is_some()) {
+                last_foreground_available = Some(foreground.is_some());
+                record(
+                    log,
+                    &match foreground {
+                        Some(bounds) => format!("HUD foreground available: {bounds:?}"),
+                        None => format!("HUD foreground unavailable: {}", foreground_reason(pid)),
+                    },
+                );
+            }
             // 游戏窗口被兼容层/分辨率切换重建后，前台窗口句柄会换新：
             // 覆盖层是独立的顶层窗口，不会跟着游戏窗口一起消失，但要整块重画一次，
             // 按新的位置与尺寸重新提交画面。
@@ -3225,10 +3254,19 @@ impl Window {
                         visible_channels = Channels::HIDDEN;
                         enabled = true;
                     }
-                    if visible_channels.toggle(channel) {
+                    let now_on = visible_channels.toggle(channel);
+                    if now_on {
                         // A channel disabled by default may still be opened for this session.
                         controls.enable_channel(channel);
                     }
+                    record(
+                        log,
+                        &format!(
+                            "HearClear channel {} display {}",
+                            channel.id(),
+                            if now_on { "on" } else { "off" }
+                        ),
+                    );
                     let name = channel_display_name(channel, &settings);
                     let state = if visible_channels.enabled(channel) {
                         "开"
@@ -3847,8 +3885,8 @@ fn foreground_window(pid: u32) -> Option<HWND> {
     (owner == pid).then_some(hwnd)
 }
 
-fn foreground_bounds(pid: u32) -> Option<[i32; 4]> {
-    let hwnd = foreground_window(pid)?;
+/// 窗口客户区在屏幕上的矩形；最小化、拿不到客户区或太小（< 320×200）时返回 None。
+fn client_bounds(hwnd: HWND) -> Option<[i32; 4]> {
     if unsafe { IsIconic(hwnd) } != 0 {
         return None;
     }
@@ -3861,6 +3899,74 @@ fn foreground_bounds(pid: u32) -> Option<[i32; 4]> {
     }
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
     (width >= 320 && height >= 200).then_some([origin.x, origin.y, width, height])
+}
+
+/// 游戏进程可见顶层窗口里面积最大的那个的客户区（排除我们自己的字幕覆盖层）。
+///
+/// 只在「前台窗口属于游戏进程、但客户区不可用」（兼容层/全屏切换遗留的辅助窗口
+/// 或 0 尺寸窗口）时兜底用；游戏最小化时所有窗口都不可用，仍返回 None（后台
+/// 不显示 HUD）。以前这种情况下 `foreground_bounds` 一直返回 None，HUD 整块
+/// 消失到重启游戏为止。
+fn main_game_window_bounds(pid: u32) -> Option<[i32; 4]> {
+    struct Search {
+        pid: u32,
+        best: Option<([i32; 4], i64)>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        if owner != search.pid || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut class = [0u16; 64];
+        let length = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        if length > 0
+            && "HearClearCaptionOverlay"
+                .encode_utf16()
+                .eq(class[..length as usize].iter().copied())
+        {
+            return 1;
+        }
+        if let Some(bounds) = client_bounds(hwnd) {
+            let area = i64::from(bounds[2]) * i64::from(bounds[3]);
+            if search.best.is_none_or(|(_, best)| area > best) {
+                search.best = Some((bounds, area));
+            }
+        }
+        1
+    }
+    let mut search = Search { pid, best: None };
+    unsafe { EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM) };
+    search.best.map(|(bounds, _)| bounds)
+}
+
+fn foreground_bounds(pid: u32) -> Option<[i32; 4]> {
+    let hwnd = foreground_window(pid)?;
+    client_bounds(hwnd).or_else(|| main_game_window_bounds(pid))
+}
+
+/// 前台不可用时写进日志的原因：哪个窗口在前台、是不是游戏自己的窗口、最小化了
+/// 还是客户区太小——和 `HUD foreground unavailable` 一行配合定位。
+fn foreground_reason(pid: u32) -> String {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd == 0 {
+        return "no foreground window".into();
+    }
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+    if owner != pid {
+        return format!("foreground window belongs to another process (pid {owner})");
+    }
+    let iconic = unsafe { IsIconic(hwnd) } != 0;
+    let mut rect: RECT = unsafe { zeroed() };
+    unsafe { GetClientRect(hwnd, &mut rect) };
+    format!(
+        "game window hwnd=0x{:X} iconic={iconic} client={}x{}",
+        hwnd as usize,
+        rect.right - rect.left,
+        rect.bottom - rect.top
+    )
 }
 
 fn motion_enabled() -> bool {
