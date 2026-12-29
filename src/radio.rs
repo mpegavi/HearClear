@@ -443,22 +443,27 @@ impl ResetCounts {
 /// - `Auto`（默认）：无星时只有**玩家自己那辆车上的电台**在播才放行——附近
 ///   行人/别的车上的警用电台是「别人的对话」，显示出来只会让人以为跟自己有关。
 ///   （上游 `auto` 允许所有可听接收器，这里按实际使用收紧。）
+///
+/// **追捕进行中一律放行**：星级读数会滞后（案发后第一声警频通常先播，星级
+/// 还没涨上来），空心闪星 / 消星后的围捕阶段读数也会在 0 和 1 之间抖。只看
+/// 星级会把「第一句」和围捕、逃脱通报整段掐掉——4.41 日志里就出现过
+/// `stars=Some(0) pursuit=true`（追捕中、星级读数还没跟上）。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn police_ambient_suppressed(
     trigger: crate::settings::PoliceTrigger,
     own_car: bool,
 ) -> bool {
     use crate::settings::PoliceTrigger;
+    // 追捕中（星级 > 0，或警情分数 / 残留热度还在）不拦。
+    if crate::wanted::pursuit_active() {
+        return false;
+    }
     match trigger {
         PoliceTrigger::Always => false,
-        PoliceTrigger::WantedOnly => {
-            matches!(crate::wanted::player_stars(), Some(0)) && !crate::wanted::pursuit_active()
-        }
+        PoliceTrigger::WantedOnly => matches!(crate::wanted::player_stars(), Some(0)),
         // 空心闪星阶段 `read_wanted` 会把星级折算成 1，不会落到这里；这里只处理
         // 真正的无星。探针读不到接收器（Unavailable）按听不到处理。
-        PoliceTrigger::Auto => {
-            matches!(crate::wanted::player_stars(), Some(0)) && !own_car
-        }
+        PoliceTrigger::Auto => matches!(crate::wanted::player_stars(), Some(0)) && !own_car,
     }
 }
 
@@ -612,6 +617,8 @@ pub struct Radio {
     last_music_position: Option<f64>,
     last_caption_position: Option<f64>,
     shown: Option<Caption>,
+    /// 电台字幕的「说完别急着清」宽限到什么时候（音频时间）。0 = 没有宽限。
+    caption_sticky_until: f64,
     /// 这次锁定里已经显示到 `cached` 的第几句（提前量不能跳过还没显示过的句子）。
     shown_cue: Option<usize>,
     continuing: bool,
@@ -1266,6 +1273,12 @@ const AMBIENT_CATCHUP_SECONDS: f64 = 10.0;
 /// NPC 台词的听距上限（米）：比这更远的说话人听不见，不上字幕（与上游 NPC
 /// 默认 `max_distance_m = 22` 一致）。探针没给距离（0 = 活动语音池兜底）不筛。
 const NPC_AUDIBLE_DISTANCE_M: f32 = 22.0;
+
+/// 电台一句说完之后，上一句在屏幕上再留多久（秒）。
+///
+/// 库里这条录音的字幕覆盖可能比音频短，两句之间也有停顿；立刻清掉会让屏幕
+/// 一闪一闪，像是「说过的话不见了」。
+const RADIO_CUE_GRACE_SECONDS: f64 = 6.0;
 
 /// 同一条录音的两次提名，句首相差不到这个量就算同一条车道。
 ///
@@ -3734,6 +3747,7 @@ impl Radio {
             last_music_position: None,
             last_caption_position: None,
             shown: None,
+            caption_sticky_until: 0.0,
             shown_cue: None,
             continuing: false,
             quiet_since: None,
@@ -5748,7 +5762,10 @@ impl Radio {
     /// 返回补上的那一句（没有就 `None`）。`pursuit_seen` 在这里统一维护：
     /// 探针路径与指纹路径共用同一个「刚刚开始追捕」的边沿。
     fn take_rising_ambient(&mut self, time: f64) -> Option<Match> {
-        let pursuit = crate::wanted::pursuit_active();
+        // 星级 > 0 也算「刚开始」：追捕状态（警情分数）会比星级读数早一步，
+        // 等追捕标志再补播，那一句早就过期了。
+        let pursuit = crate::wanted::pursuit_active()
+            || crate::wanted::player_stars().is_some_and(|stars| stars >= 1);
         let rising = pursuit && !self.pursuit_seen;
         self.pursuit_seen = pursuit;
         if rising {
@@ -13791,6 +13808,26 @@ impl Radio {
         ))
     }
 
+    /// 电台字幕说完之后的宽限：不要立刻把上一句抹掉。
+    ///
+    /// 库里这条录音的字幕覆盖可能比音频短（cue 到 4.4 s，音频还在播），
+    /// 两句之间本来也有停顿。屏幕突然空掉会让人以为「说过的话不见了」。
+    /// 锁定还在、而且刚说完不久时，把上一句再留 `RADIO_CUE_GRACE_SECONDS` 秒。
+    fn sticky_caption(&mut self, target: f64) {
+        let keep = self.channel == Channel::Radio
+            && self.locked.is_some()
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|caption| target - caption.cue.end <= RADIO_CUE_GRACE_SECONDS);
+        if keep {
+            self.caption_sticky_until = target + RADIO_CUE_GRACE_SECONDS;
+        } else {
+            self.shown = None;
+            self.caption_sticky_until = 0.0;
+        }
+    }
+
     fn caption(&mut self, time: f64, lead: f64) -> Option<Caption> {
         // A catalog reply plays before the current line's own cues: it starts at
         // the observed onset and ends at its own recorded duration.
@@ -13916,15 +13953,21 @@ impl Radio {
                 Some((index, caption)) => {
                     self.shown_cue = Some(index);
                     self.shown = Some(caption);
+                    self.caption_sticky_until = 0.0;
                 }
-                None => self.shown = None,
+                None => self.sticky_caption(target),
             }
         } else if self
             .shown
             .as_ref()
             .is_some_and(|caption| target >= caption.cue.end)
         {
+            self.sticky_caption(target);
+        }
+        // 宽限到期：上一句最终还是收掉，不能一直挂在屏幕上。
+        if self.caption_sticky_until > 0.0 && target > self.caption_sticky_until {
             self.shown = None;
+            self.caption_sticky_until = 0.0;
         }
         if self.hides_media() {
             self.diag.display_suppressed += 1;
@@ -14283,9 +14326,17 @@ impl Radio {
         }
         self.lane_proposals.clear();
         self.mission_song = None;
-        // 记着的那句「被挡下的警频」也属于上一段：段落重置后不该再补出来。
-        self.pending_ambient = None;
-        self.pursuit_seen = crate::wanted::pursuit_active();
+        // 记着的那句「被挡下的警频」在补播时限内就留着：存档事件（save_done）
+        // 会重置采集段，但这一轮追捕的第一句不能因为一次存档就丢掉。超过时限
+        // 的照旧丢掉——那时候补出来的是早就说过的话。
+        if self
+            .pending_ambient
+            .is_some_and(|(_, _, at)| self.audio_time - at > AMBIENT_CATCHUP_SECONDS)
+        {
+            self.pending_ambient = None;
+        }
+        self.pursuit_seen = crate::wanted::pursuit_active()
+            || crate::wanted::player_stars().is_some_and(|stars| stars >= 1);
         if clear_shared_cache {
             if let Some(mission) = &mut self.mission {
                 mission.reset_capture();
@@ -14438,9 +14489,10 @@ mod tests {
         // 追捕期间「只在追捕期间」档放行（含消星后的围捕宽限）。
         crate::wanted::set_pursuit_active(true);
         assert!(!police_ambient_suppressed(PoliceTrigger::WantedOnly, false));
-        // Auto 档看的是有没有自己的车载电台，跟追捕状态本身无关。
-        assert!(police_ambient_suppressed(PoliceTrigger::Auto, false));
-        assert!(!police_ambient_suppressed(PoliceTrigger::Auto, true));
+        // 追捕中一律放行：星级读数会滞后（案发后第一声警频先播），空心闪星和
+        // 消星后的围捕阶段读数也会在 0 和 1 之间抖。只看星级会把「第一句」和
+        // 围捕、逃脱通报整段掐掉（4.41 日志里出现过 stars=Some(0) pursuit=true）。
+        assert!(!police_ambient_suppressed(PoliceTrigger::Auto, false));
         crate::wanted::set_pursuit_active(false);
         // 有星（含空心闪星折算出的 1 星）三档都放行。
         crate::wanted::set_player_stars(Some(1));
@@ -14451,9 +14503,62 @@ mod tests {
         assert!(!police_ambient_suppressed(PoliceTrigger::Auto, false));
     }
 
+    /// 电台一句说完之后不要立刻把上一句抹掉：库里这条录音的字幕覆盖可能比音频
+    /// 短（cue 到 4.4 s、音频还在播），屏幕突然空掉会让人以为「说过的话不见了」。
     #[test]
-    fn ambient_police_intel_is_gated_on_pursuit() {
-        // 无星且不在追捕：环境警频只上字幕，不写警情事实（上游 wanted > 0 才
+    fn a_radio_line_survives_a_short_gap_after_it_ends() {
+        let dir = std::env::temp_dir().join(format!("hearclear-radio-sticky-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::builder::write_channel_fixture(&dir, Channel::Radio, 2, 3.0).expect("fixture");
+        let mut radio = Radio::open_channel(&dir, "zh-Hans", Channel::Radio).expect("opens");
+        radio.locked = Some(Match {
+            track: 0,
+            position: 1.0,
+            observed_at: 0.0,
+            waveform: true,
+            alternate: false,
+            continuation: false,
+        });
+        radio.shown = Some(Caption {
+            audio_id: "radio-line".into(),
+            cue: Cue {
+                start: 0.0,
+                end: 1.0,
+                source: "刚才是某某联手的《派对在哪里》".into(),
+                translation: String::new(),
+                speaker: String::new(),
+            },
+            podcast: false,
+            predicted: false,
+        });
+        // 刚说完：留下这一句，别让屏幕空掉。
+        radio.sticky_caption(1.5);
+        assert!(radio.shown.is_some(), "刚说完的电台字幕要留住");
+        assert!(radio.caption_sticky_until > 0.0);
+        // 宽限早就过了：最终还是收掉，不能一直挂着。
+        radio.sticky_caption(1.0 + RADIO_CUE_GRACE_SECONDS + 1.0);
+        assert!(radio.shown.is_none(), "宽限过了要收掉");
+        assert_eq!(radio.caption_sticky_until, 0.0);
+        // 别的频道不留：警频 / NPC 说完就收。
+        radio.channel = Channel::Police;
+        radio.shown = Some(Caption {
+            audio_id: "police-line".into(),
+            cue: Cue {
+                start: 0.0,
+                end: 1.0,
+                source: "各单位注意".into(),
+                translation: String::new(),
+                speaker: String::new(),
+            },
+            podcast: false,
+            predicted: false,
+        });
+        radio.sticky_caption(1.5);
+        assert!(radio.shown.is_none(), "只有电台有宽限");
+    }
+
+    #[test]
+    fn ambient_police_intel_is_gated_on_pursuit() {        // 无星且不在追捕：环境警频只上字幕，不写警情事实（上游 wanted > 0 才
         // apply_annotation）；追捕残留（消星后的 evasion 分数）仍算追捕期间。
         crate::wanted::set_pursuit_active(false);
         crate::wanted::set_player_stars(Some(0));

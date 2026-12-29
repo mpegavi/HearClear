@@ -1313,25 +1313,30 @@ fn match_audio(
         if reset_seq != last_reset_seq {
             last_reset_seq = reset_seq;
             let reset_at = Instant::now();
+            let reason = game_data::reset_reason_name(reset_code);
             record(
                 log,
-                &format!(
-                    "{} game event reset begin: {}",
-                    channel.id(),
-                    game_data::reset_reason_name(reset_code)
-                ),
+                &format!("{} game event reset begin: {reason}", channel.id()),
             );
             channel_stage(channel, 1);
-            stream.reset();
-            channel_stage(channel, 2);
-            clear_channel_hud(shared, channel);
+            // 存档（save_done）不是音频断点：声音没断、警情事实也没过期。
+            // 硬重置会把屏幕上的字幕和警情卡一起抹掉，而游戏每隔一两分钟就
+            // 自动存一次档——那样每次存档都会让正在播的电台/警频字幕和警情卡
+            // 凭空消失（4.41 日志里 120 次存档重置）。只有死亡 / 重生（真正的
+            // 场景切换）才清。
+            if game_data::reset_clears_display(reset_code) {
+                stream.reset();
+                channel_stage(channel, 2);
+                clear_channel_hud(shared, channel);
+            } else {
+                stream.reset_acoustic();
+            }
             channel_stage(channel, 0);
             record(
                 log,
                 &format!(
-                    "{} game event reset: {} ({} ms)",
+                    "{} game event reset: {reason} ({} ms)",
                     channel.id(),
-                    game_data::reset_reason_name(reset_code),
                     reset_at.elapsed().as_millis()
                 ),
             );

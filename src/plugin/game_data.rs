@@ -114,6 +114,11 @@ static EVENT_RESET_SEQ: AtomicU64 = AtomicU64::new(0);
 static EVENT_RESET_CODE: AtomicU8 = AtomicU8::new(0);
 static EVENT_VEHICLE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// 事件重置的原因码。
+pub(super) const RESET_PLAYER_DIED: u8 = 1;
+pub(super) const RESET_PLAYER_SPAWNED: u8 = 2;
+pub(super) const RESET_SAVE_DONE: u8 = 3;
+
 /// 最近一次需要硬重置的事件 `(序号, 原因码)`；原因码 1 = died，2 = spawned，3 = save_done。
 pub(super) fn event_reset() -> (u64, u8) {
     (
@@ -124,11 +129,21 @@ pub(super) fn event_reset() -> (u64, u8) {
 
 pub(super) fn reset_reason_name(code: u8) -> &'static str {
     match code {
-        1 => "player_died",
-        2 => "player_spawned",
-        3 => "save_done",
+        RESET_PLAYER_DIED => "player_died",
+        RESET_PLAYER_SPAWNED => "player_spawned",
+        RESET_SAVE_DONE => "save_done",
         _ => "event",
     }
+}
+
+/// 这个事件要不要把屏幕上的字幕和警情卡一起抹掉。
+///
+/// 存档（`save_done`）只是游戏写了一次盘：音频没断、警情事实也没过期。
+/// 游戏每隔一两分钟就会自动存一次档，硬重置会让正在播的电台 / 警频字幕和
+/// 警情卡凭空消失——4.41 日志里 120 次存档重置就是这么来的。只有死亡 /
+/// 重生（真正的场景切换）才清。
+pub(super) fn reset_clears_display(code: u8) -> bool {
+    code != RESET_SAVE_DONE
 }
 
 /// 上下车事件序号（软重置电台/音乐）。
