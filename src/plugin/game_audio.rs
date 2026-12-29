@@ -2084,6 +2084,8 @@ struct Reception {
     car_fe: u32,
     ped_pos: u32,
     car_pos: u32,
+    /// 属于玩家所乘车辆的空间警频声源数（`car_pos` 里自己那辆车的部分）。
+    own_car_pos: u32,
     stopped: u32,
     stale: u32,
     muted: u32,
@@ -2107,6 +2109,7 @@ impl Default for Reception {
             car_fe: 0,
             ped_pos: 0,
             car_pos: 0,
+            own_car_pos: 0,
             stopped: 0,
             stale: 0,
             muted: 0,
@@ -2129,13 +2132,14 @@ impl Reception {
     /// 诊断日志文本（字段含义见 LeonidaSub docs/police.md 的 `[M3_RX]` 读法）。
     fn diagnostics(&self) -> String {
         let mut text = format!(
-            "recv={} fe={} pos={} reason={} vehicle={} car_fe={} other_car={} ped_fe={} local_fe={} raw_local_fe={} car_pos={} ped_pos={} stale={} stopped={} inactive={} far={} no_listener={}",
+            "recv={} fe={} pos={} reason={} vehicle={} car_fe={} own_car_pos={} other_car={} ped_fe={} local_fe={} raw_local_fe={} car_pos={} ped_pos={} stale={} stopped={} inactive={} far={} no_listener={}",
             self.receiver.label(),
             self.fe,
             self.pos,
             self.reason,
             self.vehicle,
             self.car_fe,
+            self.own_car_pos,
             self.other_car,
             self.ped_fe,
             self.local_fe,
@@ -2259,6 +2263,9 @@ impl Reception {
             match (car, front) {
                 (true, true) if listener.vehicle == Some(owner) => self.car_fe += 1,
                 (true, true) => self.other_car += 1,
+                // 车上的空间声源：属于玩家所乘车辆的单独计数（0 星 Auto 只放行
+                // 「自己车上的电台」），别人的车仍记在 car_pos。
+                (true, false) if listener.vehicle == Some(owner) => self.own_car_pos += 1,
                 (true, false) => self.car_pos += 1,
                 (false, true) => {
                     self.ped_fe += 1;
@@ -2398,7 +2405,7 @@ fn scanner_reception(mem: &Mem, anchors: &Anchors, player: usize) -> Reception {
     // 行人前台声音、乘车状态或子混音计数本身都不能确认前台接收。
     let (receiver, reason) = if r.car_fe > 0 {
         (crate::game_identity::PoliceReceiver::Frontend, "vehicle_fe")
-    } else if r.car_pos > 0 {
+    } else if r.car_pos > 0 || r.own_car_pos > 0 {
         (
             crate::game_identity::PoliceReceiver::Positional,
             "vehicle_pos",
@@ -3084,6 +3091,9 @@ fn run(log: std::path::PathBuf, api: MemoryApi) {
             }
         };
         snapshot.police_receiver = reception.receiver;
+        // 0 星 Auto 只放行「玩家自己车上的电台」：前台声源属于玩家的车，或者
+        // 玩家所乘车辆上的空间声源。
+        snapshot.police_own_car = reception.car_fe > 0 || reception.own_car_pos > 0;
         let rx_line = reception.diagnostics();
         // 稳定状态（接收器判定与计数）变了才写（最短隔 2 秒）；状态没变时每
         // 30 秒带一次完整样本（含距离/信号），追捕时不再每 2 秒刷一行。

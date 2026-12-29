@@ -293,6 +293,9 @@ pub struct GameAudioSnapshot {
     pub sounds: Vec<ActiveSound>,
     /// 警频接收器可听性（0 星 Auto 模式用）。
     pub police_receiver: PoliceReceiver,
+    /// 玩家自己那辆车上的电台是否在播（前台或空间声源都算）：0 星时只放行它，
+    /// 附近行人/别的车上的警用电台属于「别人的对话」。
+    pub police_own_car: bool,
     /// 活动音源池里正在播的音源（stream 低 29 位 + 播放进度）。
     pub live_sources: Vec<LiveSource>,
     /// 游戏原生剧情字幕当前在屏行数（0–4，读不到为 0）。

@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -637,6 +637,7 @@ impl ChannelWorker<'_> {
 
     fn run(&self, queue: Arc<LatestQueue<AudioPacket>>) {
         loop {
+            channel_heartbeat(self.channel, 0);
             if !is_enabled(&self.controls.enabled, self.channel) {
                 self.publish(ChannelStatus::Disabled, "", "");
                 while !is_enabled(&self.controls.enabled, self.channel) {
@@ -653,6 +654,7 @@ impl ChannelWorker<'_> {
                 return;
             }
             self.publish(ChannelStatus::Loading, "", "");
+            channel_stage(self.channel, 5);
             let presence = ChannelStatus::inspect(&self.root, self.channel);
             if presence == ChannelStatus::Missing {
                 self.publish(ChannelStatus::Missing, "", "");
@@ -858,6 +860,100 @@ fn record(path: &Path, message: &str) {
     }
 }
 
+/// 每个频道 worker 的心跳（单调毫秒）。worker 在每拍循环开头刷新；采集线程
+/// 用它判断「队列在丢包但 worker 已经很久没推进」，定位卡死。
+static CHANNEL_HEARTBEAT_MS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+/// worker 当前所处的阶段编号（见 [`channel_stage_name`]）。卡死时写进日志。
+static CHANNEL_STAGE: [AtomicU8; 4] = [
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+];
+/// 已经为某个频道写过「stalled」告警；worker 恢复推进时由 worker 自己写恢复行。
+static CHANNEL_STALL_REPORTED: [AtomicBool; 4] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+/// 上次写 stalled 告警的单调毫秒：卡着不恢复时每 30 秒补一行。
+static CHANNEL_STALL_LOG_MS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn monotonic_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn channel_stage(channel: Channel, stage: u8) {
+    CHANNEL_STAGE[channel as usize].store(stage, Ordering::Relaxed);
+}
+
+fn channel_heartbeat(channel: Channel, stage: u8) {
+    let slot = channel as usize;
+    CHANNEL_STAGE[slot].store(stage, Ordering::Relaxed);
+    CHANNEL_HEARTBEAT_MS[slot].store(monotonic_ms().max(1), Ordering::Relaxed);
+}
+
+fn channel_stage_name(stage: u8) -> &'static str {
+    match stage {
+        1 => "event-reset",
+        2 => "clear-hud",
+        3 => "push-audio",
+        4 => "hud-update",
+        5 => "open-channel",
+        6 => "suspend-reset",
+        7 => "vehicle-reset",
+        _ => "loop",
+    }
+}
+
+/// 采集线程在看门狗检查时调用：worker 心跳超过 `stall_ms` 没刷新就写一行
+/// stalled 日志（之后每 30 秒补一行，直到 worker 恢复）。只在队列真的在丢包
+/// （也就是 worker 没在消费）时才会走到这里。
+fn report_channel_stall(
+    channel: Channel,
+    log: &Path,
+    now_ms: u64,
+    dropped: u64,
+    stall_ms: u64,
+) {
+    let slot = channel as usize;
+    let heartbeat = CHANNEL_HEARTBEAT_MS[slot].load(Ordering::Relaxed);
+    if heartbeat == 0 || now_ms.saturating_sub(heartbeat) < stall_ms {
+        return;
+    }
+    let already = CHANNEL_STALL_REPORTED[slot].swap(true, Ordering::Relaxed);
+    let last_log = CHANNEL_STALL_LOG_MS[slot].load(Ordering::Relaxed);
+    if already && now_ms.saturating_sub(last_log) < 30_000 {
+        return;
+    }
+    CHANNEL_STALL_LOG_MS[slot].store(now_ms, Ordering::Relaxed);
+    let stage = CHANNEL_STAGE[slot].load(Ordering::Relaxed);
+    let stalled_for = now_ms.saturating_sub(heartbeat) / 1000;
+    record(
+        log,
+        &format!(
+            "{} channel stalled: worker made no progress for {stalled_for}s (stage={}, dropped={dropped})",
+            channel.id(),
+            channel_stage_name(stage),
+        ),
+    );
+}
+
+/// worker 心跳超过这么久没刷新、且队列还在丢包，就认为该频道 worker 卡死。
+const CHANNEL_STALL_MS: u64 = 8_000;
+
 #[derive(Clone)]
 struct AudioPacket {
     /// `views[0]` 是下混 mid，其余是原始声道（上游 protocol 2 保留原生布局）。
@@ -947,6 +1043,13 @@ fn capture_audio(
                                         ),
                                     );
                                 }
+                                report_channel_stall(
+                                    *channel,
+                                    log,
+                                    monotonic_ms(),
+                                    dropped,
+                                    CHANNEL_STALL_MS,
+                                );
                                 true
                             }
                         }
@@ -1198,18 +1301,38 @@ fn match_audio(
     let mut last_vehicle_seq = game_data::vehicle_event_seq();
     let mut game_suspended_local = false;
     while is_enabled(&controls.enabled, channel) {
+        channel_heartbeat(channel, 0);
+        if CHANNEL_STALL_REPORTED[slot].swap(false, Ordering::Relaxed) {
+            record(
+                log,
+                &format!("{} channel recovered after stall", channel.id()),
+            );
+        }
         // 事件边沿：死亡 / 重生 / 存档（硬重置）与上下车（电台/音乐软重置）。
         let (reset_seq, reset_code) = game_data::event_reset();
         if reset_seq != last_reset_seq {
             last_reset_seq = reset_seq;
-            stream.reset();
-            clear_channel_hud(shared, channel);
+            let reset_at = Instant::now();
             record(
                 log,
                 &format!(
-                    "{} game event reset: {}",
+                    "{} game event reset begin: {}",
                     channel.id(),
                     game_data::reset_reason_name(reset_code)
+                ),
+            );
+            channel_stage(channel, 1);
+            stream.reset();
+            channel_stage(channel, 2);
+            clear_channel_hud(shared, channel);
+            channel_stage(channel, 0);
+            record(
+                log,
+                &format!(
+                    "{} game event reset: {} ({} ms)",
+                    channel.id(),
+                    game_data::reset_reason_name(reset_code),
+                    reset_at.elapsed().as_millis()
                 ),
             );
         }
@@ -1217,8 +1340,10 @@ fn match_audio(
         if vehicle_seq != last_vehicle_seq {
             last_vehicle_seq = vehicle_seq;
             if matches!(channel, Channel::Radio | Channel::Music) {
+                channel_stage(channel, 7);
                 stream.reset_acoustic();
                 clear_channel_hud(shared, channel);
+                channel_stage(channel, 0);
                 record(log, &format!("{} vehicle event: soft reset", channel.id()));
             }
         }
@@ -1227,12 +1352,14 @@ fn match_audio(
         if game_suspended {
             if !game_suspended_local {
                 game_suspended_local = true;
+                channel_stage(channel, 6);
                 if game_suspended_hard {
                     stream.reset();
                 } else {
                     stream.reset_acoustic();
                 }
                 clear_channel_hud(shared, channel);
+                channel_stage(channel, 0);
                 record(
                     log,
                     &format!(
@@ -1420,6 +1547,7 @@ fn match_audio(
                     }
                 }
                 let match_start = Instant::now();
+                channel_stage(channel, 3);
                 stream.push_views_layout(
                     &view_refs,
                     packet.end,
@@ -1432,6 +1560,7 @@ fn match_audio(
                     }
                 }
                 crate::runtime_status::note_match(match_start.elapsed());
+                channel_stage(channel, 0);
                 previous = Some((packet.sequence, packet.end));
             }
             Popped::Timeout => {
@@ -1629,12 +1758,18 @@ fn match_audio(
                 // 重播几遍都只影响字幕本身，卡片只跟随事实自己的生命周期。
                 upstream = stream.police_upstream(audio_now);
                 upstream_sampled = true;
-                stream.police_display(audio_now)
+                // 只有标题、没有正文的卡（刚开一轮的纯阶段事实）先不上屏：
+                // 看起来像「什么都没收到」。等第一条有内容的播报再出现；
+                // 结束摘要（「各单位撤回」这类自动收起的卡）照常显示。
+                stream
+                    .police_display(audio_now)
+                    .filter(|card| card.has_body() || card.is_collapsing())
             })
         } else {
             None
         };
         {
+            channel_stage(channel, 4);
             let mut hud = shared.lock().map_err(|_| "HUD state unavailable")?;
             hud.audio_clock = audio_now;
             if channel == Channel::Police {
@@ -2073,6 +2208,7 @@ fn match_audio(
                 hud.police = None;
                 hud.police_upstream = None;
             }
+            channel_stage(channel, 0);
         }
         if channel == Channel::Police && wanted_cleared {
             record(log, "police pursuit cleared: wanted stars reached 0");

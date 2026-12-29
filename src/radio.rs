@@ -440,12 +440,13 @@ impl ResetCounts {
 /// 三档（`settings::PoliceTrigger`）：
 /// - `Always`：闸门整个放开；
 /// - `WantedOnly`：无星且不在追捕时拦下；
-/// - `Auto`（默认，对齐上游 `caption_trigger = auto`）：无星时只有接收器判定
-///   玩家听得到（所乘车辆前台 / 附近空间接收器）的警频才放行。
+/// - `Auto`（默认）：无星时只有**玩家自己那辆车上的电台**在播才放行——附近
+///   行人/别的车上的警用电台是「别人的对话」，显示出来只会让人以为跟自己有关。
+///   （上游 `auto` 允许所有可听接收器，这里按实际使用收紧。）
 #[cfg_attr(not(windows), allow(dead_code))]
 fn police_ambient_suppressed(
     trigger: crate::settings::PoliceTrigger,
-    receiver: crate::game_identity::PoliceReceiver,
+    own_car: bool,
 ) -> bool {
     use crate::settings::PoliceTrigger;
     match trigger {
@@ -456,7 +457,7 @@ fn police_ambient_suppressed(
         // 空心闪星阶段 `read_wanted` 会把星级折算成 1，不会落到这里；这里只处理
         // 真正的无星。探针读不到接收器（Unavailable）按听不到处理。
         PoliceTrigger::Auto => {
-            matches!(crate::wanted::player_stars(), Some(0)) && !receiver.audible()
+            matches!(crate::wanted::player_stars(), Some(0)) && !own_car
         }
     }
 }
@@ -804,6 +805,11 @@ pub struct Radio {
     police_trigger: crate::settings::PoliceTrigger,
     /// 警频接收器可听性（0 星 Auto 模式用；由探针快照更新）。
     receiver: crate::game_identity::PoliceReceiver,
+    /// 玩家自己那辆车上的电台是否在播（前台或空间声源都算）。
+    ///
+    /// 0 星时「附近行人/别的车上的警用电台」是别人的对话，不该上屏（上游
+    /// `auto` 允许所有可听接收器，这里按实际使用收紧到「自己车上的」）。
+    own_car: bool,
     /// 游戏数据身份匹配缓存：探针快照版本 / 站台表版本 / 通缉状态 / 触发档 /
     /// 接收器都没变时，同一份快照不必每个音频包重算一遍哈希查找。
     identity_cache: Option<(
@@ -1252,8 +1258,14 @@ const POLICE_LANES: usize = 2;
 const RADIO_OFF_GRACE_SECONDS: f64 = 0.35;
 
 /// 追捕开始后，还能补上「刚被环境警情闸门挡下的那一句」的时限（秒）。
-/// 案发后第一声警频总在星级涨上来之前播完，所以这句要记一小会儿。
-const AMBIENT_CATCHUP_SECONDS: f64 = 3.0;
+/// 案发后第一声警频总在星级涨上来之前播完，而且星级有时要等第一条带事实的
+/// 报告才涨（4.40 日志里出现过 10 多秒的间隔），所以这句要多记一会儿——
+/// 否则「第一句」永远等不到。
+const AMBIENT_CATCHUP_SECONDS: f64 = 10.0;
+
+/// NPC 台词的听距上限（米）：比这更远的说话人听不见，不上字幕（与上游 NPC
+/// 默认 `max_distance_m = 22` 一致）。探针没给距离（0 = 活动语音池兜底）不筛。
+const NPC_AUDIBLE_DISTANCE_M: f32 = 22.0;
 
 /// 同一条录音的两次提名，句首相差不到这个量就算同一条车道。
 ///
@@ -3799,6 +3811,7 @@ impl Radio {
             npc_mode: NpcMode::default(),
             police_trigger: crate::settings::PoliceTrigger::default(),
             receiver: crate::game_identity::PoliceReceiver::Unavailable,
+            own_car: false,
             identity_cache: None,
             pursuit_seen: false,
             pending_ambient: None,
@@ -4891,9 +4904,14 @@ impl Radio {
                 matched
             };
         // 没有通缉星级时不接收、不发布警频（环境警情跟玩家无关），指纹路径也拦。
+        // 0 星时只放行「玩家自己那辆车上的电台」；被挡下来的那一声先记下来，
+        // 追捕开始时补播（`take_pending_ambient`），免得「第一句」永远等不到。
         let matched = if self.channel == Channel::Police
-            && police_ambient_suppressed(self.police_trigger, self.receiver)
+            && police_ambient_suppressed(self.police_trigger, self.own_car)
         {
+            if let Some(hit) = matched.as_ref() {
+                self.remember_ambient_match(hit.track, hit.position, time);
+            }
             None
         } else {
             matched
@@ -5437,6 +5455,12 @@ impl Radio {
             if speech.police || !speech_still_playing(speech) {
                 continue;
             }
+            // 离得太远的说话人听不见（上游 NPC 默认 22 m 上限）：不要让「没声音」
+            // 的路人台词出现在次行 / 其他对话组里。0 = 探针没给距离（活动语音池
+            // 兜底），不按距离筛。
+            if speech.distance > NPC_AUDIBLE_DISTANCE_M {
+                continue;
+            }
             // 先在对白库里查；查不到再试警频频道认出来的警官台词（追捕时身边
             // 警员的话在警员库、不在对白库里）。
             let caption = identity
@@ -5577,10 +5601,13 @@ impl Radio {
             }
             Channel::Npc => {
                 // 同时有多条语音时：NPC 优先离玩家近的说话人（per-ped 距离），
-                // 距离相同时再取已播时间更长的。
+                // 距离相同时再取已播时间更长的。离得太远的说话人听不见，不显示。
                 let mut best: Option<(i64, f64, f32)> = None;
                 for speech in &snapshot.speeches {
                     if speech.police || !speech_still_playing(speech) {
+                        continue;
+                    }
+                    if speech.distance > NPC_AUDIBLE_DISTANCE_M {
                         continue;
                     }
                     let Some(track) = identity.speech_track(
@@ -5618,11 +5645,16 @@ impl Radio {
                 // 对白库里），结果交给 NPC 频道补字幕。
                 self.publish_officer_lines(snapshot);
                 // 没有通缉星级时 scanner 播的是环境警情（跟玩家无关），不接收。
-                if police_ambient_suppressed(self.police_trigger, self.receiver) {
-                    // 只在「只在追捕期间」档记下来：案发后的第一声警频总在星级
-                    // 涨上来之前播，追捕一开始就用它补上（见 `take_pending_ambient`）。
-                    // Auto 档按上游规则：无星时没听到的静默旧句不补播。
-                    if self.police_trigger == crate::settings::PoliceTrigger::WantedOnly {
+                if police_ambient_suppressed(self.police_trigger, self.own_car) {
+                    // 记下来：案发后的第一声警频总在星级涨上来之前播，追捕一开始
+                    // 就用它补上（见 `take_pending_ambient`），否则「第一句」永远
+                    // 等不到。Auto 档同样要记：0 星时我们只放行自己车上的电台，
+                    // 别人车上的那声会在这里被挡下来。
+                    if matches!(
+                        self.police_trigger,
+                        crate::settings::PoliceTrigger::WantedOnly
+                            | crate::settings::PoliceTrigger::Auto
+                    ) {
                         self.remember_ambient_police(snapshot, time);
                     }
                     return (None, None);
@@ -5702,6 +5734,28 @@ impl Radio {
     /// 早就说过的话，反而更糟。
     fn take_pending_ambient(&mut self, time: f64) -> Option<Match> {
         catch_up_match(&mut self.pending_ambient, time)
+    }
+
+    /// 指纹路径认出的那一声也被环境闸门挡下时记下来（`(track, 语音进度, 音频时刻)`）：
+    /// 追捕一开始就用它补上，保证「第一句」能上屏。
+    fn remember_ambient_match(&mut self, track: i64, position: f64, time: f64) {
+        self.pending_ambient = Some((track, position, time));
+    }
+
+    /// 追捕刚开始（星级或警情分数刚涨起来）时，把刚才被环境闸门挡下的那句警频
+    /// 补上：它就是这一轮的第一声通报，等它自己再播一次只会更晚。
+    ///
+    /// 返回补上的那一句（没有就 `None`）。`pursuit_seen` 在这里统一维护：
+    /// 探针路径与指纹路径共用同一个「刚刚开始追捕」的边沿。
+    fn take_rising_ambient(&mut self, time: f64) -> Option<Match> {
+        let pursuit = crate::wanted::pursuit_active();
+        let rising = pursuit && !self.pursuit_seen;
+        self.pursuit_seen = pursuit;
+        if rising {
+            self.take_pending_ambient(time)
+        } else {
+            None
+        }
     }
 
     /// Publish the reference rows of a freshly locked media line as a hint for
@@ -9559,7 +9613,7 @@ impl Radio {
         if self.channel != Channel::Police || POLICE_LANES < 2 || self.partner.is_none() {
             return Ok(());
         }
-        if police_ambient_suppressed(self.police_trigger, self.receiver) {
+        if police_ambient_suppressed(self.police_trigger, self.own_car) {
             // 没有通缉星级：第二路也不该在屏上挂着。等不到它自己的结尾就直接放掉。
             if self.partner.is_some() {
                 self.clear_partner();
@@ -14369,65 +14423,32 @@ mod tests {
 
     #[test]
     fn police_trigger_always_lets_ambient_chatter_through() {
-        use crate::game_identity::PoliceReceiver;
         use crate::settings::PoliceTrigger;
         crate::wanted::set_pursuit_active(false);
         crate::wanted::set_player_stars(Some(0));
-        // 只在追捕期间：没星、没在追捕时环境警情被拦下。
-        assert!(police_ambient_suppressed(
-            PoliceTrigger::WantedOnly,
-            PoliceReceiver::Frontend
-        ));
+        // 只在追捕期间：没星、没在追捕时环境警情被拦下（自己车上的电台也拦）。
+        assert!(police_ambient_suppressed(PoliceTrigger::WantedOnly, true));
+        assert!(police_ambient_suppressed(PoliceTrigger::WantedOnly, false));
         // 总是显示：闸门整个放开。
-        assert!(!police_ambient_suppressed(
-            PoliceTrigger::Always,
-            PoliceReceiver::Silent
-        ));
-        // Auto（默认）：无星时只有接收器确认听得到才放行。
-        assert!(police_ambient_suppressed(
-            PoliceTrigger::Auto,
-            PoliceReceiver::Unavailable
-        ));
-        assert!(police_ambient_suppressed(
-            PoliceTrigger::Auto,
-            PoliceReceiver::Silent
-        ));
-        assert!(!police_ambient_suppressed(
-            PoliceTrigger::Auto,
-            PoliceReceiver::Frontend
-        ));
-        assert!(!police_ambient_suppressed(
-            PoliceTrigger::Auto,
-            PoliceReceiver::Positional
-        ));
+        assert!(!police_ambient_suppressed(PoliceTrigger::Always, false));
+        // Auto（默认）：无星时只有玩家自己那辆车上的电台才放行；附近行人/别的
+        // 车上的警用电台（别人的对话）一律拦下。
+        assert!(police_ambient_suppressed(PoliceTrigger::Auto, false));
+        assert!(!police_ambient_suppressed(PoliceTrigger::Auto, true));
         // 追捕期间「只在追捕期间」档放行（含消星后的围捕宽限）。
         crate::wanted::set_pursuit_active(true);
-        assert!(!police_ambient_suppressed(
-            PoliceTrigger::WantedOnly,
-            PoliceReceiver::Silent
-        ));
-        // Auto 档按上游规则：消星后即使还在宽限里，也要接收器确认听得到才放行。
-        assert!(police_ambient_suppressed(
-            PoliceTrigger::Auto,
-            PoliceReceiver::Silent
-        ));
+        assert!(!police_ambient_suppressed(PoliceTrigger::WantedOnly, false));
+        // Auto 档看的是有没有自己的车载电台，跟追捕状态本身无关。
+        assert!(police_ambient_suppressed(PoliceTrigger::Auto, false));
+        assert!(!police_ambient_suppressed(PoliceTrigger::Auto, true));
         crate::wanted::set_pursuit_active(false);
         // 有星（含空心闪星折算出的 1 星）三档都放行。
         crate::wanted::set_player_stars(Some(1));
-        assert!(!police_ambient_suppressed(
-            PoliceTrigger::Auto,
-            PoliceReceiver::Silent
-        ));
+        assert!(!police_ambient_suppressed(PoliceTrigger::Auto, false));
         // 读不到星级时不拦（保持原来的行为）。
         crate::wanted::set_player_stars(None);
-        assert!(!police_ambient_suppressed(
-            PoliceTrigger::WantedOnly,
-            PoliceReceiver::Silent
-        ));
-        assert!(!police_ambient_suppressed(
-            PoliceTrigger::Auto,
-            PoliceReceiver::Silent
-        ));
+        assert!(!police_ambient_suppressed(PoliceTrigger::WantedOnly, false));
+        assert!(!police_ambient_suppressed(PoliceTrigger::Auto, false));
     }
 
     #[test]
@@ -17059,6 +17080,8 @@ impl Stream {
         } else {
             crate::game_identity::PoliceReceiver::Unavailable
         };
+        // 玩家自己那辆车上的电台在不在播（0 星时只放行这一种）。
+        self.radio.own_car = snapshot.fresh() && snapshot.police_own_car;
         if matches!(self.radio.channel, Channel::Radio | Channel::Music)
             && snapshot.fresh()
             && snapshot.radio_off
@@ -17139,11 +17162,9 @@ impl Stream {
         if self.radio.channel == Channel::Police {
             // 追捕刚开始（星级或警情分数刚涨起来）：把刚才被「环境警情」闸门挡下的
             // 那一句补上——案发后的第一声警频总在星级涨上来之前就播完了。
-            let pursuit = crate::wanted::pursuit_active();
-            let rising = pursuit && !self.radio.pursuit_seen;
-            self.radio.pursuit_seen = pursuit;
-            if main.is_none() && rising {
-                main = self.radio.take_pending_ambient(time);
+            let rising = self.radio.take_rising_ambient(time);
+            if main.is_none() {
+                main = rising;
             }
         }
         self.radio.identity = main;

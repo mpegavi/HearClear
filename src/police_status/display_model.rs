@@ -277,6 +277,21 @@ impl DisplayCard {
 }
 
 impl DisplayCard {
+    /// 卡面有没有正文（事实行 / 人物）。
+    ///
+    /// 刚开一轮时只有「区域警戒 / 失去目视」这类阶段事实（它们只进标题），
+    /// 正文是空的：这种只有标题的卡不单独上屏，等第一条有内容的播报再出现，
+    /// 免得看起来像「第一句没收到」。
+    pub fn has_body(&self) -> bool {
+        self.blocks.iter().any(|block| {
+            !block.lines.is_empty()
+                || block
+                    .people
+                    .iter()
+                    .any(|person| !person.lines.is_empty() || !person.label.trim().is_empty())
+        })
+    }
+
     /// 卡上所有行的文字（按顺序），用于快照测试。
     pub fn line_texts(&self) -> Vec<String> {
         let mut texts = Vec::new();
@@ -575,6 +590,25 @@ mod tests {
             collapse_at: None,
             fact_revision: 0,
         }
+    }
+
+    #[test]
+    fn heading_only_cards_have_no_body() {
+        // 只有标题（刚开一轮的纯阶段事实）的卡没有正文：插件据此不让这种
+        // 「空卡」单独上屏；有事实行或人物行的卡才算有正文。
+        let empty = DisplayCard {
+            incident_epoch: "incident-0.000".to_owned(),
+            heading: heading("刚刚"),
+            blocks: Vec::new(),
+            last_effective_report_at: None,
+            next_temporal_change_at: None,
+            built_at: 0.0,
+            collapse_at: None,
+            fact_revision: 1,
+        };
+        assert!(!empty.has_body());
+        let filled = card(vec![span("s0", "mobility/a", "驾驶红色跑车", 1)], "刚刚");
+        assert!(filled.has_body());
     }
 
     #[test]
