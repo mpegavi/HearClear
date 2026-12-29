@@ -7635,8 +7635,51 @@ mod police_card_text_tests {
     }
 
     #[test]
-    fn ticker_pauses_then_scrolls_the_whole_overflow_and_loops() {
-        let overflow = 96; // 48px/s → 2.0 秒滚完
+    fn narrow_cards_shrink_labels_and_time_buckets_instead_of_ellipsing() -> Result<()> {
+        use crate::police_status::display_model::{DisplayTime, TimeKind};
+        let mut card = card_with_long_facts(1);
+        // 给一条带时间桶的行：窄卡上最容易把时间桶截成「4分40秒…」。
+        if let Some(block) = card.blocks.first_mut() {
+            if let Some(line) = block.lines.first_mut() {
+                line.time = Some(DisplayTime {
+                    reference_at: 0.0,
+                    kind: TimeKind::LastReport,
+                    bucket_text: "4分40秒前".to_string(),
+                });
+            }
+        }
+        let mut surface = Surface::new(170, 300)?;
+        let panel = HudPanel::place(
+            Module::PoliceStatus,
+            [1920, 1080],
+            &Settings::default(),
+            None,
+        );
+        let layout = CardLayout::measure(&mut surface, panel, &card);
+        // 段名列：宽度至少放得下自己的文字（放不下时缩字号，而不是省略号）。
+        for (index, label) in layout.labels.iter().enumerate() {
+            if label.is_empty() {
+                continue;
+            }
+            let width = surface.text_width(label, layout.label_sizes[index], true);
+            assert!(
+                width + layout.line_gap <= layout.label_columns[index],
+                "段名列放不下自己的文字：{width} > {}",
+                layout.label_columns[index]
+            );
+        }
+        // 时间列：最宽的时间桶也要放得下（放不下时缩时间字号）。
+        let bucket = surface.text_width(&encode("4分40秒前"), layout.age_size, false);
+        assert!(
+            bucket <= layout.age_column_width - layout.gap,
+            "时间桶放不下：{bucket} > {}",
+            layout.age_column_width - layout.gap
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticker_pauses_then_scrolls_the_whole_overflow_and_loops() {        let overflow = 96; // 48px/s → 2.0 秒滚完
         assert_eq!(ticker_offset(0, Duration::from_secs(5)), 0);
         // 开头停 1.2 秒看行首。
         assert_eq!(ticker_offset(overflow, Duration::from_millis(500)), 0);
@@ -8500,7 +8543,15 @@ struct CardLayout {
     gap: i32,
     line_gap: i32,
     title_size: i32,
-    label_size: i32,
+    /// 每块段名实际用的字号（段名列放不下时缩小，不截成「未归属特…」）。
+    label_sizes: Vec<i32>,
+    /// 正文时间列实际用的字号（时间桶放不下时缩小，不截成「4分40秒…」）。
+    age_size: i32,
+    /// 正文时间列的实际宽度（0 = 这张卡没有时间列）；测试用来核对时间桶放得下。
+    #[cfg_attr(not(test), allow(dead_code))]
+    age_column_width: i32,
+    /// 标题右上角时间实际用的字号（比正文的长，同样放不下就缩）。
+    heading_age_size: i32,
     /// 每个块自己的段名列宽；段名只缩进本块，不让最宽的标签压缩其它区域。
     label_columns: Vec<i32>,
     footer_height: i32,
@@ -8520,7 +8571,39 @@ impl CardLayout {
         let line_gap = (font * 4 / 15).max(2);
         let content_width = (width - 2 * padding).max(1);
         let label_size = style.prefix_size.min((content_width / 2).max(1));
-        let age_size = style.secondary_size;
+        // 时间列：按这张卡真正会出现的时间桶文字量宽；窄卡放不下时缩小时间
+        // 字号，而不是把「4分40秒前」截成「4分40秒…」。
+        let mut age_texts: Vec<&str> = Vec::new();
+        if let Some(time) = &card.heading.time {
+            age_texts.push(time.bucket_text.as_str());
+        }
+        for block in &card.blocks {
+            for line in &block.lines {
+                if let Some(time) = &line.time {
+                    age_texts.push(time.bucket_text.as_str());
+                }
+            }
+            for person in &block.people {
+                for line in &person.lines {
+                    if let Some(time) = &line.time {
+                        age_texts.push(time.bucket_text.as_str());
+                    }
+                }
+            }
+        }
+        let age_cap = ((content_width / 2).max(1) - gap).max(1);
+        let mut age_size = style.secondary_size;
+        for text in &age_texts {
+            let encoded = encode(text);
+            while age_size > 8 && surface.text_width(&encoded, age_size, false) > age_cap {
+                age_size -= 1;
+            }
+        }
+        let widest_age = age_texts
+            .iter()
+            .map(|text| surface.text_width(&encode(text), age_size, false))
+            .max()
+            .unwrap_or(0);
         // 方案 §07.2：只有「位置 / 支援 / 追踪」这类有独立时效意义的行显示时间。
         let timed = card.heading.time.is_some()
             || card.blocks.iter().any(|block| {
@@ -8532,12 +8615,14 @@ impl CardLayout {
             });
         let age_column = move |minimum: i32| {
             if timed {
-                // 预留宽度用契约常量（覆盖所有可能出现的桶文字），不随当前文字
-                // 变——按当前文字预留会让每次跳桶都把整行宽度抖一下。
-                // 时间文字画在 [text_right + gap, right]，可用宽度是 age_column - gap，
-                // 所以预留要把 gap 也加进去；上限放到内容区一半，窄卡也不至于把
-                // 时间桶压到 5 em 以下被截断。
-                let reserved = (f64::from(age_size) * AGE_COLUMN_EM).round() as i32 + gap;
+                // 预留宽度覆盖这张卡里最宽的时间桶（再按契约常量兜底），不随
+                // 当前文字变——按当前文字预留会让每次跳桶都把整行宽度抖一下。
+                // 时间文字画在 [text_right + gap, right]，可用宽度是 age_column -
+                // gap，所以预留要把 gap 也加进去；上限放到内容区一半，窄卡也不至于
+                // 把时间桶压到 5 em 以下被截断。
+                let reserved = widest_age
+                    .max((f64::from(age_size) * AGE_COLUMN_EM).round() as i32)
+                    + gap;
                 minimum.max(reserved).min((content_width / 2).max(1))
             } else {
                 0
@@ -8550,6 +8635,8 @@ impl CardLayout {
         let mut heading_subtitle_start = 0usize;
         let mut heading_note_start = usize::MAX;
         let mut heading_note_gap = 0i32;
+        // 标题右上角时间用的字号（比正文的时间桶长，窄卡里单独缩）。
+        let mut heading_age_size = age_size;
         if !(style.paint.body.opacity == 0 || card.heading.spans.is_empty()) {
             // 「此前 · …」是事件过期后的小字提醒，单独占一行，不参与标题拆分。
             let mut note_spans: Vec<DisplaySpan> = Vec::new();
@@ -8618,10 +8705,21 @@ impl CardLayout {
             // 预留宽度按最长的时间桶固定（「4分40秒前」是最宽的一档），
             // 不随当前桶文字变——否则 60 秒处从「59 秒前」跳到「1分20秒前」
             // 会把标题挤得重新折行。
+            // 标题右上角的时间比正文的时间桶长（「更新于 4分40秒前」）：同样在
+            // 窄卡里缩小字号，不截成「更新于 4分40秒…」。
+            // 标题右上角的时间比正文的时间桶长（「更新于 4分40秒前」）：同样在
+            // 窄卡里缩小字号，不截成「更新于 4分40秒…」。
+            {
+                let sample = encode("更新于 4分40秒前");
+                let mut size = age_size;
+                while size > 8 && surface.text_width(&sample, size, false) + gap > age_cap {
+                    size -= 1;
+                }
+                heading_age_size = size;
+            }
             let heading_age = if heading_time.is_some() {
                 let sample = encode("更新于 4分40秒前");
-                (surface.text_width(&sample, age_size, false) + gap)
-                    .min((content_width / 2).max(1))
+                surface.text_width(&sample, heading_age_size, false) + gap
             } else {
                 0
             };
@@ -8630,7 +8728,7 @@ impl CardLayout {
                 &title_spans,
                 heading_time.as_ref(),
                 content_width,
-                [title_size, age_size],
+                [title_size, heading_age_size],
                 heading_age,
                 true,
             );
@@ -8686,6 +8784,10 @@ impl CardLayout {
         // 的左侧，正文从列后开始折行。人物块的块名留空（人名单独一行）。
         let mut labels = Vec::with_capacity(card.blocks.len());
         let mut label_columns = Vec::with_capacity(card.blocks.len());
+        let mut label_sizes = Vec::with_capacity(card.blocks.len());
+        // 段名列最多占内容区一半；放不下时缩字号（「未归属特征」这类长段名以前
+        // 会被截成「未归属特…」），不靠省略号收尾。
+        let label_cap = (content_width / 2).max(1);
         for block in &card.blocks {
             let text = if style.paint.prefix.opacity == 0
                 || block.label.is_empty()
@@ -8695,14 +8797,21 @@ impl CardLayout {
             } else {
                 encode(&block.label)
             };
+            let mut size = label_size;
+            while !text.is_empty()
+                && size > 8
+                && surface.text_width(&text, size, true) + line_gap > label_cap
+            {
+                size -= 1;
+            }
             let column = if text.is_empty() {
                 0
             } else {
-                (surface.text_width(&text, label_size, true) + line_gap)
-                    .min((content_width / 2).max(1))
+                surface.text_width(&text, size, true) + line_gap
             };
             labels.push(text);
             label_columns.push(column);
+            label_sizes.push(size);
         }
         // 段名列统一宽度：所有块共用最宽的那一列，正文起始列一致。
         let uniform_column = label_columns.iter().copied().max().unwrap_or(0);
@@ -8930,7 +9039,10 @@ impl CardLayout {
             gap,
             line_gap,
             title_size,
-            label_size,
+            label_sizes,
+            age_size,
+            age_column_width: age_column(font * 6),
+            heading_age_size,
             footer_height,
             reserve_footer: card.is_collapsing(),
             columns,
@@ -9537,7 +9649,7 @@ fn draw_card_dim(
         part.draw(
             surface,
             [padding, title_top, right, end],
-            [size, style.secondary_size],
+            [size, layout.heading_age_size],
             bold,
             &heading_ink,
             layout.gap,
@@ -9669,8 +9781,10 @@ fn draw_card_dim(
         let offset = layout.label_columns[row.block];
         if row.label {
             // 段名画在缩进列里：基线跟着正文首行走，高度给足，别把下半截切掉。
-            let label_top = top + (style.font_size - layout.label_size).max(0) * 88 / 100;
-            let label_bottom = (label_top + layout.label_size * 5 / 4).min(end);
+            // 字号按这块段名自己的宽度定（放不下时缩小），不截成「未归属特…」。
+            let label_size = layout.label_sizes[row.block];
+            let label_top = top + (style.font_size - label_size).max(0) * 88 / 100;
+            let label_bottom = (label_top + label_size * 5 / 4).min(end);
             surface.text(
                 &layout.labels[row.block],
                 [
@@ -9679,7 +9793,7 @@ fn draw_card_dim(
                     padding + offset - layout.line_gap,
                     label_bottom,
                 ],
-                layout.label_size,
+                label_size,
                 true,
                 LEFT | SINGLE,
                 ink(Tone::Secondary),
@@ -9703,7 +9817,7 @@ fn draw_card_dim(
             CardBody::Line(value) => value.draw(
                 surface,
                 [padding + offset, top, right, end],
-                [style.font_size, style.secondary_size],
+                [style.font_size, layout.age_size],
                 false,
                 &row_ink,
                 layout.gap,
@@ -9716,7 +9830,7 @@ fn draw_card_dim(
                         left.draw(
                             surface,
                             [padding + offset, top, padding + offset + column, end],
-                            [style.font_size, style.secondary_size],
+                            [style.font_size, layout.age_size],
                             false,
                             &row_ink,
                             layout.gap,
@@ -9728,7 +9842,7 @@ fn draw_card_dim(
                         right_part.draw(
                             surface,
                             [padding + offset + column + column_gap, top, right, end],
-                            [style.font_size, style.secondary_size],
+                            [style.font_size, layout.age_size],
                             false,
                             &row_ink,
                             layout.gap,
@@ -9772,9 +9886,17 @@ fn draw_card_dim(
         let alpha = ui_motion::alpha(ui_motion::fade_out(
             age.as_secs_f32() / CARD_EXIT_FADE.as_secs_f32(),
         ));
+        // 幽灵行按文字自己的宽度给盒子：DirectWrite 只在盒子比文字窄时才把尾巴
+        // 换成「…」，这里不缩盒子（画布右缘会把它裁掉，不会出现省略号）。
+        let ghost_width = surface.text_width(&encoded, style.font_size, false);
         surface.text(
             &encoded,
-            [padding, *y, right, (*y + ghost_height).min(limit)],
+            [
+                padding,
+                *y,
+                padding + ghost_width,
+                (*y + ghost_height).min(limit),
+            ],
             style.font_size,
             false,
             LEFT | SINGLE,
@@ -9816,9 +9938,17 @@ fn draw_card_dim(
             } else {
                 format!("还有 {remaining} 条情报")
             };
+            let left_encoded = encode(&left_text);
+            // 页脚按文字自己的宽度给盒子：窄卡上也不会被换成「还有 N 条…」。
+            let left_width = surface.text_width(&left_encoded, style.secondary_size, false);
             surface.text(
-                &encode(&left_text),
-                footer_bounds,
+                &left_encoded,
+                [
+                    padding,
+                    footer_bounds[1],
+                    padding + left_width,
+                    footer_bounds[3],
+                ],
                 style.secondary_size,
                 false,
                 LEFT | SINGLE,
