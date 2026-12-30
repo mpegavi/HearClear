@@ -15,7 +15,15 @@ pub const RIGHT: u32 = DT_RIGHT;
 pub const SINGLE: u32 = DT_SINGLELINE;
 pub const WRAP: u32 = DT_WORDBREAK;
 pub const MIDDLE: u32 = DT_VCENTER;
+/// 不要把放不下的文字换成「…」。
+///
+/// GDI 的 `DT_END_ELLIPSIS` 与 DirectWrite 的省略号裁剪都会在盒子比文字窄时
+/// 把尾巴换成省略号。警情卡上出现「…」看着像内容被截断，宁可让排版自己解决
+/// （缩字号 / 折行 / 走马灯）。这个位只在我们自己的标志位里用，传给
+/// `DrawTextW` 前会摘掉。
+pub const NO_TRIM: u32 = 0x0100_0000;
 const TEXT_FLAGS: u32 = DT_NOPREFIX | DT_END_ELLIPSIS;
+const TEXT_FLAGS_NO_ELLIPSIS: u32 = DT_NOPREFIX;
 
 /// 文本在给定宽度下的分行结果：真实行数、平均行高、每行行尾处的 UTF-16 下标。
 pub struct TextRows {
@@ -1857,12 +1865,19 @@ impl Surface {
         unsafe {
             let previous = SelectObject(dc, font);
             FillRect(dc, &rect(dirty), GetStockObject(BLACK_BRUSH));
+            // `NO_TRIM` 只在我们自己的标志位里：摘掉再交给 GDI，别把未知位
+            // 带进 DrawTextW。
+            let base = if flags & NO_TRIM != 0 {
+                TEXT_FLAGS_NO_ELLIPSIS
+            } else {
+                TEXT_FLAGS
+            };
             DrawTextW(
                 dc,
                 text.as_ptr(),
                 text.len() as i32,
                 &mut target,
-                flags | TEXT_FLAGS,
+                (flags & !NO_TRIM) | base,
             );
             GetTextMetricsW(dc, &mut metrics);
             if previous != 0 {

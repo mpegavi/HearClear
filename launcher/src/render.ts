@@ -167,30 +167,33 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
   if (document.fonts?.ready) {
     void document.fonts.ready.then(() => placeTabIndicator())
   }
-  track.addEventListener('click', (event) => {
-    const tab = (event.target as HTMLElement).closest<HTMLElement>('[data-tab]')
-    if (!tab) return
-    if (tab.dataset.tab !== 'preview') leavePreviewFullscreen()
-    state.page = tab.dataset.tab!
+  function goToPage(id: string): void {
+    if (id !== 'preview') leavePreviewFullscreen()
+    state.page = id
     state.capturing = null
-    if (state.page === 'preview') resetPreviewCache()
-    if (state.page === 'channels' || state.page === 'resources') state.resources = null
+    if (id === 'preview') resetPreviewCache()
+    if (id === 'channels' || id === 'resources') state.resources = null
     // 切到资源页时自动重试：之前检查失败过、或还没检查过，就清掉错误重新查一次；
     // 正在检查（比如安装完在后台刷新）则只显示进度，不重复发起。
     const retryUpdates =
-      state.page === 'resources' && !state.updatesBusy && (!state.updates || !!state.updatesError)
-    if (state.page === 'resources' && !state.updatesBusy) state.updatesError = null
+      id === 'resources' && !state.updatesBusy && (!state.updates || !!state.updatesError)
+    if (id === 'resources' && !state.updatesBusy) state.updatesError = null
     state.search = ''
     state.changedOnly = false
     const search = el<HTMLInputElement>('search')
     if (search) search.value = ''
     drawCurrentPage()
     if (retryUpdates) void runUpdateCheck()
-    if (state.page === 'channels') {
+    if (id === 'channels') {
       void refreshChannelLive()
       void refreshViceHookStatus()
     }
-    if (state.page === 'about') void refreshViceHookStatus()
+    if (id === 'about') void refreshViceHookStatus()
+  }
+  track.addEventListener('click', (event) => {
+    const tab = (event.target as HTMLElement).closest<HTMLElement>('[data-tab]')
+    if (!tab) return
+    goToPage(tab.dataset.tab!)
   })
 
   const search = el<HTMLInputElement>('search')
@@ -298,6 +301,11 @@ export function wireShell(onSave: () => void, onDiscard: () => void): void {
     if (moduleBtn) {
       state.selectedModule = moduleBtn.dataset.lpSelect!
       drawCurrentPage()
+      return
+    }
+    const jump = target.closest<HTMLElement>('[data-goto-tab]')
+    if (jump) {
+      goToPage(jump.dataset.gotoTab!)
       return
     }
     const modeBtn = target.closest<HTMLElement>('[data-install-mode]')
@@ -2752,17 +2760,22 @@ function installModeBlock(): string {
     : slim && vicehookMissing
       ? '还没装游戏内获取组件（ViceHook）：省空间方式装完后不会有字幕，先到「关于」页装上它。'
       : ''
-  // 识别方式就在这一页也能改：改了它，「怎么装」会自动换成它需要的那一档。
-  const recognition = findField('recognition_mode')
-  const recognitionRow = recognition
-    ? `<div class="res-mode-head">
-        <span class="res-mode-label">怎么识别</span>
-        ${controlHtml(recognition, fieldValue(recognition), false, safeId('recognition_mode'))}
-      </div>
-      <p class="res-mode-note">识别方式决定要装哪一档识别库：只用游戏内获取装「省空间」就够；自动、只用声纹识别要装「完整」。改了识别方式，「怎么装」会自动跟着换。游戏内获取需要游戏内获取组件（ViceHook）。</p>`
-    : ''
+  // 识别方式只在「频道状态 → 识别方式」里改：这一页不再放一份同样的控件，
+  // 免得两处重复、两处状态还对不上。这里只显示当前是哪一种，以及它对「怎么装」
+  // 的要求；改了识别方式，「怎么装」会自动跟着换。
+  const mode = recognitionModeChoice(state.settings)
+  const modeLabel =
+    mode === 'voiceprint'
+      ? '只用声纹识别'
+      : mode === 'game_data'
+        ? '只用游戏内获取'
+        : '自动（优先游戏内获取）'
   return `<div class="res-mode">
-    ${recognitionRow}
+    <div class="res-mode-head">
+      <span class="res-mode-label">怎么识别</span>
+      <span class="res-mode-current">${esc(modeLabel)}</span>
+    </div>
+    <p class="res-mode-note">识别方式在「频道状态 → 识别方式」里修改。它决定要装哪一档识别库：只用游戏内获取装「省空间」就够；自动、只用声纹识别要装「完整」。改了识别方式，「怎么装」会自动跟着换。游戏内获取需要游戏内获取组件（ViceHook）。<button type="button" class="res-mode-jump" data-goto-tab="channels">去「频道状态」改识别方式</button></p>
     <div class="res-mode-head">
       <span class="res-mode-label">怎么装</span>
       <div class="segmented" role="radiogroup">

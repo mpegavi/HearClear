@@ -1250,6 +1250,9 @@ fn match_audio(
     let mut card_at = Instant::now();
     // 上一拍采样到的追捕状态：用来抓「追捕彻底结束」的边沿（星级和警情分数都归零）。
     let mut last_pursuit = false;
+    // 上一张警情卡所属的警情轮次：换轮（新一轮警情）时上一轮的警频字幕不再
+    // 属于当前报告，要一起清掉。
+    let mut last_incident_epoch: Option<String> = None;
     // 队列溢出（丢最旧、留最新）的累计数；每 30 秒报一次增量，
     // 这样「采集跟不上」和「识别跟不上」在日志里能分开看。
     let mut dropped_reported = 0u64;
@@ -1751,6 +1754,7 @@ fn match_audio(
         let mut upstream_sampled = false;
         let mut wanted_cleared = false;
         let mut pursuit_ended = false;
+        let mut incident_changed = false;
         let card = if channel == Channel::Police && now >= card_at {
             card_at = now + Duration::from_millis(100);
             Some({
@@ -1766,9 +1770,17 @@ fn match_audio(
                 // 只有标题、没有正文的卡（刚开一轮的纯阶段事实）先不上屏：
                 // 看起来像「什么都没收到」。等第一条有内容的播报再出现；
                 // 结束摘要（「各单位撤回」这类自动收起的卡）照常显示。
-                stream
+                let shown = stream
                     .police_display(audio_now)
-                    .filter(|card| card.has_body() || card.is_collapsing())
+                    .filter(|card| card.has_body() || card.is_collapsing());
+                if let Some(shown) = &shown {
+                    if last_incident_epoch.as_deref() != Some(shown.incident_epoch.as_str()) {
+                        // 换了一轮警情：上一轮的警频行不再属于当前报告，清掉。
+                        incident_changed = last_incident_epoch.is_some();
+                        last_incident_epoch = Some(shown.incident_epoch.clone());
+                    }
+                }
+                shown
             })
         } else {
             None
@@ -1782,6 +1794,10 @@ fn match_audio(
                 // confirm them, so their reading deadlines stop counting. The
                 // same holds when the offset moved under them.
                 if gapped || reframed {
+                    hud.police_broadcasts.reset();
+                }
+                if incident_changed {
+                    // 新一轮警情：上一轮的警频字幕不再属于当前报告。
                     hud.police_broadcasts.reset();
                 }
                 police_feed::observe(&mut hud.police_broadcasts, broadcast, now);

@@ -467,6 +467,17 @@ fn police_ambient_suppressed(
     }
 }
 
+/// ViceHook 探测到的这条警频语音是不是「玩家自己的调度报告」。
+///
+/// `police_source`（`game_identity::GameSpeech::police_source`）：0＝未知/其它来源，
+/// 1＝调度报告句，2＝scanner 活动列表，3＝单发登记，4＝活动语音池。
+/// 2 和 4 是环境警情（别的案子、巡逻闲聊）——追捕时混进字幕条就是「和当前状态
+/// 无关的警频」，一律不显示；0（没有来源信息）照常放行。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn police_dispatch_relevant(speech: &crate::game_identity::GameSpeech) -> bool {
+    !matches!(speech.police_source, 2 | 4)
+}
+
 /// 这条警频能不能写进警情事实（警情卡 / 警情动态）。
 ///
 /// 上游 `if wanted > 0 { apply_annotation(...) }`：无星时（即使 `auto` 档下
@@ -5680,6 +5691,10 @@ impl Radio {
                     if !speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
                         continue;
                     }
+                    // 只认玩家自己的调度报告；scanner 列表 / 活动语音池是环境警情。
+                    if !police_dispatch_relevant(speech) {
+                        continue;
+                    }
                     let Some(track) = self.library.police_speech_track(
                         speech.container,
                         speech.wave,
@@ -5723,6 +5738,9 @@ impl Radio {
         let mut best: Option<(i64, f64)> = None;
         for speech in &snapshot.speeches {
             if !speech.police || !(speech.elapsed.is_finite() && speech.elapsed >= 0.0) {
+                continue;
+            }
+            if !police_dispatch_relevant(speech) {
                 continue;
             }
             let Some(track) = self.library.police_speech_track(
@@ -14555,6 +14573,33 @@ mod tests {
         });
         radio.sticky_caption(1.5);
         assert!(radio.shown.is_none(), "只有电台有宽限");
+    }
+
+    /// ViceHook 只认玩家自己的调度报告：scanner 列表 / 活动语音池是环境警情
+    /// （别的案子、巡逻闲聊），追捕时混进字幕条就是「和当前状态无关的警频」。
+    #[test]
+    fn ambient_police_dispatch_sources_are_not_shown() {
+        let speech = |police_source: u8| crate::game_identity::GameSpeech {
+            container: 0,
+            wave: 0,
+            voices: [0; 2],
+            context: 0,
+            take: 0,
+            duration_ms: 0,
+            elapsed: 0.0,
+            police: true,
+            distance: 0.0,
+            speaker: 0,
+            police_source,
+        };
+        // 调度报告句 / 单发登记：玩家自己的警情，显示。
+        assert!(police_dispatch_relevant(&speech(1)));
+        assert!(police_dispatch_relevant(&speech(3)));
+        // 没有来源信息（别的来源 / 测试）：照常放行。
+        assert!(police_dispatch_relevant(&speech(0)));
+        // scanner 活动列表 / 活动语音池：环境警情，不显示。
+        assert!(!police_dispatch_relevant(&speech(2)));
+        assert!(!police_dispatch_relevant(&speech(4)));
     }
 
     #[test]

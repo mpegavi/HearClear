@@ -278,7 +278,7 @@ fn ticker_pages(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_ticker(
+pub(super) fn draw_ticker(
     tickers: &mut BTreeMap<String, Ticker>,
     layout_settled: bool,
     elements: &mut Vec<Element>,
@@ -395,16 +395,6 @@ fn draw_ticker(
         offset_x: x_offset,
         clip,
     }));
-}
-
-fn elide_card(
-    text: &str,
-    max_width: f32,
-    metrics: &dyn Metrics,
-    px: f32,
-    weight: Weight,
-) -> String {
-    elide(text, max_width, metrics, px, weight)
 }
 
 impl Engine {
@@ -947,28 +937,29 @@ impl Engine {
                     - heading_x
                     - if badges_w > 0.0 { badges_w + 8.0 } else { 0.0 })
                 .max(0.0);
-                elements.push(Element::Text(TextRun {
-                    rect: Rect::new(
+                draw_ticker(
+                    &mut self.tickers,
+                    self.layout_settled,
+                    elements,
+                    "appearance-heading",
+                    data.appearance_heading,
+                    Rect::new(
                         heading_x,
                         block_y + (header_h - heading_h) * 0.5,
                         heading_w,
                         heading_h,
                     ),
-                    text: elide_card(
-                        data.appearance_heading,
-                        heading_w,
-                        metrics,
-                        metrics.px(Px::Heading),
-                        Weight::DemiBold,
-                    ),
-                    size: card_font_size(metrics.px(Px::Heading)),
-                    weight: Weight::DemiBold,
-                    color: metrics.ink(InkKind::Prefix, C_INK_PRIMARY.with_alpha(block_opacity)),
-                    align: Align::Left,
-                    valign: VAlign::Middle,
-                    offset_x: 0.0,
-                    clip: None,
-                }));
+                    metrics.px(Px::Heading),
+                    Weight::DemiBold,
+                    metrics.ink(InkKind::Prefix, C_INK_PRIMARY.with_alpha(block_opacity)),
+                    false,
+                    28.0,
+                    metrics,
+                    now,
+                    reduced,
+                    true,
+                    None,
+                );
 
                 // Badges row: right aligned, Chinese baseline lowered by 1px.
                 let badge_h = 18.0_f32;
@@ -1116,23 +1107,27 @@ impl Engine {
                             } else {
                                 C_INK_PRIMARY
                             };
-                            elements.push(Element::Text(TextRun {
-                                rect: Rect::new(panel_x, py, content_w, title_h),
-                                text: elide_card(
-                                    &subject,
-                                    content_w,
-                                    metrics,
-                                    metrics.px(Px::Heading),
-                                    Weight::DemiBold,
+                            draw_ticker(
+                                &mut self.tickers,
+                                self.layout_settled,
+                                elements,
+                                &format!(
+                                    "person-title-{}-{}",
+                                    slot, person.fact.person.subject_id
                                 ),
-                                size: card_font_size(metrics.px(Px::Heading)),
-                                weight: Weight::DemiBold,
-                                color: metrics.ink(InkKind::Prefix, color.with_alpha(alpha)),
-                                align: Align::Left,
-                                valign: VAlign::Middle,
-                                offset_x: 0.0,
-                                clip: Some(person_clip),
-                            }));
+                                &subject,
+                                Rect::new(panel_x, py, content_w, title_h),
+                                metrics.px(Px::Heading),
+                                Weight::DemiBold,
+                                metrics.ink(InkKind::Prefix, color.with_alpha(alpha)),
+                                false,
+                                28.0,
+                                metrics,
+                                now,
+                                reduced,
+                                true,
+                                Some(person_clip),
+                            );
                             py += title_h;
                             parts += 1;
                         }
@@ -1251,24 +1246,24 @@ impl Engine {
                                 let target =
                                     clothing_ink(&row.color_key, row.updated_at, display_time);
                                 let ink = self.ink(&mkey, target, now, reduced);
-                                elements.push(Element::Text(TextRun {
-                                    rect: Rect::new(tx, rect.y, tw, band_h),
-                                    text: elide_card(
-                                        &row.description,
-                                        tw,
-                                        metrics,
-                                        metrics.px(Px::Body),
-                                        Weight::Medium,
-                                    ),
-                                    size: card_font_size(metrics.px(Px::Body)),
-                                    weight: Weight::Medium,
-                                    color: metrics
-                                        .ink(InkKind::Body, ink.with_alpha(garment_alpha)),
-                                    align: Align::Left,
-                                    valign: VAlign::Middle,
-                                    offset_x: 0.0,
-                                    clip: Some(person_clip),
-                                }));
+                                draw_ticker(
+                                    &mut self.tickers,
+                                    self.layout_settled,
+                                    elements,
+                                    &format!("garment-{}", mkey),
+                                    &row.description,
+                                    Rect::new(tx, rect.y, tw, band_h),
+                                    metrics.px(Px::Body),
+                                    Weight::Medium,
+                                    metrics.ink(InkKind::Body, ink.with_alpha(garment_alpha)),
+                                    false,
+                                    28.0,
+                                    metrics,
+                                    now,
+                                    reduced,
+                                    true,
+                                    Some(person_clip),
+                                );
                             }
                         }
                     }
@@ -1405,23 +1400,24 @@ impl Engine {
                         SUPPORT_CHIP_HEIGHT - 2.0,
                     );
                     let ink = fact_value_ink(chip.fact.updated_at, display_time);
-                    elements.push(Element::Text(TextRun {
-                        rect: label_rect,
-                        text: elide_card(
-                            &label,
-                            label_rect.w,
-                            metrics,
-                            metrics.px(Px::Support),
-                            Weight::Medium,
-                        ),
-                        size: card_font_size(metrics.px(Px::Support)),
-                        weight: Weight::Medium,
-                        color: metrics.ink(InkKind::Prefix, ink.with_alpha(content_alpha)),
-                        align: Align::Left,
-                        valign: VAlign::Middle,
-                        offset_x: 0.0,
-                        clip: Some(chip_rect),
-                    }));
+                    draw_ticker(
+                        &mut self.tickers,
+                        self.layout_settled,
+                        elements,
+                        &format!("support-chip-{}-{}", chip.active_slot, chip.unit),
+                        &label,
+                        label_rect,
+                        metrics.px(Px::Support),
+                        Weight::Medium,
+                        metrics.ink(InkKind::Prefix, ink.with_alpha(content_alpha)),
+                        false,
+                        28.0,
+                        metrics,
+                        now,
+                        reduced,
+                        true,
+                        Some(chip_rect),
+                    );
                 }
             }
             self.chips = chips;

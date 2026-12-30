@@ -459,12 +459,15 @@ impl Engine {
         style: Style<'_>,
         flags: u32,
     ) -> Option<(i32, i32)> {
+        // `NO_TRIM`：盒子比文字窄时不要把尾巴换成「…」（警情卡上看着像内容被
+        // 截断）。排版自己解决：缩字号、折行或走马灯。
+        let trim = flags & super::alpha::NO_TRIM == 0;
         let layout = self.layout(
             text,
             [bounds[2] - bounds[0], bounds[3] - bounds[1]],
             style,
             flags,
-            true,
+            trim,
         )?;
         let mut paint = self.target.borrow_mut();
         if paint.is_none() {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{
-    alpha::{InlineLine, PresentStatus, Surface, LEFT, MIDDLE, RIGHT, SINGLE, WRAP},
+    alpha::{InlineLine, PresentStatus, Surface, LEFT, MIDDLE, NO_TRIM, RIGHT, SINGLE, WRAP},
     gpu, lyrics_view, record, CaptionNumbers, Display, Hud, LiveControls, Settings,
 };
 use crate::{
@@ -2331,7 +2331,7 @@ impl CaptionWindow {
             |surface, style| {
                 let target = card.as_ref().map_or(0, |card| {
                     let layout = CardLayout::measure(surface, style, card);
-                    ticker_now = layout.rows.iter().any(row_has_ticker);
+                    ticker_now = layout.has_ticker();
                     layout.height()
                 });
                 target_height = Some(target);
@@ -6293,6 +6293,8 @@ struct CardText {
     /// 不折行的正文行放不下时超出的宽度（像素）；> 0 时这一行横向走马灯滚动，
     /// 不截断也不提前换行。普通（折行）行是 0。
     overflow: i32,
+    /// 时间列放不下的宽度（像素，> 0 时时间文字也走马灯滚动；字号不缩）。
+    age_overflow: i32,
 }
 
 /// 一行里的一段文字。颜色只由语义语气 `tone` 决定（方案 §08.2）。
@@ -6405,6 +6407,7 @@ impl CardText {
             tone: Tone::Primary,
             motion: 0,
             overflow: 0,
+            age_overflow: 0,
         }
     }
 
@@ -6418,8 +6421,9 @@ impl CardText {
         width: i32,
         sizes: [i32; 2],
         age_column: i32,
+        gap: i32,
     ) -> Vec<Self> {
-        Self::measure_spans_weighted(surface, spans, time, width, sizes, age_column, false)
+        Self::measure_spans_weighted(surface, spans, time, width, sizes, age_column, false, gap)
     }
 
     /// 按实际字重测量折行：标题绘制用粗体，测量也必须用粗体，否则换行位置
@@ -6432,6 +6436,7 @@ impl CardText {
         sizes: [i32; 2],
         age_column: i32,
         bold: bool,
+        gap: i32,
     ) -> Vec<Self> {
         let [font, age_size] = sizes;
         let age = time.map_or_else(Vec::new, |value| encode(&value.bucket_text));
@@ -6500,6 +6505,11 @@ impl CardText {
             } else {
                 text_height.max(age_height)
             };
+            let age_overflow = if row_age.is_empty() {
+                0
+            } else {
+                (surface.text_width(&row_age, age_size, false) - (row_column - gap).max(1)).max(0)
+            };
             let tone = runs.first().map_or(Tone::Primary, |run| run.tone);
             output.push(Self {
                 text,
@@ -6512,6 +6522,7 @@ impl CardText {
                 motion: 0,
                 // 折行行：每行都在可用宽度内，不需要走马灯。
                 overflow: 0,
+                age_overflow,
             });
         }
         output
@@ -6529,6 +6540,7 @@ impl CardText {
         width: i32,
         sizes: [i32; 2],
         age_column: i32,
+        gap: i32,
     ) -> Self {
         let [font, age_size] = sizes;
         let age = time.map_or_else(Vec::new, |value| encode(&value.bucket_text));
@@ -6578,6 +6590,11 @@ impl CardText {
             text_height.max(age_height)
         };
         let tone = runs.first().map_or(Tone::Primary, |run| run.tone);
+        let age_overflow = if age.is_empty() {
+            0
+        } else {
+            (surface.text_width(&age, age_size, false) - (age_column - gap).max(1)).max(0)
+        };
         Self {
             text,
             age,
@@ -6588,6 +6605,7 @@ impl CardText {
             tone,
             motion: 0,
             overflow: (total - text_width).max(0),
+            age_overflow,
         }
     }
 
@@ -6689,7 +6707,7 @@ impl CardText {
                 [left, top, text_right, text_bottom],
                 font,
                 bold,
-                LEFT | WRAP,
+                LEFT | WRAP | NO_TRIM,
                 fragment_ink(ink(self.tone), motion.get(&self.motion).copied()),
             );
         } else {
@@ -6708,7 +6726,7 @@ impl CardText {
                         [x, top, x + run.width + 2, text_bottom],
                         font,
                         bold,
-                        LEFT | SINGLE,
+                        LEFT | SINGLE | NO_TRIM,
                         // §04.2 / E13：动画按片段算，同一行里只有变了的那一段在闪。
                         fragment_ink(ink(run.tone), motion.get(&run.motion).copied()),
                     );
@@ -6723,14 +6741,42 @@ impl CardText {
         };
         // 方案 V2 §7.1 / D13：时间列右对齐，多行时只第一行带时间。
         if !self.age.is_empty() {
-            surface.text(
-                &self.age,
-                age_bounds,
-                age_size,
-                false,
-                RIGHT | SINGLE,
-                ink(Tone::Time),
-            );
+            if self.age_overflow > 0 {
+                // 时间列放不下（字号不缩）：横向走马灯滚动，裁在自己的列里，
+                // 不盖正文，也不把尾巴换成「…」。
+                let age = self
+                    .runs
+                    .iter()
+                    .find(|run| run.motion != 0)
+                    .and_then(|run| motion.get(&run.motion).copied())
+                    .unwrap_or(Duration::ZERO);
+                let scroll = ticker_offset(self.age_overflow, age);
+                let age_width = (age_bounds[2] - age_bounds[0]) + self.age_overflow;
+                surface.with_text_clip_rect(age_bounds, |surface| {
+                    surface.text(
+                        &self.age,
+                        [
+                            age_bounds[0] - scroll,
+                            age_bounds[1],
+                            age_bounds[0] - scroll + age_width + 2,
+                            age_bounds[3],
+                        ],
+                        age_size,
+                        false,
+                        LEFT | SINGLE | NO_TRIM,
+                        ink(Tone::Time),
+                    );
+                });
+            } else {
+                surface.text(
+                    &self.age,
+                    age_bounds,
+                    age_size,
+                    false,
+                    RIGHT | SINGLE | NO_TRIM,
+                    ink(Tone::Time),
+                );
+            }
         }
     }
 }
@@ -7261,6 +7307,7 @@ impl SurfacePainter<'_> {
         let h = (run.rect.h * scale).round().max(size as f32) as i32;
         let flags = LEFT
             | SINGLE
+            | NO_TRIM
             | if run.valign == VAlign::Middle {
                 MIDDLE
             } else {
@@ -7512,6 +7559,7 @@ impl Painter for SurfacePainter<'_> {
         let h = (run.rect.h * scale).round().max(size as f32) as i32;
         let flags = LEFT
             | SINGLE
+            | NO_TRIM
             | if run.valign == VAlign::Middle {
                 MIDDLE
             } else {
@@ -7635,11 +7683,12 @@ mod police_card_text_tests {
     }
 
     #[test]
-    fn narrow_cards_shrink_labels_and_time_buckets_instead_of_ellipsing() -> Result<()> {
+    fn narrow_cards_keep_the_font_size_and_scroll_labels_and_times() -> Result<()> {
         use crate::police_status::display_model::{DisplayTime, TimeKind};
         let mut card = card_with_long_facts(1);
-        // 给一条带时间桶的行：窄卡上最容易把时间桶截成「4分40秒…」。
+        // 长段名 + 时间桶：窄卡上最容易把段名 / 时间桶缩字或截成「…」。
         if let Some(block) = card.blocks.first_mut() {
+            block.label = "未归属特征现场目击".to_string();
             if let Some(line) = block.lines.first_mut() {
                 line.time = Some(DisplayTime {
                     reference_at: 0.0,
@@ -7656,25 +7705,34 @@ mod police_card_text_tests {
             None,
         );
         let layout = CardLayout::measure(&mut surface, panel, &card);
-        // 段名列：宽度至少放得下自己的文字（放不下时缩字号，而不是省略号）。
-        for (index, label) in layout.labels.iter().enumerate() {
-            if label.is_empty() {
-                continue;
-            }
-            let width = surface.text_width(label, layout.label_sizes[index], true);
-            assert!(
-                width + layout.line_gap <= layout.label_columns[index],
-                "段名列放不下自己的文字：{width} > {}",
-                layout.label_columns[index]
-            );
-        }
-        // 时间列：最宽的时间桶也要放得下（放不下时缩时间字号）。
-        let bucket = surface.text_width(&encode("4分40秒前"), layout.age_size, false);
-        assert!(
-            bucket <= layout.age_column_width - layout.gap,
-            "时间桶放不下：{bucket} > {}",
-            layout.age_column_width - layout.gap
+        let content_width = 170 - 2 * layout.padding;
+        // 字号不缩：段名和时间列都用样式里定的字号（放不下走马灯）。
+        assert_eq!(
+            layout.label_size,
+            panel.prefix_size.min((content_width / 2).max(1))
         );
+        assert_eq!(layout.age_size, panel.secondary_size);
+        let label = &layout.labels[0];
+        let natural = surface.text_width(label, layout.label_size, true);
+        let cap = (content_width / 2).max(1);
+        let column = (natural + layout.line_gap).min(cap);
+        assert_eq!(layout.label_columns[0], column);
+        assert_eq!(
+            layout.label_overflow[0],
+            (natural - (column - layout.line_gap)).max(0)
+        );
+        // 时间列：同样是「字号不动 + 记溢出」，不是缩字号也不是省略号。
+        let CardBody::Line(value) = &layout.rows[0].body else {
+            panic!("第一行是正文行");
+        };
+        let bucket = surface.text_width(&encode("4分40秒前"), layout.age_size, false);
+        assert_eq!(
+            value.age_overflow,
+            (bucket - (layout.age_column_width - layout.gap).max(1)).max(0)
+        );
+        if layout.label_overflow[0] > 0 || value.age_overflow > 0 {
+            assert!(layout.has_ticker(), "有溢出就要让卡片持续重画（走马灯）");
+        }
         Ok(())
     }
 
@@ -7767,6 +7825,7 @@ mod police_card_text_tests {
             heading_width,
             [20, 12],
             60,
+            0,
         );
         assert!(rows.len() > 1, "narrow heading must wrap");
         let joined: String = rows
@@ -7791,7 +7850,7 @@ mod police_card_text_tests {
             span("scene/s1", "亮色超级跑车 · 向北行驶在很长很长的街道上"),
         ];
         let body_width = surface.text_width(&encode("亮色超级跑车向北"), 18, false);
-        let rows = CardText::measure_spans(&mut surface, &spans, None, body_width, [18, 12], 0);
+        let rows = CardText::measure_spans(&mut surface, &spans, None, body_width, [18, 12], 0, 0);
         assert!(rows.len() > 1);
         let joined: String = rows
             .iter()
@@ -8543,15 +8602,15 @@ struct CardLayout {
     gap: i32,
     line_gap: i32,
     title_size: i32,
-    /// 每块段名实际用的字号（段名列放不下时缩小，不截成「未归属特…」）。
-    label_sizes: Vec<i32>,
-    /// 正文时间列实际用的字号（时间桶放不下时缩小，不截成「4分40秒…」）。
+    /// 段名的字号（不随列宽缩；放不下走马灯）。
+    label_size: i32,
+    /// 每块段名放不下的宽度（像素，> 0 时绘制端走马灯滚动；字号不缩）。
+    label_overflow: Vec<i32>,
+    /// 时间列的字号（不随宽度缩；放不下走马灯）。
     age_size: i32,
     /// 正文时间列的实际宽度（0 = 这张卡没有时间列）；测试用来核对时间桶放得下。
     #[cfg_attr(not(test), allow(dead_code))]
     age_column_width: i32,
-    /// 标题右上角时间实际用的字号（比正文的长，同样放不下就缩）。
-    heading_age_size: i32,
     /// 每个块自己的段名列宽；段名只缩进本块，不让最宽的标签压缩其它区域。
     label_columns: Vec<i32>,
     footer_height: i32,
@@ -8571,39 +8630,9 @@ impl CardLayout {
         let line_gap = (font * 4 / 15).max(2);
         let content_width = (width - 2 * padding).max(1);
         let label_size = style.prefix_size.min((content_width / 2).max(1));
-        // 时间列：按这张卡真正会出现的时间桶文字量宽；窄卡放不下时缩小时间
-        // 字号，而不是把「4分40秒前」截成「4分40秒…」。
-        let mut age_texts: Vec<&str> = Vec::new();
-        if let Some(time) = &card.heading.time {
-            age_texts.push(time.bucket_text.as_str());
-        }
-        for block in &card.blocks {
-            for line in &block.lines {
-                if let Some(time) = &line.time {
-                    age_texts.push(time.bucket_text.as_str());
-                }
-            }
-            for person in &block.people {
-                for line in &person.lines {
-                    if let Some(time) = &line.time {
-                        age_texts.push(time.bucket_text.as_str());
-                    }
-                }
-            }
-        }
-        let age_cap = ((content_width / 2).max(1) - gap).max(1);
-        let mut age_size = style.secondary_size;
-        for text in &age_texts {
-            let encoded = encode(text);
-            while age_size > 8 && surface.text_width(&encoded, age_size, false) > age_cap {
-                age_size -= 1;
-            }
-        }
-        let widest_age = age_texts
-            .iter()
-            .map(|text| surface.text_width(&encode(text), age_size, false))
-            .max()
-            .unwrap_or(0);
+        // 字号不缩：段名、时间列放不下时走马灯滚动（`CardLayout` 记下溢出量，
+        // 绘制时按 `ticker_offset` 横向滚），不再把字改小，也不出「…」。
+        let age_size = style.secondary_size;
         // 方案 §07.2：只有「位置 / 支援 / 追踪」这类有独立时效意义的行显示时间。
         let timed = card.heading.time.is_some()
             || card.blocks.iter().any(|block| {
@@ -8615,14 +8644,12 @@ impl CardLayout {
             });
         let age_column = move |minimum: i32| {
             if timed {
-                // 预留宽度覆盖这张卡里最宽的时间桶（再按契约常量兜底），不随
-                // 当前文字变——按当前文字预留会让每次跳桶都把整行宽度抖一下。
+                // 预留宽度按契约常量（覆盖所有可能出现的桶文字），不随当前文字
+                // 变——按当前文字预留会让每次跳桶都把整行宽度抖一下。
                 // 时间文字画在 [text_right + gap, right]，可用宽度是 age_column -
                 // gap，所以预留要把 gap 也加进去；上限放到内容区一半，窄卡也不至于
-                // 把时间桶压到 5 em 以下被截断。
-                let reserved = widest_age
-                    .max((f64::from(age_size) * AGE_COLUMN_EM).round() as i32)
-                    + gap;
+                // 把表格压没。
+                let reserved = (f64::from(age_size) * AGE_COLUMN_EM).round() as i32 + gap;
                 minimum.max(reserved).min((content_width / 2).max(1))
             } else {
                 0
@@ -8635,8 +8662,6 @@ impl CardLayout {
         let mut heading_subtitle_start = 0usize;
         let mut heading_note_start = usize::MAX;
         let mut heading_note_gap = 0i32;
-        // 标题右上角时间用的字号（比正文的时间桶长，窄卡里单独缩）。
-        let mut heading_age_size = age_size;
         if !(style.paint.body.opacity == 0 || card.heading.spans.is_empty()) {
             // 「此前 · …」是事件过期后的小字提醒，单独占一行，不参与标题拆分。
             let mut note_spans: Vec<DisplaySpan> = Vec::new();
@@ -8705,21 +8730,12 @@ impl CardLayout {
             // 预留宽度按最长的时间桶固定（「4分40秒前」是最宽的一档），
             // 不随当前桶文字变——否则 60 秒处从「59 秒前」跳到「1分20秒前」
             // 会把标题挤得重新折行。
-            // 标题右上角的时间比正文的时间桶长（「更新于 4分40秒前」）：同样在
-            // 窄卡里缩小字号，不截成「更新于 4分40秒…」。
-            // 标题右上角的时间比正文的时间桶长（「更新于 4分40秒前」）：同样在
-            // 窄卡里缩小字号，不截成「更新于 4分40秒…」。
-            {
-                let sample = encode("更新于 4分40秒前");
-                let mut size = age_size;
-                while size > 8 && surface.text_width(&sample, size, false) + gap > age_cap {
-                    size -= 1;
-                }
-                heading_age_size = size;
-            }
+            // 标题右上角的时间比正文的时间桶长（「更新于 4分40秒前」）：字号不缩，
+            // 放不下时同样按走马灯滚动（见 `CardText::draw` 的时间列）。
             let heading_age = if heading_time.is_some() {
                 let sample = encode("更新于 4分40秒前");
-                surface.text_width(&sample, heading_age_size, false) + gap
+                (surface.text_width(&sample, age_size, false) + gap)
+                    .min((content_width / 2).max(1))
             } else {
                 0
             };
@@ -8728,9 +8744,10 @@ impl CardLayout {
                 &title_spans,
                 heading_time.as_ref(),
                 content_width,
-                [title_size, heading_age_size],
+                [title_size, age_size],
                 heading_age,
                 true,
+                gap,
             );
             heading_sizes.extend(std::iter::repeat(title_size).take(title_rows.len()));
             heading.extend(title_rows);
@@ -8744,6 +8761,7 @@ impl CardLayout {
                     [subtitle_size, age_size],
                     0,
                     false,
+                    gap,
                 );
                 heading_sizes.extend(std::iter::repeat(subtitle_size).take(sub_rows.len()));
                 heading.extend(sub_rows);
@@ -8759,6 +8777,7 @@ impl CardLayout {
                     [subtitle_size, age_size],
                     0,
                     false,
+                    gap,
                 );
                 heading_sizes.extend(std::iter::repeat(subtitle_size).take(note_rows.len()));
                 heading.extend(note_rows);
@@ -8779,14 +8798,13 @@ impl CardLayout {
             false,
             LEFT | SINGLE,
         );
-        // 段名不再单占一行：每段按自己的段名宽度留一条缩进列（上限为内容区
-        // 的三分之一，避免一个长段名压缩其他行的正文宽度），段名画在每段第一行
-        // 的左侧，正文从列后开始折行。人物块的块名留空（人名单独一行）。
+        // 段名不再单占一行：每段按自己的段名宽度留一条缩进列（上限为内容区的
+        // 一半，避免一个长段名压缩其他行的正文宽度），段名画在每段第一行的
+        // 左侧，正文从列后开始折行。人物块的块名留空（人名单独一行）。
+        // 字号不缩：段名比列宽时由绘制端走马灯滚动（`label_overflow`）。
         let mut labels = Vec::with_capacity(card.blocks.len());
         let mut label_columns = Vec::with_capacity(card.blocks.len());
-        let mut label_sizes = Vec::with_capacity(card.blocks.len());
-        // 段名列最多占内容区一半；放不下时缩字号（「未归属特征」这类长段名以前
-        // 会被截成「未归属特…」），不靠省略号收尾。
+        let mut label_overflow = Vec::with_capacity(card.blocks.len());
         let label_cap = (content_width / 2).max(1);
         for block in &card.blocks {
             let text = if style.paint.prefix.opacity == 0
@@ -8797,21 +8815,24 @@ impl CardLayout {
             } else {
                 encode(&block.label)
             };
-            let mut size = label_size;
-            while !text.is_empty()
-                && size > 8
-                && surface.text_width(&text, size, true) + line_gap > label_cap
-            {
-                size -= 1;
-            }
+            let natural = if text.is_empty() {
+                0
+            } else {
+                surface.text_width(&text, label_size, true)
+            };
             let column = if text.is_empty() {
                 0
             } else {
-                surface.text_width(&text, size, true) + line_gap
+                (natural + line_gap).min(label_cap)
+            };
+            let overflow = if text.is_empty() {
+                0
+            } else {
+                (natural - (column - line_gap)).max(0)
             };
             labels.push(text);
             label_columns.push(column);
-            label_sizes.push(size);
+            label_overflow.push(overflow);
         }
         // 段名列统一宽度：所有块共用最宽的那一列，正文起始列一致。
         let uniform_column = label_columns.iter().copied().max().unwrap_or(0);
@@ -8842,6 +8863,7 @@ impl CardLayout {
                         content_width,
                         [font, age_size],
                         age_for(line),
+                        gap,
                     );
                     rows.push(CardRow {
                         block: index,
@@ -8872,6 +8894,7 @@ impl CardLayout {
                                         column_width,
                                         [font, age_size],
                                         age_for(line),
+                                        gap,
                                     )
                                     .into_iter()
                                     .map(|text| (text, row_identity(&line.spans)))
@@ -8980,6 +9003,7 @@ impl CardLayout {
                             content_width,
                             [font, age_size],
                             age_for(line),
+                            gap,
                         );
                         rows.push(CardRow {
                             block: index,
@@ -9012,6 +9036,7 @@ impl CardLayout {
                     block_width,
                     [font, age_size],
                     age_for(line),
+                    gap,
                 );
                 rows.push(CardRow {
                     block: index,
@@ -9039,14 +9064,21 @@ impl CardLayout {
             gap,
             line_gap,
             title_size,
-            label_sizes,
+            label_size,
+            label_overflow,
             age_size,
             age_column_width: age_column(font * 6),
-            heading_age_size,
             footer_height,
             reserve_footer: card.is_collapsing(),
             columns,
         }
+    }
+
+    /// 这张卡有没有需要走马灯的文字（正文 / 时间列 / 段名）。
+    fn has_ticker(&self) -> bool {
+        self.label_overflow.iter().any(|overflow| *overflow > 0)
+            || self.heading.iter().any(|part| part.age_overflow > 0)
+            || self.rows.iter().any(row_has_ticker)
     }
 
     /// 已归档卡底部常驻一行；普通卡的 footer 只在折叠时出现。
@@ -9484,14 +9516,37 @@ fn card_text_scroll(
 }
 
 /// 这一行是不是超宽、需要走马灯（用来让卡片在滚动期间持续重画）。
+///
+/// 正文超宽、或者时间列放不下（字号不缩，时间文字也滚）都算。
 fn row_has_ticker(row: &CardRow) -> bool {
+    let ticker = |value: &CardText| value.overflow > 0 || value.age_overflow > 0;
     match &row.body {
-        CardBody::Line(value) => value.overflow > 0,
+        CardBody::Line(value) => ticker(value),
         CardBody::Pair(left, right) => {
-            left.as_ref().is_some_and(|value| value.overflow > 0)
-                || right.as_ref().is_some_and(|value| value.overflow > 0)
+            left.as_ref().is_some_and(ticker) || right.as_ref().is_some_and(ticker)
         }
     }
+}
+
+/// 这一行片段的年龄（最早出现的片段先算），给走马灯当起始时刻用。
+fn row_ticker_age(
+    row: &CardRow,
+    motion: &std::collections::HashMap<u64, Duration>,
+) -> Duration {
+    let value = match &row.body {
+        CardBody::Line(value) => Some(value),
+        CardBody::Pair(left, right) => left.as_ref().or(right.as_ref()),
+    };
+    value
+        .and_then(|value| {
+            value
+                .runs
+                .iter()
+                .filter(|run| run.motion != 0)
+                .filter_map(|run| motion.get(&run.motion).copied())
+                .min()
+        })
+        .unwrap_or(Duration::ZERO)
 }
 
 /// 卡片底部右侧的动态提示：折叠页轮换倒计时 / 自动收起倒计时。
@@ -9649,7 +9704,7 @@ fn draw_card_dim(
         part.draw(
             surface,
             [padding, title_top, right, end],
-            [size, layout.heading_age_size],
+            [size, layout.age_size],
             bold,
             &heading_ink,
             layout.gap,
@@ -9781,23 +9836,33 @@ fn draw_card_dim(
         let offset = layout.label_columns[row.block];
         if row.label {
             // 段名画在缩进列里：基线跟着正文首行走，高度给足，别把下半截切掉。
-            // 字号按这块段名自己的宽度定（放不下时缩小），不截成「未归属特…」。
-            let label_size = layout.label_sizes[row.block];
+            // 字号不缩：段名比列宽（列宽被上限压住）时在列内走马灯滚动。
+            let label_size = layout.label_size;
             let label_top = top + (style.font_size - label_size).max(0) * 88 / 100;
             let label_bottom = (label_top + label_size * 5 / 4).min(end);
-            surface.text(
-                &layout.labels[row.block],
-                [
-                    padding,
-                    label_top,
-                    padding + offset - layout.line_gap,
-                    label_bottom,
-                ],
-                label_size,
-                true,
-                LEFT | SINGLE,
-                ink(Tone::Secondary),
-            );
+            let column_right = padding + offset - layout.line_gap;
+            let overflow = layout.label_overflow[row.block];
+            let scroll = if overflow > 0 {
+                ticker_offset(overflow, row_ticker_age(row, motion))
+            } else {
+                0
+            };
+            let label_width = (column_right - padding) + overflow;
+            surface.with_text_clip_rect([padding, label_top, column_right, label_bottom], |surface| {
+                surface.text(
+                    &layout.labels[row.block],
+                    [
+                        padding - scroll,
+                        label_top,
+                        padding - scroll + label_width + 2,
+                        label_bottom,
+                    ],
+                    label_size,
+                    true,
+                    LEFT | SINGLE | NO_TRIM,
+                    ink(Tone::Secondary),
+                );
+            });
         }
         // 新增事实：对应文字 150ms 淡入；刚变化的片段 700ms 亮一档（§09.2）。
         // 不再按整行年龄压暗（D19）：稳定事实一直保持可读，历史事实改用
@@ -9899,7 +9964,7 @@ fn draw_card_dim(
             ],
             style.font_size,
             false,
-            LEFT | SINGLE,
+            LEFT | SINGLE | NO_TRIM,
             scale_alpha(ink(Tone::Primary), alpha),
         );
     }
@@ -9912,7 +9977,7 @@ fn draw_card_dim(
                 footer_bounds,
                 style.secondary_size,
                 false,
-                LEFT | SINGLE,
+                LEFT | SINGLE | NO_TRIM,
                 ink(Tone::Secondary),
             );
             if let Some(secs) = footer_info.collapse_in {
@@ -9921,7 +9986,7 @@ fn draw_card_dim(
                     footer_bounds,
                     style.secondary_size,
                     false,
-                    RIGHT | SINGLE,
+                    RIGHT | SINGLE | NO_TRIM,
                     ink(Tone::Secondary),
                 );
             }
@@ -9951,7 +10016,7 @@ fn draw_card_dim(
                 ],
                 style.secondary_size,
                 false,
-                LEFT | SINGLE,
+                LEFT | SINGLE | NO_TRIM,
                 ink(Tone::Secondary),
             );
             if let Some(secs) = footer_info.rotate_in {
@@ -9963,7 +10028,7 @@ fn draw_card_dim(
                     footer_bounds,
                     style.secondary_size,
                     false,
-                    RIGHT | SINGLE,
+                    RIGHT | SINGLE | NO_TRIM,
                     ink(Tone::Secondary),
                 );
                 let dot = (style.secondary_size / 3).max(3);

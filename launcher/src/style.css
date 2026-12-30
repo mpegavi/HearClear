@@ -2866,6 +2866,30 @@ html.lp-fullscreen .lp-wrap {
   font-weight: 600;
 }
 
+/* 只读的当前识别方式：和「怎么装」的选择器同一行样式，但不是控件。 */
+.res-mode-current {
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* 资源页跳到「频道状态」改识别方式的链接按钮。 */
+.res-mode-jump {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.res-mode-jump:hover {
+  color: var(--fg);
+}
+
 .res-mode-note {
   margin: 8px 0 0;
   color: var(--fg-subtle);

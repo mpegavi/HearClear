@@ -1701,23 +1701,24 @@ impl Engine {
                         (inner_w - CLUE_ICON_SIZE - 4.0).max(0.0),
                         SUPPORT_CHIP_HEIGHT,
                     );
-                    elements.push(Element::Text(TextRun {
-                        rect: label_rect,
-                        text: elide(
-                            &label,
-                            label_rect.w,
-                            metrics,
-                            metrics.px(Px::Support),
-                            Weight::Medium,
-                        ),
-                        size: content::card_font_size(metrics.px(Px::Support)),
-                        weight: Weight::Medium,
-                        color: metrics.ink(InkKind::Prefix, C_WANTED_WHITE),
-                        align: Align::Left,
-                        valign: VAlign::Middle,
-                        offset_x: 0.0,
-                        clip: Some(chip_rect),
-                    }));
+                    content::draw_ticker(
+                        &mut self.tickers,
+                        self.layout_settled,
+                        &mut elements,
+                        "major-banner-chip",
+                        &label,
+                        label_rect,
+                        metrics.px(Px::Support),
+                        Weight::Medium,
+                        metrics.ink(InkKind::Prefix, C_WANTED_WHITE),
+                        false,
+                        28.0,
+                        metrics,
+                        now,
+                        reduced,
+                        true,
+                        Some(chip_rect),
+                    );
                     let tag = if unit_key(&content.unit) == "roadblock" {
                         "路障"
                     } else {
@@ -1883,37 +1884,6 @@ pub(crate) fn reveal_width(full: f32, progress: f32) -> f32 {
         1.0 - ((-2.0 * t + 2.0).powi(3)) / 2.0
     };
     seed + (full - seed) * ease
-}
-
-pub(crate) fn elide(
-    text: &str,
-    max_width: f32,
-    metrics: &dyn Metrics,
-    size: f32,
-    weight: Weight,
-) -> String {
-    if max_width <= 0.0 {
-        return String::new();
-    }
-    if metrics.advance(text, size, weight) <= max_width {
-        return text.to_owned();
-    }
-    let ellipsis = "…";
-    let ellipsis_w = metrics.advance(ellipsis, size, weight);
-    let mut out = String::new();
-    let mut width = 0.0;
-    for character in text.chars() {
-        let mut buffer = [0u8; 4];
-        let piece = character.encode_utf8(&mut buffer);
-        let advance = metrics.advance(piece, size, weight);
-        if width + advance + ellipsis_w > max_width {
-            break;
-        }
-        out.push(character);
-        width += advance;
-    }
-    out.push_str(ellipsis);
-    out
 }
 
 struct CardData<'a> {
